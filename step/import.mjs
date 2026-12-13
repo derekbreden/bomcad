@@ -13,23 +13,46 @@ import shared from './convert.cjs';
 
 const require = createRequire(import.meta.url);
 
-const { DEFAULT_ANGULAR_DEG, DEFAULT_LINEAR_MM, ImportError, convert, formatOf } = shared;
+const {
+  DEFAULT_ANGULAR_DEG,
+  DEFAULT_LINEAR_MM,
+  ImportError,
+  convert,
+  convertWithMetadata,
+  formatOf,
+} = shared;
 export { DEFAULT_ANGULAR_DEG, DEFAULT_LINEAR_MM, ImportError };
-export const { SCENE_VERSION, checkMesh, encodeScene, uniqueNames } = shared;
+export const {
+  SCENE_VERSION,
+  checkMesh,
+  detectStepUnits,
+  encodeScene,
+  extractBrepSummary,
+  uniqueNames,
+} = shared;
 
-const USAGE = `usage: node step/import.mjs <file.step|.stp|.iges|.igs|.brep> [--out FILE.mesh] [--linear MM] [--angular DEG]
+const USAGE = `usage: node step/import.mjs <file.step|.stp|.iges|.igs|.brep> [--out FILE.mesh] [--linear MM] [--angular DEG] [--brep-summary] [--meta-out FILE.json]
 
 Reads the file with OpenCascade and writes a bomcad scene file (one mesh per solid).
-  --out FILE     write here instead of stdout
-  --linear MM    largest distance between the true surface and its triangles (default ${DEFAULT_LINEAR_MM})
-  --angular DEG  largest angle between neighbouring triangles on a curve (default ${DEFAULT_ANGULAR_DEG})`;
+  --out FILE       write here instead of stdout
+  --linear MM      largest distance between the true surface and its triangles (default ${DEFAULT_LINEAR_MM})
+  --angular DEG    largest angle between neighbouring triangles on a curve (default ${DEFAULT_ANGULAR_DEG})
+  --brep-summary   embed optional brep_summary metadata block in the scene JSON header
+  --meta-out FILE  write optional brep_summary JSON sidecar metadata to FILE`;
 
 function fail(message) {
   throw new ImportError(message);
 }
 
 export function parseArgs(argv) {
-  const opts = { input: null, out: null, linear: DEFAULT_LINEAR_MM, angular: DEFAULT_ANGULAR_DEG };
+  const opts = {
+    input: null,
+    out: null,
+    metaOut: null,
+    brepSummary: false,
+    linear: DEFAULT_LINEAR_MM,
+    angular: DEFAULT_ANGULAR_DEG,
+  };
   const number = (flag, text) => {
     const value = Number(text);
     if (text === undefined || text === '' || !Number.isFinite(value) || value <= 0) {
@@ -42,6 +65,11 @@ export function parseArgs(argv) {
     if (arg === '--out') {
       if (!argv[i + 1]) fail('--out needs a file name');
       opts.out = argv[++i];
+    } else if (arg === '--meta-out') {
+      if (!argv[i + 1]) fail('--meta-out needs a file name');
+      opts.metaOut = argv[++i];
+    } else if (arg === '--brep-summary') {
+      opts.brepSummary = true;
     } else if (arg === '--linear') {
       opts.linear = number('--linear', argv[++i]);
     } else if (arg === '--angular') {
@@ -71,7 +99,10 @@ function loadOcct() {
 }
 
 /** Reads a CAD file and returns the scene file bytes. */
-export async function importFile(file, { linear = DEFAULT_LINEAR_MM, angular = DEFAULT_ANGULAR_DEG } = {}) {
+export async function importFile(
+  file,
+  { linear = DEFAULT_LINEAR_MM, angular = DEFAULT_ANGULAR_DEG, includeBrepSummary = false } = {},
+) {
   if (!formatOf(file)) fail(`${file}: unknown file type; expected .step, .stp, .iges, .igs or .brep`);
   let bytes;
   try {
@@ -83,8 +114,37 @@ export async function importFile(file, { linear = DEFAULT_LINEAR_MM, angular = D
   const src = createHash('sha256').update(bytes).digest('hex');
   const occt = await loadOcct();
   const plain = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length);
-  const scene = convert(occt, plain, { name: file, src, linear, angular });
+  const scene = convert(occt, plain, { name: file, src, linear, angular, includeBrepSummary });
   return Buffer.from(scene.buffer, scene.byteOffset, scene.byteLength);
+}
+
+/** Reads a CAD file and returns both scene bytes and extracted `brep_summary` metadata. */
+export async function importFileWithMetadata(
+  file,
+  { linear = DEFAULT_LINEAR_MM, angular = DEFAULT_ANGULAR_DEG, includeBrepSummary = false } = {},
+) {
+  if (!formatOf(file)) fail(`${file}: unknown file type; expected .step, .stp, .iges, .igs or .brep`);
+  let bytes;
+  try {
+    bytes = readFileSync(file);
+  } catch (error) {
+    fail(`${file}: cannot read the file (${error.code ?? error.message})`);
+  }
+  if (bytes.length === 0) fail(`${file}: the file is empty`);
+  const src = createHash('sha256').update(bytes).digest('hex');
+  const occt = await loadOcct();
+  const plain = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length);
+  const { scene, brep_summary } = convertWithMetadata(occt, plain, {
+    name: file,
+    src,
+    linear,
+    angular,
+    includeBrepSummary,
+  });
+  return {
+    scene: Buffer.from(scene.buffer, scene.byteOffset, scene.byteLength),
+    brep_summary,
+  };
 }
 
 // Exits once earlier writes to stdout and stderr have left the process. Exiting at once
@@ -105,12 +165,38 @@ async function main() {
   }
   const started = performance.now();
   let scene;
+  let brepSummary = null;
   try {
-    scene = await importFile(opts.input, opts);
+    if (opts.metaOut) {
+      const out = await importFileWithMetadata(opts.input, {
+        linear: opts.linear,
+        angular: opts.angular,
+        includeBrepSummary: opts.brepSummary,
+      });
+      scene = out.scene;
+      brepSummary = out.brep_summary;
+    } else {
+      scene = await importFile(opts.input, {
+        linear: opts.linear,
+        angular: opts.angular,
+        includeBrepSummary: opts.brepSummary,
+      });
+    }
   } catch (error) {
     const message = error instanceof ImportError ? error.message : `${opts.input}: ${error.stack ?? error}`;
     process.stderr.write(`bomcad-step: ${message}\n`);
     return exit(1);
+  }
+  if (opts.metaOut && brepSummary) {
+    const metaTemp = join(dirname(opts.metaOut), `.${basename(opts.metaOut)}.${process.pid}.tmp`);
+    try {
+      writeFileSync(metaTemp, JSON.stringify(brepSummary, null, 2));
+      renameSync(metaTemp, opts.metaOut);
+    } catch (error) {
+      rmSync(metaTemp, { force: true });
+      process.stderr.write(`bomcad-step: ${opts.metaOut}: cannot write metadata (${error.code ?? error.message})\n`);
+      return exit(1);
+    }
   }
   if (opts.out) {
     const temp = join(dirname(opts.out), `.${basename(opts.out)}.${process.pid}.tmp`);

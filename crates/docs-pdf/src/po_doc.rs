@@ -75,6 +75,8 @@ pub fn render_purchase_order_pdf(
     );
     meta.subject = format!("Purchase Order {} for Vendor {}", po.id, po.vendor_id);
     meta.author = ctx.buyer.name.clone();
+    meta.header_eyebrow = Some(ctx.buyer.name.clone());
+    meta.show_barcode = true;
     meta.created_at = po.created_at;
 
     let mut doc = PdfDocument::new(page_size, meta);

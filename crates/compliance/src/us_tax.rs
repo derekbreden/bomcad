@@ -2,9 +2,14 @@
 //!
 //! Features:
 //! - Multi-state physical & economic nexus registry ([`NexusConfig`])
-//! - CSV jurisdiction rate-table loader ([`UsRateTable`]) pre-loaded with Omaha/NE, Austin/TX,
-//!   San Jose/CA, Chicago/IL, Detroit/MI, and New York/NY
-//! - Buyer exemption certificate validation (resale, industrial manufacturing, direct-pay, etc.)
+//! - CSV jurisdiction rate-table loader ([`UsRateTable`]) pre-loaded with all 50 states + DC
+//!   state-level baselines and verified city/ZIP districts (Omaha/Wahoo/Lincoln NE, Austin/Houston/
+//!   Dallas TX, San Jose/San Francisco/Los Angeles CA, Columbus/Franklin County OH, Milwaukee WI,
+//!   Chicago IL, Detroit MI, New York NY, Seattle WA, Denver CO, Phoenix AZ, Atlanta GA, Miami FL,
+//!   Boston MA, Portland OR, Wilmington DE, Bozeman MT, Concord NH, Washington DC, Anchorage AK)
+//! - Strict destination resolution with NO silent cross-city municipal fallback
+//! - Product & service taxability rules ([`TaxableCategory`], [`evaluate_category_taxability`])
+//! - Buyer exemption certificate validation (resale, industrial manufacturing, agricultural, etc.)
 //! - Destination-based line tax calculation with shipping/freight taxability rules
 //! - Structured period sales tax return aggregator ([`UsSalesTaxReturn`])
 //! - Canonical JSON compliance artifact generation and strict validation.
@@ -24,16 +29,328 @@ use sha2::{Digest, Sha256};
 
 use crate::xml_util::{checked_add_dec, checked_mul_dec, checked_sum_dec, round_tax};
 
-/// Built-in default US rate table CSV covering key industrial & commercial hubs.
+/// Built-in default US rate table CSV covering:
+/// 1. Verified city / ZIP-prefix destination districts (exact local state + county + city + special).
+/// 2. Clean 50-state + DC baseline state-level rows (empty `zip_prefix` and `city = "STATE_BASELINE"`).
+///
+/// State-baseline rows are treated as verified local rates ONLY for uniform statewide-rate states
+/// (`CT`, `DC`, `DE`, `IN`, `KY`, `MA`, `MD`, `ME`, `MI`, `MT`, `NH`, `OR`, `RI`). For local-option
+/// states (`NE`, `CA`, `TX`, `OH`, `WI`, `WY`, etc.), unknown cities/ZIPs NEVER silently inherit
+/// another city's municipal tax; instead [`UsRateTable::lookup`] returns `None` while
+/// [`UsRateTable::lookup_detailed`] exposes the state baseline rate with `local_rate_verified = false`.
 pub const DEFAULT_US_RATE_TABLE_CSV: &str = "\
 state,county,city,zip_prefix,state_rate,county_rate,city_rate,special_rate,shipping_taxable
 NE,Douglas,Omaha,681,0.0550,0.0000,0.0150,0.0000,true
-TX,Travis,Austin,787,0.0625,0.0000,0.0100,0.0100,true
+NE,Saunders,Wahoo,68066,0.0550,0.0000,0.0000,0.0000,true
+NE,Lancaster,Lincoln,685,0.0550,0.0000,0.0175,0.0000,true
+OH,Franklin,Columbus,432,0.0575,0.0125,0.0000,0.0050,true
+OH,Franklin,Franklin County,430,0.0575,0.0125,0.0000,0.0050,true
 CA,Santa Clara,San Jose,951,0.0600,0.0025,0.0100,0.02125,false
+CA,San Francisco,San Francisco,941,0.0600,0.0025,0.0100,0.01375,false
+CA,Los Angeles,Los Angeles,900,0.0600,0.0025,0.0100,0.0225,false
+TX,Travis,Austin,787,0.0625,0.0000,0.0100,0.0100,true
+TX,Harris,Houston,770,0.0625,0.0000,0.0100,0.0100,true
+TX,Dallas,Dallas,752,0.0625,0.0000,0.0100,0.0100,true
+WI,Milwaukee,Milwaukee,532,0.0500,0.0090,0.0200,0.0000,true
 IL,Cook,Chicago,606,0.0625,0.0175,0.0125,0.0100,false
 MI,Wayne,Detroit,482,0.0600,0.0000,0.0000,0.0000,false
 NY,New York,New York,100,0.0400,0.0000,0.0450,0.00375,true
+WA,King,Seattle,981,0.0650,0.0000,0.0245,0.0140,true
+CO,Denver,Denver,802,0.0290,0.0000,0.0481,0.0110,false
+AZ,Maricopa,Phoenix,850,0.0560,0.0070,0.0230,0.0000,false
+GA,Fulton,Atlanta,303,0.0400,0.0300,0.0190,0.0000,true
+FL,Miami-Dade,Miami,331,0.0600,0.0100,0.0000,0.0000,false
+MA,Suffolk,Boston,021,0.0625,0.0000,0.0000,0.0000,false
+OR,Multnomah,Portland,972,0.0000,0.0000,0.0000,0.0000,false
+DE,New Castle,Wilmington,198,0.0000,0.0000,0.0000,0.0000,false
+MT,Gallatin,Bozeman,597,0.0000,0.0000,0.0000,0.0000,false
+NH,Merrimack,Concord,033,0.0000,0.0000,0.0000,0.0000,false
+DC,District of Columbia,Washington,200,0.0600,0.0000,0.0000,0.0000,true
+AK,Anchorage,Anchorage,995,0.0000,0.0000,0.0000,0.0000,false
+AL,,STATE_BASELINE,,0.0400,0.0000,0.0000,0.0000,false
+AK,,STATE_BASELINE,,0.0000,0.0000,0.0000,0.0000,false
+AZ,,STATE_BASELINE,,0.0560,0.0000,0.0000,0.0000,false
+AR,,STATE_BASELINE,,0.0650,0.0000,0.0000,0.0000,true
+CA,,STATE_BASELINE,,0.0725,0.0000,0.0000,0.0000,false
+CO,,STATE_BASELINE,,0.0290,0.0000,0.0000,0.0000,false
+CT,,STATE_BASELINE,,0.0635,0.0000,0.0000,0.0000,true
+DC,,STATE_BASELINE,,0.0600,0.0000,0.0000,0.0000,true
+DE,,STATE_BASELINE,,0.0000,0.0000,0.0000,0.0000,false
+FL,,STATE_BASELINE,,0.0600,0.0000,0.0000,0.0000,false
+GA,,STATE_BASELINE,,0.0400,0.0000,0.0000,0.0000,true
+HI,,STATE_BASELINE,,0.0400,0.0000,0.0000,0.0000,true
+ID,,STATE_BASELINE,,0.0600,0.0000,0.0000,0.0000,false
+IL,,STATE_BASELINE,,0.0625,0.0000,0.0000,0.0000,false
+IN,,STATE_BASELINE,,0.0700,0.0000,0.0000,0.0000,true
+IA,,STATE_BASELINE,,0.0600,0.0000,0.0000,0.0000,false
+KS,,STATE_BASELINE,,0.0650,0.0000,0.0000,0.0000,true
+KY,,STATE_BASELINE,,0.0600,0.0000,0.0000,0.0000,true
+LA,,STATE_BASELINE,,0.0500,0.0000,0.0000,0.0000,false
+ME,,STATE_BASELINE,,0.0550,0.0000,0.0000,0.0000,false
+MD,,STATE_BASELINE,,0.0600,0.0000,0.0000,0.0000,false
+MA,,STATE_BASELINE,,0.0625,0.0000,0.0000,0.0000,false
+MI,,STATE_BASELINE,,0.0600,0.0000,0.0000,0.0000,false
+MN,,STATE_BASELINE,,0.06875,0.0000,0.0000,0.0000,true
+MS,,STATE_BASELINE,,0.0700,0.0000,0.0000,0.0000,true
+MO,,STATE_BASELINE,,0.04225,0.0000,0.0000,0.0000,false
+MT,,STATE_BASELINE,,0.0000,0.0000,0.0000,0.0000,false
+NE,,STATE_BASELINE,,0.0550,0.0000,0.0000,0.0000,true
+NV,,STATE_BASELINE,,0.0685,0.0000,0.0000,0.0000,false
+NH,,STATE_BASELINE,,0.0000,0.0000,0.0000,0.0000,false
+NJ,,STATE_BASELINE,,0.06625,0.0000,0.0000,0.0000,true
+NM,,STATE_BASELINE,,0.04875,0.0000,0.0000,0.0000,true
+NY,,STATE_BASELINE,,0.0400,0.0000,0.0000,0.0000,true
+NC,,STATE_BASELINE,,0.0475,0.0000,0.0000,0.0000,true
+ND,,STATE_BASELINE,,0.0500,0.0000,0.0000,0.0000,true
+OH,,STATE_BASELINE,,0.0575,0.0000,0.0000,0.0000,true
+OK,,STATE_BASELINE,,0.0450,0.0000,0.0000,0.0000,false
+OR,,STATE_BASELINE,,0.0000,0.0000,0.0000,0.0000,false
+PA,,STATE_BASELINE,,0.0600,0.0000,0.0000,0.0000,true
+RI,,STATE_BASELINE,,0.0700,0.0000,0.0000,0.0000,true
+SC,,STATE_BASELINE,,0.0600,0.0000,0.0000,0.0000,true
+SD,,STATE_BASELINE,,0.0420,0.0000,0.0000,0.0000,true
+TN,,STATE_BASELINE,,0.0700,0.0000,0.0000,0.0000,true
+TX,,STATE_BASELINE,,0.0625,0.0000,0.0000,0.0000,true
+UT,,STATE_BASELINE,,0.0485,0.0000,0.0000,0.0000,false
+VT,,STATE_BASELINE,,0.0600,0.0000,0.0000,0.0000,true
+VA,,STATE_BASELINE,,0.0530,0.0000,0.0000,0.0000,false
+WA,,STATE_BASELINE,,0.0650,0.0000,0.0000,0.0000,true
+WV,,STATE_BASELINE,,0.0600,0.0000,0.0000,0.0000,true
+WI,,STATE_BASELINE,,0.0500,0.0000,0.0000,0.0000,true
+WY,,STATE_BASELINE,,0.0400,0.0000,0.0000,0.0000,false
 ";
+
+/// Returns `true` when the US state/district levies a uniform statewide sales tax rate
+/// (including 0% sales-tax states) with no general county/municipal local-option add-ons.
+pub fn is_uniform_statewide_tax_state(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_uppercase().as_str(),
+        "CT" | "DC" | "DE" | "IN" | "KY" | "MA" | "MD" | "ME" | "MI" | "MT" | "NH" | "OR" | "RI"
+    )
+}
+
+/// Product / service taxability category driving state-specific US sales tax rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaxableCategory {
+    #[default]
+    TangibleGoods,
+    LawnCareMaintenance,
+    LandscapingInstall,
+    CncMachiningManufacturing,
+    AgriculturalInput,
+    ProfessionalService,
+    Shipping,
+}
+
+impl TaxableCategory {
+    /// Parses a snake_case or uppercase `TaxInvoiceLine.tax_category` token into a [`TaxableCategory`].
+    pub fn from_tax_category_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "TANGIBLE_GOODS" | "TANGIBLE" | "GOODS" | "MERCHANDISE" | "TAXABLE" => {
+                Some(Self::TangibleGoods)
+            }
+            "LAWN_CARE_MAINTENANCE" | "LAWN_CARE" | "LAWN_MOWING" | "TURF_MAINTENANCE" => {
+                Some(Self::LawnCareMaintenance)
+            }
+            "LANDSCAPING_INSTALL" | "LANDSCAPING" | "HARDSCAPING" => {
+                Some(Self::LandscapingInstall)
+            }
+            "CNC_MACHINING_MANUFACTURING"
+            | "CNC_MACHINING"
+            | "MANUFACTURING"
+            | "MFG_EXEMPT"
+            | "INDUSTRIAL_MANUFACTURING" => Some(Self::CncMachiningManufacturing),
+            "AGRICULTURAL_INPUT"
+            | "AGRICULTURAL"
+            | "AG_INPUT"
+            | "AG_EXEMPT"
+            | "FARM_EQUIPMENT" => Some(Self::AgriculturalInput),
+            "PROFESSIONAL_SERVICE" | "PROFESSIONAL_SERVICES" | "CONSULTING" | "ENGINEERING" => {
+                Some(Self::ProfessionalService)
+            }
+            "SHIPPING" | "FREIGHT" => Some(Self::Shipping),
+            _ => None,
+        }
+    }
+
+    /// Canonical uppercase `TaxInvoiceLine.tax_category` string representing this category.
+    pub fn as_invoice_tax_category(self) -> &'static str {
+        match self {
+            Self::TangibleGoods => "TANGIBLE_GOODS",
+            Self::LawnCareMaintenance => "LAWN_CARE_MAINTENANCE",
+            Self::LandscapingInstall => "LANDSCAPING_INSTALL",
+            Self::CncMachiningManufacturing => "CNC_MACHINING_MANUFACTURING",
+            Self::AgriculturalInput => "AGRICULTURAL_INPUT",
+            Self::ProfessionalService => "PROFESSIONAL_SERVICE",
+            Self::Shipping => "SHIPPING",
+        }
+    }
+}
+
+/// Evaluated taxability outcome for one `(state, TaxableCategory)` pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryTaxability {
+    pub taxable: bool,
+    pub tax_category_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Evaluates state-specific US sales taxability for a product or service category.
+///
+/// Key statutory rules enforced:
+/// - **California (`CA`)** lawn mowing / maintenance labor (`LawnCareMaintenance`, and lump-sum
+///   real-property `LandscapingInstall` labor under CDTFA Reg. 1521): **EXEMPT (`0%`)**.
+/// - **Ohio (`OH`)** (ORC § 5739.01(B)(3)(g)) & **Texas (`TX`)** (Tex. Tax Code § 151.0048) lawn
+///   care and landscaping services: **TAXABLE**.
+/// - **Nebraska (`NE`)** agricultural inputs and Form 13 farm/manufacturing equipment
+///   (`AgriculturalInput`, `CncMachiningManufacturing` under Neb. Rev. Stat. §§ 77-2704.22/.36):
+///   **EXEMPT (`0%`)**.
+/// - **Wisconsin (`WI`)** manufacturing & resale (`CncMachiningManufacturing` under
+///   Wis. Stat. § 77.54(2)/(6)): **EXEMPT (`0%`)**.
+/// - **Shipping (`Shipping`)**: follows the jurisdiction's `shipping_taxable` flag.
+/// - **Professional Services (`ProfessionalService`)**: exempt in most states, taxable in broad
+///   gross-receipts / service-tax states (`HI`, `NM`, `SD`).
+pub fn evaluate_category_taxability(
+    state: &str,
+    category: TaxableCategory,
+    shipping_taxable: bool,
+) -> CategoryTaxability {
+    let st = state.trim().to_ascii_uppercase();
+    match category {
+        TaxableCategory::TangibleGoods => CategoryTaxability {
+            taxable: true,
+            tax_category_code: "TAXABLE".into(),
+            reason: None,
+        },
+        TaxableCategory::Shipping => {
+            if shipping_taxable {
+                CategoryTaxability {
+                    taxable: true,
+                    tax_category_code: "TAXABLE".into(),
+                    reason: None,
+                }
+            } else {
+                CategoryTaxability {
+                    taxable: false,
+                    tax_category_code: "SHIPPING_EXEMPT".into(),
+                    reason: Some(format!("Separately stated shipping/freight exempt in {st}")),
+                }
+            }
+        }
+        TaxableCategory::LawnCareMaintenance => {
+            // States taxing routine lawn mowing / turf care services (notably OH, TX, WI, NY, PA, NJ, CT, WA, MN, IA, SD, NM, HI, WV, DC).
+            // CA (CDTFA Reg. 1521/1506), IL, MI, GA, AZ, CO, FL (residential mowing), etc. exempt pure lawn maintenance labor.
+            let taxable_states = [
+                "OH", "TX", "WI", "NY", "PA", "NJ", "CT", "WA", "MN", "IA", "SD", "NM", "HI",
+                "WV", "DC", "KS", "NC",
+            ];
+            if taxable_states.contains(&st.as_str()) {
+                CategoryTaxability {
+                    taxable: true,
+                    tax_category_code: "TAXABLE".into(),
+                    reason: None,
+                }
+            } else {
+                CategoryTaxability {
+                    taxable: false,
+                    tax_category_code: "SERVICE_EXEMPT".into(),
+                    reason: Some(format!(
+                        "Lawn care/maintenance service labor is exempt from sales tax in {st}"
+                    )),
+                }
+            }
+        }
+        TaxableCategory::LandscapingInstall => {
+            // OH, TX, WI, NY, PA, NJ, CT, WA, MN, IA, SD, NM, HI, WV, DC, NE, KS, NC tax landscaping services;
+            // CA treats lump-sum real-property landscape installation contractors as consumers of materials (labor exempt from retail sales tax).
+            let taxable_states = [
+                "OH", "TX", "WI", "NY", "PA", "NJ", "CT", "WA", "MN", "IA", "SD", "NM", "HI",
+                "WV", "DC", "NE", "KS", "NC",
+            ];
+            if taxable_states.contains(&st.as_str()) {
+                CategoryTaxability {
+                    taxable: true,
+                    tax_category_code: "TAXABLE".into(),
+                    reason: None,
+                }
+            } else {
+                CategoryTaxability {
+                    taxable: false,
+                    tax_category_code: "SERVICE_EXEMPT".into(),
+                    reason: Some(format!(
+                        "Real-property landscaping installation labor is exempt from retail sales tax in {st}"
+                    )),
+                }
+            }
+        }
+        TaxableCategory::CncMachiningManufacturing => {
+            // Manufacturing machinery, industrial processing, and contract fabrication/resale exemptions:
+            // Explicitly exempt in WI (Wis. Stat. § 77.54), NE (Form 13), OH, TX, IL, MI, IN, IA, MN, NY, PA, etc.
+            // California only offers a partial manufacturing exemption (not 0% full exemption) without a resale cert.
+            let full_mfg_exempt_states = [
+                "WI", "NE", "OH", "TX", "IL", "MI", "IN", "IA", "MN", "MO", "KS", "PA", "NY",
+                "NC", "SC", "GA", "VA", "KY", "TN", "MA", "CT", "NJ", "MD", "ME", "RI", "UT",
+                "CO", "AZ", "ID", "OK", "AR", "AL", "MS", "LA", "WA", "WV", "VT", "WY", "OR",
+                "DE", "MT", "NH",
+            ];
+            if full_mfg_exempt_states.contains(&st.as_str()) {
+                CategoryTaxability {
+                    taxable: false,
+                    tax_category_code: "MFG_EXEMPT".into(),
+                    reason: Some(format!(
+                        "Manufacturing / CNC industrial production & resale exempt in {st}"
+                    )),
+                }
+            } else {
+                CategoryTaxability {
+                    taxable: true,
+                    tax_category_code: "TAXABLE".into(),
+                    reason: None,
+                }
+            }
+        }
+        TaxableCategory::AgriculturalInput => {
+            // Commercial agricultural production inputs (seed, fertilizer, feed, farm equipment/machinery)
+            // are statutorily exempt in NE (Form 13 / Neb. Rev. Stat. § 77-2704.36) and agricultural US states.
+            let non_exempt_grt_states = ["HI"];
+            if non_exempt_grt_states.contains(&st.as_str()) {
+                CategoryTaxability {
+                    taxable: true,
+                    tax_category_code: "TAXABLE".into(),
+                    reason: None,
+                }
+            } else {
+                CategoryTaxability {
+                    taxable: false,
+                    tax_category_code: "AG_EXEMPT".into(),
+                    reason: Some(format!(
+                        "Agricultural production input / farm equipment exempt in {st} (Form 13 / statutory ag exemption)"
+                    )),
+                }
+            }
+        }
+        TaxableCategory::ProfessionalService => {
+            let taxable_service_states = ["HI", "NM", "SD"];
+            if taxable_service_states.contains(&st.as_str()) {
+                CategoryTaxability {
+                    taxable: true,
+                    tax_category_code: "TAXABLE".into(),
+                    reason: None,
+                }
+            } else {
+                CategoryTaxability {
+                    taxable: false,
+                    tax_category_code: "SERVICE_EXEMPT".into(),
+                    reason: Some(format!(
+                        "Professional services are exempt from sales tax in {st}"
+                    )),
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -120,6 +437,42 @@ impl UsTaxRateEntry {
     pub fn combined_rate(&self) -> Decimal {
         self.state_rate + self.county_rate + self.city_rate + self.special_rate
     }
+
+    /// Returns `true` when this row represents a state-level baseline rate rather than a verified
+    /// city/ZIP local jurisdiction.
+    pub fn is_state_baseline(&self) -> bool {
+        self.zip_prefix.trim().is_empty()
+            && (self.city.trim().is_empty()
+                || self.city.trim().eq_ignore_ascii_case("STATE_BASELINE"))
+    }
+}
+
+/// How a destination rate lookup matched (or why local rate verification failed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsRateMatchKind {
+    ExactZip,
+    ZipPrefix,
+    City,
+    UniformStatewide,
+    StateBaselineUnverifiedLocal,
+    NotFound,
+}
+
+/// Detailed lookup response distinguishing verified local districts from state-only baselines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsRateLookup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<UsTaxRateEntry>,
+    pub match_kind: UsRateMatchKind,
+    pub local_rate_verified: bool,
+    pub uniform_statewide: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub state_baseline_rate: Option<Decimal>,
 }
 
 /// Destination-based US sales tax rate table loaded from CSV.
@@ -133,7 +486,7 @@ impl UsRateTable {
         Self::default()
     }
 
-    /// Loads the built-in rate table covering NE, TX, CA, IL, MI, and NY hubs.
+    /// Loads the built-in 50-state + DC baseline & verified metro/ZIP US rate table.
     pub fn with_default_hubs() -> Self {
         Self::from_csv_str(DEFAULT_US_RATE_TABLE_CSV)
             .expect("built-in DEFAULT_US_RATE_TABLE_CSV must be valid")
@@ -179,6 +532,24 @@ impl UsRateTable {
 
     pub fn add_entry(&mut self, mut entry: UsTaxRateEntry) -> ErpResult<()> {
         entry.state = normalize_us_state(&entry.state)?;
+        if entry.state_rate < Decimal::ZERO
+            || entry.county_rate < Decimal::ZERO
+            || entry.city_rate < Decimal::ZERO
+            || entry.special_rate < Decimal::ZERO
+        {
+            return Err(ErpError::Validation(format!(
+                "negative tax rate for {}, {}",
+                entry.city, entry.state
+            )));
+        }
+        if entry.combined_rate() > Decimal::new(25, 2) {
+            return Err(ErpError::Validation(format!(
+                "unreasonable combined tax rate {} for {}, {}",
+                entry.combined_rate(),
+                entry.city,
+                entry.state
+            )));
+        }
         self.entries.push(entry);
         Ok(())
     }
@@ -187,11 +558,23 @@ impl UsRateTable {
         &self.entries
     }
 
-    /// Resolves destination tax rate by:
+    /// Returns the explicit state-level baseline row (`is_state_baseline() == true`) for `state`, if any.
+    pub fn state_baseline(&self, state: &str) -> Option<&UsTaxRateEntry> {
+        let st = state.trim().to_ascii_uppercase();
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| e.state == st && e.is_state_baseline())
+    }
+
+    /// Resolves a **verified** destination tax rate without ever fabricating another city's municipal tax:
     /// 1. Exact 5-digit ZIP + state
-    /// 2. Longest matching ZIP prefix + state
-    /// 3. Case-insensitive city + state
-    /// 4. State-only fallback (first matching state entry)
+    /// 2. Longest matching non-empty ZIP prefix + state (later entries win ties for custom overrides)
+    /// 3. Case-insensitive city + state (non-baseline local rows only)
+    /// 4. State-level baseline row ONLY for uniform statewide-rate states (no local-option districts)
+    ///
+    /// Returns `None` for unlisted cities/ZIPs in local-option states so callers never silently
+    /// charge Omaha's tax to Wahoo, San Jose's tax to San Francisco/LA, or Austin's tax to Houston.
     pub fn lookup(&self, state: &str, city: &str, postal_code: &str) -> Option<&UsTaxRateEntry> {
         let st = state.trim().to_ascii_uppercase();
         let zip5: String = postal_code
@@ -201,31 +584,127 @@ impl UsRateTable {
             .collect();
         let city_norm = city.trim().to_ascii_lowercase();
 
-        // 1 & 2: Longest ZIP prefix match in state
+        // 1 & 2: Longest non-empty ZIP prefix match in state (tie breaks to later entry for overrides).
         if !zip5.is_empty() {
-            if let Some(best) = self
-                .entries
-                .iter()
-                .filter(|e| e.state == st && !e.zip_prefix.is_empty() && zip5.starts_with(&e.zip_prefix))
-                .max_by_key(|e| e.zip_prefix.len())
-            {
-                return Some(best);
+            let mut best: Option<&UsTaxRateEntry> = None;
+            for e in &self.entries {
+                if e.state == st && !e.zip_prefix.is_empty() && zip5.starts_with(&e.zip_prefix) {
+                    let take = match best {
+                        None => true,
+                        Some(prev) => e.zip_prefix.len() >= prev.zip_prefix.len(),
+                    };
+                    if take {
+                        best = Some(e);
+                    }
+                }
+            }
+            if let Some(found) = best {
+                return Some(found);
             }
         }
 
-        // 3: Exact city + state
+        // 3: Exact city + state on non-baseline local rows only.
         if !city_norm.is_empty() {
-            if let Some(e) = self
-                .entries
-                .iter()
-                .find(|e| e.state == st && e.city.to_ascii_lowercase() == city_norm)
-            {
+            if let Some(e) = self.entries.iter().rev().find(|e| {
+                e.state == st
+                    && !e.is_state_baseline()
+                    && e.city.trim().to_ascii_lowercase() == city_norm
+            }) {
                 return Some(e);
             }
         }
 
-        // 4: State fallback
-        self.entries.iter().find(|e| e.state == st)
+        // 4: Uniform statewide-rate baseline ONLY (NEVER fall back to another city's municipal tax!).
+        if is_uniform_statewide_tax_state(&st) {
+            return self.state_baseline(&st);
+        }
+
+        None
+    }
+
+    /// Detailed lookup that also exposes the 50-state+DC state baseline rate with
+    /// `local_rate_verified = false` when a local-option state's city/ZIP is not verified.
+    pub fn lookup_detailed(&self, state: &str, city: &str, postal_code: &str) -> UsRateLookup {
+        let st = state.trim().to_ascii_uppercase();
+        let uniform = is_uniform_statewide_tax_state(&st);
+        let zip5: String = postal_code
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .take(5)
+            .collect();
+        let city_norm = city.trim().to_ascii_lowercase();
+
+        if !zip5.is_empty() {
+            let mut best: Option<&UsTaxRateEntry> = None;
+            for e in &self.entries {
+                if e.state == st && !e.zip_prefix.is_empty() && zip5.starts_with(&e.zip_prefix) {
+                    let take = match best {
+                        None => true,
+                        Some(prev) => e.zip_prefix.len() >= prev.zip_prefix.len(),
+                    };
+                    if take {
+                        best = Some(e);
+                    }
+                }
+            }
+            if let Some(found) = best {
+                let match_kind = if found.zip_prefix.len() == 5 && found.zip_prefix == zip5 {
+                    UsRateMatchKind::ExactZip
+                } else {
+                    UsRateMatchKind::ZipPrefix
+                };
+                return UsRateLookup {
+                    state_baseline_rate: Some(found.state_rate),
+                    entry: Some(found.clone()),
+                    match_kind,
+                    local_rate_verified: true,
+                    uniform_statewide: uniform,
+                };
+            }
+        }
+
+        if !city_norm.is_empty() {
+            if let Some(found) = self.entries.iter().rev().find(|e| {
+                e.state == st
+                    && !e.is_state_baseline()
+                    && e.city.trim().to_ascii_lowercase() == city_norm
+            }) {
+                return UsRateLookup {
+                    state_baseline_rate: Some(found.state_rate),
+                    entry: Some(found.clone()),
+                    match_kind: UsRateMatchKind::City,
+                    local_rate_verified: true,
+                    uniform_statewide: uniform,
+                };
+            }
+        }
+
+        if let Some(baseline) = self.state_baseline(&st) {
+            if uniform {
+                return UsRateLookup {
+                    state_baseline_rate: Some(baseline.state_rate),
+                    entry: Some(baseline.clone()),
+                    match_kind: UsRateMatchKind::UniformStatewide,
+                    local_rate_verified: true,
+                    uniform_statewide: true,
+                };
+            }
+            return UsRateLookup {
+                state_baseline_rate: Some(baseline.state_rate),
+                entry: Some(baseline.clone()),
+                match_kind: UsRateMatchKind::StateBaselineUnverifiedLocal,
+                local_rate_verified: false,
+                uniform_statewide: false,
+            };
+        }
+
+        UsRateLookup {
+            entry: None,
+            match_kind: UsRateMatchKind::NotFound,
+            local_rate_verified: false,
+            uniform_statewide: uniform,
+            state_baseline_rate: None,
+        }
     }
 }
 
@@ -234,6 +713,7 @@ impl UsRateTable {
 pub enum ExemptionKind {
     Resale,
     IndustrialManufacturing,
+    Agricultural,
     DirectPay,
     Government,
     NonProfit,
@@ -378,7 +858,7 @@ impl UsSalesTaxPack {
         }
     }
 
-    /// Creates a pack pre-loaded with the default 6-hub US CSV rate table and the given nexus config.
+    /// Creates a pack pre-loaded with the built-in 50-state+DC & verified metro CSV rate table.
     pub fn with_default_rates(nexus: NexusConfig) -> Self {
         Self::new(nexus, UsRateTable::with_default_hubs())
     }
@@ -458,8 +938,8 @@ impl UsSalesTaxPack {
 
             let rate_entry = self.rates.lookup(&state, &inv.buyer.city, &inv.buyer.postal_code);
             let (county, city) = match rate_entry {
-                Some(r) => (r.county.clone(), r.city.clone()),
-                None => (String::new(), inv.buyer.city.clone()),
+                Some(r) if !r.is_state_baseline() => (r.county.clone(), r.city.clone()),
+                _ => (String::new(), inv.buyer.city.clone()),
             };
 
             let key = (state.clone(), county.clone(), city.clone());
@@ -681,25 +1161,110 @@ impl UsSalesTaxPack {
             }
         }
 
-        // Case 4: Taxable destination sale.
-        let rate_entry = self
+        // Case 4: Resolve destination rate without ever silently falling back to another city.
+        let verified_entry = self
             .rates
-            .lookup(&dest_state, &invoice.buyer.city, &invoice.buyer.postal_code)
-            .ok_or_else(|| {
-                ErpError::NotFound(format!(
+            .lookup(&dest_state, &invoice.buyer.city, &invoice.buyer.postal_code);
+
+        // If local rate is not verified in a local-option state, check whether EVERY line is
+        // statutorily exempt statewide under TaxableCategory (e.g., CA lawn mowing, NE Form 13 ag
+        // inputs, WI manufacturing). If any line IS taxable, refuse to guess a local district rate!
+        let rate_entry = match verified_entry {
+            Some(entry) => entry,
+            None => {
+                let detailed = self.rates.lookup_detailed(
+                    &dest_state,
+                    &invoice.buyer.city,
+                    &invoice.buyer.postal_code,
+                );
+                if let Some(baseline) = detailed.entry.as_ref() {
+                    let all_exempt = invoice.lines.iter().all(|l| {
+                        let cat = detect_line_category(l);
+                        !evaluate_category_taxability(&dest_state, cat, baseline.shipping_taxable)
+                            .taxable
+                    });
+                    if all_exempt {
+                        let mut reasons: Vec<String> = Vec::new();
+                        let mut final_cat = "EXEMPT".to_string();
+                        for line in &mut invoice.lines {
+                            let cat = detect_line_category(line);
+                            let eval = evaluate_category_taxability(
+                                &dest_state,
+                                cat,
+                                baseline.shipping_taxable,
+                            );
+                            final_cat = eval.tax_category_code.clone();
+                            line.tax_category = eval.tax_category_code;
+                            line.tax_rate = Decimal::ZERO;
+                            line.tax_amount = Decimal::ZERO;
+                            if let Some(r) = eval.reason {
+                                if !reasons.contains(&r) {
+                                    reasons.push(r);
+                                }
+                            }
+                        }
+                        invoice.subtotal = subtotal;
+                        invoice.tax_total = Decimal::ZERO;
+                        invoice.withholding_total = Decimal::ZERO;
+                        invoice.grand_total = subtotal;
+                        return Ok(TaxCalculationResult {
+                            jurisdiction: format!("US-{dest_state}"),
+                            breakdown: vec![TaxBreakdownLine {
+                                jurisdiction: format!("US-{dest_state}"),
+                                tax_type: "SALES_TAX".into(),
+                                category: final_cat,
+                                taxable_base: subtotal,
+                                rate: Decimal::ZERO,
+                                amount: Decimal::ZERO,
+                                reverse_charge: false,
+                            }],
+                            total_tax: Decimal::ZERO,
+                            total_withholding: Decimal::ZERO,
+                            exempt_reason: Some(if reasons.is_empty() {
+                                format!("Statutorily exempt category in {dest_state}")
+                            } else {
+                                reasons.join("; ")
+                            }),
+                        });
+                    }
+                    return Err(ErpError::NotFound(format!(
+                        "local US sales tax rate unverified for {}, {} {} ({} state baseline is {}, local/county rates required)",
+                        invoice.buyer.city,
+                        dest_state,
+                        invoice.buyer.postal_code,
+                        dest_state,
+                        baseline.state_rate
+                    )));
+                }
+                return Err(ErpError::NotFound(format!(
                     "no US sales tax rate found for {}, {} {}",
                     invoice.buyer.city, dest_state, invoice.buyer.postal_code
-                ))
-            })?;
+                )));
+            }
+        };
 
         let combined_rate = rate_entry.combined_rate();
         let mut taxable_base = Decimal::ZERO;
-        let mut tax_total = Decimal::ZERO;
+        let mut category_exempt_reasons: Vec<String> = Vec::new();
+        let mut last_exempt_code = "EXEMPT".to_string();
 
         for line in &mut invoice.lines {
-            let is_freight = is_shipping_line(line);
-            if is_freight && !rate_entry.shipping_taxable {
-                line.tax_category = "SHIPPING_EXEMPT".into();
+            let line_cat = detect_line_category(line);
+            let taxability =
+                evaluate_category_taxability(&dest_state, line_cat, rate_entry.shipping_taxable);
+            if !taxability.taxable {
+                last_exempt_code = taxability.tax_category_code.clone();
+                line.tax_category = taxability.tax_category_code;
+                line.tax_rate = Decimal::ZERO;
+                line.tax_amount = Decimal::ZERO;
+                if let Some(reason) = taxability.reason {
+                    if !category_exempt_reasons.contains(&reason) {
+                        category_exempt_reasons.push(reason);
+                    }
+                }
+            } else if combined_rate.is_zero() {
+                last_exempt_code = "ZERO_RATE".to_string();
+                line.tax_category = "ZERO_RATE".into();
                 line.tax_rate = Decimal::ZERO;
                 line.tax_amount = Decimal::ZERO;
             } else {
@@ -707,11 +1272,49 @@ impl UsSalesTaxPack {
                 line.tax_rate = combined_rate;
                 line.tax_amount = round_tax(line.line_total * combined_rate, 2);
                 taxable_base += line.line_total;
-                tax_total += line.tax_amount;
             }
         }
 
+        let jurisdiction_label = if rate_entry.is_state_baseline() {
+            if invoice.buyer.city.trim().is_empty() {
+                format!("US-{}", rate_entry.state)
+            } else {
+                format!("US-{}-{}", rate_entry.state, invoice.buyer.city.trim())
+            }
+        } else {
+            format!("US-{}-{}", rate_entry.state, rate_entry.city)
+        };
+
         taxable_base = round_tax(taxable_base, 2);
+
+        // If every line was statutorily exempt or destination is a 0% sales-tax state (OR/DE/MT/NH/Anchorage AK):
+        if taxable_base.is_zero() || combined_rate.is_zero() {
+            let reason = if !category_exempt_reasons.is_empty() {
+                category_exempt_reasons.join("; ")
+            } else {
+                format!("Zero sales tax jurisdiction ({jurisdiction_label})")
+            };
+            invoice.subtotal = subtotal;
+            invoice.tax_total = Decimal::ZERO;
+            invoice.withholding_total = Decimal::ZERO;
+            invoice.grand_total = subtotal;
+            return Ok(TaxCalculationResult {
+                jurisdiction: jurisdiction_label.clone(),
+                breakdown: vec![TaxBreakdownLine {
+                    jurisdiction: jurisdiction_label,
+                    tax_type: "SALES_TAX".into(),
+                    category: last_exempt_code,
+                    taxable_base: subtotal,
+                    rate: Decimal::ZERO,
+                    amount: Decimal::ZERO,
+                    reverse_charge: false,
+                }],
+                total_tax: Decimal::ZERO,
+                total_withholding: Decimal::ZERO,
+                exempt_reason: Some(reason),
+            });
+        }
+
         let state_amt = round_tax(taxable_base * rate_entry.state_rate, 2);
         let county_amt = round_tax(taxable_base * rate_entry.county_rate, 2);
         let city_amt = round_tax(taxable_base * rate_entry.city_rate, 2);
@@ -719,7 +1322,7 @@ impl UsSalesTaxPack {
 
         // Reconcile component rounding penny differences onto the total so breakdown sums exactly.
         let component_sum = state_amt + county_amt + city_amt + special_amt;
-        tax_total = round_tax(component_sum, 2);
+        let tax_total = round_tax(component_sum, 2);
 
         // Ensure line tax sum matches breakdown sum cleanly on multi-line rounding if needed.
         let line_tax_sum: Decimal = invoice.lines.iter().map(|l| l.tax_amount).sum();
@@ -730,7 +1333,8 @@ impl UsSalesTaxPack {
                 .rev()
                 .find(|l| l.tax_rate > Decimal::ZERO)
             {
-                last_taxable.tax_amount = round_tax(last_taxable.tax_amount + (tax_total - line_tax_sum), 2);
+                last_taxable.tax_amount =
+                    round_tax(last_taxable.tax_amount + (tax_total - line_tax_sum), 2);
             }
         }
 
@@ -786,7 +1390,7 @@ impl UsSalesTaxPack {
         invoice.grand_total = round_tax(subtotal + tax_total, 2);
 
         Ok(TaxCalculationResult {
-            jurisdiction: format!("US-{}-{}", rate_entry.state, rate_entry.city),
+            jurisdiction: jurisdiction_label,
             breakdown,
             total_tax: tax_total,
             total_withholding: Decimal::ZERO,
@@ -893,7 +1497,10 @@ impl CompliancePack for UsSalesTaxPack {
             errors.push(format!("unsupported schema_version '{}'", parsed.schema_version));
         }
         if parsed.currency != Currency::USD {
-            errors.push(format!("US sales tax artifact currency must be USD, got {}", parsed.currency));
+            errors.push(format!(
+                "US sales tax artifact currency must be USD, got {}",
+                parsed.currency
+            ));
         }
         if !is_valid_us_ein(&parsed.seller_ein) {
             errors.push(format!(
@@ -1025,6 +1632,14 @@ fn is_shipping_line(line: &bomcad_erp_core::TaxInvoiceLine) -> bool {
         || part.starts_with("SHIPPING")
 }
 
+fn detect_line_category(line: &bomcad_erp_core::TaxInvoiceLine) -> TaxableCategory {
+    if is_shipping_line(line) {
+        return TaxableCategory::Shipping;
+    }
+    TaxableCategory::from_tax_category_str(&line.tax_category)
+        .unwrap_or(TaxableCategory::TangibleGoods)
+}
+
 /// Validates a US Federal Employer Identification Number (`XX-XXXXXXX`).
 pub fn is_valid_us_ein(ein: &str) -> bool {
     let re = Regex::new(r"^\d{2}-\d{7}$").expect("valid EIN regex");
@@ -1046,5 +1661,237 @@ pub fn normalize_us_state(state: &str) -> ErpResult<String> {
         Err(ErpError::Validation(format!(
             "invalid US state code: '{state}'"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use bomcad_erp_core::{PartId, PartyTaxInfo, TaxInvoiceLine, Unit};
+    use chrono::TimeZone;
+
+    use super::*;
+
+    fn dec(s: &str) -> Decimal {
+        Decimal::from_str(s).expect("valid decimal")
+    }
+
+    fn all_nexus(states: &[&str]) -> NexusConfig {
+        let mut n = NexusConfig::new();
+        for st in states {
+            n.add_nexus(StateNexus {
+                state: (*st).into(),
+                nexus_type: NexusType::Physical,
+                registration_id: format!("REG-{st}-2026"),
+                effective_from: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+                effective_until: None,
+            })
+            .unwrap();
+        }
+        n
+    }
+
+    fn sample_invoice(state: &str, city: &str, zip: &str, tax_category: &str, amount: &str) -> TaxInvoice {
+        TaxInvoice {
+            invoice_id: format!("INV-{state}-{zip}"),
+            company: CompanyCode::from("US01"),
+            series: "INV".into(),
+            folio: "1".into(),
+            kind: InvoiceKind::Standard,
+            issue_datetime: chrono::Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap(),
+            due_date: NaiveDate::from_ymd_opt(2026, 7, 15).unwrap(),
+            currency: Currency::USD,
+            fx_rate_to_functional: Decimal::ONE,
+            seller: PartyTaxInfo {
+                legal_name: "Test Seller LLC".into(),
+                tax_id: "47-1234567".into(),
+                country_iso2: "US".into(),
+                postal_code: "68102".into(),
+                state: "NE".into(),
+                city: "Omaha".into(),
+                street: "100 Main St".into(),
+                tax_regime: None,
+                email: None,
+                electronic_address: None,
+                electronic_scheme: None,
+                exemption_certificate: None,
+            },
+            buyer: PartyTaxInfo {
+                legal_name: "Test Buyer".into(),
+                tax_id: "81-1111111".into(),
+                country_iso2: "US".into(),
+                postal_code: zip.into(),
+                state: state.into(),
+                city: city.into(),
+                street: "200 Oak St".into(),
+                tax_regime: None,
+                email: None,
+                electronic_address: None,
+                electronic_scheme: None,
+                exemption_certificate: None,
+            },
+            payment_terms: "Net 30".into(),
+            payment_method: "ACH".into(),
+            payment_form: "WIRE".into(),
+            buyer_reference: None,
+            export_code: None,
+            lines: vec![TaxInvoiceLine {
+                line_no: 1,
+                part_id: PartId::from("SKU-01"),
+                description: "Line item".into(),
+                quantity: Decimal::ONE,
+                unit: Unit::Ea,
+                unit_price: dec(amount),
+                line_total: Decimal::ZERO,
+                commodity_code: None,
+                tax_category: tax_category.into(),
+                tax_rate: Decimal::ZERO,
+                tax_amount: Decimal::ZERO,
+                withholding_rate: Decimal::ZERO,
+                withholding_amount: Decimal::ZERO,
+            }],
+            subtotal: Decimal::ZERO,
+            tax_total: Decimal::ZERO,
+            withholding_total: Decimal::ZERO,
+            grand_total: Decimal::ZERO,
+            reference_po: None,
+            reference_so: None,
+            wbs_id: None,
+            partner_company: None,
+        }
+    }
+
+    #[test]
+    fn covers_all_50_states_plus_dc_baselines() {
+        let table = UsRateTable::with_default_hubs();
+        let all_51 = [
+            "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DC", "DE", "FL", "GA", "HI", "ID", "IL",
+            "IN", "IA", "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE",
+            "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD",
+            "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY",
+        ];
+        for st in all_51 {
+            assert!(
+                table.state_baseline(st).is_some(),
+                "missing baseline row for {st}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_silent_wrong_city_fallback_and_verified_major_cities() {
+        let table = UsRateTable::with_default_hubs();
+
+        // Wahoo NE (68066) = 5.5%, NOT Omaha 7.0%
+        let wahoo = table.lookup("NE", "Wahoo", "68066").unwrap();
+        assert_eq!(wahoo.city, "Wahoo");
+        assert_eq!(wahoo.combined_rate(), dec("0.0550"));
+        assert_eq!(wahoo.city_rate, Decimal::ZERO);
+
+        // Omaha NE (68106) = 7.0%
+        let omaha = table.lookup("NE", "Omaha", "68106").unwrap();
+        assert_eq!(omaha.city, "Omaha");
+        assert_eq!(omaha.combined_rate(), dec("0.0700"));
+
+        // Unlisted NE town (Fremont 68025) MUST NOT silently charge Omaha 7.0%!
+        assert!(table.lookup("NE", "Fremont", "68025").is_none());
+        let fremont = table.lookup_detailed("NE", "Fremont", "68025");
+        assert!(!fremont.local_rate_verified);
+        assert_eq!(fremont.match_kind, UsRateMatchKind::StateBaselineUnverifiedLocal);
+        assert_eq!(fremont.state_baseline_rate, Some(dec("0.0550")));
+
+        // San Francisco CA (94107) = 8.625%, Los Angeles CA (90001) = 9.5%, San Jose CA (95113) = 9.375%
+        assert_eq!(table.lookup("CA", "San Francisco", "94107").unwrap().combined_rate(), dec("0.08625"));
+        assert_eq!(table.lookup("CA", "Los Angeles", "90001").unwrap().combined_rate(), dec("0.0950"));
+        assert_eq!(table.lookup("CA", "San Jose", "95113").unwrap().combined_rate(), dec("0.09375"));
+
+        // Unlisted CA town (Fresno 93721) MUST NOT silently charge San Jose 9.375%!
+        assert!(table.lookup("CA", "Fresno", "93721").is_none());
+        let fresno = table.lookup_detailed("CA", "Fresno", "93721");
+        assert!(!fresno.local_rate_verified);
+        assert_eq!(fresno.state_baseline_rate, Some(dec("0.0725")));
+
+        // Houston TX (77001) = 8.25% Houston / Harris County (NOT Austin!)
+        let houston = table.lookup("TX", "Houston", "77001").unwrap();
+        assert_eq!(houston.city, "Houston");
+        assert_eq!(houston.county, "Harris");
+        assert_eq!(houston.combined_rate(), dec("0.0825"));
+
+        // Columbus / Franklin County OH (432 & 430) = 7.5%
+        assert_eq!(table.lookup("OH", "Columbus", "43215").unwrap().combined_rate(), dec("0.0750"));
+        assert_eq!(table.lookup("OH", "Dublin", "43017").unwrap().combined_rate(), dec("0.0750"));
+
+        // Milwaukee WI (532) = 7.9%
+        assert_eq!(table.lookup("WI", "Milwaukee", "53202").unwrap().combined_rate(), dec("0.0790"));
+
+        // Zero-sales-tax states (OR, DE, MT, NH) & uniform states work even for unlisted towns
+        assert_eq!(table.lookup("OR", "Portland", "97201").unwrap().combined_rate(), Decimal::ZERO);
+        assert_eq!(table.lookup("OR", "Bend", "97701").unwrap().combined_rate(), Decimal::ZERO);
+        assert_eq!(table.lookup("DE", "Wilmington", "19801").unwrap().combined_rate(), Decimal::ZERO);
+        assert_eq!(table.lookup("MT", "Bozeman", "59715").unwrap().combined_rate(), Decimal::ZERO);
+        assert_eq!(table.lookup("NH", "Concord", "03301").unwrap().combined_rate(), Decimal::ZERO);
+
+        // Local-option state WY (Cheyenne 82001) MUST return None on lookup (unverified local rate)
+        assert!(table.lookup("WY", "Cheyenne", "82001").is_none());
+        let wy = table.lookup_detailed("WY", "Cheyenne", "82001");
+        assert!(!wy.local_rate_verified);
+        assert_eq!(wy.state_baseline_rate, Some(dec("0.0400")));
+    }
+
+    #[test]
+    fn service_vs_product_taxability_rules() {
+        let pack = UsSalesTaxPack::with_default_rates(all_nexus(&["CA", "OH", "TX", "NE", "WI", "OR"]));
+
+        // 1. CA lawn mowing labor = EXEMPT (0%)
+        let mut ca_lawn = sample_invoice("CA", "San Francisco", "94107", "LAWN_CARE_MAINTENANCE", "500.00");
+        let ca_res = pack.calculate_tax(&mut ca_lawn).unwrap();
+        assert_eq!(ca_res.total_tax, Decimal::ZERO);
+        assert_eq!(ca_lawn.tax_total, Decimal::ZERO);
+        assert!(ca_res.exempt_reason.is_some());
+        let ca_art = pack.generate_einvoice(&ca_lawn).unwrap();
+        assert!(ca_art.validation.unwrap().valid);
+
+        // 2. OH Columbus lawn care = TAXABLE (7.5%)
+        let mut oh_lawn = sample_invoice("OH", "Columbus", "43215", "LAWN_CARE_MAINTENANCE", "500.00");
+        let oh_res = pack.calculate_tax(&mut oh_lawn).unwrap();
+        assert_eq!(oh_res.total_tax, dec("37.50"));
+
+        // 3. TX Houston landscaping install = TAXABLE (8.25%, Houston NOT Austin)
+        let mut tx_land = sample_invoice("TX", "Houston", "77001", "LANDSCAPING_INSTALL", "1000.00");
+        let tx_res = pack.calculate_tax(&mut tx_land).unwrap();
+        assert_eq!(tx_res.jurisdiction, "US-TX-Houston");
+        assert_eq!(tx_res.total_tax, dec("82.50"));
+
+        // 4. NE Wahoo agricultural input = EXEMPT (0%)
+        let mut ne_ag = sample_invoice("NE", "Wahoo", "68066", "AGRICULTURAL_INPUT", "12000.00");
+        let ne_ag_res = pack.calculate_tax(&mut ne_ag).unwrap();
+        assert_eq!(ne_ag_res.total_tax, Decimal::ZERO);
+        assert_eq!(ne_ag.lines[0].tax_category, "AG_EXEMPT");
+
+        // 5. NE Wahoo tangible retail goods = 5.5% (NOT Omaha 7.0%)
+        let mut ne_goods = sample_invoice("NE", "Wahoo", "68066", "TANGIBLE_GOODS", "1000.00");
+        let ne_goods_res = pack.calculate_tax(&mut ne_goods).unwrap();
+        assert_eq!(ne_goods_res.jurisdiction, "US-NE-Wahoo");
+        assert_eq!(ne_goods_res.total_tax, dec("55.00"));
+
+        // 6. WI Milwaukee CNC machining / manufacturing = EXEMPT (0%)
+        let mut wi_mfg = sample_invoice("WI", "Milwaukee", "53202", "CNC_MACHINING_MANUFACTURING", "4500.00");
+        let wi_mfg_res = pack.calculate_tax(&mut wi_mfg).unwrap();
+        assert_eq!(wi_mfg_res.total_tax, Decimal::ZERO);
+        assert_eq!(wi_mfg.lines[0].tax_category, "MFG_EXEMPT");
+
+        // 7. WI Milwaukee retail tangible goods = 7.9%
+        let mut wi_retail = sample_invoice("WI", "Milwaukee", "53202", "TANGIBLE_GOODS", "1000.00");
+        let wi_retail_res = pack.calculate_tax(&mut wi_retail).unwrap();
+        assert_eq!(wi_retail_res.total_tax, dec("79.00"));
+
+        // 8. OR Portland zero sales tax artifact validates with zero warnings
+        let mut or_sale = sample_invoice("OR", "Portland", "97201", "TANGIBLE_GOODS", "1000.00");
+        let or_art = pack.generate_einvoice(&or_sale).unwrap();
+        let or_val = or_art.validation.unwrap();
+        assert!(or_val.valid);
+        assert!(or_val.warnings.is_empty());
+        let _ = pack.calculate_tax(&mut or_sale).unwrap();
     }
 }

@@ -2523,7 +2523,9 @@ pub fn export_to_sap_s4_csv(
                 StockBucket::Unrestricted => e.0 = e.0.saturating_add(conv_qty),
                 StockBucket::Quarantine => e.1 = e.1.saturating_add(conv_qty),
                 StockBucket::Blocked => e.2 = e.2.saturating_add(conv_qty),
-                StockBucket::InTransit | StockBucket::ProjectQStock(_) => {}
+                StockBucket::InTransit
+                | StockBucket::ProjectQStock(_)
+                | StockBucket::AtSubcontractor { .. } => {}
             }
         }
     }

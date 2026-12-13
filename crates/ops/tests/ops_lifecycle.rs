@@ -3,9 +3,11 @@ use bomcad_erp_core::{
     InMemoryEventStore, PartId, PlantId, Qty, Revision, Role, StorageLocation, Unit, WbsId,
 };
 use bomcad_ops::{
-    CompleteOrderInput, ComponentReservation, CreateWorkOrderInput, OperationConfirmationInput,
-    OpsEngine, Routing, RoutingId, RoutingOperation, WorkCenter, WorkCenterId, WorkCenterKind,
-    WorkOrderId, WorkOrderStatus,
+    compute_job_costing_sheet, CompleteOrderInput, ComponentReservation, CreateWorkOrderInput,
+    KitIssueLine, OperationConfirmationInput, OpsEngine, OutsideProcessReceiptInput,
+    OutsideProcessSendInput, RemnantReturnInput, ReplacementMaterialInput, Routing, RoutingId,
+    RoutingOperation, ScrapAndRemakeInput, SubcontractOperation, WorkCenter, WorkCenterId,
+    WorkCenterKind, WorkOrderId, WorkOrderStatus,
 };
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -1580,4 +1582,554 @@ fn rt5_p10_p1_01_ops_rejects_mismatched_work_center_currency_on_create_and_confi
             actual: Currency::EUR
         }
     ));
+}
+
+#[test]
+fn subcontract_operation_min_lot_charge_and_standard_cost_rollup() {
+    let mut engine = setup_engine();
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("owen");
+    let cal = BusinessCalendar::for_country("US", 2026);
+
+    engine
+        .register_work_center(
+            WorkCenter::new(
+                "WC-CNC-02",
+                "US-01",
+                "Haas VF-2 3-Axis Mill",
+                WorkCenterKind::Cnc,
+                480,
+                Decimal::from(60),
+                Decimal::from(45),
+                cal.clone(),
+            )
+            .with_currency(Currency::USD),
+        )
+        .unwrap();
+
+    engine
+        .register_work_center(
+            WorkCenter::new(
+                "WC-OUTSIDE-ANODIZE",
+                "US-01",
+                "Outside Anodize Vendor",
+                WorkCenterKind::Assembly,
+                480,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                cal,
+            )
+            .with_currency(Currency::USD),
+        )
+        .unwrap();
+
+    let rtg = Routing {
+        id: RoutingId::new("RTG-BRACKET-ANOD"),
+        part_id: PartId::new("CNC-BRACKET-01"),
+        revision: Revision::new("A"),
+        plant: PlantId::new("US-01"),
+        operations: vec![
+            RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-CNC-02"),
+                description: "3-Axis Mill".into(),
+                setup_minutes: Decimal::from(60),
+                run_minutes_per_unit: Decimal::from(12),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+            RoutingOperation {
+                seq: 20,
+                work_center_id: WorkCenterId::new("WC-OUTSIDE-ANODIZE"),
+                description: "Type III Hard Anodize (MIL-A-8625)".into(),
+                setup_minutes: Decimal::ZERO,
+                run_minutes_per_unit: Decimal::ZERO,
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+        ],
+    };
+    engine.register_routing(rtg).unwrap();
+
+    let sub = SubcontractOperation::outside_process(
+        "VEND-ANODIZE-01",
+        Decimal::from(125), // $125 min lot charge
+        Decimal::from(8),   // $8/unit above min lot
+    )
+    .with_process_spec("MIL-A-8625 Type III Class 2 Black")
+    .with_lead_time_days(5);
+
+    engine
+        .register_subcontract_operation(&RoutingId::new("RTG-BRACKET-ANOD"), 20, sub.clone())
+        .unwrap();
+
+    // 10 parts: 10 * $8 = $80 < $125 min lot -> $125.00 lot total ($12.50/unit)
+    assert_eq!(
+        engine
+            .planned_subcontract_cost(&RoutingId::new("RTG-BRACKET-ANOD"), Decimal::from(10), Currency::USD)
+            .unwrap(),
+        Decimal::new(12500, 2)
+    );
+    assert_eq!(
+        engine
+            .subcontract_cost_per_unit(&RoutingId::new("RTG-BRACKET-ANOD"), 20, Decimal::from(10), Currency::USD)
+            .unwrap(),
+        Decimal::new(125000, 4)
+    );
+
+    // 25 parts: 25 * $8 = $200 > $125 min lot -> $200.00 lot total ($8.00/unit)
+    assert_eq!(
+        engine
+            .planned_subcontract_cost(&RoutingId::new("RTG-BRACKET-ANOD"), Decimal::from(25), Currency::USD)
+            .unwrap(),
+        Decimal::new(20000, 2)
+    );
+    assert_eq!(
+        engine
+            .subcontract_cost_per_unit(&RoutingId::new("RTG-BRACKET-ANOD"), 20, Decimal::from(25), Currency::USD)
+            .unwrap(),
+        Decimal::new(80000, 4)
+    );
+
+    // Standard unit cost rollup on WO automatically incorporates subcontract min-lot charge!
+    // WC-CNC-02: labor=$60/hr, machine=$45/hr -> 60 + 10*12 = 180 min = 3 hrs -> labor=$180, machine=$135.
+    // Material: 10 * $10 = $100. Outside anodize: $125. Total = $540 / 10 = $54.00/unit.
+    let wo_out = engine
+        .create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: WorkOrderId::new("WO-SUB-01"),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("CNC-BRACKET-01"),
+                revision: Revision::new("A"),
+                planned_qty: Qty::each(10),
+                routing_id: RoutingId::new("RTG-BRACKET-ANOD"),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: None,
+                planned_start: d(2026, 6, 1),
+                planned_due: d(2026, 6, 10),
+                git_commit: None,
+                reservations: vec![ComponentReservation {
+                    part_id: PartId::new("BAR-6061"),
+                    required_qty: Qty::each(10),
+                    issued_qty: Decimal::ZERO,
+                    unit_standard_cost: Decimal::from(10),
+                    storage_location: StorageLocation::new("RAW"),
+                    backflush: false,
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(wo_out.order.standard_unit_cost, Decimal::new(5400, 2));
+}
+
+#[test]
+fn cnc_scrap_at_op2_remake_bar_stock_outside_process_remnant_and_job_costing_sheet() {
+    let cal = BusinessCalendar::for_country("US", 2026);
+    let mut engine = OpsEngine::new("writer-cnc-job");
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("owen");
+
+    engine
+        .register_work_center(
+            WorkCenter::new(
+                "WC-CNC-MILL",
+                "US-01",
+                "Haas VF-2SS",
+                WorkCenterKind::Cnc,
+                480,
+                Decimal::from(60), // $60/hr direct labor
+                Decimal::from(40), // $40/hr machine overhead
+                cal.clone(),
+            )
+            .with_currency(Currency::USD)
+            .with_cost_center("CC-CNC"),
+        )
+        .unwrap();
+    engine
+        .register_work_center(
+            WorkCenter::new(
+                "WC-OUTSIDE",
+                "US-01",
+                "Outside Anodizing",
+                WorkCenterKind::Assembly,
+                480,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                cal,
+            )
+            .with_currency(Currency::USD),
+        )
+        .unwrap();
+
+    let rtg = Routing {
+        id: RoutingId::new("RTG-MANIFOLD-10"),
+        part_id: PartId::new("MANIFOLD-6061"),
+        revision: Revision::new("B"),
+        plant: PlantId::new("US-01"),
+        operations: vec![
+            RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-CNC-MILL"),
+                description: "Op 1: Saw & Rough Mill".into(),
+                setup_minutes: Decimal::from(30),
+                run_minutes_per_unit: Decimal::from(6),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+            RoutingOperation {
+                seq: 20,
+                work_center_id: WorkCenterId::new("WC-CNC-MILL"),
+                description: "Op 2: Finish Bore & Tap".into(),
+                setup_minutes: Decimal::from(30),
+                run_minutes_per_unit: Decimal::from(9),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+            RoutingOperation {
+                seq: 30,
+                work_center_id: WorkCenterId::new("WC-OUTSIDE"),
+                description: "Op 3: Hard Anodize".into(),
+                setup_minutes: Decimal::ZERO,
+                run_minutes_per_unit: Decimal::ZERO,
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+        ],
+    };
+    engine.register_routing(rtg).unwrap();
+    engine
+        .register_subcontract_operation(
+            &RoutingId::new("RTG-MANIFOLD-10"),
+            30,
+            SubcontractOperation::outside_process("VEND-ANOD", Decimal::from(125), Decimal::from(10)),
+        )
+        .unwrap();
+
+    let wo_id = WorkOrderId::new("WO-CNC-100");
+    let bar_part = PartId::new("BAR-6061-2X2");
+    // 10 parts * 2.375 in = 23.750 in @ $4.00/in = $95.00 + 4.000 in extra remnant drop issued ($16.00)
+    // Reserve 23.75 in initially; issue 27.75 in then return 4.00 in remnant!
+    let created = engine
+        .create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: wo_id.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("MANIFOLD-6061"),
+                revision: Revision::new("B"),
+                planned_qty: Qty::each(10),
+                routing_id: RoutingId::new("RTG-MANIFOLD-10"),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::new(6000, 2)), // $60.00 quoted std cost ($600 total)
+                planned_start: d(2026, 7, 1),
+                planned_due: d(2026, 7, 10),
+                git_commit: None,
+                reservations: vec![ComponentReservation {
+                    part_id: bar_part.clone(),
+                    required_qty: Qty::new(Decimal::new(23750, 3), Unit::In),
+                    issued_qty: Decimal::ZERO,
+                    unit_standard_cost: Decimal::from(4), // $4.00/in
+                    storage_location: StorageLocation::new("RAW"),
+                    backflush: false,
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(created.order.planned_qty.value, Decimal::from(10));
+
+    // Link customer quote: $1,200.00 quoted revenue vs $600.00 quoted cost (50.00% quoted GM)
+    engine
+        .link_quoted_revenue(
+            &store,
+            &admin,
+            &wo_id,
+            Decimal::from(1200),
+            Some(Decimal::from(600)),
+            Some("Q-2026-088".into()),
+        )
+        .unwrap();
+
+    engine.release_work_order(&store, &admin, &wo_id, d(2026, 7, 1)).unwrap();
+
+    // Kit 27.750 in of 6061 bar stock ($111.00) and return 4.000 in usable drop remnant ($16.00) -> net $95.00!
+    engine
+        .issue_kit(
+            &store,
+            &admin,
+            &wo_id,
+            d(2026, 7, 1),
+            Some(vec![KitIssueLine {
+                part_id: bar_part.clone(),
+                qty: Decimal::new(27750, 3),
+                actual_unit_cost: None,
+            }]),
+        )
+        .unwrap();
+    let rem_out = engine
+        .record_remnant_return(
+            &store,
+            &admin,
+            &wo_id,
+            RemnantReturnInput {
+                part_id: bar_part.clone(),
+                remnant_lot_id: Some("REM-6061-04".into()),
+                returned_qty: Qty::new(Decimal::from(4), Unit::In),
+                unit_cost: None,
+                return_date: d(2026, 7, 1),
+                note: Some("4-inch saw drop returned to rack".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(rem_out.order.wip_material_cost, Decimal::new(9500, 2)); // $95.00 net
+    assert_eq!(rem_out.journal_entries.len(), 1);
+    rem_out.journal_entries[0].validate_balanced().unwrap();
+
+    // Op 1 (seq 10): 30 min setup + 30 min run = 60 min labor ($60) + 60 min machine ($40) = $100 for 10 parts ($10/part)
+    engine
+        .confirm_operation(
+            &store,
+            &admin,
+            &wo_id,
+            OperationConfirmationInput {
+                seq: 10,
+                actual_setup_minutes: Decimal::from(30),
+                actual_run_minutes: Decimal::from(30),
+                actual_labor_minutes: Decimal::from(60),
+                actual_machine_minutes: Decimal::from(60),
+                good_qty: Decimal::from(10),
+                scrap_qty: Decimal::ZERO,
+                scrap_reason: None,
+                confirmed_at: d(2026, 7, 2),
+            },
+        )
+        .unwrap();
+
+    // Op 2 (seq 20): 30 min setup + 60 min run = 90 min labor ($90) + 90 min machine ($60) = $150 for 10 parts ($15/part)
+    engine
+        .confirm_operation(
+            &store,
+            &admin,
+            &wo_id,
+            OperationConfirmationInput {
+                seq: 20,
+                actual_setup_minutes: Decimal::from(30),
+                actual_run_minutes: Decimal::from(60),
+                actual_labor_minutes: Decimal::from(90),
+                actual_machine_minutes: Decimal::from(90),
+                good_qty: Decimal::from(9),
+                scrap_qty: Decimal::ZERO,
+                scrap_reason: None,
+                confirmed_at: d(2026, 7, 3),
+            },
+        )
+        .unwrap();
+
+    // SCRAP 1 of 10 parts at Op 2 with automatic remake!
+    // Accrued WIP through Op 2 per part = $9.50 material + $10.00 Op 1 + $15.00 Op 2 = $34.50!
+    // Explicit replacement requirement: +2.375 in of BAR-6061-2X2!
+    let scrap_remake = engine
+        .record_scrap_and_remake(
+            &store,
+            &admin,
+            &wo_id,
+            ScrapAndRemakeInput {
+                seq: 20,
+                scrap_qty: Decimal::ONE,
+                reason: "Tap broke in M6 blind hole at Op 2".into(),
+                scrap_date: d(2026, 7, 3),
+                replacement_materials: vec![ReplacementMaterialInput {
+                    part_id: bar_part.clone(),
+                    qty: Qty::new(Decimal::new(2375, 3), Unit::In), // +2.375 in
+                    unit_standard_cost: None,
+                    storage_location: None,
+                }],
+                accrued_unit_wip_cost_override: None,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(scrap_remake.events[0].event_type, "wo.scrapped_with_remake");
+    assert_eq!(scrap_remake.record.material_wip_written_off, Decimal::new(950, 2)); // $9.50
+    assert_eq!(scrap_remake.record.conversion_wip_written_off, Decimal::new(2500, 2)); // $25.00
+    assert_eq!(scrap_remake.record.accrued_wip_written_off, Decimal::new(3450, 2)); // $34.50
+    assert_eq!(scrap_remake.summary.qty_remake, Decimal::ONE);
+    assert_eq!(scrap_remake.summary.target_good_qty, Decimal::from(10));
+    assert_eq!(scrap_remake.summary.gross_qty_to_start, Decimal::from(11));
+    assert_eq!(scrap_remake.summary.remaining_good_qty_to_deliver, Decimal::from(10));
+    assert_eq!(scrap_remake.record.replacement_requirements.len(), 1);
+    assert_eq!(
+        scrap_remake.record.replacement_requirements[0].additional_qty,
+        Qty::new(Decimal::new(2375, 3), Unit::In)
+    );
+    // Verify balanced DR 5120 Scrap Variance / CR 1310 WIP journal entry!
+    let scrap_je = &scrap_remake.journal_entries[0];
+    scrap_je.validate_balanced().unwrap();
+    assert!(scrap_je
+        .lines
+        .iter()
+        .any(|l| l.account.as_str() == accounts::SCRAP_CYCLE_VARIANCE && l.debit == Decimal::new(3450, 2)));
+    assert!(scrap_je
+        .lines
+        .iter()
+        .any(|l| l.account.as_str() == accounts::INVENTORY_WIP && l.credit == Decimal::new(3450, 2)));
+
+    // Kit the +2.375 in replacement bar stock ($9.50) and machine the 1 remake part (30 min run -> $30 labor + $20 machine)!
+    engine
+        .issue_kit(
+            &store,
+            &admin,
+            &wo_id,
+            d(2026, 7, 4),
+            Some(vec![KitIssueLine {
+                part_id: bar_part.clone(),
+                qty: Decimal::new(2375, 3),
+                actual_unit_cost: None,
+            }]),
+        )
+        .unwrap();
+    engine
+        .confirm_operation(
+            &store,
+            &admin,
+            &wo_id,
+            OperationConfirmationInput {
+                seq: 20,
+                actual_setup_minutes: Decimal::ZERO,
+                actual_run_minutes: Decimal::from(30),
+                actual_labor_minutes: Decimal::from(30),
+                actual_machine_minutes: Decimal::from(30),
+                good_qty: Decimal::ONE,
+                scrap_qty: Decimal::ZERO,
+                scrap_reason: None,
+                confirmed_at: d(2026, 7, 4),
+            },
+        )
+        .unwrap();
+
+    // Send all 10 good machined parts to Outside Processing (Op 30 Anodize): DR 1315 / CR 1310
+    let send_out = engine
+        .send_to_outside_process(
+            &store,
+            &admin,
+            OutsideProcessSendInput {
+                work_order_id: wo_id.clone(),
+                seq: 30,
+                vendor_id: "VEND-ANOD".into(),
+                qty: Decimal::from(10),
+                transferred_wip_value: Decimal::new(30000, 2),
+                sent_date: d(2026, 7, 5),
+                po_ref: Some("PO-ANOD-44".into()),
+                process_spec: Some("MIL-A-8625 Type III".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(engine.wip_at_subcontractor_balance(&wo_id), Decimal::new(30000, 2));
+    assert!(send_out.journal_entries[0]
+        .lines
+        .iter()
+        .any(|l| l.account.as_str() == accounts::INVENTORY_AT_SUBCONTRACTOR && l.debit == Decimal::new(30000, 2)));
+
+    // Receive all 10 anodized parts back: DR 1310 / CR 1315 ($300) + DR 5020 / CR 2110 ($125 min lot charge)
+    let recv_out = engine
+        .receive_from_outside_process(
+            &store,
+            &admin,
+            OutsideProcessReceiptInput {
+                work_order_id: wo_id.clone(),
+                seq: 30,
+                vendor_id: "VEND-ANOD".into(),
+                qty_received: Decimal::from(10),
+                outside_service_cost: Decimal::new(12500, 2),
+                release_wip_at_subcontractor: None,
+                received_date: d(2026, 7, 8),
+                cert_ref: Some("CERT-ANOD-991".into()),
+                vendor_invoice_ref: Some("INV-ANOD-772".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(engine.wip_at_subcontractor_balance(&wo_id), Decimal::ZERO);
+    assert!(recv_out.journal_entries[0]
+        .lines
+        .iter()
+        .any(|l| l.account.as_str() == accounts::SUBCONTRACT_COGS && l.debit == Decimal::new(12500, 2)));
+
+    // Complete the job with all 10 good customer-deliverable parts and close it!
+    let completed = engine
+        .complete_order(
+            &store,
+            &admin,
+            &wo_id,
+            CompleteOrderInput {
+                good_qty: Decimal::from(10),
+                completion_date: d(2026, 7, 9),
+                backflush_remaining: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(completed.order.completed_qty, Decimal::from(10));
+    assert_eq!(completed.order.current_wip_balance(), Decimal::ZERO);
+    engine.close_order(&store, &admin, &wo_id, d(2026, 7, 9)).unwrap();
+
+    // Compute full Quoted-vs-Actual Job Costing Sheet from live EventStore!
+    let wo_final = engine.work_order(&wo_id).unwrap();
+    let sheet = compute_job_costing_sheet(wo_final, &store).unwrap();
+
+    // Material: gross $111.00 + $9.50 = $120.50; remnant credit $16.00; net actual material = $104.50
+    assert_eq!(sheet.gross_material_cost, Decimal::new(12050, 2));
+    assert_eq!(sheet.remnant_credit_cost, Decimal::new(1600, 2));
+    assert_eq!(sheet.actual_material_cost, Decimal::new(10450, 2));
+    assert_eq!(sheet.material_lines.len(), 1);
+
+    // Labor: Op 1 ($30 setup + $30 run = $60), Op 2 ($30 setup + $60 run = $90), Remake ($0 setup + $30 run = $30)
+    // Total setup = 60 min ($60.00), run = 120 min ($120.00), total labor = 180 min ($180.00)
+    // Machine overhead: 180 min @ $40/hr = $120.00
+    assert_eq!(sheet.actual_setup_minutes, Decimal::from(60));
+    assert_eq!(sheet.actual_run_minutes, Decimal::from(120));
+    assert_eq!(sheet.actual_setup_labor_cost, Decimal::new(6000, 2));
+    assert_eq!(sheet.actual_run_labor_cost, Decimal::new(12000, 2));
+    assert_eq!(sheet.actual_total_labor_cost, Decimal::new(18000, 2));
+    assert_eq!(sheet.actual_machine_overhead_cost, Decimal::new(12000, 2));
+
+    // Outside processing = $125.00; Scrap (5120) = $34.50; qty_remake = 1
+    assert_eq!(sheet.outside_processing_cost, Decimal::new(12500, 2));
+    assert_eq!(sheet.wip_at_subcontractor_balance, Decimal::ZERO);
+    assert_eq!(sheet.scrap_cost, Decimal::new(3450, 2));
+    assert_eq!(sheet.qty_remake, Decimal::ONE);
+
+    // Total actual cost = $104.50 + $180.00 + $120.00 + $125.00 = $529.50 -> $52.95/unit for 10 good parts!
+    assert_eq!(sheet.actual_total_cost, Decimal::new(52950, 2));
+    assert_eq!(sheet.actual_unit_cost, Decimal::new(5295, 2));
+
+    // Quoted GM: ($1200 - $600) / $1200 = 50.00%
+    assert_eq!(sheet.quoted_gross_margin_pct, Some(Decimal::new(5000, 2)));
+    // Actual GM: ($1200 - $529.50) / $1200 = $670.50 / $1200 = 55.88%
+    assert_eq!(sheet.actual_gross_margin, Decimal::new(67050, 2));
+    assert_eq!(sheet.actual_gross_margin_pct, Some(Decimal::new(5588, 2)));
+    // Effective Shop Rate: ($1200 - $104.50 - $125.00) / 3.00 hrs = $970.50 / 3 = $323.50/hr!
+    assert_eq!(sheet.total_shop_hours, Decimal::from(3));
+    assert_eq!(sheet.effective_shop_rate_per_hr, Some(Decimal::new(32350, 2)));
+
+    // Cold-start replay parity!
+    let mut replayed = OpsEngine::new("replay");
+    replayed.replay_orders_from_store(&store, Some(&CompanyCode::new("US01"))).unwrap();
+    assert_eq!(replayed.work_order(&wo_id), Some(wo_final));
+    assert_eq!(replayed.qty_remake(&wo_id), Decimal::ONE);
+    assert_eq!(replayed.scrap_remake_records(&wo_id).len(), 1);
+    assert_eq!(replayed.remnant_returns(&wo_id).len(), 1);
+    assert_eq!(replayed.outside_process_records(&wo_id).len(), 2);
+    assert_eq!(
+        replayed.compute_job_costing_sheet(&wo_id, &store).unwrap(),
+        sheet
+    );
 }

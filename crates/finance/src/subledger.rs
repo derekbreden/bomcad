@@ -6,9 +6,9 @@ use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
-    accounts, AccountCode, Actor, Authorizer, CompanyCode, Currency, ErpError, ErpResult,
-    EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod, InvoiceKind, JournalEntry,
-    JournalLine, PartId, Permission, TaxInvoice, VendorId,
+    accounts, AccountCode, Actor, Authorizer, CompanyCode, Currency, DimensionTags, ErpError,
+    ErpResult, EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod, InvoiceKind,
+    JournalEntry, JournalLine, LotId, PartId, Permission, TaxInvoice, VendorId,
 };
 
 use crate::gl::{date_to_utc, FinanceEngine, PostedJournal};
@@ -44,6 +44,40 @@ impl AgingBucket {
             Self::Days90Plus
         }
     }
+}
+
+/// Explicit GL distribution line for multi-line AP bills (expenses, assets, GR/IR, PPV,
+/// rebates) and multi-line AR invoices (per-line revenue accounts, grain settlement deductions,
+/// and per-line [`DimensionTags`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubledgerDistributionLine {
+    pub account: AccountCode,
+    /// `true` = debit on a standard document (`false` = credit); flipped automatically on Credit Notes.
+    pub is_debit: bool,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount: Decimal,
+    pub memo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<DimensionTags>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<PartId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_id: Option<LotId>,
+}
+
+/// Request to refund an unapplied AR credit note directly in cash (`Dr 1200 / Cr cash_account`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArCreditRefundRequest {
+    pub refund_id: String,
+    pub company: CompanyCode,
+    pub credit_note_id: String,
+    pub refund_date: NaiveDate,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount: Decimal,
+    pub currency: Currency,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cash_account: Option<AccountCode>,
+    pub reference: String,
 }
 
 /// Request to post a vendor payment settling all or part of an open AP invoice.
@@ -714,6 +748,198 @@ impl FinanceEngine {
         Ok(posting)
     }
 
+    /// Stages a multi-line AP vendor bill (or vendor credit note) with explicit per-line accounts,
+    /// debit/credit sides (supporting negative rebate/deduction lines), and optional [`DimensionTags`],
+    /// booking ONE AP subledger obligation under `invoice.invoice_id`.
+    pub fn prepare_ap_invoice_with_lines(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        invoice: &TaxInvoice,
+        functional_currency: Currency,
+        distribution_lines: Vec<SubledgerDistributionLine>,
+    ) -> ErpResult<(SubledgerInvoicePosting, Vec<EventEnvelope>)> {
+        Authorizer::check(actor, Permission::PostInvoice, &invoice.company, None)?;
+        validate_invoice(invoice, functional_currency)?;
+        if distribution_lines.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "AP invoice '{}' requires at least one distribution line",
+                invoice.invoice_id
+            )));
+        }
+
+        let is_ic =
+            invoice.kind == InvoiceKind::Intercompany || invoice.partner_company.is_some();
+        let is_credit_note = invoice.kind == InvoiceKind::CreditNote;
+        let payable_account = AccountCode::from(if is_ic {
+            accounts::INTERCOMPANY_PAYABLE
+        } else {
+            accounts::ACCOUNTS_PAYABLE
+        });
+
+        let (fn_sub, fn_tax, fn_wht, fn_grand) =
+            functional_invoice_amounts(invoice, functional_currency)?;
+        let posting_date = invoice.issue_datetime.date_naive();
+
+        let mut net_dist_tx = Decimal::ZERO;
+        for d in &distribution_lines {
+            if d.amount <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "AP invoice '{}' distribution line '{}' amount must be positive",
+                    invoice.invoice_id,
+                    d.account.as_str()
+                )));
+            }
+            net_dist_tx += if d.is_debit { d.amount } else { -d.amount };
+        }
+        if net_dist_tx != invoice.subtotal {
+            return Err(ErpError::Validation(format!(
+                "AP invoice '{}' distribution lines net ({net_dist_tx}) != invoice subtotal ({})",
+                invoice.invoice_id, invoice.subtotal
+            )));
+        }
+
+        let mut lines = Vec::with_capacity(distribution_lines.len() + 3);
+        let mut fn_net_used = Decimal::ZERO;
+        let last_idx = distribution_lines.len() - 1;
+        for (idx, d) in distribution_lines.into_iter().enumerate() {
+            let fn_amt = if invoice.currency == functional_currency {
+                d.amount
+            } else if idx == last_idx {
+                let target = if d.is_debit {
+                    fn_sub - fn_net_used
+                } else {
+                    fn_net_used - fn_sub
+                };
+                target.max(Decimal::ZERO)
+            } else {
+                round_ccy(d.amount * invoice.fx_rate_to_functional, functional_currency)
+            };
+            fn_net_used += if d.is_debit { fn_amt } else { -fn_amt };
+            let effective_debit = if is_credit_note { !d.is_debit } else { d.is_debit };
+            let mut jl = make_line(
+                d.account,
+                effective_debit,
+                d.amount,
+                invoice.currency,
+                fn_amt,
+                functional_currency,
+                if d.memo.trim().is_empty() {
+                    format!(
+                        "AP Invoice {} from {}",
+                        invoice.invoice_id, invoice.seller.legal_name
+                    )
+                } else {
+                    d.memo
+                },
+            )
+            .with_wbs(invoice.wbs_id.clone())
+            .with_partner(invoice.partner_company.clone())
+            .with_part(d.part_id, d.lot_id);
+            if let Some(dims) = d.dimensions
+                && !dims.is_empty()
+            {
+                jl = jl.with_dimensions(dims);
+            }
+            lines.push(jl);
+        }
+
+        if invoice.tax_total > Decimal::ZERO || fn_tax > Decimal::ZERO {
+            lines.push(
+                make_line(
+                    AccountCode::from(accounts::INPUT_VAT_RECEIVABLE),
+                    !is_credit_note,
+                    invoice.tax_total,
+                    invoice.currency,
+                    fn_tax,
+                    functional_currency,
+                    format!("Input VAT on AP Invoice {}", invoice.invoice_id),
+                )
+                .with_wbs(invoice.wbs_id.clone()),
+            );
+        }
+        if invoice.withholding_total > Decimal::ZERO || fn_wht > Decimal::ZERO {
+            lines.push(make_line(
+                AccountCode::from(accounts::WITHHOLDING_TAX_PAYABLE),
+                is_credit_note,
+                invoice.withholding_total,
+                invoice.currency,
+                fn_wht,
+                functional_currency,
+                format!("Withholding tax on AP Invoice {}", invoice.invoice_id),
+            ));
+        }
+        lines.push(
+            make_line(
+                payable_account.clone(),
+                is_credit_note,
+                invoice.grand_total,
+                invoice.currency,
+                fn_grand,
+                functional_currency,
+                format!(
+                    "AP Payable {} - {}",
+                    invoice.invoice_id, invoice.seller.legal_name
+                ),
+            )
+            .with_wbs(invoice.wbs_id.clone())
+            .with_partner(invoice.partner_company.clone()),
+        );
+
+        let je_id = format!("AP-INV-{}", invoice.invoice_id);
+        let entry = JournalEntry {
+            id: je_id.clone(),
+            company: invoice.company.clone(),
+            posting_date,
+            document_date: posting_date,
+            period: FiscalPeriod::from_date(posting_date),
+            reference: invoice.invoice_id.clone(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines,
+            posted_by: actor.id.clone(),
+        };
+
+        let sub_payload = SubledgerInvoicePayload {
+            purchase: None,
+            invoice_id: invoice.invoice_id.clone(),
+            journal_entry_id: je_id,
+            kind: invoice.kind,
+            posting_date,
+            due_date: invoice.due_date,
+            counterparty_name: invoice.seller.legal_name.clone(),
+            counterparty_tax_id: invoice.seller.tax_id.clone(),
+            partner_company: invoice.partner_company.clone(),
+            control_account: payable_account,
+            currency: invoice.currency,
+            functional_currency,
+            booking_fx_rate: invoice.fx_rate_to_functional,
+            grand_total: invoice.grand_total,
+            functional_grand_total: fn_grand,
+        };
+        self.prepare_payable(store, actor, entry, sub_payload)
+    }
+
+    /// Posts a multi-line AP vendor bill with explicit distribution lines & dimensions.
+    pub fn post_ap_invoice_with_lines(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        invoice: &TaxInvoice,
+        functional_currency: Currency,
+        distribution_lines: Vec<SubledgerDistributionLine>,
+    ) -> ErpResult<SubledgerInvoicePosting> {
+        let (posting, batch) = self.prepare_ap_invoice_with_lines(
+            store,
+            actor,
+            invoice,
+            functional_currency,
+            distribution_lines,
+        )?;
+        store.append(&batch)?;
+        Ok(posting)
+    }
+
     /// Reuse the approved receipt clearing, price variance and exchange differences.
     /// The caller must commit these events with the match and guard the bill at version zero.
     #[allow(clippy::too_many_arguments)]
@@ -1375,6 +1601,359 @@ impl FinanceEngine {
             self.prepare_ar_invoice(store, actor, invoice, functional_currency, revenue_account)?;
         store.append(&batch)?;
         Ok(posting)
+    }
+
+    /// Stages a multi-line AR customer invoice (or credit note) with explicit per-line revenue
+    /// accounts, negative deduction expense lines (e.g. grain drying/storage/checkoff), and
+    /// per-line [`DimensionTags`].
+    pub fn prepare_ar_invoice_with_lines(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        invoice: &TaxInvoice,
+        functional_currency: Currency,
+        distribution_lines: Vec<SubledgerDistributionLine>,
+    ) -> ErpResult<(SubledgerInvoicePosting, Vec<EventEnvelope>)> {
+        Authorizer::check(actor, Permission::PostInvoice, &invoice.company, None)?;
+        validate_invoice(invoice, functional_currency)?;
+        if distribution_lines.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "AR invoice '{}' requires at least one distribution line",
+                invoice.invoice_id
+            )));
+        }
+
+        let is_ic =
+            invoice.kind == InvoiceKind::Intercompany || invoice.partner_company.is_some();
+        let is_credit_note = invoice.kind == InvoiceKind::CreditNote;
+        let receivable_account = AccountCode::from(if is_ic {
+            accounts::INTERCOMPANY_RECEIVABLE
+        } else {
+            accounts::ACCOUNTS_RECEIVABLE
+        });
+
+        let (fn_sub, fn_tax, fn_wht, fn_grand) =
+            functional_invoice_amounts(invoice, functional_currency)?;
+        let posting_date = invoice.issue_datetime.date_naive();
+
+        let mut net_credit_tx = Decimal::ZERO;
+        for d in &distribution_lines {
+            if d.amount <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "AR invoice '{}' distribution line '{}' amount must be positive",
+                    invoice.invoice_id,
+                    d.account.as_str()
+                )));
+            }
+            net_credit_tx += if d.is_debit { -d.amount } else { d.amount };
+        }
+        if net_credit_tx != invoice.subtotal {
+            return Err(ErpError::Validation(format!(
+                "AR invoice '{}' distribution lines net credit ({net_credit_tx}) != invoice subtotal ({})",
+                invoice.invoice_id, invoice.subtotal
+            )));
+        }
+
+        let mut lines = Vec::with_capacity(distribution_lines.len() + 3);
+        lines.push(
+            make_line(
+                receivable_account.clone(),
+                !is_credit_note,
+                invoice.grand_total,
+                invoice.currency,
+                fn_grand,
+                functional_currency,
+                format!(
+                    "AR Receivable {} - {}",
+                    invoice.invoice_id, invoice.buyer.legal_name
+                ),
+            )
+            .with_wbs(invoice.wbs_id.clone())
+            .with_partner(invoice.partner_company.clone()),
+        );
+        if invoice.withholding_total > Decimal::ZERO || fn_wht > Decimal::ZERO {
+            lines.push(make_line(
+                AccountCode::from(accounts::INPUT_VAT_RECEIVABLE),
+                !is_credit_note,
+                invoice.withholding_total,
+                invoice.currency,
+                fn_wht,
+                functional_currency,
+                format!("Customer tax withheld on AR Invoice {}", invoice.invoice_id),
+            ));
+        }
+
+        let mut fn_net_credit_used = Decimal::ZERO;
+        let last_idx = distribution_lines.len() - 1;
+        for (idx, d) in distribution_lines.into_iter().enumerate() {
+            let fn_amt = if invoice.currency == functional_currency {
+                d.amount
+            } else if idx == last_idx {
+                let target = if d.is_debit {
+                    fn_net_credit_used - fn_sub
+                } else {
+                    fn_sub - fn_net_credit_used
+                };
+                target.max(Decimal::ZERO)
+            } else {
+                round_ccy(d.amount * invoice.fx_rate_to_functional, functional_currency)
+            };
+            fn_net_credit_used += if d.is_debit { -fn_amt } else { fn_amt };
+            let effective_debit = if is_credit_note { !d.is_debit } else { d.is_debit };
+            let mut jl = make_line(
+                d.account,
+                effective_debit,
+                d.amount,
+                invoice.currency,
+                fn_amt,
+                functional_currency,
+                if d.memo.trim().is_empty() {
+                    format!(
+                        "AR Revenue {} to {}",
+                        invoice.invoice_id, invoice.buyer.legal_name
+                    )
+                } else {
+                    d.memo
+                },
+            )
+            .with_wbs(invoice.wbs_id.clone())
+            .with_partner(invoice.partner_company.clone())
+            .with_part(d.part_id, d.lot_id);
+            if let Some(dims) = d.dimensions
+                && !dims.is_empty()
+            {
+                jl = jl.with_dimensions(dims);
+            }
+            lines.push(jl);
+        }
+
+        if invoice.tax_total > Decimal::ZERO || fn_tax > Decimal::ZERO {
+            lines.push(make_line(
+                AccountCode::from(accounts::TAX_PAYABLE),
+                is_credit_note,
+                invoice.tax_total,
+                invoice.currency,
+                fn_tax,
+                functional_currency,
+                format!("Output tax on AR Invoice {}", invoice.invoice_id),
+            ));
+        }
+
+        let je_id = format!("AR-INV-{}", invoice.invoice_id);
+        let entry = JournalEntry {
+            id: je_id.clone(),
+            company: invoice.company.clone(),
+            posting_date,
+            document_date: posting_date,
+            period: FiscalPeriod::from_date(posting_date),
+            reference: invoice.invoice_id.clone(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines,
+            posted_by: actor.id.clone(),
+        };
+
+        let sub_payload = SubledgerInvoicePayload {
+            purchase: None,
+            invoice_id: invoice.invoice_id.clone(),
+            journal_entry_id: je_id,
+            kind: invoice.kind,
+            posting_date,
+            due_date: invoice.due_date,
+            counterparty_name: invoice.buyer.legal_name.clone(),
+            counterparty_tax_id: invoice.buyer.tax_id.clone(),
+            partner_company: invoice.partner_company.clone(),
+            control_account: receivable_account.clone(),
+            currency: invoice.currency,
+            functional_currency,
+            booking_fx_rate: invoice.fx_rate_to_functional,
+            grand_total: invoice.grand_total,
+            functional_grand_total: fn_grand,
+        };
+        let sub_ev = EventEnvelope::new(
+            invoice.company.clone(),
+            None,
+            &actor.id,
+            &self.writer_id,
+            "ar",
+            &invoice.invoice_id,
+            "ar.invoice_posted",
+            serde_json::to_value(&sub_payload)?,
+        )
+        .with_occurred_at(date_to_utc(posting_date));
+        let sub_ev_id = sub_ev.id;
+
+        let (journal, batch) = self.prepare_journal_checked(store, actor, entry, vec![sub_ev])?;
+        Ok((
+            SubledgerInvoicePosting {
+                invoice_id: invoice.invoice_id.clone(),
+                subledger: SubledgerKind::Ar,
+                journal,
+                subledger_event_id: sub_ev_id,
+                control_account: receivable_account,
+                functional_grand_total: fn_grand,
+            },
+            batch,
+        ))
+    }
+
+    /// Posts a multi-line AR customer invoice with explicit distribution lines & dimensions.
+    pub fn post_ar_invoice_with_lines(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        invoice: &TaxInvoice,
+        functional_currency: Currency,
+        distribution_lines: Vec<SubledgerDistributionLine>,
+    ) -> ErpResult<SubledgerInvoicePosting> {
+        let (posting, batch) = self.prepare_ar_invoice_with_lines(
+            store,
+            actor,
+            invoice,
+            functional_currency,
+            distribution_lines,
+        )?;
+        store.append(&batch)?;
+        Ok(posting)
+    }
+
+    /// Refunds an unapplied AR customer credit note directly from cash/bank (`Dr 1200 / Cr cash`),
+    /// clearing the negative open AR credit item so subledger and GL `1200` remain reconciled.
+    pub fn post_ar_credit_refund(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        req: &ArCreditRefundRequest,
+    ) -> ErpResult<SubledgerSettlementPosting> {
+        Authorizer::check(actor, Permission::PostJournal, &req.company, None)?;
+        if req.refund_id.trim().is_empty() {
+            return Err(ErpError::Validation("refund_id must not be empty".into()));
+        }
+        if req.amount <= Decimal::ZERO {
+            return Err(ErpError::Validation("refund amount must be positive".into()));
+        }
+
+        let open_items = self.open_ar_items(store, &req.company, NaiveDate::MAX)?;
+        let cn = open_items
+            .into_iter()
+            .find(|i| i.invoice_id == req.credit_note_id)
+            .ok_or_else(|| {
+                ErpError::NotFound(format!(
+                    "open AR credit note '{}' not found for company '{}'",
+                    req.credit_note_id, req.company
+                ))
+            })?;
+        if cn.open_amount >= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "AR item '{}' is not an unapplied credit note (open_amount={})",
+                cn.invoice_id, cn.open_amount
+            )));
+        }
+        let available = -cn.open_amount;
+        if req.amount > available {
+            return Err(ErpError::Validation(format!(
+                "refund amount ({}) exceeds unapplied credit note balance ({}) on '{}'",
+                req.amount, available, cn.invoice_id
+            )));
+        }
+        if req.currency != cn.currency {
+            return Err(ErpError::CurrencyMismatch {
+                expected: cn.currency,
+                actual: req.currency,
+            });
+        }
+        let fn_ccy = cn.functional_currency;
+        let booked_fn = if req.amount == available {
+            -cn.open_functional_amount
+        } else {
+            round_ccy(req.amount * cn.booking_fx_rate, fn_ccy).min(-cn.open_functional_amount)
+        };
+        let cash_account = req
+            .cash_account
+            .clone()
+            .unwrap_or_else(|| AccountCode::from(accounts::CASH));
+        let je_id = format!("AR-REFUND-{}", req.refund_id);
+        let versions = SettlementVersions::read(store, "ar", &cn.invoice_id, &je_id)?;
+
+        let lines = vec![
+            make_line(
+                cn.control_account.clone(),
+                true,
+                req.amount,
+                req.currency,
+                booked_fn,
+                fn_ccy,
+                format!("AR Credit Refund {} settling {}", req.refund_id, cn.invoice_id),
+            ),
+            make_line(
+                cash_account,
+                false,
+                req.amount,
+                req.currency,
+                booked_fn,
+                fn_ccy,
+                format!("Cash refund {} for {}", req.refund_id, cn.invoice_id),
+            ),
+        ];
+
+        let entry = JournalEntry {
+            id: je_id.clone(),
+            company: req.company.clone(),
+            posting_date: req.refund_date,
+            document_date: req.refund_date,
+            period: FiscalPeriod::from_date(req.refund_date),
+            reference: if req.reference.trim().is_empty() {
+                req.refund_id.clone()
+            } else {
+                req.reference.clone()
+            },
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines,
+            posted_by: actor.id.clone(),
+        };
+
+        let sub_payload = SubledgerSettlementPayload {
+            settlement_id: req.refund_id.clone(),
+            invoice_id: cn.invoice_id.clone(),
+            journal_entry_id: je_id,
+            settlement_date: req.refund_date,
+            currency: req.currency,
+            functional_currency: fn_ccy,
+            amount: req.amount,
+            settlement_fx_rate: cn.booking_fx_rate,
+            booked_functional_amount: booked_fn,
+            cash_functional_amount: booked_fn,
+            realized_fx_gain_loss: Decimal::ZERO,
+            revaluation_delta_cleared: Decimal::ZERO,
+        };
+        let sub_ev = EventEnvelope::new(
+            req.company.clone(),
+            None,
+            &actor.id,
+            &self.writer_id,
+            "ar",
+            &cn.invoice_id,
+            "ar.credit_note_refunded",
+            serde_json::to_value(&sub_payload)?,
+        )
+        .with_occurred_at(date_to_utc(req.refund_date));
+        let sub_ev_id = sub_ev.id;
+
+        let journal = versions.commit(self, store, actor, entry, sub_ev)?;
+        Ok(SubledgerSettlementPosting {
+            settlement_id: req.refund_id.clone(),
+            invoice_id: cn.invoice_id,
+            subledger: SubledgerKind::Ar,
+            journal,
+            subledger_event_id: sub_ev_id,
+            settled_amount: req.amount,
+            booked_functional_amount: booked_fn,
+            cash_functional_amount: booked_fn,
+            realized_fx_gain_loss: Decimal::ZERO,
+            remaining_open_amount: -(available - req.amount),
+            remaining_open_functional_amount: -((-cn.open_functional_amount) - booked_fn),
+        })
     }
 
     /// Posts a Customer Receipt against an open AR invoice, automatically booking Realized FX
@@ -2486,7 +3065,12 @@ impl FinanceEngine {
         let mut invoices: BTreeMap<String, SubledgerInvoicePayload> = BTreeMap::new();
         let mut credit_notes: BTreeMap<String, SubledgerInvoicePayload> = BTreeMap::new();
         let mut settlements: BTreeMap<String, Vec<SubledgerSettlementPayload>> = BTreeMap::new();
+        let mut cn_refunds: BTreeMap<String, Vec<SubledgerSettlementPayload>> = BTreeMap::new();
         let mut cn_applications: Vec<CreditNoteAppliedPayload> = Vec::new();
+        let cn_refund_event = match kind {
+            SubledgerKind::Ap => "ap.credit_note_refunded",
+            SubledgerKind::Ar => "ar.credit_note_refunded",
+        };
 
         for ev in events {
             if ev.event_type == inv_event {
@@ -2502,6 +3086,11 @@ impl FinanceEngine {
                 let p: SubledgerSettlementPayload = serde_json::from_value(ev.payload)?;
                 if p.settlement_date <= as_of && !reversed_jes.contains(&p.journal_entry_id) {
                     settlements.entry(p.invoice_id.clone()).or_default().push(p);
+                }
+            } else if ev.event_type == cn_refund_event {
+                let p: SubledgerSettlementPayload = serde_json::from_value(ev.payload)?;
+                if p.settlement_date <= as_of && !reversed_jes.contains(&p.journal_entry_id) {
+                    cn_refunds.entry(p.invoice_id.clone()).or_default().push(p);
                 }
             } else if ev.event_type == cn_apply_event {
                 let p: CreditNoteAppliedPayload = serde_json::from_value(ev.payload)?;
@@ -2613,10 +3202,22 @@ impl FinanceEngine {
         // Include unapplied Credit Notes as negative open items so subledger totals & AgingReport
         // reconcile with GL 1200/2100 control accounts.
         for (cn_id, cn) in credit_notes {
-            let (used_amt, used_fn) = applied_from_cn
+            let (mut used_amt, mut used_fn) = applied_from_cn
                 .get(&cn_id)
                 .copied()
                 .unwrap_or((Decimal::ZERO, Decimal::ZERO));
+            if let Some(refunds) = cn_refunds.get(&cn_id) {
+                for r in refunds {
+                    used_amt = used_amt.checked_add(r.amount).ok_or_else(|| {
+                        ErpError::Validation("subledger credit-note refund amount overflow".into())
+                    })?;
+                    used_fn = used_fn.checked_add(r.booked_functional_amount).ok_or_else(|| {
+                        ErpError::Validation(
+                            "subledger credit-note refund functional amount overflow".into(),
+                        )
+                    })?;
+                }
+            }
             let remaining_amt = cn.grand_total.checked_sub(used_amt).ok_or_else(|| {
                 ErpError::Validation("subledger credit-note remaining amount overflow".into())
             })?;

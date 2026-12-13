@@ -1,16 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use bomcad_erp_core::{ErpResult, EventStore, InMemoryEventStore, PartId};
+use bomcad_erp_core::{ErpResult, EventFilter, EventStore, InMemoryEventStore, PartId, PlantId};
 use bomcad_ops::WorkCenterId;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::aps::{schedule_finite_capacity, ApsConfig, ApsSchedule};
+use crate::aps::{schedule_finite_capacity, ApsConfig, ApsSchedule, PmBreakdownOutage};
 use crate::bom::BomEdge;
-use crate::engine::run_mrp;
+use crate::engine::{run_mrp, run_mrp_v2};
 use crate::model::{
-    IndependentDemand, MrpException, MrpExceptionKind, MrpInput, MrpOutput,
+    IndependentDemand, MrpException, MrpExceptionKind, MrpInput, MrpOutput, MrpPartProfile,
+    MrpV2Input, PlanningSegment, PlantPartKey, ScheduledReceipt, SupplySource,
 };
 
 /// Structural BOM mutation applied inside a [`WhatIfScenario`].
@@ -65,6 +66,683 @@ pub enum WhatIfDelta {
     CancelScheduledReceipt {
         receipt_id: String,
     },
+    /// Multi-plant initial stock adjustment targeting strictly `(part_id, plant)`.
+    AdjustPlantInitialStock {
+        part_id: PartId,
+        plant: PlantId,
+        #[serde(with = "rust_decimal::serde::str")]
+        delta_qty: Decimal,
+    },
+    /// Applies SAP MRP 1–4 profile overrides to `(part_id, plant)` inside the scenario.
+    SetPartProfile {
+        part_id: PartId,
+        plant: PlantId,
+        profile: MrpPartProfile,
+    },
+}
+
+/// Complete live-store hydration result produced by [`hydrate_scenario_from_store`].
+#[derive(Debug, Clone)]
+pub struct StoreHydration {
+    pub mrp_input: MrpInput,
+    pub mrp_v2_input: MrpV2Input,
+    pub aps_config: Option<ApsConfig>,
+    /// Live `ProjectQStock` balances strictly excluded from `PlantUnrestricted` and isolated into
+    /// `mrp_v2_input.segment_initial_stock` under `PlanningSegment::ProjectWbs`.
+    pub excluded_q_stock_balances: BTreeMap<(PartId, PlantId, String), Decimal>,
+    pub hydrated_po_receipt_ids: Vec<String>,
+    pub hydrated_pm_outages: Vec<PmBreakdownOutage>,
+    pub saw_stock_events: bool,
+}
+
+/// Hydrates a baseline [`MrpInput`] with live `StockLedger` balances (strictly excluding
+/// `ProjectQStock`, `Quarantine`, `Blocked`, and `InTransit` from unrestricted stock!) and live
+/// open Purchase Order scheduled receipts replayed directly from `store` up to `as_of`.
+pub fn hydrate_mrp_input_from_store(
+    base_input: &MrpInput,
+    store: &dyn EventStore,
+    as_of: NaiveDate,
+) -> ErpResult<MrpInput> {
+    let hydrated = hydrate_scenario_from_store(base_input, None, store, as_of)?;
+    Ok(hydrated.mrp_input)
+}
+
+/// Hydrates full multi-plant [`MrpV2Input`], legacy [`MrpInput`], and optional [`ApsConfig`]
+/// directly from live `stock.*`, `po.*`, and `pm.*` events in `store` up to `as_of`:
+///
+/// - Live `StockLedger` `Unrestricted` balances populate `plant_initial_stock` per `(PartId, PlantId)`
+/// - Live `ProjectQStock(wbs)` balances are **strictly excluded** from `PlantUnrestricted` and
+///   isolated into `segment_initial_stock` under `PlanningSegment::ProjectWbs(wbs)`
+/// - Live open PO receipts (`Approved` / `PartiallyReceived` with `open_qty > 0`) replace stale
+///   static PO entries and drop cancelled / fully received POs
+/// - Live open PM breakdowns and maintenance orders inject [`PmBreakdownOutage`]s into [`ApsConfig`]
+pub fn hydrate_scenario_from_store(
+    base_input: &MrpInput,
+    base_aps: Option<&ApsConfig>,
+    store: &dyn EventStore,
+    as_of: NaiveDate,
+) -> ErpResult<StoreHydration> {
+    let all_events = store.query(&EventFilter::default())?;
+
+    // 1. Replay live `stock.*` MATDOC balances strictly separated by (PartId, PlantId, Bucket).
+    let mut saw_stock_events = false;
+    let mut live_unrestricted: BTreeMap<(PartId, PlantId), Decimal> = BTreeMap::new();
+    let mut live_q_stock: BTreeMap<(PartId, PlantId, String), Decimal> = BTreeMap::new();
+
+    for ev in &all_events {
+        if ev.aggregate_type != "stock" || !ev.event_type.starts_with("stock.") {
+            continue;
+        }
+        let posting_date = ev
+            .payload
+            .get("posting_date")
+            .and_then(|v| v.as_str())
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            .unwrap_or_else(|| ev.occurred_at.date_naive());
+        if posting_date > as_of {
+            continue;
+        }
+
+        if let Some(deltas) = ev.payload.get("layer_deltas").and_then(|v| v.as_array()) {
+            saw_stock_events = true;
+            for delta in deltas {
+                let Some(sk) = delta.get("stock_key") else {
+                    continue;
+                };
+                let Some(part_str) = sk.get("part_id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(plant_str) = sk.get("plant").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(qty_delta) = parse_json_decimal(delta.get("qty_delta")) else {
+                    continue;
+                };
+                let part_id = PartId::new(part_str);
+                let plant_id = PlantId::new(plant_str);
+                match classify_stock_bucket(sk.get("bucket"), ev.payload.get("wbs_id")) {
+                    ParsedBucket::Unrestricted => {
+                        *live_unrestricted
+                            .entry((part_id, plant_id))
+                            .or_insert(Decimal::ZERO) += qty_delta;
+                    }
+                    ParsedBucket::ProjectQStock(wbs) => {
+                        *live_q_stock
+                            .entry((part_id, plant_id, wbs))
+                            .or_insert(Decimal::ZERO) += qty_delta;
+                    }
+                    ParsedBucket::Excluded => {}
+                }
+            }
+        } else if let Some(part_str) = ev.payload.get("part_id").and_then(|v| v.as_str()) {
+            // Fallback for compact `stock.balance_ingested` / `StockMovementRequest` payloads.
+            let plant_str = ev
+                .payload
+                .get("plant")
+                .and_then(|v| v.as_str())
+                .or_else(|| ev.plant.as_ref().map(|p| p.0.as_str()));
+            let qty_opt = parse_json_decimal(ev.payload.get("qty_delta"))
+                .or_else(|| parse_json_decimal(ev.payload.get("base_qty")))
+                .or_else(|| {
+                    ev.payload
+                        .get("quantity")
+                        .and_then(|q| parse_json_decimal(q.get("value")).or_else(|| parse_json_decimal(Some(q))))
+                });
+            if let (Some(plant_s), Some(qty_delta)) = (plant_str, qty_opt) {
+                saw_stock_events = true;
+                let part_id = PartId::new(part_str);
+                let plant_id = PlantId::new(plant_s);
+                match classify_stock_bucket(
+                    ev.payload.get("bucket"),
+                    ev.payload.get("wbs_id").or_else(|| ev.payload.get("wbs")),
+                ) {
+                    ParsedBucket::Unrestricted => {
+                        *live_unrestricted
+                            .entry((part_id, plant_id))
+                            .or_insert(Decimal::ZERO) += qty_delta;
+                    }
+                    ParsedBucket::ProjectQStock(wbs) => {
+                        *live_q_stock
+                            .entry((part_id, plant_id, wbs))
+                            .or_insert(Decimal::ZERO) += qty_delta;
+                    }
+                    ParsedBucket::Excluded => {}
+                }
+            }
+        }
+    }
+
+    // 2. Replay live `po.*` Purchase Order lifecycle for open scheduled receipts.
+    struct LivePoLine {
+        line_no: u32,
+        part_id: PartId,
+        ordered_qty: Decimal,
+        received_qty: Decimal,
+        wbs_id: Option<String>,
+        expected_delivery: Option<NaiveDate>,
+    }
+    struct LivePo {
+        id: String,
+        plant: PlantId,
+        status: String,
+        lines: Vec<LivePoLine>,
+    }
+
+    let mut live_pos: BTreeMap<String, LivePo> = BTreeMap::new();
+    let mut seen_po_ids: BTreeSet<String> = BTreeSet::new();
+
+    for ev in &all_events {
+        if ev.aggregate_type != "po" {
+            continue;
+        }
+        if ev.occurred_at.date_naive() > as_of {
+            continue;
+        }
+        let po_id = ev.aggregate_id.clone();
+        match ev.event_type.as_str() {
+            "po.drafted" => {
+                if live_pos.contains_key(&po_id) {
+                    continue;
+                }
+                let plant = ev
+                    .payload
+                    .get("plant")
+                    .and_then(|v| v.as_str())
+                    .map(PlantId::new)
+                    .or_else(|| ev.plant.clone())
+                    .unwrap_or_else(|| PlantId::new("DEFAULT"));
+                let status = ev
+                    .payload
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("draft")
+                    .to_string();
+                let mut lines = Vec::new();
+                if let Some(arr) = ev.payload.get("lines").and_then(|v| v.as_array()) {
+                    for line in arr {
+                        let Some(line_no) = line.get("line_no").and_then(|v| v.as_u64()) else {
+                            continue;
+                        };
+                        let Some(part_str) = line.get("part_id").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let Some(ordered_qty) = parse_json_decimal(line.get("ordered_qty")) else {
+                            continue;
+                        };
+                        let received_qty =
+                            parse_json_decimal(line.get("received_qty")).unwrap_or(Decimal::ZERO);
+                        let wbs_id = line
+                            .get("wbs_id")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string);
+                        let expected_delivery = line
+                            .get("expected_delivery")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+                        lines.push(LivePoLine {
+                            line_no: line_no as u32,
+                            part_id: PartId::new(part_str),
+                            ordered_qty,
+                            received_qty,
+                            wbs_id,
+                            expected_delivery,
+                        });
+                    }
+                }
+                seen_po_ids.insert(po_id.clone());
+                live_pos.insert(
+                    po_id.clone(),
+                    LivePo {
+                        id: po_id,
+                        plant,
+                        status,
+                        lines,
+                    },
+                );
+            }
+            "po.approved" => {
+                if let Some(po) = live_pos.get_mut(&po_id) {
+                    if po.status == "draft" {
+                        po.status = "approved".into();
+                    }
+                }
+            }
+            "po.received" => {
+                if let Some(po) = live_pos.get_mut(&po_id) {
+                    if let Some(receipt) = ev.payload.get("receipt") {
+                        let receipt_date = receipt
+                            .get("receipt_date")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                            .unwrap_or_else(|| ev.occurred_at.date_naive());
+                        if receipt_date > as_of {
+                            continue;
+                        }
+                        if let Some(glines) = receipt.get("lines").and_then(|v| v.as_array()) {
+                            for gl in glines {
+                                let Some(line_no) = gl.get("po_line_no").and_then(|v| v.as_u64())
+                                else {
+                                    continue;
+                                };
+                                let Some(qty_rcvd) =
+                                    parse_json_decimal(gl.get("quantity_received"))
+                                else {
+                                    continue;
+                                };
+                                if let Some(l) =
+                                    po.lines.iter_mut().find(|l| l.line_no == line_no as u32)
+                                {
+                                    l.received_qty += qty_rcvd;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ns) = ev.payload.get("new_status").and_then(|v| v.as_str()) {
+                        po.status = ns.to_string();
+                    } else if po.lines.iter().all(|l| l.received_qty >= l.ordered_qty) {
+                        po.status = "received".into();
+                    } else {
+                        po.status = "partially_received".into();
+                    }
+                }
+            }
+            "po.cancelled" => {
+                if let Some(po) = live_pos.get_mut(&po_id) {
+                    po.status = "cancelled".into();
+                }
+            }
+            "po.closed" => {
+                if let Some(po) = live_pos.get_mut(&po_id) {
+                    po.status = "closed".into();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Replay live `pm.*` maintenance & breakdown events for persistent work-center outages!
+    struct LivePmEquipment {
+        work_center_id: WorkCenterId,
+        capacity_share: Decimal,
+    }
+    struct LivePmOrder {
+        order_id: String,
+        equipment_id: String,
+        work_center_id: WorkCenterId,
+        plant: PlantId,
+        kind: String,
+        status: String,
+        scheduled_start: NaiveDate,
+        scheduled_end: NaiveDate,
+        description: String,
+    }
+
+    let mut pm_equipment: BTreeMap<String, LivePmEquipment> = BTreeMap::new();
+    let mut pm_orders: BTreeMap<String, LivePmOrder> = BTreeMap::new();
+
+    for ev in &all_events {
+        if ev.aggregate_type != "pm" {
+            continue;
+        }
+        if ev.occurred_at.date_naive() > as_of {
+            continue;
+        }
+        match ev.event_type.as_str() {
+            "pm.equipment_registered" => {
+                if let Some(eq) = ev.payload.get("equipment") {
+                    if let (Some(eq_id), Some(wc_id)) = (
+                        eq.get("equipment_id").and_then(|v| v.as_str()),
+                        eq.get("work_center_id").and_then(|v| v.as_str()),
+                    ) {
+                        let share = parse_json_decimal(eq.get("work_center_capacity_share"))
+                            .unwrap_or(Decimal::ONE);
+                        pm_equipment.insert(
+                            eq_id.to_string(),
+                            LivePmEquipment {
+                                work_center_id: WorkCenterId::new(wc_id),
+                                capacity_share: share,
+                            },
+                        );
+                    }
+                }
+            }
+            "pm.order_created" | "pm.breakdown_reported" => {
+                if let Some(ord) = ev.payload.get("order") {
+                    if let (Some(oid), Some(eq_id), Some(wc_id), Some(s_str), Some(e_str)) = (
+                        ord.get("order_id").and_then(|v| v.as_str()),
+                        ord.get("equipment_id").and_then(|v| v.as_str()),
+                        ord.get("work_center_id").and_then(|v| v.as_str()),
+                        ord.get("scheduled_start").and_then(|v| v.as_str()),
+                        ord.get("scheduled_end").and_then(|v| v.as_str()),
+                    ) {
+                        if let (Ok(s_dt), Ok(e_dt)) = (
+                            NaiveDate::parse_from_str(s_str, "%Y-%m-%d"),
+                            NaiveDate::parse_from_str(e_str, "%Y-%m-%d"),
+                        ) {
+                            let plant = ord
+                                .get("plant")
+                                .and_then(|v| v.as_str())
+                                .map(PlantId::new)
+                                .or_else(|| ev.plant.clone())
+                                .unwrap_or_else(|| PlantId::new("DEFAULT"));
+                            let kind = ord
+                                .get("kind")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(if ev.event_type == "pm.breakdown_reported" {
+                                    "breakdown"
+                                } else {
+                                    "preventive"
+                                })
+                                .to_string();
+                            let status = ord
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("scheduled")
+                                .to_string();
+                            let description = ord
+                                .get("description")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("PM outage")
+                                .to_string();
+                            pm_orders.insert(
+                                oid.to_string(),
+                                LivePmOrder {
+                                    order_id: oid.to_string(),
+                                    equipment_id: eq_id.to_string(),
+                                    work_center_id: WorkCenterId::new(wc_id),
+                                    plant,
+                                    kind,
+                                    status,
+                                    scheduled_start: s_dt,
+                                    scheduled_end: e_dt,
+                                    description,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            "pm.order_started" => {
+                if let Some(oid) = ev.payload.get("order_id").and_then(|v| v.as_str()) {
+                    if let Some(ord) = pm_orders.get_mut(oid) {
+                        ord.status = "in_progress".into();
+                    }
+                }
+            }
+            "pm.order_waiting_parts" => {
+                if let Some(oid) = ev.payload.get("order_id").and_then(|v| v.as_str()) {
+                    if let Some(ord) = pm_orders.get_mut(oid) {
+                        ord.status = "waiting_parts".into();
+                    }
+                }
+            }
+            "pm.order_completed" => {
+                if let Some(oid) = ev.payload.get("order_id").and_then(|v| v.as_str()) {
+                    if let Some(ord) = pm_orders.get_mut(oid) {
+                        ord.status = "completed".into();
+                    }
+                }
+            }
+            "pm.order_cancelled" => {
+                if let Some(oid) = ev.payload.get("order_id").and_then(|v| v.as_str()) {
+                    if let Some(ord) = pm_orders.get_mut(oid) {
+                        ord.status = "cancelled".into();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut hydrated_pm_outages: Vec<PmBreakdownOutage> = Vec::new();
+    for ord in pm_orders.values() {
+        let is_open = matches!(
+            ord.status.as_str(),
+            "scheduled" | "in_progress" | "waiting_parts"
+        );
+        if !is_open || ord.scheduled_end < as_of {
+            continue;
+        }
+        let share = pm_equipment
+            .get(&ord.equipment_id)
+            .map(|e| e.capacity_share)
+            .unwrap_or(Decimal::ONE);
+        let wc_id = pm_equipment
+            .get(&ord.equipment_id)
+            .map(|e| e.work_center_id.clone())
+            .unwrap_or_else(|| ord.work_center_id.clone());
+        hydrated_pm_outages.push(PmBreakdownOutage {
+            order_id: ord.order_id.clone(),
+            equipment_id: ord.equipment_id.clone(),
+            work_center_id: wc_id,
+            plant: Some(ord.plant.clone()),
+            start_date: ord.scheduled_start.max(as_of),
+            end_date: ord.scheduled_end,
+            capacity_share: share,
+            reduced_capacity_minutes: None,
+            is_breakdown: ord.kind == "breakdown",
+            reason: ord.description.clone(),
+        });
+    }
+
+    // 4. Construct hydrated `MrpInput` and `MrpV2Input`.
+    let mut mrp_input = base_input.clone();
+    let mut mrp_v2 = base_input.to_v2();
+
+    // Respect plant/part scoping already applied to `base_input` (e.g. single-plant/company RBAC).
+    // When `base_input.parts` is non-empty, only hydrate live stock/POs/PM outages belonging to
+    // the in-scope (PartId, PlantId) pairs and plants so out-of-scope plants are never leaked.
+    let scope_enforced = !base_input.parts.is_empty();
+    let allowed_part_plants: BTreeSet<(PartId, PlantId)> = base_input
+        .parts
+        .iter()
+        .map(|p| (p.part_id.clone(), p.plant.clone()))
+        .collect();
+    let allowed_plants: BTreeSet<PlantId> = base_input
+        .parts
+        .iter()
+        .map(|p| p.plant.clone())
+        .chain(base_input.independent_demands.iter().map(|d| d.plant.clone()))
+        .chain(base_input.scheduled_receipts.iter().map(|r| r.plant.clone()))
+        .collect();
+    let in_scope_part_plant = |part: &PartId, plant: &PlantId| -> bool {
+        !scope_enforced || allowed_part_plants.contains(&(part.clone(), plant.clone()))
+    };
+
+    if saw_stock_events {
+        // Hydrate strict per-plant unrestricted stock (excluding ProjectQStock / Quarantine / Blocked / InTransit!).
+        let mut live_by_part_legacy: BTreeMap<PartId, Decimal> = BTreeMap::new();
+        // Start from zero for any part/plant that appeared in live stock events so depleted stock is 0!
+        let mut live_parts: BTreeSet<PartId> = BTreeSet::new();
+        for ((part_id, plant_id), qty) in &live_unrestricted {
+            if !in_scope_part_plant(part_id, plant_id) {
+                continue;
+            }
+            mrp_v2
+                .plant_initial_stock
+                .insert((part_id.clone(), plant_id.clone()), *qty);
+            live_parts.insert(part_id.clone());
+            *live_by_part_legacy.entry(part_id.clone()).or_insert(Decimal::ZERO) += *qty;
+        }
+        // Any part that ONLY had Q-stock (no unrestricted stock in live store) must have 0 unrestricted stock!
+        for (part_id, plant_id, wbs) in live_q_stock.keys() {
+            if !in_scope_part_plant(part_id, plant_id) {
+                continue;
+            }
+            let q_qty = live_q_stock[&(part_id.clone(), plant_id.clone(), wbs.clone())];
+            mrp_v2.segment_initial_stock.insert(
+                PlantPartKey::project_wbs(part_id.clone(), plant_id.clone(), wbs.clone()),
+                q_qty,
+            );
+            mrp_v2
+                .plant_initial_stock
+                .entry((part_id.clone(), plant_id.clone()))
+                .or_insert(Decimal::ZERO);
+            live_parts.insert(part_id.clone());
+            live_by_part_legacy
+                .entry(part_id.clone())
+                .or_insert(Decimal::ZERO);
+        }
+        for part_id in &live_parts {
+            let unrestr = live_by_part_legacy
+                .get(part_id)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            mrp_input.initial_stock.insert(part_id.clone(), unrestr);
+        }
+    }
+
+    // Replace/merge open PO scheduled receipts from live store.
+    let mut hydrated_po_receipt_ids: Vec<String> = Vec::new();
+    if !seen_po_ids.is_empty() {
+        let strip_po = |r: &ScheduledReceipt| -> bool {
+            if r.source != SupplySource::PurchaseOrder {
+                return true;
+            }
+            // Drop any base PO receipt whose PO ID is now managed by the live EventStore.
+            !seen_po_ids
+                .iter()
+                .any(|pid| r.id == *pid || r.id.starts_with(&format!("{pid}-L")))
+        };
+        mrp_input.scheduled_receipts.retain(&strip_po);
+        mrp_v2.scheduled_receipts.retain(&strip_po);
+
+        for po in live_pos.values() {
+            if !matches!(po.status.as_str(), "approved" | "partially_received") {
+                continue;
+            }
+            for line in &po.lines {
+                if !in_scope_part_plant(&line.part_id, &po.plant) {
+                    continue;
+                }
+                let open_qty = (line.ordered_qty - line.received_qty).max(Decimal::ZERO);
+                if open_qty <= Decimal::ZERO {
+                    continue;
+                }
+                let receipt_id = if po.lines.len() == 1 {
+                    po.id.clone()
+                } else {
+                    format!("{}-L{}", po.id, line.line_no)
+                };
+                let due_date = line.expected_delivery.unwrap_or(as_of);
+                let rec = ScheduledReceipt {
+                    id: receipt_id.clone(),
+                    part_id: line.part_id.clone(),
+                    plant: po.plant.clone(),
+                    source: SupplySource::PurchaseOrder,
+                    due_date,
+                    qty: open_qty,
+                };
+                if let Some(wbs) = &line.wbs_id {
+                    mrp_v2
+                        .receipt_segments
+                        .insert(receipt_id.clone(), PlanningSegment::ProjectWbs(wbs.clone()));
+                    mrp_v2.scheduled_receipts.push(rec);
+                } else {
+                    mrp_input.scheduled_receipts.push(rec.clone());
+                    mrp_v2.scheduled_receipts.push(rec);
+                }
+                hydrated_po_receipt_ids.push(receipt_id);
+            }
+        }
+    }
+
+    // Filter PM outages to in-scope work centers / plants.
+    if scope_enforced {
+        let allowed_wcs: BTreeSet<WorkCenterId> = base_aps
+            .map(|cfg| cfg.work_centers.iter().map(|wc| wc.id.clone()).collect())
+            .unwrap_or_default();
+        hydrated_pm_outages.retain(|o| {
+            allowed_wcs.contains(&o.work_center_id)
+                || o.plant.as_ref().is_some_and(|p| allowed_plants.contains(p))
+        });
+    }
+    let excluded_q_stock_balances = if scope_enforced {
+        live_q_stock
+            .into_iter()
+            .filter(|((part_id, plant_id, _), _)| in_scope_part_plant(part_id, plant_id))
+            .collect()
+    } else {
+        live_q_stock
+    };
+
+    // 5. Inject live PM breakdown outages cleanly into `ApsConfig`.
+    let aps_config = base_aps.map(|cfg| {
+        let mut cloned = cfg.clone();
+        for outage in &hydrated_pm_outages {
+            cloned.inject_pm_outage(outage.clone());
+        }
+        cloned
+    });
+
+    Ok(StoreHydration {
+        mrp_input,
+        mrp_v2_input: mrp_v2,
+        aps_config,
+        excluded_q_stock_balances,
+        hydrated_po_receipt_ids,
+        hydrated_pm_outages,
+        saw_stock_events,
+    })
+}
+
+enum ParsedBucket {
+    Unrestricted,
+    ProjectQStock(String),
+    Excluded,
+}
+
+fn classify_stock_bucket(
+    bucket_val: Option<&serde_json::Value>,
+    fallback_wbs: Option<&serde_json::Value>,
+) -> ParsedBucket {
+    let Some(val) = bucket_val else {
+        return ParsedBucket::Unrestricted;
+    };
+    if let Some(s) = val.as_str() {
+        return match s {
+            "unrestricted" => ParsedBucket::Unrestricted,
+            "project_q_stock" => {
+                let wbs = fallback_wbs
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("UNASSIGNED")
+                    .to_string();
+                ParsedBucket::ProjectQStock(wbs)
+            }
+            _ => ParsedBucket::Excluded,
+        };
+    }
+    if let Some(obj) = val.as_object() {
+        let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        return match kind {
+            "unrestricted" => ParsedBucket::Unrestricted,
+            "project_q_stock" => {
+                let wbs = obj
+                    .get("wbs_id")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| fallback_wbs.and_then(|v| v.as_str()))
+                    .unwrap_or("UNASSIGNED")
+                    .to_string();
+                ParsedBucket::ProjectQStock(wbs)
+            }
+            _ => ParsedBucket::Excluded,
+        };
+    }
+    ParsedBucket::Excluded
+}
+
+fn parse_json_decimal(val: Option<&serde_json::Value>) -> Option<Decimal> {
+    let v = val?;
+    if let Some(s) = v.as_str() {
+        return s.parse::<Decimal>().ok();
+    }
+    if let Some(i) = v.as_i64() {
+        return Some(Decimal::from(i));
+    }
+    if let Some(f) = v.as_f64() {
+        return Decimal::try_from(f).ok();
+    }
+    None
 }
 
 /// Root independent order whose feasible delivery date slipped in the what-if scenario.
@@ -206,105 +884,12 @@ impl WhatIfScenario {
     pub fn materialize(&self) -> (MrpInput, Option<ApsConfig>) {
         let mut mrp = self.baseline_mrp.clone();
         let mut aps = self.baseline_aps.clone();
-
-        for delta in &self.deltas {
-            match delta {
-                WhatIfDelta::AddRushOrder(dem) => {
-                    mrp.independent_demands.push(dem.clone());
-                }
-                WhatIfDelta::SupplierLeadTimeSpike {
-                    part_id,
-                    extra_lead_days,
-                } => {
-                    for p in &mut mrp.parts {
-                        if &p.part_id == part_id {
-                            p.lead_days = p.lead_days.saturating_add(*extra_lead_days);
-                        }
-                    }
-                }
-                WhatIfDelta::SetLeadTime { part_id, lead_days } => {
-                    for p in &mut mrp.parts {
-                        if &p.part_id == part_id {
-                            p.lead_days = *lead_days;
-                        }
-                    }
-                }
-                WhatIfDelta::BomChange(change) => match change {
-                    BomChangeDelta::AddEdge(edge) => mrp.bom_edges.push(edge.clone()),
-                    BomChangeDelta::RemoveEdge { parent, child } => {
-                        mrp.bom_edges
-                            .retain(|e| !(&e.parent == parent && &e.child == child));
-                    }
-                    BomChangeDelta::UpdateQty {
-                        parent,
-                        child,
-                        new_qty_per,
-                    } => {
-                        for e in &mut mrp.bom_edges {
-                            if &e.parent == parent && &e.child == child {
-                                e.qty_per = *new_qty_per;
-                            }
-                        }
-                    }
-                    BomChangeDelta::SubstituteComponent {
-                        parent,
-                        old_child,
-                        new_child,
-                        qty_per,
-                    } => {
-                        for e in &mut mrp.bom_edges {
-                            if &e.parent == parent && &e.child == old_child {
-                                e.child = new_child.clone();
-                                if let Some(q) = qty_per {
-                                    e.qty_per = *q;
-                                }
-                            }
-                        }
-                    }
-                },
-                WhatIfDelta::WorkCenterOutage {
-                    work_center_id,
-                    start_date,
-                    end_date,
-                    reduced_capacity_minutes,
-                } => {
-                    if let Some(cfg) = &mut aps {
-                        cfg.set_outage(
-                            work_center_id.clone(),
-                            *start_date,
-                            *end_date,
-                            *reduced_capacity_minutes,
-                        );
-                    }
-                }
-                WhatIfDelta::AdjustInitialStock { part_id, delta_qty } => {
-                    let cur = mrp
-                        .initial_stock
-                        .entry(part_id.clone())
-                        .or_insert(Decimal::ZERO);
-                    *cur = (*cur + *delta_qty).max(Decimal::ZERO);
-                }
-                WhatIfDelta::CancelScheduledReceipt { receipt_id } => {
-                    mrp.scheduled_receipts.retain(|r| &r.id != receipt_id);
-                }
-            }
-        }
-
+        apply_deltas_to_legacy(&self.deltas, &mut mrp, &mut aps);
         (mrp, aps)
     }
 
     /// Runs baseline vs. scenario MRP + optional APS and computes the structured [`MrpDiff`].
     pub fn run(&self) -> ErpResult<WhatIfResult> {
-        self.run_internal(None)
-    }
-
-    /// Runs the scenario while also forking an isolated read-only-base [`InMemoryEventStore`].
-    pub fn run_with_store_fork(&self, source_store: &dyn EventStore) -> ErpResult<WhatIfResult> {
-        let forked = InMemoryEventStore::fork_from(source_store)?;
-        self.run_internal(Some(forked))
-    }
-
-    fn run_internal(&self, forked_store: Option<InMemoryEventStore>) -> ErpResult<WhatIfResult> {
         let baseline_mrp = run_mrp(&self.baseline_mrp)?;
         let (scenario_input, scenario_aps_cfg) = self.materialize();
         let scenario_mrp = run_mrp(&scenario_input)?;
@@ -329,8 +914,8 @@ impl WhatIfScenario {
         };
 
         let diff = compute_diff(
-            &self.baseline_mrp,
-            &scenario_input,
+            &self.baseline_mrp.to_v2(),
+            &scenario_input.to_v2(),
             &baseline_mrp,
             &scenario_mrp,
             baseline_aps.as_ref(),
@@ -344,8 +929,253 @@ impl WhatIfScenario {
             baseline_aps,
             scenario_aps,
             diff,
-            forked_store,
+            forked_store: None,
         })
+    }
+
+    /// Forks `source_store` into an isolated [`InMemoryEventStore`], hydrates live `StockLedger`
+    /// unrestricted balances (strictly excluding `ProjectQStock`), live open PO receipts, and live
+    /// PM breakdown outages from the forked store, and executes baseline vs. scenario MRP II + APS.
+    pub fn run_with_store_fork(&self, source_store: &dyn EventStore) -> ErpResult<WhatIfResult> {
+        let forked = InMemoryEventStore::fork_from(source_store)?;
+        let hydrated = hydrate_scenario_from_store(
+            &self.baseline_mrp,
+            self.baseline_aps.as_ref(),
+            &forked,
+            self.baseline_mrp.planning_date,
+        )?;
+
+        let base_v2 = hydrated.mrp_v2_input;
+        let base_aps_cfg = hydrated.aps_config;
+
+        let mut scen_v2 = base_v2.clone();
+        let mut scen_aps_cfg = base_aps_cfg.clone();
+        apply_deltas_to_v2(&self.deltas, &mut scen_v2, &mut scen_aps_cfg);
+
+        let baseline_mrp = run_mrp_v2(&base_v2)?;
+        let scenario_mrp = run_mrp_v2(&scen_v2)?;
+
+        let baseline_aps = match &base_aps_cfg {
+            Some(cfg) => Some(schedule_finite_capacity(
+                base_v2.planning_date,
+                cfg,
+                &baseline_mrp.planned_orders,
+                &baseline_mrp.pegging_links,
+            )?),
+            None => None,
+        };
+        let scenario_aps = match &scen_aps_cfg {
+            Some(cfg) => Some(schedule_finite_capacity(
+                scen_v2.planning_date,
+                cfg,
+                &scenario_mrp.planned_orders,
+                &scenario_mrp.pegging_links,
+            )?),
+            None => None,
+        };
+
+        let diff = compute_diff(
+            &base_v2,
+            &scen_v2,
+            &baseline_mrp,
+            &scenario_mrp,
+            baseline_aps.as_ref(),
+            scenario_aps.as_ref(),
+        );
+
+        Ok(WhatIfResult {
+            scenario_name: self.name.clone(),
+            baseline_mrp,
+            scenario_mrp,
+            baseline_aps,
+            scenario_aps,
+            diff,
+            forked_store: Some(forked),
+        })
+    }
+}
+
+fn apply_deltas_to_legacy(
+    deltas: &[WhatIfDelta],
+    mrp: &mut MrpInput,
+    aps: &mut Option<ApsConfig>,
+) {
+    for delta in deltas {
+        match delta {
+            WhatIfDelta::AddRushOrder(dem) => {
+                mrp.independent_demands.push(dem.clone());
+            }
+            WhatIfDelta::SupplierLeadTimeSpike {
+                part_id,
+                extra_lead_days,
+            } => {
+                for p in &mut mrp.parts {
+                    if &p.part_id == part_id {
+                        p.lead_days = p.lead_days.saturating_add(*extra_lead_days);
+                    }
+                }
+            }
+            WhatIfDelta::SetLeadTime { part_id, lead_days } => {
+                for p in &mut mrp.parts {
+                    if &p.part_id == part_id {
+                        p.lead_days = *lead_days;
+                    }
+                }
+            }
+            WhatIfDelta::BomChange(change) => apply_bom_change(change, &mut mrp.bom_edges),
+            WhatIfDelta::WorkCenterOutage {
+                work_center_id,
+                start_date,
+                end_date,
+                reduced_capacity_minutes,
+            } => {
+                if let Some(cfg) = aps {
+                    cfg.set_outage(
+                        work_center_id.clone(),
+                        *start_date,
+                        *end_date,
+                        *reduced_capacity_minutes,
+                    );
+                }
+            }
+            WhatIfDelta::AdjustInitialStock { part_id, delta_qty }
+            | WhatIfDelta::AdjustPlantInitialStock {
+                part_id, delta_qty, ..
+            } => {
+                let cur = mrp
+                    .initial_stock
+                    .entry(part_id.clone())
+                    .or_insert(Decimal::ZERO);
+                *cur = (*cur + *delta_qty).max(Decimal::ZERO);
+            }
+            WhatIfDelta::CancelScheduledReceipt { receipt_id } => {
+                mrp.scheduled_receipts.retain(|r| &r.id != receipt_id);
+            }
+            WhatIfDelta::SetPartProfile { .. } => {}
+        }
+    }
+}
+
+fn apply_deltas_to_v2(
+    deltas: &[WhatIfDelta],
+    mrp: &mut MrpV2Input,
+    aps: &mut Option<ApsConfig>,
+) {
+    for delta in deltas {
+        match delta {
+            WhatIfDelta::AddRushOrder(dem) => {
+                mrp.independent_demands.push(dem.clone());
+            }
+            WhatIfDelta::SupplierLeadTimeSpike {
+                part_id,
+                extra_lead_days,
+            } => {
+                for p in &mut mrp.parts {
+                    if &p.part_id == part_id {
+                        p.lead_days = p.lead_days.saturating_add(*extra_lead_days);
+                    }
+                }
+            }
+            WhatIfDelta::SetLeadTime { part_id, lead_days } => {
+                for p in &mut mrp.parts {
+                    if &p.part_id == part_id {
+                        p.lead_days = *lead_days;
+                    }
+                }
+            }
+            WhatIfDelta::BomChange(change) => apply_bom_change(change, &mut mrp.bom_edges),
+            WhatIfDelta::WorkCenterOutage {
+                work_center_id,
+                start_date,
+                end_date,
+                reduced_capacity_minutes,
+            } => {
+                if let Some(cfg) = aps {
+                    cfg.set_outage(
+                        work_center_id.clone(),
+                        *start_date,
+                        *end_date,
+                        *reduced_capacity_minutes,
+                    );
+                }
+            }
+            WhatIfDelta::AdjustInitialStock { part_id, delta_qty } => {
+                let mut touched_plant = false;
+                for ((pid, _), cur) in &mut mrp.plant_initial_stock {
+                    if pid == part_id {
+                        *cur = (*cur + *delta_qty).max(Decimal::ZERO);
+                        touched_plant = true;
+                    }
+                }
+                if !touched_plant {
+                    let cur = mrp
+                        .initial_stock
+                        .entry(part_id.clone())
+                        .or_insert(Decimal::ZERO);
+                    *cur = (*cur + *delta_qty).max(Decimal::ZERO);
+                }
+            }
+            WhatIfDelta::AdjustPlantInitialStock {
+                part_id,
+                plant,
+                delta_qty,
+            } => {
+                let cur = mrp
+                    .plant_initial_stock
+                    .entry((part_id.clone(), plant.clone()))
+                    .or_insert(Decimal::ZERO);
+                *cur = (*cur + *delta_qty).max(Decimal::ZERO);
+            }
+            WhatIfDelta::CancelScheduledReceipt { receipt_id } => {
+                mrp.scheduled_receipts.retain(|r| &r.id != receipt_id);
+            }
+            WhatIfDelta::SetPartProfile {
+                part_id,
+                plant,
+                profile,
+            } => {
+                for p in &mut mrp.parts {
+                    if &p.part_id == part_id && &p.plant == plant {
+                        p.apply_profile(profile.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_bom_change(change: &BomChangeDelta, bom_edges: &mut Vec<BomEdge>) {
+    match change {
+        BomChangeDelta::AddEdge(edge) => bom_edges.push(edge.clone()),
+        BomChangeDelta::RemoveEdge { parent, child } => {
+            bom_edges.retain(|e| !(&e.parent == parent && &e.child == child));
+        }
+        BomChangeDelta::UpdateQty {
+            parent,
+            child,
+            new_qty_per,
+        } => {
+            for e in bom_edges.iter_mut() {
+                if &e.parent == parent && &e.child == child {
+                    e.qty_per = *new_qty_per;
+                }
+            }
+        }
+        BomChangeDelta::SubstituteComponent {
+            parent,
+            old_child,
+            new_child,
+            qty_per,
+        } => {
+            for e in bom_edges.iter_mut() {
+                if &e.parent == parent && &e.child == old_child {
+                    e.child = new_child.clone();
+                    if let Some(q) = qty_per {
+                        e.qty_per = *q;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -356,13 +1186,13 @@ fn is_shortage_like(kind: MrpExceptionKind) -> bool {
     )
 }
 
-fn exception_key(e: &MrpException) -> (PartId, MrpExceptionKind, NaiveDate, Decimal) {
-    (e.part_id.clone(), e.kind, e.date, e.qty)
+fn exception_key(e: &MrpException) -> (PartId, Option<PlantId>, MrpExceptionKind, NaiveDate, Decimal) {
+    (e.part_id.clone(), e.plant.clone(), e.kind, e.date, e.qty)
 }
 
 fn compute_diff(
-    baseline_input: &MrpInput,
-    scenario_input: &MrpInput,
+    baseline_input: &MrpV2Input,
+    scenario_input: &MrpV2Input,
     base_mrp: &MrpOutput,
     scen_mrp: &MrpOutput,
     base_aps: Option<&ApsSchedule>,
@@ -395,8 +1225,6 @@ fn compute_diff(
         .cloned()
         .collect();
 
-    // Compute feasible completion date for every root independent demand in baseline vs scenario
-    // combining BOTH MRP lead-time pegging delays AND APS finite-capacity CTP slips!
     let base_root_dates = root_feasible_dates(baseline_input, base_mrp, base_aps);
     let scen_root_dates = root_feasible_dates(scenario_input, scen_mrp, scen_aps);
 
@@ -425,7 +1253,6 @@ fn compute_diff(
         }
     }
 
-    // Capacity bottleneck comparison across all work centers.
     let mut capacity_bottlenecks = Vec::new();
     if let (Some(b_aps), Some(s_aps)) = (base_aps, scen_aps) {
         let mut all_wcs: BTreeSet<WorkCenterId> = BTreeSet::new();
@@ -481,11 +1308,8 @@ fn compute_diff(
     }
 }
 
-/// Computes the earliest feasible delivery date for each root demand by combining:
-/// - Material lead-time shortages on any pegged planned order at ANY BOM level
-/// - Finite-capacity APS CTP completion dates on any pegged make order
 fn root_feasible_dates(
-    input: &MrpInput,
+    input: &MrpV2Input,
     mrp: &MrpOutput,
     aps: Option<&ApsSchedule>,
 ) -> BTreeMap<String, (NaiveDate, String)> {
@@ -501,8 +1325,6 @@ fn root_feasible_dates(
 
         for link in mrp.pegging_for_root_demand(&dem.id) {
             if let Some(plo) = plo_by_id.get(link.planned_order_id.as_str()) {
-                // Material lead-time slip: if a pegged order's start < planning_date,
-                // it shifts downstream delivery by `working_days_between(start_date, planning_date)`.
                 if plo.start_date < input.planning_date {
                     let slip_wd = input
                         .calendar
@@ -517,7 +1339,6 @@ fn root_feasible_dates(
                     }
                 }
 
-                // APS finite-capacity slip on any pegged Make order!
                 if let Some(sched) = aps {
                     if let Some(ctp) = sched.order_ctps.get(&plo.id) {
                         if ctp.ctp_date > plo.due_date {

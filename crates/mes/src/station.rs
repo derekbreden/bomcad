@@ -6,7 +6,7 @@ use std::fmt;
 
 use bomcad_erp_core::{CompanyCode, ErpError, ErpResult, PartId, PlantId, Qty, Revision};
 use bomcad_fit::{Kind as FitKind, Meant};
-use bomcad_ops::{RoutingOperation, WorkCenterId, WorkOrder, WorkOrderId};
+use bomcad_ops::{RoutingOperation, WorkCenterId, WorkOrder, WorkOrderId, WorkOrderStatus};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -492,6 +492,70 @@ impl DispatchQueue {
             .find(|item| item.status == QueueItemStatus::Queued)
     }
 
+    /// Returns all queue items for `station_id` excluding items whose work order is
+    /// [`WorkOrderStatus::Completed`] or [`WorkOrderStatus::Closed`].
+    pub fn ordered_for_station_excluding_closed(
+        &self,
+        station_id: &StationId,
+        work_orders: &BTreeMap<WorkOrderId, WorkOrder>,
+    ) -> Vec<&StationQueueItem> {
+        self.ordered_for_station(station_id)
+            .into_iter()
+            .filter(|item| !is_work_order_terminal(work_orders, &item.work_order_id))
+            .collect()
+    }
+
+    /// Returns only open (non-completed) dispatchable items for `station_id` whose parent
+    /// [`WorkOrder`] is NOT `Completed` or `Closed`.
+    pub fn open_for_station(
+        &self,
+        station_id: &StationId,
+        work_orders: &BTreeMap<WorkOrderId, WorkOrder>,
+    ) -> Vec<&StationQueueItem> {
+        self.ordered_for_station(station_id)
+            .into_iter()
+            .filter(|item| {
+                item.status != QueueItemStatus::Completed
+                    && !is_work_order_terminal(work_orders, &item.work_order_id)
+            })
+            .collect()
+    }
+
+    /// Returns all open (non-completed) dispatchable items for `work_center_id` whose parent
+    /// [`WorkOrder`] is NOT `Completed` or `Closed`.
+    pub fn open_for_work_center_with_orders(
+        &self,
+        work_center_id: &WorkCenterId,
+        work_orders: &BTreeMap<WorkOrderId, WorkOrder>,
+    ) -> Vec<(&StationId, &StationQueueItem)> {
+        self.open_for_work_center(work_center_id)
+            .into_iter()
+            .filter(|(_, item)| !is_work_order_terminal(work_orders, &item.work_order_id))
+            .collect()
+    }
+
+    /// Picks the highest-priority `Queued` item waiting at `station_id` whose parent
+    /// [`WorkOrder`] is NOT `Completed` or `Closed`.
+    pub fn next_ready_for_station_with_orders(
+        &self,
+        station_id: &StationId,
+        work_orders: &BTreeMap<WorkOrderId, WorkOrder>,
+    ) -> Option<&StationQueueItem> {
+        self.open_for_station(station_id, work_orders)
+            .into_iter()
+            .find(|item| item.status == QueueItemStatus::Queued)
+    }
+
+    /// Marks all queued/active items for `work_order_id` as [`QueueItemStatus::Completed`] when
+    /// the work order transitions to `Completed` or `Closed`.
+    pub fn mark_work_order_closed(&mut self, work_order_id: &WorkOrderId) {
+        for item in self.items.values_mut() {
+            if &item.work_order_id == work_order_id {
+                item.status = QueueItemStatus::Completed;
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.items.clear();
     }
@@ -503,4 +567,16 @@ impl DispatchQueue {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
+}
+
+fn is_work_order_terminal(
+    work_orders: &BTreeMap<WorkOrderId, WorkOrder>,
+    work_order_id: &WorkOrderId,
+) -> bool {
+    work_orders.get(work_order_id).is_some_and(|wo| {
+        matches!(
+            wo.status,
+            WorkOrderStatus::Completed | WorkOrderStatus::Closed
+        )
+    })
 }

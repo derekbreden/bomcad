@@ -107,6 +107,8 @@ pub fn render_shop_floor_traveler_pdf(
         work_order.id
     );
     meta.author = ctx.facility_name.clone();
+    meta.header_eyebrow = Some(ctx.facility_name.clone());
+    meta.show_barcode = true;
 
     let mut doc = PdfDocument::new(page_size, meta);
 

@@ -295,7 +295,7 @@ pub(crate) fn is_payable_account(code: &str) -> bool {
     )
 }
 
-pub(crate) fn build_income_statement_from_accounts(
+pub fn build_income_statement_from_accounts(
     company: CompanyCode,
     from: NaiveDate,
     to: NaiveDate,
@@ -334,7 +334,7 @@ pub(crate) fn build_income_statement_from_accounts(
                 _ => other_revenue += *bal,
             },
             AccountType::Expense => match code.as_str() {
-                accounts::COGS => cogs += *bal,
+                accounts::COGS | accounts::SUBCONTRACT_COGS => cogs += *bal,
                 accounts::INTERCOMPANY_COGS | accounts::INTERCOMPANY_SELLER_COGS => {
                     intercompany_cogs += *bal
                 }

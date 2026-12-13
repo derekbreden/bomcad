@@ -37,6 +37,7 @@ pub use order::{
 };
 pub use pm_plan::{ChecklistTask, PmDueEvaluation, PmPlan, PmPlanId, PmTrigger, PmTriggerReason};
 pub use registry::{
-    EquipmentOutcome, MaintenanceOrderOutcome, MaintenanceRegistry, MeterReadingOutcome,
-    PmEvaluationOutcome, PmPlanOutcome,
+    active_work_center_outages, active_work_center_outages_for_work_centers, EquipmentOutcome,
+    MaintenanceOrderOutcome, MaintenanceRegistry, MeterReadingOutcome, PmEvaluationOutcome,
+    PmPlanOutcome,
 };

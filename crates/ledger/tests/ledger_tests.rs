@@ -38,6 +38,11 @@ fn assert_fully_reconciled(ledger: &StockLedger) {
         "1310 WIP mismatch"
     );
     assert_eq!(
+        rec.subledger_by_account[&AccountCode::from(accounts::INVENTORY_AT_SUBCONTRACTOR)],
+        rec.gl_at_subcontractor_1315,
+        "1315 AtSubcontractor mismatch"
+    );
+    assert_eq!(
         rec.subledger_by_account[&AccountCode::from(accounts::INVENTORY_FG)],
         rec.gl_fg_1320,
         "1320 FG mismatch"
@@ -732,6 +737,7 @@ fn q_stock_isolation_and_quarantine_workflows() {
 
     let sum = ledger.part_summary(&PartId::from("SERVO-X"));
     assert_eq!(sum.unrestricted, Decimal::ZERO);
+    assert_eq!(sum.available, Decimal::ZERO);
     assert_eq!(sum.q_stock, Decimal::from(2)); // 5 - 3 + 2 - 2 = 2
     assert_eq!(sum.q_stock_by_wbs[&wbs_a], Decimal::from(2));
     assert_eq!(sum.quarantine, Decimal::ZERO);
@@ -5853,4 +5859,535 @@ fn rt1_p1_01_part_config_for_adapts_unregistered_default_standard_cost_across_cu
     let jp_led = StockLedger::project(&store, &jp01).unwrap();
     assert_fully_reconciled(&jp_led);
     assert_eq!(jp_led.total_stock_value(), dec(30000, 0)); // 2 * 15000 JPY FIFO actual cost
+}
+
+#[test]
+fn q_stock_isolated_from_general_available() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("marcus-db85");
+    let policy = LedgerPolicy::new(Currency::USD);
+    let part = PartId::from("MOTOR-BLDC-48V");
+    let wbs = WbsId::from("WBS-ETO-CRANE-01");
+
+    // Receive 10 unrestricted + 4 project Q-stock
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "MAIN",
+            part.clone(),
+            Qty::each(10),
+            dec(12500, 2),
+            d(2026, 4, 1),
+            "PO-GEN-10",
+        ),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "Q-PROJ",
+            part.clone(),
+            Qty::each(4),
+            dec(12500, 2),
+            d(2026, 4, 1),
+            "PO-ETO-4",
+        )
+        .with_bucket(StockBucket::ProjectQStock(wbs.clone())),
+    )
+    .unwrap();
+
+    let ledger = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    assert_fully_reconciled(&ledger);
+
+    let sum = ledger.part_summary(&part);
+    assert_eq!(sum.unrestricted, Decimal::from(10));
+    assert_eq!(sum.q_stock, Decimal::from(4));
+    assert_eq!(sum.q_stock_by_wbs[&wbs], Decimal::from(4));
+    assert_eq!(
+        sum.available,
+        Decimal::from(10),
+        "ProjectQStock (4) must NEVER leak into PartStockSummary.available!"
+    );
+    assert_eq!(sum.total_on_hand, Decimal::from(14));
+
+    // Reserving 3 from Unrestricted drops general available to 7; reserving 2 from Q-Stock
+    // must NOT reduce general unrestricted availability below 7.
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::reserve(
+            "US01",
+            "US-01",
+            "MAIN",
+            part.clone(),
+            Qty::each(3),
+            d(2026, 4, 2),
+            "WO-STD-1",
+        ),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::reserve(
+            "US01",
+            "US-01",
+            "Q-PROJ",
+            part.clone(),
+            Qty::each(2),
+            d(2026, 4, 2),
+            "WO-ETO-1",
+        )
+        .with_bucket(StockBucket::ProjectQStock(wbs.clone())),
+    )
+    .unwrap();
+
+    let ledger2 = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    assert_fully_reconciled(&ledger2);
+    let sum2 = ledger2.part_summary(&part);
+    assert_eq!(sum2.unrestricted, Decimal::from(10));
+    assert_eq!(sum2.reserved, Decimal::from(3));
+    assert_eq!(sum2.available, Decimal::from(7));
+    assert_eq!(sum2.q_stock, Decimal::from(4));
+    let q_key = StockKey::new(
+        "US01",
+        "US-01",
+        "Q-PROJ",
+        part,
+        StockBucket::ProjectQStock(wbs),
+        None,
+        None,
+    );
+    assert_eq!(ledger2.reserved(&q_key), Decimal::from(2));
+    assert_eq!(ledger2.available(&q_key), Decimal::from(2));
+}
+
+#[test]
+fn outside_processing_541_543_subcontractor_capitalization_and_reversal() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("owen-subcon");
+    let us01 = CompanyCode::from("US01");
+    let part = PartId::from("HSG-AL6061-ANOD");
+
+    let mut policy = LedgerPolicy::new(Currency::USD);
+    policy.register_part(PartValuationConfig::new(
+        part.clone(),
+        Unit::Ea,
+        ValuationMethod::Fifo,
+        InventoryClass::Wip,
+        Currency::USD,
+    ));
+
+    // Seed 10 machined housings in WIP (1310) across 2 FIFO layers:
+    // Layer 1: 4 pcs @ $35.00 = $140.00; Layer 2: 6 pcs @ $43.333333 = $260.00 -> total $400.00
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "WIP",
+            part.clone(),
+            Qty::each(4),
+            dec(3500, 2),
+            d(2026, 5, 1),
+            "WO-CNC-1A",
+        ),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "WIP",
+            part.clone(),
+            Qty::each(6),
+            "43.333333".parse().unwrap(),
+            d(2026, 5, 2),
+            "WO-CNC-1B",
+        ),
+    )
+    .unwrap();
+
+    // 1) SAP 541: Transfer 10 pcs from WIP (1310) -> AtSubcontractor (1315) at Milwaukee Anodizing
+    let m541 = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::transfer_to_subcontractor(
+            "US01",
+            "US-01",
+            "WIP",
+            part.clone(),
+            "V-MILW-ANOD",
+            Qty::each(10),
+            d(2026, 5, 3),
+            "SUB-PO-541",
+        )
+        .with_dest_location("SUBCON"),
+    )
+    .unwrap();
+
+    let mid = StockLedger::project(&store, &us01).unwrap();
+    assert_fully_reconciled(&mid);
+    let mid_rec = mid.reconcile();
+    assert_eq!(mid_rec.gl_wip_1310, Decimal::ZERO);
+    assert_eq!(mid_rec.gl_at_subcontractor_1315, dec(40000, 2));
+    let mid_sum = mid.part_summary(&part);
+    assert_eq!(mid_sum.unrestricted, Decimal::ZERO);
+    assert_eq!(mid_sum.available, Decimal::ZERO);
+    assert_eq!(mid_sum.at_subcontractor, Decimal::from(10));
+    assert_eq!(mid.at_subcontractor_for_vendor("V-MILW-ANOD").len(), 1);
+    let sub_key = StockKey::new(
+        "US01",
+        "US-01",
+        "SUBCON",
+        part.clone(),
+        StockBucket::AtSubcontractor {
+            vendor_id: "V-MILW-ANOD".to_string(),
+        },
+        None,
+        None,
+    );
+    let sub_layers = mid.fifo_layers(&sub_key);
+    assert_eq!(sub_layers.len(), 2);
+    assert_eq!(sub_layers[0].remaining_value, dec(14000, 2));
+    assert_eq!(sub_layers[1].remaining_value, dec(26000, 2));
+
+    // Verify StockBucket::AtSubcontractor serde JSON round-trip & backwards compatibility
+    let sub_json = serde_json::to_value(&sub_key.bucket).unwrap();
+    assert_eq!(
+        sub_json,
+        serde_json::json!({"kind": "at_subcontractor", "vendor_id": "V-MILW-ANOD"})
+    );
+    assert_eq!(
+        serde_json::from_value::<StockBucket>(sub_json).unwrap(),
+        sub_key.bucket
+    );
+    let q_json = serde_json::json!({"kind": "project_q_stock", "wbs_id": "WBS-100"});
+    assert_eq!(
+        serde_json::from_value::<StockBucket>(q_json).unwrap(),
+        StockBucket::ProjectQStock(WbsId::from("WBS-100"))
+    );
+
+    // 2) SAP 543 / 101-SUB: Receive 10 anodized pcs back from 1315 -> 1320 FG, atomically
+    //    capitalizing Milwaukee Anodizing fee of $150.00 ($15.00/pc) via Dr 1320 +$150 / Cr 2110 $150!
+    let m543 = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::receive_from_subcontractor(
+            "US01",
+            "US-01",
+            "FG01",
+            part.clone(),
+            "V-MILW-ANOD",
+            Qty::each(10),
+            dec(15000, 2),
+            d(2026, 5, 10),
+            "SUB-PO-541-GR",
+        )
+        .with_source_transit("US-01", "SUBCON")
+        .with_dest_inventory_class(InventoryClass::FinishedGoods),
+    )
+    .unwrap();
+
+    let after = StockLedger::project(&store, &us01).unwrap();
+    assert_fully_reconciled(&after);
+    let after_rec = after.reconcile();
+    assert_eq!(after_rec.gl_at_subcontractor_1315, Decimal::ZERO);
+    assert_eq!(after_rec.gl_fg_1320, dec(55000, 2)); // $400 material + $150 anodizing
+    assert_eq!(after_rec.difference, Decimal::ZERO);
+    assert!(after_rec.is_reconciled);
+
+    // Check explicit Dr 1320 +$150 / Cr 2110 $150 lines in 101-SUB journal
+    let je543 = m543.journal_entry.as_ref().unwrap();
+    assert!(je543.lines.iter().any(|l| {
+        l.account.as_str() == accounts::INVENTORY_FG && l.debit == dec(15000, 2)
+    }));
+    assert!(je543.lines.iter().any(|l| {
+        l.account.as_str() == accounts::GR_IR_CLEARING && l.credit == dec(15000, 2)
+    }));
+
+    // Check FIFO layers in FG01 increased by exact +$15.00/pc (+$60 on 4 pcs, +$90 on 6 pcs)
+    let fg_key = StockKey::new(
+        "US01",
+        "US-01",
+        "FG01",
+        part.clone(),
+        StockBucket::Unrestricted,
+        None,
+        None,
+    );
+    let fg_layers = after.fifo_layers(&fg_key);
+    assert_eq!(fg_layers.len(), 2);
+    assert_eq!(fg_layers[0].remaining_value, dec(20000, 2)); // $140 + $60
+    assert_eq!(fg_layers[0].unit_cost, dec(5000, 2)); // $50.00/pc
+    assert_eq!(fg_layers[1].remaining_value, dec(35000, 2)); // $260 + $90
+    assert_eq!(fg_layers[1].unit_cost, "58.333333".parse::<Decimal>().unwrap());
+
+    // 3) Full atomic reversal of 101-SUB then 541 restores exact 1310 WIP and 0.00 variance!
+    LedgerService::reverse_movement(&store, &admin, m543.stock_event_id, "wrong spec", d(2026, 5, 11))
+        .unwrap();
+    let rev_543 = StockLedger::project(&store, &us01).unwrap();
+    assert_fully_reconciled(&rev_543);
+    assert_eq!(rev_543.reconcile().gl_at_subcontractor_1315, dec(40000, 2));
+    assert_eq!(rev_543.reconcile().gl_fg_1320, Decimal::ZERO);
+
+    LedgerService::reverse_movement(&store, &admin, m541.stock_event_id, "cancel outproc", d(2026, 5, 12))
+        .unwrap();
+    let rev_541 = StockLedger::project(&store, &us01).unwrap();
+    assert_fully_reconciled(&rev_541);
+    assert_eq!(rev_541.reconcile().gl_at_subcontractor_1315, Decimal::ZERO);
+    assert_eq!(rev_541.reconcile().gl_wip_1310, dec(40000, 2));
+}
+
+#[test]
+fn bar_stock_remnants_saw_kerf_mtr_heat_certs_and_auto_stub_scrap() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("owen-saw");
+    let us01 = CompanyCode::from("US01");
+    let plant = PlantId::from("US-01");
+    let part = PartId::from("BAR-6061T6-2DIA");
+
+    // 1) Bar/Lb/Inch dimensional conversions
+    let bar_len = BarStockConverter::standard_bars_to_inches(Decimal::ONE).unwrap();
+    assert_eq!(bar_len, Decimal::from(144));
+    let cost_per_in =
+        BarStockConverter::cost_per_in_from_bar_price(dec(19200, 2), bar_len).unwrap();
+    assert_eq!(cost_per_in, "1.333333".parse::<Decimal>().unwrap());
+
+    let cs = CrossSection::Round {
+        diameter_in: dec(20, 1),
+    };
+    let density = alloy_density_lb_per_in3("6061-T6").expect("6061 density");
+    let bar_wt_lb = BarStockConverter::inches_to_lb(bar_len, &cs, density).unwrap();
+    assert!(bar_wt_lb > Decimal::from(44) && bar_wt_lb < Decimal::from(45));
+    let roundtrip_in = BarStockConverter::lb_to_inches(bar_wt_lb, &cs, density).unwrap();
+    assert!((roundtrip_in - bar_len).abs() < "0.001".parse::<Decimal>().unwrap());
+
+    // 2) Receive 1x 12-ft bar (144 in @ $1.333333/in = $192.00) with Ryerson MTR & Heat #AL6061-H88412
+    let rcv = RemnantService::receive_bar(
+        &store,
+        &admin,
+        "saw-ui",
+        ReceiveBarRequest {
+            remnant_id: "REM-H88412-01".into(),
+            company: us01.clone(),
+            plant: plant.clone(),
+            part_id: part.clone(),
+            alloy: "6061-T6".into(),
+            cross_section: cs,
+            original_length_in: dec(144000, 3),
+            min_usable_length_in: dec(4000, 3),
+            saw_kerf_in: dec(125, 3),
+            unit_cost_per_in: cost_per_in,
+            currency: Currency::USD,
+            heat_number: "AL6061-H88412".into(),
+            dfars_melt_country: Some("US".into()),
+            mtr_attachment_id: Some("MTR-RYERSON-88412.pdf".into()),
+            lot_id: Some(LotId::from("LOT-H88412")),
+            rack_location: "RACK-BAR-A1".into(),
+            posting_date: d(2026, 6, 1),
+            reference: "PO-RYERSON-88412".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(rcv.remnant.original_value, dec(19200, 2));
+    assert_eq!(rcv.remnant.remaining_length_in, dec(144000, 3));
+    assert!(rcv.remnant.is_dfars_compliant());
+    assert_eq!(
+        rcv.remnant.mtr_attachment_id.as_deref(),
+        Some("MTR-RYERSON-88412.pdf")
+    );
+
+    // 3) Cut 10 blanks (2.250 in part + 0.125 in saw kerf = 2.375 in each -> 23.750 in total)
+    let cut1 = RemnantService::cut_blanks(
+        &store,
+        &admin,
+        "saw-ui",
+        CutBlanksRequest {
+            company: us01.clone(),
+            remnant_id: "REM-H88412-01".into(),
+            order_id: "WO-CNC-101".into(),
+            blank_count: 10,
+            blank_length_in: dec(2250, 3),
+            saw_kerf_override_in: None,
+            posting_date: d(2026, 6, 2),
+            reference: "SAW-CUT-101".into(),
+            wbs_id: None,
+            cost_center: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(cut1.total_consumed_in, dec(23750, 3));
+    assert_eq!(cut1.remnant.remaining_length_in, dec(120250, 3));
+    assert_eq!(cut1.cut_value.amount, dec(3167, 2)); // 23.75 * 1.333333 = $31.67
+    assert_eq!(cut1.remnant.remaining_value, dec(16033, 2));
+    assert_eq!(cut1.remnant.status, RemnantStatus::Available);
+    assert!(!cut1.auto_scrapped_stub);
+
+    // 4) Cut 50 more blanks (50 * 2.375 = 118.750 in), leaving 1.500 in < min_usable_length_in (4.000 in)
+    //    -> MUST automatically transition to ScrappedStub and emit balanced 5120 scrap variance!
+    let cut2 = RemnantService::cut_blanks(
+        &store,
+        &admin,
+        "saw-ui",
+        CutBlanksRequest {
+            company: us01.clone(),
+            remnant_id: "REM-H88412-01".into(),
+            order_id: "WO-CNC-102".into(),
+            blank_count: 50,
+            blank_length_in: dec(2250, 3),
+            saw_kerf_override_in: None,
+            posting_date: d(2026, 6, 3),
+            reference: "SAW-CUT-102".into(),
+            wbs_id: None,
+            cost_center: None,
+        },
+    )
+    .unwrap();
+    assert!(cut2.auto_scrapped_stub);
+    assert_eq!(cut2.remnant.remaining_length_in, dec(1500, 3));
+    assert_eq!(cut2.remnant.status, RemnantStatus::ScrappedStub);
+    assert_eq!(cut2.remnant.remaining_value, Decimal::ZERO);
+    let scrap_je = cut2
+        .scrap_journal_entry
+        .as_ref()
+        .expect("balanced scrap JE");
+    scrap_je.validate_balanced().unwrap();
+    assert!(scrap_je
+        .lines
+        .iter()
+        .any(|l| l.account.as_str() == accounts::SCRAP_CYCLE_VARIANCE && l.debit > Decimal::ZERO));
+    assert!(scrap_je
+        .lines
+        .iter()
+        .any(|l| l.account.as_str() == accounts::INVENTORY_RAW && l.credit > Decimal::ZERO));
+
+    // 5) Replay RemnantLedger::project(events) deterministically & trace MTR heat number
+    let all_events = bomcad_erp_core::EventStore::query(
+        &store,
+        &bomcad_erp_core::EventFilter::default(),
+    )
+    .unwrap();
+    let rem_ledger = RemnantLedger::project(&all_events).unwrap();
+    let rec = rem_ledger.get("REM-H88412-01").unwrap();
+    assert_eq!(rec.status, RemnantStatus::ScrappedStub);
+    assert_eq!(rec.remaining_length_in, dec(1500, 3));
+    assert_eq!(rec.cut_history.len(), 2);
+    assert_eq!(rem_ledger.by_heat_number("AL6061-H88412").len(), 1);
+    assert_eq!(rem_ledger.cuts_for_order("WO-CNC-101").len(), 1);
+    assert_eq!(
+        rem_ledger.cuts_for_order("WO-CNC-101")[0]
+            .0
+            .mtr_attachment_id
+            .as_deref(),
+        Some("MTR-RYERSON-88412.pdf")
+    );
+
+    // 6) Verify StockLedger::reconcile() stays 100% reconciled (0.00 variance) across 1300/1310/5120!
+    let stock_ledger = StockLedger::project(&store, &us01).unwrap();
+    assert_fully_reconciled(&stock_ledger);
+    assert_eq!(stock_ledger.gl_balance(accounts::INVENTORY_RAW), Decimal::ZERO);
+    assert_eq!(
+        stock_ledger.gl_balance(accounts::INVENTORY_WIP)
+            + stock_ledger.gl_balance(accounts::SCRAP_CYCLE_VARIANCE),
+        dec(19200, 2)
+    );
+}
+
+#[test]
+fn landed_cost_capitalization_fifo_layer_reconciles_to_gl() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("priya-landed");
+    let us01 = CompanyCode::from("US01");
+    let part = PartId::from("PCB-CTRL-CN01");
+    let policy = LedgerPolicy::new(Currency::USD);
+
+    // Receive 50 pcs @ $18.50 = $925.00
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            part.clone(),
+            Qty::each(50),
+            dec(1850, 2),
+            d(2026, 7, 1),
+            "PO-CN-50",
+        ),
+    )
+    .unwrap();
+
+    // Capitalize DHL freight ($92.50) + Section 301 China tariff ($231.25) = $323.75
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::capitalize_landed_cost(
+            "US01",
+            "US-01",
+            "RAW",
+            part.clone(),
+            dec(32375, 2),
+            d(2026, 7, 2),
+            "LC-DHL-301",
+        ),
+    )
+    .unwrap();
+
+    let led = StockLedger::project(&store, &us01).unwrap();
+    assert_fully_reconciled(&led);
+    let key = StockKey::new(
+        "US01",
+        "US-01",
+        "RAW",
+        part.clone(),
+        StockBucket::Unrestricted,
+        None,
+        None,
+    );
+    let layers = led.fifo_layers(&key);
+    assert_eq!(layers.len(), 1);
+    assert_eq!(layers[0].remaining_value, dec(124875, 2)); // $925.00 + $323.75
+    assert_eq!(layers[0].unit_cost, "24.975".parse::<Decimal>().unwrap()); // $24.98/pc at 2dp!
+    assert_eq!(led.gl_balance(accounts::INVENTORY_RAW), dec(124875, 2));
+    assert_eq!(led.gl_balance(accounts::GR_IR_CLEARING), dec(-124875, 2));
+
+    // Deliver 10 pcs -> COGS absorbs exact capitalized unit cost ($249.75) and stays reconciled!
+    let deliv = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::sales_delivery(
+            "US01",
+            "US-01",
+            "RAW",
+            part,
+            Qty::each(10),
+            d(2026, 7, 5),
+            "SO-CN-10",
+        ),
+    )
+    .unwrap();
+    assert_eq!(deliv.total_value.amount, dec(24975, 2));
+    assert_fully_reconciled(&StockLedger::project(&store, &us01).unwrap());
 }

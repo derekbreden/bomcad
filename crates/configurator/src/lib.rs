@@ -5,6 +5,7 @@
 //! and interference proofs.
 
 pub mod catalog;
+pub mod custom_family;
 pub mod error;
 pub mod geometry;
 pub mod model;
@@ -13,6 +14,10 @@ pub mod solver;
 pub use catalog::{
     SodaDispenserGeometryBuilder, VoltTrackGeometryBuilder, soda_dispenser_family,
     soda_dispenser_model, volttrack_family, volttrack_model,
+};
+pub use custom_family::{
+    DynamicClearanceCheck, DynamicFamilyCatalog, DynamicGeometryBuilder, DynamicGeometrySpec,
+    DynamicProductFamily, DynamicSolidPrimitive, DynamicSolidSpec, FamilySummary,
 };
 pub use error::{ConfiguratorError, ConfiguratorResult, ConstraintViolation};
 pub use geometry::{

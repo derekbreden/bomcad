@@ -84,6 +84,9 @@ pub struct SolidChange {
     /// Too many triangles for its volumes to be measured ([`MEASURED_TRIANGLES`]).
     #[serde(default)]
     pub large: bool,
+    /// Earlier solid's name when matched across a rename by [`compare_scenes_with_fallback`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_from_name: Option<String>,
 }
 
 /// The most triangles a changed solid may have, in its two versions together, for its volumes
@@ -292,7 +295,7 @@ fn run(
     Ok((summary, computed))
 }
 
-/// Compares `before` with `after`, in memory.
+/// Compares `before` with `after`, in memory, matching solids strictly by exact name.
 pub fn compare(before: &Scene, after: &Scene, options: &Options) -> Result<Comparison> {
     let started = Instant::now();
     let mut solids = Vec::new();
@@ -310,6 +313,309 @@ pub fn compare(before: &Scene, after: &Scene, options: &Options) -> Result<Compa
         meta: json!({ "compare": { "version": VERSION, "before": before.digest, "after": after.digest } }),
     };
     Ok(Comparison { summary, scene, computed, ms: started.elapsed().as_secs_f64() * 1000.0 })
+}
+
+/// Compares `before` with `after` using default [`Options`], matching solids by exact name first
+/// and then pairing remaining unmatched single-solid or renamed solids (e.g. `Bracket_RevA` vs
+/// `Bracket_RevB`) by closest geometric signature (volume, bounds, surface area, centroid, stem)
+/// so customer Rev A vs Rev B exports never falsely report 100% deleted + 100% added.
+pub fn compare_scenes_with_fallback(before: &Scene, after: &Scene) -> Result<Comparison> {
+    compare_scenes_with_fallback_options(before, after, &Options::default())
+}
+
+/// Same as [`compare_scenes_with_fallback`] with explicit visual [`Options`].
+pub fn compare_scenes_with_fallback_options(
+    before: &Scene,
+    after: &Scene,
+    options: &Options,
+) -> Result<Comparison> {
+    let started = Instant::now();
+    let identical = before.digest == after.digest && !before.digest.is_empty();
+
+    // Pass 1: exact name match
+    let mut earlier_by_name: HashMap<&str, usize> = before
+        .solids
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.name.as_str(), i))
+        .collect();
+    let mut matched_before_for_after: Vec<Option<usize>> = vec![None; after.solids.len()];
+    let mut used_before = vec![false; before.solids.len()];
+
+    for (ai, solid) in after.solids.iter().enumerate() {
+        if let Some(bi) = earlier_by_name.remove(solid.name.as_str()) {
+            matched_before_for_after[ai] = Some(bi);
+            used_before[bi] = true;
+        }
+    }
+
+    // Pass 2: geometric signature fallback for unmatched solids
+    let unmatched_before: Vec<usize> = (0..before.solids.len())
+        .filter(|&i| !used_before[i])
+        .collect();
+    let unmatched_after: Vec<usize> = (0..after.solids.len())
+        .filter(|&i| matched_before_for_after[i].is_none())
+        .collect();
+
+    if !unmatched_before.is_empty() && !unmatched_after.is_empty() {
+        for (bi, ai) in match_fallback_solids(&unmatched_before, &unmatched_after, before, after) {
+            matched_before_for_after[ai] = Some(bi);
+            used_before[bi] = true;
+        }
+    }
+
+    let mut summary = Summary {
+        same: 0,
+        remeshed: 0,
+        moved: 0,
+        changed: 0,
+        added: 0,
+        removed: 0,
+        shape_changed: false,
+        solids: Vec::new(),
+        added_mm3: Some(0.0),
+        removed_mm3: Some(0.0),
+        precision_mm3: 0.0,
+        moved_mm: 0.0,
+        mesh_mm: 0.0,
+        size_before: None,
+        size_after: None,
+        words: String::new(),
+    };
+    let mut out_solids = Vec::new();
+    let (mut box_before, mut box_after) = (None, None);
+    let mut computed = 0usize;
+
+    for (ai, solid) in after.solids.iter().enumerate() {
+        grow(&mut box_after, solid.bounds());
+        match matched_before_for_after[ai] {
+            None => {
+                summary.added += 1;
+                summary.solids.push(whole(solid, Change::Added));
+                out_solids.push(solid.clone());
+            }
+            Some(bi) if identical && before.solids[bi].name == solid.name => {
+                summary.same += 1;
+                grow(&mut box_before, solid.bounds());
+                out_solids.push(solid.clone());
+            }
+            Some(bi) => {
+                let old = &before.solids[bi];
+                grow(&mut box_before, old.bounds());
+                if old.indices == solid.indices && old.positions == solid.positions {
+                    summary.same += 1;
+                    out_solids.push(solid.clone());
+                    continue;
+                }
+                computed += 1;
+                let (mut change, made) = pair(old, solid, options)?;
+                if old.name != solid.name {
+                    change.matched_from_name = Some(old.name.clone());
+                }
+                match change.change {
+                    Change::Remeshed => summary.remeshed += 1,
+                    Change::Moved => summary.moved += 1,
+                    _ => summary.changed += 1,
+                }
+                summary.solids.push(change);
+                out_solids.push(solid.clone());
+                out_solids.extend(made);
+            }
+        }
+    }
+
+    for (bi, old) in before.solids.iter().enumerate() {
+        if used_before[bi] {
+            continue;
+        }
+        grow(&mut box_before, old.bounds());
+        summary.removed += 1;
+        summary.solids.push(whole(old, Change::Removed));
+        let mut was = old.clone();
+        was.name = format!("{WAS}{}", old.name);
+        out_solids.push(was);
+    }
+
+    summary.size_before = size_of(box_before);
+    summary.size_after = size_of(box_after);
+    for s in summary
+        .solids
+        .iter()
+        .filter(|s| !matches!(s.change, Change::Remeshed | Change::Moved))
+    {
+        let measured = s.closed && !s.large;
+        summary.added_mm3 = summary
+            .added_mm3
+            .zip(if measured { Some(s.added_mm3.unwrap_or(0.0)) } else { None })
+            .map(|(a, b)| a + b);
+        summary.removed_mm3 = summary
+            .removed_mm3
+            .zip(if measured { Some(s.removed_mm3.unwrap_or(0.0)) } else { None })
+            .map(|(a, b)| a + b);
+        summary.precision_mm3 += s.precision_mm3.unwrap_or(0.0);
+        summary.moved_mm = summary.moved_mm.max(s.moved_mm.unwrap_or(0.0));
+    }
+    summary.mesh_mm = summary
+        .solids
+        .iter()
+        .filter_map(|s| s.mesh_mm)
+        .fold(0.0, f64::max);
+    summary.shape_changed = summary.changed + summary.moved + summary.added + summary.removed > 0;
+    summary.words = words(&summary);
+
+    let scene = Scene {
+        digest: String::new(),
+        format: Format::Payload,
+        units: Units::Millimetre,
+        up: Up::Z,
+        solids: out_solids,
+        meta: json!({
+            "compare": {
+                "version": VERSION,
+                "before": before.digest,
+                "after": after.digest,
+                "name_fallback": true
+            }
+        }),
+    };
+    Ok(Comparison {
+        summary,
+        scene,
+        computed,
+        ms: started.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+struct GeometricSignature {
+    centroid: [f64; 3],
+    sorted_extents: [f64; 3],
+    diag: f64,
+    volume: f64,
+    surface_area: f64,
+    stem: String,
+}
+
+fn revision_stem(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    for sep in ["_rev", "-rev", " rev", ".rev", "_v", "-v"] {
+        if let Some(idx) = lower.rfind(sep) {
+            let suffix = &lower[idx + sep.len()..];
+            let trimmed = suffix.trim_start_matches(['_', '-', ' ']);
+            if !trimmed.is_empty()
+                && trimmed.len() <= 6
+                && trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                return lower[..idx].trim_end_matches(['_', '-', ' ', '.']).to_string();
+            }
+        }
+    }
+    lower
+}
+
+fn geometric_signature(solid: &Solid) -> GeometricSignature {
+    let (centroid, mut sorted_extents, diag, bbox_vol) = match solid.bounds() {
+        Some([lo, hi]) => {
+            let ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+            let cen = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
+            let d = (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt();
+            (cen, ext, d, ext[0] * ext[1] * ext[2])
+        }
+        None => ([0.0; 3], [0.0; 3], 0.0, 0.0),
+    };
+    sorted_extents.sort_by(|a, b| a.total_cmp(b));
+
+    let mut signed_vol6 = 0.0f64;
+    let mut area = 0.0f64;
+    for tri in solid.indices.chunks_exact(3) {
+        let [i0, i1, i2] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+        if i0 >= solid.positions.len() || i1 >= solid.positions.len() || i2 >= solid.positions.len() {
+            continue;
+        }
+        let a = solid.positions[i0].map(f64::from);
+        let b = solid.positions[i1].map(f64::from);
+        let c = solid.positions[i2].map(f64::from);
+        signed_vol6 += a[0] * (b[1] * c[2] - b[2] * c[1])
+            + a[1] * (b[2] * c[0] - b[0] * c[2])
+            + a[2] * (b[0] * c[1] - b[1] * c[0]);
+        let ux = b[0] - a[0];
+        let uy = b[1] - a[1];
+        let uz = b[2] - a[2];
+        let vx = c[0] - a[0];
+        let vy = c[1] - a[1];
+        let vz = c[2] - a[2];
+        let nx = uy * vz - uz * vy;
+        let ny = uz * vx - ux * vz;
+        let nz = ux * vy - uy * vx;
+        area += 0.5 * (nx * nx + ny * ny + nz * nz).sqrt();
+    }
+    let mesh_vol = (signed_vol6 / 6.0).abs();
+    let volume = if mesh_vol > 1e-6 { mesh_vol } else { bbox_vol };
+
+    GeometricSignature {
+        centroid,
+        sorted_extents,
+        diag,
+        volume,
+        surface_area: area,
+        stem: revision_stem(&solid.name),
+    }
+}
+
+fn match_fallback_solids(
+    unmatched_before: &[usize],
+    unmatched_after: &[usize],
+    before: &Scene,
+    after: &Scene,
+) -> Vec<(usize, usize)> {
+    // Single-solid revision comparison (e.g. `Bracket_RevA.step` vs `Bracket_RevB.step`): always pair.
+    if unmatched_before.len() == 1 && unmatched_after.len() == 1 {
+        return vec![(unmatched_before[0], unmatched_after[0])];
+    }
+
+    let sig_b: Vec<GeometricSignature> = unmatched_before
+        .iter()
+        .map(|&i| geometric_signature(&before.solids[i]))
+        .collect();
+    let sig_a: Vec<GeometricSignature> = unmatched_after
+        .iter()
+        .map(|&i| geometric_signature(&after.solids[i]))
+        .collect();
+
+    let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
+    for (bi_pos, sb) in sig_b.iter().enumerate() {
+        for (ai_pos, sa) in sig_a.iter().enumerate() {
+            let max_vol = sb.volume.max(sa.volume).max(1e-6);
+            let vol_diff = (sb.volume - sa.volume).abs() / max_vol;
+            let max_diag = sb.diag.max(sa.diag).max(1e-6);
+            let ext_diff = measure::len(measure::sub(sb.sorted_extents, sa.sorted_extents)) / max_diag;
+            let max_area = sb.surface_area.max(sa.surface_area).max(1e-6);
+            let area_diff = (sb.surface_area - sa.surface_area).abs() / max_area;
+            let cen_diff =
+                (measure::len(measure::sub(sb.centroid, sa.centroid)) / max_diag.max(1.0)).min(2.0);
+            let stem_bonus = if !sb.stem.is_empty() && sb.stem == sa.stem {
+                -0.25
+            } else {
+                0.0
+            };
+            let cost = 0.40 * vol_diff + 0.35 * ext_diff + 0.15 * area_diff + 0.10 * cen_diff + stem_bonus;
+            if cost <= 0.85 {
+                candidates.push((cost, bi_pos, ai_pos));
+            }
+        }
+    }
+    candidates.sort_by(|x, y| x.0.total_cmp(&y.0));
+
+    let mut used_b = vec![false; unmatched_before.len()];
+    let mut used_a = vec![false; unmatched_after.len()];
+    let mut pairs = Vec::new();
+    for (_, bi_pos, ai_pos) in candidates {
+        if !used_b[bi_pos] && !used_a[ai_pos] {
+            used_b[bi_pos] = true;
+            used_a[ai_pos] = true;
+            pairs.push((unmatched_before[bi_pos], unmatched_after[ai_pos]));
+        }
+    }
+    pairs
 }
 
 /// What [`compare_files`] made.
@@ -364,6 +670,7 @@ fn whole(solid: &Solid, change: Change) -> SolidChange {
         size_before: if change == Change::Removed { size } else { None },
         size_after: if change == Change::Added { size } else { None },
         large: false,
+        matched_from_name: None,
     }
 }
 
@@ -420,6 +727,7 @@ fn pair(before: &Solid, after: &Solid, options: &Options) -> Result<(SolidChange
                 size_before: size_of(before.bounds()),
                 size_after: size_of(after.bounds()),
                 large: false,
+                matched_from_name: None,
             };
             return Ok((moved, vec![was]));
         }
@@ -449,6 +757,7 @@ fn pair(before: &Solid, after: &Solid, options: &Options) -> Result<(SolidChange
         size_before: size_of(before.bounds()),
         size_after: size_of(after.bounds()),
         large: false,
+        matched_from_name: None,
     };
     if !forward.changed() && !back.changed() {
         change.closed = true;

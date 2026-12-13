@@ -16,9 +16,11 @@
 //!   lot and serial genealogy ([`StockLedger::trace_lot`], [`StockLedger::trace_serial`]).
 
 pub mod projection;
+pub mod remnants;
 pub mod service;
 pub mod types;
 
 pub use projection::*;
+pub use remnants::*;
 pub use service::*;
 pub use types::*;

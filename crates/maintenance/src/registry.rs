@@ -107,6 +107,18 @@ struct BreakdownReportedPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct BreakdownResolvedPayload {
+    order_id: MaintenanceOrderId,
+    equipment_id: EquipmentId,
+    work_center_id: WorkCenterId,
+    resolved_date: NaiveDate,
+    actual_downtime_minutes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_cause: Option<String>,
+    resolution: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct OrderStartedPayload {
     order_id: MaintenanceOrderId,
     start_date: NaiveDate,
@@ -1496,6 +1508,8 @@ impl MaintenanceRegistry {
 
             let company = projected.company.clone();
             let eq_id = projected.equipment_id.clone();
+            let is_breakdown = projected.kind == MaintenanceOrderKind::Breakdown;
+            let wc_id = projected.work_center_id.clone();
 
             let mut ev = reg.build_event(
                 &company,
@@ -1516,7 +1530,26 @@ impl MaintenanceRegistry {
             );
             ev.id = ev_id;
 
-            let appended = reg.append_plant_events_expected(store, &[ev])?;
+            let mut batch = vec![ev];
+            if is_breakdown {
+                batch.push(reg.build_event(
+                    &company,
+                    actor,
+                    "pm.breakdown_resolved",
+                    serde_json::to_value(BreakdownResolvedPayload {
+                        order_id: order_id.clone(),
+                        equipment_id: eq_id.clone(),
+                        work_center_id: wc_id,
+                        resolved_date: input.completion_date,
+                        actual_downtime_minutes: input.actual_downtime_minutes,
+                        root_cause: input.root_cause.clone(),
+                        resolution: "Completed".into(),
+                    })?,
+                    None,
+                ));
+            }
+
+            let appended = reg.append_plant_events_expected(store, &batch)?;
 
             Ok(MaintenanceOrderOutcome {
                 order: reg.orders[order_id].clone(),
@@ -1527,8 +1560,49 @@ impl MaintenanceRegistry {
         })
     }
 
-    /// Cancels an open maintenance order (`pm.order_cancelled`) and restores equipment availability
-    /// when no other breakdown or in-progress PM remains active.
+    /// Resolves an active machine breakdown, restoring equipment availability (when no other
+    /// breakdown/PM remains active) and persisting canonical `pm.order_completed` +
+    /// `pm.breakdown_resolved` events in `store`.
+    pub fn resolve_breakdown(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        order_id: &MaintenanceOrderId,
+        resolved_date: NaiveDate,
+        actual_downtime_minutes: u32,
+        root_cause: Option<String>,
+    ) -> ErpResult<MaintenanceOrderOutcome> {
+        let order = self.orders.get(order_id).ok_or_else(|| {
+            ErpError::NotFound(format!("maintenance order '{order_id}' not found"))
+        })?;
+        if order.kind != MaintenanceOrderKind::Breakdown {
+            return Err(ErpError::Validation(format!(
+                "maintenance order '{order_id}' is {:?}, not a Breakdown order",
+                order.kind
+            )));
+        }
+        self.complete_order(
+            store,
+            actor,
+            order_id,
+            CompleteMaintenanceOrderInput {
+                completion_date: resolved_date,
+                actual_downtime_minutes,
+                completed_checklist_steps: Vec::new(),
+                spare_issues: Vec::new(),
+                auto_issue_reserved_spares: false,
+                labor_entries: Vec::new(),
+                root_cause,
+                overhead_account: None,
+                inventory_account: None,
+                labor_account: None,
+            },
+        )
+    }
+
+    /// Cancels an open maintenance order (`pm.order_cancelled`, plus `pm.breakdown_resolved` for
+    /// breakdown orders) and restores equipment availability when no other breakdown or in-progress
+    /// PM remains active.
     pub fn cancel_order(
         &mut self,
         store: &dyn EventStore,
@@ -1563,6 +1637,8 @@ impl MaintenanceRegistry {
 
             let company = order.company.clone();
             let eq_id = order.equipment_id.clone();
+            let is_breakdown = order.kind == MaintenanceOrderKind::Breakdown;
+            let wc_id = order.work_center_id.clone();
             let ev = reg.build_event(
                 &company,
                 actor,
@@ -1574,7 +1650,25 @@ impl MaintenanceRegistry {
                 })?,
                 None,
             );
-            let appended = reg.append_plant_events_expected(store, &[ev])?;
+            let mut batch = vec![ev];
+            if is_breakdown {
+                batch.push(reg.build_event(
+                    &company,
+                    actor,
+                    "pm.breakdown_resolved",
+                    serde_json::to_value(BreakdownResolvedPayload {
+                        order_id: order_id.clone(),
+                        equipment_id: eq_id.clone(),
+                        work_center_id: wc_id,
+                        resolved_date: cancel_date,
+                        actual_downtime_minutes: 0,
+                        root_cause: None,
+                        resolution: format!("Cancelled: {reason}"),
+                    })?,
+                    None,
+                ));
+            }
+            let appended = reg.append_plant_events_expected(store, &batch)?;
 
             Ok(MaintenanceOrderOutcome {
                 order: reg.orders[order_id].clone(),
@@ -1611,6 +1705,89 @@ impl MaintenanceRegistry {
         let map: BTreeMap<WorkCenterId, &WorkCenter> =
             work_centers.iter().map(|wc| (wc.id.clone(), wc)).collect();
         self.export_aps_outages_internal(Some(&map), horizon_from, horizon_to)
+    }
+
+    /// Exports all active outages for `company` (optional filter) as of `as_of`:
+    /// - Every unresolved `Breakdown` remains active until `pm.breakdown_resolved` / completion
+    ///   (extending `end_date` to `as_of` if repair has overrun `estimated_repair_end`).
+    /// - Open `Preventive` / `Calibration` orders remain active while `scheduled_end >= as_of`.
+    pub fn active_outages_as_of(
+        &self,
+        company: Option<&CompanyCode>,
+        as_of: NaiveDate,
+        work_centers: Option<&[WorkCenter]>,
+    ) -> Vec<WorkCenterOutage> {
+        let wc_map: Option<BTreeMap<WorkCenterId, &WorkCenter>> = work_centers.map(|wcs| {
+            wcs.iter().map(|wc| (wc.id.clone(), wc)).collect()
+        });
+        let mut outages = Vec::new();
+        for order in self.orders.values() {
+            if let Some(co) = company
+                && &order.company != co
+            {
+                continue;
+            }
+            if !order.status.is_open() {
+                continue;
+            }
+            let (start, end) = match order.kind {
+                MaintenanceOrderKind::Breakdown => {
+                    let end = if order.scheduled_start <= as_of {
+                        order.scheduled_end.max(as_of)
+                    } else {
+                        order.scheduled_end
+                    };
+                    (order.scheduled_start, end)
+                }
+                MaintenanceOrderKind::Preventive | MaintenanceOrderKind::Calibration => {
+                    if order.scheduled_end < as_of {
+                        continue;
+                    }
+                    (order.scheduled_start, order.scheduled_end)
+                }
+            };
+            let share = self
+                .equipment
+                .get(&order.equipment_id)
+                .map(|e| e.work_center_capacity_share)
+                .unwrap_or(Decimal::ONE);
+            let nominal_cap = wc_map
+                .as_ref()
+                .and_then(|m| m.get(&order.work_center_id))
+                .map(|wc| wc.daily_capacity_minutes)
+                .unwrap_or(DEFAULT_SHIFT_MINUTES);
+            let machine_cap = machine_daily_capacity(nominal_cap, share);
+            let reduced_capacity_minutes = match order.kind {
+                MaintenanceOrderKind::Breakdown => nominal_cap.saturating_sub(machine_cap),
+                MaintenanceOrderKind::Preventive | MaintenanceOrderKind::Calibration => {
+                    let lost_day1 = order.estimated_downtime_minutes.min(machine_cap);
+                    nominal_cap.saturating_sub(lost_day1)
+                }
+            };
+            let reason = match &order.failure_mode {
+                Some(fm) => format!("Breakdown ({}): {}", fm, order.description),
+                None => format!("{:?}: {}", order.kind, order.description),
+            };
+            outages.push(WorkCenterOutage {
+                order_id: order.order_id.clone(),
+                equipment_id: order.equipment_id.clone(),
+                work_center_id: order.work_center_id.clone(),
+                kind: order.kind,
+                start_date: start,
+                end_date: end,
+                downtime_minutes: order.estimated_downtime_minutes,
+                capacity_share: share,
+                reduced_capacity_minutes,
+                reason,
+            });
+        }
+        outages.sort_by(|a, b| {
+            a.work_center_id
+                .cmp(&b.work_center_id)
+                .then_with(|| a.start_date.cmp(&b.start_date))
+                .then_with(|| a.order_id.cmp(&b.order_id))
+        });
+        outages
     }
 
     fn export_aps_outages_internal(
@@ -2258,6 +2435,36 @@ impl MaintenanceRegistry {
                     self.recompute_equipment_status(&id);
                 }
             }
+            "pm.breakdown_resolved" => {
+                let p: BreakdownResolvedPayload = serde_json::from_value(ev.payload.clone())?;
+                let eq_id = if let Some(o) = self.orders.get_mut(&p.order_id) {
+                    if ev.company != o.company {
+                        return Err(ErpError::Validation(format!(
+                            "cross-tenant pm.breakdown_resolved rejected for '{}' (owned by '{}', event by '{}')",
+                            o.order_id, o.company, ev.company
+                        )));
+                    }
+                    if !o.status.is_terminal() {
+                        if o.actual_start.is_none() {
+                            o.actual_start = Some(o.scheduled_start);
+                        }
+                        o.actual_end = Some(p.resolved_date);
+                        o.actual_downtime_minutes = p.actual_downtime_minutes;
+                        o.status = MaintenanceOrderStatus::Completed;
+                        if let Some(rc) = p.root_cause {
+                            o.root_cause = Some(rc);
+                        }
+                        Some(o.equipment_id.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(id) = eq_id {
+                    self.recompute_equipment_status(&id);
+                }
+            }
             "pm.order_cancelled" => {
                 let p: OrderCancelledPayload = serde_json::from_value(ev.payload.clone())?;
                 let eq_id = if let Some(o) = self.orders.get_mut(&p.order_id) {
@@ -2335,6 +2542,61 @@ fn apply_spare_issues_to_order(
         order.issued_spares.push(rec.clone());
     }
     Ok(())
+}
+
+/// Reads all persistent `pm.*` events (`pm.breakdown_reported`, `pm.breakdown_resolved`,
+/// `pm.order_created`, `pm.order_completed`, `pm.order_cancelled`, etc.) for `company` directly
+/// from `store` across all plants and server reloads, returning every live [`WorkCenterOutage`]
+/// active as of `as_of` for `MD04` and finite-capacity `APS`.
+pub fn active_work_center_outages(
+    store: &dyn EventStore,
+    company: &CompanyCode,
+    as_of: NaiveDate,
+) -> ErpResult<Vec<WorkCenterOutage>> {
+    active_work_center_outages_for_work_centers(store, company, as_of, None)
+}
+
+/// Work-center-calibrated variant of [`active_work_center_outages`] that resolves exact
+/// `reduced_capacity_minutes` against `work_centers` when provided.
+pub fn active_work_center_outages_for_work_centers(
+    store: &dyn EventStore,
+    company: &CompanyCode,
+    as_of: NaiveDate,
+    work_centers: Option<&[WorkCenter]>,
+) -> ErpResult<Vec<WorkCenterOutage>> {
+    let events = store.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some(PM_AGGREGATE_TYPE.into()),
+        ..Default::default()
+    })?;
+
+    let mut by_plant: BTreeMap<PlantId, Vec<&EventEnvelope>> = BTreeMap::new();
+    for ev in &events {
+        if &ev.company != company {
+            continue;
+        }
+        let Some(plant) = ev.plant.clone() else {
+            continue;
+        };
+        by_plant.entry(plant).or_default().push(ev);
+    }
+
+    let mut outages = Vec::new();
+    for (plant, plant_events) in by_plant {
+        let mut reg = MaintenanceRegistry::new(plant, "pm-outage-query");
+        for ev in plant_events {
+            reg.apply_event(ev)?;
+        }
+        outages.extend(reg.active_outages_as_of(Some(company), as_of, work_centers));
+    }
+
+    outages.sort_by(|a, b| {
+        a.work_center_id
+            .cmp(&b.work_center_id)
+            .then_with(|| a.start_date.cmp(&b.start_date))
+            .then_with(|| a.order_id.cmp(&b.order_id))
+    });
+    Ok(outages)
 }
 
 #[cfg(test)]

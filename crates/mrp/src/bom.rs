@@ -1,6 +1,6 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use bomcad_erp_core::{ErpError, ErpResult, PartId};
+use bomcad_erp_core::{ErpError, ErpResult, PartId, PlantId};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -313,5 +313,276 @@ impl CompactBom {
 
     pub fn llc_of(&self, part: &PartId) -> Option<u32> {
         self.part_to_idx.get(part).map(|&idx| self.llc[idx as usize])
+    }
+}
+
+/// Plant-scoped directed parent -> child Bill of Materials edge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlantBomEdge {
+    pub plant: PlantId,
+    pub parent: PartId,
+    pub child: PartId,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty_per: Decimal,
+    /// Optional component scrap allowance as a decimal fraction (e.g. `0.05` = 5% scrap).
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub scrap_rate: Decimal,
+}
+
+impl PlantBomEdge {
+    pub fn new(
+        plant: impl Into<PlantId>,
+        parent: impl Into<PartId>,
+        child: impl Into<PartId>,
+        qty_per: Decimal,
+    ) -> Self {
+        Self {
+            plant: plant.into(),
+            parent: parent.into(),
+            child: child.into(),
+            qty_per,
+            scrap_rate: Decimal::ZERO,
+        }
+    }
+
+    pub fn with_scrap_rate(mut self, scrap_rate: Decimal) -> Self {
+        self.scrap_rate = scrap_rate;
+        self
+    }
+
+    pub fn checked_effective_qty_per(&self) -> ErpResult<Decimal> {
+        let factor = Decimal::ONE.checked_add(self.scrap_rate).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "numeric overflow computing scrap factor for plant BOM edge ({}) {} -> {}",
+                self.plant, self.parent, self.child
+            ))
+        })?;
+        self.qty_per.checked_mul(factor).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "numeric overflow computing effective_qty_per for plant BOM edge ({}) {} -> {}",
+                self.plant, self.parent, self.child
+            ))
+        })
+    }
+}
+
+/// Edge classification inside the combined multi-plant BOM + STO + Discontinuation DAG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiPlantEdgeKind {
+    /// Standard parent -> child BOM explosion edge (effective qty per parent unit).
+    Bom,
+    /// `SOBSL=40` cross-plant Stock Transfer Order dependency (`dest_plant -> source_plant`).
+    StockTransfer,
+    /// `DISKZ=1` material discontinuation redirect (`discontinued_part -> followup_part`).
+    Discontinuation,
+}
+
+/// Directed edge between two `(PartId, PlantId)` planning nodes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiPlantDagEdge {
+    pub from: (PartId, PlantId),
+    pub to: (PartId, PlantId),
+    pub kind: MultiPlantEdgeKind,
+    pub effective_qty_per: Decimal,
+}
+
+/// Combined multi-plant BOM + STO (`SOBSL=40`) + Discontinuation Low-Level Code DAG.
+///
+/// Guarantees that:
+/// - Every BOM parent is processed strictly before its child (`llc[child] >= llc[parent] + 1`)
+/// - Every receiving plant of an STO is processed strictly before its supplying `source_plant`
+/// - Every discontinued part is processed strictly before its `followup_part`
+/// - Any BOM cycle or cross-plant STO transfer cycle is rejected with an explicit cycle path.
+#[derive(Debug, Clone)]
+pub struct MultiPlantBom {
+    pub node_to_idx: BTreeMap<(PartId, PlantId), u32>,
+    pub idx_to_node: Vec<(PartId, PlantId)>,
+    pub bom_children: Vec<Vec<(u32, Decimal)>>,
+    pub llc: Vec<u32>,
+    pub max_llc: u32,
+    pub level_nodes: Vec<Vec<u32>>,
+}
+
+impl MultiPlantBom {
+    pub fn build(
+        nodes: &[(PartId, PlantId)],
+        edges: &[MultiPlantDagEdge],
+    ) -> ErpResult<Self> {
+        let mut node_to_idx: BTreeMap<(PartId, PlantId), u32> = BTreeMap::new();
+        let mut idx_to_node: Vec<(PartId, PlantId)> = Vec::new();
+
+        let mut intern = |node: &(PartId, PlantId)| -> u32 {
+            if let Some(&idx) = node_to_idx.get(node) {
+                idx
+            } else {
+                let idx = idx_to_node.len() as u32;
+                node_to_idx.insert(node.clone(), idx);
+                idx_to_node.push(node.clone());
+                idx
+            }
+        };
+
+        for n in nodes {
+            intern(n);
+        }
+        for e in edges {
+            if e.kind == MultiPlantEdgeKind::Bom && e.effective_qty_per <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "BOM edge ({}@{}) -> ({}@{}) must have qty_per > 0",
+                    e.from.0, e.from.1, e.to.0, e.to.1
+                )));
+            }
+            intern(&e.from);
+            intern(&e.to);
+        }
+
+        let n = idx_to_node.len();
+        let mut all_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut bom_children: Vec<Vec<(u32, Decimal)>> = vec![Vec::new(); n];
+        let mut in_degree: Vec<u32> = vec![0; n];
+
+        for e in edges {
+            let u = node_to_idx[&e.from];
+            let v = node_to_idx[&e.to];
+            if u == v {
+                let kind_label = match e.kind {
+                    MultiPlantEdgeKind::Bom => "BOM",
+                    MultiPlantEdgeKind::StockTransfer => "STO transfer",
+                    MultiPlantEdgeKind::Discontinuation => "discontinuation follow-up",
+                };
+                return Err(ErpError::Validation(format!(
+                    "{kind_label} cycle detected: self-loop on '{}@{}'",
+                    e.from.0, e.from.1
+                )));
+            }
+            all_adj[u as usize].push(v);
+            in_degree[v as usize] += 1;
+            if e.kind == MultiPlantEdgeKind::Bom {
+                bom_children[u as usize].push((v, e.effective_qty_per));
+            }
+        }
+
+        // Kahn's topological sort across the combined BOM + STO + Discontinuation DAG.
+        let mut llc = vec![0u32; n];
+        let mut queue = VecDeque::new();
+        for (idx, &deg) in in_degree.iter().enumerate() {
+            if deg == 0 {
+                queue.push_back(idx as u32);
+            }
+        }
+
+        let mut visited = 0usize;
+        let mut max_llc = 0u32;
+        while let Some(u) = queue.pop_front() {
+            visited += 1;
+            let u_llc = llc[u as usize];
+            if u_llc > max_llc {
+                max_llc = u_llc;
+            }
+            for &v in &all_adj[u as usize] {
+                let cand = u_llc + 1;
+                if cand > llc[v as usize] {
+                    llc[v as usize] = cand;
+                }
+                in_degree[v as usize] -= 1;
+                if in_degree[v as usize] == 0 {
+                    queue.push_back(v);
+                }
+            }
+        }
+
+        if visited != n {
+            let cycle_desc = Self::find_cycle_path(n, &all_adj, &in_degree, &idx_to_node);
+            return Err(ErpError::Validation(format!(
+                "BOM/STO cycle detected: {cycle_desc}"
+            )));
+        }
+
+        let mut level_nodes: Vec<Vec<u32>> = vec![Vec::new(); (max_llc as usize) + 1];
+        for (idx, &l) in llc.iter().enumerate() {
+            level_nodes[l as usize].push(idx as u32);
+        }
+        // Sort nodes deterministically within each LLC level by `(part_id, plant_id)`.
+        for bucket in &mut level_nodes {
+            bucket.sort_by(|&a, &b| idx_to_node[a as usize].cmp(&idx_to_node[b as usize]));
+        }
+
+        Ok(Self {
+            node_to_idx,
+            idx_to_node,
+            bom_children,
+            llc,
+            max_llc,
+            level_nodes,
+        })
+    }
+
+    fn find_cycle_path(
+        n: usize,
+        adj: &[Vec<u32>],
+        remaining_in_degree: &[u32],
+        idx_to_node: &[(PartId, PlantId)],
+    ) -> String {
+        let mut color = vec![0u8; n];
+        let mut stack = Vec::new();
+        for start in 0..n {
+            if remaining_in_degree[start] == 0 || color[start] != 0 {
+                continue;
+            }
+            if let Some(cycle) = Self::dfs_cycle(
+                start as u32,
+                adj,
+                remaining_in_degree,
+                &mut color,
+                &mut stack,
+            ) {
+                return cycle
+                    .into_iter()
+                    .map(|idx| {
+                        let (p, pl) = &idx_to_node[idx as usize];
+                        format!("{}@{}", p.0, pl.0)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+            }
+        }
+        "cyclic dependency".into()
+    }
+
+    fn dfs_cycle(
+        u: u32,
+        adj: &[Vec<u32>],
+        remaining_in_degree: &[u32],
+        color: &mut [u8],
+        stack: &mut Vec<u32>,
+    ) -> Option<Vec<u32>> {
+        color[u as usize] = 1;
+        stack.push(u);
+        for &v in &adj[u as usize] {
+            if remaining_in_degree[v as usize] == 0 {
+                continue;
+            }
+            if color[v as usize] == 1 {
+                let pos = stack.iter().position(|&x| x == v).unwrap_or(0);
+                let mut cyc = stack[pos..].to_vec();
+                cyc.push(v);
+                return Some(cyc);
+            }
+            if color[v as usize] == 0 {
+                if let Some(cyc) = Self::dfs_cycle(v, adj, remaining_in_degree, color, stack) {
+                    return Some(cyc);
+                }
+            }
+        }
+        stack.pop();
+        color[u as usize] = 2;
+        None
+    }
+
+    pub fn nodes_at_level(&self, level: u32) -> &[u32] {
+        self.level_nodes
+            .get(level as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 }

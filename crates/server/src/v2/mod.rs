@@ -1,9 +1,19 @@
-//! Wave 1 (`S1-PLATFORM`) fail-closed multi-tenant `/api/v2/*` HTTP control plane.
+//! Wave 1 & Wave 2 fail-closed multi-tenant `/api/v2/*` HTTP control plane.
 
+pub mod analyzers_routes;
 pub mod auth_routes;
+pub mod cad_routes;
+pub mod docs_routes;
+pub mod finance_routes;
 pub mod health;
+pub mod integrations_routes;
 pub mod master_routes;
 pub mod middleware;
+pub mod migrations_routes;
+pub mod mrp_routes;
+pub mod odata_routes;
+pub mod ops_routes;
+pub mod proposals_routes;
 pub mod state;
 pub mod tenants_routes;
 
@@ -90,13 +100,164 @@ pub fn v2_nested_router(state: Arc<V2State>) -> Router {
             "/tenants/{tenant}/master/{kind}/{id}/restore",
             post(master_routes::restore_master_entity),
         )
+        // Wave 2 Finance, Books Op-Bridge & CPA Accountant Exports
+        .route(
+            "/tenants/{tenant}/finance/trial-balance",
+            get(finance_routes::get_trial_balance),
+        )
+        .route(
+            "/tenants/{tenant}/finance/statements",
+            get(finance_routes::get_financial_statements),
+        )
+        .route(
+            "/tenants/{tenant}/finance/dimension-pnl",
+            get(finance_routes::get_dimension_pnl),
+        )
+        .route(
+            "/tenants/{tenant}/finance/journal",
+            post(finance_routes::post_journal),
+        )
+        .route(
+            "/tenants/{tenant}/finance/journal/{id}/reverse",
+            post(finance_routes::post_reverse_journal),
+        )
+        .route(
+            "/tenants/{tenant}/finance/periods/{period}/close",
+            post(finance_routes::post_close_period),
+        )
+        .route(
+            "/tenants/{tenant}/finance/periods/{period}/reopen",
+            post(finance_routes::post_reopen_period),
+        )
+        .route(
+            "/tenants/{tenant}/finance/1099-summary",
+            get(finance_routes::get_1099_summary),
+        )
+        .route(
+            "/tenants/{tenant}/books/op/{op}",
+            post(finance_routes::post_books_op),
+        )
+        .route(
+            "/tenants/{tenant}/exports/accountant/download",
+            get(finance_routes::download_accountant_zip),
+        )
+        .route(
+            "/tenants/{tenant}/exports/accountant/adjustments",
+            post(finance_routes::post_cpa_adjustments),
+        )
+        // Wave 2 Live Multi-Plant MRP II (MD04, MD07, Forked What-If, Planned Order Conversion)
+        .route(
+            "/tenants/{tenant}/mrp/md04",
+            get(mrp_routes::get_mrp_md04),
+        )
+        .route(
+            "/tenants/{tenant}/mrp/md07",
+            get(mrp_routes::get_mrp_md07),
+        )
+        .route(
+            "/tenants/{tenant}/mrp/what-if",
+            post(mrp_routes::post_mrp_what_if),
+        )
+        .route(
+            "/tenants/{tenant}/mrp/planned-orders/{id}/convert",
+            post(mrp_routes::post_convert_planned_order),
+        )
+        // Wave 2 Stock Ledger, Bar Remnants, Landed Cost, MES Clocking, Scrap/Remake, Costing & Quote Matrix
+        .route(
+            "/tenants/{tenant}/ledger/stock",
+            get(ops_routes::get_ledger_stock),
+        )
+        .route(
+            "/tenants/{tenant}/ledger/movements",
+            post(ops_routes::post_ledger_movement),
+        )
+        .route(
+            "/tenants/{tenant}/ledger/remnants",
+            get(ops_routes::get_ledger_remnants),
+        )
+        .route(
+            "/tenants/{tenant}/ledger/remnants/receive",
+            post(ops_routes::post_receive_remnant),
+        )
+        .route(
+            "/tenants/{tenant}/ledger/remnants/cut",
+            post(ops_routes::post_cut_remnant),
+        )
+        .route(
+            "/tenants/{tenant}/procure/landed-cost",
+            post(ops_routes::post_procure_landed_cost),
+        )
+        .route(
+            "/tenants/{tenant}/mes/clock",
+            post(ops_routes::post_mes_clock),
+        )
+        .route(
+            "/tenants/{tenant}/ops/scrap-remake",
+            post(ops_routes::post_ops_scrap_remake),
+        )
+        .route(
+            "/tenants/{tenant}/ops/work-orders/{id}/costing",
+            get(ops_routes::get_work_order_costing),
+        )
+        .route(
+            "/tenants/{tenant}/sales/quote-matrix",
+            post(ops_routes::post_sales_quote_matrix),
+        )
+        // Wave 2 White-Label PDF & Honest Compliance Packet Generators
+        .route(
+            "/tenants/{tenant}/docs/quote",
+            post(docs_routes::post_docs_quote),
+        )
+        .route(
+            "/tenants/{tenant}/docs/check",
+            post(docs_routes::post_docs_check),
+        )
+        .route(
+            "/tenants/{tenant}/docs/fai",
+            post(docs_routes::post_docs_fai),
+        )
+        .route(
+            "/tenants/{tenant}/docs/coc",
+            post(docs_routes::post_docs_coc),
+        )
+        .route(
+            "/tenants/{tenant}/docs/cert-packet",
+            post(docs_routes::post_docs_cert_packet),
+        )
+        // Wave 2 CAD Bridge, CNC Analysis, NC Toolpath Analysis & Subtractive Compare-ECO
+        .route(
+            "/tenants/{tenant}/cad/sync",
+            post(cad_routes::post_cad_sync),
+        )
+        .route(
+            "/tenants/{tenant}/cad/cnc-analyze",
+            post(cad_routes::post_cad_cnc_analyze),
+        )
+        .route(
+            "/tenants/{tenant}/cad/nc-analyze",
+            post(cad_routes::post_cad_nc_analyze),
+        )
+        .route(
+            "/tenants/{tenant}/cad/compare-eco",
+            post(cad_routes::post_cad_compare_eco),
+        )
+        // Wave 3 ProposalBus, Deterministic Analyzers, External Integrations & Migrations
+        .merge(proposals_routes::router())
+        .merge(analyzers_routes::router())
+        .merge(integrations_routes::router())
+        .merge(migrations_routes::router())
+        // Wave 2 Authenticated Live CQRS SAP S/4HANA OData v4 Bridge
+        .with_state(state.clone())
+        .nest(
+            "/tenants/{tenant}/odata",
+            odata_routes::tenant_odata_router(state.clone()),
+        )
         .fallback(middleware::v2_not_found_handler)
         .method_not_allowed_fallback(middleware::v2_method_not_allowed_handler)
         .layer(axum_middleware::from_fn_with_state(
-            state.clone(),
+            state,
             middleware::v2_cors_middleware,
         ))
-        .with_state(state)
 }
 
 /// Builds the standalone `/api/v2/*` Axum [`Router`] with strict CORS and canonical JSON envelopes.

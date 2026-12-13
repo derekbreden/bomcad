@@ -3,7 +3,7 @@ use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use bomcad_erp_core::{Actor, CompanyCode, Currency, ErpError, ErpResult, Role};
+use bomcad_erp_core::{Actor, CompanyCode, Currency, ErpError, ErpResult, Role, Unit};
 
 /// Canonical writer ID for Books domain events.
 pub const BOOKS_WRITER_ID: &str = "bomcad-books";
@@ -250,6 +250,27 @@ pub fn decimal_to_cents(amount: Decimal) -> i64 {
 /// Formats a decimal to fixed 2-decimal string (e.g. `"1325.00"`).
 pub fn fmt_money_2(amount: Decimal) -> String {
     format!("{:.2}", round_ccy(amount, Currency::USD))
+}
+
+/// Flexible unit deserializer accepting `"ea"`, `"in"`, `"ft"`, `"lb"`, `"kg"`, etc. via `Unit::parse`.
+pub fn de_unit_flex<'de, D>(deserializer: D) -> Result<Unit, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer)?;
+    Unit::parse(&s).map_err(serde::de::Error::custom)
+}
+
+/// Flexible optional unit deserializer.
+pub fn de_opt_unit_flex<'de, D>(deserializer: D) -> Result<Option<Unit>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<String>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(s) if s.trim().is_empty() => Ok(None),
+        Some(s) => Unit::parse(&s).map(Some).map_err(serde::de::Error::custom),
+    }
 }
 
 /// Helper to convert a `NaiveDate` to deterministic noon UTC timestamp.

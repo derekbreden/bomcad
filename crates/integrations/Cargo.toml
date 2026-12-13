@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+aes-gcm = "0.10"
 base64.workspace = true
 bomcad-books.workspace = true
 bomcad-compliance.workspace = true
@@ -22,6 +23,7 @@ bomcad-sap-bridge.workspace = true
 chrono.workspace = true
 csv.workspace = true
 hex.workspace = true
+hkdf = "0.12"
 hmac.workspace = true
 rand.workspace = true
 reqwest.workspace = true

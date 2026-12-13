@@ -194,8 +194,8 @@ impl PayrollBatch {
 
 impl FinanceEngine {
     /// Imports a validated [`PayrollBatch`] across cost centers into `5300` (`PAYROLL_EXPENSE`),
-    /// `2220` (`WITHHOLDING_TAX_PAYABLE`), `2200` (`TAX_PAYABLE`), and net cash clearing (`1100`
-    /// by default), emitting both `journal.posted` and `payroll.imported` atomically.
+    /// `2220` (`WITHHOLDING_TAX_PAYABLE`), `2230` (`EMPLOYER_PAYROLL_TAX_PAYABLE`), and net cash
+    /// clearing (`1100` by default), emitting both `journal.posted` and `payroll.imported` atomically.
     pub fn import_payroll_batch(
         &self,
         store: &dyn EventStore,
@@ -247,7 +247,7 @@ impl FinanceEngine {
         }
         if totals.total_employer_taxes > Decimal::ZERO {
             lines.push(JournalLine::credit(
-                accounts::TAX_PAYABLE,
+                accounts::EMPLOYER_PAYROLL_TAX_PAYABLE,
                 totals.total_employer_taxes,
                 batch.currency,
                 format!("Employer payroll tax payable - batch {}", batch.batch_id),

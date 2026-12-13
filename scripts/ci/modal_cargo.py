@@ -63,7 +63,7 @@ LOCAL_CARGO_HOME = Path("/tmp/cargo-home")
 WORK_DIR = Path("/tmp/work")
 TARGET_DIR = Path("/tmp/target")
 
-BUNDLE_ROOTS = ("Cargo.toml", "Cargo.lock", "crates", "examples", "step")
+BUNDLE_ROOTS = ("Cargo.toml", "Cargo.lock", "crates", "examples", "step", "web/mcp-app/dist/viewer.html")
 EXCLUDED_DIRS = frozenset(
     {
         "target",
@@ -133,6 +133,8 @@ def _should_exclude_rel(rel_posix: str) -> bool:
     parts = Path(rel_posix).parts
     if not parts:
         return True
+    if rel_posix.startswith("examples/pump-mount/") or rel_posix == "web/mcp-app/dist/viewer.html":
+        return False
     if any(part in EXCLUDED_DIRS for part in parts):
         return True
     low = rel_posix.lower()

@@ -326,7 +326,7 @@ pub struct CreateSalesOrderRequest {
     pub to_item: Vec<CreateSalesOrderItemRequest>,
 }
 
-fn checked_round_money_scale(v: Decimal, dp: u32, field: &str) -> WireResult<Decimal> {
+pub(crate) fn checked_round_money_scale(v: Decimal, dp: u32, field: &str) -> WireResult<Decimal> {
     let mut r = v.round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
     if r.scale() < dp {
         let shift = dp - r.scale();
@@ -854,186 +854,31 @@ impl ODataDataset {
         read_lock(&self.sales_orders).len()
     }
 
-    fn create_sales_order(&self, req: CreateSalesOrderRequest) -> WireResult<SalesOrderEntity> {
-        let sales_organization = req.sales_organization.trim().to_string();
-        if sales_organization.is_empty() {
-            return Err(WireError::ODataValidation(
-                "SalesOrganization is required".into(),
-            ));
-        }
-        let sold_to_party = req.sold_to_party.trim().to_string();
-        if sold_to_party.is_empty() {
-            return Err(WireError::ODataValidation(
-                "SoldToParty is required".into(),
-            ));
-        }
-        let sales_order_type = req.sales_order_type.trim().to_string();
-        if sales_order_type.is_empty() {
-            return Err(WireError::ODataValidation(
-                "SalesOrderType cannot be empty".into(),
-            ));
-        }
-        let purchase_order_by_customer = req.purchase_order_by_customer.trim().to_string();
-        let req_plant = req.plant.trim().to_string();
-        let currency = Currency::new(&req.transaction_currency)?;
-        let dp = currency.minor_units();
+    pub(crate) fn snapshot_products(&self) -> Vec<ProductEntity> {
+        read_lock(&self.products).clone()
+    }
 
-        // Validate and compute all line/header monetary amounts BEFORE acquiring any write lock.
-        let mut prepared_items = Vec::with_capacity(req.to_item.len());
-        let mut seen_item_nos: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::new();
-        let mut computed_total = Decimal::ZERO;
-        for (idx, it) in req.to_item.into_iter().enumerate() {
-            let material = it.material.trim().to_string();
-            if material.is_empty() {
-                return Err(WireError::ODataValidation(format!(
-                    "to_Item[{idx}].Material cannot be empty"
-                )));
-            }
-            let requested_quantity_unit = it.requested_quantity_unit.trim().to_string();
-            if requested_quantity_unit.is_empty() {
-                return Err(WireError::ODataValidation(format!(
-                    "to_Item[{idx}].RequestedQuantityUnit cannot be empty"
-                )));
-            }
-            if it.requested_quantity <= Decimal::ZERO {
-                return Err(WireError::ODataValidation(format!(
-                    "to_Item[{idx}].RequestedQuantity must be positive"
-                )));
-            }
-            if let Some(n) = it.net_amount
-                && n < Decimal::ZERO
-            {
-                return Err(WireError::ODataValidation(format!(
-                    "to_Item[{idx}].NetAmount cannot be negative, got {n}"
-                )));
-            }
-            if let Some(u) = it.unit_price
-                && u < Decimal::ZERO
-            {
-                return Err(WireError::ODataValidation(format!(
-                    "to_Item[{idx}].UnitPrice cannot be negative, got {u}"
-                )));
-            }
-            let net_amount = match (it.net_amount, it.unit_price) {
-                (Some(n), Some(u)) => {
-                    let rounded_n =
-                        checked_round_money_scale(n, dp, &format!("to_Item[{idx}].NetAmount"))?;
-                    let raw = it.requested_quantity.checked_mul(u).ok_or_else(|| {
-                        WireError::ODataValidation(format!(
-                            "to_Item[{idx}] amount overflow (RequestedQuantity * UnitPrice)"
-                        ))
-                    })?;
-                    let rounded_expected =
-                        checked_round_money_scale(raw, dp, &format!("to_Item[{idx}].NetAmount"))?;
-                    let diff = rounded_n.checked_sub(rounded_expected).ok_or_else(|| {
-                        WireError::ODataValidation(format!(
-                            "to_Item[{idx}].NetAmount reconciliation overflow"
-                        ))
-                    })?;
-                    if diff.abs() > Decimal::new(1, dp) {
-                        return Err(WireError::ODataValidation(format!(
-                            "to_Item[{idx}].NetAmount ({rounded_n}) does not reconcile with RequestedQuantity * UnitPrice ({rounded_expected})"
-                        )));
-                    }
-                    rounded_n
-                }
-                (Some(n), None) => {
-                    checked_round_money_scale(n, dp, &format!("to_Item[{idx}].NetAmount"))?
-                }
-                (None, Some(u)) => {
-                    let raw = it.requested_quantity.checked_mul(u).ok_or_else(|| {
-                        WireError::ODataValidation(format!(
-                            "to_Item[{idx}] amount overflow (RequestedQuantity * UnitPrice)"
-                        ))
-                    })?;
-                    checked_round_money_scale(raw, dp, &format!("to_Item[{idx}].NetAmount"))?
-                }
-                (None, None) => checked_round_money_scale(Decimal::ZERO, dp, "NetAmount")?,
-            };
-            computed_total = computed_total.checked_add(net_amount).ok_or_else(|| {
-                WireError::ODataValidation("TotalNetAmount overflow when summing items".into())
-            })?;
-            let prod_plant = it.production_plant.trim();
-            let plant = if prod_plant.is_empty() {
-                req_plant.clone()
-            } else {
-                prod_plant.to_string()
-            };
-            let item_no = match it.sales_order_item {
-                Some(raw) => {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        return Err(WireError::ODataValidation(format!(
-                            "to_Item[{idx}].SalesOrderItem cannot be empty or whitespace-only"
-                        )));
-                    }
-                    trimmed.to_string()
-                }
-                None => format!("{:06}", (idx + 1) * 10),
-            };
-            if !seen_item_nos.insert(item_no.clone()) {
-                return Err(WireError::ODataValidation(format!(
-                    "duplicate to_Item SalesOrderItem '{item_no}'"
-                )));
-            }
-            prepared_items.push((
-                item_no,
-                material,
-                it.item_text,
-                it.requested_quantity,
-                requested_quantity_unit,
-                net_amount,
-                plant,
-            ));
-        }
+    pub(crate) fn snapshot_boms(&self) -> Vec<MaterialBomEntity> {
+        read_lock(&self.boms).clone()
+    }
 
-        let rounded_computed = checked_round_money_scale(computed_total, dp, "TotalNetAmount")?;
-        let total_net_amount = match req.total_net_amount {
-            Some(t) => {
-                if t < Decimal::ZERO {
-                    return Err(WireError::ODataValidation(format!(
-                        "TotalNetAmount cannot be negative, got {t}"
-                    )));
-                }
-                let rounded_t = checked_round_money_scale(t, dp, "TotalNetAmount")?;
-                if rounded_t != rounded_computed {
-                    return Err(WireError::ODataValidation(format!(
-                        "TotalNetAmount ({rounded_t}) does not reconcile with sum(to_Item[*].NetAmount) ({rounded_computed})"
-                    )));
-                }
-                rounded_t
-            }
-            None => rounded_computed,
-        };
-        let plant = if !req_plant.is_empty() {
-            req_plant
-        } else {
-            prepared_items
-                .first()
-                .map(|i| i.6.clone())
-                .unwrap_or_default()
-        };
+    pub(crate) fn snapshot_sales_orders(&self) -> Vec<SalesOrderEntity> {
+        read_lock(&self.sales_orders).clone()
+    }
 
-        let explicit_so = match req.sales_order {
-            Some(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    if trimmed.chars().any(|c| c.is_control() || c == '/') {
-                        return Err(WireError::ODataValidation(format!(
-                            "SalesOrder '{trimmed}' cannot contain control characters or '/'"
-                        )));
-                    }
-                    Some(trimmed.to_string())
-                }
-            }
-            None => None,
-        };
+    pub(crate) fn snapshot_purchase_orders(&self) -> Vec<PurchaseOrderEntity> {
+        read_lock(&self.purchase_orders).clone()
+    }
+
+    pub(crate) fn snapshot_material_documents(&self) -> Vec<MaterialDocumentHeaderEntity> {
+        read_lock(&self.material_documents).clone()
+    }
+
+    pub(crate) fn create_sales_order(&self, req: CreateSalesOrderRequest) -> WireResult<SalesOrderEntity> {
+        let validated = validate_create_sales_order_request(req)?;
 
         let mut orders = write_lock(&self.sales_orders);
-        let so_id = match explicit_so {
+        let so_id = match validated.explicit_sales_order {
             Some(explicit) => {
                 if orders.iter().any(|o| o.sales_order == explicit) {
                     return Err(WireError::ODataValidation(format!(
@@ -1056,41 +901,268 @@ impl ODataDataset {
             }
         };
 
-        let items: Vec<SalesOrderItemEntity> = prepared_items
+        let items: Vec<SalesOrderItemEntity> = validated
+            .items
             .into_iter()
-            .map(
-                |(item_no, material, item_text, qty, unit, net_amount, prod_plant)| {
-                    SalesOrderItemEntity {
-                        sales_order: so_id.clone(),
-                        sales_order_item: item_no,
-                        material,
-                        item_text,
-                        requested_quantity: qty,
-                        requested_quantity_unit: unit,
-                        net_amount,
-                        production_plant: prod_plant,
-                    }
-                },
-            )
+            .map(|it| SalesOrderItemEntity {
+                sales_order: so_id.clone(),
+                sales_order_item: it.sales_order_item,
+                material: it.material,
+                item_text: it.item_text,
+                requested_quantity: it.requested_quantity,
+                requested_quantity_unit: it.requested_quantity_unit,
+                net_amount: it.net_amount,
+                production_plant: it.production_plant,
+            })
             .collect();
 
         let created = SalesOrderEntity {
             sales_order: so_id,
-            sales_order_type,
-            sales_organization,
-            sold_to_party,
-            purchase_order_by_customer,
-            transaction_currency: currency.as_str().to_string(),
-            total_net_amount,
-            sales_order_date: req.sales_order_date,
-            requested_delivery_date: req.requested_delivery_date,
+            sales_order_type: validated.sales_order_type,
+            sales_organization: validated.sales_organization,
+            sold_to_party: validated.sold_to_party,
+            purchase_order_by_customer: validated.purchase_order_by_customer,
+            transaction_currency: validated.currency.as_str().to_string(),
+            total_net_amount: validated.total_net_amount,
+            sales_order_date: validated.sales_order_date,
+            requested_delivery_date: validated.requested_delivery_date,
             overall_status: "A".to_string(),
-            plant,
+            plant: validated.plant,
             to_item: items,
         };
         orders.push(created.clone());
         Ok(created)
     }
+}
+
+pub(crate) struct ValidatedCreateSalesOrderItem {
+    pub sales_order_item: String,
+    pub material: String,
+    pub item_text: String,
+    pub requested_quantity: Decimal,
+    pub requested_quantity_unit: String,
+    pub net_amount: Decimal,
+    pub unit_price: Decimal,
+    pub production_plant: String,
+}
+
+pub(crate) struct ValidatedCreateSalesOrder {
+    pub explicit_sales_order: Option<String>,
+    pub sales_order_type: String,
+    pub sales_organization: String,
+    pub sold_to_party: String,
+    pub purchase_order_by_customer: String,
+    pub currency: Currency,
+    pub total_net_amount: Decimal,
+    pub sales_order_date: Option<NaiveDate>,
+    pub requested_delivery_date: Option<NaiveDate>,
+    pub plant: String,
+    pub items: Vec<ValidatedCreateSalesOrderItem>,
+}
+
+pub(crate) fn validate_create_sales_order_request(
+    req: CreateSalesOrderRequest,
+) -> WireResult<ValidatedCreateSalesOrder> {
+    let sales_organization = req.sales_organization.trim().to_string();
+    if sales_organization.is_empty() {
+        return Err(WireError::ODataValidation(
+            "SalesOrganization is required".into(),
+        ));
+    }
+    let sold_to_party = req.sold_to_party.trim().to_string();
+    if sold_to_party.is_empty() {
+        return Err(WireError::ODataValidation(
+            "SoldToParty is required".into(),
+        ));
+    }
+    let sales_order_type = req.sales_order_type.trim().to_string();
+    if sales_order_type.is_empty() {
+        return Err(WireError::ODataValidation(
+            "SalesOrderType cannot be empty".into(),
+        ));
+    }
+    let purchase_order_by_customer = req.purchase_order_by_customer.trim().to_string();
+    let req_plant = req.plant.trim().to_string();
+    let currency = Currency::new(&req.transaction_currency)?;
+    let dp = currency.minor_units();
+
+    let mut prepared_items = Vec::with_capacity(req.to_item.len());
+    let mut seen_item_nos: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut computed_total = Decimal::ZERO;
+    for (idx, it) in req.to_item.into_iter().enumerate() {
+        let material = it.material.trim().to_string();
+        if material.is_empty() {
+            return Err(WireError::ODataValidation(format!(
+                "to_Item[{idx}].Material cannot be empty"
+            )));
+        }
+        let requested_quantity_unit = it.requested_quantity_unit.trim().to_string();
+        if requested_quantity_unit.is_empty() {
+            return Err(WireError::ODataValidation(format!(
+                "to_Item[{idx}].RequestedQuantityUnit cannot be empty"
+            )));
+        }
+        if it.requested_quantity <= Decimal::ZERO {
+            return Err(WireError::ODataValidation(format!(
+                "to_Item[{idx}].RequestedQuantity must be positive"
+            )));
+        }
+        if let Some(n) = it.net_amount
+            && n < Decimal::ZERO
+        {
+            return Err(WireError::ODataValidation(format!(
+                "to_Item[{idx}].NetAmount cannot be negative, got {n}"
+            )));
+        }
+        if let Some(u) = it.unit_price
+            && u < Decimal::ZERO
+        {
+            return Err(WireError::ODataValidation(format!(
+                "to_Item[{idx}].UnitPrice cannot be negative, got {u}"
+            )));
+        }
+        let (net_amount, unit_price) = match (it.net_amount, it.unit_price) {
+            (Some(n), Some(u)) => {
+                let rounded_n =
+                    checked_round_money_scale(n, dp, &format!("to_Item[{idx}].NetAmount"))?;
+                let raw = it.requested_quantity.checked_mul(u).ok_or_else(|| {
+                    WireError::ODataValidation(format!(
+                        "to_Item[{idx}] amount overflow (RequestedQuantity * UnitPrice)"
+                    ))
+                })?;
+                let rounded_expected =
+                    checked_round_money_scale(raw, dp, &format!("to_Item[{idx}].NetAmount"))?;
+                let diff = rounded_n.checked_sub(rounded_expected).ok_or_else(|| {
+                    WireError::ODataValidation(format!(
+                        "to_Item[{idx}].NetAmount reconciliation overflow"
+                    ))
+                })?;
+                if diff.abs() > Decimal::new(1, dp) {
+                    return Err(WireError::ODataValidation(format!(
+                        "to_Item[{idx}].NetAmount ({rounded_n}) does not reconcile with RequestedQuantity * UnitPrice ({rounded_expected})"
+                    )));
+                }
+                (rounded_n, u)
+            }
+            (Some(n), None) => {
+                let rounded_n =
+                    checked_round_money_scale(n, dp, &format!("to_Item[{idx}].NetAmount"))?;
+                let derived_u = rounded_n
+                    .checked_div(it.requested_quantity)
+                    .map(|v| v.round_dp_with_strategy(dp.max(4), RoundingStrategy::MidpointNearestEven))
+                    .unwrap_or(Decimal::ZERO);
+                (rounded_n, derived_u)
+            }
+            (None, Some(u)) => {
+                let raw = it.requested_quantity.checked_mul(u).ok_or_else(|| {
+                    WireError::ODataValidation(format!(
+                        "to_Item[{idx}] amount overflow (RequestedQuantity * UnitPrice)"
+                    ))
+                })?;
+                let rounded_n =
+                    checked_round_money_scale(raw, dp, &format!("to_Item[{idx}].NetAmount"))?;
+                (rounded_n, u)
+            }
+            (None, None) => (
+                checked_round_money_scale(Decimal::ZERO, dp, "NetAmount")?,
+                Decimal::ZERO,
+            ),
+        };
+        computed_total = computed_total.checked_add(net_amount).ok_or_else(|| {
+            WireError::ODataValidation("TotalNetAmount overflow when summing items".into())
+        })?;
+        let prod_plant = it.production_plant.trim();
+        let plant = if prod_plant.is_empty() {
+            req_plant.clone()
+        } else {
+            prod_plant.to_string()
+        };
+        let item_no = match it.sales_order_item {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(WireError::ODataValidation(format!(
+                        "to_Item[{idx}].SalesOrderItem cannot be empty or whitespace-only"
+                    )));
+                }
+                trimmed.to_string()
+            }
+            None => format!("{:06}", (idx + 1) * 10),
+        };
+        if !seen_item_nos.insert(item_no.clone()) {
+            return Err(WireError::ODataValidation(format!(
+                "duplicate to_Item SalesOrderItem '{item_no}'"
+            )));
+        }
+        prepared_items.push(ValidatedCreateSalesOrderItem {
+            sales_order_item: item_no,
+            material,
+            item_text: it.item_text,
+            requested_quantity: it.requested_quantity,
+            requested_quantity_unit,
+            net_amount,
+            unit_price,
+            production_plant: plant,
+        });
+    }
+
+    let rounded_computed = checked_round_money_scale(computed_total, dp, "TotalNetAmount")?;
+    let total_net_amount = match req.total_net_amount {
+        Some(t) => {
+            if t < Decimal::ZERO {
+                return Err(WireError::ODataValidation(format!(
+                    "TotalNetAmount cannot be negative, got {t}"
+                )));
+            }
+            let rounded_t = checked_round_money_scale(t, dp, "TotalNetAmount")?;
+            if rounded_t != rounded_computed {
+                return Err(WireError::ODataValidation(format!(
+                    "TotalNetAmount ({rounded_t}) does not reconcile with sum(to_Item[*].NetAmount) ({rounded_computed})"
+                )));
+            }
+            rounded_t
+        }
+        None => rounded_computed,
+    };
+    let plant = if !req_plant.is_empty() {
+        req_plant
+    } else {
+        prepared_items
+            .first()
+            .map(|i| i.production_plant.clone())
+            .unwrap_or_default()
+    };
+
+    let explicit_sales_order = match req.sales_order {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                if trimmed.chars().any(|c| c.is_control() || c == '/') {
+                    return Err(WireError::ODataValidation(format!(
+                        "SalesOrder '{trimmed}' cannot contain control characters or '/'"
+                    )));
+                }
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+
+    Ok(ValidatedCreateSalesOrder {
+        explicit_sales_order,
+        sales_order_type,
+        sales_organization,
+        sold_to_party,
+        purchase_order_by_customer,
+        currency,
+        total_net_amount,
+        sales_order_date: req.sales_order_date,
+        requested_delivery_date: req.requested_delivery_date,
+        plant,
+        items: prepared_items,
+    })
 }
 
 // ============================================================================
@@ -2435,7 +2507,7 @@ pub fn odata_router(dataset: Arc<ODataDataset>) -> Router {
         .with_state(dataset)
 }
 
-async fn handle_metadata() -> Response {
+pub(crate) async fn handle_metadata() -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -2736,7 +2808,7 @@ fn entity_set_schema_fields(entity_set: &str) -> Option<&'static [&'static str]>
     }
 }
 
-fn collection_response<T: Serialize>(
+pub(crate) fn collection_response<T: Serialize>(
     entity_set: &str,
     items: &[T],
     query: &ODataQuery,
@@ -2774,7 +2846,7 @@ fn collection_response<T: Serialize>(
     (StatusCode::OK, odata_json_headers(), Json(Value::Object(body))).into_response()
 }
 
-fn single_entity_response<T: Serialize>(
+pub(crate) fn single_entity_response<T: Serialize>(
     entity_set: &str,
     entity: &T,
     query: &ODataQuery,
@@ -2812,7 +2884,7 @@ fn single_entity_response<T: Serialize>(
     (StatusCode::OK, odata_json_headers(), Json(Value::Object(map))).into_response()
 }
 
-fn encode_odata_key_literal(key: &str) -> String {
+pub(crate) fn encode_odata_key_literal(key: &str) -> String {
     use std::fmt::Write;
     let escaped = key.replace('\'', "''");
     let mut out = String::with_capacity(escaped.len());
@@ -2846,7 +2918,7 @@ fn parse_odata_quoted_key(raw: &str) -> Option<String> {
     Some(out)
 }
 
-fn parse_entity_key(segment: &str, entity_set: &str) -> Option<String> {
+pub(crate) fn parse_entity_key(segment: &str, entity_set: &str) -> Option<String> {
     let rest = segment.strip_prefix(entity_set)?;
     let inner = rest.strip_prefix('(')?.strip_suffix(')')?.trim();
     if inner.is_empty() {
@@ -2874,7 +2946,7 @@ fn parse_entity_key(segment: &str, entity_set: &str) -> Option<String> {
     }
 }
 
-fn odata_json_headers() -> HeaderMap {
+pub(crate) fn odata_json_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -2887,7 +2959,7 @@ fn odata_json_headers() -> HeaderMap {
     headers
 }
 
-fn odata_error(status: StatusCode, message: String) -> Response {
+pub(crate) fn odata_error(status: StatusCode, message: String) -> Response {
     let payload = json!({
         "error": {
             "code": status.as_u16().to_string(),

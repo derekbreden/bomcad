@@ -1,21 +1,26 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use chrono::Datelike;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
-    AccountCode, Checkpoint, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore,
-    FiscalPeriod, PeriodStatus, accounts,
+    AccountCode, AccountType, Checkpoint, CostCenter, Currency, DimensionTags, ErpError, ErpResult,
+    EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod, JournalEntry, JournalLine,
+    PeriodStatus, WbsId, accounts,
 };
-use bomcad_finance::{BalanceSheet, IncomeStatement, TrialBalance};
+use bomcad_finance::{
+    BalanceSheet, IncomeStatement, PostedJournal, TrialBalance,
+    build_income_statement_from_accounts,
+};
 
 use crate::accounts::{
-    AccountRole, BooksAccount, build_finance_engine, list_accounts, load_accounts_catalog,
-    small_biz_accounts,
+    AccountRole, BooksAccount, build_finance_engine, find_existing_journal, list_accounts,
+    load_accounts_catalog, require_active_account, small_biz_accounts,
 };
 use crate::banking::{
     BankStatementLineView, ReconcileStatusRequest, ReconciliationReport, list_statement_lines,
@@ -32,7 +37,7 @@ use crate::purchasing::{
 use crate::receipts::{ReceiptRecord, list_receipts};
 use crate::types::{
     AccountingBasis, ActionSignOff, BOOKS_WRITER_ID, EvidenceRef, date_to_utc, de_decimal_flex,
-    fmt_money_2, round_ccy,
+    de_opt_decimal_flex, fmt_money_2, round_ccy,
 };
 use crate::vault::{BooksWorkspace, ExportVaultReport, VaultSummary, set_private_dir_perms, set_private_file_perms};
 
@@ -255,20 +260,151 @@ pub struct AccountantExportManifest {
     pub trial_balance_balanced: bool,
 }
 
-/// Computes complete financial statements (Trial Balance, P&L, Balance Sheet, Multi-Bank Cash Flow,
-/// and Cash-Basis summary) live from `bomcad-finance`.
+/// Single line in a manual General Journal entry (`books.journal.post`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualJournalLineInput {
+    #[serde(alias = "account_code")]
+    pub account: String,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub debit: Option<Decimal>,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub credit: Option<Decimal>,
+    #[serde(default)]
+    pub memo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<DimensionTags>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_center: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs: Option<String>,
+}
+
+/// Request to post a multi-debit / multi-credit balanced manual General Journal entry with
+/// optional per-line [`DimensionTags`] (depreciation, P+I loan splits, co-op patronage dividends,
+/// equipment trade-ins, Kickstarter `2400` Deferred Revenue recognition, etc.).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostManualJournalRequest {
+    #[serde(alias = "journal_id")]
+    pub entry_id: String,
+    #[serde(alias = "posting_date")]
+    pub date: NaiveDate,
+    #[serde(default)]
+    pub reference: String,
+    #[serde(default)]
+    pub memo: String,
+    /// When true on a December date, posts into Year-End Adjustment Period 13 (`YYYY-13`).
+    #[serde(default)]
+    pub period_13_adjustment: bool,
+    pub lines: Vec<ManualJournalLineInput>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+/// Request to post an immutable append-only balanced reversal (`reverses: Some(orig_id)`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReverseJournalRequest {
+    #[serde(alias = "journal_entry_id")]
+    pub entry_id: String,
+    #[serde(alias = "reversal_date")]
+    pub date: NaiveDate,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+/// Request for audited period reopen (`books.period.reopen`) requiring a non-empty `reason`
+/// and `Admin` or `Accountant` role.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReopenMonthRequest {
+    pub year: i32,
+    pub month: u8,
+    pub reason: String,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+/// Audit report returned when reopening a closed or soft-closed fiscal period.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeriodReopenReport {
+    pub period: String,
+    pub previous_status: PeriodStatus,
+    pub status: PeriodStatus,
+    pub reason: String,
+    pub reopened_by: String,
+    pub event_id: EventId,
+}
+
+/// Single dimension column inside a [`DimensionProfitAndLossReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DimensionPnlColumn {
+    pub dimension_value: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_revenue: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_cogs: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub gross_margin: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_operating_expenses: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub net_income: Decimal,
+    pub account_balances: BTreeMap<AccountCode, Decimal>,
+    pub income_statement: IncomeStatement,
+}
+
+/// Profit & Loss grouped by an analytical dimension (`enterprise`, `class`, `field_tract`,
+/// `job_id`, `property_id`, `crew_id`, `cost_center`, `wbs`, or any custom tag key) under either
+/// Accrual or true IRS Cash basis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DimensionProfitAndLossReport {
+    pub company: String,
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    pub basis: AccountingBasis,
+    pub dimension_key: String,
+    pub currency: Currency,
+    pub columns: Vec<DimensionPnlColumn>,
+    pub total: IncomeStatement,
+}
+
+/// Computes complete financial statements (Trial Balance, true Accrual OR Cash-Basis P&L, Balance
+/// Sheet, Multi-Bank Cash Flow, and Cash-Basis summary) live from `bomcad-finance`.
 pub fn financial_statements(
     ws: &BooksWorkspace,
     from: NaiveDate,
     to: NaiveDate,
     basis: AccountingBasis,
 ) -> ErpResult<BooksFinancialStatements> {
+    if to < from {
+        return Err(ErpError::Validation(format!(
+            "financial statements end date {to} precedes start date {from}"
+        )));
+    }
     let engine = build_finance_engine(ws)?;
     let tb = engine.trial_balance(ws.store(), ws.company(), to)?;
-    let is = engine.income_statement(ws.store(), ws.company(), from, to)?;
+    let accrual_is = engine.income_statement(ws.store(), ws.company(), from, to)?;
+    let cash_is = compute_cash_basis_income_statement(ws, from, to)?;
     let bs = engine.balance_sheet(ws.store(), ws.company(), to)?;
     let cf = compute_multi_bank_cash_flow(ws, from, to)?;
-    let cash_basis_summary = compute_cash_basis_summary(ws, from, to)?;
+
+    let cash_expenses = cash_is.total_cogs
+        + cash_is.total_variances
+        + cash_is.total_opex
+        - cash_is.total_fx_gain_loss;
+    let cash_basis_summary = CashBasisProfitAndLoss {
+        from,
+        to,
+        cash_receipts_revenue: cash_is.total_revenue,
+        cash_disbursements_expense: cash_expenses,
+        net_cash_income: cash_is.net_income,
+        note: "IRS Cash-Basis P&L: revenue on cash/bank/card/processor/Undeposited Funds settlement (with grain settlement gross-up), expenses on payment or credit-card charge date (Rev. Rul. 78-38), non-cash depreciation (6520) preserved, and financing/investing/tax/equity transfers excluded.".to_string(),
+    };
+
+    let is = match basis {
+        AccountingBasis::Accrual => accrual_is,
+        AccountingBasis::Cash => cash_is,
+    };
 
     let ledger_imbalance = (tb.total_debits - tb.total_credits).abs();
     let processor_fees = is
@@ -310,6 +446,39 @@ pub fn financial_statements(
     })
 }
 
+fn load_opening_journal_ids(ws: &BooksWorkspace) -> ErpResult<BTreeSet<String>> {
+    let mut ids = BTreeSet::new();
+    let events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        event_type: Some("books.opening_recorded".to_string()),
+        ..Default::default()
+    })?;
+    for ev in events {
+        if let Some(je_id) = ev.payload.get("journal_entry_id").and_then(|v| v.as_str()) {
+            ids.insert(je_id.to_string());
+        }
+    }
+    Ok(ids)
+}
+
+fn is_opening_journal(entry: &JournalEntry, opening_ids: &BTreeSet<String>) -> bool {
+    opening_ids.contains(&entry.id)
+        || entry.id.starts_with("OPEN-")
+        || entry.reference.starts_with("OPEN:")
+}
+
+fn is_fixed_asset_account(code: &str) -> bool {
+    code == accounts::FIXED_ASSETS
+        || code == accounts::ACCUMULATED_DEPRECIATION
+        || code.starts_with("15")
+}
+
+fn is_financing_liability_account(code: &str) -> bool {
+    code == accounts::OPERATING_LOC
+        || code == accounts::LOANS_PAYABLE
+        || code.starts_with("25")
+}
+
 fn compute_multi_bank_cash_flow(
     ws: &BooksWorkspace,
     from: NaiveDate,
@@ -317,12 +486,50 @@ fn compute_multi_bank_cash_flow(
 ) -> ErpResult<MultiBankCashFlow> {
     let catalog = load_accounts_catalog(ws)?;
     let engine = build_finance_engine(ws)?;
+    let opening_ids = load_opening_journal_ids(ws)?;
+    let entries = engine.load_journal_entries(ws.store(), ws.company())?;
+
     let end_bs = engine.balance_sheet(ws.store(), ws.company(), to)?;
-    let beg_bs = match from.pred_opt() {
+    let mut beg_bs = match from.pred_opt() {
         Some(prev) => engine.balance_sheet(ws.store(), ws.company(), prev)?,
         None => engine.balance_sheet(ws.store(), ws.company(), from)?,
     };
     let is = engine.income_statement(ws.store(), ws.company(), from, to)?;
+
+    // Fold any opening balance migration journals (`books.opening_recorded` / `OPEN-*`) posted
+    // within `[from, to]` into the effective opening Balance Sheet so opening balances establish
+    // `beginning_bank_cash` instead of polluting period operating/investing/financing cash flows!
+    for e in &entries {
+        if e.posting_date < from || e.posting_date > to || !is_opening_journal(e, &opening_ids) {
+            continue;
+        }
+        for l in &e.lines {
+            match engine.coa().classify(&l.account) {
+                AccountType::Asset | AccountType::ContraAsset => {
+                    let delta = l.functional_debit - l.functional_credit;
+                    *beg_bs.assets.entry(l.account.clone()).or_insert(Decimal::ZERO) += delta;
+                    beg_bs.total_assets += delta;
+                }
+                AccountType::Liability | AccountType::Clearing => {
+                    let delta = l.functional_credit - l.functional_debit;
+                    *beg_bs
+                        .liabilities
+                        .entry(l.account.clone())
+                        .or_insert(Decimal::ZERO) += delta;
+                    beg_bs.total_liabilities += delta;
+                }
+                AccountType::Equity => {
+                    let delta = l.functional_credit - l.functional_debit;
+                    *beg_bs
+                        .equity_accounts
+                        .entry(l.account.clone())
+                        .or_insert(Decimal::ZERO) += delta;
+                    beg_bs.total_equity += delta;
+                }
+                _ => {}
+            }
+        }
+    }
 
     let bank_codes: Vec<AccountCode> = catalog
         .values()
@@ -350,24 +557,75 @@ fn compute_multi_bank_cash_flow(
         }
     }
 
-    let non_bank_assets = |bs: &BalanceSheet| -> Decimal {
+    // Separate non-cash depreciation on 1590 (operating add-back) from fixed-asset purchases/disposals (investing).
+    let mut period_depreciation_addback = Decimal::ZERO;
+    for e in &entries {
+        if e.posting_date < from || e.posting_date > to || is_opening_journal(e, &opening_ids) {
+            continue;
+        }
+        let has_depr_exp = e.lines.iter().any(|l| {
+            l.account.as_str() == accounts::DEPRECIATION_EXPENSE || l.account.as_str() == "6800"
+        });
+        let touches_1500 = e
+            .lines
+            .iter()
+            .any(|l| l.account.as_str() == accounts::FIXED_ASSETS);
+        if has_depr_exp && !touches_1500 {
+            for l in &e.lines {
+                if l.account.as_str() == accounts::ACCUMULATED_DEPRECIATION {
+                    period_depreciation_addback += l.functional_credit - l.functional_debit;
+                }
+            }
+        }
+    }
+
+    let operating_non_bank_assets = |bs: &BalanceSheet| -> Decimal {
         bs.assets
             .iter()
-            .filter(|(k, _)| !is_bank(k))
+            .filter(|(k, _)| !is_bank(k) && !is_fixed_asset_account(k.as_str()))
             .map(|(_, v)| *v)
             .sum()
     };
-    let all_liabs = |bs: &BalanceSheet| -> Decimal { bs.total_liabilities };
+    let fixed_assets_net = |bs: &BalanceSheet| -> Decimal {
+        bs.assets
+            .iter()
+            .filter(|(k, _)| is_fixed_asset_account(k.as_str()))
+            .map(|(_, v)| *v)
+            .sum()
+    };
+    let operating_liabs = |bs: &BalanceSheet| -> Decimal {
+        bs.liabilities
+            .iter()
+            .filter(|(k, _)| !is_financing_liability_account(k.as_str()))
+            .map(|(_, v)| *v)
+            .sum()
+    };
+    let financing_liabs = |bs: &BalanceSheet| -> Decimal {
+        bs.liabilities
+            .iter()
+            .filter(|(k, _)| is_financing_liability_account(k.as_str()))
+            .map(|(_, v)| *v)
+            .sum()
+    };
     let posted_equity = |bs: &BalanceSheet| -> Decimal {
         bs.equity_accounts.values().copied().sum()
     };
 
-    let delta_non_bank_assets = -(non_bank_assets(&end_bs) - non_bank_assets(&beg_bs));
-    let delta_liabs = all_liabs(&end_bs) - all_liabs(&beg_bs);
-    let operating_adjustments = delta_non_bank_assets + delta_liabs;
+    let delta_operating_assets =
+        -(operating_non_bank_assets(&end_bs) - operating_non_bank_assets(&beg_bs));
+    let delta_operating_liabs = operating_liabs(&end_bs) - operating_liabs(&beg_bs);
+    let operating_adjustments =
+        period_depreciation_addback + delta_operating_assets + delta_operating_liabs;
     let operating_cash_flow = is.net_income + operating_adjustments;
-    let investing_cash_flow = Decimal::ZERO;
-    let financing_cash_flow = posted_equity(&end_bs) - posted_equity(&beg_bs);
+
+    // Investing: Fixed Asset (1500/1590) purchases & disposals net of non-cash depreciation add-back.
+    let delta_fixed_assets = fixed_assets_net(&end_bs) - fixed_assets_net(&beg_bs);
+    let investing_cash_flow = -(delta_fixed_assets + period_depreciation_addback);
+
+    // Financing: Operating LOC (2310), Loans Payable (2500), and Equity / Owner's Draws (3000/3300).
+    let delta_financing_liabs = financing_liabs(&end_bs) - financing_liabs(&beg_bs);
+    let delta_equity = posted_equity(&end_bs) - posted_equity(&beg_bs);
+    let financing_cash_flow = delta_financing_liabs + delta_equity;
 
     let net_change_in_cash = operating_cash_flow + investing_cash_flow + financing_cash_flow;
     let ending_bank_cash = beginning_bank_cash + net_change_in_cash;
@@ -389,83 +647,682 @@ fn compute_multi_bank_cash_flow(
     })
 }
 
-fn compute_cash_basis_summary(
+#[derive(Debug, Clone)]
+struct RecognizedPnlLine {
+    account: AccountCode,
+    /// Revenue: `Cr - Dr`; Expense: `Dr - Cr`.
+    signed_amount: Decimal,
+    dimensions: Option<DimensionTags>,
+    cost_center: Option<CostCenter>,
+    wbs: Option<WbsId>,
+}
+
+fn collect_cash_basis_pnl_lines(
     ws: &BooksWorkspace,
     from: NaiveDate,
     to: NaiveDate,
-) -> ErpResult<CashBasisProfitAndLoss> {
+) -> ErpResult<Vec<RecognizedPnlLine>> {
     let catalog = load_accounts_catalog(ws)?;
     let engine = build_finance_engine(ws)?;
     let entries = engine.load_journal_entries(ws.store(), ws.company())?;
+    let opening_ids = load_opening_journal_ids(ws)?;
+    let ccy = ws.currency();
 
-    let is_cash_or_clearing = |code: &AccountCode| {
-        catalog.get(code).is_some_and(|a| {
-            matches!(a.role, AccountRole::Bank | AccountRole::ProcessorClearing)
-        })
-    };
+    let entries_by_id: BTreeMap<String, &JournalEntry> =
+        entries.iter().map(|e| (e.id.clone(), e)).collect();
 
-    let mut receipts_rev = Decimal::ZERO;
-    let mut disb_exp = Decimal::ZERO;
+    // Index AR & AP subledger invoices and settlements across ALL dates so prior-period invoices
+    // settled inside `[from, to]` trace cleanly back to their originating revenue & expense lines!
+    let mut ar_inv_meta: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
+    let mut ar_inv_je_ids: BTreeSet<String> = BTreeSet::new();
+    let mut ar_receipt_by_je: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
+    let mut ar_refund_by_je: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
 
-    for e in entries {
-        if e.posting_date < from || e.posting_date > to || e.id.starts_with("OPEN-") {
-            continue;
-        }
-        let touches_bank = e.lines.iter().any(|l| {
-            catalog
-                .get(&l.account)
-                .is_some_and(|a| a.role == AccountRole::Bank)
-        });
-        if !touches_bank {
-            continue;
-        }
-        // Ignore pure internal transfers between Balance Sheet bank/card/equity accounts.
-        let mut net_bank_delta = Decimal::ZERO;
-        let mut has_equity = false;
-        let mut has_bank_only = true;
-        for l in &e.lines {
-            let role = catalog.get(&l.account).map(|a| a.role);
-            if role == Some(AccountRole::Bank) {
-                net_bank_delta += l.functional_debit - l.functional_credit;
-            } else {
-                if role == Some(AccountRole::Equity) {
-                    has_equity = true;
-                }
-                if !is_cash_or_clearing(&l.account) && role != Some(AccountRole::CreditCard) {
-                    has_bank_only = false;
+    for ev in ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("ar".to_string()),
+        ..Default::default()
+    })? {
+        match ev.event_type.as_str() {
+            "ar.invoice_posted" => {
+                if let (Some(inv_id), Some(je_id), Some(gt)) = (
+                    ev.payload.get("invoice_id").and_then(|v| v.as_str()),
+                    ev.payload.get("journal_entry_id").and_then(|v| v.as_str()),
+                    ev.payload
+                        .get("functional_grand_total")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<Decimal>().ok()),
+                ) {
+                    ar_inv_meta.insert(inv_id.to_string(), (je_id.to_string(), gt));
+                    ar_inv_je_ids.insert(je_id.to_string());
                 }
             }
-        }
-        if has_equity {
-            continue;
-        }
-        // If bank paid credit card (Card liability -> Bank), include as cash disbursement; if bank->bank transfer, skip.
-        let touches_card = e.lines.iter().any(|l| {
-            catalog
-                .get(&l.account)
-                .is_some_and(|a| a.role == AccountRole::CreditCard)
-        });
-        if has_bank_only && !touches_card {
-            // Pure Bank <-> Bank transfer (net_bank_delta == 0) or processor deposit:
-            if net_bank_delta > Decimal::ZERO {
-                receipts_rev += net_bank_delta;
+            "ar.receipt_posted" => {
+                if let (Some(inv_id), Some(je_id), Some(amt)) = (
+                    ev.payload.get("invoice_id").and_then(|v| v.as_str()),
+                    ev.payload.get("journal_entry_id").and_then(|v| v.as_str()),
+                    ev.payload
+                        .get("booked_functional_amount")
+                        .or_else(|| ev.payload.get("amount"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<Decimal>().ok()),
+                ) {
+                    ar_receipt_by_je.insert(je_id.to_string(), (inv_id.to_string(), amt));
+                }
             }
-            continue;
-        }
-        if net_bank_delta > Decimal::ZERO {
-            receipts_rev += net_bank_delta;
-        } else if net_bank_delta < Decimal::ZERO {
-            disb_exp += -net_bank_delta;
+            "ar.credit_note_refunded" => {
+                if let (Some(cn_id), Some(je_id), Some(amt)) = (
+                    ev.payload.get("invoice_id").and_then(|v| v.as_str()),
+                    ev.payload.get("journal_entry_id").and_then(|v| v.as_str()),
+                    ev.payload
+                        .get("booked_functional_amount")
+                        .or_else(|| ev.payload.get("amount"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<Decimal>().ok()),
+                ) {
+                    ar_refund_by_je.insert(je_id.to_string(), (cn_id.to_string(), amt));
+                }
+            }
+            _ => {}
         }
     }
 
-    Ok(CashBasisProfitAndLoss {
+    let mut ap_inv_meta: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
+    let mut ap_inv_je_ids: BTreeSet<String> = BTreeSet::new();
+    let mut ap_payment_by_je: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
+
+    for ev in ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("ap".to_string()),
+        ..Default::default()
+    })? {
+        match ev.event_type.as_str() {
+            "ap.invoice_posted" => {
+                if let (Some(inv_id), Some(je_id), Some(gt)) = (
+                    ev.payload.get("invoice_id").and_then(|v| v.as_str()),
+                    ev.payload.get("journal_entry_id").and_then(|v| v.as_str()),
+                    ev.payload
+                        .get("functional_grand_total")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<Decimal>().ok()),
+                ) {
+                    ap_inv_meta.insert(inv_id.to_string(), (je_id.to_string(), gt));
+                    ap_inv_je_ids.insert(je_id.to_string());
+                }
+            }
+            "ap.payment_posted" => {
+                if let (Some(inv_id), Some(je_id), Some(amt)) = (
+                    ev.payload.get("invoice_id").and_then(|v| v.as_str()),
+                    ev.payload.get("journal_entry_id").and_then(|v| v.as_str()),
+                    ev.payload
+                        .get("booked_functional_amount")
+                        .or_else(|| ev.payload.get("amount"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<Decimal>().ok()),
+                ) {
+                    ap_payment_by_je.insert(je_id.to_string(), (inv_id.to_string(), amt));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Constructive-receipt / constructive-payment settlement accounts (Bank, Undeposited Funds
+    // 1120, Processor Clearing 1150, Credit Cards 2050 per IRS Rev. Rul. 78-38).
+    let is_settlement_acct = |code: &AccountCode| -> bool {
+        matches!(
+            code.as_str(),
+            accounts::CASH
+                | accounts::UNDEPOSITED_FUNDS
+                | accounts::PROCESSOR_CLEARING
+                | accounts::CREDIT_CARD
+        ) || catalog.get(code).is_some_and(|a| {
+            matches!(
+                a.role,
+                AccountRole::Bank | AccountRole::ProcessorClearing | AccountRole::CreditCard
+            )
+        })
+    };
+
+    let is_non_cash_tax_deduction = |code: &str| -> bool {
+        code == accounts::DEPRECIATION_EXPENSE || code == "6800"
+    };
+
+    let is_inventory_cogs_line = |code: &str| -> bool {
+        matches!(
+            code,
+            accounts::COGS
+                | accounts::SUBCONTRACT_COGS
+                | accounts::PURCHASE_PRICE_VARIANCE
+                | accounts::MFG_USAGE_VARIANCE
+                | accounts::SCRAP_CYCLE_VARIANCE
+                | accounts::DIRECT_LABOR_APPLIED
+                | accounts::MACHINE_OVERHEAD_APPLIED
+        )
+    };
+
+    let trace_originating = |out: &mut Vec<RecognizedPnlLine>,
+                             orig_je: &JournalEntry,
+                             settled_amt: Decimal,
+                             orig_grand: Decimal,
+                             sign: Decimal| {
+        if orig_grand <= Decimal::ZERO || settled_amt <= Decimal::ZERO {
+            return;
+        }
+        let exact_full = settled_amt == orig_grand;
+        for l in &orig_je.lines {
+            let acct_type = engine.coa().classify(&l.account);
+            let base = match acct_type {
+                AccountType::Revenue => l.functional_credit - l.functional_debit,
+                AccountType::Expense => l.functional_debit - l.functional_credit,
+                _ => continue,
+            };
+            if base.is_zero() {
+                continue;
+            }
+            let scaled = if exact_full {
+                base
+            } else {
+                round_ccy(base * settled_amt / orig_grand, ccy)
+            };
+            if !scaled.is_zero() {
+                out.push(RecognizedPnlLine {
+                    account: l.account.clone(),
+                    signed_amount: sign * scaled,
+                    dimensions: l.dimensions.clone(),
+                    cost_center: l.cost_center.clone(),
+                    wbs: l.wbs.clone(),
+                });
+            }
+        }
+    };
+
+    let mut out: Vec<RecognizedPnlLine> = Vec::new();
+
+    for entry in &entries {
+        if entry.posting_date < from
+            || entry.posting_date > to
+            || is_opening_journal(entry, &opening_ids)
+        {
+            continue;
+        }
+
+        // 1. AR collection (or reversal of an AR collection) -> trace originating invoice's revenue
+        // AND negative expense deduction lines (grossing up grain settlements!).
+        if let Some((inv_id, settled_amt, sign)) = ar_receipt_by_je
+            .get(&entry.id)
+            .map(|(id, amt)| (id, *amt, Decimal::ONE))
+            .or_else(|| {
+                entry.reverses_entry_id.as_ref().and_then(|orig_id| {
+                    ar_receipt_by_je
+                        .get(orig_id)
+                        .map(|(id, amt)| (id, *amt, -Decimal::ONE))
+                })
+            })
+        {
+            if let Some((orig_je_id, orig_grand)) = ar_inv_meta.get(inv_id)
+                && let Some(orig_je) = entries_by_id.get(orig_je_id)
+            {
+                trace_originating(&mut out, orig_je, settled_amt, *orig_grand, sign);
+            }
+            // Include direct realized FX gain/loss (6100) posted on the settlement itself.
+            for l in &entry.lines {
+                let acct_type = engine.coa().classify(&l.account);
+                if matches!(acct_type, AccountType::Revenue | AccountType::Expense) {
+                    let signed = match acct_type {
+                        AccountType::Revenue => l.functional_credit - l.functional_debit,
+                        AccountType::Expense => l.functional_debit - l.functional_credit,
+                        _ => Decimal::ZERO,
+                    };
+                    if !signed.is_zero() {
+                        out.push(RecognizedPnlLine {
+                            account: l.account.clone(),
+                            signed_amount: signed,
+                            dimensions: l.dimensions.clone(),
+                            cost_center: l.cost_center.clone(),
+                            wbs: l.wbs.clone(),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 2. AR credit-note direct cash refund (or reversal) -> trace credit note's revenue lines.
+        if let Some((cn_id, refunded_amt, sign)) = ar_refund_by_je
+            .get(&entry.id)
+            .map(|(id, amt)| (id, *amt, Decimal::ONE))
+            .or_else(|| {
+                entry.reverses_entry_id.as_ref().and_then(|orig_id| {
+                    ar_refund_by_je
+                        .get(orig_id)
+                        .map(|(id, amt)| (id, *amt, -Decimal::ONE))
+                })
+            })
+        {
+            if let Some((cn_je_id, cn_grand)) = ar_inv_meta.get(cn_id)
+                && let Some(cn_je) = entries_by_id.get(cn_je_id)
+            {
+                trace_originating(&mut out, cn_je, refunded_amt, *cn_grand, sign);
+            }
+            continue;
+        }
+
+        // 3. AP bill payment from Bank or Credit Card (IRS Rev. Rul. 78-38) -> trace originating
+        // bill's expense lines (automatically excluding 1500 Fixed Assets, 2110 GR/IR, 3300 Draw).
+        if let Some((bill_id, paid_amt, sign)) = ap_payment_by_je
+            .get(&entry.id)
+            .map(|(id, amt)| (id, *amt, Decimal::ONE))
+            .or_else(|| {
+                entry.reverses_entry_id.as_ref().and_then(|orig_id| {
+                    ap_payment_by_je
+                        .get(orig_id)
+                        .map(|(id, amt)| (id, *amt, -Decimal::ONE))
+                })
+            })
+        {
+            if let Some((orig_je_id, orig_grand)) = ap_inv_meta.get(bill_id)
+                && let Some(orig_je) = entries_by_id.get(orig_je_id)
+            {
+                trace_originating(&mut out, orig_je, paid_amt, *orig_grand, sign);
+            }
+            for l in &entry.lines {
+                let acct_type = engine.coa().classify(&l.account);
+                if matches!(acct_type, AccountType::Revenue | AccountType::Expense) {
+                    let signed = match acct_type {
+                        AccountType::Revenue => l.functional_credit - l.functional_debit,
+                        AccountType::Expense => l.functional_debit - l.functional_credit,
+                        _ => Decimal::ZERO,
+                    };
+                    if !signed.is_zero() {
+                        out.push(RecognizedPnlLine {
+                            account: l.account.clone(),
+                            signed_amount: signed,
+                            dimensions: l.dimensions.clone(),
+                            cost_center: l.cost_center.clone(),
+                            wbs: l.wbs.clone(),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 4. Accrual AR invoices/credit notes & AP bills/credit notes (and their reversals) wait
+        // for cash/card settlement — never recognized directly on invoice/bill date under Cash Basis!
+        if ar_inv_je_ids.contains(&entry.id)
+            || ap_inv_je_ids.contains(&entry.id)
+            || entry
+                .reverses_entry_id
+                .as_ref()
+                .is_some_and(|orig| ar_inv_je_ids.contains(orig) || ap_inv_je_ids.contains(orig))
+        {
+            continue;
+        }
+
+        // 5. All other journals: evaluate EACH JournalLine individually!
+        //    - If entry touches a settlement account (Bank, 1120 Undeposited Funds, 1150 Processor,
+        //      2050 Credit Card): recognize every Revenue/Expense line while automatically ignoring
+        //      Balance Sheet lines (3300 Owner's Draw, 2310 LOC, 2500 Loans, 1500 Fixed Assets,
+        //      2200/2220/2230 Tax Remittances, 2250 Crew Tips Payable).
+        //    - If entry is non-cash: preserve non-cash tax deductions (6520 Depreciation Expense)
+        //      and §471 inventory COGS / variance realizations (5000/5020/5100..5210).
+        let touches_settlement = entry.lines.iter().any(|l| is_settlement_acct(&l.account));
+        for l in &entry.lines {
+            let acct_type = engine.coa().classify(&l.account);
+            if !matches!(acct_type, AccountType::Revenue | AccountType::Expense) {
+                continue;
+            }
+            let include = touches_settlement
+                || is_non_cash_tax_deduction(l.account.as_str())
+                || is_inventory_cogs_line(l.account.as_str());
+            if !include {
+                continue;
+            }
+            let signed = match acct_type {
+                AccountType::Revenue => l.functional_credit - l.functional_debit,
+                AccountType::Expense => l.functional_debit - l.functional_credit,
+                _ => Decimal::ZERO,
+            };
+            if !signed.is_zero() {
+                out.push(RecognizedPnlLine {
+                    account: l.account.clone(),
+                    signed_amount: signed,
+                    dimensions: l.dimensions.clone(),
+                    cost_center: l.cost_center.clone(),
+                    wbs: l.wbs.clone(),
+                });
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn compute_cash_basis_income_statement(
+    ws: &BooksWorkspace,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> ErpResult<IncomeStatement> {
+    let engine = build_finance_engine(ws)?;
+    let lines = collect_cash_basis_pnl_lines(ws, from, to)?;
+    let mut account_balances: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+    for l in lines {
+        *account_balances.entry(l.account).or_insert(Decimal::ZERO) += l.signed_amount;
+    }
+    account_balances.retain(|_, v| !v.is_zero());
+    Ok(build_income_statement_from_accounts(
+        ws.company().clone(),
         from,
         to,
-        cash_receipts_revenue: receipts_rev,
-        cash_disbursements_expense: disb_exp,
-        net_cash_income: receipts_rev - disb_exp,
-        note: "Bank activity excludes opening funds and internal bank transfers. Use the income statement to see accrual profit.".to_string(),
+        ws.currency(),
+        engine.coa(),
+        account_balances,
+    ))
+}
+
+fn collect_accrual_pnl_lines(
+    ws: &BooksWorkspace,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> ErpResult<Vec<RecognizedPnlLine>> {
+    let engine = build_finance_engine(ws)?;
+    let entries = engine.load_journal_entries(ws.store(), ws.company())?;
+    let mut out = Vec::new();
+    for entry in entries {
+        if entry.posting_date < from || entry.posting_date > to {
+            continue;
+        }
+        for l in entry.lines {
+            let acct_type = engine.coa().classify(&l.account);
+            let signed = match acct_type {
+                AccountType::Revenue => l.functional_credit - l.functional_debit,
+                AccountType::Expense => l.functional_debit - l.functional_credit,
+                _ => continue,
+            };
+            if !signed.is_zero() {
+                out.push(RecognizedPnlLine {
+                    account: l.account,
+                    signed_amount: signed,
+                    dimensions: l.dimensions,
+                    cost_center: l.cost_center,
+                    wbs: l.wbs,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn extract_dimension_value(line: &RecognizedPnlLine, key: &str) -> String {
+    let k = key.trim().to_ascii_lowercase();
+    let val = match k.as_str() {
+        "enterprise" => line.dimensions.as_ref().and_then(|d| d.enterprise.as_deref()),
+        "class" => line.dimensions.as_ref().and_then(|d| d.class.as_deref()),
+        "field_tract" | "field" | "tract" => {
+            line.dimensions.as_ref().and_then(|d| d.field_tract.as_deref())
+        }
+        "job_id" | "job" => line.dimensions.as_ref().and_then(|d| d.job_id.as_deref()),
+        "property_id" | "property" => {
+            line.dimensions.as_ref().and_then(|d| d.property_id.as_deref())
+        }
+        "crew_id" | "crew" => line.dimensions.as_ref().and_then(|d| d.crew_id.as_deref()),
+        "tax_line_hint" => {
+            line.dimensions.as_ref().and_then(|d| d.tax_line_hint.as_deref())
+        }
+        "cost_center" => line.cost_center.as_ref().map(|c| c.as_str()),
+        "wbs" => line.wbs.as_ref().map(|w| w.as_str()),
+        _ => line
+            .dimensions
+            .as_ref()
+            .and_then(|d| d.custom.get(key.trim()).map(String::as_str)),
+    };
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unassigned")
+        .to_string()
+}
+
+/// Computes Profit & Loss grouped by an analytical dimension (`enterprise`, `class`, `field_tract`,
+/// `job_id`, `property_id`, `crew_id`, `cost_center`, `wbs`, or custom tag) under either Accrual
+/// or true IRS Cash basis, reconciling column sums to the total Income Statement.
+pub fn dimension_profit_and_loss(
+    ws: &BooksWorkspace,
+    from: NaiveDate,
+    to: NaiveDate,
+    basis: AccountingBasis,
+    dimension_key: &str,
+) -> ErpResult<DimensionProfitAndLossReport> {
+    if to < from {
+        return Err(ErpError::Validation(format!(
+            "dimension P&L end date {to} precedes start date {from}"
+        )));
+    }
+    let clean_key = dimension_key.trim();
+    if clean_key.is_empty() {
+        return Err(ErpError::Validation(
+            "dimension_key must not be empty".into(),
+        ));
+    }
+
+    let engine = build_finance_engine(ws)?;
+    let lines = match basis {
+        AccountingBasis::Accrual => collect_accrual_pnl_lines(ws, from, to)?,
+        AccountingBasis::Cash => collect_cash_basis_pnl_lines(ws, from, to)?,
+    };
+
+    let mut by_dim: BTreeMap<String, BTreeMap<AccountCode, Decimal>> = BTreeMap::new();
+    let mut total_balances: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+    for line in &lines {
+        let dim_val = extract_dimension_value(line, clean_key);
+        *by_dim
+            .entry(dim_val)
+            .or_default()
+            .entry(line.account.clone())
+            .or_insert(Decimal::ZERO) += line.signed_amount;
+        *total_balances
+            .entry(line.account.clone())
+            .or_insert(Decimal::ZERO) += line.signed_amount;
+    }
+
+    let mut columns = Vec::with_capacity(by_dim.len());
+    for (dim_val, mut accts) in by_dim {
+        accts.retain(|_, v| !v.is_zero());
+        let stmt = build_income_statement_from_accounts(
+            ws.company().clone(),
+            from,
+            to,
+            ws.currency(),
+            engine.coa(),
+            accts.clone(),
+        );
+        columns.push(DimensionPnlColumn {
+            dimension_value: dim_val,
+            total_revenue: stmt.total_revenue,
+            total_cogs: stmt.total_cogs,
+            gross_margin: stmt.gross_margin,
+            total_operating_expenses: stmt.total_opex + stmt.total_variances,
+            net_income: stmt.net_income,
+            account_balances: accts,
+            income_statement: stmt,
+        });
+    }
+
+    total_balances.retain(|_, v| !v.is_zero());
+    let total = build_income_statement_from_accounts(
+        ws.company().clone(),
+        from,
+        to,
+        ws.currency(),
+        engine.coa(),
+        total_balances,
+    );
+
+    Ok(DimensionProfitAndLossReport {
+        company: ws.company().to_string(),
+        from,
+        to,
+        basis,
+        dimension_key: clean_key.to_string(),
+        currency: ws.currency(),
+        columns,
+        total,
+    })
+}
+
+/// Posts a multi-debit / multi-credit balanced manual General Journal entry (`books.journal.post`)
+/// with optional per-line [`DimensionTags`]. Rejects direct postings to inventory control accounts
+/// (`1300..1390`) and respects fiscal period locks. Idempotent by `entry_id`.
+pub fn post_manual_journal(
+    ws: &BooksWorkspace,
+    req: PostManualJournalRequest,
+) -> ErpResult<PostedJournal> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.journal.post")?;
+    let entry_id = req.entry_id.trim();
+    if entry_id.is_empty() {
+        return Err(ErpError::Validation("entry_id must not be empty".into()));
+    }
+    if req.lines.len() < 2 {
+        return Err(ErpError::Validation(
+            "manual journal entry requires at least two balanced lines".into(),
+        ));
+    }
+
+    if let Some(existing) = find_existing_journal(ws, entry_id)? {
+        if existing.entry.posting_date == req.date
+            && existing.entry.lines.len() == req.lines.len()
+        {
+            return Ok(existing);
+        }
+        return Err(ErpError::Validation(format!(
+            "journal entry '{entry_id}' already exists with different date or lines"
+        )));
+    }
+
+    let catalog = load_accounts_catalog(ws)?;
+    let ccy = ws.currency();
+    let default_memo = req.memo.trim().to_string();
+    let mut journal_lines = Vec::with_capacity(req.lines.len());
+
+    for (idx, l) in req.lines.iter().enumerate() {
+        let acct = require_active_account(&catalog, &l.account)?;
+        let dr = round_ccy(l.debit.unwrap_or(Decimal::ZERO), ccy);
+        let cr = round_ccy(l.credit.unwrap_or(Decimal::ZERO), ccy);
+        if dr < Decimal::ZERO || cr < Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "journal '{entry_id}' line {} debit/credit cannot be negative",
+                idx + 1
+            )));
+        }
+        if (dr > Decimal::ZERO) == (cr > Decimal::ZERO) {
+            return Err(ErpError::Validation(format!(
+                "journal '{entry_id}' line {} must have strictly positive debit OR credit (not both or neither)",
+                idx + 1
+            )));
+        }
+        let line_memo = if l.memo.trim().is_empty() {
+            default_memo.clone()
+        } else {
+            l.memo.trim().to_string()
+        };
+        let mut jl = if dr > Decimal::ZERO {
+            JournalLine::debit(acct.code, dr, ccy, line_memo)
+        } else {
+            JournalLine::credit(acct.code, cr, ccy, line_memo)
+        };
+        if let Some(ref dims) = l.dimensions
+            && !dims.is_empty()
+        {
+            jl = jl.with_dimensions(dims.clone());
+        }
+        if let Some(ref cc) = l.cost_center
+            && !cc.trim().is_empty()
+        {
+            jl.cost_center = Some(CostCenter::new(cc.trim()));
+        }
+        if let Some(ref w) = l.wbs
+            && !w.trim().is_empty()
+        {
+            jl = jl.with_wbs(Some(WbsId::new(w.trim())));
+        }
+        journal_lines.push(jl);
+    }
+
+    let period = if req.period_13_adjustment && req.date.month() == 12 {
+        FiscalPeriod::new(req.date.year(), 13)?
+    } else {
+        FiscalPeriod::from_date(req.date)
+    };
+    let entry = JournalEntry {
+        id: entry_id.to_string(),
+        company: ws.company().clone(),
+        posting_date: req.date,
+        document_date: req.date,
+        period,
+        reference: if req.reference.trim().is_empty() {
+            entry_id.to_string()
+        } else {
+            req.reference.trim().to_string()
+        },
+        source_event_id: None,
+        reverses_entry_id: None,
+        lines: journal_lines,
+        posted_by: actor.id.clone(),
+    };
+    let engine = build_finance_engine(ws)?;
+    engine.post_manual_journal(ws.store(), &actor, entry)
+}
+
+/// Posts an immutable append-only balanced reversal (`books.journal.reverse`) referencing the
+/// original posted journal entry via `reverses: Some(orig_event_id)` and `reverses_entry_id`.
+pub fn reverse_journal(
+    ws: &BooksWorkspace,
+    req: ReverseJournalRequest,
+) -> ErpResult<PostedJournal> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.journal.reverse")?;
+    let entry_id = req.entry_id.trim();
+    if entry_id.is_empty() {
+        return Err(ErpError::Validation("entry_id must not be empty".into()));
+    }
+    let reason = if req.reason.trim().is_empty() {
+        None
+    } else {
+        Some(req.reason.trim())
+    };
+    let engine = build_finance_engine(ws)?;
+    engine.reverse_journal_for_company_with_reason(
+        ws.store(),
+        &actor,
+        ws.company(),
+        entry_id,
+        req.date,
+        reason,
+    )
+}
+
+/// Reopens a previously closed or soft-closed accounting month (`books.period.reopen`) with an
+/// audit `reason`, restricted to `Admin` and `Accountant` roles (`Permission::ClosePeriod`).
+pub fn reopen_month(
+    ws: &BooksWorkspace,
+    req: ReopenMonthRequest,
+) -> ErpResult<PeriodReopenReport> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.period.reopen")?;
+    let period = FiscalPeriod::new(req.year, req.month)?;
+    let engine = build_finance_engine(ws)?;
+    let res = engine.reopen_period(ws.store(), &actor, ws.company(), period, &req.reason)?;
+    Ok(PeriodReopenReport {
+        period: res.period.key(),
+        previous_status: res.previous_status,
+        status: res.status,
+        reason: res.reason,
+        reopened_by: res.reopened_by,
+        event_id: res.event_id,
     })
 }
 
@@ -993,4 +1850,1023 @@ fn write_private_file(path: impl AsRef<Path>, bytes: &[u8]) -> ErpResult<()> {
     fs::write(path.as_ref(), bytes)?;
     set_private_file_perms(path.as_ref())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts::{
+        CreateAccountV2Request, DeactivateAccountRequest, OpeningBalanceLine,
+        OpeningBalanceRequest, TransferRequest, create_account, list_accounts,
+        record_opening_balances, record_transfer, set_account_active,
+    };
+    use crate::builds_sales::{
+        BuildComponentInput, CreateEstimateV2Request, CreateInvoiceV2Request, EstimateMode,
+        InvoiceLineV2, ProcessorPayoutRequest, ProcessorSettlementItem, RecordBuildV2Request,
+        RecordCustomerCreditV2Request, RecordCustomerPaymentV2Request, RmaRestockInput,
+        ShipGoodsRequest, create_customer_invoice, create_estimate, list_estimates,
+        record_build, record_customer_credit, record_customer_payment, record_processor_payout,
+        ship_goods,
+    };
+    use crate::dispatch::dispatch_json;
+    use crate::purchasing::{
+        BillLineInput, CreatePoV2Request, LandedCostChargeInput, PayBillRequest, PoLineInput,
+        ReceivePoLineInput, ReceivePoV2Request, RecordBillV2Request, create_purchase_order,
+        pay_vendor_bill, receive_purchase_order, record_vendor_bill,
+    };
+    use crate::vault::CreateCompanyRequest;
+    use bomcad_erp_core::Unit;
+    use serde_json::json;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    fn dec(s: &str) -> Decimal {
+        s.parse::<Decimal>().unwrap()
+    }
+
+    fn owner() -> ActionSignOff {
+        ActionSignOff::owner_confirmed("owner")
+    }
+
+    fn new_vault(dir: &Path, code: &str, name: &str) -> BooksWorkspace {
+        BooksWorkspace::create_blank(
+            dir.join(code),
+            CreateCompanyRequest {
+                company_code: code.into(),
+                legal_name: name.into(),
+                currency: Currency::USD,
+                fiscal_year_start_month: 1,
+                linked_cad_project: None,
+                tax_id: None,
+                street: None,
+                city: None,
+                state: None,
+                postal_code: None,
+                country_iso2: "US".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn wave2_voss_dual_basis_grain_settlement_split_draw_cash_flow_and_dimension_pnl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = new_vault(tmp.path(), "VOSS", "Voss Family Farms LLC");
+
+        // 1. Opening migration (Cash $50k, Tractor $100k, Loan $40k, Opening Equity $110k)
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "VOSS-OPEN".into(),
+                date: d(2026, 1, 1),
+                memo: "Opening farm balances".into(),
+                lines: vec![
+                    OpeningBalanceLine { account: "1100".into(), amount: dec("50000.00"), side: None },
+                    OpeningBalanceLine { account: "1500".into(), amount: dec("100000.00"), side: None },
+                    OpeningBalanceLine { account: "2500".into(), amount: dec("40000.00"), side: None },
+                    OpeningBalanceLine { account: "3000".into(), amount: dec("110000.00"), side: None },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 2. Operating LOC draw ($25k) & paydown ($10k) -> must NOT hit Cash P&L, must hit Financing CF!
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-LOC-DRAW".into(),
+                date: d(2026, 2, 1),
+                reference: "LOC-1".into(),
+                memo: "Draw operating line".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "1100".into(),
+                        debit: Some(dec("25000.00")),
+                        credit: None,
+                        memo: "Cash from LOC".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "2310".into(),
+                        debit: None,
+                        credit: Some(dec("25000.00")),
+                        memo: "Operating LOC".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 3. Split check: $520 farm electric (6350) + $130 personal Owner's Draw (3300) = $650 check!
+        //    Old broken `if has_equity { continue; }` erased the $520 electric!
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-SPLIT-ELEC".into(),
+                date: d(2026, 3, 10),
+                reference: "CHK-1042".into(),
+                memo: "Rural electric split".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "6350".into(),
+                        debit: Some(dec("520.00")),
+                        credit: None,
+                        memo: "Farm shop & bin electric".into(),
+                        dimensions: Some(DimensionTags::new().with_enterprise("corn")),
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "3300".into(),
+                        debit: Some(dec("130.00")),
+                        credit: None,
+                        memo: "Farmhouse personal electric".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "1100".into(),
+                        debit: None,
+                        credit: Some(dec("650.00")),
+                        memo: "Check 1042".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 4. Credit card charge ($200 SaaS on Mar 15) + card payment from Checking on Apr 5 (Rev. Rul. 78-38!)
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-CC-CHARGE".into(),
+                date: d(2026, 3, 15),
+                reference: "CC-01".into(),
+                memo: "Ag software".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "6310".into(),
+                        debit: Some(dec("200.00")),
+                        credit: None,
+                        memo: "Precision ag software".into(),
+                        dimensions: Some(DimensionTags::new().with_enterprise("soybeans")),
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "2050".into(),
+                        debit: None,
+                        credit: Some(dec("200.00")),
+                        memo: "Farm Visa".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        record_transfer(
+            &ws,
+            TransferRequest {
+                transfer_id: "CC-PAY-APR".into(),
+                date: d(2026, 4, 5),
+                from_account: "1100".into(),
+                to_account: "2050".into(),
+                amount: dec("200.00"),
+                memo: "Pay Farm Visa".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 5. Multi-line vendor bill (Nutrien: $10k Corn seed + $6k Soybean seed) billed Mar 20, UNPAID in Q1!
+        record_vendor_bill(
+            &ws,
+            RecordBillV2Request {
+                bill_id: "NUT-2026-1".into(),
+                date: d(2026, 3, 20),
+                due_date: Some(d(2026, 4, 20)),
+                vendor_id: "V-NUT".into(),
+                vendor_name: "Nutrien Ag".into(),
+                printed_reference: "NUT-2026-1".into(),
+                receipt_id: None,
+                offset_account: None,
+                description: "Spring seed".into(),
+                amount: None,
+                lines: vec![
+                    BillLineInput {
+                        account_code: "6320".into(),
+                        amount: dec("10000.00"),
+                        memo: "Hybrid seed corn".into(),
+                        dimensions: Some(DimensionTags::new().with_enterprise("corn")),
+                    },
+                    BillLineInput {
+                        account_code: "6320".into(),
+                        amount: dec("6000.00"),
+                        memo: "Soybean seed".into(),
+                        dimensions: Some(DimensionTags::new().with_enterprise("soybeans")),
+                    },
+                ],
+                dimensions: None,
+                final_receipt_match: false,
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 6. Cargill grain settlement on Mar 28 ($81,000 gross corn - $7,020 drying/checkoff = $73,980 AR)
+        //    Check settles on Apr 2!
+        let grain = create_customer_invoice(
+            &ws,
+            CreateInvoiceV2Request {
+                invoice_id: "CARGILL-2026-01".into(),
+                date: d(2026, 3, 28),
+                due_date: Some(d(2026, 4, 7)),
+                customer_id: "C-CARGILL".into(),
+                customer_name: "Cargill Grain".into(),
+                shipment_id: None,
+                estimate_id: None,
+                selected_option_index: None,
+                customer_po: Some("TICKET-8841".into()),
+                revenue_account: None,
+                lines: vec![
+                    InvoiceLineV2 {
+                        part_id: "CORN-2".into(),
+                        description: "18,000 bu #2 Yellow Corn @ $4.50".into(),
+                        quantity: dec("18000"),
+                        unit_price: dec("4.50"),
+                        is_service: false,
+                        revenue_account: Some("4000".into()),
+                        deduction_expense_account: None,
+                        dimensions: Some(DimensionTags::new().with_enterprise("corn")),
+                        option_label: None,
+                    },
+                    InvoiceLineV2 {
+                        part_id: "".into(),
+                        description: "Grain drying & storage".into(),
+                        quantity: dec("1"),
+                        unit_price: dec("-4500.00"),
+                        is_service: true,
+                        revenue_account: None,
+                        deduction_expense_account: Some("6330".into()),
+                        dimensions: Some(DimensionTags::new().with_enterprise("corn")),
+                        option_label: None,
+                    },
+                    InvoiceLineV2 {
+                        part_id: "".into(),
+                        description: "Checkoff & elevator hauling".into(),
+                        quantity: dec("1"),
+                        unit_price: dec("-2520.00"),
+                        is_service: true,
+                        revenue_account: None,
+                        deduction_expense_account: Some("6330".into()),
+                        dimensions: Some(DimensionTags::new().with_enterprise("corn")),
+                        option_label: None,
+                    },
+                ],
+                dimensions: None,
+                tax_amount: None,
+                tax_note: "Exempt ag commodity".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(grain.gross_revenue, dec("81000.00"));
+        assert_eq!(grain.total_deductions, dec("7020.00"));
+        assert_eq!(grain.grand_total, dec("73980.00"));
+
+        // 7. Non-cash MACRS Depreciation on Mar 31 ($12,000) -> MUST appear on Cash P&L too!
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-DEPR-Q1".into(),
+                date: d(2026, 3, 31),
+                reference: "DEPR-Q1".into(),
+                memo: "Tractor depreciation".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "6520".into(),
+                        debit: Some(dec("12000.00")),
+                        credit: None,
+                        memo: "Q1 tractor depreciation".into(),
+                        dimensions: Some(DimensionTags::new().with_enterprise("corn")),
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "1590".into(),
+                        debit: None,
+                        credit: Some(dec("12000.00")),
+                        memo: "Accum depr".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 8. Equipment purchase ($15k cash + $35k loan = $50k Fixed Asset) + Loan P+I payment ($2k prin + $500 int)
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-PLANTER".into(),
+                date: d(2026, 3, 31),
+                reference: "DEERE-1".into(),
+                memo: "Buy planter".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "1500".into(),
+                        debit: Some(dec("50000.00")),
+                        credit: None,
+                        memo: "16-row planter".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "1100".into(),
+                        debit: None,
+                        credit: Some(dec("15000.00")),
+                        memo: "Down payment".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "2500".into(),
+                        debit: None,
+                        credit: Some(dec("35000.00")),
+                        memo: "Deere Financial note".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-LOAN-PI".into(),
+                date: d(2026, 3, 31),
+                reference: "LOAN-PMT-1".into(),
+                memo: "Loan payment".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "2500".into(),
+                        debit: Some(dec("2000.00")),
+                        credit: None,
+                        memo: "Principal".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "6550".into(),
+                        debit: Some(dec("500.00")),
+                        credit: None,
+                        memo: "Loan interest".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "1100".into(),
+                        debit: None,
+                        credit: Some(dec("2500.00")),
+                        memo: "ACH payment".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // === Verify Q1 (Jan 1 - Mar 31): Accrual vs Cash MUST DIFFER! ===
+        let q1_accrual = financial_statements(&ws, d(2026, 1, 1), d(2026, 3, 31), AccountingBasis::Accrual).unwrap();
+        let q1_cash = financial_statements(&ws, d(2026, 1, 1), d(2026, 3, 31), AccountingBasis::Cash).unwrap();
+
+        // Accrual Q1: Revenue = $81,000; Expenses = 520 + 200 + 16,000 + 7,020 + 12,000 + 500 = $36,240; NI = $44,760
+        assert_eq!(q1_accrual.income_statement.total_revenue, dec("81000.00"));
+        assert_eq!(q1_accrual.income_statement.total_opex, dec("36240.00"));
+        assert_eq!(q1_accrual.income_statement.net_income, dec("44760.00"));
+
+        // Cash Q1: Revenue = $0 (Cargill unpaid!); Expenses = $520 electric (NOT erased!) + $200 CC charge (Rev Rul 78-38!) + $12,000 depreciation + $500 interest = $13,220!
+        //          LOC draw ($25k), Planter ($50k), Loan principal ($2k), Personal draw ($130), Unpaid seed bill ($16k) ALL EXCLUDED!
+        assert_eq!(q1_cash.income_statement.total_revenue, dec("0.00"));
+        assert_eq!(q1_cash.income_statement.total_opex, dec("13220.00"));
+        assert_eq!(q1_cash.income_statement.net_income, dec("-13220.00"));
+        assert_eq!(q1_cash.cash_basis_summary.cash_disbursements_expense, dec("13220.00"));
+        assert_eq!(q1_cash.cash_basis_summary.net_cash_income, dec("-13220.00"));
+
+        // Verify Multi-Bank Cash Flow in Q1:
+        // Opening cash = $50,000 (excluded from period operating CF!)
+        // Investing CF = -$50,000 (planter purchase; $12k depreciation added back in operating!)
+        // Financing CF = +$25,000 (LOC) + $35,000 (Deere loan) - $2,000 (loan prin) - $130 (draw) = +$57,870
+        // Operating CF = -$520 (elec) - $500 (int) = -$1,020
+        // Ending cash = 50,000 - 1,020 - 50,000 + 57,870 = $56,850 == GL 1100!
+        assert!(q1_accrual.cash_flow.reconciles_to_gl);
+        assert_eq!(q1_accrual.cash_flow.beginning_bank_cash, dec("50000.00"));
+        assert_eq!(q1_accrual.cash_flow.operating_cash_flow, dec("-1020.00"));
+        assert_eq!(q1_accrual.cash_flow.investing_cash_flow, dec("-50000.00"));
+        assert_eq!(q1_accrual.cash_flow.financing_cash_flow, dec("57870.00"));
+        assert_eq!(q1_accrual.cash_flow.ending_bank_cash, dec("56850.00"));
+
+        // === April: Cargill $73,980 check clears + Nutrien $16,000 seed bill paid ===
+        record_customer_payment(
+            &ws,
+            RecordCustomerPaymentV2Request {
+                payment_id: "CARGILL-CHK-1".into(),
+                invoice_id: "CARGILL-2026-01".into(),
+                date: d(2026, 4, 2),
+                amount: dec("73980.00"),
+                deposit_account: "1100".into(),
+                tip_amount: None,
+                tip_account: None,
+                reference: "Cargill check".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        pay_vendor_bill(
+            &ws,
+            PayBillRequest {
+                payment_id: "PAY-NUT-1".into(),
+                bill_id: "NUT-2026-1".into(),
+                vendor_id: Some("V-NUT".into()),
+                date: d(2026, 4, 10),
+                amount: dec("16000.00"),
+                pay_from_account: "1100".into(),
+                reference: "ACH Nutrien".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // April Cash-Basis P&L:
+        // - Cargill check grosses up to $81,000 revenue + $7,020 drying/checkoff expense!
+        // - Nutrien bill traces to $16,000 seed expense!
+        // - April $200 CC payment (transfer 1100 -> 2050) is NOT double-counted!
+        let apr_cash = financial_statements(&ws, d(2026, 4, 1), d(2026, 4, 30), AccountingBasis::Cash).unwrap();
+        assert_eq!(apr_cash.income_statement.total_revenue, dec("81000.00"));
+        assert_eq!(apr_cash.income_statement.total_opex, dec("23020.00")); // 7,020 + 16,000
+        assert_eq!(apr_cash.income_statement.net_income, dec("57980.00"));
+
+        // Dimension P&L by `enterprise` under Cash Basis (April):
+        // - corn: $81,000 rev - ($7,020 drying + $10,000 corn seed) = $63,980
+        // - soybeans: $0 rev - $6,000 bean seed = -$6,000
+        let dim_cash =
+            dimension_profit_and_loss(&ws, d(2026, 4, 1), d(2026, 4, 30), AccountingBasis::Cash, "enterprise")
+                .unwrap();
+        let corn = dim_cash.columns.iter().find(|c| c.dimension_value == "corn").unwrap();
+        let soy = dim_cash.columns.iter().find(|c| c.dimension_value == "soybeans").unwrap();
+        assert_eq!(corn.total_revenue, dec("81000.00"));
+        assert_eq!(corn.total_operating_expenses, dec("17020.00"));
+        assert_eq!(corn.net_income, dec("63980.00"));
+        assert_eq!(soy.total_operating_expenses, dec("6000.00"));
+        assert_eq!(soy.net_income, dec("-6000.00"));
+        assert_eq!(corn.net_income + soy.net_income, dim_cash.total.net_income);
+    }
+
+    #[test]
+    fn wave2_owen_priya_devon_6dp_landed_cost_multibom_qtybreaks_rma_tips_neg_payout_and_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = new_vault(tmp.path(), "SHOP2", "Precision Shop & Service LLC");
+
+        // 1. Deactivate unused zero-balance SAP account (1250) + create child account with parent_code!
+        let deact = set_account_active(
+            &ws,
+            DeactivateAccountRequest {
+                code: "1250".into(),
+                active: false,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert!(!deact.active);
+
+        let sub_acct = create_account(
+            &ws,
+            CreateAccountV2Request {
+                code: "6351".into(),
+                name: "CNC Shop Electric".into(),
+                account_type: AccountType::Expense,
+                role: AccountRole::Expense,
+                parent_code: Some("6350".into()),
+                tax_line_hint: Some("Schedule C Line 25".into()),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sub_acct.parent_code, Some(AccountCode::from("6350")));
+        let all_accts = list_accounts(&ws, d(2026, 6, 30)).unwrap();
+        assert_eq!(
+            all_accts
+                .iter()
+                .find(|a| a.code.as_str() == "6351")
+                .unwrap()
+                .parent_code,
+            Some(AccountCode::from("6350"))
+        );
+
+        // 2. Multi-line 6-dp PO ($1.333333/in bar stock + PCB) + Landed Cost capitalization -> 2110 == 0.00!
+        create_purchase_order(
+            &ws,
+            CreatePoV2Request {
+                po_id: "PO-MULTI-1".into(),
+                date: d(2026, 5, 1),
+                vendor_id: "V-METAL".into(),
+                vendor_name: "OnlineMetals & JLCPCB".into(),
+                part_id: String::new(),
+                description: "Bar stock & PCBs".into(),
+                quantity: None,
+                unit_price: None,
+                unit: None,
+                lines: vec![
+                    PoLineInput {
+                        part_id: "AL-6061-BAR".into(),
+                        description: "12-ft 6061 bar stock (144 in)".into(),
+                        quantity: dec("144"),
+                        unit_cost: dec("1.333333"),
+                        unit: Unit::In,
+                        line_no: Some(1),
+                    },
+                    PoLineInput {
+                        part_id: "PCB-REV2".into(),
+                        description: "Main controller PCB".into(),
+                        quantity: dec("10"),
+                        unit_cost: dec("10.80"),
+                        unit: Unit::Ea,
+                        line_no: Some(2),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        // Goods total = 192.00 + 108.00 = 300.00; Landed cost (DHL + tariff) = 60.00 -> Total 360.00!
+        let rec = receive_purchase_order(
+            &ws,
+            ReceivePoV2Request {
+                receipt_id: "REC-MULTI-1".into(),
+                po_id: "PO-MULTI-1".into(),
+                date: d(2026, 5, 3),
+                lot_id: String::new(),
+                quantity: None,
+                unit_cost: None,
+                unit: None,
+                lines: vec![
+                    ReceivePoLineInput {
+                        part_id: "AL-6061-BAR".into(),
+                        lot_id: "HEAT-A1".into(),
+                        quantity: dec("144"),
+                        unit_cost: None,
+                        unit: None,
+                    },
+                    ReceivePoLineInput {
+                        part_id: "PCB-REV2".into(),
+                        lot_id: "JLC-L1".into(),
+                        quantity: dec("10"),
+                        unit_cost: None,
+                        unit: None,
+                    },
+                ],
+                landed_cost_charges: vec![
+                    LandedCostChargeInput {
+                        description: "DHL Air Freight".into(),
+                        amount: dec("25.00"),
+                        clearing_account: None,
+                        allocation_method: None,
+                    },
+                    LandedCostChargeInput {
+                        description: "US Customs Tariff".into(),
+                        amount: dec("35.00"),
+                        clearing_account: None,
+                        allocation_method: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(rec.goods_cost, dec("300.00"));
+        assert_eq!(rec.landed_cost_total, dec("60.00"));
+        assert_eq!(rec.total_cost, dec("360.00"));
+
+        // Match goods bill ($300) + DHL/tariff bill ($60.05 with $0.05 variance -> swept to 5100 PPV!)
+        record_vendor_bill(
+            &ws,
+            RecordBillV2Request {
+                bill_id: "BILL-GOODS".into(),
+                date: d(2026, 5, 4),
+                due_date: None,
+                vendor_id: "V-METAL".into(),
+                vendor_name: "OnlineMetals & JLCPCB".into(),
+                printed_reference: "INV-300".into(),
+                receipt_id: Some("REC-MULTI-1".into()),
+                offset_account: None,
+                description: "Goods".into(),
+                amount: Some(dec("300.00")),
+                lines: vec![],
+                dimensions: None,
+                final_receipt_match: false,
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        record_vendor_bill(
+            &ws,
+            RecordBillV2Request {
+                bill_id: "BILL-DHL".into(),
+                date: d(2026, 5, 4),
+                due_date: None,
+                vendor_id: "V-DHL".into(),
+                vendor_name: "DHL Express".into(),
+                printed_reference: "DHL-60".into(),
+                receipt_id: Some("REC-MULTI-1".into()),
+                offset_account: None,
+                description: "Freight & Tariff".into(),
+                amount: Some(dec("60.05")),
+                lines: vec![],
+                dimensions: None,
+                final_receipt_match: true,
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let stmts_po = financial_statements(&ws, d(2026, 5, 1), d(2026, 5, 31), AccountingBasis::Accrual).unwrap();
+        assert_eq!(stmts_po.receipt_clearing_balance, dec("0.00"), "2110 GR/IR must reconcile to 0.00!");
+        assert_eq!(stmts_po.income_statement.purchase_price_variance, dec("0.05"));
+
+        // 3. Multi-component BOM build (bar stock in inches + PCB) + labor + overhead + outside process + scrap!
+        //    Build 4 good units + 1 scrap unit = 5 started (uses 5*6=30 in bar + 5 PCBs).
+        let build = record_build(
+            &ws,
+            RecordBuildV2Request {
+                work_order_id: "WO-BRACKET-1".into(),
+                date: d(2026, 5, 6),
+                component_part: String::new(),
+                component_lot: String::new(),
+                components: vec![
+                    BuildComponentInput {
+                        part_id: "AL-6061-BAR".into(),
+                        lot_id: Some("HEAT-A1".into()),
+                        qty_per_unit: dec("6"),
+                        unit: Some(Unit::In),
+                    },
+                    BuildComponentInput {
+                        part_id: "PCB-REV2".into(),
+                        lot_id: Some("JLC-L1".into()),
+                        qty_per_unit: dec("1"),
+                        unit: Some(Unit::Ea),
+                    },
+                ],
+                finished_part: "GIZMO-PRO".into(),
+                revision: "R2".into(),
+                units: dec("4"),
+                component_qty_per_unit: dec("1"),
+                serials: vec!["G01".into(), "G02".into(), "G03".into(), "G04".into()],
+                labor_cost: Some(dec("120.00")),
+                overhead_cost: Some(dec("40.00")),
+                outside_process_cost: Some(dec("60.00")),
+                scrap_qty: Some(dec("1")),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(build.components.len(), 2);
+        assert!(build.scrap_cost > Decimal::ZERO);
+        assert!(build.total_build_cost > build.total_material_cost);
+        let stock_after_build = list_stock(&ws, d(2026, 5, 31)).unwrap();
+        assert!(stock_after_build.reconciles_to_gl);
+        assert_eq!(stock_after_build.total_wip_value, dec("0.00"));
+
+        // Ship 2 units
+        let ship = ship_goods(
+            &ws,
+            ShipGoodsRequest {
+                shipment_id: "SH-G1".into(),
+                work_order_id: "WO-BRACKET-1".into(),
+                date: d(2026, 5, 8),
+                units: dec("2"),
+                serials: vec!["G01".into(), "G02".into()],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 4. `qty_breaks` estimate (Qty 1 / 5 / 10 NEVER summed!) + auto-copy + multi-convert + mixed product+NRE!
+        let q_est = create_estimate(
+            &ws,
+            CreateEstimateV2Request {
+                estimate_id: "EST-QTY-1".into(),
+                date: d(2026, 5, 5),
+                valid_until: None,
+                customer_id: "C-AERO".into(),
+                customer_name: "Aero Robotics".into(),
+                mode: EstimateMode::QtyBreaks,
+                lines: vec![
+                    InvoiceLineV2 {
+                        part_id: "GIZMO-PRO".into(),
+                        description: "Qty 1 tier".into(),
+                        quantity: dec("1"),
+                        unit_price: dec("500.00"),
+                        is_service: false,
+                        revenue_account: Some("4000".into()),
+                        deduction_expense_account: None,
+                        dimensions: None,
+                        option_label: Some("Qty 1".into()),
+                    },
+                    InvoiceLineV2 {
+                        part_id: "GIZMO-PRO".into(),
+                        description: "Qty 10 tier".into(),
+                        quantity: dec("10"),
+                        unit_price: dec("350.00"),
+                        is_service: false,
+                        revenue_account: Some("4000".into()),
+                        deduction_expense_account: None,
+                        dimensions: None,
+                        option_label: Some("Qty 10".into()),
+                    },
+                ],
+                estimated_tax: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(q_est.subtotal, dec("0.00"), "qty_breaks must NOT sum mutually exclusive tiers!");
+        assert_eq!(q_est.total, dec("0.00"));
+        assert_eq!(q_est.option_totals.len(), 2);
+        assert_eq!(q_est.option_totals[1].extended_total, dec("3500.00"));
+
+        // Auto-copy option 0 from EST-QTY-1 -> INV-AERO-1, plus second partial invoice INV-AERO-2 (mixed product + NRE!)
+        let inv1 = create_customer_invoice(
+            &ws,
+            CreateInvoiceV2Request {
+                invoice_id: "INV-AERO-1".into(),
+                date: d(2026, 5, 8),
+                due_date: None,
+                customer_id: "CUST-001".into(),
+                customer_name: "Customer".into(),
+                shipment_id: None,
+                estimate_id: Some("EST-QTY-1".into()),
+                selected_option_index: Some(0),
+                customer_po: Some("PO-AERO-77".into()),
+                revenue_account: None,
+                lines: vec![], // auto-copied!
+                dimensions: None,
+                tax_amount: None,
+                tax_note: String::new(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(inv1.customer_name, "Aero Robotics");
+        assert_eq!(inv1.customer_po.as_deref(), Some("PO-AERO-77"));
+        assert_eq!(inv1.grand_total, dec("500.00"));
+
+        let inv2 = create_customer_invoice(
+            &ws,
+            CreateInvoiceV2Request {
+                invoice_id: "INV-AERO-2".into(),
+                date: d(2026, 5, 9),
+                due_date: None,
+                customer_id: "C-AERO".into(),
+                customer_name: "Aero Robotics".into(),
+                shipment_id: Some(ship.shipment_id.clone()),
+                estimate_id: Some("EST-QTY-1".into()),
+                selected_option_index: None,
+                customer_po: Some("PO-AERO-77".into()),
+                revenue_account: None,
+                lines: vec![
+                    InvoiceLineV2 {
+                        part_id: "GIZMO-PRO".into(),
+                        description: "2x Gizmo Pro".into(),
+                        quantity: dec("2"),
+                        unit_price: dec("400.00"),
+                        is_service: false,
+                        revenue_account: Some("4000".into()),
+                        deduction_expense_account: None,
+                        dimensions: None,
+                        option_label: None,
+                    },
+                    InvoiceLineV2 {
+                        part_id: "".into(),
+                        description: "CNC Fixture NRE".into(),
+                        quantity: dec("1"),
+                        unit_price: dec("300.00"),
+                        is_service: true,
+                        revenue_account: Some("4300".into()),
+                        deduction_expense_account: None,
+                        dimensions: None,
+                        option_label: None,
+                    },
+                ],
+                dimensions: None,
+                tax_amount: None,
+                tax_note: String::new(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(inv2.grand_total, dec("1100.00"));
+
+        // Verify estimate tracks BOTH converted invoices without overwriting!
+        let est_after = list_estimates(&ws)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.estimate_id == "EST-QTY-1")
+            .unwrap();
+        assert_eq!(
+            est_after.converted_invoice_ids,
+            vec!["INV-AERO-1".to_string(), "INV-AERO-2".to_string()]
+        );
+
+        // 5. Customer payment with tip -> 2250 Crew Tips Payable + 1120 Undeposited Funds!
+        record_customer_payment(
+            &ws,
+            RecordCustomerPaymentV2Request {
+                payment_id: "PAY-TIP-1".into(),
+                invoice_id: "INV-AERO-1".into(),
+                date: d(2026, 5, 10),
+                amount: dec("500.00"),
+                deposit_account: "1120".into(),
+                tip_amount: Some(dec("45.00")),
+                tip_account: Some("2250".into()),
+                reference: "Check + crew tip".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 6. Credit memo on service line debits 4300 (NOT hardcoded 4000!) + RMA restock to 1340 Quarantine + cash refund!
+        let crn = record_customer_credit(
+            &ws,
+            RecordCustomerCreditV2Request {
+                credit_id: "CRN-RMA-1".into(),
+                date: d(2026, 5, 12),
+                customer_id: "C-AERO".into(),
+                customer_name: "Aero Robotics".into(),
+                amount: dec("100.00"),
+                tax_amount: None,
+                description: "NRE adjustment + 1 unit RMA quarantine".into(),
+                apply_to_invoice_id: None,
+                revenue_account: Some("4300".into()),
+                rma_restock: Some(RmaRestockInput {
+                    part_id: "GIZMO-PRO".into(),
+                    quantity: dec("1"),
+                    destination: "quarantine".into(),
+                    lot_id: Some("HEAT-A1".into()),
+                    serial_no: Some("G01".into()),
+                    shipment_id: Some(ship.shipment_id.clone()),
+                    unit_cost: None,
+                }),
+                refund_from_account: Some("1100".into()),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(crn.revenue_account.as_str(), "4300");
+        assert_eq!(crn.open_amount, dec("0.00"));
+        let stock_after_rma = list_stock(&ws, d(2026, 5, 31)).unwrap();
+        assert!(stock_after_rma.reconciles_to_gl, "RMA quarantine restock must reconcile to GL 1340!");
+
+        // 7. Negative processor payout (refunds > charges -> credits bank & debits 1150 cleanly, NO 422 crash!)
+        let neg_pout = record_processor_payout(
+            &ws,
+            ProcessorPayoutRequest {
+                payout_id: "NEG-POUT-1".into(),
+                date: d(2026, 5, 15),
+                bank_account: "1100".into(),
+                processor_account: "1150".into(),
+                fee_account: "6200".into(),
+                gross_collected: None,
+                items: vec![
+                    ProcessorSettlementItem {
+                        item_id: "ch_neg_1".into(),
+                        kind: "charge".into(),
+                        amount: dec("25.00"),
+                        invoice_id: None,
+                        description: "Small order".into(),
+                    },
+                    ProcessorSettlementItem {
+                        item_id: "re_neg_1".into(),
+                        kind: "refund".into(),
+                        amount: dec("100.00"),
+                        invoice_id: None,
+                        description: "Customer return".into(),
+                    },
+                ],
+                direct_revenue_account: Some("4000".into()),
+                fee_amount: dec("2.00"),
+                net_deposit: dec("-77.00"),
+                reference: "Negative Stripe payout".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(neg_pout.net_deposit, dec("-77.00"));
+        assert_eq!(neg_pout.remaining_processor_balance, dec("0.00"));
+
+        // Verify balances across 1120, 2250, 4300, 1200 AR reconciliation!
+        let may = financial_statements(&ws, d(2026, 5, 1), d(2026, 5, 31), AccountingBasis::Accrual).unwrap();
+        assert_eq!(may.balance_sheet.asset("1120"), dec("545.00")); // 500 + 45 tip
+        assert_eq!(may.balance_sheet.liability("2250"), dec("45.00"));
+        assert_eq!(
+            may.income_statement.account_balances.get(&AccountCode::from("4300")),
+            Some(&dec("200.00")) // 300 NRE - 100 credit memo (NOT debited against 4000!)
+        );
+        assert!(list_customer_invoices(&ws, d(2026, 5, 31)).unwrap().reconciles_to_gl);
+
+        // 8. Dispatch ops smoke: books.journal.post -> books.journal.reverse -> close -> books.period.reopen -> adjust!
+        let vpath = ws.root().to_string_lossy().to_string();
+        let posted = dispatch_json(
+            "books.journal.post",
+            json!({
+                "vault_path": vpath,
+                "confirmed": true,
+                "entry_id": "JE-DISP-1",
+                "date": "2026-05-20",
+                "memo": "Deferred rev recognition",
+                "lines": [
+                    { "account": "2400", "debit": "100.00", "memo": "Release deferred rev" },
+                    { "account": "4000", "credit": "100.00", "memo": "Recognize Kickstarter rev" }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(posted["entry"]["id"], "JE-DISP-1");
+
+        let rev = dispatch_json(
+            "books.journal.reverse",
+            json!({
+                "vault_path": vpath,
+                "confirmed": true,
+                "entry_id": "JE-DISP-1",
+                "date": "2026-05-21",
+                "reason": "Correcting cutoff"
+            }),
+        )
+        .unwrap();
+        assert_eq!(rev["entry"]["reverses_entry_id"], "JE-DISP-1");
+
+        close_month(
+            &ws,
+            CloseMonthRequest {
+                year: 2026,
+                month: 5,
+                require_bank_reconciliation: false,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let reopened = dispatch_json(
+            "books.period.reopen",
+            json!({
+                "vault_path": vpath,
+                "confirmed": true,
+                "role": "accountant",
+                "year": 2026,
+                "month": 5,
+                "reason": "CPA year-end adjustment"
+            }),
+        )
+        .unwrap();
+        assert_eq!(reopened["status"], "open");
+        assert_eq!(reopened["previous_status"], "closed");
+    }
 }

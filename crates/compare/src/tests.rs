@@ -314,3 +314,59 @@ fn volumes_are_stated_only_as_finely_as_the_meshes_allow() {
     assert_eq!(mm(0.02), "0.02");
     assert_eq!(mm(40.0), "40");
 }
+
+#[test]
+fn fallback_matches_renamed_single_solid_rev_a_to_rev_b_without_false_delete_add() {
+    let rev_a = Manifold::cube(50.0, 40.0, 12.0, false);
+    // Rev B adds a 10 × 10 × 6 mm boss (+600 mm³ added, 0 mm³ removed)
+    let boss = Manifold::cube(10.0, 10.0, 6.0, false).translate(20.0, 15.0, 12.0);
+    let rev_b = rev_a.union(&boss);
+
+    let before = scene("revA", vec![from_manifold("Bracket_RevA", &rev_a)]);
+    let after = scene("revB", vec![from_manifold("Bracket_RevB", &rev_b)]);
+
+    // Strict name-only compare falsely reports 1 removed + 1 added
+    let strict = compare(&before, &after, &Options::default()).unwrap();
+    assert_eq!((strict.summary.changed, strict.summary.added, strict.summary.removed), (0, 1, 1));
+
+    // Fallback compare pairs Bracket_RevA <-> Bracket_RevB and computes exact +600 mm³ delta
+    let c = compare_scenes_with_fallback(&before, &after).unwrap();
+    let s = &c.summary;
+    assert_eq!((s.same, s.changed, s.added, s.removed), (0, 1, 0, 0));
+    assert!(s.shape_changed);
+    assert!(near(s.added_mm3.unwrap(), 600.0, 1.0), "added_mm3 = {:?}", s.added_mm3);
+    assert!(s.removed_mm3.unwrap_or(0.0) <= 1.0, "removed_mm3 = {:?}", s.removed_mm3);
+    assert_eq!(s.solids[0].name, "Bracket_RevB");
+    assert_eq!(s.solids[0].matched_from_name.as_deref(), Some("Bracket_RevA"));
+}
+
+#[test]
+fn fallback_matches_renamed_solid_inside_multi_solid_assembly() {
+    let plate = Manifold::cube(100.0, 80.0, 8.0, false);
+    let rev_a = Manifold::cube(40.0, 30.0, 10.0, false).translate(10.0, 10.0, 8.0);
+    // Rev B removes a 6×6×10 pocket (-360 mm³) and renames Bracket_RevA -> Bracket_RevB
+    let rev_b = rev_a.difference(&Manifold::cube(6.0, 6.0, 20.0, false).translate(25.0, 20.0, 5.0));
+    let new_pin = Manifold::cube(4.0, 4.0, 20.0, false).translate(85.0, 65.0, 8.0);
+
+    let before = scene(
+        "asmA",
+        vec![from_manifold("BasePlate", &plate), from_manifold("Bracket_RevA", &rev_a)],
+    );
+    let after = scene(
+        "asmB",
+        vec![
+            from_manifold("BasePlate", &plate),
+            from_manifold("Bracket_RevB", &rev_b),
+            from_manifold("DowelPin", &new_pin),
+        ],
+    );
+
+    let c = compare_scenes_with_fallback(&before, &after).unwrap();
+    let s = &c.summary;
+    assert_eq!((s.same, s.changed, s.added, s.removed), (1, 1, 1, 0));
+    let changed = s.solids.iter().find(|x| x.change == Change::Changed).unwrap();
+    assert_eq!(changed.name, "Bracket_RevB");
+    assert_eq!(changed.matched_from_name.as_deref(), Some("Bracket_RevA"));
+    assert!(near(changed.removed_mm3.unwrap(), 360.0, 1.0));
+    assert!(changed.added_mm3.unwrap_or(0.0) <= 1.0);
+}

@@ -114,6 +114,8 @@ pub fn render_hybrid_facturx_pdf(
         options.conformance_level, doc_title_kind, invoice.invoice_id
     );
     meta.author = invoice.seller.legal_name.clone();
+    meta.header_eyebrow = Some(invoice.seller.legal_name.clone());
+    meta.show_barcode = true;
     meta.created_at = invoice.issue_datetime;
 
     // A4 is the canonical European EN 16931 / Factur-X / ZUGFeRD page format (595.28 x 841.89 pt).

@@ -8,13 +8,15 @@ use bomcad_erp_core::{
     Actor, Authorizer, CompanyCode, Currency, ErpError, ErpResult, EventEnvelope, EventFilter,
     EventStore, PartId, Permission, PlantId, Revision, WbsId,
 };
+use bomcad_ops::WorkOrderId;
 use bomcad_scene::Scene;
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::blast_radius::{
-    BlastRadiusInput, BlastRadiusReport, DispositionAction, compute_blast_radius_authorized,
+    BlastRadiusInput, BlastRadiusReport, DispositionAction, ImpactSource, WipDisposition,
+    compute_blast_radius_authorized,
 };
 use crate::revisions::{
     Interchangeability, PartRevision, RevisionBomLine, RevisionRegistry, RevisionStatus,
@@ -215,6 +217,203 @@ pub struct EcoOutcome {
     pub event: EventEnvelope,
 }
 
+/// Concrete downstream execution plan emitted by [`EcmEngine::implement_eco`] covering BOM
+/// effectivity cutover, work-order revision/quantity updates, replacement bar-stock procurement,
+/// Customer Change Order quote delta emission, and ERP disposition actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcoImplementationPlan {
+    pub eco_id: EcoId,
+    pub part_id: PartId,
+    pub from_rev: Revision,
+    pub to_rev: Revision,
+    pub effective_date: NaiveDate,
+    pub actions: Vec<EcoPlanAction>,
+}
+
+/// One executable step inside an [`EcoImplementationPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "plan_action", rename_all = "snake_case")]
+pub enum EcoPlanAction {
+    /// Cut over master BOM effectivity from `superseded_rev` to `released_rev` as of `effective_from`.
+    UpdateBomEffectivity {
+        part_id: PartId,
+        superseded_rev: Revision,
+        released_rev: Revision,
+        effective_from: NaiveDate,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        serial_from: Option<String>,
+        bom_line_count: usize,
+    },
+    /// Update an in-flight work order's revision and quantities (accounting for scrapped units,
+    /// zero-cost cutover of unstarted blanks, and any replacement quantity).
+    UpdateWorkOrderRevisionAndQty {
+        work_order_id: WorkOrderId,
+        part_id: PartId,
+        from_rev: Revision,
+        to_rev: Revision,
+        #[serde(with = "rust_decimal::serde::str")]
+        scrapped_qty: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        cutover_qty: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        replacement_qty: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        new_planned_qty: Decimal,
+        reason: String,
+    },
+    /// Procure replacement raw bar stock / billets for scrapped machined WIP.
+    ProcureReplacementBarStock {
+        work_order_id: WorkOrderId,
+        part_id: PartId,
+        #[serde(with = "rust_decimal::serde::str")]
+        qty: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        estimated_cost: Decimal,
+        currency: Currency,
+        reason: String,
+    },
+    /// Emit a Customer Change Order quote delta covering scrap, replacement stock, rework,
+    /// reprogramming/setup fees, and ongoing BOM delta.
+    EmitChangeOrderQuoteDelta {
+        eco_id: EcoId,
+        part_id: PartId,
+        from_rev: Revision,
+        to_rev: Revision,
+        #[serde(with = "rust_decimal::serde::str")]
+        subtotal_cost_delta: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        total_quote_delta: Decimal,
+        currency: Currency,
+        summary: String,
+    },
+    /// Execute a stock, PO, or WIP disposition action.
+    ExecuteDisposition {
+        disposition: DispositionAction,
+    },
+}
+
+impl Eco {
+    /// Builds the concrete [`EcoImplementationPlan`] for this ECO's release and blast radius.
+    pub fn build_implementation_plan(
+        &self,
+        released_revision: &PartRevision,
+        disposition_actions: &[DispositionAction],
+    ) -> EcoImplementationPlan {
+        let mut actions = Vec::new();
+
+        // 1. BOM effectivity cutover
+        actions.push(EcoPlanAction::UpdateBomEffectivity {
+            part_id: self.part_id.clone(),
+            superseded_rev: self.from_rev.clone(),
+            released_rev: released_revision.rev.clone(),
+            effective_from: released_revision.effective_from,
+            serial_from: released_revision.serial_from.clone(),
+            bom_line_count: released_revision.bom_lines.len(),
+        });
+
+        // 2. Work order revision & quantity cutover + replacement bar-stock procurement
+        if let Some(report) = &self.blast_radius {
+            for wo in &report.affected_work_orders {
+                if wo.impact_source != ImpactSource::PrimaryPart {
+                    continue;
+                }
+                if let Some(split) = &wo.wip_split {
+                    let scrapped_qty = if split.past_op_disposition == WipDisposition::ScrapWip {
+                        split.qty_past_affected_op
+                    } else {
+                        Decimal::ZERO
+                    };
+                    let cutover_qty = if split.past_op_disposition == WipDisposition::ScrapWip {
+                        split.qty_raw_unstarted
+                    } else {
+                        split.qty_past_affected_op + split.qty_raw_unstarted
+                    };
+                    let replacement_qty = split.replacement_bar_stock_qty;
+                    let new_planned_qty = (cutover_qty + replacement_qty).normalize();
+                    actions.push(EcoPlanAction::UpdateWorkOrderRevisionAndQty {
+                        work_order_id: wo.work_order_id.clone(),
+                        part_id: wo.part_id.clone(),
+                        from_rev: wo.current_revision.clone(),
+                        to_rev: self.to_rev.clone(),
+                        scrapped_qty: scrapped_qty.normalize(),
+                        cutover_qty: cutover_qty.normalize(),
+                        replacement_qty: replacement_qty.normalize(),
+                        new_planned_qty,
+                        reason: wo.rationale.clone(),
+                    });
+                    if split.replacement_bar_stock_qty > Decimal::ZERO {
+                        actions.push(EcoPlanAction::ProcureReplacementBarStock {
+                            work_order_id: wo.work_order_id.clone(),
+                            part_id: wo.part_id.clone(),
+                            qty: split.replacement_bar_stock_qty.normalize(),
+                            estimated_cost: split.replacement_bar_stock_cost,
+                            currency: wo.currency,
+                            reason: format!(
+                                "Replace {} scrapped machined unit(s) on WO '{}' for rev '{}'",
+                                split.replacement_bar_stock_qty.normalize(),
+                                wo.work_order_id,
+                                self.to_rev
+                            ),
+                        });
+                    }
+                } else if wo.recommended_disposition != WipDisposition::ContinueOldRev {
+                    let scrapped_qty = if wo.recommended_disposition == WipDisposition::ScrapWip {
+                        wo.remaining_qty
+                    } else {
+                        Decimal::ZERO
+                    };
+                    let cutover_qty = if wo.recommended_disposition == WipDisposition::ScrapWip {
+                        Decimal::ZERO
+                    } else {
+                        wo.remaining_qty
+                    };
+                    actions.push(EcoPlanAction::UpdateWorkOrderRevisionAndQty {
+                        work_order_id: wo.work_order_id.clone(),
+                        part_id: wo.part_id.clone(),
+                        from_rev: wo.current_revision.clone(),
+                        to_rev: self.to_rev.clone(),
+                        scrapped_qty: scrapped_qty.normalize(),
+                        cutover_qty: cutover_qty.normalize(),
+                        replacement_qty: scrapped_qty.normalize(),
+                        new_planned_qty: wo.remaining_qty.normalize(),
+                        reason: wo.rationale.clone(),
+                    });
+                }
+            }
+
+            // 3. Customer Change Order quote delta
+            if let Some(co) = &report.customer_change_order_delta {
+                actions.push(EcoPlanAction::EmitChangeOrderQuoteDelta {
+                    eco_id: co.eco_id.clone(),
+                    part_id: co.part_id.clone(),
+                    from_rev: co.from_rev.clone(),
+                    to_rev: co.to_rev.clone(),
+                    subtotal_cost_delta: co.subtotal_cost_delta,
+                    total_quote_delta: co.total_quote_delta,
+                    currency: co.currency,
+                    summary: co.summary.clone(),
+                });
+            }
+        }
+
+        // 4. Concrete ERP disposition actions
+        for disp in disposition_actions {
+            actions.push(EcoPlanAction::ExecuteDisposition {
+                disposition: disp.clone(),
+            });
+        }
+
+        EcoImplementationPlan {
+            eco_id: self.id.clone(),
+            part_id: self.part_id.clone(),
+            from_rev: self.from_rev.clone(),
+            to_rev: self.to_rev.clone(),
+            effective_date: self.effective_date,
+            actions,
+        }
+    }
+}
+
 /// Result returned by [`EcmEngine::implement_eco`].
 #[derive(Debug, Clone)]
 pub struct EcoImplementationResult {
@@ -222,6 +421,7 @@ pub struct EcoImplementationResult {
     pub released_revision: PartRevision,
     pub superseded_revision: Option<PartRevision>,
     pub disposition_actions: Vec<DispositionAction>,
+    pub implementation_plan: EcoImplementationPlan,
     pub event: EventEnvelope,
 }
 
@@ -277,6 +477,8 @@ struct EcoImplementedPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     superseded_revision: Option<PartRevision>,
     disposition_actions: Vec<DispositionAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    implementation_plan: Option<EcoImplementationPlan>,
 }
 
 // ============================================================================
@@ -777,6 +979,8 @@ impl EcmEngine {
                 )
             })
             .unwrap_or_default();
+        let implementation_plan =
+            eco.build_implementation_plan(&released_revision, &disposition_actions);
 
         let now = Utc::now();
         let payload = EcoImplementedPayload {
@@ -786,6 +990,7 @@ impl EcmEngine {
             released_revision: released_revision.clone(),
             superseded_revision: superseded_revision.clone(),
             disposition_actions: disposition_actions.clone(),
+            implementation_plan: Some(implementation_plan.clone()),
         };
         let agg_id = self.stream_id_for_eco(eco);
         let mut env = EventEnvelope::new(
@@ -821,6 +1026,7 @@ impl EcmEngine {
             released_revision,
             superseded_revision,
             disposition_actions,
+            implementation_plan,
             event,
         })
     }

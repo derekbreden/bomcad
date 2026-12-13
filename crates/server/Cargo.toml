@@ -74,4 +74,4 @@ bomcad-integrations.workspace = true
 [dev-dependencies]
 flate2.workspace = true
 tempfile.workspace = true
-tower = { version = "0.5", features = ["util"] }
+tower.workspace = true

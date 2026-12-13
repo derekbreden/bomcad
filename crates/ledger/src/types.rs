@@ -12,8 +12,7 @@ use bomcad_erp_core::{
 };
 
 /// Stock bucket classification (SAP MATDOC special stock & status dimensions).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "wbs_id", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StockBucket {
     /// Freely usable plant stock.
     Unrestricted,
@@ -25,6 +24,90 @@ pub enum StockBucket {
     InTransit,
     /// Blocked / on-hold stock that cannot be issued or reserved.
     Blocked,
+    /// Stock physically held at an outside processor / subcontractor (`1315`).
+    AtSubcontractor { vendor_id: String },
+}
+
+#[derive(Serialize, Deserialize)]
+struct StockBucketWire {
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wbs_id: Option<WbsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vendor_id: Option<String>,
+}
+
+impl Serialize for StockBucket {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = match self {
+            Self::Unrestricted => StockBucketWire {
+                kind: "unrestricted".to_string(),
+                wbs_id: None,
+                vendor_id: None,
+            },
+            Self::ProjectQStock(wbs) => StockBucketWire {
+                kind: "project_q_stock".to_string(),
+                wbs_id: Some(wbs.clone()),
+                vendor_id: None,
+            },
+            Self::Quarantine => StockBucketWire {
+                kind: "quarantine".to_string(),
+                wbs_id: None,
+                vendor_id: None,
+            },
+            Self::InTransit => StockBucketWire {
+                kind: "in_transit".to_string(),
+                wbs_id: None,
+                vendor_id: None,
+            },
+            Self::Blocked => StockBucketWire {
+                kind: "blocked".to_string(),
+                wbs_id: None,
+                vendor_id: None,
+            },
+            Self::AtSubcontractor { vendor_id } => StockBucketWire {
+                kind: "at_subcontractor".to_string(),
+                wbs_id: None,
+                vendor_id: Some(vendor_id.clone()),
+            },
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for StockBucket {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = StockBucketWire::deserialize(deserializer)?;
+        match wire.kind.as_str() {
+            "unrestricted" => Ok(Self::Unrestricted),
+            "project_q_stock" => {
+                let wbs = wire
+                    .wbs_id
+                    .ok_or_else(|| serde::de::Error::missing_field("wbs_id"))?;
+                Ok(Self::ProjectQStock(wbs))
+            }
+            "quarantine" => Ok(Self::Quarantine),
+            "in_transit" => Ok(Self::InTransit),
+            "blocked" => Ok(Self::Blocked),
+            "at_subcontractor" => {
+                let vendor_id = wire
+                    .vendor_id
+                    .ok_or_else(|| serde::de::Error::missing_field("vendor_id"))?;
+                Ok(Self::AtSubcontractor { vendor_id })
+            }
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &[
+                    "unrestricted",
+                    "project_q_stock",
+                    "quarantine",
+                    "in_transit",
+                    "blocked",
+                    "at_subcontractor",
+                ],
+            )),
+        }
+    }
 }
 
 impl StockBucket {
@@ -32,11 +115,28 @@ impl StockBucket {
         matches!(self, Self::ProjectQStock(_))
     }
 
+    pub fn is_at_subcontractor(&self) -> bool {
+        matches!(self, Self::AtSubcontractor { .. })
+    }
+
     pub fn wbs_id(&self) -> Option<&WbsId> {
         match self {
             Self::ProjectQStock(w) => Some(w),
             _ => None,
         }
+    }
+
+    pub fn subcontractor_vendor_id(&self) -> Option<&str> {
+        match self {
+            Self::AtSubcontractor { vendor_id } => Some(vendor_id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` only for general plant-available unrestricted stock (never Q-stock,
+    /// quarantine, in-transit, blocked, or stock held at a subcontractor).
+    pub fn is_general_available(&self) -> bool {
+        matches!(self, Self::Unrestricted)
     }
 
     pub fn can_issue_or_deliver(&self) -> bool {
@@ -53,6 +153,9 @@ impl StockBucket {
             Self::ProjectQStock(_) => AccountCode::from(accounts::INVENTORY_Q_STOCK),
             Self::Quarantine => AccountCode::from(accounts::INVENTORY_QUARANTINE),
             Self::InTransit => AccountCode::from(accounts::INTERCOMPANY_IN_TRANSIT),
+            Self::AtSubcontractor { .. } => {
+                AccountCode::from(accounts::INVENTORY_AT_SUBCONTRACTOR)
+            }
             Self::Unrestricted | Self::Blocked => class.inventory_account(),
         }
     }
@@ -66,6 +169,7 @@ impl fmt::Display for StockBucket {
             Self::Quarantine => f.write_str("quarantine"),
             Self::InTransit => f.write_str("in_transit"),
             Self::Blocked => f.write_str("blocked"),
+            Self::AtSubcontractor { vendor_id } => write!(f, "at_subcontractor:{vendor_id}"),
         }
     }
 }
@@ -490,6 +594,14 @@ pub enum MovementType {
     Reserve,
     /// Release of a prior soft reservation (non-financial).
     Unreserve,
+    /// SAP 541: Transfer of components/WIP from plant inventory (`1300`/`1310`/`1320`/`1330`)
+    /// to outside processor / subcontractor stock (`1315`), preserving exact FIFO layer cost.
+    TransferToSubcontractor,
+    /// SAP 543 / 101-SUB: Return from subcontractor (`1315`) into WIP (`1310`) or FG (`1320`)
+    /// with atomic outside-processing vendor service fee capitalization (`Dr 1310/1320 / Cr 2110`).
+    ReceiveFromSubcontractor,
+    /// Landed cost capitalization (`Dr 1300/1330 / Cr 2110 GR/IR`) onto open FIFO/MA inventory layers.
+    LandedCostCapitalization,
     /// SAP MR21 / CK40N: Standard-cost inventory revaluation across on-hand `STD:*` layers.
     StandardCostRevaluation,
     /// Immutable reversal of a previously posted movement.
@@ -513,6 +625,9 @@ impl MovementType {
             Self::ReleaseFromQuarantine => "321",
             Self::Reserve => "RES",
             Self::Unreserve => "UNRES",
+            Self::TransferToSubcontractor => "541",
+            Self::ReceiveFromSubcontractor => "101-SUB",
+            Self::LandedCostCapitalization => "LC-CAP",
             Self::StandardCostRevaluation => "MR21",
             Self::Reversal => "REV",
         }
@@ -546,6 +661,9 @@ impl MovementType {
             Self::ReleaseFromQuarantine => "stock.released",
             Self::Reserve => "stock.reserved",
             Self::Unreserve => "stock.unreserved",
+            Self::TransferToSubcontractor => "stock.subcontract_issued",
+            Self::ReceiveFromSubcontractor => "stock.subcontract_received",
+            Self::LandedCostCapitalization => "stock.landed_cost_capitalized",
             Self::StandardCostRevaluation => "stock.revalued",
             Self::Reversal => "stock.reversed",
         }
@@ -638,6 +756,17 @@ pub struct MovementRequest {
     pub correlation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverses_event_id: Option<EventId>,
+    /// Outside-processing vendor service fee total (for `ReceiveFromSubcontractor`) or
+    /// total landed cost capitalization amount (for `LandedCostCapitalization`).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rust_decimal::serde::str_option")]
+    pub service_fee_total: Option<Decimal>,
+    /// Optional destination inventory class override (e.g., `InventoryClass::Wip` `1310` or
+    /// `InventoryClass::FinishedGoods` `1320` on `ReceiveFromSubcontractor`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dest_inventory_class: Option<InventoryClass>,
+    /// Optional specific FIFO layer ID to capitalize landed cost onto (for `LandedCostCapitalization`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_layer_id: Option<String>,
 }
 
 impl MovementRequest {
@@ -683,6 +812,9 @@ impl MovementRequest {
             git_commit: None,
             correlation_id: None,
             reverses_event_id: None,
+            service_fee_total: None,
+            dest_inventory_class: None,
+            target_layer_id: None,
         }
     }
 
@@ -1015,6 +1147,109 @@ impl MovementRequest {
             posting_date,
             reference,
         )
+    }
+
+    /// SAP `541`: Transfer stock from plant inventory (`1300`/`1310`/`1320`/`1330`) to
+    /// `StockBucket::AtSubcontractor { vendor_id }` (`1315`), preserving exact FIFO cost layers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transfer_to_subcontractor(
+        company: impl Into<CompanyCode>,
+        plant: impl Into<PlantId>,
+        storage_location: impl Into<StorageLocation>,
+        part_id: impl Into<PartId>,
+        vendor_id: impl Into<String>,
+        qty: Qty,
+        posting_date: NaiveDate,
+        reference: impl Into<String>,
+    ) -> Self {
+        let mut r = Self::base(
+            MovementType::TransferToSubcontractor,
+            company,
+            plant,
+            storage_location,
+            part_id,
+            qty,
+            posting_date,
+            reference,
+        );
+        r.dest_bucket = Some(StockBucket::AtSubcontractor {
+            vendor_id: vendor_id.into(),
+        });
+        r
+    }
+
+    /// SAP `543` / `101-SUB`: Receive processed parts back from `StockBucket::AtSubcontractor`
+    /// (`1315`) into WIP (`1310`) or FG (`1320`), atomically capitalizing `service_fee_total`
+    /// (`Dr 1310/1320 / Cr 2110 GR/IR`) into the received cost layers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn receive_from_subcontractor(
+        company: impl Into<CompanyCode>,
+        plant: impl Into<PlantId>,
+        storage_location: impl Into<StorageLocation>,
+        part_id: impl Into<PartId>,
+        vendor_id: impl Into<String>,
+        qty: Qty,
+        service_fee_total: Decimal,
+        posting_date: NaiveDate,
+        reference: impl Into<String>,
+    ) -> Self {
+        let mut r = Self::base(
+            MovementType::ReceiveFromSubcontractor,
+            company,
+            plant,
+            storage_location,
+            part_id,
+            qty,
+            posting_date,
+            reference,
+        );
+        r.bucket = StockBucket::AtSubcontractor {
+            vendor_id: vendor_id.into(),
+        };
+        r.dest_bucket = Some(StockBucket::Unrestricted);
+        r.service_fee_total = Some(service_fee_total);
+        r
+    }
+
+    /// Capitalize landed cost (freight, customs brokerage, Section 301 tariffs) onto open
+    /// FIFO/MovingAverage inventory layers (`Dr 1300/1330 / Cr 2110 GR/IR`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn capitalize_landed_cost(
+        company: impl Into<CompanyCode>,
+        plant: impl Into<PlantId>,
+        storage_location: impl Into<StorageLocation>,
+        part_id: impl Into<PartId>,
+        amount_total: Decimal,
+        posting_date: NaiveDate,
+        reference: impl Into<String>,
+    ) -> Self {
+        let mut r = Self::base(
+            MovementType::LandedCostCapitalization,
+            company,
+            plant,
+            storage_location,
+            part_id,
+            Qty::new(Decimal::ZERO, Unit::Ea),
+            posting_date,
+            reference,
+        );
+        r.service_fee_total = Some(amount_total);
+        r
+    }
+
+    pub fn with_service_fee_total(mut self, fee: Decimal) -> Self {
+        self.service_fee_total = Some(fee);
+        self
+    }
+
+    pub fn with_dest_inventory_class(mut self, class: InventoryClass) -> Self {
+        self.dest_inventory_class = Some(class);
+        self
+    }
+
+    pub fn with_target_layer_id(mut self, layer_id: impl Into<String>) -> Self {
+        self.target_layer_id = Some(layer_id.into());
+        self
     }
 
     pub fn with_bucket(mut self, bucket: StockBucket) -> Self {

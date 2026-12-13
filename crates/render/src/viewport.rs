@@ -227,6 +227,7 @@ struct Screen {
 
 /// A `CAMetalLayer *`, retained by wgpu once a surface is made from it.
 #[derive(Clone, Copy)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct LayerPtr(*mut std::ffi::c_void);
 // The layer is only handed to wgpu, which may use it from any thread.
 unsafe impl Send for LayerPtr {}
@@ -1305,10 +1306,18 @@ impl Viewport {
         if screen.is_none()
             && let Some(layer) = self.layer
         {
-            // The layer is the app's, alive while this view is: bc_view_new's promise.
-            let surface = unsafe { gpu.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer.0)) }
-                .context("no surface on the layer")?;
-            *screen = Some(Screen { surface, size: (0, 0), targets: None });
+            #[cfg(target_os = "macos")]
+            {
+                // The layer is the app's, alive while this view is: bc_view_new's promise.
+                let surface = unsafe { gpu.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer.0)) }
+                    .context("no surface on the layer")?;
+                *screen = Some(Screen { surface, size: (0, 0), targets: None });
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (layer, &gpu);
+                anyhow::bail!("CoreAnimationLayer viewport surface requires macOS");
+            }
         }
         let ready = {
             let mut st = self.state();

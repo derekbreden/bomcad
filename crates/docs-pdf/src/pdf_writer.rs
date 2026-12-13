@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as FmtWrite;
 use std::io::{Read, Write};
 
+use bomcad_erp_core::CompanyBranding;
 use chrono::{DateTime, Utc};
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -141,18 +142,53 @@ pub struct DocumentMeta {
     pub creator: String,
     pub footer_left: String,
     pub created_at: DateTime<Utc>,
+    /// Optional white-label brand eyebrow displayed above the document title in `draw_header_banner`.
+    /// When `None`, falls back to `author` (the issuing company's legal name).
+    pub header_eyebrow: Option<String>,
+    /// Controls whether the top-right Code 128 barcode is rendered when a barcode value is supplied.
+    /// Defaults to `false` (opt-in for warehouse packing slips, shop-floor travelers, etc.).
+    pub show_barcode: bool,
 }
 
 impl DocumentMeta {
     pub fn new(title: impl Into<String>, footer_left: impl Into<String>) -> Self {
         Self {
             title: title.into(),
-            subject: "BOMCAD Industrial Document".into(),
-            author: "BOMCAD ERP".into(),
+            subject: "Business Document".into(),
+            author: String::new(),
             creator: "bomcad-docs-pdf 0.1.0".into(),
             footer_left: footer_left.into(),
             created_at: Utc::now(),
+            header_eyebrow: None,
+            show_barcode: false,
         }
+    }
+
+    /// Creates white-label [`DocumentMeta`] populated from customer [`CompanyBranding`].
+    pub fn from_branding(
+        title: impl Into<String>,
+        footer_left: impl Into<String>,
+        branding: &CompanyBranding,
+    ) -> Self {
+        let mut meta = Self::new(title, footer_left);
+        let legal = branding.legal_name.trim();
+        if !legal.is_empty() {
+            meta.author = legal.to_string();
+            meta.header_eyebrow = Some(legal.to_string());
+        }
+        meta.show_barcode = branding.show_barcode;
+        meta
+    }
+
+    pub fn with_header_eyebrow(mut self, eyebrow: impl Into<String>) -> Self {
+        let s = eyebrow.into();
+        self.header_eyebrow = if s.trim().is_empty() { None } else { Some(s) };
+        self
+    }
+
+    pub fn with_show_barcode(mut self, show_barcode: bool) -> Self {
+        self.show_barcode = show_barcode;
+        self
     }
 }
 
@@ -266,6 +302,7 @@ pub struct PdfDocument {
     continuation_title: String,
     continuation_ref: String,
     pdfa3: Option<PdfA3Attachment>,
+    suppress_footer: bool,
 }
 
 impl PdfDocument {
@@ -278,9 +315,15 @@ impl PdfDocument {
             continuation_title: String::new(),
             continuation_ref: String::new(),
             pdfa3: None,
+            suppress_footer: false,
         };
         doc.cursor_y = page_size.height() - MARGIN_TOP;
         doc
+    }
+
+    /// Suppresses the automatic bottom rule and `Page X of Y` footer (e.g., for exact-geometry laser checks).
+    pub fn set_suppress_footer(&mut self, suppress: bool) {
+        self.suppress_footer = suppress;
     }
 
     pub fn set_pdfa3_attachment(&mut self, attachment: PdfA3Attachment) -> PdfResult<()> {
@@ -437,6 +480,27 @@ impl PdfDocument {
             s,
             "q {:.4} {:.4} {:.4} RG {:.3} w {:.2} {:.2} m {:.2} {:.2} l S Q",
             color.r, color.g, color.b, width, x1, y1, x2, y2
+        );
+    }
+
+    /// Draws a dashed line segment (e.g., voucher check perforation guides).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_dashed_line(
+        &mut self,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        color: Color,
+        width: f64,
+        dash_on: f64,
+        dash_off: f64,
+    ) {
+        let s = self.current_stream();
+        let _ = writeln!(
+            s,
+            "q {:.4} {:.4} {:.4} RG {:.3} w [{:.2} {:.2}] 0 d {:.2} {:.2} m {:.2} {:.2} l S Q",
+            color.r, color.g, color.b, width, dash_on, dash_off, x1, y1, x2, y2
         );
     }
 
@@ -622,8 +686,9 @@ impl PdfDocument {
         Ok(())
     }
 
-    /// Draws the standardized BOMCAD industrial document header banner with `#007A76` teal accent bar,
-    /// optional status/WBS pill, scannable Code128B barcode, and real vector QR code.
+    /// Draws the white-label document header banner using [`DocumentMeta::header_eyebrow`]
+    /// (falling back to [`DocumentMeta::author`], never hardcoded `"BOMCAD INDUSTRIAL ERP"`)
+    /// and [`DocumentMeta::show_barcode`] (opt-in).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_header_banner(
         &mut self,
@@ -634,17 +699,58 @@ impl PdfDocument {
         qr_payload: Option<&str>,
         barcode_value: Option<&str>,
     ) -> PdfResult<()> {
+        let eyebrow = self
+            .meta
+            .header_eyebrow
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let a = self.meta.author.trim();
+                if a.is_empty() {
+                    None
+                } else {
+                    Some(a.to_string())
+                }
+            });
+        let show_barcode = self.meta.show_barcode;
+        self.draw_header_banner_branded(
+            eyebrow.as_deref(),
+            doc_type,
+            doc_number,
+            subtitle,
+            badges,
+            qr_payload,
+            barcode_value,
+            show_barcode,
+        )
+    }
+
+    /// Draws a white-label document header banner with an explicit optional `header_eyebrow`
+    /// brand label and explicit `show_barcode` opt-in toggle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_header_banner_branded(
+        &mut self,
+        header_eyebrow: Option<&str>,
+        doc_type: &str,
+        doc_number: &str,
+        subtitle: &str,
+        badges: &[(&str, BadgeStyle)],
+        qr_payload: Option<&str>,
+        barcode_value: Option<&str>,
+        show_barcode: bool,
+    ) -> PdfResult<()> {
         let top = self.page_height();
         let w = self.page_width();
 
-        // Top full-bleed industrial teal rule.
+        // Top full-bleed accent rule.
         self.draw_rect(0.0, top - 6.0, w, 6.0, Some(TEAL_ACCENT), None);
 
         let header_top = top - 20.0;
         let qr_size = if qr_payload.is_some() { 58.0 } else { 0.0 };
-        let barcode_w = if barcode_value.is_some() { 132.0 } else { 0.0 };
+        let effective_barcode = if show_barcode { barcode_value } else { None };
+        let barcode_w = if effective_barcode.is_some() { 132.0 } else { 0.0 };
 
-        // Right-aligned QR code and Code128 barcode.
+        // Right-aligned QR code and opt-in Code128 barcode.
         let mut right_edge = self.margin_right();
         if let Some(qr) = qr_payload {
             let qr_x = right_edge - qr_size;
@@ -652,7 +758,7 @@ impl PdfDocument {
             self.draw_qr_code(qr_x, qr_y, qr_size, qr)?;
             right_edge = qr_x - 10.0;
         }
-        if let Some(bc) = barcode_value {
+        if let Some(bc) = effective_barcode {
             let sanitized = sanitize_code128b_ascii(bc);
             if !sanitized.is_empty() {
                 let bc_x = right_edge - barcode_w;
@@ -663,15 +769,17 @@ impl PdfDocument {
 
         let left_max_w = (right_edge - barcode_w - MARGIN_X - 12.0).max(180.0);
 
-        // Left side typography block.
-        self.draw_text(
-            MARGIN_X,
-            header_top - 10.0,
-            "BOMCAD INDUSTRIAL ERP",
-            Font::HelveticaBold,
-            8.0,
-            TEAL_ACCENT,
-        );
+        // Left side white-label typography block.
+        if let Some(eyebrow) = header_eyebrow.map(str::trim).filter(|s| !s.is_empty()) {
+            self.draw_text(
+                MARGIN_X,
+                header_top - 10.0,
+                &truncate_to_width(eyebrow, Font::HelveticaBold, 8.5, left_max_w),
+                Font::HelveticaBold,
+                8.5,
+                TEAL_ACCENT,
+            );
+        }
         self.draw_text(
             MARGIN_X,
             header_top - 28.0,
@@ -1297,31 +1405,33 @@ impl PdfDocument {
         let right_x = self.margin_right();
         let cw = self.content_width();
 
-        // Stamp footer onto every page stream before compression.
-        for (idx, page_stream) in self.pages.iter_mut().enumerate() {
-            let page_no = idx + 1;
-            let rule_y = FOOTER_HEIGHT;
-            let text_y = FOOTER_HEIGHT - 13.0;
-            let _ = writeln!(
-                page_stream,
-                "q {:.4} {:.4} {:.4} RG 0.5 w {:.2} {:.2} m {:.2} {:.2} l S Q",
-                BORDER_LIGHT.r, BORDER_LIGHT.g, BORDER_LIGHT.b, MARGIN_X, rule_y, right_x, rule_y
-            );
-            let left_enc = encode_pdf_string(&footer_left);
-            let _ = writeln!(
-                page_stream,
-                "BT /F1 7.20 Tf {:.4} {:.4} {:.4} rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET",
-                SLATE_MUTED.r, SLATE_MUTED.g, SLATE_MUTED.b, MARGIN_X, text_y, left_enc
-            );
-            let right_label = format!("Page {page_no} of {total_pages}");
-            let rw = measure_text_width(&right_label, Font::HelveticaBold, 7.5);
-            let rx = MARGIN_X + (cw - rw).max(0.0);
-            let right_enc = encode_pdf_string(&right_label);
-            let _ = writeln!(
-                page_stream,
-                "BT /F2 7.50 Tf {:.4} {:.4} {:.4} rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET",
-                SLATE_DARK.r, SLATE_DARK.g, SLATE_DARK.b, rx, text_y, right_enc
-            );
+        // Stamp footer onto every page stream before compression (unless suppressed for exact-form docs).
+        if !self.suppress_footer {
+            for (idx, page_stream) in self.pages.iter_mut().enumerate() {
+                let page_no = idx + 1;
+                let rule_y = FOOTER_HEIGHT;
+                let text_y = FOOTER_HEIGHT - 13.0;
+                let _ = writeln!(
+                    page_stream,
+                    "q {:.4} {:.4} {:.4} RG 0.5 w {:.2} {:.2} m {:.2} {:.2} l S Q",
+                    BORDER_LIGHT.r, BORDER_LIGHT.g, BORDER_LIGHT.b, MARGIN_X, rule_y, right_x, rule_y
+                );
+                let left_enc = encode_pdf_string(&footer_left);
+                let _ = writeln!(
+                    page_stream,
+                    "BT /F1 7.20 Tf {:.4} {:.4} {:.4} rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET",
+                    SLATE_MUTED.r, SLATE_MUTED.g, SLATE_MUTED.b, MARGIN_X, text_y, left_enc
+                );
+                let right_label = format!("Page {page_no} of {total_pages}");
+                let rw = measure_text_width(&right_label, Font::HelveticaBold, 7.5);
+                let rx = MARGIN_X + (cw - rw).max(0.0);
+                let right_enc = encode_pdf_string(&right_label);
+                let _ = writeln!(
+                    page_stream,
+                    "BT /F2 7.50 Tf {:.4} {:.4} {:.4} rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET",
+                    SLATE_DARK.r, SLATE_DARK.g, SLATE_DARK.b, rx, text_y, right_enc
+                );
+            }
         }
 
         // Assemble PDF indirect objects cleanly.
@@ -1573,7 +1683,7 @@ impl PdfDocument {
     }
 }
 
-fn flate_compress(data: &[u8]) -> PdfResult<Vec<u8>> {
+pub(crate) fn flate_compress(data: &[u8]) -> PdfResult<Vec<u8>> {
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
     encoder
         .write_all(data)
@@ -1583,7 +1693,7 @@ fn flate_compress(data: &[u8]) -> PdfResult<Vec<u8>> {
         .map_err(|e| PdfError::Compression(e.to_string()))
 }
 
-fn format_pdf_date(dt: DateTime<Utc>) -> String {
+pub(crate) fn format_pdf_date(dt: DateTime<Utc>) -> String {
     dt.format("D:%Y%m%d%H%M%SZ").to_string()
 }
 
@@ -5905,7 +6015,7 @@ fn break_long_token(token: &str, font: Font, size: f64, max_width: f64) -> Vec<S
     chunks
 }
 
-fn truncate_to_width(text: &str, font: Font, size: f64, max_width: f64) -> String {
+pub(crate) fn truncate_to_width(text: &str, font: Font, size: f64, max_width: f64) -> String {
     if measure_text_width(text, font, size) <= max_width {
         return text.to_string();
     }
@@ -5985,7 +6095,7 @@ fn sanitize_metadata_text(s: &str) -> String {
 /// Encodes a PDF text string token (for `/Info` and `/Filespec /Desc`): uses UTF-16BE hex with
 /// BOM (`<FEFF...>`) whenever non-ASCII characters appear per ISO 32000-1 §7.9.2.2 and ISO 19005-3
 /// §6.6.2.3.1, and escaped ASCII literal `(...)` for pure printable ASCII.
-fn encode_pdf_text_token(s: &str) -> String {
+pub(crate) fn encode_pdf_text_token(s: &str) -> String {
     let clean = sanitize_metadata_text(s);
     if clean.is_ascii() {
         format!("({})", encode_pdf_string(&clean))

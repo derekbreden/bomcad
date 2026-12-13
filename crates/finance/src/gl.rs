@@ -84,6 +84,8 @@ impl ChartOfAccounts {
 
         // Assets (1xxx)
         coa.register(AccountDef::new(accounts::CASH, "Cash and Cash Equivalents", AccountType::Asset));
+        coa.register(AccountDef::new(accounts::UNDEPOSITED_FUNDS, "Undeposited Funds", AccountType::Asset));
+        coa.register(AccountDef::new(accounts::PROCESSOR_CLEARING, "Payment Processor Clearing", AccountType::Asset));
         coa.register(AccountDef::new(accounts::ACCOUNTS_RECEIVABLE, "Accounts Receivable", AccountType::Asset));
         coa.register(
             AccountDef::new(accounts::INTERCOMPANY_RECEIVABLE, "Intercompany Receivable", AccountType::Asset)
@@ -91,6 +93,11 @@ impl ChartOfAccounts {
         );
         coa.register(AccountDef::new(accounts::INVENTORY_RAW, "Raw Material Inventory", AccountType::Asset));
         coa.register(AccountDef::new(accounts::INVENTORY_WIP, "Work-in-Process Inventory", AccountType::Asset));
+        coa.register(AccountDef::new(
+            accounts::INVENTORY_AT_SUBCONTRACTOR,
+            "Inventory at Subcontractor",
+            AccountType::Asset,
+        ));
         coa.register(AccountDef::new(accounts::INVENTORY_FG, "Finished Goods Inventory", AccountType::Asset));
         coa.register(AccountDef::new(accounts::INVENTORY_Q_STOCK, "Project Q-Stock Inventory", AccountType::Asset));
         coa.register(AccountDef::new(accounts::INVENTORY_QUARANTINE, "Quarantine Inventory", AccountType::Asset));
@@ -106,9 +113,17 @@ impl ChartOfAccounts {
             )
             .intercompany(),
         );
+        coa.register(AccountDef::new(accounts::PREPAID_EXPENSES, "Prepaid Expenses", AccountType::Asset));
         coa.register(AccountDef::new(accounts::INPUT_VAT_RECEIVABLE, "Input VAT / Tax Receivable", AccountType::Asset));
+        coa.register(AccountDef::new(accounts::FIXED_ASSETS, "Fixed Assets", AccountType::Asset));
+        coa.register(AccountDef::new(
+            accounts::ACCUMULATED_DEPRECIATION,
+            "Accumulated Depreciation",
+            AccountType::ContraAsset,
+        ));
 
         // Liabilities & Clearing (2xxx)
+        coa.register(AccountDef::new(accounts::CREDIT_CARD, "Credit Cards Payable", AccountType::Liability));
         coa.register(AccountDef::new(accounts::ACCOUNTS_PAYABLE, "Accounts Payable", AccountType::Liability));
         coa.register(AccountDef::new(accounts::GR_IR_CLEARING, "GR/IR Clearing", AccountType::Clearing));
         coa.register(AccountDef::new(accounts::TAX_PAYABLE, "Sales Tax / Output VAT Payable", AccountType::Liability));
@@ -117,11 +132,27 @@ impl ChartOfAccounts {
             "Withholding Tax Payable",
             AccountType::Liability,
         ));
+        coa.register(AccountDef::new(
+            accounts::EMPLOYER_PAYROLL_TAX_PAYABLE,
+            "Employer Payroll Tax Payable",
+            AccountType::Liability,
+        ));
+        coa.register(AccountDef::new(
+            accounts::CREW_TIPS_PAYABLE,
+            "Crew Tips Payable",
+            AccountType::Liability,
+        ));
         coa.register(
             AccountDef::new(accounts::INTERCOMPANY_PAYABLE, "Intercompany Payable", AccountType::Liability)
                 .intercompany(),
         );
+        coa.register(AccountDef::new(
+            accounts::OPERATING_LOC,
+            "Operating Line of Credit",
+            AccountType::Liability,
+        ));
         coa.register(AccountDef::new(accounts::DEFERRED_REVENUE, "Deferred Revenue", AccountType::Liability));
+        coa.register(AccountDef::new(accounts::LOANS_PAYABLE, "Loans Payable", AccountType::Liability));
 
         // Equity (3xxx)
         coa.register(AccountDef::new(accounts::COMMON_STOCK, "Common Stock", AccountType::Equity));
@@ -129,6 +160,11 @@ impl ChartOfAccounts {
         coa.register(AccountDef::new(
             accounts::CTA_FX_TRANSLATION,
             "Cumulative Translation Adjustment (CTA)",
+            AccountType::Equity,
+        ));
+        coa.register(AccountDef::new(
+            accounts::OWNERS_DRAW,
+            "Owner's Draw / Distributions",
             AccountType::Equity,
         ));
 
@@ -140,9 +176,16 @@ impl ChartOfAccounts {
         );
         coa.register(AccountDef::new(accounts::ETO_PROJECT_REVENUE, "ETO Project Revenue", AccountType::Revenue));
         coa.register(AccountDef::new(accounts::SPARE_PARTS_REVENUE, "Spare Parts Revenue", AccountType::Revenue));
+        coa.register(AccountDef::new(accounts::SERVICE_REVENUE, "Service Revenue", AccountType::Revenue));
+        coa.register(AccountDef::new(accounts::TIPS_REVENUE, "Tips Revenue", AccountType::Revenue));
 
         // Expenses / Costing / FX (5xxx - 6xxx)
         coa.register(AccountDef::new(accounts::COGS, "Cost of Goods Sold", AccountType::Expense));
+        coa.register(AccountDef::new(
+            accounts::SUBCONTRACT_COGS,
+            "Subcontract & Outside Processing COGS",
+            AccountType::Expense,
+        ));
         coa.register(
             AccountDef::new(accounts::INTERCOMPANY_COGS, "Intercompany Cost of Goods Sold", AccountType::Expense)
                 .intercompany(),
@@ -189,6 +232,67 @@ impl ChartOfAccounts {
         coa.register(AccountDef::new(
             accounts::FX_UNREALIZED_GAIN_LOSS,
             "FX Unrealized Gain / (Loss)",
+            AccountType::Expense,
+        ));
+        coa.register(AccountDef::new(
+            accounts::PAYMENT_PROCESSING_FEES,
+            "Payment Processing Fees",
+            AccountType::Expense,
+        ));
+        coa.register(AccountDef::new(accounts::BANK_FEES, "Bank Service Fees", AccountType::Expense));
+        coa.register(AccountDef::new(
+            accounts::RENT_LEASE_EXPENSE,
+            "Rent & Lease Expense",
+            AccountType::Expense,
+        ));
+        coa.register(AccountDef::new(
+            accounts::SOFTWARE_SAAS_EXPENSE,
+            "Software & SaaS Expense",
+            AccountType::Expense,
+        ));
+        coa.register(AccountDef::new(
+            accounts::OFFICE_SHOP_SUPPLIES,
+            "Office & Shop Supplies",
+            AccountType::Expense,
+        ));
+        coa.register(AccountDef::new(
+            accounts::SHIPPING_FREIGHT_EXPENSE,
+            "Shipping & Freight Expense",
+            AccountType::Expense,
+        ));
+        coa.register(AccountDef::new(
+            accounts::INSURANCE_EXPENSE,
+            "Insurance Expense",
+            AccountType::Expense,
+        ));
+        coa.register(AccountDef::new(
+            accounts::UTILITIES_EXPENSE,
+            "Utilities Expense",
+            AccountType::Expense,
+        ));
+        coa.register(AccountDef::new(
+            accounts::OUTSIDE_SERVICES_EXPENSE,
+            "Outside Services Expense",
+            AccountType::Expense,
+        ));
+        coa.register(AccountDef::new(
+            accounts::REPAIRS_MAINTENANCE_EXPENSE,
+            "Repairs & Maintenance Expense",
+            AccountType::Expense,
+        ));
+        coa.register(AccountDef::new(
+            accounts::FUEL_OIL_EXPENSE,
+            "Fuel & Oil Expense",
+            AccountType::Expense,
+        ));
+        coa.register(AccountDef::new(
+            accounts::DEPRECIATION_EXPENSE,
+            "Depreciation Expense",
+            AccountType::Expense,
+        ));
+        coa.register(AccountDef::new(
+            accounts::INTEREST_EXPENSE,
+            "Interest Expense",
             AccountType::Expense,
         ));
 
@@ -268,6 +372,22 @@ pub struct PostedJournal {
 pub(crate) struct PeriodTransitionPayload {
     pub period: FiscalPeriod,
     pub status: PeriodStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
+}
+
+/// Audit result returned when an authorized Admin/Accountant reopens a closed period.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeriodReopenResult {
+    pub company: CompanyCode,
+    pub period: FiscalPeriod,
+    pub previous_status: PeriodStatus,
+    pub status: PeriodStatus,
+    pub reason: String,
+    pub reopened_by: String,
+    pub event_id: EventId,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,18 +454,23 @@ impl FinanceEngine {
 
         let mut status = PeriodStatus::Open;
         for ev in events {
-            if status == PeriodStatus::Closed {
-                break;
-            }
             match ev.event_type.as_str() {
-                "period.opened" => status = PeriodStatus::Open,
-                "period.soft_closed" => status = PeriodStatus::SoftClosed,
+                "period.reopened" => {
+                    status = serde_json::from_value::<PeriodTransitionPayload>(ev.payload)
+                        .map(|p| p.status)
+                        .unwrap_or(PeriodStatus::Open);
+                }
+                "period.opened" if status != PeriodStatus::Closed => status = PeriodStatus::Open,
+                "period.soft_closed" if status != PeriodStatus::Closed => {
+                    status = PeriodStatus::SoftClosed;
+                }
                 "period.closed" => status = PeriodStatus::Closed,
-                _ => {
+                _ if status != PeriodStatus::Closed => {
                     if let Ok(p) = serde_json::from_value::<PeriodTransitionPayload>(ev.payload) {
                         status = p.status;
                     }
                 }
+                _ => {}
             }
         }
         Ok(status)
@@ -371,6 +496,8 @@ impl FinanceEngine {
         let payload = serde_json::to_value(PeriodTransitionPayload {
             period,
             status: PeriodStatus::Open,
+            reason: None,
+            actor_id: Some(actor.id.clone()),
         })?;
         let ev = EventEnvelope::new(
             company.clone(),
@@ -407,6 +534,8 @@ impl FinanceEngine {
         let payload = serde_json::to_value(PeriodTransitionPayload {
             period,
             status: PeriodStatus::SoftClosed,
+            reason: None,
+            actor_id: Some(actor.id.clone()),
         })?;
         let ev = EventEnvelope::new(
             company.clone(),
@@ -455,6 +584,8 @@ impl FinanceEngine {
         let close_payload = serde_json::to_value(PeriodTransitionPayload {
             period,
             status: PeriodStatus::Closed,
+            reason: None,
+            actor_id: Some(actor.id.clone()),
         })?;
         let close_ev = EventEnvelope::new(
             company.clone(),
@@ -505,6 +636,64 @@ impl FinanceEngine {
         );
         store.save_checkpoint(&checkpoint)?;
         Ok(checkpoint)
+    }
+
+    /// Audited reopen of a previously closed or soft-closed fiscal period for CPA/year-end
+    /// adjusting entries. Requires `Permission::ClosePeriod` (`Admin` or `Accountant`) and a
+    /// non-empty audit `reason`, emitting a durable `period.reopened` event.
+    pub fn reopen_period(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        company: &CompanyCode,
+        period: FiscalPeriod,
+        reason: &str,
+    ) -> ErpResult<PeriodReopenResult> {
+        Authorizer::check(actor, Permission::ClosePeriod, company, None)?;
+        let clean_reason = reason.trim();
+        if clean_reason.is_empty() {
+            return Err(ErpError::Validation(
+                "reopening a fiscal period requires a non-empty audit reason".into(),
+            ));
+        }
+        let previous_status = self.period_status(store, company, period)?;
+        if previous_status == PeriodStatus::Open {
+            return Err(ErpError::Validation(format!(
+                "fiscal period {} for company '{}' is already open",
+                period.key(),
+                company
+            )));
+        }
+
+        let payload = serde_json::to_value(PeriodTransitionPayload {
+            period,
+            status: PeriodStatus::Open,
+            reason: Some(clean_reason.to_string()),
+            actor_id: Some(actor.id.clone()),
+        })?;
+        let ev = EventEnvelope::new(
+            company.clone(),
+            None,
+            &actor.id,
+            &self.writer_id,
+            "period",
+            period.key(),
+            "period.reopened",
+            payload,
+        )
+        .with_occurred_at(period_end_utc(period)?);
+        let event_id = ev.id;
+        store.append(&[ev])?;
+
+        Ok(PeriodReopenResult {
+            company: company.clone(),
+            period,
+            previous_status,
+            status: PeriodStatus::Open,
+            reason: clean_reason.to_string(),
+            reopened_by: actor.id.clone(),
+            event_id,
+        })
     }
 
     /// Validates RBAC (`Permission::PostJournal`), checks fiscal period status, validates COA
@@ -1283,5 +1472,401 @@ mod tests {
             .find(|e| e.id == "REV-JE-P13-ADJ-01")
             .expect("persisted reversal");
         assert!(persisted_rev.reference.contains("Auditor requested reclassification"));
+    }
+
+    #[test]
+    fn wave2_payroll_posts_employer_tax_to_2230_not_2200() {
+        use crate::payroll::{PayrollBatch, PayrollCostCenterLine};
+        use bomcad_erp_core::CostCenter;
+
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("owner");
+        let co = CompanyCode::new("VOSS-FARM");
+        let engine = FinanceEngine::new("test-pr");
+
+        let batch = PayrollBatch {
+            batch_id: "PR-2230-01".into(),
+            company: co.clone(),
+            pay_period_start: d(2026, 3, 1),
+            pay_period_end: d(2026, 3, 15),
+            posting_date: d(2026, 3, 15),
+            currency: Currency::USD,
+            net_clearing_account: None,
+            lines: vec![PayrollCostCenterLine {
+                cost_center: CostCenter::new("CC-FARM"),
+                wbs: None,
+                gross_wages: dec("4000.00"),
+                employer_taxes: dec("306.00"),
+                employee_withholdings: dec("900.00"),
+                net_pay: dec("3100.00"),
+            }],
+        };
+
+        let res = engine.import_payroll_batch(&store, &admin, &batch).unwrap();
+        assert_eq!(res.totals.total_employer_taxes, dec("306.00"));
+
+        let bs = engine.balance_sheet(&store, &co, d(2026, 3, 31)).unwrap();
+        assert!(bs.is_balanced);
+        assert_eq!(bs.liability(accounts::EMPLOYER_PAYROLL_TAX_PAYABLE), dec("306.00"));
+        assert_eq!(bs.liability(accounts::WITHHOLDING_TAX_PAYABLE), dec("900.00"));
+        assert_eq!(bs.liability(accounts::TAX_PAYABLE), dec("0.00"));
+    }
+
+    #[test]
+    fn wave2_audited_period_reopen_rbac_and_reclose() {
+        use bomcad_erp_core::Role;
+
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("owner");
+        let buyer = Actor {
+            id: "buyer-1".into(),
+            display_name: "Buyer".into(),
+            roles: vec![Role::Buyer],
+            allowed_companies: vec![CompanyCode::new("VOSS")],
+            allowed_plants: vec![],
+        };
+        let cpa = Actor {
+            id: "cpa-1".into(),
+            display_name: "CPA".into(),
+            roles: vec![Role::Accountant],
+            allowed_companies: vec![CompanyCode::new("VOSS")],
+            allowed_plants: vec![],
+        };
+        let co = CompanyCode::new("VOSS");
+        let engine = FinanceEngine::new("test-reopen");
+        let dec26 = FiscalPeriod::new(2026, 12).unwrap();
+
+        engine.close_period(&store, &admin, &co, dec26).unwrap();
+        assert_eq!(engine.period_status(&store, &co, dec26).unwrap(), PeriodStatus::Closed);
+
+        // Unauthorized role & empty reason both rejected.
+        assert!(engine.reopen_period(&store, &buyer, &co, dec26, "CPA adj").is_err());
+        assert!(engine.reopen_period(&store, &cpa, &co, dec26, "   ").is_err());
+
+        // CPA reopens with audit reason -> period becomes Open and accepts adjusting entry!
+        let reopened = engine
+            .reopen_period(&store, &cpa, &co, dec26, "Year-end MACRS depreciation adjustment")
+            .unwrap();
+        assert_eq!(reopened.previous_status, PeriodStatus::Closed);
+        assert_eq!(reopened.status, PeriodStatus::Open);
+        assert_eq!(engine.period_status(&store, &co, dec26).unwrap(), PeriodStatus::Open);
+
+        let adj = JournalEntry {
+            id: "JE-DEPR-2026".into(),
+            company: co.clone(),
+            posting_date: d(2026, 12, 31),
+            document_date: d(2026, 12, 31),
+            period: dec26,
+            reference: "CPA-DEPR".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            posted_by: cpa.id.clone(),
+            lines: vec![
+                JournalLine::debit(
+                    accounts::DEPRECIATION_EXPENSE,
+                    dec("12000.00"),
+                    Currency::USD,
+                    "2026 Tractor MACRS depreciation",
+                ),
+                JournalLine::credit(
+                    accounts::ACCUMULATED_DEPRECIATION,
+                    dec("12000.00"),
+                    Currency::USD,
+                    "Accumulated depreciation",
+                ),
+            ],
+        };
+        engine.post_manual_journal(&store, &cpa, adj).unwrap();
+
+        // Re-close after adjustment -> locked again.
+        engine.close_period(&store, &cpa, &co, dec26).unwrap();
+        assert_eq!(engine.period_status(&store, &co, dec26).unwrap(), PeriodStatus::Closed);
+    }
+
+    #[test]
+    fn wave2_multiline_ap_grain_ar_credit_refund_and_combined_bs() {
+        use crate::consolidation::combine_balance_sheets;
+        use crate::subledger::{ArCreditRefundRequest, SubledgerDistributionLine};
+        use bomcad_erp_core::{
+            DimensionTags, FxTable, InvoiceKind, PartId, PartyTaxInfo, TaxInvoice, TaxInvoiceLine,
+            Unit,
+        };
+
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("owner");
+        let farm = CompanyCode::new("VOSS-FARM");
+        let land = CompanyCode::new("VOSS-LAND");
+        let engine = FinanceEngine::new("test-v2");
+
+        let party = |name: &str, tid: &str| PartyTaxInfo {
+            legal_name: name.into(),
+            tax_id: tid.into(),
+            country_iso2: "US".into(),
+            postal_code: String::new(),
+            state: "NE".into(),
+            city: String::new(),
+            street: String::new(),
+            tax_regime: None,
+            email: None,
+            electronic_address: None,
+            electronic_scheme: None,
+            exemption_certificate: None,
+        };
+
+        // 1. Multi-line AP bill with dimensions
+        let bill_inv = TaxInvoice {
+            invoice_id: "BILL-MULTI-1".into(),
+            company: farm.clone(),
+            series: "BILL".into(),
+            folio: "9001".into(),
+            kind: InvoiceKind::Standard,
+            issue_datetime: date_to_utc(d(2026, 4, 1)),
+            due_date: d(2026, 5, 1),
+            currency: Currency::USD,
+            fx_rate_to_functional: Decimal::ONE,
+            seller: party("Nutrien Ag", "V-NUTRIEN"),
+            buyer: party("Voss Farm LLC", "11-1111111"),
+            payment_terms: "Net 30".into(),
+            payment_method: "AP".into(),
+            payment_form: "transfer".into(),
+            buyer_reference: None,
+            export_code: None,
+            lines: vec![TaxInvoiceLine {
+                line_no: 1,
+                part_id: PartId::new(""),
+                description: "Seed + Diesel".into(),
+                quantity: Decimal::ONE,
+                unit: Unit::Ea,
+                unit_price: dec("14500.00"),
+                line_total: dec("14500.00"),
+                commodity_code: None,
+                tax_category: "EXEMPT".into(),
+                tax_rate: Decimal::ZERO,
+                tax_amount: Decimal::ZERO,
+                withholding_rate: Decimal::ZERO,
+                withholding_amount: Decimal::ZERO,
+            }],
+            subtotal: dec("14500.00"),
+            tax_total: Decimal::ZERO,
+            withholding_total: Decimal::ZERO,
+            grand_total: dec("14500.00"),
+            reference_po: None,
+            reference_so: None,
+            wbs_id: None,
+            partner_company: None,
+        };
+        engine
+            .post_ap_invoice_with_lines(
+                &store,
+                &admin,
+                &bill_inv,
+                Currency::USD,
+                vec![
+                    SubledgerDistributionLine {
+                        account: AccountCode::from(accounts::OFFICE_SHOP_SUPPLIES),
+                        is_debit: true,
+                        amount: dec("12000.00"),
+                        memo: "Seed corn".into(),
+                        dimensions: Some(DimensionTags::new().with_enterprise("corn")),
+                        part_id: None,
+                        lot_id: None,
+                    },
+                    SubledgerDistributionLine {
+                        account: AccountCode::from(accounts::FUEL_OIL_EXPENSE),
+                        is_debit: true,
+                        amount: dec("2500.00"),
+                        memo: "Off-road diesel".into(),
+                        dimensions: Some(DimensionTags::new().with_enterprise("soybeans")),
+                        part_id: None,
+                        lot_id: None,
+                    },
+                ],
+            )
+            .unwrap();
+
+        // 2. Cargill grain settlement AR invoice: $81,000 gross corn - $7,020 drying/checkoff = $73,980 AR!
+        let grain_inv = TaxInvoice {
+            invoice_id: "CARGILL-01".into(),
+            company: farm.clone(),
+            series: "INV".into(),
+            folio: "CARGILL-01".into(),
+            kind: InvoiceKind::Standard,
+            issue_datetime: date_to_utc(d(2026, 10, 15)),
+            due_date: d(2026, 10, 25),
+            currency: Currency::USD,
+            fx_rate_to_functional: Decimal::ONE,
+            seller: party("Voss Farm LLC", "11-1111111"),
+            buyer: party("Cargill Grain", "C-CARGILL"),
+            payment_terms: "Net 10".into(),
+            payment_method: "AR".into(),
+            payment_form: "check".into(),
+            buyer_reference: None,
+            export_code: None,
+            lines: vec![],
+            subtotal: dec("73980.00"),
+            tax_total: Decimal::ZERO,
+            withholding_total: Decimal::ZERO,
+            grand_total: dec("73980.00"),
+            reference_po: None,
+            reference_so: None,
+            wbs_id: None,
+            partner_company: None,
+        };
+        engine
+            .post_ar_invoice_with_lines(
+                &store,
+                &admin,
+                &grain_inv,
+                Currency::USD,
+                vec![
+                    SubledgerDistributionLine {
+                        account: AccountCode::from(accounts::PRODUCT_REVENUE),
+                        is_debit: false,
+                        amount: dec("81000.00"),
+                        memo: "18,000 bu #2 Yellow Corn @ $4.50".into(),
+                        dimensions: Some(DimensionTags::new().with_enterprise("corn")),
+                        part_id: None,
+                        lot_id: None,
+                    },
+                    SubledgerDistributionLine {
+                        account: AccountCode::from(accounts::SHIPPING_FREIGHT_EXPENSE),
+                        is_debit: true,
+                        amount: dec("7020.00"),
+                        memo: "Drying, storage, checkoff & hauling deductions".into(),
+                        dimensions: Some(DimensionTags::new().with_enterprise("corn")),
+                        part_id: None,
+                        lot_id: None,
+                    },
+                ],
+            )
+            .unwrap();
+        let farm_is = engine
+            .income_statement(&store, &farm, d(2026, 1, 1), d(2026, 12, 31))
+            .unwrap();
+        assert_eq!(farm_is.product_revenue, dec("81000.00"));
+        assert_eq!(farm_is.other_opex, dec("21520.00")); // 12000 + 2500 + 7020
+
+        // 3. Direct AR credit note + cash refund clears open AR item and reconciles GL 1200!
+        let mut crn = grain_inv.clone();
+        crn.invoice_id = "CRN-REFUND-1".into();
+        crn.kind = InvoiceKind::CreditNote;
+        crn.subtotal = dec("500.00");
+        crn.grand_total = dec("500.00");
+        engine
+            .post_ar_invoice(&store, &admin, &crn, Currency::USD, Some(AccountCode::from(accounts::SERVICE_REVENUE)))
+            .unwrap();
+        let refunded = engine
+            .post_ar_credit_refund(
+                &store,
+                &admin,
+                &ArCreditRefundRequest {
+                    refund_id: "REF-1".into(),
+                    company: farm.clone(),
+                    credit_note_id: "CRN-REFUND-1".into(),
+                    refund_date: d(2026, 10, 20),
+                    amount: dec("500.00"),
+                    currency: Currency::USD,
+                    cash_account: Some(AccountCode::from(accounts::CASH)),
+                    reference: "Refund check".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(refunded.remaining_open_amount, dec("0.00"));
+        let ar_open = engine.open_ar_items(&store, &farm, d(2026, 12, 31)).unwrap();
+        let ar_sum: Decimal = ar_open.iter().map(|i| i.open_amount).sum();
+        let farm_bs = engine.balance_sheet(&store, &farm, d(2026, 12, 31)).unwrap();
+        assert_eq!(ar_sum, farm_bs.asset(accounts::ACCOUNTS_RECEIVABLE));
+        assert_eq!(ar_sum, dec("73980.00"));
+
+        // 4. Multi-LLC Combined Balance Sheet (Voss Farm + Voss Land) with IC elimination!
+        engine
+            .post_journal(
+                &store,
+                &admin,
+                JournalEntry {
+                    id: "JE-FARM-IC".into(),
+                    company: farm.clone(),
+                    posting_date: d(2026, 6, 1),
+                    document_date: d(2026, 6, 1),
+                    period: FiscalPeriod::new(2026, 6).unwrap(),
+                    reference: "LAND-RENT".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    posted_by: admin.id.clone(),
+                    lines: vec![
+                        JournalLine::debit(accounts::RENT_LEASE_EXPENSE, dec("25000.00"), Currency::USD, "Land rent"),
+                        JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, dec("25000.00"), Currency::USD, "Owed to Voss Land"),
+                    ],
+                },
+            )
+            .unwrap();
+        engine
+            .post_journal(
+                &store,
+                &admin,
+                JournalEntry {
+                    id: "JE-LAND-SEED".into(),
+                    company: land.clone(),
+                    posting_date: d(2026, 6, 1),
+                    document_date: d(2026, 6, 1),
+                    period: FiscalPeriod::new(2026, 6).unwrap(),
+                    reference: "LAND-INIT".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    posted_by: admin.id.clone(),
+                    lines: vec![
+                        JournalLine::debit(accounts::FIXED_ASSETS, dec("800000.00"), Currency::USD, "320 acres farmland"),
+                        JournalLine::credit(accounts::LOANS_PAYABLE, dec("300000.00"), Currency::USD, "Farm Credit mortgage"),
+                        JournalLine::credit(accounts::COMMON_STOCK, dec("500000.00"), Currency::USD, "Member equity"),
+                    ],
+                },
+            )
+            .unwrap();
+        engine
+            .post_journal(
+                &store,
+                &admin,
+                JournalEntry {
+                    id: "JE-LAND-IC".into(),
+                    company: land.clone(),
+                    posting_date: d(2026, 6, 1),
+                    document_date: d(2026, 6, 1),
+                    period: FiscalPeriod::new(2026, 6).unwrap(),
+                    reference: "LAND-RENT-REC".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    posted_by: admin.id.clone(),
+                    lines: vec![
+                        JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("25000.00"), Currency::USD, "Rent due from Voss Farm"),
+                        JournalLine::credit(accounts::SERVICE_REVENUE, dec("25000.00"), Currency::USD, "Cash rent income"),
+                    ],
+                },
+            )
+            .unwrap();
+
+        let fx = FxTable::new();
+        let combined = engine
+            .combine_entities_balance_sheet(
+                &store,
+                &[farm.clone(), land.clone()],
+                d(2026, 12, 31),
+                Currency::USD,
+                &fx,
+            )
+            .unwrap();
+        assert!(combined.is_balanced);
+        assert_eq!(combined.balance_difference, dec("0.00"));
+        assert_eq!(combined.intercompany_arap_eliminated, dec("25000.00"));
+        assert!(!combined.assets.contains_key(&AccountCode::from(accounts::INTERCOMPANY_RECEIVABLE)));
+        assert!(!combined.liabilities.contains_key(&AccountCode::from(accounts::INTERCOMPANY_PAYABLE)));
+        assert_eq!(combined.assets.get(&AccountCode::from(accounts::FIXED_ASSETS)), Some(&dec("800000.00")));
+        assert_eq!(combined.liabilities.get(&AccountCode::from(accounts::LOANS_PAYABLE)), Some(&dec("300000.00")));
+
+        // Verify standalone combine_balance_sheets produces identical result (multi-vault path)
+        let bs1 = engine.balance_sheet(&store, &farm, d(2026, 12, 31)).unwrap();
+        let bs2 = engine.balance_sheet(&store, &land, d(2026, 12, 31)).unwrap();
+        let combined_standalone =
+            combine_balance_sheets(&[bs1, bs2], d(2026, 12, 31), Currency::USD, &fx).unwrap();
+        assert_eq!(combined, combined_standalone);
     }
 }

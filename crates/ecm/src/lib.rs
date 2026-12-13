@@ -19,13 +19,15 @@ pub mod revisions;
 
 pub use blast_radius::{
     AffectedPoLine, AffectedStockItem, AffectedWorkOrder, BlastRadiusInput, BlastRadiusOptions,
-    BlastRadiusReport, BomDiffKind, BomDiffSummary, BomLineDiff, DispositionAction,
-    FinancialImpact, GeometryDelta, ImpactSource, PoDisposition, StockDisposition, WipDisposition,
-    compare_geometry, compute_blast_radius, compute_bom_diff,
+    BlastRadiusReport, BomDiffKind, BomDiffSummary, BomLineDiff, CustomerChangeOrderDelta,
+    DEFAULT_SUBTRACTIVE_ADDED_TOLERANCE_MM3, DispositionAction, FinancialImpact, GeometryDelta,
+    ImpactSource, ManufacturingProcessKind, PoDisposition, SUBTRACTIVE_REWORK_IMPOSSIBLE_REASON,
+    StockDisposition, WipDisposition, WorkOrderOpSplit, WorkOrderWipSplitResult, compare_geometry,
+    compare_geometry_with_fallback, compute_blast_radius, compute_bom_diff,
 };
 pub use eco::{
-    DraftEcoInput, EcmEngine, Eco, EcoId, EcoImplementationResult, EcoOutcome, EcoReason,
-    EcoStatus, SceneRef,
+    DraftEcoInput, EcmEngine, Eco, EcoId, EcoImplementationPlan, EcoImplementationResult,
+    EcoOutcome, EcoPlanAction, EcoReason, EcoStatus, SceneRef,
 };
 pub use revisions::{
     ChainInterchangeability, Interchangeability, PartRevision, RevisionBomLine, RevisionRegistry,

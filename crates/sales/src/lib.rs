@@ -12,12 +12,18 @@
 //!   + `bomcad-finance` AR posting + `so.*` event persistence).
 
 pub mod atp;
+pub mod job_quote;
 pub mod master;
 pub mod order;
 
 pub use atp::{
     AllocationLeg, AtpQuery, FulfillmentLegKind, FulfillmentPath, GlobalAtpNetwork,
     PlantInventorySnapshot, PromiseResult, TransferLane, evaluate_atp_ctp,
+};
+pub use job_quote::{
+    AwardedJobSalesOrder, JobOrderAwardContext, JobOrderLineAccount, JobOrderLineKind,
+    JobQuoteCostModel, QtyBreakQuoteMatrix, QtyBreakTier, award_qty_break_to_sales_order,
+    award_qty_break_to_sales_order_with_context, evaluate_qty_break_matrix,
 };
 pub use master::{
     CustomerMaster, CustomerTier, DiscountRule, PriceList, PriceListEntry, PricingBreakdown,

@@ -1,14 +1,60 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use bomcad_erp_core::{ErpError, ErpResult, PartId};
+use bomcad_erp_core::{ErpError, ErpResult, PartId, PlantId};
 use bomcad_ops::{Routing, WorkCenter, WorkCenterId, WorkOrder};
 use chrono::{Duration, NaiveDate};
 use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{PeggingLink, PlannedOrder, PlannedOrderKind};
+use crate::engine::run_mrp_v2;
+use crate::model::{MrpOutput, MrpV2Input, PeggingLink, PlannedOrder, PlannedOrderKind};
+
+fn default_capacity_share() -> Decimal {
+    Decimal::ONE
+}
+
+/// Persistent Plant Maintenance breakdown or scheduled outage applied to an [`ApsConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PmBreakdownOutage {
+    pub order_id: String,
+    pub equipment_id: String,
+    pub work_center_id: WorkCenterId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plant: Option<PlantId>,
+    pub start_date: NaiveDate,
+    pub end_date: NaiveDate,
+    /// Fraction of the work center's daily capacity represented by this asset (`(0, 1]`).
+    #[serde(default = "default_capacity_share", with = "rust_decimal::serde::str")]
+    pub capacity_share: Decimal,
+    /// Optional explicit remaining daily capacity minutes override (`0` = complete outage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduced_capacity_minutes: Option<u32>,
+    #[serde(default)]
+    pub is_breakdown: bool,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Material earliest-arrival constraint that held back a dependent manufacturing order in APS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterialWaitConstraint {
+    pub order_id: String,
+    pub blocking_part_id: PartId,
+    pub blocking_order_id: String,
+    pub required_start_date: NaiveDate,
+    pub material_ready_date: NaiveDate,
+    pub wait_days: i64,
+}
+
+/// Result of a closed-loop MRP II -> Finite-Capacity APS -> Firmed-Feedback MRP execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClosedLoopPlan {
+    pub initial_mrp: MrpOutput,
+    pub aps_schedule: ApsSchedule,
+    pub aligned_mrp: MrpOutput,
+}
 
 /// Configuration of shop-floor resources and open orders for Finite-Capacity APS scheduling.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,6 +65,15 @@ pub struct ApsConfig {
     /// Optional per-(work_center, date) daily capacity overrides in minutes (`0` = outage).
     #[serde(default)]
     pub capacity_overrides: BTreeMap<(WorkCenterId, NaiveDate), u32>,
+    /// Persistent Plant Maintenance breakdown/service outages enforced across scheduling runs.
+    #[serde(default)]
+    pub pm_outages: Vec<PmBreakdownOutage>,
+    /// Optional earliest-arrival overrides keyed by planned-order ID or part ID string.
+    #[serde(default)]
+    pub component_arrival_overrides: BTreeMap<String, NaiveDate>,
+    /// Optional explicit component arrival constraints keyed by manufacturing order ID.
+    #[serde(default)]
+    pub order_material_arrivals: BTreeMap<String, Vec<(PartId, NaiveDate)>>,
 }
 
 impl ApsConfig {
@@ -32,6 +87,9 @@ impl ApsConfig {
             routings,
             open_work_orders,
             capacity_overrides: BTreeMap::new(),
+            pm_outages: Vec::new(),
+            component_arrival_overrides: BTreeMap::new(),
+            order_material_arrivals: BTreeMap::new(),
         }
     }
 
@@ -51,6 +109,49 @@ impl ApsConfig {
                 None => break,
             }
         }
+    }
+
+    /// Persists a PM breakdown/maintenance outage on this [`ApsConfig`] so every subsequent
+    /// finite-capacity run respects the capacity loss without losing outage provenance.
+    pub fn inject_pm_outage(&mut self, outage: PmBreakdownOutage) {
+        if !self
+            .pm_outages
+            .iter()
+            .any(|o| o.order_id == outage.order_id && o.work_center_id == outage.work_center_id)
+        {
+            self.pm_outages.push(outage);
+        }
+    }
+
+    /// Builder attaching persistent PM breakdown outages to this [`ApsConfig`].
+    pub fn with_pm_outages(mut self, outages: Vec<PmBreakdownOutage>) -> Self {
+        for outage in outages {
+            self.inject_pm_outage(outage);
+        }
+        self
+    }
+
+    /// Sets an explicit earliest-arrival date for a Buy/Transfer planned order ID or PartId.
+    pub fn set_component_arrival(
+        &mut self,
+        order_or_part_id: impl Into<String>,
+        arrival_date: NaiveDate,
+    ) {
+        self.component_arrival_overrides
+            .insert(order_or_part_id.into(), arrival_date);
+    }
+
+    /// Attaches an explicit component material-ready constraint to a specific manufacturing order.
+    pub fn add_order_material_constraint(
+        &mut self,
+        order_id: impl Into<String>,
+        part_id: impl Into<PartId>,
+        arrival_date: NaiveDate,
+    ) {
+        self.order_material_arrivals
+            .entry(order_id.into())
+            .or_default()
+            .push((part_id.into(), arrival_date));
     }
 }
 
@@ -91,6 +192,12 @@ pub struct OrderCtp {
     pub delay_days: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bottleneck_work_center: Option<WorkCenterId>,
+    /// Earliest date all pegged Make / Buy / Transfer child components are available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_ready_date: Option<NaiveDate>,
+    /// Blocking component SKU if a Buy / Transfer / Make child delayed this order's start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_component: Option<PartId>,
 }
 
 /// Daily capacity bucket load summary for a work center.
@@ -155,6 +262,30 @@ pub struct ApsSchedule {
     pub order_ctps: BTreeMap<String, OrderCtp>,
     pub work_center_loads: BTreeMap<WorkCenterId, WorkCenterLoadSummary>,
     pub exceptions: Vec<CapacityException>,
+    /// Buy / Transfer / explicit component earliest-arrival constraints that held back Make orders.
+    #[serde(default)]
+    pub material_wait_constraints: Vec<MaterialWaitConstraint>,
+    /// Finite-scheduled `(finite_start_date, ctp_date)` per planned order ID for closed-loop MRP feedback.
+    #[serde(default)]
+    pub feedback_planned_dates: BTreeMap<String, (NaiveDate, NaiveDate)>,
+}
+
+impl ApsSchedule {
+    /// Converts scheduled Make [`PlannedOrder`]s into updated finite-scheduled firmed orders
+    /// (`start_date = finite_start_date`, `due_date = ctp_date`) ready to feed directly into
+    /// [`MrpV2Input::firmed_planned_orders`] for closed-loop MRP II alignment.
+    pub fn to_firmed_planned_orders(&self, original_planned_orders: &[PlannedOrder]) -> Vec<PlannedOrder> {
+        let mut firmed = Vec::new();
+        for plo in original_planned_orders {
+            if let Some(&(fin_start, fin_due)) = self.feedback_planned_dates.get(&plo.id) {
+                let mut updated = plo.clone();
+                updated.start_date = fin_start;
+                updated.due_date = fin_due;
+                firmed.push(updated);
+            }
+        }
+        firmed
+    }
 }
 
 struct SchedulableOrder {
@@ -183,20 +314,26 @@ pub fn schedule_finite_capacity(
         wc_map.insert(wc.id.clone(), wc);
     }
 
-    // Build parent_planned_order_id -> child planned_order_ids dependency graph for Make orders.
-    let make_ids: BTreeSet<&str> = planned_orders
+    // Combine explicit `capacity_overrides` with persistent `pm_outages` cleanly (combining
+    // overlapping multi-machine breakdowns on the same work center without double subtraction).
+    let effective_overrides = build_effective_overrides(&wc_map, &config.capacity_overrides, &config.pm_outages);
+
+    // Build parent_planned_order_id -> child planned_order_ids dependency graph across ALL
+    // Make, Buy, and Transfer (`SOBSL=40`) planned orders so Buy/Transfer arrivals constrain Make starts!
+    let plo_by_id: BTreeMap<&str, &PlannedOrder> = planned_orders
         .iter()
-        .filter(|o| matches!(o.kind, PlannedOrderKind::Make))
-        .map(|o| o.id.as_str())
+        .map(|o| (o.id.as_str(), o))
         .collect();
     let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for link in pegging_links {
         if let Some(parent_id) = &link.parent_planned_order_id {
-            if make_ids.contains(parent_id.as_str()) && make_ids.contains(link.planned_order_id.as_str()) {
-                children_by_parent
-                    .entry(parent_id.clone())
-                    .or_default()
-                    .push(link.planned_order_id.clone());
+            if plo_by_id.contains_key(parent_id.as_str())
+                && plo_by_id.contains_key(link.planned_order_id.as_str())
+            {
+                let entry = children_by_parent.entry(parent_id.clone()).or_default();
+                if !entry.contains(&link.planned_order_id) {
+                    entry.push(link.planned_order_id.clone());
+                }
             }
         }
     }
@@ -264,26 +401,73 @@ pub fn schedule_finite_capacity(
     let mut finite_loaded: BTreeMap<(WorkCenterId, NaiveDate), Decimal> = BTreeMap::new();
     let mut unconstrained_loaded: BTreeMap<(WorkCenterId, NaiveDate), Decimal> = BTreeMap::new();
     let mut active_dates_by_wc: BTreeMap<WorkCenterId, BTreeSet<NaiveDate>> = BTreeMap::new();
-    for (wc_id, date) in config.capacity_overrides.keys() {
+    for (wc_id, date) in effective_overrides.keys() {
         active_dates_by_wc.entry(wc_id.clone()).or_default().insert(*date);
     }
 
     let mut scheduled_ops: Vec<ScheduledOperation> = Vec::new();
     let mut order_ctps: BTreeMap<String, OrderCtp> = BTreeMap::new();
     let mut exceptions: Vec<CapacityException> = Vec::new();
+    let mut material_wait_constraints: Vec<MaterialWaitConstraint> = Vec::new();
+    let mut feedback_planned_dates: BTreeMap<String, (NaiveDate, NaiveDate)> = BTreeMap::new();
 
     for job in ordered_jobs {
-        // Respect child Make order CTP dates BEFORE routing lookup so an unrouted intermediate
-        // Make assembly still propagates child CTPs upward to parent assemblies.
+        // Respect child Make CTP dates AND Buy / Transfer earliest-arrival constraints BEFORE
+        // routing lookup so late purchased components, STO transfers, or unrouted subassemblies
+        // hold back parent manufacturing orders realistically!
         let mut earliest_start = job.earliest_start;
+        let mut material_ready_date: Option<NaiveDate> = None;
+        let mut blocking_component: Option<PartId> = None;
+        let mut best_blocking: Option<(NaiveDate, PartId, String)> = None;
+
         if let Some(child_ids) = children_by_parent.get(&job.order_id) {
             for cid in child_ids {
-                if let Some(child_ctp) = order_ctps.get(cid) {
-                    if child_ctp.ctp_date > earliest_start {
-                        earliest_start = child_ctp.ctp_date;
+                if let Some((ready_dt, part_id, blocker_id)) = resolve_child_ready_date(
+                    cid,
+                    planning_date,
+                    &plo_by_id,
+                    &order_ctps,
+                    &children_by_parent,
+                    &config.component_arrival_overrides,
+                    0,
+                ) {
+                    if ready_dt > earliest_start {
+                        earliest_start = ready_dt;
+                        best_blocking = Some((ready_dt, part_id, blocker_id));
+                    } else if material_ready_date.is_none_or(|prev| ready_dt > prev) {
+                        material_ready_date = Some(ready_dt);
                     }
                 }
             }
+        }
+
+        if let Some(explicit_mats) = config.order_material_arrivals.get(&job.order_id) {
+            for (part_id, arrival_dt) in explicit_mats {
+                if *arrival_dt > earliest_start {
+                    earliest_start = *arrival_dt;
+                    best_blocking = Some((
+                        *arrival_dt,
+                        part_id.clone(),
+                        format!("MAT:{}", part_id.0),
+                    ));
+                } else if material_ready_date.is_none_or(|prev| *arrival_dt > prev) {
+                    material_ready_date = Some(*arrival_dt);
+                }
+            }
+        }
+
+        if let Some((ready_dt, block_part, block_order)) = best_blocking {
+            material_ready_date = Some(ready_dt);
+            blocking_component = Some(block_part.clone());
+            let wait_days = (ready_dt - job.earliest_start).num_days().max(0);
+            material_wait_constraints.push(MaterialWaitConstraint {
+                order_id: job.order_id.clone(),
+                blocking_part_id: block_part,
+                blocking_order_id: block_order,
+                required_start_date: job.earliest_start,
+                material_ready_date: ready_dt,
+                wait_days,
+            });
         }
 
         let Some(routing) = config.routings.get(&job.part_id) else {
@@ -314,6 +498,9 @@ pub fn schedule_finite_capacity(
                     ),
                 });
             }
+            if !job.is_firm_work_order {
+                feedback_planned_dates.insert(job.order_id.clone(), (earliest_start, ctp_date));
+            }
             order_ctps.insert(
                 job.order_id.clone(),
                 OrderCtp {
@@ -326,6 +513,8 @@ pub fn schedule_finite_capacity(
                     on_time,
                     delay_days,
                     bottleneck_work_center: None,
+                    material_ready_date,
+                    blocking_component,
                 },
             );
             continue;
@@ -394,7 +583,7 @@ pub fn schedule_finite_capacity(
             let mut u_date = next_working_or_override_day(
                 wc,
                 cur_unconstrained_date,
-                &config.capacity_overrides,
+                &effective_overrides,
             )?;
             let mut u_elapsed_today = if u_date == cur_unconstrained_date {
                 cur_unconstrained_elapsed
@@ -439,7 +628,7 @@ pub fn schedule_finite_capacity(
                         &format!("unconstrained load for order '{}' on '{}'", job.order_id, wc.id),
                     )?;
                     u_date =
-                        next_working_or_override_day(wc, next_day, &config.capacity_overrides)?;
+                        next_working_or_override_day(wc, next_day, &effective_overrides)?;
                     u_elapsed_today = Decimal::ZERO;
                 }
             }
@@ -455,7 +644,7 @@ pub fn schedule_finite_capacity(
             let mut search_days = 0u32;
 
             if f_rem.is_zero() {
-                let d = next_working_or_override_day(wc, f_date, &config.capacity_overrides)?;
+                let d = next_working_or_override_day(wc, f_date, &effective_overrides)?;
                 op_start = Some(d);
                 op_end = Some(d);
                 op_end_elapsed = if d == cur_finite_date {
@@ -473,12 +662,11 @@ pub fn schedule_finite_capacity(
                         wc.id, job.order_id
                     )));
                 }
-                let day_cap_u32 = effective_capacity_minutes(wc, f_date, &config.capacity_overrides);
+                let day_cap_u32 = effective_capacity_minutes(wc, f_date, &effective_overrides);
                 if day_cap_u32 == 0 {
                     // Check if this was a working day zeroed out by an outage override!
                     if wc.calendar.is_working_day(f_date)
-                        && config
-                            .capacity_overrides
+                        && effective_overrides
                             .get(&(wc.id.clone(), f_date))
                             .copied()
                             == Some(0)
@@ -567,7 +755,7 @@ pub fn schedule_finite_capacity(
                     cur_finite_date
                 };
             let nominal_op_start =
-                next_working_or_override_day(wc, nominal_base_date, &config.capacity_overrides)?;
+                next_working_or_override_day(wc, nominal_base_date, &effective_overrides)?;
             let start_wait_days = wc
                 .calendar
                 .working_days_between(nominal_op_start, op_start)
@@ -639,7 +827,7 @@ pub fn schedule_finite_capacity(
             let end_day_cap = Decimal::from(effective_capacity_minutes(
                 wc,
                 op_end,
-                &config.capacity_overrides,
+                &effective_overrides,
             ))
             .min(max_physical_order_day_min);
 
@@ -727,6 +915,10 @@ pub fn schedule_finite_capacity(
             });
         }
 
+        if !job.is_firm_work_order {
+            feedback_planned_dates.insert(job.order_id.clone(), (finite_start, ctp_date));
+        }
+
         order_ctps.insert(
             job.order_id.clone(),
             OrderCtp {
@@ -739,6 +931,8 @@ pub fn schedule_finite_capacity(
                 on_time,
                 delay_days,
                 bottleneck_work_center: bottleneck,
+                material_ready_date,
+                blocking_component,
             },
         );
     }
@@ -757,7 +951,7 @@ pub fn schedule_finite_capacity(
         let mut overloaded_days = 0usize;
 
         for dt in dates {
-            let cap_u32 = effective_capacity_minutes(wc, dt, &config.capacity_overrides);
+            let cap_u32 = effective_capacity_minutes(wc, dt, &effective_overrides);
             let cap_dec = Decimal::from(cap_u32);
             let fin = finite_loaded
                 .get(&(wc_id.clone(), dt))
@@ -873,7 +1067,194 @@ pub fn schedule_finite_capacity(
         order_ctps,
         work_center_loads,
         exceptions,
+        material_wait_constraints,
+        feedback_planned_dates,
     })
+}
+
+/// Runs closed-loop MRP II -> Finite-Capacity APS -> Firmed-Feedback MRP II alignment so
+/// lower-level component procurement & STO transfers align with realistic finite-scheduled
+/// shop-floor start dates.
+pub fn run_closed_loop_mrp_aps(
+    input: &MrpV2Input,
+    aps_config: &ApsConfig,
+) -> ErpResult<ClosedLoopPlan> {
+    let initial_mrp = run_mrp_v2(input)?;
+    let aps_schedule = schedule_finite_capacity(
+        input.planning_date,
+        aps_config,
+        &initial_mrp.planned_orders,
+        &initial_mrp.pegging_links,
+    )?;
+
+    let mut aligned_input = input.clone();
+    let finite_firmed = aps_schedule.to_firmed_planned_orders(&initial_mrp.planned_orders);
+    let mut existing_by_id: BTreeMap<String, usize> = aligned_input
+        .firmed_planned_orders
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (o.id.clone(), i))
+        .collect();
+    for fo in finite_firmed {
+        if let Some(seg) = initial_mrp.order_segments.get(&fo.id) {
+            aligned_input
+                .firmed_order_segments
+                .insert(fo.id.clone(), seg.clone());
+        }
+        if let Some(&idx) = existing_by_id.get(&fo.id) {
+            aligned_input.firmed_planned_orders[idx] = fo;
+        } else {
+            let idx = aligned_input.firmed_planned_orders.len();
+            existing_by_id.insert(fo.id.clone(), idx);
+            aligned_input.firmed_planned_orders.push(fo);
+        }
+    }
+
+    let aligned_mrp = run_mrp_v2(&aligned_input)?;
+    Ok(ClosedLoopPlan {
+        initial_mrp,
+        aps_schedule,
+        aligned_mrp,
+    })
+}
+
+fn build_effective_overrides(
+    wc_map: &BTreeMap<WorkCenterId, &WorkCenter>,
+    manual_overrides: &BTreeMap<(WorkCenterId, NaiveDate), u32>,
+    pm_outages: &[PmBreakdownOutage],
+) -> BTreeMap<(WorkCenterId, NaiveDate), u32> {
+    if pm_outages.is_empty() {
+        return manual_overrides.clone();
+    }
+    let mut combined = manual_overrides.clone();
+    let mut lost_by_wc_day: BTreeMap<(WorkCenterId, NaiveDate), u32> = BTreeMap::new();
+    let mut explicit_cap_by_wc_day: BTreeMap<(WorkCenterId, NaiveDate), u32> = BTreeMap::new();
+
+    for outage in pm_outages {
+        if outage.start_date > outage.end_date {
+            continue;
+        }
+        let Some(wc) = wc_map.get(&outage.work_center_id) else {
+            continue;
+        };
+        let mut d = outage.start_date;
+        let mut guard = 0u32;
+        while d <= outage.end_date && guard < 3650 {
+            guard += 1;
+            if wc.calendar.is_working_day(d) {
+                if let Some(rem_cap) = outage.reduced_capacity_minutes {
+                    let entry = explicit_cap_by_wc_day
+                        .entry((outage.work_center_id.clone(), d))
+                        .or_insert(rem_cap);
+                    *entry = (*entry).min(rem_cap);
+                } else {
+                    let share = outage.capacity_share.max(Decimal::ZERO).min(Decimal::ONE);
+                    let lost_dec = (Decimal::from(wc.daily_capacity_minutes) * share)
+                        .round_dp_with_strategy(0, RoundingStrategy::MidpointNearestEven);
+                    let lost = lost_dec
+                        .to_string()
+                        .parse::<u32>()
+                        .unwrap_or(wc.daily_capacity_minutes)
+                        .min(wc.daily_capacity_minutes);
+                    let entry = lost_by_wc_day
+                        .entry((outage.work_center_id.clone(), d))
+                        .or_insert(0);
+                    *entry = entry.saturating_add(lost);
+                }
+            }
+            match d.checked_add_signed(Duration::days(1)) {
+                Some(next) => d = next,
+                None => break,
+            }
+        }
+    }
+
+    let mut all_pm_keys: BTreeSet<(WorkCenterId, NaiveDate)> = BTreeSet::new();
+    all_pm_keys.extend(lost_by_wc_day.keys().cloned());
+    all_pm_keys.extend(explicit_cap_by_wc_day.keys().cloned());
+
+    for (wc_id, dt) in all_pm_keys {
+        let Some(wc) = wc_map.get(&wc_id) else {
+            continue;
+        };
+        let base_cap = combined
+            .get(&(wc_id.clone(), dt))
+            .copied()
+            .unwrap_or(wc.daily_capacity_minutes);
+        let after_lost = base_cap.saturating_sub(
+            lost_by_wc_day
+                .get(&(wc_id.clone(), dt))
+                .copied()
+                .unwrap_or(0),
+        );
+        let final_cap = match explicit_cap_by_wc_day.get(&(wc_id.clone(), dt)) {
+            Some(&explicit) => after_lost.min(explicit),
+            None => after_lost,
+        };
+        combined.insert((wc_id, dt), final_cap);
+    }
+
+    combined
+}
+
+/// Recursively resolves the earliest realistic material availability date of a child planned order
+/// (`Make` finite CTP date, `Buy` earliest arrival after past-due lead-time shift, or `Transfer`
+/// `SOBSL=40` arrival factoring in both transit time and source-plant child readiness!).
+fn resolve_child_ready_date(
+    child_id: &str,
+    planning_date: NaiveDate,
+    plo_by_id: &BTreeMap<&str, &PlannedOrder>,
+    order_ctps: &BTreeMap<String, OrderCtp>,
+    children_by_parent: &BTreeMap<String, Vec<String>>,
+    arrival_overrides: &BTreeMap<String, NaiveDate>,
+    depth: u32,
+) -> Option<(NaiveDate, PartId, String)> {
+    if depth > 64 {
+        return None;
+    }
+    if let Some(ctp) = order_ctps.get(child_id) {
+        return Some((ctp.ctp_date, ctp.part_id.clone(), ctp.order_id.clone()));
+    }
+    let plo = plo_by_id.get(child_id)?;
+    let mut ready = if let Some(&ov) = arrival_overrides.get(&plo.id) {
+        ov
+    } else if let Some(&ov) = arrival_overrides.get(&plo.part_id.0) {
+        ov
+    } else if plo.start_date < planning_date {
+        let lead_span = (plo.due_date - plo.start_date).num_days().max(0);
+        planning_date
+            .checked_add_signed(Duration::days(lead_span))
+            .unwrap_or(plo.due_date)
+            .max(plo.due_date)
+    } else {
+        plo.due_date
+    };
+
+    // For Transfer (STO) or Subcontract Buy orders that themselves depend on deeper child orders,
+    // propagate child readiness + this order's lead/transit span!
+    if let Some(grand_children) = children_by_parent.get(child_id) {
+        let lead_span = (plo.due_date - plo.start_date).num_days().max(0);
+        for gcid in grand_children {
+            if let Some((gc_ready, _, _)) = resolve_child_ready_date(
+                gcid,
+                planning_date,
+                plo_by_id,
+                order_ctps,
+                children_by_parent,
+                arrival_overrides,
+                depth + 1,
+            ) {
+                let candidate = gc_ready
+                    .checked_add_signed(Duration::days(lead_span))
+                    .unwrap_or(ready);
+                if candidate > ready {
+                    ready = candidate;
+                }
+            }
+        }
+    }
+
+    Some((ready, plo.part_id.clone(), plo.id.clone()))
 }
 
 fn effective_capacity_minutes(

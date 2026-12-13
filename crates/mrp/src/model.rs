@@ -1,11 +1,290 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use bomcad_erp_core::{BusinessCalendar, PartId, PlantId, WbsId};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::bom::BomEdge;
+use crate::bom::{BomEdge, PlantBomEdge};
+
+/// Default SAP `OMDU` rescheduling horizon in working days (`100` working days ≈ 4.5 months).
+pub const DEFAULT_RESCHEDULING_HORIZON_DAYS: u32 = 100;
+
+fn default_rescheduling_horizon_days() -> u32 {
+    DEFAULT_RESCHEDULING_HORIZON_DAYS
+}
+
+// ============================================================================
+// JSON-safe Serde Helpers for Composite Map Keys
+// ============================================================================
+
+mod serde_part_plant_map {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer, V: Serialize>(
+        map: &BTreeMap<(PartId, PlantId), V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut nested: BTreeMap<&PlantId, BTreeMap<&PartId, &V>> = BTreeMap::new();
+        for ((part, plant), val) in map {
+            nested.entry(plant).or_default().insert(part, val);
+        }
+        nested.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(PartId, PlantId), V>, D::Error> {
+        let nested = BTreeMap::<PlantId, BTreeMap<PartId, V>>::deserialize(deserializer)?;
+        let mut flat = BTreeMap::new();
+        for (plant, by_part) in nested {
+            for (part, val) in by_part {
+                flat.insert((part, plant.clone()), val);
+            }
+        }
+        Ok(flat)
+    }
+}
+
+mod serde_part_plant_decimal_map {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<(PartId, PlantId), Decimal>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut nested: BTreeMap<&PlantId, BTreeMap<&PartId, String>> = BTreeMap::new();
+        for ((part, plant), val) in map {
+            nested
+                .entry(plant)
+                .or_default()
+                .insert(part, val.to_string());
+        }
+        nested.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(PartId, PlantId), Decimal>, D::Error> {
+        let nested = BTreeMap::<PlantId, BTreeMap<PartId, String>>::deserialize(deserializer)?;
+        let mut flat = BTreeMap::new();
+        for (plant, by_part) in nested {
+            for (part, raw) in by_part {
+                let dec = raw.parse::<Decimal>().map_err(serde::de::Error::custom)?;
+                flat.insert((part, plant.clone()), dec);
+            }
+        }
+        Ok(flat)
+    }
+}
+
+mod serde_plant_part_key_map {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize)]
+    struct EntryRef<'a, V: Serialize> {
+        key: &'a PlantPartKey,
+        value: &'a V,
+    }
+
+    #[derive(Deserialize)]
+    struct EntryOwned<V> {
+        key: PlantPartKey,
+        value: V,
+    }
+
+    pub fn serialize<S: Serializer, V: Serialize>(
+        map: &BTreeMap<PlantPartKey, V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let entries: Vec<EntryRef<'_, V>> = map
+            .iter()
+            .map(|(key, value)| EntryRef { key, value })
+            .collect();
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<PlantPartKey, V>, D::Error> {
+        let entries = Vec::<EntryOwned<V>>::deserialize(deserializer)?;
+        let mut map = BTreeMap::new();
+        for e in entries {
+            map.insert(e.key, e.value);
+        }
+        Ok(map)
+    }
+}
+
+mod serde_plant_part_key_decimal_map {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize)]
+    struct EntryRef<'a> {
+        key: &'a PlantPartKey,
+        #[serde(with = "rust_decimal::serde::str")]
+        qty: Decimal,
+    }
+
+    #[derive(Deserialize)]
+    struct EntryOwned {
+        key: PlantPartKey,
+        #[serde(with = "rust_decimal::serde::str")]
+        qty: Decimal,
+    }
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<PlantPartKey, Decimal>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let entries: Vec<EntryRef<'_>> = map
+            .iter()
+            .map(|(key, &qty)| EntryRef { key, qty })
+            .collect();
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<PlantPartKey, Decimal>, D::Error> {
+        let entries = Vec::<EntryOwned>::deserialize(deserializer)?;
+        let mut map = BTreeMap::new();
+        for e in entries {
+            map.insert(e.key, e.qty);
+        }
+        Ok(map)
+    }
+}
+
+// ============================================================================
+// Multi-Plant & SAP PP MRP II Planning Dimensions
+// ============================================================================
+
+/// SAP PP net-requirements planning segment isolating Make-to-Stock (`PlantUnrestricted`),
+/// Make-to-Order (`SalesOrderMto`), and Project Q-Stock (`ProjectWbs`) inventory pools.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanningSegment {
+    /// Standard unrestricted plant-level stock pool.
+    #[default]
+    PlantUnrestricted,
+    /// Customer Sales Order Make-to-Order (SAP Strategy `20` / `E`-stock) isolated segment.
+    SalesOrderMto(String),
+    /// Project WBS Engineer-to-Order (`Q`-stock) isolated segment.
+    ProjectWbs(String),
+}
+
+impl PlanningSegment {
+    pub fn is_unrestricted(&self) -> bool {
+        matches!(self, Self::PlantUnrestricted)
+    }
+
+    /// Compact deterministic slug for planned-order IDs.
+    pub fn id_slug(&self) -> Option<String> {
+        match self {
+            Self::PlantUnrestricted => None,
+            Self::SalesOrderMto(so) => Some(format!("MTO-{so}")),
+            Self::ProjectWbs(wbs) => Some(format!("WBS-{wbs}")),
+        }
+    }
+}
+
+impl fmt::Display for PlanningSegment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PlantUnrestricted => f.write_str("plant_unrestricted"),
+            Self::SalesOrderMto(so) => write!(f, "sales_order_mto:{so}"),
+            Self::ProjectWbs(wbs) => write!(f, "project_wbs:{wbs}"),
+        }
+    }
+}
+
+/// Composite MRP netting key preventing cross-plant and cross-segment stock teleportation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PlantPartKey {
+    pub part_id: PartId,
+    pub plant_id: PlantId,
+    #[serde(default)]
+    pub segment: PlanningSegment,
+}
+
+impl PlantPartKey {
+    pub fn unrestricted(part_id: impl Into<PartId>, plant_id: impl Into<PlantId>) -> Self {
+        Self {
+            part_id: part_id.into(),
+            plant_id: plant_id.into(),
+            segment: PlanningSegment::PlantUnrestricted,
+        }
+    }
+
+    pub fn sales_order(
+        part_id: impl Into<PartId>,
+        plant_id: impl Into<PlantId>,
+        sales_order_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            part_id: part_id.into(),
+            plant_id: plant_id.into(),
+            segment: PlanningSegment::SalesOrderMto(sales_order_id.into()),
+        }
+    }
+
+    pub fn project_wbs(
+        part_id: impl Into<PartId>,
+        plant_id: impl Into<PlantId>,
+        wbs_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            part_id: part_id.into(),
+            plant_id: plant_id.into(),
+            segment: PlanningSegment::ProjectWbs(wbs_id.into()),
+        }
+    }
+}
+
+/// SAP MRP 1 planning type (`MARC-DISMM`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MrpType {
+    /// Time-phased Material Requirements Planning (`PD`).
+    #[default]
+    Pd,
+    /// Manual Reorder Point Planning (`VB`): triggers replenishment when available stock
+    /// (on-hand + firm receipts - open reservations) drops below `reorder_point`.
+    VbReorderPoint {
+        #[serde(with = "rust_decimal::serde::str")]
+        reorder_point: Decimal,
+    },
+    /// No MRP planning (`ND`): material is excluded from automated planned order generation.
+    NdNoPlanning,
+}
+
+/// SAP MRP 3 planning strategy group (`MARC-STRGR`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanningStrategy {
+    /// Strategy `10`: Make-to-Stock (`MTS`).
+    #[default]
+    Mts10,
+    /// Strategy `20`: Make-to-Order (`MTO`) isolating each Sales Order / WBS in its own segment.
+    Mto20,
+    /// Strategy `40`: Planning with Final Assembly — consumes Forecast (PIR) against Sales Orders
+    /// within `[so_date - backward_days, so_date + forward_days]` working days (backward first,
+    /// then forward), preventing Forecast + SO double-counting.
+    PlanningWithFinalAssembly40 {
+        backward_days: i64,
+        forward_days: i64,
+    },
+}
+
+// ============================================================================
+// Core Replenishment & Legacy-Compatible Master Data Types
+// ============================================================================
 
 /// Replenishment procurement type for an [`MrpPart`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,13 +295,50 @@ pub enum MakeOrBuy {
     Transfer { source_plant: PlantId },
 }
 
+/// Extended v2 procurement type carrying explicit `SOBSL=40` STO transit days.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MakeOrBuyV2 {
+    Make,
+    Buy,
+    /// Special Procurement Key `SOBSL=40`: cross-plant Stock Transfer Order from `source_plant`
+    /// offset backwards by `transit_days` working days.
+    Transfer {
+        source_plant: PlantId,
+        transit_days: u32,
+    },
+}
+
+impl MakeOrBuyV2 {
+    pub fn from_v1(kind: &MakeOrBuy, default_transit_days: u32) -> Self {
+        match kind {
+            MakeOrBuy::Make => Self::Make,
+            MakeOrBuy::Buy => Self::Buy,
+            MakeOrBuy::Transfer { source_plant } => Self::Transfer {
+                source_plant: source_plant.clone(),
+                transit_days: default_transit_days,
+            },
+        }
+    }
+
+    pub fn to_v1(&self) -> MakeOrBuy {
+        match self {
+            Self::Make => MakeOrBuy::Make,
+            Self::Buy => MakeOrBuy::Buy,
+            Self::Transfer { source_plant, .. } => MakeOrBuy::Transfer {
+                source_plant: source_plant.clone(),
+            },
+        }
+    }
+}
+
 /// Lot-sizing policy applied to net requirements during MRP planning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LotSizingRule {
     /// Order exact net requirement (`EX`).
     LotForLot,
-    /// Order multiples of a fixed batch quantity (`FX`).
+    /// Emit discrete fixed-size planned orders (`FX`).
     FixedOrderQty(#[serde(with = "rust_decimal::serde::str")] Decimal),
     /// Round up to the nearest vendor/packaging multiple (e.g. reel of 1000, box of 50).
     PackMultiple(#[serde(with = "rust_decimal::serde::str")] Decimal),
@@ -30,7 +346,7 @@ pub enum LotSizingRule {
     PeriodOfSupply(u32),
 }
 
-/// Planning master attributes for a single SKU inside a plant.
+/// Planning master attributes for a single SKU inside a plant (legacy v1-compatible struct).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MrpPart {
     pub part_id: PartId,
@@ -43,6 +359,292 @@ pub struct MrpPart {
     /// Standard unit cost (buy price or make unit cost) for spend & what-if delta calculations.
     #[serde(default, with = "rust_decimal::serde::str")]
     pub unit_cost: Decimal,
+}
+
+impl MrpPart {
+    /// Upgrades this v1 part record into a full SAP MRP 1–4 [`MrpPartV2`].
+    pub fn into_v2(self) -> MrpPartV2 {
+        MrpPartV2::from(self)
+    }
+}
+
+/// Optional SAP MRP 1–4 plant material master extensions (`MARC`) attachable to an [`MrpPart`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MrpPartProfile {
+    #[serde(default)]
+    pub mrp_type: MrpType,
+    /// SAP MRP controller (`DISPO`, e.g. `"M01"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrp_controller: Option<String>,
+    #[serde(default)]
+    pub planning_strategy: PlanningStrategy,
+    /// Minimum lot size (`BSTMI`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub min_lot_size: Option<Decimal>,
+    /// Maximum lot size (`BSTMA`) splitting large requirements into discrete planned orders.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub max_lot_size: Option<Decimal>,
+    /// Safety time in working days (`SHZET`) advancing planned receipt dates ahead of demand.
+    #[serde(default)]
+    pub safety_time_days: i64,
+    /// Goods receipt processing time in working days (`WEBAZ`) added to replenishment lead time.
+    #[serde(default)]
+    pub gr_processing_days: i64,
+    /// Planning time fence in working days (`FXHOR`) protecting near-term schedule stability.
+    #[serde(default)]
+    pub planning_time_fence_days: i64,
+    /// Assembly scrap allowance (`AUSSS`) as a decimal fraction (e.g. `0.10` = 10% scrap).
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub assembly_scrap_pct: Decimal,
+    /// Phantom assembly blow-through indicator (`SOBSL=50`).
+    #[serde(default)]
+    pub is_phantom: bool,
+    /// Subcontracting vendor (`SOBSL=30`): explodes vendor-provided component demand for Buy parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subcontract_vendor: Option<String>,
+    /// Effective discontinuation date (`AUSDT`) after which uncovered net requirements redirect to `followup_part`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discontinuation_date: Option<NaiveDate>,
+    /// Follow-up replacement SKU (`NFMAT`) receiving redirected demand on/after `discontinuation_date`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followup_part: Option<PartId>,
+    /// Optional explicit `SOBSL=40` STO transit days overriding `lead_days`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_transit_days: Option<u32>,
+}
+
+/// Complete SAP PP MRP 1–4 plant material master record used by [`MrpV2Input`] and [`crate::run_mrp_v2`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MrpPartV2 {
+    pub part_id: PartId,
+    pub plant: PlantId,
+    pub lead_days: u32,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub safety_stock: Decimal,
+    pub lot_sizing: LotSizingRule,
+    pub make_or_buy: MakeOrBuyV2,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub unit_cost: Decimal,
+    #[serde(default)]
+    pub mrp_type: MrpType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrp_controller: Option<String>,
+    #[serde(default)]
+    pub planning_strategy: PlanningStrategy,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub min_lot_size: Option<Decimal>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub max_lot_size: Option<Decimal>,
+    #[serde(default)]
+    pub safety_time_days: i64,
+    #[serde(default)]
+    pub gr_processing_days: i64,
+    #[serde(default)]
+    pub planning_time_fence_days: i64,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub assembly_scrap_pct: Decimal,
+    #[serde(default)]
+    pub is_phantom: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subcontract_vendor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discontinuation_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followup_part: Option<PartId>,
+}
+
+impl From<MrpPart> for MrpPartV2 {
+    fn from(p: MrpPart) -> Self {
+        let mob = MakeOrBuyV2::from_v1(&p.make_or_buy, p.lead_days);
+        Self {
+            part_id: p.part_id,
+            plant: p.plant,
+            lead_days: p.lead_days,
+            safety_stock: p.safety_stock,
+            lot_sizing: p.lot_sizing,
+            make_or_buy: mob,
+            unit_cost: p.unit_cost,
+            mrp_type: MrpType::Pd,
+            mrp_controller: None,
+            planning_strategy: PlanningStrategy::Mts10,
+            min_lot_size: None,
+            max_lot_size: None,
+            safety_time_days: 0,
+            gr_processing_days: 0,
+            planning_time_fence_days: 0,
+            assembly_scrap_pct: Decimal::ZERO,
+            is_phantom: false,
+            subcontract_vendor: None,
+            discontinuation_date: None,
+            followup_part: None,
+        }
+    }
+}
+
+impl MrpPartV2 {
+    pub fn new(
+        part_id: impl Into<PartId>,
+        plant: impl Into<PlantId>,
+        make_or_buy: MakeOrBuyV2,
+        lead_days: u32,
+        unit_cost: Decimal,
+    ) -> Self {
+        Self {
+            part_id: part_id.into(),
+            plant: plant.into(),
+            lead_days,
+            safety_stock: Decimal::ZERO,
+            lot_sizing: LotSizingRule::LotForLot,
+            make_or_buy,
+            unit_cost,
+            mrp_type: MrpType::Pd,
+            mrp_controller: None,
+            planning_strategy: PlanningStrategy::Mts10,
+            min_lot_size: None,
+            max_lot_size: None,
+            safety_time_days: 0,
+            gr_processing_days: 0,
+            planning_time_fence_days: 0,
+            assembly_scrap_pct: Decimal::ZERO,
+            is_phantom: false,
+            subcontract_vendor: None,
+            discontinuation_date: None,
+            followup_part: None,
+        }
+    }
+
+    pub fn apply_profile(&mut self, profile: MrpPartProfile) {
+        self.mrp_type = profile.mrp_type;
+        self.mrp_controller = profile.mrp_controller;
+        self.planning_strategy = profile.planning_strategy;
+        self.min_lot_size = profile.min_lot_size;
+        self.max_lot_size = profile.max_lot_size;
+        self.safety_time_days = profile.safety_time_days;
+        self.gr_processing_days = profile.gr_processing_days;
+        self.planning_time_fence_days = profile.planning_time_fence_days;
+        self.assembly_scrap_pct = profile.assembly_scrap_pct;
+        self.is_phantom = profile.is_phantom;
+        self.subcontract_vendor = profile.subcontract_vendor;
+        self.discontinuation_date = profile.discontinuation_date;
+        self.followup_part = profile.followup_part;
+        if let Some(td) = profile.transfer_transit_days {
+            if let MakeOrBuyV2::Transfer { transit_days, .. } = &mut self.make_or_buy {
+                *transit_days = td;
+            }
+        }
+    }
+
+    pub fn with_safety_stock(mut self, safety_stock: Decimal) -> Self {
+        self.safety_stock = safety_stock;
+        self
+    }
+
+    pub fn with_lot_sizing(mut self, lot_sizing: LotSizingRule) -> Self {
+        self.lot_sizing = lot_sizing;
+        self
+    }
+
+    pub fn with_mrp_type(mut self, mrp_type: MrpType) -> Self {
+        self.mrp_type = mrp_type;
+        self
+    }
+
+    pub fn with_mrp_controller(mut self, controller: impl Into<String>) -> Self {
+        self.mrp_controller = Some(controller.into());
+        self
+    }
+
+    pub fn with_planning_strategy(mut self, strategy: PlanningStrategy) -> Self {
+        self.planning_strategy = strategy;
+        self
+    }
+
+    pub fn with_min_lot_size(mut self, min_lot_size: Decimal) -> Self {
+        self.min_lot_size = Some(min_lot_size);
+        self
+    }
+
+    pub fn with_max_lot_size(mut self, max_lot_size: Decimal) -> Self {
+        self.max_lot_size = Some(max_lot_size);
+        self
+    }
+
+    pub fn with_safety_time_days(mut self, days: i64) -> Self {
+        self.safety_time_days = days;
+        self
+    }
+
+    pub fn with_gr_processing_days(mut self, days: i64) -> Self {
+        self.gr_processing_days = days;
+        self
+    }
+
+    pub fn with_planning_time_fence_days(mut self, days: i64) -> Self {
+        self.planning_time_fence_days = days;
+        self
+    }
+
+    pub fn with_assembly_scrap_pct(mut self, scrap_pct: Decimal) -> Self {
+        self.assembly_scrap_pct = scrap_pct;
+        self
+    }
+
+    pub fn with_phantom(mut self, is_phantom: bool) -> Self {
+        self.is_phantom = is_phantom;
+        self
+    }
+
+    pub fn with_subcontract_vendor(mut self, vendor: impl Into<String>) -> Self {
+        self.subcontract_vendor = Some(vendor.into());
+        self
+    }
+
+    pub fn with_discontinuation(
+        mut self,
+        discontinuation_date: NaiveDate,
+        followup_part: impl Into<PartId>,
+    ) -> Self {
+        self.discontinuation_date = Some(discontinuation_date);
+        self.followup_part = Some(followup_part.into());
+        self
+    }
+
+    /// Effective working-day replenishment lead time (transfer transit or lead_days + GR processing).
+    pub fn effective_lead_days(&self) -> i64 {
+        let base = match self.make_or_buy {
+            MakeOrBuyV2::Transfer { transit_days, .. } => transit_days as i64,
+            MakeOrBuyV2::Make | MakeOrBuyV2::Buy => self.lead_days as i64,
+        };
+        base.saturating_add(self.gr_processing_days.max(0))
+    }
+
+    pub fn to_v1(&self) -> MrpPart {
+        MrpPart {
+            part_id: self.part_id.clone(),
+            plant: self.plant.clone(),
+            lead_days: self.lead_days,
+            safety_stock: self.safety_stock,
+            lot_sizing: self.lot_sizing,
+            make_or_buy: self.make_or_buy.to_v1(),
+            unit_cost: self.unit_cost,
+        }
+    }
 }
 
 /// Origin of a firm scheduled receipt (open supply).
@@ -87,7 +689,21 @@ pub struct IndependentDemand {
     pub qty: Decimal,
 }
 
-/// Complete input snapshot for a time-phased MRP run.
+/// Open Work Order component reservation (`RESB`) consuming component availability in MRP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependentReservation {
+    pub reservation_id: String,
+    pub work_order_id: String,
+    pub part_id: PartId,
+    pub plant: PlantId,
+    #[serde(default)]
+    pub segment: PlanningSegment,
+    pub required_date: NaiveDate,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub open_qty: Decimal,
+}
+
+/// Complete input snapshot for a time-phased MRP run (v1 backwards-compatible signature).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MrpInput {
     pub planning_date: NaiveDate,
@@ -98,6 +714,175 @@ pub struct MrpInput {
     pub scheduled_receipts: Vec<ScheduledReceipt>,
     pub independent_demands: Vec<IndependentDemand>,
 }
+
+impl MrpInput {
+    /// Converts this legacy [`MrpInput`] into a full multi-plant SAP PP MRP II [`MrpV2Input`].
+    pub fn to_v2(&self) -> MrpV2Input {
+        MrpV2Input::from(self)
+    }
+}
+
+/// Full multi-plant SAP PP MRP II input supporting strict `(PartId, PlantId, PlanningSegment)`
+/// stock isolation, SAP MRP 1–4 master attributes, `SOBSL=40` STO transit days, firmed planned
+/// orders, `RESB` work-order reservations, and configurable `OMDU` rescheduling horizons.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MrpV2Input {
+    pub planning_date: NaiveDate,
+    pub calendar: BusinessCalendar,
+    #[serde(default)]
+    pub parts: Vec<MrpPartV2>,
+    #[serde(default)]
+    pub bom_edges: Vec<BomEdge>,
+    #[serde(default)]
+    pub plant_bom_edges: Vec<PlantBomEdge>,
+    /// Legacy part-only initial stock fallback (never shared across multiple plants).
+    #[serde(default)]
+    pub initial_stock: BTreeMap<PartId, Decimal>,
+    /// Strict per-plant unrestricted stock keyed on `(PartId, PlantId)`.
+    #[serde(default, with = "serde_part_plant_decimal_map")]
+    pub plant_initial_stock: BTreeMap<(PartId, PlantId), Decimal>,
+    /// Strict per-segment initial stock keyed on [`PlantPartKey`].
+    #[serde(default, with = "serde_plant_part_key_decimal_map")]
+    pub segment_initial_stock: BTreeMap<PlantPartKey, Decimal>,
+    #[serde(default)]
+    pub scheduled_receipts: Vec<ScheduledReceipt>,
+    /// Optional segment override per scheduled receipt ID (defaults to `PlantUnrestricted`).
+    #[serde(default)]
+    pub receipt_segments: BTreeMap<String, PlanningSegment>,
+    #[serde(default)]
+    pub independent_demands: Vec<IndependentDemand>,
+    /// Optional explicit segment override per independent demand ID.
+    #[serde(default)]
+    pub demand_segments: BTreeMap<String, PlanningSegment>,
+    /// Persistent firmed planned orders preserved untouched across MRP re-runs & inside `FXHOR`.
+    #[serde(default)]
+    pub firmed_planned_orders: Vec<PlannedOrder>,
+    /// Optional segment assignment per firmed planned order ID.
+    #[serde(default)]
+    pub firmed_order_segments: BTreeMap<String, PlanningSegment>,
+    /// Open work-order component reservations (`RESB`).
+    #[serde(default)]
+    pub wo_reservations: Vec<DependentReservation>,
+    /// SAP `OMDU` rescheduling horizon in working days.
+    #[serde(default = "default_rescheduling_horizon_days")]
+    pub rescheduling_horizon_days: u32,
+    /// When true, `DemandSource::Wbs(wbs)` isolates automatically into `PlanningSegment::ProjectWbs`.
+    #[serde(default)]
+    pub isolate_wbs_segments: bool,
+}
+
+impl From<&MrpInput> for MrpV2Input {
+    fn from(input: &MrpInput) -> Self {
+        Self {
+            planning_date: input.planning_date,
+            calendar: input.calendar.clone(),
+            parts: input.parts.iter().cloned().map(MrpPartV2::from).collect(),
+            bom_edges: input.bom_edges.clone(),
+            plant_bom_edges: Vec::new(),
+            initial_stock: input.initial_stock.clone(),
+            plant_initial_stock: BTreeMap::new(),
+            segment_initial_stock: BTreeMap::new(),
+            scheduled_receipts: input.scheduled_receipts.clone(),
+            receipt_segments: BTreeMap::new(),
+            independent_demands: input.independent_demands.clone(),
+            demand_segments: BTreeMap::new(),
+            firmed_planned_orders: Vec::new(),
+            firmed_order_segments: BTreeMap::new(),
+            wo_reservations: Vec::new(),
+            rescheduling_horizon_days: DEFAULT_RESCHEDULING_HORIZON_DAYS,
+            isolate_wbs_segments: false,
+        }
+    }
+}
+
+impl From<MrpInput> for MrpV2Input {
+    fn from(input: MrpInput) -> Self {
+        Self::from(&input)
+    }
+}
+
+impl MrpV2Input {
+    pub fn new(planning_date: NaiveDate, calendar: BusinessCalendar) -> Self {
+        Self {
+            planning_date,
+            calendar,
+            parts: Vec::new(),
+            bom_edges: Vec::new(),
+            plant_bom_edges: Vec::new(),
+            initial_stock: BTreeMap::new(),
+            plant_initial_stock: BTreeMap::new(),
+            segment_initial_stock: BTreeMap::new(),
+            scheduled_receipts: Vec::new(),
+            receipt_segments: BTreeMap::new(),
+            independent_demands: Vec::new(),
+            demand_segments: BTreeMap::new(),
+            firmed_planned_orders: Vec::new(),
+            firmed_order_segments: BTreeMap::new(),
+            wo_reservations: Vec::new(),
+            rescheduling_horizon_days: DEFAULT_RESCHEDULING_HORIZON_DAYS,
+            isolate_wbs_segments: false,
+        }
+    }
+
+    pub fn with_part(mut self, part: MrpPartV2) -> Self {
+        self.parts.push(part);
+        self
+    }
+
+    pub fn with_part_profile(
+        mut self,
+        part_id: &PartId,
+        plant_id: &PlantId,
+        profile: MrpPartProfile,
+    ) -> Self {
+        for p in &mut self.parts {
+            if &p.part_id == part_id && &p.plant == plant_id {
+                p.apply_profile(profile.clone());
+            }
+        }
+        self
+    }
+
+    pub fn with_plant_stock(
+        mut self,
+        part_id: impl Into<PartId>,
+        plant_id: impl Into<PlantId>,
+        qty: Decimal,
+    ) -> Self {
+        self.plant_initial_stock
+            .insert((part_id.into(), plant_id.into()), qty);
+        self
+    }
+
+    pub fn with_segment_stock(mut self, key: PlantPartKey, qty: Decimal) -> Self {
+        self.segment_initial_stock.insert(key, qty);
+        self
+    }
+
+    pub fn with_firmed_planned_orders(mut self, orders: Vec<PlannedOrder>) -> Self {
+        self.firmed_planned_orders = orders;
+        self
+    }
+
+    pub fn with_wo_reservations(mut self, reservations: Vec<DependentReservation>) -> Self {
+        self.wo_reservations = reservations;
+        self
+    }
+
+    pub fn with_rescheduling_horizon_days(mut self, days: u32) -> Self {
+        self.rescheduling_horizon_days = days;
+        self
+    }
+
+    pub fn with_isolate_wbs_segments(mut self, isolate: bool) -> Self {
+        self.isolate_wbs_segments = isolate;
+        self
+    }
+}
+
+// ============================================================================
+// MRP Output, Orders, Pegging, Exceptions & Audit Trails
+// ============================================================================
 
 /// Generated planned replenishment order kind.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +958,13 @@ pub struct MrpException {
     #[serde(with = "rust_decimal::serde::str")]
     pub qty: Decimal,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plant: Option<PlantId>,
+    #[serde(default)]
+    pub segment: PlanningSegment,
+    /// SAP MD07 exception group (`1..=8`).
+    #[serde(default)]
+    pub sap_exception_group: u8,
 }
 
 /// Row classification in a SAP `MD04` Stock/Requirements list.
@@ -199,7 +991,7 @@ pub struct Md04Row {
     pub exception_kinds: Vec<MrpExceptionKind>,
 }
 
-/// Complete `MD04` Stock/Requirements list for one SKU.
+/// Complete `MD04` Stock/Requirements list for one `(PartId, PlantId, PlanningSegment)` SKU pool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Md04List {
     pub part_id: PartId,
@@ -208,6 +1000,10 @@ pub struct Md04List {
     #[serde(with = "rust_decimal::serde::str")]
     pub safety_stock: Decimal,
     pub rows: Vec<Md04Row>,
+    #[serde(default)]
+    pub segment: PlanningSegment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrp_controller: Option<String>,
 }
 
 /// Summary of how a lower-level planned order traces all the way to a root demand.
@@ -223,7 +1019,60 @@ pub struct RootPegChain {
     pub pegged_qty: Decimal,
 }
 
-/// Complete output of a time-phased MRP run.
+/// `SOBSL=30` subcontracting planned order metadata linking a Buy planned order to its vendor
+/// and exploded vendor-provided (`O`-stock) component requirements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubcontractPlannedOrder {
+    pub planned_order_id: String,
+    pub part_id: PartId,
+    pub plant: PlantId,
+    pub segment: PlanningSegment,
+    pub vendor_id: String,
+    pub start_date: NaiveDate,
+    pub due_date: NaiveDate,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    pub component_requirements: Vec<(PartId, Decimal)>,
+}
+
+/// Audit record of SAP Strategy `40` Forecast (PIR) consumption by a customer Sales Order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForecastConsumption {
+    pub part_id: PartId,
+    pub plant: PlantId,
+    pub sales_order_id: String,
+    pub forecast_id: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub consumed_qty: Decimal,
+}
+
+/// Audit record of SAP `DISKZ=1` material discontinuation redirecting demand to a follow-up SKU.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscontinuationTransfer {
+    pub discontinued_part_id: PartId,
+    pub followup_part_id: PartId,
+    pub plant: PlantId,
+    pub segment: PlanningSegment,
+    pub demand_date: NaiveDate,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub transferred_qty: Decimal,
+}
+
+/// Iterative `OMDU` rescheduling action applied to an open [`ScheduledReceipt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RescheduledReceipt {
+    pub receipt_id: String,
+    pub part_id: PartId,
+    pub plant: PlantId,
+    pub segment: PlanningSegment,
+    pub original_due_date: NaiveDate,
+    pub recommended_date: Option<NaiveDate>,
+    pub action: MrpExceptionKind,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+}
+
+/// Complete output of a time-phased multi-plant MRP II run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MrpOutput {
     pub planning_date: NaiveDate,
@@ -234,6 +1083,33 @@ pub struct MrpOutput {
     pub md04: BTreeMap<PartId, Md04List>,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_planned_spend: Decimal,
+    /// Multi-plant + segment `MD04` lists keyed strictly on [`PlantPartKey`].
+    #[serde(default, with = "serde_plant_part_key_map")]
+    pub md04_by_key: BTreeMap<PlantPartKey, Md04List>,
+    /// Per-`(PartId, PlantId)` Low-Level Code across the combined BOM + STO DAG.
+    #[serde(default, with = "serde_part_plant_map")]
+    pub llc_by_key: BTreeMap<(PartId, PlantId), u32>,
+    /// Planned order IDs that were preserved as firmed (`FXHOR` / user-firmed).
+    #[serde(default)]
+    pub firmed_order_ids: BTreeSet<String>,
+    /// Planning segment of each planned order ID.
+    #[serde(default)]
+    pub order_segments: BTreeMap<String, PlanningSegment>,
+    /// SAP MRP controller (`DISPO`) per `(PartId, PlantId)`.
+    #[serde(default, with = "serde_part_plant_map")]
+    pub part_controllers: BTreeMap<(PartId, PlantId), String>,
+    /// `SOBSL=30` subcontracting planned order details.
+    #[serde(default)]
+    pub subcontract_orders: Vec<SubcontractPlannedOrder>,
+    /// Strategy `40` forecast (PIR) consumption records.
+    #[serde(default)]
+    pub forecast_consumptions: Vec<ForecastConsumption>,
+    /// `DISKZ=1` material discontinuation redirections.
+    #[serde(default)]
+    pub discontinuation_transfers: Vec<DiscontinuationTransfer>,
+    /// Iterative `OMDU` rescheduling outcomes for open scheduled receipts.
+    #[serde(default)]
+    pub rescheduled_receipts: Vec<RescheduledReceipt>,
 }
 
 impl MrpOutput {
@@ -249,6 +1125,138 @@ impl MrpOutput {
             .iter()
             .filter(|l| l.root_demand_id == root_demand_id)
             .collect()
+    }
+
+    /// Looks up the exact plant + segment `MD04` Stock/Requirements list.
+    pub fn md04_for_key(&self, key: &PlantPartKey) -> Option<&Md04List> {
+        self.md04_by_key.get(key)
+    }
+
+    /// Looks up the unrestricted `MD04` list for `(part_id, plant_id)`.
+    pub fn md04_for_plant_part(&self, part_id: &PartId, plant_id: &PlantId) -> Option<&Md04List> {
+        self.md04_by_key
+            .get(&PlantPartKey::unrestricted(part_id.clone(), plant_id.clone()))
+    }
+
+    /// Returns all planned orders belonging to a specific `plant_id`.
+    pub fn planned_orders_for_plant(&self, plant_id: &PlantId) -> Vec<&PlannedOrder> {
+        self.planned_orders
+            .iter()
+            .filter(|o| &o.plant == plant_id)
+            .collect()
+    }
+
+    /// Projects a single-plant view from a full global multi-plant [`MrpOutput`] without ever
+    /// dropping cross-plant BOM or STO dependent demand edges during explosion.
+    pub fn filter_by_plant(&self, plant_id: &PlantId) -> MrpOutput {
+        let planned_orders: Vec<PlannedOrder> = self
+            .planned_orders
+            .iter()
+            .filter(|o| &o.plant == plant_id)
+            .cloned()
+            .collect();
+        let kept_order_ids: BTreeSet<&str> = planned_orders.iter().map(|o| o.id.as_str()).collect();
+        let pegging_links: Vec<PeggingLink> = self
+            .pegging_links
+            .iter()
+            .filter(|l| kept_order_ids.contains(l.planned_order_id.as_str()))
+            .cloned()
+            .collect();
+        let md04_by_key: BTreeMap<PlantPartKey, Md04List> = self
+            .md04_by_key
+            .iter()
+            .filter(|(k, _)| &k.plant_id == plant_id)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut md04: BTreeMap<PartId, Md04List> = BTreeMap::new();
+        for (k, v) in &md04_by_key {
+            if k.segment.is_unrestricted() || !md04.contains_key(&k.part_id) {
+                md04.insert(k.part_id.clone(), v.clone());
+            }
+        }
+        let llc_by_key: BTreeMap<(PartId, PlantId), u32> = self
+            .llc_by_key
+            .iter()
+            .filter(|((_, pl), _)| pl == plant_id)
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        let llc_by_part: BTreeMap<PartId, u32> = llc_by_key
+            .iter()
+            .map(|((p, _), &l)| (p.clone(), l))
+            .collect();
+        let exceptions: Vec<MrpException> = self
+            .exceptions
+            .iter()
+            .filter(|e| {
+                e.plant
+                    .as_ref()
+                    .map(|p| p == plant_id)
+                    .unwrap_or_else(|| llc_by_part.contains_key(&e.part_id))
+            })
+            .cloned()
+            .collect();
+        let total_planned_spend: Decimal = planned_orders.iter().map(|o| o.estimated_cost).sum();
+        let firmed_order_ids: BTreeSet<String> = self
+            .firmed_order_ids
+            .iter()
+            .filter(|id| kept_order_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        let order_segments: BTreeMap<String, PlanningSegment> = self
+            .order_segments
+            .iter()
+            .filter(|(id, _)| kept_order_ids.contains(id.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let part_controllers: BTreeMap<(PartId, PlantId), String> = self
+            .part_controllers
+            .iter()
+            .filter(|((_, pl), _)| pl == plant_id)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let subcontract_orders: Vec<SubcontractPlannedOrder> = self
+            .subcontract_orders
+            .iter()
+            .filter(|s| &s.plant == plant_id)
+            .cloned()
+            .collect();
+        let forecast_consumptions: Vec<ForecastConsumption> = self
+            .forecast_consumptions
+            .iter()
+            .filter(|fc| &fc.plant == plant_id)
+            .cloned()
+            .collect();
+        let discontinuation_transfers: Vec<DiscontinuationTransfer> = self
+            .discontinuation_transfers
+            .iter()
+            .filter(|dt| &dt.plant == plant_id)
+            .cloned()
+            .collect();
+        let rescheduled_receipts: Vec<RescheduledReceipt> = self
+            .rescheduled_receipts
+            .iter()
+            .filter(|rr| &rr.plant == plant_id)
+            .cloned()
+            .collect();
+
+        MrpOutput {
+            planning_date: self.planning_date,
+            llc_by_part,
+            planned_orders,
+            pegging_links,
+            exceptions,
+            md04,
+            total_planned_spend,
+            md04_by_key,
+            llc_by_key,
+            firmed_order_ids,
+            order_segments,
+            part_controllers,
+            subcontract_orders,
+            forecast_consumptions,
+            discontinuation_transfers,
+            rescheduled_receipts,
+        }
     }
 
     /// Walks parent `PeggingLink` pointers from `planned_order_id` up to its root demand(s).

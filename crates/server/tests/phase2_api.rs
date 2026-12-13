@@ -199,7 +199,6 @@ async fn test_phase2_pdf_downloads_and_hybrid_facturx_xml() {
         "po",
         "packing-slip",
         "commercial-invoice",
-        "coc",
         "hybrid-facturx",
         "traveler",
     ] {
@@ -245,6 +244,19 @@ async fn test_phase2_pdf_downloads_and_hybrid_facturx_xml() {
             );
         }
     }
+
+    // Honest CoC fail-closed gate: bare workspace with 0 physical QA measurements must NEVER fabricate 10.000mm PASS.
+    let (coc_st, _coc_ct, coc_bytes) =
+        http_request(addr, "GET", "/api/docs/pdf/coc", &[], None).await;
+    assert!(
+        coc_st == 400 || coc_st == 422,
+        "GET /api/docs/pdf/coc on workspace with 0 inspections must fail closed, got {coc_st}"
+    );
+    let coc_body = String::from_utf8_lossy(&coc_bytes);
+    assert!(
+        coc_body.contains("COC_EVIDENCE_MISSING"),
+        "expected COC_EVIDENCE_MISSING error, got: {coc_body}"
+    );
 
     let (st_404, err) = http_json(addr, "GET", "/api/docs/pdf/nonexistent", &[], None).await;
     assert_eq!(st_404, 404);

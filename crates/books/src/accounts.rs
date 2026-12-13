@@ -19,21 +19,36 @@ use crate::vault::BooksWorkspace;
 pub mod small_biz_accounts {
     pub const CHECKING: &str = bomcad_erp_core::accounts::CASH; // 1100
     pub const SAVINGS: &str = "1110";
-    pub const PROCESSOR_CLEARING: &str = "1150";
-    pub const CREDIT_CARD: &str = "2050";
+    pub const UNDEPOSITED_FUNDS: &str = bomcad_erp_core::accounts::UNDEPOSITED_FUNDS; // 1120
+    pub const PROCESSOR_CLEARING: &str = bomcad_erp_core::accounts::PROCESSOR_CLEARING; // 1150
+    pub const PREPAID_EXPENSES: &str = bomcad_erp_core::accounts::PREPAID_EXPENSES; // 1400
+    pub const FIXED_ASSETS: &str = bomcad_erp_core::accounts::FIXED_ASSETS; // 1500
+    pub const ACCUMULATED_DEPRECIATION: &str = bomcad_erp_core::accounts::ACCUMULATED_DEPRECIATION; // 1590
+    pub const CREDIT_CARD: &str = bomcad_erp_core::accounts::CREDIT_CARD; // 2050
+    pub const EMPLOYER_PAYROLL_TAX_PAYABLE: &str =
+        bomcad_erp_core::accounts::EMPLOYER_PAYROLL_TAX_PAYABLE; // 2230
+    pub const CREW_TIPS_PAYABLE: &str = bomcad_erp_core::accounts::CREW_TIPS_PAYABLE; // 2250
+    pub const OPERATING_LOC: &str = bomcad_erp_core::accounts::OPERATING_LOC; // 2310
+    pub const DEFERRED_REVENUE: &str = bomcad_erp_core::accounts::DEFERRED_REVENUE; // 2400
+    pub const LOANS_PAYABLE: &str = bomcad_erp_core::accounts::LOANS_PAYABLE; // 2500
     pub const OPENING_EQUITY: &str = bomcad_erp_core::accounts::COMMON_STOCK; // 3000
-    pub const OWNERS_DRAW: &str = "3300";
-    pub const SERVICE_REVENUE: &str = "4300";
-    pub const PROCESSOR_FEES: &str = "6200";
-    pub const BANK_FEES: &str = "6210";
-    pub const RENT_EXPENSE: &str = "6300";
-    pub const SOFTWARE_EXPENSE: &str = "6310";
-    pub const OFFICE_SHOP_SUPPLIES: &str = "6320";
-    pub const SHIPPING_FREIGHT: &str = "6330";
+    pub const OWNERS_DRAW: &str = bomcad_erp_core::accounts::OWNERS_DRAW; // 3300
+    pub const SERVICE_REVENUE: &str = bomcad_erp_core::accounts::SERVICE_REVENUE; // 4300
+    pub const TIPS_REVENUE: &str = bomcad_erp_core::accounts::TIPS_REVENUE; // 4350
+    pub const SUBCONTRACT_COGS: &str = bomcad_erp_core::accounts::SUBCONTRACT_COGS; // 5020
+    pub const PROCESSOR_FEES: &str = bomcad_erp_core::accounts::PAYMENT_PROCESSING_FEES; // 6200
+    pub const BANK_FEES: &str = bomcad_erp_core::accounts::BANK_FEES; // 6210
+    pub const RENT_EXPENSE: &str = bomcad_erp_core::accounts::RENT_LEASE_EXPENSE; // 6300
+    pub const SOFTWARE_EXPENSE: &str = bomcad_erp_core::accounts::SOFTWARE_SAAS_EXPENSE; // 6310
+    pub const OFFICE_SHOP_SUPPLIES: &str = bomcad_erp_core::accounts::OFFICE_SHOP_SUPPLIES; // 6320
+    pub const SHIPPING_FREIGHT: &str = bomcad_erp_core::accounts::SHIPPING_FREIGHT_EXPENSE; // 6330
     pub const MARKETING_EXPENSE: &str = "6340";
     pub const UTILITIES_INSURANCE: &str = "6350";
     pub const CONTRACTORS_EXPENSE: &str = "6360";
     pub const MEALS_TRAVEL: &str = "6370";
+    pub const FUEL_OIL_EXPENSE: &str = bomcad_erp_core::accounts::FUEL_OIL_EXPENSE; // 6400
+    pub const DEPRECIATION_EXPENSE: &str = bomcad_erp_core::accounts::DEPRECIATION_EXPENSE; // 6520
+    pub const INTEREST_EXPENSE: &str = bomcad_erp_core::accounts::INTEREST_EXPENSE; // 6550
 }
 
 /// Functional role of an account in owner-facing small-business workflows.
@@ -65,7 +80,8 @@ impl AccountRole {
     }
 }
 
-/// Persisted small-business account descriptor with active/inactive state and live GL balance.
+/// Persisted small-business account descriptor with active/inactive state, optional parent
+/// hierarchy (`parent_code`), and live GL balance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BooksAccount {
     pub code: AccountCode,
@@ -74,6 +90,8 @@ pub struct BooksAccount {
     pub role: AccountRole,
     pub active: bool,
     pub is_system: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_code: Option<AccountCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tax_line_hint: Option<String>,
     /// Natural-sign balance as of query date (Assets/Expenses: Dr-Cr; Liab/Eq/Rev: Cr-Dr).
@@ -87,6 +105,8 @@ struct AccountCreatedEvent {
     name: String,
     account_type: AccountType,
     role: AccountRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_code: Option<AccountCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tax_line_hint: Option<String>,
 }
@@ -114,6 +134,35 @@ pub struct CreateAccountRequest {
     pub tax_line_hint: Option<String>,
     #[serde(default)]
     pub sign_off: ActionSignOff,
+}
+
+/// Extended v2 account creation request supporting optional `parent_code` hierarchy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateAccountV2Request {
+    pub code: String,
+    pub name: String,
+    pub account_type: AccountType,
+    pub role: AccountRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_line_hint: Option<String>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+impl From<CreateAccountRequest> for CreateAccountV2Request {
+    fn from(r: CreateAccountRequest) -> Self {
+        Self {
+            code: r.code,
+            name: r.name,
+            account_type: r.account_type,
+            role: r.role,
+            parent_code: None,
+            tax_line_hint: r.tax_line_hint,
+            sign_off: r.sign_off,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +222,23 @@ pub struct TransferRequest {
     pub sign_off: ActionSignOff,
 }
 
+fn is_core_control_account(code: &str) -> bool {
+    matches!(
+        code,
+        accounts::CASH
+            | accounts::ACCOUNTS_RECEIVABLE
+            | accounts::ACCOUNTS_PAYABLE
+            | accounts::GR_IR_CLEARING
+            | accounts::TAX_PAYABLE
+            | accounts::WITHHOLDING_TAX_PAYABLE
+            | accounts::EMPLOYER_PAYROLL_TAX_PAYABLE
+            | accounts::COMMON_STOCK
+            | accounts::RETAINED_EARNINGS
+            | accounts::PRODUCT_REVENUE
+            | accounts::COGS
+    )
+}
+
 /// Returns the default small-business account catalog extending `ChartOfAccounts::standard()`.
 pub fn default_books_accounts() -> BTreeMap<AccountCode, BooksAccount> {
     let mut map = BTreeMap::new();
@@ -194,7 +260,8 @@ pub fn default_books_accounts() -> BTreeMap<AccountCode, BooksAccount> {
                 account_type: def.account_type,
                 role,
                 active: true,
-                is_system: true,
+                is_system: is_core_control_account(def.code.as_str()),
+                parent_code: None,
                 tax_line_hint: None,
                 balance: Decimal::ZERO,
             },
@@ -203,10 +270,12 @@ pub fn default_books_accounts() -> BTreeMap<AccountCode, BooksAccount> {
 
     let extras: &[(&str, &str, AccountType, AccountRole, Option<&str>)] = &[
         (small_biz_accounts::SAVINGS, "Business Savings", AccountType::Asset, AccountRole::Bank, None),
+        (small_biz_accounts::UNDEPOSITED_FUNDS, "Undeposited Funds", AccountType::Asset, AccountRole::Other, None),
         (small_biz_accounts::PROCESSOR_CLEARING, "Payment Processor Clearing", AccountType::Asset, AccountRole::ProcessorClearing, None),
         (small_biz_accounts::CREDIT_CARD, "Business Credit Card", AccountType::Liability, AccountRole::CreditCard, None),
         (small_biz_accounts::OWNERS_DRAW, "Owner's Draw", AccountType::Equity, AccountRole::Equity, None),
         (small_biz_accounts::SERVICE_REVENUE, "Service Revenue", AccountType::Revenue, AccountRole::Revenue, Some("Schedule C Line 1")),
+        (small_biz_accounts::TIPS_REVENUE, "Tips Revenue", AccountType::Revenue, AccountRole::Revenue, Some("Schedule C Line 1")),
         (small_biz_accounts::PROCESSOR_FEES, "Payment Processing Fees", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 10")),
         (small_biz_accounts::BANK_FEES, "Bank Service Fees", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 27a")),
         (small_biz_accounts::RENT_EXPENSE, "Rent & Facilities", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 20b")),
@@ -217,6 +286,9 @@ pub fn default_books_accounts() -> BTreeMap<AccountCode, BooksAccount> {
         (small_biz_accounts::UTILITIES_INSURANCE, "Utilities & Insurance", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 15/25")),
         (small_biz_accounts::CONTRACTORS_EXPENSE, "Contractors & Professional Services", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 11/17")),
         (small_biz_accounts::MEALS_TRAVEL, "Meals & Travel", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 24")),
+        (small_biz_accounts::FUEL_OIL_EXPENSE, "Fuel & Oil", AccountType::Expense, AccountRole::Expense, Some("Schedule F Line 19")),
+        (small_biz_accounts::DEPRECIATION_EXPENSE, "Depreciation Expense", AccountType::Expense, AccountRole::Expense, Some("Form 4562 / Line 13")),
+        (small_biz_accounts::INTEREST_EXPENSE, "Interest Expense", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 16 / Schedule F Line 21")),
     ];
 
     for &(code, name, acct_type, role, hint) in extras {
@@ -230,6 +302,7 @@ pub fn default_books_accounts() -> BTreeMap<AccountCode, BooksAccount> {
                 role,
                 active: true,
                 is_system: false,
+                parent_code: None,
                 tax_line_hint: hint.map(ToOwned::to_owned),
                 balance: Decimal::ZERO,
             },
@@ -241,19 +314,25 @@ pub fn default_books_accounts() -> BTreeMap<AccountCode, BooksAccount> {
 fn infer_standard_role(code: &str, account_type: AccountType) -> AccountRole {
     match code {
         accounts::CASH => AccountRole::Bank,
+        accounts::PROCESSOR_CLEARING => AccountRole::ProcessorClearing,
+        accounts::CREDIT_CARD => AccountRole::CreditCard,
         accounts::ACCOUNTS_RECEIVABLE | accounts::INTERCOMPANY_RECEIVABLE => AccountRole::Receivable,
         accounts::INVENTORY_RAW
         | accounts::INVENTORY_WIP
+        | accounts::INVENTORY_AT_SUBCONTRACTOR
         | accounts::INVENTORY_FG
         | accounts::INVENTORY_Q_STOCK
         | accounts::INVENTORY_QUARANTINE
         | accounts::INTERCOMPANY_IN_TRANSIT => AccountRole::Inventory,
         accounts::ACCOUNTS_PAYABLE | accounts::INTERCOMPANY_PAYABLE => AccountRole::Payable,
         accounts::GR_IR_CLEARING => AccountRole::ReceiptClearing,
-        accounts::TAX_PAYABLE | accounts::WITHHOLDING_TAX_PAYABLE => AccountRole::TaxPayable,
-        accounts::COGS | accounts::INTERCOMPANY_COGS | accounts::INTERCOMPANY_SELLER_COGS => {
-            AccountRole::Cogs
-        }
+        accounts::TAX_PAYABLE
+        | accounts::WITHHOLDING_TAX_PAYABLE
+        | accounts::EMPLOYER_PAYROLL_TAX_PAYABLE => AccountRole::TaxPayable,
+        accounts::COGS
+        | accounts::SUBCONTRACT_COGS
+        | accounts::INTERCOMPANY_COGS
+        | accounts::INTERCOMPANY_SELLER_COGS => AccountRole::Cogs,
         _ => match account_type {
             AccountType::Equity => AccountRole::Equity,
             AccountType::Revenue => AccountRole::Revenue,
@@ -285,6 +364,7 @@ pub fn load_accounts_catalog(ws: &BooksWorkspace) -> ErpResult<BTreeMap<AccountC
                         role: p.role,
                         active: true,
                         is_system: false,
+                        parent_code: p.parent_code,
                         tax_line_hint: p.tax_line_hint,
                         balance: Decimal::ZERO,
                     },
@@ -343,8 +423,12 @@ pub fn list_accounts(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Vec<Boo
     Ok(catalog.into_values().collect())
 }
 
-/// Adds a custom account/category persisted in `server.sqlite`.
-pub fn create_account(ws: &BooksWorkspace, req: CreateAccountRequest) -> ErpResult<BooksAccount> {
+/// Adds a custom account/category (with optional `parent_code` hierarchy) persisted in `server.sqlite`.
+pub fn create_account(
+    ws: &BooksWorkspace,
+    req: impl Into<CreateAccountV2Request>,
+) -> ErpResult<BooksAccount> {
+    let req = req.into();
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.accounts.create")?;
@@ -357,16 +441,54 @@ pub fn create_account(ws: &BooksWorkspace, req: CreateAccountRequest) -> ErpResu
     }
     let catalog = load_accounts_catalog(ws)?;
     let code = AccountCode::from(code_str);
-    if catalog.contains_key(&code) {
-        return Err(ErpError::Validation(format!(
-            "account '{code_str}' already exists"
-        )));
+    if let Some(existing) = catalog.get(&code) {
+        let created_events = ws.store().query(&EventFilter {
+            company: Some(ws.company().clone()),
+            aggregate_type: Some("books_account".to_string()),
+            aggregate_id: Some(code_str.to_string()),
+            event_type: Some("books.account_created".to_string()),
+            ..Default::default()
+        })?;
+        let engine = build_finance_engine(ws)?;
+        let entries = engine.load_journal_entries(ws.store(), ws.company())?;
+        let has_postings = entries
+            .iter()
+            .any(|e| e.lines.iter().any(|l| l.account == code));
+        let can_customize_unused_template = !existing.is_system
+            && created_events.is_empty()
+            && !has_postings
+            && existing.account_type == req.account_type;
+        if !can_customize_unused_template {
+            return Err(ErpError::Validation(format!(
+                "account '{code_str}' already exists"
+            )));
+        }
     }
+
+    let parent_code = match req.parent_code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p_str) => {
+            if p_str == code_str {
+                return Err(ErpError::Validation(format!(
+                    "account '{code_str}' cannot be its own parent_code"
+                )));
+            }
+            let p_code = AccountCode::from(p_str);
+            if !catalog.contains_key(&p_code) {
+                return Err(ErpError::NotFound(format!(
+                    "parent account '{p_str}' not found"
+                )));
+            }
+            Some(p_code)
+        }
+        None => None,
+    };
+
     let payload = AccountCreatedEvent {
         code: code.clone(),
         name: name_str.to_string(),
         account_type: req.account_type,
         role: req.role,
+        parent_code: parent_code.clone(),
         tax_line_hint: req.tax_line_hint.clone(),
     };
     let ev = EventEnvelope::new(
@@ -387,6 +509,7 @@ pub fn create_account(ws: &BooksWorkspace, req: CreateAccountRequest) -> ErpResu
         role: req.role,
         active: true,
         is_system: false,
+        parent_code,
         tax_line_hint: req.tax_line_hint,
         balance: Decimal::ZERO,
     })
@@ -426,8 +549,9 @@ pub fn rename_account(ws: &BooksWorkspace, req: RenameAccountRequest) -> ErpResu
     Ok(acct.clone())
 }
 
-/// Activates or deactivates a non-system account. Deactivated accounts remain valid for historical
-/// replays and reports, while new manual postings check `require_active_account`.
+/// Activates or deactivates any account. Any zero-balance unused account (including industrial/SAP
+/// control accounts) may be deactivated so small businesses are never locked into unused enterprise
+/// accounts; accounts carrying an active Balance Sheet balance must be cleared to `0.00` first.
 pub fn set_account_active(
     ws: &BooksWorkspace,
     req: DeactivateAccountRequest,
@@ -441,11 +565,18 @@ pub fn set_account_active(
     let acct = catalog
         .get_mut(&code)
         .ok_or_else(|| ErpError::NotFound(format!("account '{code_str}' not found")))?;
-    if acct.is_system && !req.active {
-        return Err(ErpError::Validation(format!(
-            "cannot deactivate core system account '{code_str}' ({})",
-            acct.name
-        )));
+    if !req.active {
+        let engine = build_finance_engine(ws)?;
+        let tb = engine.trial_balance(ws.store(), ws.company(), NaiveDate::MAX)?;
+        let bal = tb.account_debit_minus_credit(code_str);
+        let is_balance_sheet = !matches!(acct.account_type, AccountType::Revenue | AccountType::Expense);
+        if !bal.is_zero() && (acct.is_system || is_balance_sheet) {
+            return Err(ErpError::Validation(format!(
+                "cannot deactivate account '{code_str}' ({}) while it carries a non-zero balance ({})",
+                acct.name,
+                fmt_money_2(bal.abs())
+            )));
+        }
     }
     let payload = AccountDeactivatedEvent {
         code: code.clone(),
@@ -564,7 +695,24 @@ pub fn record_opening_balances(
         posted_by: actor.id.clone(),
     };
     let engine = build_finance_engine(ws)?;
-    engine.post_journal(ws.store(), &actor, entry)
+    let (posted, je_ev) = engine.prepare_journal(ws.store(), &actor, entry)?;
+    let opening_meta = EventEnvelope::new(
+        ws.company().clone(),
+        None,
+        &actor.id,
+        BOOKS_WRITER_ID,
+        "books_opening",
+        entry_id,
+        "books.opening_recorded",
+        serde_json::json!({
+            "entry_id": entry_id,
+            "journal_entry_id": posted.entry.id,
+            "date": req.date,
+        }),
+    )
+    .with_occurred_at(date_to_utc(req.date));
+    ws.store().append(&[je_ev, opening_meta])?;
+    Ok(posted)
 }
 
 /// Records an internal bank transfer or credit-card payment from bank (`Dr to_account / Cr from_account`).

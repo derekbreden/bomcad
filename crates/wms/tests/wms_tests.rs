@@ -3136,3 +3136,141 @@ fn rt4_p3_p1_04_cycle_count_rejects_below_reserved_qty_while_pick_tasks_open() {
     assert!(proj.verify_conservation().is_conserved);
 }
 
+#[test]
+fn subcontractor_stock_excluded_from_bin_putaway_and_on_premise_reconciliation() {
+    let store = InMemoryEventStore::new();
+    let company = CompanyCode::from("US01");
+    let plant = PlantId::from("US-01");
+    let admin = Actor::system_admin("wms-subcon");
+    let session = ScanSession::new(
+        "wms-subcon-test",
+        company.clone(),
+        plant.clone(),
+        admin.clone(),
+    );
+
+    let bin = BinLocation::new(
+        "A01-01",
+        plant.clone(),
+        "MAIN",
+        WarehouseZone::ForwardPick,
+        "A01",
+        1,
+        1,
+        dec("500"),
+        dec("5"),
+    );
+    session.register_bin(&store, bin.clone()).unwrap();
+
+    // Putaway into StockBucket::AtSubcontractor MUST be rejected by both putaway planner & scanner!
+    let sub_bucket = StockBucket::AtSubcontractor {
+        vendor_id: "V-MILW-ANOD".to_string(),
+    };
+    let req = PutawayRequest {
+        plant: plant.clone(),
+        storage_location: Some(StorageLocation::from("MAIN")),
+        part_id: PartId::from("HSG-ANOD"),
+        bucket: sub_bucket.clone(),
+        lot_id: None,
+        expiry_date: None,
+        qty: dec("10"),
+        unit: Unit::Ea,
+        weight_kg: dec("5"),
+        volume_m3: dec("0.1"),
+        abc_class: AbcClass::A,
+        is_hazmat: false,
+        requires_cold_or_dry_box: false,
+        preferred_zone: None,
+    };
+    assert!(matches!(
+        suggest_putaway_bin(&[bin.clone()], &[], &req, &PutawayPolicy::default()),
+        Err(WmsError::Validation(_))
+    ));
+    assert!(matches!(
+        session.confirm_putaway_detailed(
+            &store,
+            PutawayConfirmationInput {
+                bin_barcode: bin.barcode.clone(),
+                part_id: PartId::from("HSG-ANOD"),
+                bucket: sub_bucket,
+                lot_id: None,
+                unit: Unit::Ea,
+                qty: dec("10"),
+                weight_kg: dec("5"),
+                volume_m3: dec("0.1"),
+                received_at: None,
+                expiry_date: None,
+                is_hazmat: false,
+            },
+        ),
+        Err(WmsError::Validation(_))
+    ));
+
+    // Receive 10 pcs in ledger + WMS, then send 4 pcs off-premise to subcontractor via 541:
+    // WMS (6 on-premise) vs Ledger (6 on-premise + 4 AtSubcontractor) MUST reconcile cleanly!
+    let policy = LedgerPolicy::new(Currency::USD);
+    let post_date = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            company.clone(),
+            plant.clone(),
+            "MAIN",
+            "HSG-ANOD",
+            Qty::each(10),
+            dec("40.00"),
+            post_date,
+            "PO-HSG-10",
+        ),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::transfer_to_subcontractor(
+            company.clone(),
+            plant.clone(),
+            "MAIN",
+            "HSG-ANOD",
+            "V-MILW-ANOD",
+            Qty::each(4),
+            post_date,
+            "SUB-541-4",
+        ),
+    )
+    .unwrap();
+
+    // WMS holds the 6 on-premise unrestricted units in bin A01-01
+    session
+        .confirm_putaway_detailed(
+            &store,
+            PutawayConfirmationInput {
+                bin_barcode: bin.barcode,
+                part_id: PartId::from("HSG-ANOD"),
+                bucket: StockBucket::Unrestricted,
+                lot_id: None,
+                unit: Unit::Ea,
+                qty: dec("6"),
+                weight_kg: dec("3"),
+                volume_m3: dec("0.06"),
+                received_at: None,
+                expiry_date: None,
+                is_hazmat: false,
+            },
+        )
+        .unwrap();
+
+    let proj = WmsProjection::replay_for_company(&store, &company, &plant).unwrap();
+    let ledger = StockLedger::project(&store, &company).unwrap();
+    assert!(ledger.reconcile().is_reconciled);
+    let recon = proj.reconcile_with_ledger(&ledger);
+    assert!(
+        recon.is_reconciled,
+        "off-premise AtSubcontractor stock must not cause on-premise WMS discrepancy: {recon:?}"
+    );
+}
+
+

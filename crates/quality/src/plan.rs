@@ -60,6 +60,51 @@ pub enum DigitalCheckKind {
     Print,
 }
 
+/// CNC & aerospace characteristic category distinguishing linear/diameter tolerances,
+/// GD&T geometric controls, surface finish, and attribute Go/No-Go / visual checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CharacteristicKind {
+    #[default]
+    LinearDimension,
+    Diameter,
+    TruePositionGdt,
+    FlatnessGdt,
+    PerpendicularityGdt,
+    RunoutGdt,
+    SurfaceFinishRa,
+    ThreadPlugGoNoGo,
+    VisualFinish,
+}
+
+impl CharacteristicKind {
+    /// True for attribute Pass/Fail checks (thread Go/No-Go plug/ring gauges, visual finish).
+    pub fn is_attribute(self) -> bool {
+        matches!(self, Self::ThreadPlugGoNoGo | Self::VisualFinish)
+    }
+
+    /// True for GD&T geometric tolerance callouts.
+    pub fn is_gdt(self) -> bool {
+        matches!(
+            self,
+            Self::TruePositionGdt
+                | Self::FlatnessGdt
+                | Self::PerpendicularityGdt
+                | Self::RunoutGdt
+        )
+    }
+}
+
+/// Attribute Pass/Fail inspection verdict for Go/No-Go thread gauges, visual finish, and
+/// other non-numerical shop-floor checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassFailVerdict {
+    pub passed: bool,
+    pub gauge_used: String,
+    #[serde(default)]
+    pub note: String,
+}
+
 /// Measurable inspection characteristic with nominal target and bilateral tolerances.
 ///
 /// Limits are computed as:
@@ -73,6 +118,8 @@ pub enum DigitalCheckKind {
 pub struct Characteristic {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub kind: CharacteristicKind,
     #[serde(with = "rust_decimal::serde::str")]
     pub nominal: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
@@ -84,6 +131,12 @@ pub struct Characteristic {
     pub critical: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measurement_method: Option<String>,
+    /// Optional GD&T datum reference frame (e.g., `["A", "B", "C"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub datum_refs: Vec<String>,
+    /// Optional blueprint zone / balloon location for AS9102 Form 3 traceability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_zone: Option<String>,
 }
 
 /// Result of evaluating one physical measurement against a [`Characteristic`].
@@ -111,13 +164,77 @@ impl Characteristic {
         Self {
             id: id.into(),
             name: name.into(),
+            kind: CharacteristicKind::LinearDimension,
             nominal,
             lower_tol,
             upper_tol,
             unit,
             critical: false,
             measurement_method: None,
+            datum_refs: Vec::new(),
+            drawing_zone: None,
         }
+    }
+
+    /// Creates a [`CharacteristicKind::Diameter`] characteristic with bilateral limits.
+    pub fn diameter(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        nominal: Decimal,
+        lower_tol: Decimal,
+        upper_tol: Decimal,
+        unit: Unit,
+    ) -> Self {
+        Self::bilateral(id, name, nominal, lower_tol, upper_tol, unit)
+            .with_kind(CharacteristicKind::Diameter)
+    }
+
+    /// Creates a zero-based GD&T geometric tolerance characteristic (`[0, max_tolerance]`) with
+    /// optional datum references (e.g., `["A", "B", "C"]`).
+    pub fn gdt(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        kind: CharacteristicKind,
+        max_tolerance: Decimal,
+        unit: Unit,
+        datum_refs: Vec<String>,
+    ) -> Self {
+        Self::bilateral(id, name, Decimal::ZERO, Decimal::ZERO, max_tolerance, unit)
+            .with_kind(kind)
+            .with_datums(datum_refs)
+    }
+
+    /// Creates a Surface Finish Ra maximum ceiling (`[0, max_ra]`).
+    pub fn surface_finish_ra(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        max_ra: Decimal,
+        unit: Unit,
+    ) -> Self {
+        Self::bilateral(id, name, Decimal::ZERO, Decimal::ZERO, max_ra, unit)
+            .with_kind(CharacteristicKind::SurfaceFinishRa)
+    }
+
+    /// Creates an attribute Go/No-Go thread plug/ring gauge check.
+    pub fn thread_plug_go_nogo(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        thread_spec: impl Into<String>,
+    ) -> Self {
+        Self::bilateral(id, name, Decimal::ONE, Decimal::ZERO, Decimal::ZERO, Unit::Ea)
+            .with_kind(CharacteristicKind::ThreadPlugGoNoGo)
+            .with_method(thread_spec)
+    }
+
+    /// Creates an attribute Visual / Finish pass/fail inspection check (e.g., anodize uniformity).
+    pub fn visual_finish(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        finish_spec: impl Into<String>,
+    ) -> Self {
+        Self::bilateral(id, name, Decimal::ONE, Decimal::ZERO, Decimal::ZERO, Unit::Ea)
+            .with_kind(CharacteristicKind::VisualFinish)
+            .with_method(finish_spec)
     }
 
     pub fn symmetric(
@@ -158,6 +275,21 @@ impl Characteristic {
 
     pub fn with_method(mut self, method: impl Into<String>) -> Self {
         self.measurement_method = Some(method.into());
+        self
+    }
+
+    pub fn with_kind(mut self, kind: CharacteristicKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn with_datums(mut self, datums: Vec<String>) -> Self {
+        self.datum_refs = datums;
+        self
+    }
+
+    pub fn with_drawing_zone(mut self, zone: impl Into<String>) -> Self {
+        self.drawing_zone = Some(zone.into());
         self
     }
 
@@ -225,6 +357,73 @@ impl Characteristic {
             deviation,
             passed,
         })
+    }
+
+    /// Evaluates an attribute [`PassFailVerdict`] (Go/No-Go thread plug, visual finish, etc.).
+    pub fn evaluate_pass_fail(&self, verdict: &PassFailVerdict) -> ErpResult<CharacteristicEval> {
+        if verdict.gauge_used.trim().is_empty() {
+            return Err(ErpError::Validation(format!(
+                "characteristic '{}': attribute PassFailVerdict requires non-empty gauge_used",
+                self.id
+            )));
+        }
+        let val = if verdict.passed {
+            Decimal::ONE
+        } else {
+            Decimal::ZERO
+        };
+        Ok(CharacteristicEval {
+            measured_in_plan_unit: Qty::new(val, Unit::Ea),
+            min_limit: Decimal::ONE,
+            max_limit: Decimal::ONE,
+            deviation: val - Decimal::ONE,
+            passed: verdict.passed,
+        })
+    }
+
+    /// Formats a human-readable engineering blueprint specification for AS9102 Form 3 reporting.
+    pub fn format_requirement_spec(&self) -> String {
+        let datums = if self.datum_refs.is_empty() {
+            String::new()
+        } else {
+            format!(" |{}|", self.datum_refs.join("|"))
+        };
+        match self.kind {
+            CharacteristicKind::LinearDimension => format!(
+                "{} +{}/{} {}",
+                self.nominal, self.upper_tol, self.lower_tol, self.unit
+            ),
+            CharacteristicKind::Diameter => format!(
+                "DIA {} +{}/{} {}",
+                self.nominal, self.upper_tol, self.lower_tol, self.unit
+            ),
+            CharacteristicKind::TruePositionGdt => {
+                format!("TP DIA {} {}{}", self.upper_tol, self.unit, datums)
+            }
+            CharacteristicKind::FlatnessGdt => {
+                format!("FLATNESS {} {}", self.upper_tol, self.unit)
+            }
+            CharacteristicKind::PerpendicularityGdt => {
+                format!("PERP {} {}{}", self.upper_tol, self.unit, datums)
+            }
+            CharacteristicKind::RunoutGdt => {
+                format!("RUNOUT {} {}{}", self.upper_tol, self.unit, datums)
+            }
+            CharacteristicKind::SurfaceFinishRa => {
+                format!("Ra <= {} {}", self.upper_tol, self.unit)
+            }
+            CharacteristicKind::ThreadPlugGoNoGo => {
+                let spec = self
+                    .measurement_method
+                    .as_deref()
+                    .unwrap_or("Thread Plug GO/NO-GO");
+                format!("{spec} (PASS/FAIL)")
+            }
+            CharacteristicKind::VisualFinish => {
+                let spec = self.measurement_method.as_deref().unwrap_or("Visual Finish");
+                format!("{spec} (PASS/FAIL)")
+            }
+        }
     }
 }
 

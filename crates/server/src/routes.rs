@@ -1060,6 +1060,7 @@ async fn api_ledger_stock(
                 StockBucket::Quarantine => quarantine_qty += pos.on_hand,
                 StockBucket::InTransit => in_transit_qty += pos.on_hand,
                 StockBucket::Blocked => blocked_qty += pos.on_hand,
+                StockBucket::AtSubcontractor { .. } => {}
             }
         }
 
@@ -1095,6 +1096,7 @@ async fn api_ledger_stock(
                     quarantine: Decimal::ZERO,
                     in_transit: Decimal::ZERO,
                     blocked: Decimal::ZERO,
+                    at_subcontractor: Decimal::ZERO,
                     total_on_hand: Decimal::ZERO,
                     fifo_layer_value: Decimal::ZERO,
                     total_value: Decimal::ZERO,
@@ -1125,6 +1127,7 @@ async fn api_ledger_stock(
                         StockBucket::Quarantine => summary.quarantine += pos.on_hand,
                         StockBucket::InTransit => summary.in_transit += pos.on_hand,
                         StockBucket::Blocked => summary.blocked += pos.on_hand,
+                        StockBucket::AtSubcontractor { .. } => summary.at_subcontractor += pos.on_hand,
                     }
                 }
                 summaries.push(summary);
@@ -1134,6 +1137,7 @@ async fn api_ledger_stock(
             for code in [
                 accounts::INVENTORY_RAW,
                 accounts::INVENTORY_WIP,
+                accounts::INVENTORY_AT_SUBCONTRACTOR,
                 accounts::INVENTORY_FG,
                 accounts::INVENTORY_Q_STOCK,
                 accounts::INVENTORY_QUARANTINE,
@@ -1187,6 +1191,7 @@ async fn api_ledger_stock(
                 subledger_by_account: subledger_by_account.clone(),
                 gl_raw_1300: acct_val(accounts::INVENTORY_RAW),
                 gl_wip_1310: acct_val(accounts::INVENTORY_WIP),
+                gl_at_subcontractor_1315: acct_val(accounts::INVENTORY_AT_SUBCONTRACTOR),
                 gl_fg_1320: acct_val(accounts::INVENTORY_FG),
                 gl_q_stock_1330: acct_val(accounts::INVENTORY_Q_STOCK),
                 gl_quarantine_1340: acct_val(accounts::INVENTORY_QUARANTINE),

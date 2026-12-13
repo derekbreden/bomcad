@@ -395,8 +395,10 @@ impl LedgerService {
         {
             Authorizer::check(actor, Permission::PostStock, &movement.company, Some(dp))?;
         }
-        if movement.movement_type == MovementType::StoReceive
-            && let Some(src_plant) = &movement.source_plant
+        if matches!(
+            movement.movement_type,
+            MovementType::StoReceive | MovementType::ReceiveFromSubcontractor
+        ) && let Some(src_plant) = &movement.source_plant
         {
             Authorizer::check(
                 actor,
@@ -427,8 +429,19 @@ impl LedgerService {
         {
             return Err(ErpError::Validation("unit_cost cannot be negative".into()));
         }
+        if let Some(fee) = movement.service_fee_total
+            && fee < Decimal::ZERO
+        {
+            return Err(ErpError::Validation(
+                "service_fee_total cannot be negative".into(),
+            ));
+        }
 
-        let base_qty = part_cfg.to_base_qty(movement.qty)?;
+        let base_qty = if movement.movement_type == MovementType::LandedCostCapitalization {
+            Qty::new(Decimal::ZERO, part_cfg.base_unit)
+        } else {
+            part_cfg.to_base_qty(movement.qty)?
+        };
         match movement.movement_type {
             MovementType::CycleCountAdjustment => {
                 if base_qty.value.is_zero() {
@@ -437,6 +450,7 @@ impl LedgerService {
                     ));
                 }
             }
+            MovementType::LandedCostCapitalization => {}
             _ => {
                 if base_qty.value <= Decimal::ZERO {
                     return Err(ErpError::Validation(format!(
@@ -446,7 +460,10 @@ impl LedgerService {
                 }
             }
         }
-        if movement.serial_no.is_some() && base_qty.value.abs() != Decimal::ONE {
+        if movement.movement_type != MovementType::LandedCostCapitalization
+            && movement.serial_no.is_some()
+            && base_qty.value.abs() != Decimal::ONE
+        {
             return Err(ErpError::Validation(format!(
                 "serialized movement must have base quantity of 1, got {}",
                 base_qty
@@ -627,6 +644,41 @@ impl LedgerService {
                 &movement,
                 base_qty,
                 func_ccy,
+            )?,
+            MovementType::TransferToSubcontractor => Self::build_transfer_to_subcontractor(
+                ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                func_ccy,
+                occurred_at,
+                stock_event_id,
+                journal_event_id,
+                actor,
+            )?,
+            MovementType::ReceiveFromSubcontractor => Self::build_receive_from_subcontractor(
+                ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                tx_ccy,
+                func_ccy,
+                fx_rate,
+                occurred_at,
+                stock_event_id,
+                journal_event_id,
+                actor,
+            )?,
+            MovementType::LandedCostCapitalization => Self::build_landed_cost_capitalization(
+                ledger,
+                &part_cfg,
+                &movement,
+                tx_ccy,
+                func_ccy,
+                fx_rate,
+                stock_event_id,
+                journal_event_id,
+                actor,
             )?,
             MovementType::StandardCostRevaluation | MovementType::Reversal => {
                 unreachable!("handled above")
@@ -1019,6 +1071,7 @@ impl LedgerService {
                 var_acct.as_str(),
                 accounts::INVENTORY_RAW
                     | accounts::INVENTORY_WIP
+                    | accounts::INVENTORY_AT_SUBCONTRACTOR
                     | accounts::INVENTORY_FG
                     | accounts::INVENTORY_Q_STOCK
                     | accounts::INVENTORY_QUARANTINE
@@ -1632,10 +1685,14 @@ impl LedgerService {
         journal_event_id: Option<EventId>,
         actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
-        if matches!(m.bucket, StockBucket::InTransit) {
-            return Err(ErpError::Validation(
-                "GoodsReceiptPo cannot receive directly into InTransit bucket".into(),
-            ));
+        if matches!(
+            m.bucket,
+            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+        ) {
+            return Err(ErpError::Validation(format!(
+                "GoodsReceiptPo cannot receive directly into {:?} bucket",
+                m.bucket
+            )));
         }
         validate_q_stock_wbs(&m.bucket, m.wbs_id.as_ref())?;
         let unit_cost = m.unit_cost.ok_or_else(|| {
@@ -1953,10 +2010,14 @@ impl LedgerService {
         journal_event_id: Option<EventId>,
         actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
-        if matches!(m.bucket, StockBucket::InTransit) {
-            return Err(ErpError::Validation(
-                "GoodsReceiptFromOrder cannot receive directly into InTransit bucket".into(),
-            ));
+        if matches!(
+            m.bucket,
+            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+        ) {
+            return Err(ErpError::Validation(format!(
+                "GoodsReceiptFromOrder cannot receive directly into {:?} bucket",
+                m.bucket
+            )));
         }
         validate_q_stock_wbs(&m.bucket, m.wbs_id.as_ref())?;
 
@@ -2112,10 +2173,15 @@ impl LedgerService {
             ));
         }
         let dest_bucket = m.dest_bucket.clone().unwrap_or_else(|| m.bucket.clone());
-        if matches!(m.bucket, StockBucket::InTransit) || matches!(dest_bucket, StockBucket::InTransit)
-        {
+        if matches!(
+            m.bucket,
+            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+        ) || matches!(
+            dest_bucket,
+            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+        ) {
             return Err(ErpError::Validation(
-                "StorageTransfer cannot move to/from InTransit; use StoShip/StoReceive".into(),
+                "StorageTransfer cannot move to/from InTransit or AtSubcontractor; use StoShip/StoReceive or TransferToSubcontractor/ReceiveFromSubcontractor".into(),
             ));
         }
 
@@ -2191,9 +2257,12 @@ impl LedgerService {
             )));
         }
         let dest_bucket = m.dest_bucket.clone().unwrap_or_else(|| m.bucket.clone());
-        if matches!(dest_bucket, StockBucket::InTransit) {
+        if matches!(
+            dest_bucket,
+            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+        ) {
             return Err(ErpError::Validation(
-                "PlantTransfer (301) cannot target InTransit; use StoShip (641)".into(),
+                "PlantTransfer (301) cannot target InTransit or AtSubcontractor".into(),
             ));
         }
 
@@ -2317,9 +2386,13 @@ impl LedgerService {
             .clone()
             .unwrap_or_else(|| m.storage_location.clone());
         let dest_bucket = m.dest_bucket.clone().unwrap_or(StockBucket::Unrestricted);
-        if matches!(dest_bucket, StockBucket::InTransit) {
+        if matches!(
+            dest_bucket,
+            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+        ) {
             return Err(ErpError::Validation(
-                "StoReceive (101-STO) destination bucket cannot be InTransit".into(),
+                "StoReceive (101-STO) destination bucket cannot be InTransit or AtSubcontractor"
+                    .into(),
             ));
         }
 
@@ -2475,9 +2548,12 @@ impl LedgerService {
         );
 
         let dest_bucket = m.dest_bucket.clone().unwrap_or(StockBucket::Unrestricted);
-        if matches!(dest_bucket, StockBucket::InTransit) {
+        if matches!(
+            dest_bucket,
+            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+        ) {
             return Err(ErpError::Validation(
-                "StoReceive destination bucket cannot be InTransit".into(),
+                "StoReceive destination bucket cannot be InTransit or AtSubcontractor".into(),
             ));
         }
         validate_q_stock_wbs(&dest_bucket, m.wbs_id.as_ref())?;
@@ -3093,10 +3169,14 @@ impl LedgerService {
         journal_event_id: Option<EventId>,
         actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
-        if matches!(m.bucket, StockBucket::InTransit) {
-            return Err(ErpError::Validation(
-                "cannot post cycle-count adjustment directly to InTransit bucket".into(),
-            ));
+        if matches!(
+            m.bucket,
+            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+        ) {
+            return Err(ErpError::Validation(format!(
+                "cannot post cycle-count adjustment directly to {:?} bucket",
+                m.bucket
+            )));
         }
         validate_q_stock_wbs(&m.bucket, m.wbs_id.as_ref())?;
 
@@ -3358,7 +3438,10 @@ impl LedgerService {
         journal_event_id: Option<EventId>,
         actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
-        if matches!(m.bucket, StockBucket::Quarantine | StockBucket::InTransit) {
+        if matches!(
+            m.bucket,
+            StockBucket::Quarantine | StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+        ) {
             return Err(ErpError::Validation(format!(
                 "MoveToQuarantine (322) invalid source bucket {:?}",
                 m.bucket
@@ -3423,7 +3506,10 @@ impl LedgerService {
             )));
         }
         let dest_bucket = m.dest_bucket.clone().unwrap_or(StockBucket::Unrestricted);
-        if matches!(dest_bucket, StockBucket::Quarantine | StockBucket::InTransit) {
+        if matches!(
+            dest_bucket,
+            StockBucket::Quarantine | StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+        ) {
             return Err(ErpError::Validation(format!(
                 "ReleaseFromQuarantine (321) invalid destination bucket {:?}",
                 dest_bucket
@@ -3644,7 +3730,10 @@ impl LedgerService {
             .filter(|p| p.on_hand > Decimal::ZERO)
             .map(|p| p.inventory_class)
             .unwrap_or_else(|| {
-                if matches!(dest_key.bucket, StockBucket::InTransit) {
+                if matches!(
+                    dest_key.bucket,
+                    StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+                ) {
                     dep.inventory_class
                 } else {
                     part_cfg.inventory_class
@@ -3798,11 +3887,765 @@ impl LedgerService {
 
         Ok((payload, Some(je), None))
     }
+
+    /// SAP `541`: Transfers components/WIP from plant inventory (`1300`/`1310`/`1320`/`1330`)
+    /// to `StockBucket::AtSubcontractor { vendor_id }` (`1315`), preserving exact FIFO layer cost.
+    #[allow(clippy::too_many_arguments)]
+    fn build_transfer_to_subcontractor(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        func_ccy: Currency,
+        occurred_at: DateTime<Utc>,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        if !m.bucket.can_issue_or_deliver() {
+            return Err(ErpError::Validation(format!(
+                "TransferToSubcontractor (541) cannot issue from {:?} bucket",
+                m.bucket
+            )));
+        }
+        validate_q_stock_wbs(&m.bucket, m.wbs_id.as_ref())?;
+
+        let dest_bucket = m.dest_bucket.clone().ok_or_else(|| {
+            ErpError::Validation(
+                "TransferToSubcontractor (541) requires dest_bucket = StockBucket::AtSubcontractor { vendor_id }"
+                    .into(),
+            )
+        })?;
+        match &dest_bucket {
+            StockBucket::AtSubcontractor { vendor_id } if !vendor_id.trim().is_empty() => {}
+            StockBucket::AtSubcontractor { .. } => {
+                return Err(ErpError::Validation(
+                    "TransferToSubcontractor (541) requires a non-empty vendor_id".into(),
+                ));
+            }
+            other => {
+                return Err(ErpError::Validation(format!(
+                    "TransferToSubcontractor (541) requires StockBucket::AtSubcontractor dest_bucket, got {other:?}"
+                )));
+            }
+        }
+
+        let dest_plant = m.dest_plant.clone().unwrap_or_else(|| m.plant.clone());
+        let dest_loc = m
+            .dest_storage_location
+            .clone()
+            .unwrap_or_else(|| m.storage_location.clone());
+
+        let source_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            m.bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        let dest_key = StockKey::new(
+            m.company.clone(),
+            dest_plant,
+            dest_loc,
+            m.part_id.clone(),
+            dest_bucket,
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+
+        Self::build_value_preserving_transfer(
+            ledger,
+            part_cfg,
+            m,
+            MovementType::TransferToSubcontractor,
+            "541",
+            source_key,
+            dest_key,
+            base_qty,
+            func_ccy,
+            occurred_at,
+            stock_event_id,
+            journal_event_id,
+            actor,
+        )
+    }
+
+    /// SAP `543` / `101-SUB`: Receives processed stock back from `StockBucket::AtSubcontractor`
+    /// (`1315`) into WIP (`1310`) or FG (`1320`) (or Raw `1300` / Q-Stock `1330`) while atomically
+    /// capitalizing the outside-processing vendor service fee (`Dr 1310/1320 / Cr 2110 GR/IR`)
+    /// directly into the received FIFO/MovingAverage cost layers so subledger == GL with `0.00` variance.
+    #[allow(clippy::too_many_arguments)]
+    fn build_receive_from_subcontractor(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        tx_ccy: Currency,
+        func_ccy: Currency,
+        fx_rate: Decimal,
+        occurred_at: DateTime<Utc>,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        let vendor_id = match &m.bucket {
+            StockBucket::AtSubcontractor { vendor_id } if !vendor_id.trim().is_empty() => {
+                vendor_id.clone()
+            }
+            StockBucket::AtSubcontractor { .. } => {
+                return Err(ErpError::Validation(
+                    "ReceiveFromSubcontractor (101-SUB) requires non-empty subcontractor vendor_id"
+                        .into(),
+                ));
+            }
+            other => {
+                return Err(ErpError::Validation(format!(
+                    "ReceiveFromSubcontractor (101-SUB) requires StockBucket::AtSubcontractor source bucket, got {other:?}"
+                )));
+            }
+        };
+
+        let dest_bucket = m.dest_bucket.clone().unwrap_or(StockBucket::Unrestricted);
+        if matches!(
+            dest_bucket,
+            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+        ) {
+            return Err(ErpError::Validation(format!(
+                "ReceiveFromSubcontractor (101-SUB) invalid destination bucket {dest_bucket:?}"
+            )));
+        }
+        validate_q_stock_wbs(&dest_bucket, m.wbs_id.as_ref())?;
+
+        let src_plant = m.source_plant.clone().unwrap_or_else(|| m.plant.clone());
+        let src_loc = m
+            .source_storage_location
+            .clone()
+            .unwrap_or_else(|| m.storage_location.clone());
+        let dest_plant = m.dest_plant.clone().unwrap_or_else(|| m.plant.clone());
+        let dest_loc = m
+            .dest_storage_location
+            .clone()
+            .unwrap_or_else(|| m.storage_location.clone());
+
+        let source_key = StockKey::new(
+            m.company.clone(),
+            src_plant,
+            src_loc,
+            m.part_id.clone(),
+            m.bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        let dest_key = StockKey::new(
+            m.company.clone(),
+            dest_plant,
+            dest_loc,
+            m.part_id.clone(),
+            dest_bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+
+        let dep = deplete_stock(
+            ledger,
+            &source_key,
+            part_cfg,
+            base_qty.value,
+            func_ccy,
+            false,
+            m.qty.unit != part_cfg.base_unit,
+        )?;
+        let eff_qty = dep.depleted_qty;
+
+        let active_method = ledger
+            .position(&source_key)
+            .map(|p| p.valuation_method)
+            .unwrap_or(part_cfg.valuation_method);
+
+        let existing_dest_class = ledger
+            .position(&dest_key)
+            .filter(|p| p.on_hand > Decimal::ZERO)
+            .map(|p| p.inventory_class);
+        let dest_class = match (m.dest_inventory_class, existing_dest_class) {
+            (Some(req_cls), Some(cur_cls))
+                if req_cls != cur_cls
+                    && matches!(
+                        active_method,
+                        ValuationMethod::MovingAverage | ValuationMethod::StandardCost { .. }
+                    ) =>
+            {
+                return Err(ErpError::Validation(format!(
+                    "ReceiveFromSubcontractor dest_inventory_class {:?} conflicts with existing {:?} pooled position at {}/{}; use a separate storage location",
+                    req_cls, cur_cls, dest_key.plant, dest_key.storage_location
+                )));
+            }
+            (Some(req_cls), _) => req_cls,
+            (None, Some(cur_cls)) => cur_cls,
+            (None, None) => part_cfg.inventory_class,
+        };
+
+        // Resolve outside-processing vendor service fee (either explicit total or per-unit cost).
+        let fee_tx = if let Some(total_fee) = m.service_fee_total {
+            round_money(total_fee, tx_ccy.minor_units())
+        } else if let Some(uc) = m.unit_cost {
+            round_money(
+                checked_mul_dec(m.qty.value, uc, "subcontract service fee")?,
+                tx_ccy.minor_units(),
+            )
+        } else {
+            Decimal::ZERO
+        };
+        let fee_func = if tx_ccy == func_ccy {
+            fee_tx
+        } else {
+            round_money(
+                checked_mul_dec(fee_tx, fx_rate, "subcontract service fee FX conversion")?,
+                func_ccy.minor_units(),
+            )
+        };
+
+        let dp = func_ccy.minor_units();
+        let actual_total_func = checked_add_dec(
+            dep.total_value,
+            fee_func,
+            "ReceiveFromSubcontractor total capitalized value",
+        )?;
+
+        let mut layer_deltas = dep.layer_deltas;
+        let (dest_inv_value, variance_func) = match active_method {
+            ValuationMethod::Fifo => {
+                let weights: Vec<Decimal> =
+                    dep.consumed_slices.iter().map(|(_, q, _)| *q).collect();
+                let fee_shares = allocate_proportional_money(fee_func, &weights, dp)?;
+                for (idx, ((src_layer, take_qty, taken_val), slice_fee)) in dep
+                    .consumed_slices
+                    .into_iter()
+                    .zip(fee_shares.into_iter())
+                    .enumerate()
+                {
+                    let new_val = checked_add_dec(
+                        taken_val,
+                        slice_fee,
+                        "FIFO subcontract layer capitalized value",
+                    )?;
+                    let new_uc = if take_qty > Decimal::ZERO {
+                        checked_div_dec(
+                            new_val,
+                            take_qty,
+                            "FIFO subcontract capitalized unit cost",
+                        )?
+                        .round_dp(6)
+                    } else {
+                        src_layer.unit_cost
+                    };
+                    layer_deltas.push(LayerDelta {
+                        stock_key: dest_key.clone(),
+                        layer_id: format!("L-{stock_event_id}-{idx}"),
+                        received_at: src_layer.received_at,
+                        source_event_id: stock_event_id,
+                        unit_cost: new_uc,
+                        qty_delta: take_qty,
+                        value_delta: new_val,
+                        currency: func_ccy,
+                        base_unit: part_cfg.base_unit,
+                        inventory_class: dest_class,
+                        valuation_method: active_method,
+                    });
+                }
+                (actual_total_func, Decimal::ZERO)
+            }
+            ValuationMethod::MovingAverage => {
+                let new_uc = if eff_qty > Decimal::ZERO {
+                    checked_div_dec(
+                        actual_total_func,
+                        eff_qty,
+                        "MovingAverage subcontract capitalized unit cost",
+                    )?
+                    .round_dp(6)
+                } else {
+                    Decimal::ZERO
+                };
+                layer_deltas.push(LayerDelta {
+                    stock_key: dest_key.clone(),
+                    layer_id: format!("MA:{}", dest_key.pool_slug()),
+                    received_at: occurred_at,
+                    source_event_id: stock_event_id,
+                    unit_cost: new_uc,
+                    qty_delta: eff_qty,
+                    value_delta: actual_total_func,
+                    currency: func_ccy,
+                    base_unit: part_cfg.base_unit,
+                    inventory_class: dest_class,
+                    valuation_method: active_method,
+                });
+                (actual_total_func, Decimal::ZERO)
+            }
+            ValuationMethod::StandardCost { standard_unit_cost } => {
+                let std_val = round_money(
+                    checked_mul_dec(
+                        eff_qty,
+                        standard_unit_cost,
+                        "StandardCost subcontract receipt valuation",
+                    )?,
+                    dp,
+                );
+                let var = checked_sub_dec(
+                    actual_total_func,
+                    std_val,
+                    "StandardCost subcontract PPV",
+                )?;
+                layer_deltas.push(LayerDelta {
+                    stock_key: dest_key.clone(),
+                    layer_id: format!("STD:{}", dest_key.pool_slug()),
+                    received_at: occurred_at,
+                    source_event_id: stock_event_id,
+                    unit_cost: standard_unit_cost,
+                    qty_delta: eff_qty,
+                    value_delta: std_val,
+                    currency: func_ccy,
+                    base_unit: part_cfg.base_unit,
+                    inventory_class: dest_class,
+                    valuation_method: active_method,
+                });
+                (std_val, var)
+            }
+        };
+
+        let dest_inv_acct = dest_key.bucket.inventory_account(dest_class);
+        let eff_wbs = effective_wbs(&dest_key.bucket, None, m.wbs_id.as_ref());
+
+        let mut lines = Vec::new();
+        if matches!(active_method, ValuationMethod::StandardCost { .. }) {
+            // Standard-cost receipt: Dr Dest Inv (std_val) / Dr or Cr 5100 PPV / Cr 1315 (material) / Cr 2110 (service fee)
+            lines.push(
+                JournalLine::debit(
+                    dest_inv_acct.clone(),
+                    dest_inv_value,
+                    func_ccy,
+                    format!("Subcontract receipt 101-SUB ({vendor_id}) {}", m.reference),
+                )
+                .with_wbs(eff_wbs.clone())
+                .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+            );
+            if variance_func > Decimal::ZERO {
+                let mut l = JournalLine::debit(
+                    accounts::PURCHASE_PRICE_VARIANCE,
+                    variance_func,
+                    func_ccy,
+                    format!("Subcontract PPV 101-SUB ({vendor_id}) {}", m.reference),
+                )
+                .with_wbs(eff_wbs.clone())
+                .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+                l.cost_center = m.cost_center.clone();
+                lines.push(l);
+            } else if variance_func < Decimal::ZERO {
+                let mut l = JournalLine::credit(
+                    accounts::PURCHASE_PRICE_VARIANCE,
+                    -variance_func,
+                    func_ccy,
+                    format!(
+                        "Subcontract PPV (favorable) 101-SUB ({vendor_id}) {}",
+                        m.reference
+                    ),
+                )
+                .with_wbs(eff_wbs.clone())
+                .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+                l.cost_center = m.cost_center.clone();
+                lines.push(l);
+            }
+            lines.push(
+                JournalLine::credit(
+                    accounts::INVENTORY_AT_SUBCONTRACTOR,
+                    dep.total_value,
+                    func_ccy,
+                    format!("Subcontract consumption 543 ({vendor_id}) {}", m.reference),
+                )
+                .with_wbs(eff_wbs.clone())
+                .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+            );
+            if !fee_func.is_zero() {
+                lines.push(
+                    JournalLine::credit(
+                        accounts::GR_IR_CLEARING,
+                        fee_func,
+                        func_ccy,
+                        format!(
+                            "Outside-processing service accrual ({vendor_id}) {}",
+                            m.reference
+                        ),
+                    )
+                    .with_wbs(eff_wbs.clone())
+                    .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+                );
+            }
+        } else {
+            // Leg 1 (543 material return): Dr Dest Inv (1310/1320/1330) / Cr 1315 AtSubcontractor
+            lines.push(
+                JournalLine::debit(
+                    dest_inv_acct.clone(),
+                    dep.total_value,
+                    func_ccy,
+                    format!(
+                        "Subcontract material return 101-SUB ({vendor_id}) {}",
+                        m.reference
+                    ),
+                )
+                .with_wbs(eff_wbs.clone())
+                .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+            );
+            lines.push(
+                JournalLine::credit(
+                    accounts::INVENTORY_AT_SUBCONTRACTOR,
+                    dep.total_value,
+                    func_ccy,
+                    format!("Clear subcontractor stock 543 ({vendor_id}) {}", m.reference),
+                )
+                .with_wbs(eff_wbs.clone())
+                .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+            );
+            // Leg 2 (service fee capitalization): Dr Dest Inv (1310/1320/1330) / Cr 2110 GR/IR
+            if !fee_func.is_zero() || !fee_tx.is_zero() {
+                let mut dr_fee = JournalLine::debit(
+                    dest_inv_acct,
+                    fee_tx,
+                    tx_ccy,
+                    format!(
+                        "Outside-processing fee capitalization ({vendor_id}) {}",
+                        m.reference
+                    ),
+                )
+                .with_wbs(eff_wbs.clone())
+                .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+                dr_fee.functional_currency = func_ccy;
+                dr_fee.functional_debit = fee_func;
+                dr_fee.functional_credit = Decimal::ZERO;
+
+                let mut cr_grir = JournalLine::credit(
+                    accounts::GR_IR_CLEARING,
+                    fee_tx,
+                    tx_ccy,
+                    format!(
+                        "Outside-processing GR/IR accrual ({vendor_id}) {}",
+                        m.reference
+                    ),
+                )
+                .with_wbs(eff_wbs.clone())
+                .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+                cr_grir.functional_currency = func_ccy;
+                cr_grir.functional_debit = Decimal::ZERO;
+                cr_grir.functional_credit = fee_func;
+
+                lines.push(dr_fee);
+                lines.push(cr_grir);
+            }
+        }
+
+        let je = make_journal_entry(
+            &m.company,
+            m.posting_date,
+            &m.reference,
+            stock_event_id,
+            &actor.id,
+            lines,
+        );
+        let (var_acct, var_amt, var_out) =
+            variance_fields(accounts::PURCHASE_PRICE_VARIANCE, variance_func, func_ccy);
+
+        let payload = StockEventPayload {
+            movement_type: MovementType::ReceiveFromSubcontractor,
+            sap_code: "101-SUB".to_string(),
+            part_id: m.part_id.clone(),
+            posting_date: m.posting_date,
+            reference: m.reference.clone(),
+            base_unit: part_cfg.base_unit,
+            base_qty: eff_qty,
+            tx_qty: m.qty,
+            currency: func_ccy,
+            valuation_method: active_method,
+            inventory_class: dest_class,
+            total_value: dest_inv_value,
+            variance_account: var_acct,
+            variance_amount: var_amt,
+            source_key: Some(source_key),
+            dest_key: Some(dest_key),
+            lot_id: m.lot_id.clone(),
+            serial_no: m.serial_no.clone(),
+            order_id: m.order_id.clone(),
+            wbs_id: eff_wbs,
+            partner_company: m.partner_company.clone(),
+            wip_delta: Decimal::ZERO,
+            layer_deltas,
+            reservation_deltas: vec![],
+            journal_event_id,
+            paired_event_id: None,
+            reason: m.reason.clone(),
+        };
+
+        Ok((payload, Some(je), var_out))
+    }
+
+    /// Capitalizes landed cost charges (freight, customs brokerage, Section 301 tariffs) onto open
+    /// FIFO/MovingAverage inventory layers (`Dr 1300/1330 / Cr 2110 GR/IR`), raising FIFO unit cost
+    /// while preserving exact `0.00` subledger-to-GL reconciliation.
+    #[allow(clippy::too_many_arguments)]
+    fn build_landed_cost_capitalization(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        tx_ccy: Currency,
+        func_ccy: Currency,
+        fx_rate: Decimal,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        if matches!(
+            m.bucket,
+            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+        ) {
+            return Err(ErpError::Validation(format!(
+                "LandedCostCapitalization cannot target {:?} bucket",
+                m.bucket
+            )));
+        }
+        validate_q_stock_wbs(&m.bucket, m.wbs_id.as_ref())?;
+
+        let raw_amount = m.service_fee_total.ok_or_else(|| {
+            ErpError::Validation(
+                "LandedCostCapitalization requires service_fee_total > 0".into(),
+            )
+        })?;
+        let amount_tx = round_money(raw_amount, tx_ccy.minor_units());
+        if amount_tx <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "LandedCostCapitalization amount must be positive, got {amount_tx}"
+            )));
+        }
+        let amount_func = if tx_ccy == func_ccy {
+            amount_tx
+        } else {
+            round_money(
+                checked_mul_dec(amount_tx, fx_rate, "landed cost FX conversion")?,
+                func_ccy.minor_units(),
+            )
+        };
+
+        let key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            m.bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        let pos = ledger.position(&key).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "LandedCostCapitalization: no on-hand stock for part '{}' in {:?} at {}/{}",
+                key.part_id, key.bucket, key.plant, key.storage_location
+            ))
+        })?;
+        if matches!(pos.valuation_method, ValuationMethod::StandardCost { .. }) {
+            return Err(ErpError::Validation(format!(
+                "LandedCostCapitalization cannot capitalize into StandardCost part '{}'; post landed cost variance to PPV",
+                key.part_id
+            )));
+        }
+
+        let target_layers: Vec<&CostLayer> = if let Some(ref tid) = m.target_layer_id {
+            let l = pos
+                .layers
+                .iter()
+                .find(|l| l.layer_id == *tid && l.remaining_qty > Decimal::ZERO)
+                .ok_or_else(|| {
+                    ErpError::NotFound(format!(
+                        "LandedCostCapitalization: open layer '{tid}' not found on part '{}'",
+                        key.part_id
+                    ))
+                })?;
+            vec![l]
+        } else {
+            let open: Vec<&CostLayer> = pos
+                .layers
+                .iter()
+                .filter(|l| l.remaining_qty > Decimal::ZERO)
+                .collect();
+            if open.is_empty() {
+                return Err(ErpError::Validation(format!(
+                    "LandedCostCapitalization: no open positive cost layers for part '{}'",
+                    key.part_id
+                )));
+            }
+            open
+        };
+
+        let weights: Vec<Decimal> = target_layers.iter().map(|l| l.remaining_qty).collect();
+        let fn_shares = allocate_proportional_money(amount_func, &weights, func_ccy.minor_units())?;
+        let tx_shares = if tx_ccy == func_ccy {
+            fn_shares.clone()
+        } else {
+            allocate_proportional_money(amount_tx, &weights, tx_ccy.minor_units())?
+        };
+
+        let mut layer_deltas = Vec::with_capacity(target_layers.len());
+        let mut by_account_fn: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+        let mut by_account_tx: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+        for ((layer, fn_share), tx_share) in target_layers
+            .iter()
+            .zip(fn_shares.into_iter())
+            .zip(tx_shares.into_iter())
+        {
+            if fn_share.is_zero() && tx_share.is_zero() {
+                continue;
+            }
+            let cls = layer.inventory_class.unwrap_or(pos.inventory_class);
+            let new_val = checked_add_dec(
+                layer.remaining_value,
+                fn_share,
+                "landed cost layer capitalized value",
+            )?;
+            let new_uc = checked_div_dec(
+                new_val,
+                layer.remaining_qty,
+                "landed cost layer capitalized unit cost",
+            )?
+            .round_dp(6);
+            layer_deltas.push(LayerDelta {
+                stock_key: key.clone(),
+                layer_id: layer.layer_id.clone(),
+                received_at: layer.received_at,
+                source_event_id: layer.source_event_id,
+                unit_cost: new_uc,
+                qty_delta: Decimal::ZERO,
+                value_delta: fn_share,
+                currency: func_ccy,
+                base_unit: pos.base_unit,
+                inventory_class: cls,
+                valuation_method: pos.valuation_method,
+            });
+            let acct = key.bucket.inventory_account(cls);
+            *by_account_fn.entry(acct.clone()).or_insert(Decimal::ZERO) += fn_share;
+            *by_account_tx.entry(acct).or_insert(Decimal::ZERO) += tx_share;
+        }
+
+        let eff_wbs = effective_wbs(&key.bucket, None, m.wbs_id.as_ref());
+        let mut lines = Vec::new();
+        for (acct, fn_amt) in &by_account_fn {
+            let tx_amt = by_account_tx.get(acct).copied().unwrap_or(Decimal::ZERO);
+            let mut dr = JournalLine::debit(
+                acct.clone(),
+                tx_amt,
+                tx_ccy,
+                format!("Landed cost capitalization {}", m.reference),
+            )
+            .with_wbs(eff_wbs.clone())
+            .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+            dr.functional_currency = func_ccy;
+            dr.functional_debit = *fn_amt;
+            dr.functional_credit = Decimal::ZERO;
+            lines.push(dr);
+        }
+        let mut cr = JournalLine::credit(
+            accounts::GR_IR_CLEARING,
+            amount_tx,
+            tx_ccy,
+            format!("Landed cost GR/IR clearing {}", m.reference),
+        )
+        .with_wbs(eff_wbs.clone())
+        .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+        cr.functional_currency = func_ccy;
+        cr.functional_debit = Decimal::ZERO;
+        cr.functional_credit = amount_func;
+        lines.push(cr);
+
+        let je = make_journal_entry(
+            &m.company,
+            m.posting_date,
+            &m.reference,
+            stock_event_id,
+            &actor.id,
+            lines,
+        );
+
+        let payload = StockEventPayload {
+            movement_type: MovementType::LandedCostCapitalization,
+            sap_code: "LC-CAP".to_string(),
+            part_id: m.part_id.clone(),
+            posting_date: m.posting_date,
+            reference: m.reference.clone(),
+            base_unit: part_cfg.base_unit,
+            base_qty: Decimal::ZERO,
+            tx_qty: Qty::new(Decimal::ZERO, part_cfg.base_unit),
+            currency: func_ccy,
+            valuation_method: pos.valuation_method,
+            inventory_class: pos.inventory_class,
+            total_value: amount_func,
+            variance_account: None,
+            variance_amount: None,
+            source_key: None,
+            dest_key: Some(key),
+            lot_id: m.lot_id.clone(),
+            serial_no: m.serial_no.clone(),
+            order_id: m.order_id.clone(),
+            wbs_id: eff_wbs,
+            partner_company: m.partner_company.clone(),
+            wip_delta: Decimal::ZERO,
+            layer_deltas,
+            reservation_deltas: vec![],
+            journal_event_id,
+            paired_event_id: None,
+            reason: m.reason.clone(),
+        };
+
+        Ok((payload, Some(je), None))
+    }
 }
 
 // ============================================================================
 // Pure valuation, validation & journal helpers
 // ============================================================================
+
+/// Allocates `total` across `weights` rounded to `dp` decimal places via cumulative
+/// telescoping rounding so every share is `>= 0` and `shares.iter().sum() == total` exactly.
+fn allocate_proportional_money(
+    total: Decimal,
+    weights: &[Decimal],
+    dp: u32,
+) -> ErpResult<Vec<Decimal>> {
+    if weights.is_empty() {
+        return Ok(Vec::new());
+    }
+    if total.is_zero() {
+        return Ok(vec![Decimal::ZERO; weights.len()]);
+    }
+    let mut weight_sum = Decimal::ZERO;
+    for &w in weights {
+        weight_sum = checked_add_dec(weight_sum, w, "proportional allocation weight sum")?;
+    }
+    if weight_sum <= Decimal::ZERO {
+        return Ok(vec![Decimal::ZERO; weights.len()]);
+    }
+
+    let mut out = Vec::with_capacity(weights.len());
+    let mut cum_weight = Decimal::ZERO;
+    let mut prev_cum_val = Decimal::ZERO;
+    for (idx, &w) in weights.iter().enumerate() {
+        cum_weight = checked_add_dec(cum_weight, w, "proportional cumulative weight")?;
+        let next_cum_val = if idx + 1 == weights.len() || cum_weight >= weight_sum {
+            total
+        } else {
+            let numer = checked_mul_dec(total, cum_weight, "proportional numerator")?;
+            let exact = checked_div_dec(numer, weight_sum, "proportional ratio")?;
+            round_money(exact, dp).min(total)
+        };
+        let share = checked_sub_dec(next_cum_val, prev_cum_val, "proportional slice share")?;
+        out.push(share.max(Decimal::ZERO));
+        prev_cum_val = next_cum_val;
+    }
+    Ok(out)
+}
 
 fn round_money(val: Decimal, dp: u32) -> Decimal {
     val.round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven)

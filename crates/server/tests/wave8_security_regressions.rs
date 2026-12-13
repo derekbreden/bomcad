@@ -2226,7 +2226,6 @@ async fn rt3_p1_03_non_volttrack_workspace_pdfs_contain_zero_volttrack_demo_data
         "po",
         "packing-slip",
         "commercial-invoice",
-        "coc",
         "hybrid-facturx",
         "traveler",
     ] {
@@ -2259,6 +2258,28 @@ async fn rt3_p1_03_non_volttrack_workspace_pdfs_contain_zero_volttrack_demo_data
                 "server PDF '{kind}' leaked hardcoded VoltTrack demo string '{bad}'"
             );
         }
+    }
+
+    // Honest CoC fail-closed gate: workspace with 0 physical inspections must refuse to fabricate a passing CoC.
+    let (coc_st, _coc_ct, coc_bytes) = http_raw(
+        addr,
+        "GET",
+        "/api/docs/pdf/coc",
+        &[("X-Bomcad-Role", "admin")],
+        None,
+    )
+    .await;
+    assert!(
+        coc_st == 400 || coc_st == 422,
+        "GET /api/docs/pdf/coc on workspace with 0 inspections must fail closed, got {coc_st}"
+    );
+    let coc_body = String::from_utf8_lossy(&coc_bytes);
+    assert!(
+        coc_body.contains("COC_EVIDENCE_MISSING"),
+        "expected COC_EVIDENCE_MISSING, got: {coc_body}"
+    );
+    for bad in forbidden {
+        assert!(!coc_body.contains(bad), "CoC error leaked demo string '{bad}'");
     }
 
     task.abort();

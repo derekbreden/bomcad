@@ -398,6 +398,7 @@ impl Erp {
                     StockBucket::Quarantine => quarantine_qty += pos.on_hand,
                     StockBucket::InTransit => in_transit_qty += pos.on_hand,
                     StockBucket::Blocked => blocked_qty += pos.on_hand,
+                    StockBucket::AtSubcontractor { .. } => {}
                 }
                 positions.push(json!({
                     "part_id": pos.key.part_id.as_str(),

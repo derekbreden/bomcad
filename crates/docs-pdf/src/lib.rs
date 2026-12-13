@@ -12,18 +12,30 @@
 //! - [`po_doc::render_purchase_order_pdf`]: Purchase Order PDF.
 //! - [`packing_slip::render_packing_slip_pdf`]: Shipment Packing Slip PDF.
 //! - [`commercial_invoice::render_commercial_invoice_pdf`]: International Customs Commercial Invoice PDF.
-//! - [`coc::render_coc_pdf`]: Serialized Certificate of Conformance with genealogy & BOMCAD 3D `fit` + QA measurements.
+//! - [`coc::render_coc_pdf`]: Honest Serialized Certificate of Conformance with [`coc::validate_coc_doc`].
 //! - [`hybrid_invoice::render_hybrid_facturx_pdf`]: Human-readable A4 invoice + embedded EN 16931 CII XML PDF/A-3b hybrid.
 //! - [`traveler::render_shop_floor_traveler_pdf`]: QR Shop-Floor Production Traveler PDF.
+//! - [`quote::render_quote_pdf`]: White-label Service Estimate & Mutually Exclusive Qty-Break Matrix Quote PDF.
+//! - [`voucher_check::render_voucher_check_pdf`]: 3-Part US Letter Laser Voucher Check PDF.
+//! - [`bank_recon::render_bank_recon_pdf`]: CPA Bank Reconciliation Report PDF.
+//! - [`as9102_fai::render_as9102_fai_pdf`]: AS9102 First Article Inspection (Forms 1, 2, 3) PDF.
+//! - [`merger::merge_pdf_bytes`]: Pure-Rust multi-PDF packet merger.
 
+pub mod as9102_fai;
+pub mod bank_recon;
 pub mod coc;
 pub mod commercial_invoice;
 pub mod hybrid_invoice;
+pub mod merger;
 pub mod packing_slip;
 pub mod pdf_writer;
 pub mod po_doc;
+pub mod quote;
 pub mod traveler;
 mod ttf;
+pub mod voucher_check;
+#[cfg(test)]
+mod wave2_tests;
 
 use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
@@ -32,8 +44,15 @@ use thiserror::Error;
 
 use bomcad_erp_core::{Currency, Money};
 
+pub use as9102_fai::{
+    render_as9102_fai_pdf, As9102Characteristic, As9102FaiDoc, As9102Form1, As9102Form2,
+    As9102FunctionalTestRecord, As9102MaterialRecord, As9102SpecialProcessRecord,
+    As9102SubAssembly,
+};
+pub use bank_recon::{render_bank_recon_pdf, BankReconPdfDoc, ReconLineItem};
 pub use coc::{
-    render_coc_pdf, AsBuiltComponentLot, CertificateOfConformanceData, QaSignOff,
+    render_coc_pdf, resolved_quality_standard_badge, validate_coc_doc, AsBuiltComponentLot,
+    CertificateOfConformanceData, QaSignOff,
 };
 pub use commercial_invoice::{
     render_commercial_invoice_pdf, CommercialInvoiceData, CommercialInvoiceLine, CustomsParty,
@@ -42,16 +61,21 @@ pub use commercial_invoice::{
 pub use hybrid_invoice::{
     render_hybrid_facturx_pdf, HybridInvoiceOptions, SellerBankDetails,
 };
+pub use merger::merge_pdf_bytes;
 pub use packing_slip::{
     render_packing_slip_pdf, HandlingUnit, PackingSlipData, PackingSlipLine,
 };
 pub use pdf_writer::{
     encode_code128b, extract_embedded_xml, verify_pdfa3_facturx_container, Align, BadgeStyle,
-    Color, DocumentMeta, Font, PageSize, PdfA3Attachment, PdfDocument, TableColumn, TableRow,
-    MAX_EMBEDDED_XML_BYTES, TEAL_ACCENT,
+    CellContent, Color, DocumentMeta, Font, PageSize, PdfA3Attachment, PdfDocument, TableColumn,
+    TableRow, MAX_EMBEDDED_XML_BYTES, TEAL_ACCENT,
 };
 pub use po_doc::{render_purchase_order_pdf, PurchaseOrderDocContext};
+pub use quote::{render_quote_pdf, QtyBreakTier, QuoteLineItem, QuotePdfDoc, QuotePricing};
 pub use traveler::{render_shop_floor_traveler_pdf, PartDimensionsMm, TravelerContext};
+pub use voucher_check::{
+    amount_to_check_words, render_voucher_check_pdf, CheckStubLine, MicrLine, VoucherCheckDoc,
+};
 
 /// Errors produced during PDF generation or embedded XML extraction.
 #[derive(Debug, Error)]

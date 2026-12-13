@@ -19,8 +19,102 @@ use bomcad_scene::Scene;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
-use crate::eco::{Eco, EcoReason};
+use crate::eco::{Eco, EcoId, EcoReason};
 use crate::revisions::{Interchangeability, RevisionBomLine, RevisionRegistry};
+
+/// Canonical disposition rationale prefix when a subtractive CNC ECO adds solid material.
+pub const SUBTRACTIVE_REWORK_IMPOSSIBLE_REASON: &str =
+    "SUBTRACTIVE_REWORK_IMPOSSIBLE: Rev adds solid material";
+
+/// Default added-volume tolerance (mm³) above which subtractive rework is physically impossible.
+pub const DEFAULT_SUBTRACTIVE_ADDED_TOLERANCE_MM3: f64 = 0.1;
+
+/// Physical manufacturing process governing whether in-flight WIP can be reworked in place
+/// when an ECO adds vs removes solid geometry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManufacturingProcessKind {
+    /// CNC milling/turning/grinding: material can only be removed, never welded/grown back on.
+    /// Any ECO with `added_mm3 > tolerance` on already-machined units MUST scrap those units.
+    SubtractiveCnc,
+    /// 3D printing / additive manufacturing: already-printed parts cannot be re-grown in place.
+    AdditivePrint,
+    /// Mechanical/electronic assembly (default for backwards compatibility).
+    #[default]
+    Assembly,
+}
+
+/// Per-operation WIP split for an in-flight work order during an ECO cutover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkOrderOpSplit {
+    /// Optional routing operation sequence where the changed geometry is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affected_op_seq: Option<u32>,
+    /// Units already past (or at) the affected operation (already machined/irreversible).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty_past_affected_op: Decimal,
+    /// Units still in untouched raw blank / unstarted state (zero-cost cutover to new rev).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty_raw_unstarted: Decimal,
+}
+
+/// Evaluated per-operation WIP split breakdown attached to an [`AffectedWorkOrder`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkOrderWipSplitResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affected_op_seq: Option<u32>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty_past_affected_op: Decimal,
+    pub past_op_disposition: WipDisposition,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub past_op_scrap_writeoff: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub past_op_rework_cost: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty_raw_unstarted: Decimal,
+    /// Untouched raw blanks cut over at zero cost (`StockDisposition::UseAsIs`).
+    pub raw_unstarted_disposition: StockDisposition,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub replacement_bar_stock_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub replacement_bar_stock_cost: Decimal,
+    pub past_op_rationale: String,
+    pub raw_unstarted_rationale: String,
+}
+
+/// Auto-generated Customer Change Order quote delta quantifying scrap, replacement bar stock,
+/// rework, CNC reprogramming/setup fees, and per-unit BOM delta.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomerChangeOrderDelta {
+    pub eco_id: EcoId,
+    pub part_id: PartId,
+    pub from_rev: Revision,
+    pub to_rev: Revision,
+    pub currency: Currency,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub scrapped_wip_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub scrapped_wip_cost: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub replacement_material_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub replacement_material_cost: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub rework_cost: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub reprogramming_and_setup_fee: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub ongoing_unit_cost_delta: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub cutover_unstarted_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub subtotal_cost_delta: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub markup_pct: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_quote_delta: Decimal,
+    pub summary: String,
+}
 
 // ============================================================================
 // 1. 3D Geometric Comparison Delta (Real `bomcad_compare`)
@@ -70,15 +164,31 @@ pub fn compare_geometry(
 ) -> ErpResult<GeometryDelta> {
     let comparison = bomcad_compare::compare(before, after, options)
         .map_err(|e| ErpError::Validation(format!("3D geometry comparison failed: {e}")))?;
-    let s = &comparison.summary;
+    Ok(geometry_delta_from_comparison(comparison))
+}
 
+/// Runs [`bomcad_compare::compare_scenes_with_fallback_options`] on two 3D [`Scene`]s so renamed
+/// single-solid/assembly customer revisions (e.g. `Bracket_RevA` vs `Bracket_RevB`) match by
+/// closest geometric signature rather than falsely reporting 100% deleted + 100% added.
+pub fn compare_geometry_with_fallback(
+    before: &Scene,
+    after: &Scene,
+    options: &CompareOptions,
+) -> ErpResult<GeometryDelta> {
+    let comparison = bomcad_compare::compare_scenes_with_fallback_options(before, after, options)
+        .map_err(|e| ErpError::Validation(format!("3D geometry comparison failed: {e}")))?;
+    Ok(geometry_delta_from_comparison(comparison))
+}
+
+fn geometry_delta_from_comparison(comparison: bomcad_compare::Comparison) -> GeometryDelta {
+    let s = &comparison.summary;
     let max_solid_moved_mm = s
         .solids
         .iter()
         .filter_map(|solid| solid.moved_mm)
         .fold(s.moved_mm, f64::max);
 
-    Ok(GeometryDelta {
+    GeometryDelta {
         shape_changed: s.shape_changed,
         same_count: s.same,
         remeshed_count: s.remeshed,
@@ -103,7 +213,7 @@ pub fn compare_geometry(
         solids: s.solids.clone(),
         computed_solids: comparison.computed,
         compare_ms: comparison.ms,
-    })
+    }
 }
 
 // ============================================================================
@@ -567,7 +677,7 @@ pub struct AffectedPoLine {
 }
 
 /// One affected in-flight shop-floor [`WorkOrder`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AffectedWorkOrder {
     pub work_order_id: WorkOrderId,
     pub plant: PlantId,
@@ -590,6 +700,14 @@ pub struct AffectedWorkOrder {
     #[serde(with = "rust_decimal::serde::str")]
     pub rework_cost: Decimal,
     pub rationale: String,
+    #[serde(default)]
+    pub process_kind: ManufacturingProcessKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_added_mm3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_removed_mm3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wip_split: Option<WorkOrderWipSplitResult>,
 }
 
 /// Exact fixed-point financial summary of executing an ECO.
@@ -723,6 +841,8 @@ pub struct BlastRadiusReport {
     pub to_rev: Revision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wbs_id: Option<WbsId>,
+    #[serde(default)]
+    pub process_kind: ManufacturingProcessKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geometry: Option<GeometryDelta>,
     pub bom_diff: BomDiffSummary,
@@ -730,6 +850,8 @@ pub struct BlastRadiusReport {
     pub affected_po_lines: Vec<AffectedPoLine>,
     pub affected_work_orders: Vec<AffectedWorkOrder>,
     pub financial_impact: FinancialImpact,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_change_order_delta: Option<CustomerChangeOrderDelta>,
 }
 
 impl BlastRadiusReport {
@@ -923,7 +1045,7 @@ impl BlastRadiusReport {
 }
 
 /// Optional tuning flags for [`compute_blast_radius`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct BlastRadiusOptions {
     pub compare_options: CompareOptions,
     /// When true, also sweep `Unrestricted` stock and non-WBS PO lines of removed/substituted
@@ -945,6 +1067,50 @@ pub struct BlastRadiusOptions {
     /// precedes or equals `eco.from_rev` in the supersession chain. When `None`, only work orders
     /// at `wo.revision == eco.from_rev` are matched as `PrimaryPart`.
     pub revision_registry: Option<RevisionRegistry>,
+    /// Manufacturing process kind governing rework feasibility on 3D geometry additions/removals.
+    /// Defaults to [`ManufacturingProcessKind::Assembly`] for backwards compatibility.
+    pub process_kind: ManufacturingProcessKind,
+    /// Added-volume tolerance (mm³) for [`ManufacturingProcessKind::SubtractiveCnc`].
+    /// Defaults to [`DEFAULT_SUBTRACTIVE_ADDED_TOLERANCE_MM3`] (0.1 mm³).
+    pub subtractive_added_tolerance_mm3: Option<f64>,
+    /// Optional routing operation sequence where the changed geometry is produced; used to infer
+    /// `qty_past_affected_op` vs `qty_raw_unstarted` from [`WorkOrder::confirmations`] when no
+    /// explicit entry exists in [`Self::wip_op_splits`].
+    pub affected_op_seq: Option<u32>,
+    /// Explicit per-work-order WIP split between units already past the affected operation and
+    /// untouched raw blanks at Op 10.
+    pub wip_op_splits: BTreeMap<WorkOrderId, WorkOrderOpSplit>,
+    /// Optional replacement bar-stock unit cost (in ECO currency) used when scrapping machined
+    /// subtractive WIP to quantify replacement material procurement and Customer Change Order Delta.
+    pub replacement_bar_stock_unit_cost: Option<Decimal>,
+    /// Optional CAM reprogramming & fixture setup fee (in ECO currency) for Customer Change Order Delta.
+    pub change_order_setup_reprogram_fee: Option<Decimal>,
+    /// Optional markup percentage (e.g. `25` = 25%) applied to subtotal delta in Customer Change Order Delta.
+    pub change_order_markup_pct: Option<Decimal>,
+    /// When true (default), uses [`compare_geometry_with_fallback`] so renamed customer revision
+    /// STEPs (`Bracket_RevA` vs `Bracket_RevB`) match by geometric signature instead of 100% delete+add.
+    pub use_name_fallback_compare: bool,
+}
+
+impl Default for BlastRadiusOptions {
+    fn default() -> Self {
+        Self {
+            compare_options: CompareOptions::default(),
+            include_unrestricted_removed_components: false,
+            cancel_open_pos_for_resourcing: false,
+            include_all_company_plants: false,
+            part_base_unit: None,
+            revision_registry: None,
+            process_kind: ManufacturingProcessKind::Assembly,
+            subtractive_added_tolerance_mm3: None,
+            affected_op_seq: None,
+            wip_op_splits: BTreeMap::new(),
+            replacement_bar_stock_unit_cost: None,
+            change_order_setup_reprogram_fee: None,
+            change_order_markup_pct: None,
+            use_name_fallback_compare: true,
+        }
+    }
 }
 
 /// Live 3D CAD + ERP inputs supplied to the blast-radius analyzer.
@@ -1080,9 +1246,11 @@ fn compute_blast_radius_inner(
 ) -> ErpResult<BlastRadiusReport> {
     // 1. Real 3D geometric comparison (when both before and after scenes are provided).
     let geometry = match (input.before_scene, input.after_scene) {
-        (Some(before), Some(after)) => {
-            Some(compare_geometry(before, after, &input.options.compare_options)?)
-        }
+        (Some(before), Some(after)) => Some(if input.options.use_name_fallback_compare {
+            compare_geometry_with_fallback(before, after, &input.options.compare_options)?
+        } else {
+            compare_geometry(before, after, &input.options.compare_options)?
+        }),
         (None, None) => None,
         _ => {
             return Err(ErpError::Validation(
@@ -1151,6 +1319,8 @@ fn compute_blast_radius_inner(
             impact_source,
             shape_changed,
             bom_changed,
+            geometry.as_ref(),
+            &input.options,
         ));
     }
 
@@ -1274,6 +1444,8 @@ fn compute_blast_radius_inner(
             shape_changed,
             bom_changed,
             part_base_unit,
+            geometry.as_ref(),
+            &input.options,
         ));
     }
 
@@ -1317,11 +1489,32 @@ fn compute_blast_radius_inner(
     let total_financial_exposure =
         round_ccy(scrap_writeoff + rework_cost + po_exposure, eco.currency);
 
+    let should_emit_change_order = eco.reason == EcoReason::CustomerRequest
+        || input.options.process_kind == ManufacturingProcessKind::SubtractiveCnc
+        || !input.options.wip_op_splits.is_empty()
+        || input.options.change_order_setup_reprogram_fee.is_some()
+        || input.options.change_order_markup_pct.is_some();
+
+    let customer_change_order_delta = if should_emit_change_order {
+        Some(build_customer_change_order_delta(
+            eco,
+            &affected_work_orders,
+            scrap_writeoff,
+            rework_cost,
+            po_amendment_cost_delta,
+            unit_cost_delta,
+            &input.options,
+        ))
+    } else {
+        None
+    };
+
     Ok(BlastRadiusReport {
         part_id: eco.part_id.clone(),
         from_rev: eco.from_rev.clone(),
         to_rev: eco.to_rev.clone(),
         wbs_id: eco.wbs_id.clone(),
+        process_kind: input.options.process_kind,
         geometry,
         bom_diff,
         affected_stock,
@@ -1337,7 +1530,102 @@ fn compute_blast_radius_inner(
             total_transition_cost,
             total_financial_exposure,
         },
+        customer_change_order_delta,
     })
+}
+
+fn build_customer_change_order_delta(
+    eco: &Eco,
+    affected_work_orders: &[AffectedWorkOrder],
+    scrap_writeoff: Decimal,
+    rework_cost: Decimal,
+    po_amendment_cost_delta: Decimal,
+    unit_cost_delta: Decimal,
+    options: &BlastRadiusOptions,
+) -> CustomerChangeOrderDelta {
+    let mut scrapped_wip_qty = Decimal::ZERO;
+    let mut replacement_material_qty = Decimal::ZERO;
+    let mut replacement_material_cost = Decimal::ZERO;
+    let mut cutover_unstarted_qty = Decimal::ZERO;
+
+    for wo in affected_work_orders {
+        if wo.impact_source != ImpactSource::PrimaryPart {
+            continue;
+        }
+        if let Some(split) = &wo.wip_split {
+            if split.past_op_disposition == WipDisposition::ScrapWip {
+                scrapped_wip_qty += split.qty_past_affected_op;
+            }
+            replacement_material_qty += split.replacement_bar_stock_qty;
+            replacement_material_cost += split.replacement_bar_stock_cost;
+            cutover_unstarted_qty += split.qty_raw_unstarted;
+        } else if wo.recommended_disposition == WipDisposition::ScrapWip {
+            scrapped_wip_qty += wo.remaining_qty;
+        }
+    }
+
+    replacement_material_cost = round_ccy(replacement_material_cost, eco.currency);
+    let reprogramming_and_setup_fee = round_ccy(
+        options
+            .change_order_setup_reprogram_fee
+            .unwrap_or(Decimal::ZERO)
+            .max(Decimal::ZERO),
+        eco.currency,
+    );
+    let unit_delta_on_cutover = round_ccy(unit_cost_delta * cutover_unstarted_qty, eco.currency);
+    let subtotal_cost_delta = round_ccy(
+        scrap_writeoff
+            + replacement_material_cost
+            + rework_cost
+            + reprogramming_and_setup_fee
+            + po_amendment_cost_delta.max(Decimal::ZERO)
+            + unit_delta_on_cutover,
+        eco.currency,
+    );
+    let markup_pct = options
+        .change_order_markup_pct
+        .unwrap_or(Decimal::ZERO)
+        .max(Decimal::ZERO);
+    let total_quote_delta = round_ccy(
+        subtotal_cost_delta * (Decimal::ONE + markup_pct / Decimal::from(100)),
+        eco.currency,
+    );
+    let summary = format!(
+        "ECO '{}' ({} rev '{}' -> '{}'): scrap {} unit(s) ({}), replacement material {} unit(s) ({}), rework {}, reprogram/setup {}, {} unstarted blank(s) zero-cost cutover; quote delta {} {}",
+        eco.id,
+        eco.part_id,
+        eco.from_rev,
+        eco.to_rev,
+        scrapped_wip_qty.normalize(),
+        scrap_writeoff,
+        replacement_material_qty.normalize(),
+        replacement_material_cost,
+        rework_cost,
+        reprogramming_and_setup_fee,
+        cutover_unstarted_qty.normalize(),
+        total_quote_delta,
+        eco.currency
+    );
+
+    CustomerChangeOrderDelta {
+        eco_id: eco.id.clone(),
+        part_id: eco.part_id.clone(),
+        from_rev: eco.from_rev.clone(),
+        to_rev: eco.to_rev.clone(),
+        currency: eco.currency,
+        scrapped_wip_qty: scrapped_wip_qty.normalize(),
+        scrapped_wip_cost: scrap_writeoff,
+        replacement_material_qty: replacement_material_qty.normalize(),
+        replacement_material_cost,
+        rework_cost,
+        reprogramming_and_setup_fee,
+        ongoing_unit_cost_delta: unit_cost_delta,
+        cutover_unstarted_qty: cutover_unstarted_qty.normalize(),
+        subtotal_cost_delta,
+        markup_pct,
+        total_quote_delta,
+        summary,
+    }
 }
 
 fn evaluate_stock_position(
@@ -1346,6 +1634,8 @@ fn evaluate_stock_position(
     impact_source: ImpactSource,
     shape_changed: bool,
     bom_changed: bool,
+    geometry: Option<&GeometryDelta>,
+    options: &BlastRadiusOptions,
 ) -> AffectedStockItem {
     let inventory_value = round_ccy(pos.total_value(), eco.currency).max(Decimal::ZERO);
     let is_eco_wbs = match (&pos.key.bucket, &eco.wbs_id) {
@@ -1353,6 +1643,14 @@ fn evaluate_stock_position(
         _ => false,
     };
     let is_restricted_bucket = matches!(pos.key.bucket, StockBucket::Quarantine | StockBucket::Blocked);
+    let added_mm3 = geometry.and_then(|g| g.added_mm3);
+    let tol = options
+        .subtractive_added_tolerance_mm3
+        .unwrap_or(DEFAULT_SUBTRACTIVE_ADDED_TOLERANCE_MM3)
+        .max(0.0);
+    let subtractive_adds_material = options.process_kind == ManufacturingProcessKind::SubtractiveCnc
+        && impact_source == ImpactSource::PrimaryPart
+        && added_mm3.is_some_and(|a| a > tol);
 
     let (disposition, scrap_writeoff, rework_cost, rationale) = match impact_source {
         ImpactSource::RemovedBomComponent => {
@@ -1391,111 +1689,128 @@ fn evaluate_stock_position(
                 )
             } else {
                 let mandatory_for_pos = eco.reason.is_mandatory()
-                    || (eco.reason == EcoReason::CustomerRequest && is_eco_wbs)
+                    || (eco.reason == EcoReason::CustomerRequest
+                        && (is_eco_wbs
+                            || (eco.wbs_id.is_none()
+                                && options.process_kind == ManufacturingProcessKind::SubtractiveCnc)))
                     || (matches!(eco.interchangeability, Interchangeability::NonInterchangeable)
                         && (eco.wbs_id.is_none() || is_eco_wbs || is_restricted_bucket));
 
-                match &eco.interchangeability {
-                    Interchangeability::DropIn if !mandatory_for_pos => (
-                        StockDisposition::PhaseInAfterDepletion,
-                        Decimal::ZERO,
-                        Decimal::ZERO,
-                        format!(
-                            "Drop-in revision '{}'; deplete existing '{}' stock before phase-in",
-                            eco.to_rev, eco.from_rev
-                        ),
-                    ),
-                    Interchangeability::AdapterRequired(kit) => {
-                        if !mandatory_for_pos {
-                            (
-                                StockDisposition::UseAsIs,
-                                Decimal::ZERO,
-                                Decimal::ZERO,
-                                format!(
-                                    "Non-mandatory ECO; use existing stock as-is for legacy assemblies or pair with adapter '{}' during phase-in",
-                                    kit
-                                ),
-                            )
-                        } else if let Some(rc) = eco.rework_cost_per_unit {
-                            let est_rework = round_ccy(rc * pos.on_hand, eco.currency);
-                            if est_rework < inventory_value {
-                                (
-                                    StockDisposition::Rework,
-                                    Decimal::ZERO,
-                                    est_rework,
-                                    format!(
-                                        "Kit/rework existing stock with adapter '{}' (rework {} < book value {})",
-                                        kit, est_rework, inventory_value
-                                    ),
-                                )
-                            } else {
-                                (
-                                    StockDisposition::Scrap,
-                                    inventory_value,
-                                    Decimal::ZERO,
-                                    format!(
-                                        "Adapter rework cost ({}) >= inventory value ({}); scrap recommended",
-                                        est_rework, inventory_value
-                                    ),
-                                )
-                            }
-                        } else {
-                            (
-                                StockDisposition::Scrap,
-                                inventory_value,
-                                Decimal::ZERO,
-                                format!(
-                                    "Mandatory ECO requires adapter '{}' with no rework routing; scrap stock",
-                                    kit
-                                ),
-                            )
-                        }
-                    }
-                    _ if mandatory_for_pos => {
-                        if let Some(rc) = eco.rework_cost_per_unit {
-                            let est_rework = round_ccy(rc * pos.on_hand, eco.currency);
-                            if est_rework < inventory_value {
-                                (
-                                    StockDisposition::Rework,
-                                    Decimal::ZERO,
-                                    est_rework,
-                                    format!(
-                                        "Rework existing stock to rev '{}' (rework {} < book value {})",
-                                        eco.to_rev, est_rework, inventory_value
-                                    ),
-                                )
-                            } else {
-                                (
-                                    StockDisposition::Scrap,
-                                    inventory_value,
-                                    Decimal::ZERO,
-                                    format!(
-                                        "Estimated rework cost ({}) >= book value ({}); scrap stock",
-                                        est_rework, inventory_value
-                                    ),
-                                )
-                            }
-                        } else {
-                            (
-                                StockDisposition::Scrap,
-                                inventory_value,
-                                Decimal::ZERO,
-                                format!(
-                                    "Non-reworkable {:?} change to rev '{}'; scrap existing '{}' stock",
-                                    eco.interchangeability, eco.to_rev, eco.from_rev
-                                ),
-                            )
-                        }
-                    }
-                    _ => (
-                        StockDisposition::PhaseInAfterDepletion,
-                        Decimal::ZERO,
+                if mandatory_for_pos && subtractive_adds_material {
+                    (
+                        StockDisposition::Scrap,
+                        inventory_value,
                         Decimal::ZERO,
                         format!(
-                            "Non-project unrestricted stock may deplete on legacy builds before rev '{}' phase-in",
+                            "{SUBTRACTIVE_REWORK_IMPOSSIBLE_REASON} ({:.1} mm³ added); existing machined '{}' stock cannot be reworked to rev '{}'",
+                            added_mm3.unwrap_or(0.0),
+                            pos.key.part_id,
                             eco.to_rev
                         ),
-                    ),
+                    )
+                } else {
+                    match &eco.interchangeability {
+                        Interchangeability::DropIn if !mandatory_for_pos => (
+                            StockDisposition::PhaseInAfterDepletion,
+                            Decimal::ZERO,
+                            Decimal::ZERO,
+                            format!(
+                                "Drop-in revision '{}'; deplete existing '{}' stock before phase-in",
+                                eco.to_rev, eco.from_rev
+                            ),
+                        ),
+                        Interchangeability::AdapterRequired(kit) => {
+                            if !mandatory_for_pos {
+                                (
+                                    StockDisposition::UseAsIs,
+                                    Decimal::ZERO,
+                                    Decimal::ZERO,
+                                    format!(
+                                        "Non-mandatory ECO; use existing stock as-is for legacy assemblies or pair with adapter '{}' during phase-in",
+                                        kit
+                                    ),
+                                )
+                            } else if let Some(rc) = eco.rework_cost_per_unit {
+                                let est_rework = round_ccy(rc * pos.on_hand, eco.currency);
+                                if est_rework < inventory_value {
+                                    (
+                                        StockDisposition::Rework,
+                                        Decimal::ZERO,
+                                        est_rework,
+                                        format!(
+                                            "Kit/rework existing stock with adapter '{}' (rework {} < book value {})",
+                                            kit, est_rework, inventory_value
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        StockDisposition::Scrap,
+                                        inventory_value,
+                                        Decimal::ZERO,
+                                        format!(
+                                            "Adapter rework cost ({}) >= inventory value ({}); scrap recommended",
+                                            est_rework, inventory_value
+                                        ),
+                                    )
+                                }
+                            } else {
+                                (
+                                    StockDisposition::Scrap,
+                                    inventory_value,
+                                    Decimal::ZERO,
+                                    format!(
+                                        "Mandatory ECO requires adapter '{}' with no rework routing; scrap stock",
+                                        kit
+                                    ),
+                                )
+                            }
+                        }
+                        _ if mandatory_for_pos => {
+                            if let Some(rc) = eco.rework_cost_per_unit {
+                                let est_rework = round_ccy(rc * pos.on_hand, eco.currency);
+                                if est_rework < inventory_value {
+                                    (
+                                        StockDisposition::Rework,
+                                        Decimal::ZERO,
+                                        est_rework,
+                                        format!(
+                                            "Rework existing stock to rev '{}' (rework {} < book value {})",
+                                            eco.to_rev, est_rework, inventory_value
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        StockDisposition::Scrap,
+                                        inventory_value,
+                                        Decimal::ZERO,
+                                        format!(
+                                            "Estimated rework cost ({}) >= book value ({}); scrap stock",
+                                            est_rework, inventory_value
+                                        ),
+                                    )
+                                }
+                            } else {
+                                (
+                                    StockDisposition::Scrap,
+                                    inventory_value,
+                                    Decimal::ZERO,
+                                    format!(
+                                        "Non-reworkable {:?} change to rev '{}'; scrap existing '{}' stock",
+                                        eco.interchangeability, eco.to_rev, eco.from_rev
+                                    ),
+                                )
+                            }
+                        }
+                        _ => (
+                            StockDisposition::PhaseInAfterDepletion,
+                            Decimal::ZERO,
+                            Decimal::ZERO,
+                            format!(
+                                "Non-project unrestricted stock may deplete on legacy builds before rev '{}' phase-in",
+                                eco.to_rev
+                            ),
+                        ),
+                    }
                 }
             }
         }
@@ -1692,6 +2007,7 @@ fn evaluate_po_line(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_work_order(
     eco: &Eco,
     wo: &WorkOrder,
@@ -1700,6 +2016,8 @@ fn evaluate_work_order(
     shape_changed: bool,
     bom_changed: bool,
     part_base_unit: Unit,
+    geometry: Option<&GeometryDelta>,
+    options: &BlastRadiusOptions,
 ) -> AffectedWorkOrder {
     let remaining_qty = wo.remaining_qty_to_produce();
     let open_fraction = if wo.planned_qty.value > Decimal::ZERO {
@@ -1776,9 +2094,116 @@ fn evaluate_work_order(
         _ => false,
     };
     let must_cutover = eco.reason.is_mandatory()
-        || (eco.reason == EcoReason::CustomerRequest && is_eco_wbs)
+        || (eco.reason == EcoReason::CustomerRequest
+            && (is_eco_wbs
+                || (eco.wbs_id.is_none()
+                    && (options.process_kind == ManufacturingProcessKind::SubtractiveCnc
+                        || options.wip_op_splits.contains_key(&wo.id)))))
         || (matches!(eco.interchangeability, Interchangeability::NonInterchangeable)
             && (eco.wbs_id.is_none() || is_eco_wbs));
+
+    let added_mm3 = geometry.and_then(|g| g.added_mm3);
+    let removed_mm3 = geometry.and_then(|g| g.removed_mm3);
+    let tol = options
+        .subtractive_added_tolerance_mm3
+        .unwrap_or(DEFAULT_SUBTRACTIVE_ADDED_TOLERANCE_MM3)
+        .max(0.0);
+
+    // Resolve per-operation WIP split for primary-part work orders.
+    let explicit_or_inferred_split: Option<WorkOrderOpSplit> =
+        if impact_source == ImpactSource::PrimaryPart {
+            if let Some(split) = options.wip_op_splits.get(&wo.id) {
+                Some(WorkOrderOpSplit {
+                    affected_op_seq: split.affected_op_seq.or(options.affected_op_seq),
+                    qty_past_affected_op: split.qty_past_affected_op.max(Decimal::ZERO),
+                    qty_raw_unstarted: split.qty_raw_unstarted.max(Decimal::ZERO),
+                })
+            } else if let Some(op_seq) = options.affected_op_seq {
+                let past = wo
+                    .confirmations
+                    .iter()
+                    .filter(|c| c.seq >= op_seq)
+                    .fold(Decimal::ZERO, |acc, c| acc + c.good_qty.max(Decimal::ZERO))
+                    .min(remaining_qty)
+                    .max(Decimal::ZERO);
+                let raw = (remaining_qty - past).max(Decimal::ZERO);
+                Some(WorkOrderOpSplit {
+                    affected_op_seq: Some(op_seq),
+                    qty_past_affected_op: past,
+                    qty_raw_unstarted: raw,
+                })
+            } else if options.process_kind == ManufacturingProcessKind::SubtractiveCnc {
+                let is_unstarted = matches!(wo.status, WorkOrderStatus::Planned | WorkOrderStatus::Released)
+                    && wip_balance.is_zero()
+                    && wo.confirmations.is_empty();
+                if is_unstarted {
+                    Some(WorkOrderOpSplit {
+                        affected_op_seq: None,
+                        qty_past_affected_op: Decimal::ZERO,
+                        qty_raw_unstarted: remaining_qty,
+                    })
+                } else {
+                    Some(WorkOrderOpSplit {
+                        affected_op_seq: None,
+                        qty_past_affected_op: remaining_qty,
+                        qty_raw_unstarted: Decimal::ZERO,
+                    })
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    // Infer replacement raw bar-stock unit cost in ECO currency.
+    let bar_stock_unit_cost = options
+        .replacement_bar_stock_unit_cost
+        .filter(|&c| c >= Decimal::ZERO)
+        .unwrap_or_else(|| {
+            if wo.planned_qty.value > Decimal::ZERO && !wo.reservations.is_empty() {
+                let res_total: Decimal = wo
+                    .reservations
+                    .iter()
+                    .fold(Decimal::ZERO, |acc, r| acc + r.planned_cost() * wo_to_eco_fx);
+                let per_unit = round_ccy(res_total / wo.planned_qty.value, eco.currency);
+                if per_unit > Decimal::ZERO {
+                    return per_unit;
+                }
+            }
+            let after_bom_sum: Decimal = eco
+                .after_bom
+                .iter()
+                .fold(Decimal::ZERO, |acc, l| acc + l.extended_cost());
+            if after_bom_sum > Decimal::ZERO {
+                round_ccy(after_bom_sum, eco.currency)
+            } else {
+                round_ccy(eco.after_unit_cost, eco.currency)
+            }
+        });
+
+    let compute_past_op_wip_basis = |qty_past: Decimal, qty_raw: Decimal| -> Decimal {
+        let total = qty_past + qty_raw;
+        if qty_past <= Decimal::ZERO || scrap_basis.is_zero() {
+            return Decimal::ZERO;
+        }
+        if qty_raw <= Decimal::ZERO || total <= Decimal::ZERO {
+            return scrap_basis;
+        }
+        let frac = (qty_past / total).clamp(Decimal::ZERO, Decimal::ONE);
+        let conversion_wip_eco =
+            round_ccy((wo.wip_labor_cost + wo.wip_machine_cost) * wo_to_eco_fx, eco.currency);
+        let material_wip_eco = round_ccy(wo.wip_material_cost * wo_to_eco_fx, eco.currency);
+        if conversion_wip_eco > Decimal::ZERO && material_wip_eco > Decimal::ZERO {
+            // Sunk machining labor/machine belongs to the already-machined units; raw billet
+            // material is prorated proportionally between machined units and untouched blanks.
+            round_ccy(material_wip_eco * frac + conversion_wip_eco, eco.currency).min(scrap_basis)
+        } else {
+            round_ccy(scrap_basis * frac, eco.currency)
+        }
+    };
+
+    let mut wip_split_result: Option<WorkOrderWipSplitResult> = None;
 
     let (disposition, scrap_writeoff, rework_cost, rationale) =
         if !shape_changed && !bom_changed && !eco.reason.is_mandatory() {
@@ -1798,6 +2223,241 @@ fn evaluate_work_order(
                     wo.id, wo.revision
                 ),
             )
+        } else if options.process_kind == ManufacturingProcessKind::SubtractiveCnc
+            && impact_source == ImpactSource::PrimaryPart
+        {
+            let split = explicit_or_inferred_split.unwrap_or(WorkOrderOpSplit {
+                affected_op_seq: None,
+                qty_past_affected_op: remaining_qty,
+                qty_raw_unstarted: Decimal::ZERO,
+            });
+            let qty_past = split.qty_past_affected_op;
+            let qty_raw = split.qty_raw_unstarted;
+            let past_wip_basis = compute_past_op_wip_basis(qty_past, qty_raw);
+            let added = added_mm3.unwrap_or(0.0);
+            let removed = removed_mm3.unwrap_or(0.0);
+            let raw_rationale = if qty_raw > Decimal::ZERO {
+                format!(
+                    "{} untouched raw blank(s) at Op 10 cut over at $0 cost to rev '{}' (UseAsIs)",
+                    qty_raw.normalize(),
+                    eco.to_rev
+                )
+            } else {
+                "No unstarted raw blanks remaining".into()
+            };
+
+            if qty_past <= Decimal::ZERO {
+                let rationale = format!(
+                    "Subtractive CNC WO '{}' has 0 machined units past affected op; {} raw blank(s) cut over at $0 cost to rev '{}'",
+                    wo.id,
+                    qty_raw.normalize(),
+                    eco.to_rev
+                );
+                wip_split_result = Some(WorkOrderWipSplitResult {
+                    affected_op_seq: split.affected_op_seq,
+                    qty_past_affected_op: Decimal::ZERO,
+                    past_op_disposition: WipDisposition::ReworkInPlace,
+                    past_op_scrap_writeoff: Decimal::ZERO,
+                    past_op_rework_cost: Decimal::ZERO,
+                    qty_raw_unstarted: qty_raw,
+                    raw_unstarted_disposition: StockDisposition::UseAsIs,
+                    replacement_bar_stock_qty: Decimal::ZERO,
+                    replacement_bar_stock_cost: Decimal::ZERO,
+                    past_op_rationale: "No machined units past affected op".into(),
+                    raw_unstarted_rationale: raw_rationale,
+                });
+                (
+                    WipDisposition::ReworkInPlace,
+                    Decimal::ZERO,
+                    Decimal::ZERO,
+                    rationale,
+                )
+            } else if added > tol {
+                // Subtractive CNC physical invariant: material CANNOT be machined back on!
+                let repl_cost = round_ccy(qty_past * bar_stock_unit_cost, eco.currency);
+                let past_rationale = format!(
+                    "{SUBTRACTIVE_REWORK_IMPOSSIBLE_REASON} (+{added:.1} mm³ > tol {tol:.2} mm³); scrap {} already-machined unit(s) (write-off {}) + order {} replacement billet(s) ({})",
+                    qty_past.normalize(),
+                    past_wip_basis,
+                    qty_past.normalize(),
+                    repl_cost
+                );
+                let combined_rationale = if qty_raw > Decimal::ZERO {
+                    format!("{past_rationale}; {raw_rationale}")
+                } else {
+                    past_rationale.clone()
+                };
+                wip_split_result = Some(WorkOrderWipSplitResult {
+                    affected_op_seq: split.affected_op_seq,
+                    qty_past_affected_op: qty_past,
+                    past_op_disposition: WipDisposition::ScrapWip,
+                    past_op_scrap_writeoff: past_wip_basis,
+                    past_op_rework_cost: Decimal::ZERO,
+                    qty_raw_unstarted: qty_raw,
+                    raw_unstarted_disposition: StockDisposition::UseAsIs,
+                    replacement_bar_stock_qty: qty_past,
+                    replacement_bar_stock_cost: repl_cost,
+                    past_op_rationale: past_rationale,
+                    raw_unstarted_rationale: raw_rationale,
+                });
+                (
+                    WipDisposition::ScrapWip,
+                    past_wip_basis,
+                    Decimal::ZERO,
+                    combined_rationale,
+                )
+            } else if removed > 0.0 {
+                // Pure material removal: subtractive CNC CAN rework in place!
+                let est_rework = eco
+                    .rework_cost_per_unit
+                    .map(|rc| round_ccy(rc * qty_past, eco.currency))
+                    .unwrap_or(Decimal::ZERO);
+                let past_rationale = format!(
+                    "Subtractive CNC rework feasible (added {added:.2} mm³ <= tol {tol:.2} mm³, removed {removed:.1} mm³); rework {} machined unit(s) in place to rev '{}' (rework cost {})",
+                    qty_past.normalize(),
+                    eco.to_rev,
+                    est_rework
+                );
+                let combined_rationale = if qty_raw > Decimal::ZERO {
+                    format!("{past_rationale}; {raw_rationale}")
+                } else {
+                    past_rationale.clone()
+                };
+                wip_split_result = Some(WorkOrderWipSplitResult {
+                    affected_op_seq: split.affected_op_seq,
+                    qty_past_affected_op: qty_past,
+                    past_op_disposition: WipDisposition::ReworkInPlace,
+                    past_op_scrap_writeoff: Decimal::ZERO,
+                    past_op_rework_cost: est_rework,
+                    qty_raw_unstarted: qty_raw,
+                    raw_unstarted_disposition: StockDisposition::UseAsIs,
+                    replacement_bar_stock_qty: Decimal::ZERO,
+                    replacement_bar_stock_cost: Decimal::ZERO,
+                    past_op_rationale: past_rationale,
+                    raw_unstarted_rationale: raw_rationale,
+                });
+                (
+                    WipDisposition::ReworkInPlace,
+                    Decimal::ZERO,
+                    est_rework,
+                    combined_rationale,
+                )
+            } else {
+                // Non-geometric or open-mesh subtractive change: cut over unstarted blanks, evaluate past-op by rework cost
+                let (past_disp, past_scrap, past_rework, repl_qty, repl_cost, past_rat) =
+                    if let Some(rc) = eco.rework_cost_per_unit {
+                        let est = round_ccy(rc * qty_past, eco.currency);
+                        if past_wip_basis.is_zero() || est < past_wip_basis {
+                            (
+                                WipDisposition::ReworkInPlace,
+                                Decimal::ZERO,
+                                est,
+                                Decimal::ZERO,
+                                Decimal::ZERO,
+                                format!(
+                                    "Rework {} machined unit(s) on WO '{}' to rev '{}' (rework {} < WIP basis {})",
+                                    qty_past.normalize(),
+                                    wo.id,
+                                    eco.to_rev,
+                                    est,
+                                    past_wip_basis
+                                ),
+                            )
+                        } else {
+                            let rc_cost = round_ccy(qty_past * bar_stock_unit_cost, eco.currency);
+                            (
+                                WipDisposition::ScrapWip,
+                                past_wip_basis,
+                                Decimal::ZERO,
+                                qty_past,
+                                rc_cost,
+                                format!(
+                                    "Rework cost ({}) >= WIP basis ({}); scrap {} unit(s) on WO '{}'",
+                                    est,
+                                    past_wip_basis,
+                                    qty_past.normalize(),
+                                    wo.id
+                                ),
+                            )
+                        }
+                    } else {
+                        let rc_cost = round_ccy(qty_past * bar_stock_unit_cost, eco.currency);
+                        (
+                            WipDisposition::ScrapWip,
+                            past_wip_basis,
+                            Decimal::ZERO,
+                            qty_past,
+                            rc_cost,
+                            format!(
+                                "In-flight subtractive WO '{}' cannot verify rework without closed 3D delta or rework routing; scrap {} unit(s)",
+                                wo.id,
+                                qty_past.normalize()
+                            ),
+                        )
+                    };
+                let combined_rationale = if qty_raw > Decimal::ZERO {
+                    format!("{past_rat}; {raw_rationale}")
+                } else {
+                    past_rat.clone()
+                };
+                wip_split_result = Some(WorkOrderWipSplitResult {
+                    affected_op_seq: split.affected_op_seq,
+                    qty_past_affected_op: qty_past,
+                    past_op_disposition: past_disp,
+                    past_op_scrap_writeoff: past_scrap,
+                    past_op_rework_cost: past_rework,
+                    qty_raw_unstarted: qty_raw,
+                    raw_unstarted_disposition: StockDisposition::UseAsIs,
+                    replacement_bar_stock_qty: repl_qty,
+                    replacement_bar_stock_cost: repl_cost,
+                    past_op_rationale: past_rat,
+                    raw_unstarted_rationale: raw_rationale,
+                });
+                (past_disp, past_scrap, past_rework, combined_rationale)
+            }
+        } else if options.process_kind == ManufacturingProcessKind::AdditivePrint
+            && impact_source == ImpactSource::PrimaryPart
+            && shape_changed
+            && !(matches!(wo.status, WorkOrderStatus::Planned | WorkOrderStatus::Released)
+                && wip_balance.is_zero())
+        {
+            // Already-printed additive units with added material cannot be re-grown in place.
+            let added = added_mm3.unwrap_or(0.0);
+            if added > tol || eco.rework_cost_per_unit.is_none() {
+                (
+                    WipDisposition::ScrapWip,
+                    scrap_basis,
+                    Decimal::ZERO,
+                    format!(
+                        "Additive print WO '{}' cannot rework geometry delta in place (+{added:.1} mm³); scrap WIP balance {} and re-slice for rev '{}'",
+                        wo.id, scrap_basis, eco.to_rev
+                    ),
+                )
+            } else {
+                let rc = eco.rework_cost_per_unit.unwrap_or(Decimal::ZERO);
+                let est = round_ccy(rc * affected_units_for_rework, eco.currency);
+                if scrap_basis.is_zero() || est < scrap_basis {
+                    (
+                        WipDisposition::ReworkInPlace,
+                        Decimal::ZERO,
+                        est,
+                        format!(
+                            "Post-process additive print WO '{}' in place to rev '{}' (rework {} < WIP basis {})",
+                            wo.id, eco.to_rev, est, scrap_basis
+                        ),
+                    )
+                } else {
+                    (
+                        WipDisposition::ScrapWip,
+                        scrap_basis,
+                        Decimal::ZERO,
+                        format!(
+                            "Additive post-processing cost ({}) >= sunk WIP ({}); scrap WO '{}'",
+                            est, scrap_basis, wo.id
+                        ),
+                    )
+                }
+            }
         } else if matches!(wo.status, WorkOrderStatus::Planned | WorkOrderStatus::Released)
             && wip_balance.is_zero()
         {
@@ -1893,5 +2553,9 @@ fn evaluate_work_order(
         scrap_writeoff,
         rework_cost,
         rationale,
+        process_kind: options.process_kind,
+        geometry_added_mm3: added_mm3,
+        geometry_removed_mm3: removed_mm3,
+        wip_split: wip_split_result,
     }
 }

@@ -42,7 +42,7 @@ use bomcad_erp_core::{
     Unit, VendorId,
 };
 use bomcad_ledger::{StockBucket, StockLedger};
-use bomcad_mes::{MesEngine, StepFitSpec, compute_step_3d_clearance_overlay};
+use bomcad_mes::MesEngine;
 use bomcad_mrp::{
     DemandSource, IndependentDemand, MakeOrBuy, MrpInput, run_mrp,
 };
@@ -50,10 +50,7 @@ use bomcad_ops::{
     Routing, RoutingId, RoutingOperation, WorkCenterId, WorkOrder, WorkOrderId, WorkOrderStatus,
 };
 use bomcad_procure::{MatchTolerance, PoLine, PoStatus, PurchaseOrder};
-use bomcad_quality::{
-    Characteristic, DigitalCheckEvidence, InspectionPlan, InspectionPlanId, InspectionRecord,
-    InspectionStage, PhysicalMeasurement, QualityEngine, RecordInspectionInput,
-};
+use bomcad_quality::InspectionRecord;
 use bomcad_sap_bridge::{SapLandscapeSnapshot, ShadowAnomaly, federate_and_audit};
 use bomcad_scene::Scene;
 use bomcad_wire::{
@@ -1503,7 +1500,7 @@ fn generate_coc_pdf_live_for_actor(state: &AppState, actor: &Actor) -> ErpResult
         .iter()
         .find(|a| actor.can_access_scope(&a.company, Some(&a.plant)));
 
-    let (part_id, part_description, revision, wo_id, wo_company, wo_plant, git_commit) =
+    let (part_id, part_description, revision, wo_id, wo_company, _wo_plant, git_commit) =
         if let Some(w) = wo {
             (
                 w.part_id.clone(),
@@ -1636,77 +1633,11 @@ fn generate_coc_pdf_live_for_actor(state: &AppState, actor: &Actor) -> ErpResult
             .cloned()
             .collect();
     }
-    if inspections.is_empty() {
-        let mut digital_checks: Vec<DigitalCheckEvidence> = Vec::new();
-        if let Some((mesh_rel, scene)) = load_first_workspace_cad_mesh(&state.inner.workspace)
-            && scene.solids.len() >= 2
-        {
-            let a_name = scene.solids[0].name.clone();
-            let b_name = scene.solids[1].name.clone();
-            let spec = StepFitSpec::new(
-                format!("FIT-{a_name}-{b_name}"),
-                format!("3D Clearance {a_name} vs {b_name}"),
-                vec![a_name],
-                vec![b_name],
-                bomcad_fit::Kind::Clear,
-            );
-            if let Ok(overlay) = compute_step_3d_clearance_overlay(&scene, &[spec])
-                && let Some(item) = overlay.items.first()
-            {
-                let mut evidence = item.to_digital_check_evidence(git_commit.clone(), None);
-                evidence.artifact_ref = Some(mesh_rel);
-                digital_checks.push(evidence);
-            }
-        }
-
-        let temp_store = InMemoryEventStore::new();
-        let mut qe = QualityEngine::new("bomcad-server-coc");
-        let plan_id = InspectionPlanId::new(format!("QP-COC-{}", part_id));
-        qe.register_plan(InspectionPlan {
-            id: plan_id.clone(),
-            part_id: part_id.clone(),
-            revision: revision.clone(),
-            stage: InspectionStage::FinalFat,
-            title: format!("Final Conformance Verification ({part_id})"),
-            characteristics: vec![Characteristic::bilateral(
-                "CH-DIM-CHECK",
-                "Final Dimensional Verification (mm)",
-                dec("10.00"),
-                dec("-0.50"),
-                dec("0.50"),
-                Unit::Mm,
-            )],
-            required_digital_checks: Vec::new(),
-            atex_certificate_ref: None,
-        })?;
-        let sys_actor = Actor::system_admin("bomcad-server");
-        let insp = qe.record_inspection(
-            &temp_store,
-            &sys_actor,
-            RecordInspectionInput {
-                id: format!("INSP-COC-{fy}-001"),
-                company: wo_company.clone(),
-                plant: wo_plant.clone(),
-                plan_id,
-                lot_id: None,
-                serial_no: Some(frozen_serial.clone()),
-                work_order_id: Some(wo_id.clone()),
-                purchase_order_id: None,
-                wbs_id: None,
-                inspected_at: issue_date,
-                git_commit: git_commit.clone(),
-                digital_checks,
-                measurements: vec![PhysicalMeasurement {
-                    characteristic_id: "CH-DIM-CHECK".into(),
-                    sample_no: 1,
-                    measured: Qty::new(dec("10.00"), Unit::Mm),
-                    is_coupon: false,
-                    gauge_id: Some("QA-GAUGE-01".into()),
-                    notes: Some("Workspace conformance record".into()),
-                }],
-            },
-        )?;
-        inspections.push(insp.record);
+    let has_physical_measurements = inspections.iter().any(|i| !i.measurements.is_empty());
+    if !has_physical_measurements {
+        return Err(ErpError::Validation(
+            "COC_EVIDENCE_MISSING: no physical QA inspections recorded".into(),
+        ));
     }
 
     let cert_id = format!("COC-{}-{fy}-001", part_id);

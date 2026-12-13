@@ -10,6 +10,7 @@ use std::{io::BufRead, ops::Range};
 
 mod container;
 mod gcode;
+pub mod nc_gcode;
 mod planner;
 mod recording;
 mod store;
@@ -19,6 +20,10 @@ mod time;
 
 pub use container::{Member, Plate, PrintFile, SlicedFrom, SourceObject, StatedFilament};
 pub use gcode::Dialect;
+pub use nc_gcode::{
+    CadStalenessCheck, CadStalenessStatus, NcAnalysisOptions, NcProgramAnalysis, NcProgramKind,
+    NcToolInfo, NcUnits, is_nc_extension, parse_nc_file, parse_nc_reader, parse_nc_str,
+};
 pub use planner::{Limits, trapezoid};
 pub use recording::read_playback;
 pub use store::{ArcMove, Feature, Layer, Move, UNITS_PER_MM, dequantise, flags};

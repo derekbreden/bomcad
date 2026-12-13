@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { checkMesh, importFile, parseArgs, uniqueNames } from '../import.mjs';
+import { checkMesh, detectStepUnits, importFile, importFileWithMetadata, parseArgs, uniqueNames } from '../import.mjs';
 
 /** The shared cases, as `cases.json` describes them. */
 const CASES = JSON.parse(readFileSync(new URL('./cases.json', import.meta.url), 'utf8')).cases;
@@ -267,4 +267,61 @@ describe('refusals', () => {
 test('the script runs as a program from another directory', () => {
   const out = execFileSync(process.execPath, [SCRIPT, SAMPLE], { cwd: dir, stdio: ['ignore', 'pipe', 'ignore'] });
   decode(out);
+});
+
+describe('brep_summary metadata extraction', () => {
+  test('extracts source units, exact solid volumes, surface areas, and planar/cylindrical face counts', async () => {
+    const { scene: sceneBytes, brep_summary } = await importFileWithMetadata(SAMPLE, { includeBrepSummary: true });
+    const decoded = decode(sceneBytes);
+    assert.ok(decoded.header.brep_summary, 'brep_summary embedded in header when requested');
+    assert.equal(brep_summary.source_format, 'step');
+    assert.equal(brep_summary.source_units, 'mm');
+    assert.equal(brep_summary.units_scale_to_mm, 1.0);
+    assert.equal(brep_summary.solid_count, PARTS.length);
+    assert.ok(brep_summary.step_entity_counts.planes > 0);
+    assert.ok(brep_summary.step_entity_counts.cylinders > 0);
+
+    const byName = Object.fromEntries(brep_summary.solids.map((s) => [s.name, s]));
+    // cover is a simple box -> 6 planar faces, 0 cylindrical
+    assert.equal(byName.cover.planar_faces, 6);
+    assert.equal(byName.cover.cylindrical_faces, 0);
+    const [cx, cy, cz] = byName.cover.size_mm;
+    assert.ok(Math.abs(byName.cover.volume_mm3 - cx * cy * cz) < 1e-2, `cover volume ${byName.cover.volume_mm3}`);
+    assert.ok(Math.abs(byName.cover.surface_area_mm2 - 2 * (cx * cy + cy * cz + cz * cx)) < 1e-2);
+    // screw_1 has 2 cylindrical faces (head side + shank side) and 3 planar faces
+    assert.equal(byName.screw_1.cylindrical_faces, 2, `screw_1 cylinders: ${JSON.stringify(byName.screw_1)}`);
+    assert.equal(byName.screw_1.planar_faces, 3);
+    // base_plate has through-holes -> concave cylindrical features detected
+    assert.ok(byName.base_plate.cylindrical_faces >= 4, `base_plate cylinders: ${byName.base_plate.cylindrical_faces}`);
+    assert.ok(byName.base_plate.cylindrical_features.some((c) => c.is_concave));
+  });
+
+  test('detectStepUnits distinguishes inch STEP files even when SI mm is referenced', () => {
+    const inchStep = new TextEncoder().encode(
+      "ISO-10303-21;\nDATA;\n#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
+      + "#2=CONVERSION_BASED_UNIT('INCH',#3);\nENDSEC;\n",
+    );
+    const detected = detectStepUnits(inchStep, 'step');
+    assert.equal(detected.source_units, 'in');
+    assert.equal(detected.units_scale_to_mm, 25.4);
+  });
+
+  test('--meta-out writes sidecar JSON while keeping .mesh output byte-identical to default', () => {
+    const outMesh = join(dir, 'with-meta.mesh');
+    const outMeta = join(dir, 'with-meta.brep.json');
+    const r = run(SAMPLE, '--out', outMesh, '--meta-out', outMeta);
+    assert.equal(r.status, 0, r.stderr.toString());
+    assert.ok(readFileSync(outMesh).equals(readFileSync(SAMPLE_MESH)), 'default mesh bytes remain 100% identical');
+    const meta = JSON.parse(readFileSync(outMeta, 'utf8'));
+    assert.equal(meta.source_units, 'mm');
+    assert.equal(meta.solid_count, PARTS.length);
+  });
+
+  test('--brep-summary embeds brep_summary in scene header', () => {
+    const outMesh = join(dir, 'embedded-meta.mesh');
+    const r = run(SAMPLE, '--out', outMesh, '--brep-summary');
+    assert.equal(r.status, 0, r.stderr.toString());
+    const decoded = decode(readFileSync(outMesh));
+    assert.equal(decoded.header.brep_summary.solid_count, PARTS.length);
+  });
 });

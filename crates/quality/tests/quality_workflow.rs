@@ -3,10 +3,13 @@ use bomcad_erp_core::{
     PartId, PlantId, Qty, Revision, Role, SerialNo, Unit, WbsId,
 };
 use bomcad_quality::{
-    CapaId, CapaStatus, Characteristic, CheckVerdict, CorrectiveAction, DigitalCheckEvidence,
-    DigitalCheckKind, Disposition, DispositionDecision, EffectivenessVerification, InspectionPlan,
-    InspectionPlanId, InspectionStage, InspectionVerdict, NcrId, NcrSeverity, NcrStatus,
-    OpenCapaInput, OpenNcrInput, PhysicalMeasurement, QualityEngine, RecordInspectionInput,
+    As9102MaterialCert, As9102OutsideProcessCert, AttributeMeasurement, BuildAs9102FaiInput,
+    CapaId, CapaStatus, Characteristic, CharacteristicKind, CheckVerdict, CorrectiveAction,
+    DigitalCheckEvidence, DigitalCheckKind, Disposition, DispositionDecision,
+    EffectivenessVerification, GaugeRecord, InspectionPlan, InspectionPlanId, InspectionRecord,
+    InspectionStage, InspectionVerdict, NcrId, NcrSeverity, NcrStatus, OpenCapaInput,
+    OpenNcrInput, PassFailVerdict, PhysicalMeasurement, QualityEngine, RecordInspectionInput,
+    validate_coc_readiness,
 };
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -1520,4 +1523,407 @@ fn rt5_p10_p1_02_replay_guards_duplicates_lifecycle_malformed_aggregate_id_and_j
         )
         .unwrap();
     assert_eq!(open3.journal_entry.unwrap().id, "JE-QRN-NCR-3-0004");
+}
+
+#[test]
+fn cnc_gdt_characteristics_gauge_calibration_expiry_as9102_fai_and_honest_coc_gate() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("owen");
+    let inspector = qa_inspector();
+    let company = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let mut engine = QualityEngine::new("writer-cnc-qm");
+
+    // 1. Backwards compatibility: legacy Characteristic JSON without `kind` / `datum_refs` deserializes cleanly!
+    let legacy_json = r#"{
+        "id": "CH-LEGACY",
+        "name": "Legacy Width",
+        "nominal": "25.00",
+        "lower_tol": "-0.05",
+        "upper_tol": "0.05",
+        "unit": "mm",
+        "critical": true
+    }"#;
+    let legacy_ch: Characteristic = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy_ch.kind, CharacteristicKind::LinearDimension);
+    assert!(legacy_ch.datum_refs.is_empty());
+
+    // 2. Build full CNC GD&T + Attribute Pass/Fail InspectionPlan covering all 9 CharacteristicKinds!
+    let plan = InspectionPlan {
+        id: InspectionPlanId::new("IP-CNC-MANIFOLD-FAI"),
+        part_id: PartId::new("MANIFOLD-6061"),
+        revision: Revision::new("B"),
+        stage: InspectionStage::FinalFat,
+        title: "CNC Aerospace Manifold AS9102 First Article".into(),
+        characteristics: vec![
+            Characteristic::bilateral(
+                "B1-LEN",
+                "Overall Length",
+                Decimal::new(50000, 3),
+                Decimal::new(-50, 3),
+                Decimal::new(50, 3),
+                Unit::Mm,
+            )
+            .with_drawing_zone("B3"),
+            Characteristic::diameter(
+                "B2-BORE",
+                "Main Bearing Bore",
+                Decimal::new(25000, 3),
+                Decimal::ZERO,
+                Decimal::new(20, 3),
+                Unit::Mm,
+            )
+            .with_critical(true)
+            .with_drawing_zone("C4"),
+            Characteristic::gdt(
+                "B3-TP",
+                "Bolt Pattern True Position",
+                CharacteristicKind::TruePositionGdt,
+                Decimal::new(50, 3),
+                Unit::Mm,
+                vec!["A".into(), "B".into(), "C".into()],
+            )
+            .with_drawing_zone("C5"),
+            Characteristic::gdt(
+                "B4-FLAT",
+                "Datum A Mounting Face Flatness",
+                CharacteristicKind::FlatnessGdt,
+                Decimal::new(25, 3),
+                Unit::Mm,
+                vec![],
+            ),
+            Characteristic::gdt(
+                "B5-PERP",
+                "Bore Axis Perpendicularity to A",
+                CharacteristicKind::PerpendicularityGdt,
+                Decimal::new(20, 3),
+                Unit::Mm,
+                vec!["A".into()],
+            ),
+            Characteristic::gdt(
+                "B6-RUNOUT",
+                "Pilot Boss Circular Runout",
+                CharacteristicKind::RunoutGdt,
+                Decimal::new(15, 3),
+                Unit::Mm,
+                vec!["A".into()],
+            ),
+            Characteristic::surface_finish_ra(
+                "B7-RA",
+                "Sealing Land Surface Finish",
+                Decimal::new(16, 1), // 1.6 um (recorded in Mm/unit)
+                Unit::Mm,
+            ),
+            Characteristic::thread_plug_go_nogo("B8-M6", "M6x1.0 6H Port Threads", "M6x1.0-6H GO/NO-GO")
+                .with_drawing_zone("D2"),
+            Characteristic::visual_finish("B9-ANOD", "Type III Hard Anodize Coverage", "MIL-A-8625 Class 2 Black")
+                .with_drawing_zone("NOTES"),
+        ],
+        required_digital_checks: vec![],
+        atex_certificate_ref: None,
+    };
+    engine.register_plan(plan).unwrap();
+
+    // 3. Register calibrated gauges (one valid, one EXPIRED before inspection date!)
+    engine
+        .register_gauge(
+            &store,
+            &admin,
+            company.clone(),
+            plant.clone(),
+            GaugeRecord {
+                gauge_id: "CMM-ZEISS-01".into(),
+                name: "Zeiss Contura CMM".into(),
+                serial_no: "SN-CMM-9901".into(),
+                calibration_due_date: d(2026, 12, 31),
+                cert_ref: "NIST-CAL-2026-441".into(),
+            },
+        )
+        .unwrap();
+    engine
+        .register_gauge(
+            &store,
+            &admin,
+            company.clone(),
+            plant.clone(),
+            GaugeRecord {
+                gauge_id: "PLUG-M6-6H-02".into(),
+                name: "M6x1.0 6H Thread Plug Gauge".into(),
+                serial_no: "SN-TPG-204".into(),
+                calibration_due_date: d(2026, 10, 15),
+                cert_ref: "NIST-TPG-2026-08".into(),
+            },
+        )
+        .unwrap();
+    engine
+        .register_gauge(
+            &store,
+            &admin,
+            company.clone(),
+            plant.clone(),
+            GaugeRecord {
+                gauge_id: "MIC-EXPIRED-99".into(),
+                name: "Mitutoyo 0-25mm Micrometer (OVERDUE)".into(),
+                serial_no: "SN-MIC-0099".into(),
+                calibration_due_date: d(2026, 6, 30), // Expired before 2026-07-08!
+                cert_ref: "NIST-MIC-2025-11".into(),
+            },
+        )
+        .unwrap();
+
+    // 4. HONEST CoC GATE: Zero inspections -> MUST FAIL CLOSED with `COC_EVIDENCE_MISSING`!
+    let err_zero = engine.validate_coc_readiness("WO-CNC-100").unwrap_err();
+    assert!(
+        err_zero.to_string().contains("COC_EVIDENCE_MISSING"),
+        "expected COC_EVIDENCE_MISSING, got: {err_zero}"
+    );
+
+    // Fabricated empty-measurement "PASS" record (like legacy stub CoC) -> MUST ALSO FAIL CLOSED!
+    let fabricated_stub = InspectionRecord {
+        id: "INSP-FAKE-10MM".into(),
+        company: company.clone(),
+        plant: plant.clone(),
+        plan_id: InspectionPlanId::new("IP-CNC-MANIFOLD-FAI"),
+        part_id: PartId::new("MANIFOLD-6061"),
+        revision: Revision::new("B"),
+        stage: InspectionStage::FinalFat,
+        lot_id: None,
+        serial_no: None,
+        work_order_id: Some("WO-CNC-100".into()),
+        purchase_order_id: None,
+        wbs_id: None,
+        inspector_id: "auto-stub".into(),
+        inspected_at: d(2026, 7, 8),
+        git_commit: None,
+        digital_checks: vec![],
+        measurements: vec![],
+        evaluated_results: vec![],
+        coupon_vs_cad_deltas: vec![],
+        failure_reasons: vec![],
+        verdict: InspectionVerdict::Pass,
+    };
+    let err_fake = validate_coc_readiness(&[fabricated_stub], "WO-CNC-100").unwrap_err();
+    assert!(
+        err_fake.to_string().contains("COC_EVIDENCE_MISSING"),
+        "fabricated zero-measurement PASS CoC must fail closed: {err_fake}"
+    );
+
+    // 5. Recording an inspection with an EXPIRED gauge (2026-07-08 > 2026-06-30) MUST FAIL CLOSED
+    //    with `GAUGE_CALIBRATION_EXPIRED`!
+    let err_expired = engine
+        .record_inspection_with_attributes(
+            &store,
+            &inspector,
+            RecordInspectionInput {
+                id: "INSP-EXPIRED-TRY".into(),
+                company: company.clone(),
+                plant: plant.clone(),
+                plan_id: InspectionPlanId::new("IP-CNC-MANIFOLD-FAI"),
+                lot_id: Some(LotId::new("HEAT-6061-88A")),
+                serial_no: Some(SerialNo::new("SN-MAN-001")),
+                work_order_id: Some("WO-CNC-100".into()),
+                purchase_order_id: None,
+                wbs_id: None,
+                inspected_at: d(2026, 7, 8),
+                git_commit: None,
+                digital_checks: vec![],
+                measurements: vec![PhysicalMeasurement {
+                    characteristic_id: "B1-LEN".into(),
+                    sample_no: 1,
+                    measured: Qty::new(Decimal::new(50010, 3), Unit::Mm),
+                    is_coupon: false,
+                    gauge_id: Some("MIC-EXPIRED-99".into()),
+                    notes: None,
+                }],
+            },
+            vec![],
+        )
+        .unwrap_err();
+    assert!(
+        err_expired.to_string().contains("GAUGE_CALIBRATION_EXPIRED"),
+        "expired gauge must return GAUGE_CALIBRATION_EXPIRED, got: {err_expired}"
+    );
+
+    // 6. Record REAL calibrated inspection covering all 7 numerical/GD&T + 2 attribute Pass/Fail checks!
+    let real_insp = engine
+        .record_inspection_with_attributes(
+            &store,
+            &inspector,
+            RecordInspectionInput {
+                id: "INSP-FAI-001".into(),
+                company: company.clone(),
+                plant: plant.clone(),
+                plan_id: InspectionPlanId::new("IP-CNC-MANIFOLD-FAI"),
+                lot_id: Some(LotId::new("HEAT-6061-88A")),
+                serial_no: Some(SerialNo::new("SN-MAN-001")),
+                work_order_id: Some("WO-CNC-100".into()),
+                purchase_order_id: None,
+                wbs_id: None,
+                inspected_at: d(2026, 7, 8),
+                git_commit: Some("deadbeef1234".into()),
+                digital_checks: vec![],
+                measurements: vec![
+                    PhysicalMeasurement {
+                        characteristic_id: "B1-LEN".into(),
+                        sample_no: 1,
+                        measured: Qty::new(Decimal::new(50012, 3), Unit::Mm),
+                        is_coupon: false,
+                        gauge_id: Some("CMM-ZEISS-01".into()),
+                        notes: None,
+                    },
+                    PhysicalMeasurement {
+                        characteristic_id: "B2-BORE".into(),
+                        sample_no: 1,
+                        measured: Qty::new(Decimal::new(25008, 3), Unit::Mm),
+                        is_coupon: false,
+                        gauge_id: Some("CMM-ZEISS-01".into()),
+                        notes: None,
+                    },
+                    PhysicalMeasurement {
+                        characteristic_id: "B3-TP".into(),
+                        sample_no: 1,
+                        measured: Qty::new(Decimal::new(21, 3), Unit::Mm),
+                        is_coupon: false,
+                        gauge_id: Some("CMM-ZEISS-01".into()),
+                        notes: None,
+                    },
+                    PhysicalMeasurement {
+                        characteristic_id: "B4-FLAT".into(),
+                        sample_no: 1,
+                        measured: Qty::new(Decimal::new(9, 3), Unit::Mm),
+                        is_coupon: false,
+                        gauge_id: Some("CMM-ZEISS-01".into()),
+                        notes: None,
+                    },
+                    PhysicalMeasurement {
+                        characteristic_id: "B5-PERP".into(),
+                        sample_no: 1,
+                        measured: Qty::new(Decimal::new(11, 3), Unit::Mm),
+                        is_coupon: false,
+                        gauge_id: Some("CMM-ZEISS-01".into()),
+                        notes: None,
+                    },
+                    PhysicalMeasurement {
+                        characteristic_id: "B6-RUNOUT".into(),
+                        sample_no: 1,
+                        measured: Qty::new(Decimal::new(7, 3), Unit::Mm),
+                        is_coupon: false,
+                        gauge_id: Some("CMM-ZEISS-01".into()),
+                        notes: None,
+                    },
+                    PhysicalMeasurement {
+                        characteristic_id: "B7-RA".into(),
+                        sample_no: 1,
+                        measured: Qty::new(Decimal::new(8, 1), Unit::Mm),
+                        is_coupon: false,
+                        gauge_id: Some("CMM-ZEISS-01".into()),
+                        notes: None,
+                    },
+                ],
+            },
+            vec![
+                AttributeMeasurement {
+                    characteristic_id: "B8-M6".into(),
+                    sample_no: 1,
+                    verdict: PassFailVerdict {
+                        passed: true,
+                        gauge_used: "PLUG-M6-6H-02".into(),
+                        note: "GO engages full depth; NO-GO stops at 1.5 turns".into(),
+                    },
+                    gauge_id: Some("PLUG-M6-6H-02".into()),
+                },
+                AttributeMeasurement {
+                    characteristic_id: "B9-ANOD".into(),
+                    sample_no: 1,
+                    verdict: PassFailVerdict {
+                        passed: true,
+                        gauge_used: "VISUAL-10X".into(),
+                        note: "Uniform black Type III hardcoat, zero rack marks on datum A".into(),
+                    },
+                    gauge_id: None,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(real_insp.record.verdict, InspectionVerdict::Pass);
+    assert_eq!(real_insp.record.evaluated_results.len(), 9);
+
+    // 7. CoC gate NOW PASSES with real evidence!
+    let coc_report = engine.validate_coc_readiness("WO-CNC-100").unwrap();
+    assert_eq!(coc_report.inspection_count, 1);
+    assert_eq!(coc_report.physical_measurement_count, 7);
+    assert_eq!(coc_report.attribute_result_count, 2);
+    assert_eq!(coc_report.total_evaluated_results, 9);
+
+    // 8. Build complete AS9102 FAI Package (Forms 1, 2, 3) strictly from real inspections, MTR & anodize certs!
+    let fai = engine
+        .build_as9102_fai(BuildAs9102FaiInput {
+            fai_report_number: "FAI-2026-0100".into(),
+            work_order_id: "WO-CNC-100".into(),
+            part_name: "Hydraulic Manifold 6061-T6".into(),
+            organization_name: "Owen Precision CNC LLC".into(),
+            fai_date: d(2026, 7, 9),
+            prepared_by: "qa-lead-01".into(),
+            full_fai: true,
+            sub_assembly_part_numbers: vec![],
+            material_certs: vec![As9102MaterialCert {
+                material_spec: "AMS-QQ-A-250/11".into(),
+                part_or_alloy: "6061-T651 Bar 2x2".into(),
+                heat_lot_number: LotId::new("HEAT-6061-88A"),
+                supplier_name: "Alro Steel".into(),
+                mtr_cert_ref: "MTR-ALRO-88412".into(),
+                received_date: Some(d(2026, 6, 20)),
+            }],
+            outside_process_certs: vec![As9102OutsideProcessCert {
+                process_name: "Hardcoat Anodize".into(),
+                process_spec: "MIL-A-8625 Type III Class 2 Black".into(),
+                vendor_name: "Midwest Metal Finishing".into(),
+                cert_ref: "CERT-ANOD-991".into(),
+                lot_or_batch_ref: Some("BATCH-772".into()),
+                completed_date: Some(d(2026, 7, 8)),
+            }],
+            functional_test_refs: vec![],
+            require_mtr_certs: true,
+        })
+        .unwrap();
+
+    assert_eq!(fai.form1.fai_report_number, "FAI-2026-0100");
+    assert_eq!(fai.form1.overall_verdict, InspectionVerdict::Pass);
+    assert_eq!(fai.form1.serial_number, Some(SerialNo::new("SN-MAN-001")));
+    assert_eq!(fai.form2.material_certs.len(), 1);
+    assert_eq!(fai.form2.outside_process_certs.len(), 1);
+    assert_eq!(fai.form3.total_characteristics, 9);
+    assert_eq!(fai.form3.passed_characteristics, 9);
+    assert_eq!(fai.form3.failed_characteristics, 0);
+    // Verify NIST gauge serial & cert propagated onto Form 3 rows!
+    let bore_row = fai
+        .form3
+        .rows
+        .iter()
+        .find(|r| r.characteristic_id == "B2-BORE")
+        .unwrap();
+    assert_eq!(bore_row.kind, CharacteristicKind::Diameter);
+    assert_eq!(bore_row.gauge_serial_no.as_deref(), Some("SN-CMM-9901"));
+    assert_eq!(bore_row.gauge_cert_ref.as_deref(), Some("NIST-CAL-2026-441"));
+    let thread_row = fai
+        .form3
+        .rows
+        .iter()
+        .find(|r| r.characteristic_id == "B8-M6")
+        .unwrap();
+    assert_eq!(thread_row.kind, CharacteristicKind::ThreadPlugGoNoGo);
+    assert!(thread_row.measured_result.starts_with("PASS (PLUG-M6-6H-02)"));
+    assert_eq!(thread_row.gauge_serial_no.as_deref(), Some("SN-TPG-204"));
+
+    // 9. Replay preserves GaugeRegistry and expired gauge rejection after reload!
+    let mut replayed = QualityEngine::new("replay-qm");
+    replayed
+        .replay_from_store(&store, Some(&company))
+        .unwrap();
+    assert_eq!(replayed.gauge_registry().len(), 3);
+    let err_after_reload = replayed
+        .gauge_registry()
+        .validate_gauge("MIC-EXPIRED-99", d(2026, 7, 8))
+        .unwrap_err();
+    assert!(err_after_reload.to_string().contains("GAUGE_CALIBRATION_EXPIRED"));
 }

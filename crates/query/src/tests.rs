@@ -464,3 +464,31 @@ fn a_ray_from_inside_a_solid_leaves_through_a_face_whose_outward_normal_it_names
     assert_eq!(from_above["hit"]["leaving"], false);
     Ok(())
 }
+
+#[test]
+fn cnc_analysis_query_and_dual_display_units_report_imperial_metrics() -> Result<()> {
+    let p = scene(vec![cube("block", 25.4, [0.0; 3])]);
+    let cnc = ask(&p, json!({"op": "cnc_analysis", "units": "dual"}))?;
+    let solid = &cnc["data"]["solids"][0];
+    near(&solid["volume_in3"], 1.0);
+    near(&solid["obb_in"][0], 1.0);
+    assert!(solid["recommended_bar_stock_in"]["billet_volume_in3"].as_f64().unwrap() > 1.0);
+    assert!(solid["mrr_pct"].as_f64().unwrap() > 0.0);
+    assert!(solid["estimated_setups"].as_u64().unwrap() >= 1);
+    assert!(solid["alloy_mass_lb"]["6061-T6"].as_f64().unwrap() > 0.09);
+    assert!(solid["alloy_mass_lb"]["304 SS"].as_f64().unwrap() > 0.28);
+    assert!(solid["alloy_mass_lb"]["1018 Steel"].as_f64().unwrap() > 0.27);
+    assert!(solid["alloy_mass_lb"]["Delrin"].as_f64().unwrap() > 0.04);
+
+    let where_dual = answer_with_units(
+        &p,
+        &Query::Where { pattern: String::new() },
+        DisplayUnits::Dual,
+    )?;
+    assert_eq!(where_dual["display_units"], "dual");
+    let part = &where_dual["data"]["parts"][0];
+    near(&part["size_in"][0], 1.0);
+    near(&part["volume_in3"], 1.0);
+    assert!(part["alloy_mass_lb"]["6061-T6"].as_f64().unwrap() > 0.09);
+    Ok(())
+}

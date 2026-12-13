@@ -9,7 +9,9 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::inspection::{InspectionRecord, RecordInspectionInput};
+use crate::fai::{As9102FaiPackage, BuildAs9102FaiInput, CocReadinessReport, validate_coc_readiness};
+use crate::gauge::{GaugeRecord, GaugeRegistry};
+use crate::inspection::{AttributeMeasurement, InspectionRecord, RecordInspectionInput};
 use crate::ncr::{
     Capa, CapaId, CapaStatus, CorrectiveAction, Disposition, DispositionDecision,
     EffectivenessVerification, Ncr, NcrId, NcrSeverity, NcrStatus,
@@ -75,6 +77,11 @@ pub struct CapaOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct GaugeRegisteredPayload {
+    gauge: GaugeRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct InspectionRecordedPayload {
     record: InspectionRecord,
 }
@@ -112,12 +119,15 @@ struct CapaClosedPayload {
     closed_ncrs: Vec<NcrId>,
 }
 
-/// Event-sourced Quality Management Engine covering inspection plans, CAD digital + physical
-/// inspection records, quarantined NCR dispositions (with balanced GL entries), and CAPA closure.
+/// Event-sourced Quality Management Engine covering inspection plans, calibrated gauges,
+/// CAD digital + physical/attribute inspection records, AS9102 FAI & CoC gates,
+/// quarantined NCR dispositions (with balanced GL entries), and CAPA closure.
 #[derive(Debug, Default)]
 pub struct QualityEngine {
     pub writer_id: String,
     plans: BTreeMap<InspectionPlanId, InspectionPlan>,
+    gauges: GaugeRegistry,
+    require_registered_gauges: bool,
     inspections: BTreeMap<String, InspectionRecord>,
     ncrs: BTreeMap<NcrId, Ncr>,
     capas: BTreeMap<CapaId, Capa>,
@@ -129,6 +139,8 @@ impl QualityEngine {
         Self {
             writer_id: writer_id.into(),
             plans: BTreeMap::new(),
+            gauges: GaugeRegistry::new(),
+            require_registered_gauges: false,
             inspections: BTreeMap::new(),
             ncrs: BTreeMap::new(),
             capas: BTreeMap::new(),
@@ -142,8 +154,76 @@ impl QualityEngine {
         Ok(())
     }
 
+    /// Registers a calibrated gauge in memory (for unit/offline use without persisting an event).
+    pub fn register_gauge_in_memory(&mut self, gauge: GaugeRecord) -> ErpResult<()> {
+        self.gauges.register(gauge)
+    }
+
+    /// Persists a calibrated [`GaugeRecord`] into `store` via `qm.gauge_registered` and registers
+    /// it in the engine's live [`GaugeRegistry`].
+    pub fn register_gauge(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        company: CompanyCode,
+        plant: PlantId,
+        gauge: GaugeRecord,
+    ) -> ErpResult<EventEnvelope> {
+        Authorizer::check(actor, Permission::WriteDraft, &company, Some(&plant))?;
+        gauge.validate()?;
+        let ev = EventEnvelope::new(
+            company,
+            Some(plant),
+            actor.id.clone(),
+            self.writer_id.clone(),
+            "qm",
+            gauge.gauge_id.clone(),
+            "qm.gauge_registered",
+            serde_json::to_value(GaugeRegisteredPayload {
+                gauge: gauge.clone(),
+            })?,
+        );
+        let appended = store.append(&[ev])?;
+        self.gauges.register(gauge)?;
+        appended
+            .into_iter()
+            .next()
+            .ok_or_else(|| ErpError::Storage("qm.gauge_registered not appended".into()))
+    }
+
+    pub fn gauge_registry(&self) -> &GaugeRegistry {
+        &self.gauges
+    }
+
+    pub fn gauge_registry_mut(&mut self) -> &mut GaugeRegistry {
+        &mut self.gauges
+    }
+
+    /// When enabled, every physical/attribute measurement MUST reference a registered, calibrated
+    /// gauge in [`Self::gauge_registry`] (unregistered or missing `gauge_id` fails closed).
+    pub fn set_require_registered_gauges(&mut self, strict: bool) {
+        self.require_registered_gauges = strict;
+    }
+
     pub fn plan(&self, id: &InspectionPlanId) -> Option<&InspectionPlan> {
         self.plans.get(id)
+    }
+
+    pub fn plans(&self) -> &BTreeMap<InspectionPlanId, InspectionPlan> {
+        &self.plans
+    }
+
+    /// Fail-closed CoC readiness check over all recorded inspections in this engine for `work_order_id`.
+    pub fn validate_coc_readiness(&self, work_order_id: &str) -> ErpResult<CocReadinessReport> {
+        let all: Vec<InspectionRecord> = self.inspections.values().cloned().collect();
+        validate_coc_readiness(&all, work_order_id)
+    }
+
+    /// Compiles a complete AS9102 Rev C First Article Inspection package (Forms 1, 2, 3) strictly
+    /// from real recorded inspections, registered plans, and calibrated gauges.
+    pub fn build_as9102_fai(&self, input: BuildAs9102FaiInput) -> ErpResult<As9102FaiPackage> {
+        let all: Vec<InspectionRecord> = self.inspections.values().cloned().collect();
+        As9102FaiPackage::build(input, &all, &self.plans, &self.gauges)
     }
 
     pub fn inspection(&self, id: &str) -> Option<&InspectionRecord> {
@@ -195,12 +275,27 @@ impl QualityEngine {
     }
 
     /// Evaluates physical measurements + BOMCAD CAD digital checks against the registered
-    /// [`InspectionPlan`], computes Pass/Fail verdict, and emits `qm.inspection_recorded`.
+    /// [`InspectionPlan`], validates calibrated gauges against [`GaugeRegistry`] (failing closed
+    /// with `GAUGE_CALIBRATION_EXPIRED` when `inspected_at > calibration_due_date`), computes
+    /// Pass/Fail verdict, and emits `qm.inspection_recorded`.
     pub fn record_inspection(
         &mut self,
         store: &dyn EventStore,
         actor: &Actor,
         input: RecordInspectionInput,
+    ) -> ErpResult<InspectionOutcome> {
+        self.record_inspection_with_attributes(store, actor, input, Vec::new())
+    }
+
+    /// Evaluates numerical [`PhysicalMeasurement`]s, attribute [`AttributeMeasurement`]s
+    /// ([`crate::PassFailVerdict`]), and BOMCAD CAD digital checks against the registered
+    /// [`InspectionPlan`] + [`GaugeRegistry`], emitting `qm.inspection_recorded`.
+    pub fn record_inspection_with_attributes(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        input: RecordInspectionInput,
+        attribute_measurements: Vec<AttributeMeasurement>,
     ) -> ErpResult<InspectionOutcome> {
         Authorizer::check(actor, Permission::PostStock, &input.company, Some(&input.plant))?;
         if self.inspections.contains_key(&input.id) {
@@ -213,7 +308,14 @@ impl QualityEngine {
             ErpError::NotFound(format!("inspection plan '{}' not found", input.plan_id))
         })?;
 
-        let record = InspectionRecord::evaluate(plan, actor.id.clone(), input)?;
+        let record = InspectionRecord::evaluate_with_attributes_and_gauges(
+            plan,
+            actor.id.clone(),
+            input,
+            &attribute_measurements,
+            Some(&self.gauges),
+            self.require_registered_gauges,
+        )?;
 
         let mut ev = EventEnvelope::new(
             record.company.clone(),
@@ -772,6 +874,7 @@ impl QualityEngine {
             ..Default::default()
         })?;
         let mut inspections: BTreeMap<String, InspectionRecord> = BTreeMap::new();
+        let mut gauges = GaugeRegistry::new();
         let mut ncrs: BTreeMap<NcrId, Ncr> = BTreeMap::new();
         let mut capas: BTreeMap<CapaId, Capa> = BTreeMap::new();
         let mut journal_seq: u64 = 0;
@@ -783,6 +886,16 @@ impl QualityEngine {
                 continue;
             }
             match ev.event_type.as_str() {
+                "qm.gauge_registered" => {
+                    let Ok(p) = serde_json::from_value::<GaugeRegisteredPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if ev.aggregate_id != p.gauge.gauge_id {
+                        continue;
+                    }
+                    let _ = gauges.register(p.gauge);
+                }
                 "qm.inspection_recorded" => {
                     let Ok(p) =
                         serde_json::from_value::<InspectionRecordedPayload>(ev.payload.clone())
@@ -927,6 +1040,9 @@ impl QualityEngine {
         }
 
         self.inspections = inspections;
+        if !gauges.is_empty() {
+            self.gauges = gauges;
+        }
         self.ncrs = ncrs;
         self.capas = capas;
         self.journal_seq = journal_seq;

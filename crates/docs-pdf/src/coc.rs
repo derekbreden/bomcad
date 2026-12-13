@@ -4,7 +4,7 @@
 
 use bomcad_erp_core::{LotId, PartId, Qty, Revision, SerialNo, WbsId};
 use bomcad_quality::{CheckVerdict, DigitalCheckKind, InspectionRecord, InspectionVerdict};
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use crate::pdf_writer::{
@@ -74,11 +74,13 @@ fn default_a4() -> bool {
     true
 }
 
-/// Renders a Certificate of Conformance PDF for a serialized industrial unit including
-/// shipped `SerialNo`, frozen as-built component lot genealogy, BOMCAD 3D `fit` clearance
-/// proof measurements (mm), physical QA inspection measurements, pass/fail badges,
-/// QA sign-off block, Code128 serial barcode, and verification QR code.
-pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>> {
+/// Validates Honest Certificate of Conformance invariants prior to PDF generation.
+///
+/// Refuses (`Err(PdfError::InvalidInput)`) if:
+/// - `certificate_id`, `serial_no`, or QA authority sign-off (`qa_engineer_name` / `inspector_id`) is empty;
+/// - `inspections` contains zero recorded physical measurements (`measurements.is_empty()` across all records);
+/// - any inspection record lacks an explicit `inspector_id` or valid `inspected_at` date.
+pub fn validate_coc_doc(data: &CertificateOfConformanceData) -> PdfResult<()> {
     if data.certificate_id.trim().is_empty() {
         return Err(PdfError::InvalidInput(
             "certificate_id cannot be empty".into(),
@@ -87,6 +89,78 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
     if data.serial_no.0.trim().is_empty() {
         return Err(PdfError::InvalidInput("serial_no cannot be empty".into()));
     }
+    if data.qa_sign_off.qa_engineer_name.trim().is_empty() {
+        return Err(PdfError::InvalidInput(
+            "honest CoC gate: qa_sign_off.qa_engineer_name cannot be empty".into(),
+        ));
+    }
+    if data.qa_sign_off.inspector_id.trim().is_empty() {
+        return Err(PdfError::InvalidInput(
+            "honest CoC gate: qa_sign_off.inspector_id cannot be empty".into(),
+        ));
+    }
+    if !(1970..=2999).contains(&data.qa_sign_off.signed_date.year()) {
+        return Err(PdfError::InvalidInput(format!(
+            "honest CoC gate: qa_sign_off.signed_date '{}' is not a valid calendar date",
+            data.qa_sign_off.signed_date
+        )));
+    }
+
+    let total_physical: usize = data
+        .inspections
+        .iter()
+        .map(|rec| rec.measurements.len())
+        .sum();
+    if total_physical == 0 {
+        return Err(PdfError::InvalidInput(
+            "honest CoC gate: cannot render Certificate of Conformance without recorded physical inspection measurements".into(),
+        ));
+    }
+
+    for rec in &data.inspections {
+        if rec.inspector_id.trim().is_empty() {
+            return Err(PdfError::InvalidInput(format!(
+                "honest CoC gate: inspection '{}' lacks an explicit inspector_id",
+                rec.id
+            )));
+        }
+        if !(1970..=2999).contains(&rec.inspected_at.year()) {
+            return Err(PdfError::InvalidInput(format!(
+                "honest CoC gate: inspection '{}' lacks a valid inspection date ({})",
+                rec.id, rec.inspected_at
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Resolves the quality-standard header badge honestly: never stamps `ISO 9001` / `ISO 9001:2015`
+/// unless the certifying company explicitly supplies its certification number in `atex_or_cert_ref`.
+pub fn resolved_quality_standard_badge(qa: &QaSignOff) -> Option<String> {
+    let std_label = qa.quality_standard.as_deref()?.trim();
+    if std_label.is_empty() {
+        return None;
+    }
+    let lower = std_label.to_ascii_lowercase();
+    let claims_iso_9001 = lower.contains("iso 9001") || lower.contains("iso9001");
+    let has_cert_number = qa
+        .atex_or_cert_ref
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if claims_iso_9001 && !has_cert_number {
+        return None;
+    }
+    Some(std_label.to_string())
+}
+
+/// Renders a Certificate of Conformance PDF for a serialized industrial unit including
+/// shipped `SerialNo`, frozen as-built component lot genealogy, BOMCAD 3D `fit` clearance
+/// proof measurements (mm), physical QA inspection measurements, pass/fail badges,
+/// QA sign-off block, Code128 serial barcode, and verification QR code.
+pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>> {
+    validate_coc_doc(data)?;
 
     let page_size = if data.page_size_a4 {
         PageSize::A4
@@ -124,6 +198,8 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
         data.serial_no
     );
     meta.author = data.manufacturer.name.clone();
+    meta.header_eyebrow = Some(data.manufacturer.name.clone());
+    meta.show_barcode = true;
 
     let mut doc = PdfDocument::new(page_size, meta);
 
@@ -139,7 +215,7 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
     );
 
     let wbs_badge = data.wbs_id.as_ref().map(|w| format!("WBS: {w}"));
-    let std_badge = data.qa_sign_off.quality_standard.clone();
+    let std_badge = resolved_quality_standard_badge(&data.qa_sign_off);
     let mut badges: Vec<(&str, BadgeStyle)> = vec![(overall_label, overall_style)];
     if let Some(ref wb) = wbs_badge {
         badges.push((wb.as_str(), BadgeStyle::Teal));
@@ -304,7 +380,10 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
                 ""
             };
             phys_rows.push(TableRow::new(vec![
-                CellContent::Monospace(rec.id.clone()),
+                CellContent::Monospace(format!(
+                    "{}\n{} · {}",
+                    rec.id, rec.inspector_id, rec.inspected_at
+                )),
                 CellContent::Monospace(r.characteristic_id.clone()),
                 CellContent::Text(sample_tag),
                 CellContent::Monospace(format!("{} {unit}", format_fixed(r.nominal, 3))),

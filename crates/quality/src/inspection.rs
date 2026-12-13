@@ -7,7 +7,11 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::plan::{DigitalCheckKind, InspectionPlan, InspectionPlanId, InspectionStage};
+use crate::gauge::GaugeRegistry;
+use crate::plan::{
+    CharacteristicKind, DigitalCheckKind, InspectionPlan, InspectionPlanId, InspectionStage,
+    PassFailVerdict,
+};
 
 /// Outcome of a single BOMCAD digital CAD check (`fit`, `rule`, or `print`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -61,11 +65,25 @@ pub struct PhysicalMeasurement {
     pub notes: Option<String>,
 }
 
-/// Auto-evaluated physical measurement line recorded on an [`InspectionRecord`].
+/// Single attribute Pass/Fail shop-floor inspection check (e.g., M6x1.0 6H thread plug Go/No-Go
+/// or Type III hard anodize visual finish) recorded alongside numerical measurements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttributeMeasurement {
+    pub characteristic_id: String,
+    pub sample_no: u32,
+    pub verdict: PassFailVerdict,
+    /// Optional registered [`crate::GaugeRecord`] ID checked against [`GaugeRegistry`] calibration due dates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gauge_id: Option<String>,
+}
+
+/// Auto-evaluated physical or attribute measurement line recorded on an [`InspectionRecord`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharacteristicResult {
     pub characteristic_id: String,
     pub sample_no: u32,
+    #[serde(default)]
+    pub kind: CharacteristicKind,
     pub measured_in_plan_unit: Qty,
     #[serde(with = "rust_decimal::serde::str")]
     pub nominal: Decimal,
@@ -77,6 +95,12 @@ pub struct CharacteristicResult {
     pub deviation: Decimal,
     pub passed: bool,
     pub is_coupon: bool,
+    /// Populated for attribute Pass/Fail checks (thread plug Go/No-Go, visual finish, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute_verdict: Option<PassFailVerdict>,
+    /// Gauge ID used to capture this measurement (for calibration & AS9102 Form 3 traceability).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gauge_id: Option<String>,
 }
 
 /// Quantitative correlation between CAD digital check prediction (e.g. `bomcad-fit` clearance)
@@ -162,12 +186,45 @@ impl InspectionRecord {
         inspector_id: impl Into<String>,
         input: RecordInspectionInput,
     ) -> ErpResult<Self> {
-        let mut evaluated_results = Vec::with_capacity(input.measurements.len());
+        Self::evaluate_with_attributes_and_gauges(plan, inspector_id, input, &[], None, false)
+    }
+
+    /// Evaluates numerical [`PhysicalMeasurement`]s, attribute [`AttributeMeasurement`]s
+    /// ([`PassFailVerdict`]), digital CAD checks, and [`GaugeRegistry`] calibration currency
+    /// against `plan`.
+    ///
+    /// Fails closed with `Err(ErpError::Validation("GAUGE_CALIBRATION_EXPIRED: ..."))` whenever
+    /// any measurement references an expired calibrated gauge (`input.inspected_at > calibration_due_date`).
+    pub fn evaluate_with_attributes_and_gauges(
+        plan: &InspectionPlan,
+        inspector_id: impl Into<String>,
+        input: RecordInspectionInput,
+        attribute_measurements: &[AttributeMeasurement],
+        gauge_registry: Option<&GaugeRegistry>,
+        require_registered_gauges: bool,
+    ) -> ErpResult<Self> {
+        let mut evaluated_results =
+            Vec::with_capacity(input.measurements.len() + attribute_measurements.len());
         let mut failure_reasons = Vec::new();
         let mut measured_char_ids: BTreeSet<String> = BTreeSet::new();
 
-        // 1. Evaluate every physical measurement against plan characteristic tolerances.
+        // 1. Evaluate every numerical physical measurement against plan characteristic tolerances
+        //    and validate calibrated gauge expiration.
         for m in &input.measurements {
+            if let Some(reg) = gauge_registry {
+                if let Some(gid) = m.gauge_id.as_deref() {
+                    if require_registered_gauges {
+                        reg.validate_gauge(gid, input.inspected_at)?;
+                    } else {
+                        reg.validate_if_registered(gid, input.inspected_at)?;
+                    }
+                } else if require_registered_gauges {
+                    return Err(ErpError::Validation(format!(
+                        "measurement for characteristic '{}' sample {} requires a registered gauge_id",
+                        m.characteristic_id, m.sample_no
+                    )));
+                }
+            }
             let ch = plan.characteristic(&m.characteristic_id).ok_or_else(|| {
                 ErpError::NotFound(format!(
                     "characteristic '{}' not found in inspection plan '{}'",
@@ -192,6 +249,7 @@ impl InspectionRecord {
             evaluated_results.push(CharacteristicResult {
                 characteristic_id: ch.id.clone(),
                 sample_no: m.sample_no,
+                kind: ch.kind,
                 measured_in_plan_unit: eval.measured_in_plan_unit,
                 nominal: ch.nominal,
                 min_limit: eval.min_limit,
@@ -199,6 +257,57 @@ impl InspectionRecord {
                 deviation: eval.deviation,
                 passed: eval.passed,
                 is_coupon: m.is_coupon,
+                attribute_verdict: None,
+                gauge_id: m.gauge_id.clone(),
+            });
+        }
+
+        // 1b. Evaluate attribute Pass/Fail measurements (Thread Go/No-Go, Visual Finish, etc.)
+        //     and validate calibrated gauge expiration.
+        for attr in attribute_measurements {
+            let effective_gauge_id = attr
+                .gauge_id
+                .as_deref()
+                .unwrap_or(attr.verdict.gauge_used.as_str());
+            if let Some(reg) = gauge_registry {
+                if require_registered_gauges {
+                    reg.validate_gauge(effective_gauge_id, input.inspected_at)?;
+                } else {
+                    reg.validate_if_registered(effective_gauge_id, input.inspected_at)?;
+                }
+            }
+            let ch = plan.characteristic(&attr.characteristic_id).ok_or_else(|| {
+                ErpError::NotFound(format!(
+                    "characteristic '{}' not found in inspection plan '{}'",
+                    attr.characteristic_id, plan.id
+                ))
+            })?;
+            let eval = ch.evaluate_pass_fail(&attr.verdict)?;
+            measured_char_ids.insert(ch.id.clone());
+
+            if !eval.passed {
+                failure_reasons.push(format!(
+                    "Attribute characteristic '{}' (sample {}, gauge '{}') FAILED: {}",
+                    ch.id, attr.sample_no, attr.verdict.gauge_used, attr.verdict.note
+                ));
+            }
+
+            evaluated_results.push(CharacteristicResult {
+                characteristic_id: ch.id.clone(),
+                sample_no: attr.sample_no,
+                kind: ch.kind,
+                measured_in_plan_unit: eval.measured_in_plan_unit,
+                nominal: ch.nominal,
+                min_limit: eval.min_limit,
+                max_limit: eval.max_limit,
+                deviation: eval.deviation,
+                passed: eval.passed,
+                is_coupon: false,
+                attribute_verdict: Some(attr.verdict.clone()),
+                gauge_id: attr
+                    .gauge_id
+                    .clone()
+                    .or_else(|| Some(attr.verdict.gauge_used.clone())),
             });
         }
 

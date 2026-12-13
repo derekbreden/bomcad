@@ -1,24 +1,201 @@
-use chrono::NaiveDate;
+use std::collections::BTreeSet;
+
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use bomcad_compliance::us_tax::{
+    TaxableCategory, UsTaxRateEntry, normalize_us_state,
+};
 use bomcad_compliance::{
     ExemptionCertificate, ExemptionKind, NexusConfig, StateNexus, UsRateTable, UsSalesTaxPack,
 };
 use bomcad_erp_core::{
-    CompliancePack, CostCenter, Currency, ErpError, ErpResult, EventEnvelope,
-    EventFilter, EventStore, FiscalPeriod, InvoiceKind, JournalEntry, JournalLine, PartId,
-    PartyTaxInfo, TaxInvoice, TaxInvoiceLine, Unit, accounts,
+    AccountCode, AccountType, CompliancePack, CostCenter, Currency, DimensionTags, ErpError,
+    ErpResult, EventEnvelope, EventFilter, EventStore, FiscalPeriod, InvoiceKind, JournalEntry,
+    JournalLine, PartId, PartyTaxInfo, TaxInvoice, TaxInvoiceLine, Unit, accounts,
 };
-use bomcad_finance::{PayrollBatch, PayrollCostCenterLine};
 
-use crate::accounts::{build_finance_engine, load_accounts_catalog, require_active_account, small_biz_accounts};
+use crate::accounts::{
+    AccountRole, CreateAccountRequest, build_finance_engine, create_account, load_accounts_catalog,
+    require_active_account, small_biz_accounts,
+};
 use crate::purchasing::company_party_info;
 use crate::types::{ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, round_ccy};
 use crate::vault::BooksWorkspace;
 
-/// Request to calculate bounded US destination sales tax for a named jurisdiction & date.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// IRS Form 4136 credit rate per gallon for undyed diesel used off-road ($0.244 excise - $0.001 LUST).
+pub const FORM_4136_UNDYED_DIESEL_RATE: &str = "0.243";
+/// IRS Form 4136 credit rate per gallon for gasoline used off-road ($0.184 excise - $0.001 LUST).
+pub const FORM_4136_GASOLINE_RATE: &str = "0.183";
+
+// ============================================================================
+// 1. Persisted Company TaxProfile & Bounded US Sales Tax
+// ============================================================================
+
+/// Persisted company US sales tax configuration stored in the private vault's event log.
+///
+/// Eliminates the need to supply transient `nexus_states`, exemption certificates, or custom
+/// municipal overrides on every `calculate_bounded_us_tax` call.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TaxProfile {
+    /// Two-letter US state codes where the company has registered sales tax nexus.
+    #[serde(default)]
+    pub nexus_states: Vec<String>,
+    /// Detailed per-state nexus registrations (physical/economic, registration ID, effective dates).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub state_registrations: Vec<StateNexus>,
+    /// Saved buyer/company exemption certificates (resale, NE Form 13 manufacturing/agricultural, etc.).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exemption_certificates: Vec<ExemptionCertificate>,
+    /// Custom structured destination rate overrides layered over the built-in 50-state+DC table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_rate_overrides: Vec<UsTaxRateEntry>,
+    /// Optional custom CSV rate table rows layered over the built-in 50-state+DC table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_rate_table_csv: Option<String>,
+    /// Optional default item/service taxability category for this company.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_item_category: Option<TaxableCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+}
+
+/// Request to persist or replace the company's [`TaxProfile`] in the vault's event store.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpsertTaxProfileRequest {
+    #[serde(default)]
+    pub nexus_states: Vec<String>,
+    #[serde(default)]
+    pub state_registrations: Vec<StateNexus>,
+    #[serde(default)]
+    pub exemption_certificates: Vec<ExemptionCertificate>,
+    #[serde(default)]
+    pub custom_rate_overrides: Vec<UsTaxRateEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_rate_table_csv: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_item_category: Option<TaxableCategory>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+/// Persists the company's [`TaxProfile`] (nexus states, exemption certs, custom overrides) in
+/// the vault event store so subsequent tax calculations use durable company settings.
+pub fn upsert_tax_profile(
+    ws: &BooksWorkspace,
+    req: UpsertTaxProfileRequest,
+) -> ErpResult<TaxProfile> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.tax.profile.upsert")?;
+
+    let mut nexus_set: BTreeSet<String> = BTreeSet::new();
+    for st in &req.nexus_states {
+        let trimmed = st.trim();
+        if !trimmed.is_empty() {
+            nexus_set.insert(normalize_us_state(trimmed)?);
+        }
+    }
+
+    let mut regs = Vec::with_capacity(req.state_registrations.len());
+    for mut reg in req.state_registrations {
+        let code = normalize_us_state(&reg.state)?;
+        if reg.registration_id.trim().is_empty() {
+            return Err(ErpError::Validation(format!(
+                "nexus registration_id for state {code} cannot be empty"
+            )));
+        }
+        reg.state = code.clone();
+        nexus_set.insert(code);
+        regs.push(reg);
+    }
+
+    let mut certs = Vec::with_capacity(req.exemption_certificates.len());
+    for mut cert in req.exemption_certificates {
+        if cert.certificate_id.trim().is_empty() {
+            return Err(ErpError::Validation(
+                "exemption certificate_id cannot be empty".into(),
+            ));
+        }
+        if cert.valid_until < cert.valid_from {
+            return Err(ErpError::Validation(format!(
+                "exemption certificate '{}' valid_until precedes valid_from",
+                cert.certificate_id
+            )));
+        }
+        for s in &mut cert.states {
+            *s = normalize_us_state(s)?;
+        }
+        certs.push(cert);
+    }
+
+    let mut overrides = Vec::with_capacity(req.custom_rate_overrides.len());
+    let mut validator_table = UsRateTable::new();
+    for mut entry in req.custom_rate_overrides {
+        entry.state = normalize_us_state(&entry.state)?;
+        validator_table.add_entry(entry.clone())?;
+        overrides.push(entry);
+    }
+
+    let cleaned_csv = req
+        .custom_rate_table_csv
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref csv_data) = cleaned_csv {
+        UsRateTable::from_csv_str(csv_data)?;
+    }
+
+    let now = Utc::now();
+    let profile = TaxProfile {
+        nexus_states: nexus_set.into_iter().collect(),
+        state_registrations: regs,
+        exemption_certificates: certs,
+        custom_rate_overrides: overrides,
+        custom_rate_table_csv: cleaned_csv,
+        default_item_category: req.default_item_category,
+        updated_at: Some(now),
+        updated_by: Some(actor.id.clone()),
+    };
+
+    let ev = EventEnvelope::new(
+        ws.company().clone(),
+        None,
+        &actor.id,
+        BOOKS_WRITER_ID,
+        "books_tax_profile",
+        "default",
+        "books.tax_profile_upserted",
+        serde_json::to_value(&profile)?,
+    );
+    ws.store().append(&[ev])?;
+    Ok(profile)
+}
+
+/// Loads the company's latest persisted [`TaxProfile`] from the vault event store (or returns an
+/// empty default profile if none has been configured yet).
+pub fn get_tax_profile(ws: &BooksWorkspace) -> ErpResult<TaxProfile> {
+    let mut events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_tax_profile".to_string()),
+        aggregate_id: Some("default".to_string()),
+        event_type: Some("books.tax_profile_upserted".to_string()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq);
+    match events.pop() {
+        Some(ev) => Ok(serde_json::from_value(ev.payload)?),
+        None => Ok(TaxProfile::default()),
+    }
+}
+
+/// Legacy request to calculate bounded US destination sales tax (preserved for backward-compatible
+/// struct literals; pass [`BoundedUsTaxV2Request`] to specify `item_category`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BoundedUsTaxRequest {
     pub date: NaiveDate,
     pub ship_to_state: String,
@@ -30,7 +207,7 @@ pub struct BoundedUsTaxRequest {
     pub subtotal: Decimal,
     #[serde(default)]
     pub is_credit_note: bool,
-    /// States where the company has registered sales tax nexus (e.g. `["NE"]`).
+    /// Optional additional states where the company has nexus; merged with persisted [`TaxProfile`].
     #[serde(default)]
     pub nexus_states: Vec<String>,
     /// Optional registered buyer exemption certificate ID.
@@ -38,19 +215,82 @@ pub struct BoundedUsTaxRequest {
     pub exemption_certificate_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buyer_tax_id: Option<String>,
-    /// Optional custom CSV rate table extending the built-in 6-hub table.
+    /// Optional custom CSV rate table overriding the built-in rate table for this quote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_rate_table_csv: Option<String>,
+}
+
+/// Extended v2 request to calculate bounded US destination sales tax with product/service
+/// [`TaxableCategory`] rules (`tangible_goods`, `lawn_care_maintenance`, `landscaping_install`,
+/// `cnc_machining_manufacturing`, `agricultural_input`, `professional_service`, `shipping`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BoundedUsTaxV2Request {
+    pub date: NaiveDate,
+    pub ship_to_state: String,
+    pub ship_to_city: String,
+    pub ship_to_postal_code: String,
+    #[serde(default = "default_us")]
+    pub ship_to_country: String,
+    #[serde(deserialize_with = "de_decimal_flex")]
+    pub subtotal: Decimal,
+    #[serde(default)]
+    pub is_credit_note: bool,
+    /// Optional additional states where the company has nexus; merged with persisted [`TaxProfile`].
+    #[serde(default)]
+    pub nexus_states: Vec<String>,
+    /// Optional registered buyer exemption certificate ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exemption_certificate_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buyer_tax_id: Option<String>,
+    /// Optional custom CSV rate table overriding the built-in rate table for this quote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_rate_table_csv: Option<String>,
+    /// Product or service taxability category (`tangible_goods`, `lawn_care_maintenance`,
+    /// `landscaping_install`, `cnc_machining_manufacturing`, `agricultural_input`,
+    /// `professional_service`, `shipping`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_category: Option<TaxableCategory>,
+}
+
+impl From<BoundedUsTaxRequest> for BoundedUsTaxV2Request {
+    fn from(r: BoundedUsTaxRequest) -> Self {
+        Self {
+            date: r.date,
+            ship_to_state: r.ship_to_state,
+            ship_to_city: r.ship_to_city,
+            ship_to_postal_code: r.ship_to_postal_code,
+            ship_to_country: r.ship_to_country,
+            subtotal: r.subtotal,
+            is_credit_note: r.is_credit_note,
+            nexus_states: r.nexus_states,
+            exemption_certificate_id: r.exemption_certificate_id,
+            buyer_tax_id: r.buyer_tax_id,
+            custom_rate_table_csv: r.custom_rate_table_csv,
+            item_category: None,
+        }
+    }
 }
 
 fn default_us() -> String {
     "US".to_string()
 }
 
-/// Honest bounded US sales tax quote explicitly distinguishing local rate-table calculation from filing.
+/// Honest bounded US sales tax quote explicitly distinguishing verified local rates,
+/// state-only baselines, statutory service/product exemptions, and external filing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundedTaxQuote {
     pub supported: bool,
+    #[serde(default)]
+    pub local_rate_verified: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub state_baseline_rate: Option<Decimal>,
+    #[serde(default)]
+    pub item_category: TaxableCategory,
     pub jurisdiction: String,
     pub rate_source: String,
     pub filing_status: String,
@@ -65,50 +305,144 @@ pub struct BoundedTaxQuote {
     pub breakdown: Vec<bomcad_erp_core::TaxBreakdownLine>,
 }
 
-/// Calculates US destination sales tax via `bomcad-compliance::UsSalesTaxPack` for supported
-/// jurisdictions, and reports unsupported states/ZIPs explicitly instead of silently guessing 0%.
+/// Calculates US destination sales tax via `bomcad-compliance::UsSalesTaxPack` using the vault's
+/// persisted [`TaxProfile`] (nexus states, exemption certs, custom overrides) merged with any
+/// request-level overrides, enforcing state service/product [`TaxableCategory`] rules and
+/// reporting unverified local-option districts explicitly instead of fabricating another city's tax.
 pub fn calculate_bounded_us_tax(
     ws: &BooksWorkspace,
-    req: BoundedUsTaxRequest,
+    req: impl Into<BoundedUsTaxV2Request>,
 ) -> ErpResult<BoundedTaxQuote> {
+    calculate_bounded_us_tax_v2(ws, req.into())
+}
+
+/// Concrete-typed v2 entry point for JSON/FFI dispatchers supporting `item_category`.
+pub fn calculate_bounded_us_tax_v2(
+    ws: &BooksWorkspace,
+    req: BoundedUsTaxV2Request,
+) -> ErpResult<BoundedTaxQuote> {
+    let profile = get_tax_profile(ws)?;
+    let effective_category = req
+        .item_category
+        .or(profile.default_item_category)
+        .unwrap_or(TaxableCategory::TangibleGoods);
+
     let mut nexus = NexusConfig::new();
-    for st in &req.nexus_states {
-        let code = st.trim().to_ascii_uppercase();
-        if !code.is_empty() {
+    let mut registered_codes: BTreeSet<String> = BTreeSet::new();
+    for reg in &profile.state_registrations {
+        let code = normalize_us_state(&reg.state)?;
+        nexus.add_nexus(reg.clone())?;
+        registered_codes.insert(code);
+    }
+    for st in profile.nexus_states.iter().chain(req.nexus_states.iter()) {
+        let trimmed = st.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let code = normalize_us_state(trimmed)?;
+        if registered_codes.insert(code.clone()) {
             nexus.add_nexus(StateNexus {
                 state: code.clone(),
                 nexus_type: bomcad_compliance::NexusType::Physical,
-                registration_id: format!("REG-{code}-DEMO"),
+                registration_id: format!("REG-{code}-VAULT"),
                 effective_from: NaiveDate::from_ymd_opt(2020, 1, 1).unwrap(),
                 effective_until: None,
             })?;
         }
     }
 
-    let (rates, rate_source) = match req.custom_rate_table_csv.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let (rates, rate_source) = match req
+        .custom_rate_table_csv
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(csv_data) => (
             UsRateTable::from_csv_str(csv_data)?,
             "custom_csv_rate_table (local, non-filing)".to_string(),
         ),
-        None => (
-            UsRateTable::with_default_hubs(),
-            "UsSalesTaxPack built-in 6-hub table (NE/TX/CA/IL/MI/NY — local calculation only)".to_string(),
-        ),
+        None => {
+            let mut tbl = UsRateTable::with_default_hubs();
+            let mut has_profile_overrides = false;
+            if let Some(ref csv_data) = profile.custom_rate_table_csv {
+                let extra = UsRateTable::from_csv_str(csv_data)?;
+                for entry in extra.entries() {
+                    tbl.add_entry(entry.clone())?;
+                }
+                has_profile_overrides = true;
+            }
+            for entry in &profile.custom_rate_overrides {
+                tbl.add_entry(entry.clone())?;
+                has_profile_overrides = true;
+            }
+            let src = if has_profile_overrides {
+                "UsSalesTaxPack 50-state+DC + company TaxProfile overrides (local calculation only)"
+                    .to_string()
+            } else {
+                "UsSalesTaxPack 50-state+DC baseline + verified metro table (local calculation only)"
+                    .to_string()
+            };
+            (tbl, src)
+        }
     };
 
+    let detailed_lookup = rates.lookup_detailed(
+        &req.ship_to_state,
+        &req.ship_to_city,
+        &req.ship_to_postal_code,
+    );
+
     let mut pack = UsSalesTaxPack::new(nexus, rates);
-    if let Some(ref cert_id) = req.exemption_certificate_id
-        && !cert_id.trim().is_empty()
+    for cert in &profile.exemption_certificates {
+        pack.register_exemption(cert.clone())?;
+    }
+
+    // Resolve certificate: explicit request cert -> saved cert, else auto-register ad-hoc cert ID,
+    // else match a saved certificate on file for `(buyer_tax_id, ship_to_state, date)`.
+    let mut effective_cert_id = req
+        .exemption_certificate_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if let Some(ref cert_id) = effective_cert_id {
+        if pack.get_exemption(cert_id).is_none() {
+            let state_list = if req.ship_to_country.trim().eq_ignore_ascii_case("US")
+                && !req.ship_to_state.trim().is_empty()
+            {
+                vec![req.ship_to_state.trim().to_ascii_uppercase()]
+            } else {
+                vec![]
+            };
+            pack.register_exemption(ExemptionCertificate {
+                certificate_id: cert_id.clone(),
+                buyer_tax_id: req.buyer_tax_id.clone().unwrap_or_default(),
+                kind: match effective_category {
+                    TaxableCategory::AgriculturalInput => ExemptionKind::Agricultural,
+                    TaxableCategory::CncMachiningManufacturing => {
+                        ExemptionKind::IndustrialManufacturing
+                    }
+                    _ => ExemptionKind::Resale,
+                },
+                states: state_list,
+                valid_from: NaiveDate::from_ymd_opt(2020, 1, 1).unwrap(),
+                valid_until: NaiveDate::from_ymd_opt(2035, 12, 31).unwrap(),
+                description: "Registered buyer exemption certificate".to_string(),
+            })?;
+        }
+    } else if let Some(buyer_tid) = req
+        .buyer_tax_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        pack.register_exemption(ExemptionCertificate {
-            certificate_id: cert_id.trim().to_string(),
-            buyer_tax_id: req.buyer_tax_id.clone().unwrap_or_default(),
-            kind: ExemptionKind::Resale,
-            states: vec![req.ship_to_state.trim().to_ascii_uppercase()],
-            valid_from: NaiveDate::from_ymd_opt(2020, 1, 1).unwrap(),
-            valid_until: NaiveDate::from_ymd_opt(2035, 12, 31).unwrap(),
-            description: "Registered buyer exemption certificate".to_string(),
-        })?;
+        if let Some(matched) = profile.exemption_certificates.iter().find(|c| {
+            !c.buyer_tax_id.trim().is_empty()
+                && c.is_valid_for(buyer_tid, &req.ship_to_state, req.date)
+        }) {
+            effective_cert_id = Some(matched.certificate_id.clone());
+        }
     }
 
     let sub = round_ccy(req.subtotal.abs(), Currency::USD);
@@ -139,7 +473,7 @@ pub fn calculate_bounded_us_tax(
             email: None,
             electronic_address: None,
             electronic_scheme: None,
-            exemption_certificate: req.exemption_certificate_id.clone(),
+            exemption_certificate: effective_cert_id,
         },
         payment_terms: "Net 30".to_string(),
         payment_method: "AR".to_string(),
@@ -148,14 +482,18 @@ pub fn calculate_bounded_us_tax(
         export_code: None,
         lines: vec![TaxInvoiceLine {
             line_no: 1,
-            part_id: PartId::new("ITEM"),
-            description: "Taxable merchandise".to_string(),
+            part_id: PartId::new(if effective_category == TaxableCategory::Shipping {
+                "SHIPPING"
+            } else {
+                "ITEM"
+            }),
+            description: format!("Item ({})", effective_category.as_invoice_tax_category()),
             quantity: Decimal::ONE,
             unit: Unit::Ea,
             unit_price: sub,
             line_total: sub,
             commodity_code: None,
-            tax_category: "TAXABLE".to_string(),
+            tax_category: effective_category.as_invoice_tax_category().to_string(),
             tax_rate: Decimal::ZERO,
             tax_amount: Decimal::ZERO,
             withholding_rate: Decimal::ZERO,
@@ -180,9 +518,15 @@ pub fn calculate_bounded_us_tax(
             };
             Ok(BoundedTaxQuote {
                 supported: true,
+                local_rate_verified: detailed_lookup.local_rate_verified
+                    || res.exempt_reason.is_some(),
+                state_baseline_rate: detailed_lookup.state_baseline_rate,
+                item_category: effective_category,
                 jurisdiction: res.jurisdiction,
                 rate_source,
-                filing_status: "not_filed (local calculation only; external state filing tracked separately)".to_string(),
+                filing_status:
+                    "not_filed (local calculation only; external state filing tracked separately)"
+                        .to_string(),
                 subtotal: inv.subtotal * sign,
                 tax_total: inv.tax_total * sign,
                 grand_total: inv.grand_total * sign,
@@ -192,6 +536,9 @@ pub fn calculate_bounded_us_tax(
         }
         Err(ErpError::NotFound(reason)) => Ok(BoundedTaxQuote {
             supported: false,
+            local_rate_verified: false,
+            state_baseline_rate: detailed_lookup.state_baseline_rate,
+            item_category: effective_category,
             jurisdiction: format!(
                 "{}-{}-{}",
                 req.ship_to_country, req.ship_to_state, req.ship_to_city
@@ -202,7 +549,7 @@ pub fn calculate_bounded_us_tax(
             tax_total: Decimal::ZERO,
             grand_total: sub,
             exempt_or_unsupported_reason: Some(format!(
-                "Unsupported jurisdiction in local rate table: {reason}. Import a verified rate CSV or configure an external tax provider."
+                "Unsupported jurisdiction in local rate table: {reason}. Import a verified rate CSV, add a TaxProfile custom override, or configure an external tax provider."
             )),
             breakdown: vec![],
         }),
@@ -210,9 +557,13 @@ pub fn calculate_bounded_us_tax(
     }
 }
 
-/// Request to import an external payroll provider register (e.g. Gusto/ADP) into `bomcad-finance`,
-/// optionally posting a separate tax-remittance bank withdrawal and supporting reversal.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// ============================================================================
+// 2. External Payroll Import (Form 941 & Form 943 / H-2A Agricultural Payroll)
+// ============================================================================
+
+/// Legacy payroll register import request (preserved for backward-compatible struct literals;
+/// pass [`PayrollRegisterImportV2Request`] to specify Form 943 / H-2A agricultural payroll flags).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PayrollRegisterImportRequest {
     pub batch_id: String,
     #[serde(default = "default_provider")]
@@ -223,9 +574,35 @@ pub struct PayrollRegisterImportRequest {
     #[serde(default = "default_checking_acct")]
     pub bank_account: String,
     pub lines: Vec<PayrollLineInput>,
-    /// Optional separate tax remittance withdrawal date (credits bank, clears `2220` + `2200` payroll taxes).
+    /// Optional separate tax remittance withdrawal date (credits bank, clears `2220` + `2230`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tax_remittance_date: Option<NaiveDate>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+/// Extended v2 payroll register import request supporting Form 943 agricultural payroll and
+/// IRC § 3121(b)(1) FICA-exempt H-2A wage separation while routing employer taxes to `2230`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PayrollRegisterImportV2Request {
+    pub batch_id: String,
+    #[serde(default = "default_provider")]
+    pub provider_name: String,
+    pub pay_period_start: NaiveDate,
+    pub pay_period_end: NaiveDate,
+    pub posting_date: NaiveDate,
+    #[serde(default = "default_checking_acct")]
+    pub bank_account: String,
+    pub lines: Vec<PayrollLineV2Input>,
+    /// Optional separate tax remittance withdrawal date (credits bank, clears `2220` + `2230`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_remittance_date: Option<NaiveDate>,
+    /// Filing form: `"941"` (default quarterly) or `"943"` (annual agricultural payroll).
+    #[serde(default = "default_payroll_form")]
+    pub payroll_form: String,
+    /// Explicit Form 943 agricultural payroll flag (auto-enabled if any line carries H-2A wages).
+    #[serde(default)]
+    pub is_agricultural_form_943: bool,
     #[serde(default)]
     pub sign_off: ActionSignOff,
 }
@@ -238,7 +615,11 @@ fn default_checking_acct() -> String {
     small_biz_accounts::CHECKING.to_string()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_payroll_form() -> String {
+    "941".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PayrollLineInput {
     pub cost_center: String,
     #[serde(deserialize_with = "de_decimal_flex")]
@@ -251,6 +632,62 @@ pub struct PayrollLineInput {
     pub net_pay: Decimal,
 }
 
+/// Extended v2 payroll line supporting H-2A FICA-exempt agricultural wages and enterprise tags.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PayrollLineV2Input {
+    pub cost_center: String,
+    #[serde(deserialize_with = "de_decimal_flex")]
+    pub gross_wages: Decimal,
+    #[serde(deserialize_with = "de_decimal_flex")]
+    pub employer_taxes: Decimal,
+    #[serde(deserialize_with = "de_decimal_flex")]
+    pub employee_withholdings: Decimal,
+    #[serde(deserialize_with = "de_decimal_flex")]
+    pub net_pay: Decimal,
+    /// True when this line pays H-2A agricultural workers (FICA/FUTA-exempt per IRC § 3121(b)(1)).
+    #[serde(default)]
+    pub is_h2a_exempt: bool,
+    /// Optional partial FICA-exempt H-2A wage slice within `gross_wages`.
+    #[serde(default, deserialize_with = "crate::types::de_opt_decimal_flex")]
+    pub h2a_exempt_wages: Option<Decimal>,
+    /// Optional enterprise/farm/job analytical tag attached to the payroll expense lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enterprise_tag: Option<String>,
+}
+
+impl From<PayrollLineInput> for PayrollLineV2Input {
+    fn from(l: PayrollLineInput) -> Self {
+        Self {
+            cost_center: l.cost_center,
+            gross_wages: l.gross_wages,
+            employer_taxes: l.employer_taxes,
+            employee_withholdings: l.employee_withholdings,
+            net_pay: l.net_pay,
+            is_h2a_exempt: false,
+            h2a_exempt_wages: None,
+            enterprise_tag: None,
+        }
+    }
+}
+
+impl From<PayrollRegisterImportRequest> for PayrollRegisterImportV2Request {
+    fn from(r: PayrollRegisterImportRequest) -> Self {
+        Self {
+            batch_id: r.batch_id,
+            provider_name: r.provider_name,
+            pay_period_start: r.pay_period_start,
+            pay_period_end: r.pay_period_end,
+            posting_date: r.posting_date,
+            bank_account: r.bank_account,
+            lines: r.lines.into_iter().map(Into::into).collect(),
+            tax_remittance_date: r.tax_remittance_date,
+            payroll_form: default_payroll_form(),
+            is_agricultural_form_943: false,
+            sign_off: r.sign_off,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PayrollImportSummary {
     pub batch_id: String,
@@ -259,8 +696,18 @@ pub struct PayrollImportSummary {
     pub payroll_journal_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tax_remittance_journal_id: Option<String>,
+    #[serde(default = "default_payroll_form")]
+    pub payroll_form: String,
+    #[serde(default)]
+    pub is_agricultural_form_943: bool,
+    #[serde(default = "default_employer_tax_acct")]
+    pub employer_tax_liability_account: AccountCode,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_gross_wages: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub total_fica_subject_wages: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub total_h2a_exempt_wages: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_employer_taxes: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
@@ -269,7 +716,13 @@ pub struct PayrollImportSummary {
     pub total_net_pay: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_tax_remittance: Decimal,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub provider_boundary_note: String,
+}
+
+fn default_employer_tax_acct() -> AccountCode {
+    AccountCode::from(accounts::EMPLOYER_PAYROLL_TAX_PAYABLE)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,11 +733,74 @@ pub struct ReversePayrollRequest {
     pub sign_off: ActionSignOff,
 }
 
-/// Imports an external payroll provider register via canonical `FinanceEngine::import_payroll_batch`.
-/// Strictly idempotent by `batch_id` and tracks separate bank remittance entries for bank matching.
+/// Annual summary of imported payroll batches separating Form 941 vs Form 943 and FICA-exempt H-2A wages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PayrollAnnualFilingSummary {
+    pub tax_year: i32,
+    pub batch_count: usize,
+    pub form_941_batch_count: usize,
+    pub form_943_batch_count: usize,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_gross_wages: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_fica_subject_wages: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_h2a_exempt_wages: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_employer_taxes: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_employee_withholdings: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_net_pay: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PayrollImportedEventMirror {
+    batch_id: String,
+    journal_entry_id: String,
+    pay_period_start: NaiveDate,
+    pay_period_end: NaiveDate,
+    posting_date: NaiveDate,
+    currency: Currency,
+    payroll_form: String,
+    is_agricultural_form_943: bool,
+    employer_tax_liability_account: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    total_gross_wages: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    total_fica_subject_wages: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    total_h2a_exempt_wages: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    total_employer_taxes: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    total_employee_withholdings: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    total_net_pay: Decimal,
+    cost_center_count: usize,
+}
+
+/// Imports an external payroll register directly into the Universal Journal with strict idempotency
+/// by `batch_id`.
+///
+/// Key statutory accounting invariants:
+/// - Employer payroll taxes ALWAYS credit `2230` (`accounts::EMPLOYER_PAYROLL_TAX_PAYABLE`) and
+///   NEVER touch `2200` (`accounts::TAX_PAYABLE` / Sales Tax Payable).
+/// - Employee withholdings credit `2220` (`accounts::WITHHOLDING_TAX_PAYABLE`).
+/// - Form 943 agricultural payroll and IRC § 3121(b)(1) FICA-exempt H-2A wages are tracked and
+///   dimension-tagged separately from FICA-subject wages.
+/// - Optional tax remittance clears `2220` + `2230` against the paying bank account.
 pub fn import_payroll_register(
     ws: &BooksWorkspace,
-    req: PayrollRegisterImportRequest,
+    req: impl Into<PayrollRegisterImportV2Request>,
+) -> ErpResult<PayrollImportSummary> {
+    import_payroll_register_v2(ws, req.into())
+}
+
+/// Concrete-typed v2 entry point for JSON/FFI dispatchers supporting Form 943 / H-2A flags.
+pub fn import_payroll_register_v2(
+    ws: &BooksWorkspace,
+    req: PayrollRegisterImportV2Request,
 ) -> ErpResult<PayrollImportSummary> {
     let actor = req
         .sign_off
@@ -292,6 +808,17 @@ pub fn import_payroll_register(
     let batch_id = req.batch_id.trim();
     if batch_id.is_empty() {
         return Err(ErpError::Validation("batch_id must not be empty".into()));
+    }
+    if req.pay_period_end < req.pay_period_start {
+        return Err(ErpError::Validation(format!(
+            "payroll batch '{batch_id}': pay_period_end ({}) precedes pay_period_start ({})",
+            req.pay_period_end, req.pay_period_start
+        )));
+    }
+    if req.lines.is_empty() {
+        return Err(ErpError::Validation(format!(
+            "payroll batch '{batch_id}' must contain at least one cost-center line"
+        )));
     }
 
     let prior = ws.store().query(&EventFilter {
@@ -307,65 +834,307 @@ pub fn import_payroll_register(
         return Ok(prev);
     }
 
+    // Ensure `2230` Employer Payroll Tax Payable exists in the vault COA so employer payroll
+    // liabilities NEVER bleed into `2200` Sales Tax Payable.
+    ensure_system_books_account(
+        ws,
+        &req.sign_off,
+        accounts::EMPLOYER_PAYROLL_TAX_PAYABLE,
+        "Employer Payroll Tax Payable",
+        AccountType::Liability,
+        AccountRole::TaxPayable,
+        Some("Form 941 / Form 943 Employer FICA & FUTA"),
+    )?;
+
     let catalog = load_accounts_catalog(ws)?;
     let bank_acct = require_active_account(&catalog, &req.bank_account)?;
     let ccy = ws.currency();
 
-    let batch = PayrollBatch {
-        batch_id: batch_id.to_string(),
+    let mut total_gross_wages = Decimal::ZERO;
+    let mut total_fica_subject_wages = Decimal::ZERO;
+    let mut total_h2a_exempt_wages = Decimal::ZERO;
+    let mut total_employer_taxes = Decimal::ZERO;
+    let mut total_employee_withholdings = Decimal::ZERO;
+    let mut total_net_pay = Decimal::ZERO;
+    let mut has_any_h2a = false;
+    let mut warnings = Vec::new();
+
+    struct NormalizedLine {
+        cost_center: CostCenter,
+        h2a_wages: Decimal,
+        fica_wages: Decimal,
+        employer_taxes: Decimal,
+        is_h2a_only: bool,
+        enterprise_tag: Option<String>,
+    }
+
+    let mut normalized_lines = Vec::with_capacity(req.lines.len());
+    for l in &req.lines {
+        let cc_str = l.cost_center.trim();
+        if cc_str.is_empty() {
+            return Err(ErpError::Validation(
+                "payroll line cost_center must not be empty".into(),
+            ));
+        }
+        let gross = round_ccy(l.gross_wages, ccy);
+        let emp_tax = round_ccy(l.employer_taxes, ccy);
+        let emp_wh = round_ccy(l.employee_withholdings, ccy);
+        let net = round_ccy(l.net_pay, ccy);
+
+        if gross < Decimal::ZERO
+            || emp_tax < Decimal::ZERO
+            || emp_wh < Decimal::ZERO
+            || net < Decimal::ZERO
+        {
+            return Err(ErpError::Validation(format!(
+                "payroll batch '{batch_id}' cost center '{cc_str}' contains negative amounts"
+            )));
+        }
+        if gross != emp_wh + net {
+            return Err(ErpError::Validation(format!(
+                "unbalanced payroll line for cost center '{cc_str}': gross_wages ({gross}) != withholdings ({emp_wh}) + net_pay ({net})"
+            )));
+        }
+
+        let h2a_wages = match l.h2a_exempt_wages {
+            Some(explicit) => {
+                let rounded = round_ccy(explicit, ccy);
+                if rounded < Decimal::ZERO || rounded > gross {
+                    return Err(ErpError::Validation(format!(
+                        "payroll batch '{batch_id}' cost center '{cc_str}': h2a_exempt_wages ({rounded}) must be within 0..={gross}"
+                    )));
+                }
+                rounded
+            }
+            None if l.is_h2a_exempt => gross,
+            None => Decimal::ZERO,
+        };
+        if h2a_wages > Decimal::ZERO || l.is_h2a_exempt {
+            has_any_h2a = true;
+        }
+        let fica_wages = gross - h2a_wages;
+        let is_h2a_only = h2a_wages == gross && gross > Decimal::ZERO;
+        if is_h2a_only && emp_tax > Decimal::ZERO {
+            warnings.push(format!(
+                "Cost center '{cc_str}' is 100% H-2A agricultural wages (FICA/FUTA exempt per IRC § 3121(b)(1)) yet carries employer_taxes={emp_tax}; verify this is a non-FICA state assessment only."
+            ));
+        }
+
+        total_gross_wages += gross;
+        total_fica_subject_wages += fica_wages;
+        total_h2a_exempt_wages += h2a_wages;
+        total_employer_taxes += emp_tax;
+        total_employee_withholdings += emp_wh;
+        total_net_pay += net;
+
+        normalized_lines.push(NormalizedLine {
+            cost_center: CostCenter::new(cc_str),
+            h2a_wages,
+            fica_wages,
+            employer_taxes: emp_tax,
+            is_h2a_only,
+            enterprise_tag: l
+                .enterprise_tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+        });
+    }
+
+    let total_payroll_expense = total_gross_wages + total_employer_taxes;
+    if total_payroll_expense <= Decimal::ZERO {
+        return Err(ErpError::Validation(format!(
+            "payroll batch '{batch_id}' total payroll expense must be positive"
+        )));
+    }
+
+    let is_form_943 = req.is_agricultural_form_943
+        || has_any_h2a
+        || req.payroll_form.trim().eq_ignore_ascii_case("943")
+        || req.payroll_form.trim().eq_ignore_ascii_case("form_943");
+    let effective_form = if is_form_943 { "943" } else { "941" }.to_string();
+
+    let mut je_lines = Vec::new();
+    for nl in &normalized_lines {
+        if nl.fica_wages > Decimal::ZERO {
+            let mut dims = DimensionTags::new()
+                .with_tax_line_hint(if is_form_943 {
+                    "Schedule F Line 22 (Form 943 FICA-Subject Agricultural Wages)"
+                } else {
+                    "Schedule C Line 26 (Form 941 Wages)"
+                })
+                .with_custom("payroll_form", &effective_form)
+                .with_custom("h2a_exempt", "false");
+            if let Some(ref ent) = nl.enterprise_tag {
+                dims = dims.with_enterprise(ent.clone());
+            }
+            let mut l = JournalLine::debit(
+                accounts::PAYROLL_EXPENSE,
+                nl.fica_wages,
+                ccy,
+                format!(
+                    "Payroll gross wages [Form {effective_form}] ({}..{}) - CC {}",
+                    req.pay_period_start, req.pay_period_end, nl.cost_center
+                ),
+            )
+            .with_dimensions(dims);
+            l.cost_center = Some(nl.cost_center.clone());
+            je_lines.push(l);
+        }
+        if nl.h2a_wages > Decimal::ZERO {
+            let mut dims = DimensionTags::new()
+                .with_tax_line_hint("Schedule F Line 22 (Form 943 H-2A FICA-Exempt Wages)")
+                .with_custom("payroll_form", "943")
+                .with_custom("h2a_exempt", "true");
+            if let Some(ref ent) = nl.enterprise_tag {
+                dims = dims.with_enterprise(ent.clone());
+            }
+            let mut l = JournalLine::debit(
+                accounts::PAYROLL_EXPENSE,
+                nl.h2a_wages,
+                ccy,
+                format!(
+                    "H-2A agricultural wages (FICA-exempt Form 943) ({}..{}) - CC {}",
+                    req.pay_period_start, req.pay_period_end, nl.cost_center
+                ),
+            )
+            .with_dimensions(dims);
+            l.cost_center = Some(nl.cost_center.clone());
+            je_lines.push(l);
+        }
+        if nl.employer_taxes > Decimal::ZERO {
+            let mut dims = DimensionTags::new()
+                .with_tax_line_hint(if is_form_943 {
+                    "Schedule F Line 29 (Form 943 Employer Payroll Taxes)"
+                } else {
+                    "Schedule C Line 23 (Form 941 Employer Payroll Taxes)"
+                })
+                .with_custom("payroll_form", &effective_form)
+                .with_custom("h2a_exempt", if nl.is_h2a_only { "true" } else { "false" });
+            if let Some(ref ent) = nl.enterprise_tag {
+                dims = dims.with_enterprise(ent.clone());
+            }
+            let mut l = JournalLine::debit(
+                accounts::PAYROLL_EXPENSE,
+                nl.employer_taxes,
+                ccy,
+                format!(
+                    "Employer payroll taxes [Form {effective_form}] ({}..{}) - CC {}",
+                    req.pay_period_start, req.pay_period_end, nl.cost_center
+                ),
+            )
+            .with_dimensions(dims);
+            l.cost_center = Some(nl.cost_center.clone());
+            je_lines.push(l);
+        }
+    }
+
+    if total_employee_withholdings > Decimal::ZERO {
+        je_lines.push(JournalLine::credit(
+            accounts::WITHHOLDING_TAX_PAYABLE,
+            total_employee_withholdings,
+            ccy,
+            format!("Employee payroll withholdings [Form {effective_form}] - batch {batch_id}"),
+        ));
+    }
+    if total_employer_taxes > Decimal::ZERO {
+        // Strictly credit 2230 EMPLOYER_PAYROLL_TAX_PAYABLE — NEVER 2200 TAX_PAYABLE (Sales Tax)!
+        je_lines.push(JournalLine::credit(
+            accounts::EMPLOYER_PAYROLL_TAX_PAYABLE,
+            total_employer_taxes,
+            ccy,
+            format!("Employer payroll tax payable [Form {effective_form}] - batch {batch_id}"),
+        ));
+    }
+    if total_net_pay > Decimal::ZERO {
+        je_lines.push(JournalLine::credit(
+            bank_acct.code.clone(),
+            total_net_pay,
+            ccy,
+            format!("Net payroll cash clearing [Form {effective_form}] - batch {batch_id}"),
+        ));
+    }
+
+    let je_id = format!("PAYROLL-{batch_id}");
+    let entry = JournalEntry {
+        id: je_id.clone(),
         company: ws.company().clone(),
+        posting_date: req.posting_date,
+        document_date: req.posting_date,
+        period: FiscalPeriod::from_date(req.posting_date),
+        reference: format!("PAYROLL:{batch_id}"),
+        source_event_id: None,
+        reverses_entry_id: None,
+        lines: je_lines,
+        posted_by: actor.id.clone(),
+    };
+
+    let engine = build_finance_engine(ws)?;
+    let (posted_pr, je_ev) = engine.prepare_journal(ws.store(), &actor, entry)?;
+
+    let mirror_payload = PayrollImportedEventMirror {
+        batch_id: batch_id.to_string(),
+        journal_entry_id: je_id.clone(),
         pay_period_start: req.pay_period_start,
         pay_period_end: req.pay_period_end,
         posting_date: req.posting_date,
         currency: ccy,
-        net_clearing_account: Some(bank_acct.code.clone()),
-        lines: req
-            .lines
-            .iter()
-            .map(|l| PayrollCostCenterLine {
-                cost_center: CostCenter::new(l.cost_center.trim()),
-                wbs: None,
-                gross_wages: round_ccy(l.gross_wages, ccy),
-                employer_taxes: round_ccy(l.employer_taxes, ccy),
-                employee_withholdings: round_ccy(l.employee_withholdings, ccy),
-                net_pay: round_ccy(l.net_pay, ccy),
-            })
-            .collect(),
+        payroll_form: effective_form.clone(),
+        is_agricultural_form_943: is_form_943,
+        employer_tax_liability_account: accounts::EMPLOYER_PAYROLL_TAX_PAYABLE.to_string(),
+        total_gross_wages,
+        total_fica_subject_wages,
+        total_h2a_exempt_wages,
+        total_employer_taxes,
+        total_employee_withholdings,
+        total_net_pay,
+        cost_center_count: normalized_lines.len(),
     };
+    let mut pr_ev = EventEnvelope::new(
+        ws.company().clone(),
+        None,
+        &actor.id,
+        BOOKS_WRITER_ID,
+        "journal",
+        batch_id,
+        "payroll.imported",
+        serde_json::to_value(&mirror_payload)?,
+    )
+    .with_occurred_at(date_to_utc(req.posting_date));
+    pr_ev.causation_id = Some(posted_pr.event_id);
+    ws.store().append(&[je_ev, pr_ev])?;
 
-    let engine = build_finance_engine(ws)?;
-    let imported = engine.import_payroll_batch(ws.store(), &actor, &batch)?;
-    let total_tax_remit =
-        imported.totals.total_employee_withholdings + imported.totals.total_employer_taxes;
-
+    let total_tax_remit = total_employee_withholdings + total_employer_taxes;
     let mut remit_je_id = None;
     if let Some(remit_date) = req.tax_remittance_date
         && total_tax_remit > Decimal::ZERO
     {
-        let mut lines = Vec::new();
-        if imported.totals.total_employee_withholdings > Decimal::ZERO {
-            lines.push(JournalLine::debit(
+        let mut remit_lines = Vec::new();
+        if total_employee_withholdings > Decimal::ZERO {
+            remit_lines.push(JournalLine::debit(
                 accounts::WITHHOLDING_TAX_PAYABLE,
-                imported.totals.total_employee_withholdings,
+                total_employee_withholdings,
                 ccy,
                 format!("Remit employee payroll withholdings ({batch_id})"),
             ));
         }
-        if imported.totals.total_employer_taxes > Decimal::ZERO {
-            lines.push(JournalLine::debit(
-                accounts::TAX_PAYABLE,
-                imported.totals.total_employer_taxes,
+        if total_employer_taxes > Decimal::ZERO {
+            // Strictly debit 2230 EMPLOYER_PAYROLL_TAX_PAYABLE — NEVER 2200 Sales Tax Payable!
+            remit_lines.push(JournalLine::debit(
+                accounts::EMPLOYER_PAYROLL_TAX_PAYABLE,
+                total_employer_taxes,
                 ccy,
                 format!("Remit employer payroll taxes ({batch_id})"),
             ));
         }
-        lines.push(JournalLine::credit(
+        remit_lines.push(JournalLine::credit(
             bank_acct.code.clone(),
             total_tax_remit,
             ccy,
             format!("Payroll tax remittance bank debit ({batch_id})"),
         ));
-        let je = JournalEntry {
+        let remit_je = JournalEntry {
             id: format!("PAYROLL-TAX-{batch_id}"),
             company: ws.company().clone(),
             posting_date: remit_date,
@@ -374,25 +1143,37 @@ pub fn import_payroll_register(
             reference: format!("PAYROLL-TAX:{batch_id}"),
             source_event_id: None,
             reverses_entry_id: None,
-            lines,
+            lines: remit_lines,
             posted_by: actor.id.clone(),
         };
-        let posted = engine.post_journal(ws.store(), &actor, je)?;
+        let posted = engine.post_journal(ws.store(), &actor, remit_je)?;
         remit_je_id = Some(posted.entry.id);
     }
+
+    let boundary_note = if is_form_943 {
+        "External agricultural payroll journal import (IRS Form 943 / H-2A FICA-exempt split; employer payroll taxes routed to 2230). Wage calculation, direct deposit, and W-2/943 filings remain with the external payroll provider."
+    } else {
+        "External payroll journal import only (employer payroll taxes routed to 2230) — wage calculation, direct deposit transmission, and W-2/941 tax filings remain with the external payroll provider."
+    };
 
     let summary = PayrollImportSummary {
         batch_id: batch_id.to_string(),
         provider_name: req.provider_name,
         idempotent_replay: false,
-        payroll_journal_id: imported.journal.entry.id,
+        payroll_journal_id: posted_pr.entry.id,
         tax_remittance_journal_id: remit_je_id,
-        total_gross_wages: imported.totals.total_gross_wages,
-        total_employer_taxes: imported.totals.total_employer_taxes,
-        total_employee_withholdings: imported.totals.total_employee_withholdings,
-        total_net_pay: imported.totals.total_net_pay,
+        payroll_form: effective_form,
+        is_agricultural_form_943: is_form_943,
+        employer_tax_liability_account: AccountCode::from(accounts::EMPLOYER_PAYROLL_TAX_PAYABLE),
+        total_gross_wages,
+        total_fica_subject_wages,
+        total_h2a_exempt_wages,
+        total_employer_taxes,
+        total_employee_withholdings,
+        total_net_pay,
         total_tax_remittance: total_tax_remit,
-        provider_boundary_note: "External payroll journal import only — wage calculation, direct deposit transmission, and W-2/941 tax filings remain with the external payroll provider.".to_string(),
+        warnings,
+        provider_boundary_note: boundary_note.to_string(),
     };
     let ev = EventEnvelope::new(
         ws.company().clone(),
@@ -451,4 +1232,905 @@ pub fn reverse_payroll_register(
         rev_ids.push(r2.entry.id);
     }
     Ok(rev_ids)
+}
+
+/// Lists all imported payroll registers in the vault.
+pub fn list_payroll_imports(ws: &BooksWorkspace) -> ErpResult<Vec<PayrollImportSummary>> {
+    let mut events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_payroll".to_string()),
+        event_type: Some("books.payroll_imported".to_string()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq);
+    let mut out = Vec::with_capacity(events.len());
+    for ev in events {
+        out.push(serde_json::from_value(ev.payload)?);
+    }
+    Ok(out)
+}
+
+/// Aggregates unreversed payroll imports for `tax_year` separating Form 941, Form 943, and
+/// IRC § 3121(b)(1) FICA-exempt H-2A wages.
+pub fn payroll_tax_filing_summary(
+    ws: &BooksWorkspace,
+    tax_year: i32,
+) -> ErpResult<PayrollAnnualFilingSummary> {
+    let mut reversed_je_ids: BTreeSet<String> = BTreeSet::new();
+    let rev_events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("journal".to_string()),
+        event_type: Some("journal.reversed".to_string()),
+        ..Default::default()
+    })?;
+    for ev in rev_events {
+        if let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload) {
+            if let Some(orig) = je.reverses_entry_id {
+                reversed_je_ids.insert(orig);
+            }
+        }
+    }
+
+    let events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_payroll".to_string()),
+        event_type: Some("books.payroll_imported".to_string()),
+        ..Default::default()
+    })?;
+
+    let mut summary = PayrollAnnualFilingSummary {
+        tax_year,
+        batch_count: 0,
+        form_941_batch_count: 0,
+        form_943_batch_count: 0,
+        total_gross_wages: Decimal::ZERO,
+        total_fica_subject_wages: Decimal::ZERO,
+        total_h2a_exempt_wages: Decimal::ZERO,
+        total_employer_taxes: Decimal::ZERO,
+        total_employee_withholdings: Decimal::ZERO,
+        total_net_pay: Decimal::ZERO,
+    };
+
+    for ev in events {
+        if ev.occurred_at.date_naive().year() != tax_year {
+            continue;
+        }
+        let item: PayrollImportSummary = serde_json::from_value(ev.payload)?;
+        if reversed_je_ids.contains(&item.payroll_journal_id) {
+            continue;
+        }
+        summary.batch_count += 1;
+        if item.is_agricultural_form_943 || item.payroll_form == "943" {
+            summary.form_943_batch_count += 1;
+        } else {
+            summary.form_941_batch_count += 1;
+        }
+        summary.total_gross_wages += item.total_gross_wages;
+        let fica = if item.total_fica_subject_wages.is_zero()
+            && item.total_h2a_exempt_wages.is_zero()
+            && item.total_gross_wages > Decimal::ZERO
+        {
+            item.total_gross_wages
+        } else {
+            item.total_fica_subject_wages
+        };
+        summary.total_fica_subject_wages += fica;
+        summary.total_h2a_exempt_wages += item.total_h2a_exempt_wages;
+        summary.total_employer_taxes += item.total_employer_taxes;
+        summary.total_employee_withholdings += item.total_employee_withholdings;
+        summary.total_net_pay += item.total_net_pay;
+    }
+
+    Ok(summary)
+}
+
+// ============================================================================
+// 3. IRS Form 4136 Fuel Tax Credit Tracking (Off-Road Dyed Diesel vs Highway)
+// ============================================================================
+
+/// Fuel classification for IRS Form 4136 (Credit for Federal Tax Paid on Fuels).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FuelKind {
+    /// Tax-free dyed off-road diesel (no federal excise paid at rack -> $0.00 Form 4136 credit).
+    DyedOffRoadDiesel,
+    /// Tax-paid clear/undyed diesel used off-road on farm/equipment ($0.243/gal Form 4136 credit).
+    UndyedOffRoadDiesel,
+    /// On-road highway diesel for licensed trucks ($0.00 Form 4136 credit).
+    HighwayDiesel,
+    /// Tax-paid gasoline used off-road on farm/mowers/equipment ($0.183/gal Form 4136 credit).
+    OffRoadGasoline,
+    /// On-road highway gasoline for licensed pickups/trucks ($0.00 Form 4136 credit).
+    HighwayGasoline,
+}
+
+impl FuelKind {
+    fn from_tag(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dyed_off_road_diesel" | "dyed_diesel" | "off_road_dyed_diesel" => {
+                Some(Self::DyedOffRoadDiesel)
+            }
+            "undyed_off_road_diesel" | "clear_off_road_diesel" | "off_road_diesel" => {
+                Some(Self::UndyedOffRoadDiesel)
+            }
+            "highway_diesel" | "on_road_diesel" => Some(Self::HighwayDiesel),
+            "off_road_gasoline" | "off_road_gas" => Some(Self::OffRoadGasoline),
+            "highway_gasoline" | "on_road_gasoline" | "highway_gas" => Some(Self::HighwayGasoline),
+            _ => None,
+        }
+    }
+
+    fn as_tag(self) -> &'static str {
+        match self {
+            Self::DyedOffRoadDiesel => "dyed_off_road_diesel",
+            Self::UndyedOffRoadDiesel => "undyed_off_road_diesel",
+            Self::HighwayDiesel => "highway_diesel",
+            Self::OffRoadGasoline => "off_road_gasoline",
+            Self::HighwayGasoline => "highway_gasoline",
+        }
+    }
+}
+
+/// Request to log a fuel purchase (gallons + fuel class) for IRS Form 4136 tracking,
+/// optionally posting a balanced `Dr 6400 Fuel & Oil / Cr paid_from_account` journal entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordFuelPurchaseRequest {
+    pub purchase_id: String,
+    pub date: NaiveDate,
+    #[serde(default)]
+    pub vendor_name: String,
+    pub fuel_kind: FuelKind,
+    #[serde(deserialize_with = "de_decimal_flex")]
+    pub gallons: Decimal,
+    #[serde(deserialize_with = "de_decimal_flex")]
+    pub total_cost: Decimal,
+    /// True for Type of Use 1 (farming); false for Type of Use 2 (off-highway business).
+    #[serde(default = "default_true_flag")]
+    pub farming_use: bool,
+    /// When `true` and `linked_journal_id` is `None`, posts `Dr 6400 / Cr paid_from_account`.
+    #[serde(default)]
+    pub post_to_ledger: bool,
+    #[serde(default = "default_checking_acct")]
+    pub paid_from_account: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_journal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enterprise_tag: Option<String>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+/// Recorded fuel purchase entry persisted in `books_fuel_log`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FuelPurchaseRecord {
+    pub purchase_id: String,
+    pub date: NaiveDate,
+    pub vendor_name: String,
+    pub fuel_kind: FuelKind,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub gallons: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub price_per_gallon: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_cost: Decimal,
+    pub farming_use: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_journal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enterprise_tag: Option<String>,
+    pub notes: String,
+}
+
+/// Annual Form 4136 off-road vs highway fuel gallons and refundable credit summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FuelTaxCreditSummary {
+    pub tax_year: i32,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub dyed_off_road_diesel_gallons: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub undyed_off_road_diesel_gallons: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub off_road_gasoline_gallons: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub highway_diesel_gallons: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub highway_gasoline_gallons: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_gallons: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_fuel_spend: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub undyed_diesel_credit_rate: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub gasoline_credit_rate: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub estimated_form_4136_credit: Decimal,
+    pub purchase_count: usize,
+    pub compliance_note: String,
+}
+
+/// Records a fuel purchase for Form 4136 off-road dyed diesel vs highway fuel tracking
+/// (idempotent by `purchase_id`).
+pub fn record_fuel_purchase(
+    ws: &BooksWorkspace,
+    req: RecordFuelPurchaseRequest,
+) -> ErpResult<FuelPurchaseRecord> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.fuel.record")?;
+    let pid = req.purchase_id.trim();
+    if pid.is_empty() {
+        return Err(ErpError::Validation("purchase_id must not be empty".into()));
+    }
+    if req.gallons <= Decimal::ZERO {
+        return Err(ErpError::Validation("fuel gallons must be positive".into()));
+    }
+    let ccy = ws.currency();
+    let total_cost = round_ccy(req.total_cost, ccy);
+    if total_cost < Decimal::ZERO {
+        return Err(ErpError::Validation(
+            "fuel total_cost cannot be negative".into(),
+        ));
+    }
+
+    let existing = list_fuel_purchases(ws, None)?;
+    if let Some(prev) = existing.into_iter().find(|f| f.purchase_id == pid) {
+        return Ok(prev);
+    }
+
+    let gallons = req.gallons.round_dp(3);
+    let price_per_gallon = if gallons > Decimal::ZERO {
+        (total_cost / gallons).round_dp(4)
+    } else {
+        Decimal::ZERO
+    };
+
+    let mut linked_je_id = req
+        .linked_journal_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if req.post_to_ledger && linked_je_id.is_none() && total_cost > Decimal::ZERO {
+        ensure_system_books_account(
+            ws,
+            &req.sign_off,
+            accounts::FUEL_OIL_EXPENSE,
+            "Gasoline, Fuel & Oil",
+            AccountType::Expense,
+            AccountRole::Expense,
+            Some("Schedule F Line 19 / Form 4136 Fuel"),
+        )?;
+        let catalog = load_accounts_catalog(ws)?;
+        let pay_acct = require_active_account(&catalog, &req.paid_from_account)?;
+        let je_id = format!("FUEL-{pid}");
+        let mut dims = DimensionTags::new()
+            .with_tax_line_hint("Schedule F Line 19 / Form 4136 Fuel")
+            .with_custom("fuel_kind", req.fuel_kind.as_tag())
+            .with_custom("fuel_gallons", gallons.to_string());
+        if let Some(ref ent) = req
+            .enterprise_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            dims = dims.with_enterprise(*ent);
+        }
+        let vendor = if req.vendor_name.trim().is_empty() {
+            "Fuel Supplier"
+        } else {
+            req.vendor_name.trim()
+        };
+        let memo = format!(
+            "Fuel purchase {} ({}, {} gal) - {}",
+            pid,
+            req.fuel_kind.as_tag(),
+            gallons,
+            vendor
+        );
+        let entry = JournalEntry {
+            id: je_id.clone(),
+            company: ws.company().clone(),
+            posting_date: req.date,
+            document_date: req.date,
+            period: FiscalPeriod::from_date(req.date),
+            reference: format!("FUEL:{pid}"),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines: vec![
+                JournalLine::debit(accounts::FUEL_OIL_EXPENSE, total_cost, ccy, memo.clone())
+                    .with_dimensions(dims),
+                JournalLine::credit(pay_acct.code, total_cost, ccy, memo),
+            ],
+            posted_by: actor.id.clone(),
+        };
+        let engine = build_finance_engine(ws)?;
+        let posted = engine.post_journal(ws.store(), &actor, entry)?;
+        linked_je_id = Some(posted.entry.id);
+    }
+
+    let rec = FuelPurchaseRecord {
+        purchase_id: pid.to_string(),
+        date: req.date,
+        vendor_name: req.vendor_name.trim().to_string(),
+        fuel_kind: req.fuel_kind,
+        gallons,
+        price_per_gallon,
+        total_cost,
+        farming_use: req.farming_use,
+        linked_journal_id: linked_je_id,
+        enterprise_tag: req
+            .enterprise_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        notes: req.notes.trim().to_string(),
+    };
+    let ev = EventEnvelope::new(
+        ws.company().clone(),
+        None,
+        &actor.id,
+        BOOKS_WRITER_ID,
+        "books_fuel_log",
+        pid,
+        "books.fuel_purchase_recorded",
+        serde_json::to_value(&rec)?,
+    )
+    .with_occurred_at(date_to_utc(req.date));
+    ws.store().append(&[ev])?;
+    Ok(rec)
+}
+
+/// Lists recorded fuel purchases, optionally filtered to a single `tax_year`.
+pub fn list_fuel_purchases(
+    ws: &BooksWorkspace,
+    tax_year: Option<i32>,
+) -> ErpResult<Vec<FuelPurchaseRecord>> {
+    let mut events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_fuel_log".to_string()),
+        event_type: Some("books.fuel_purchase_recorded".to_string()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq);
+    let mut out = Vec::new();
+    for ev in events {
+        let rec: FuelPurchaseRecord = serde_json::from_value(ev.payload)?;
+        if tax_year.is_none_or(|yr| rec.date.year() == yr) {
+            out.push(rec);
+        }
+    }
+    Ok(out)
+}
+
+/// Summarizes IRS Form 4136 off-road dyed diesel, tax-paid off-road undyed diesel/gasoline, and
+/// highway fuel gallons for `tax_year`, computing the estimated Form 4136 credit.
+///
+/// Aggregates both explicit `books_fuel_log` entries and any unreversed GL journal lines carrying
+/// `DimensionTags.custom["fuel_kind"]` + `custom["fuel_gallons"]` (deduplicated by journal ID).
+pub fn fuel_tax_credit_summary(
+    ws: &BooksWorkspace,
+    tax_year: i32,
+) -> ErpResult<FuelTaxCreditSummary> {
+    let mut dyed_diesel = Decimal::ZERO;
+    let mut undyed_off_road_diesel = Decimal::ZERO;
+    let mut off_road_gasoline = Decimal::ZERO;
+    let mut highway_diesel = Decimal::ZERO;
+    let mut highway_gasoline = Decimal::ZERO;
+    let mut total_spend = Decimal::ZERO;
+    let mut purchase_count = 0usize;
+    let mut seen_je_ids: BTreeSet<String> = BTreeSet::new();
+
+    // Collect reversed journals so voided/reversed fuel entries are excluded.
+    let mut reversed_je_ids: BTreeSet<String> = BTreeSet::new();
+    let rev_events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("journal".to_string()),
+        event_type: Some("journal.reversed".to_string()),
+        ..Default::default()
+    })?;
+    for ev in rev_events {
+        if let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload) {
+            if let Some(orig) = je.reverses_entry_id {
+                reversed_je_ids.insert(orig);
+            }
+        }
+    }
+
+    let add_bucket = |kind: FuelKind,
+                      gal: Decimal,
+                      dyed: &mut Decimal,
+                      undyed: &mut Decimal,
+                      off_gas: &mut Decimal,
+                      hwy_diesel: &mut Decimal,
+                      hwy_gas: &mut Decimal| {
+        match kind {
+            FuelKind::DyedOffRoadDiesel => *dyed += gal,
+            FuelKind::UndyedOffRoadDiesel => *undyed += gal,
+            FuelKind::OffRoadGasoline => *off_gas += gal,
+            FuelKind::HighwayDiesel => *hwy_diesel += gal,
+            FuelKind::HighwayGasoline => *hwy_gas += gal,
+        }
+    };
+
+    for rec in list_fuel_purchases(ws, Some(tax_year))? {
+        if let Some(ref je_id) = rec.linked_journal_id {
+            if reversed_je_ids.contains(je_id) {
+                continue;
+            }
+            seen_je_ids.insert(je_id.clone());
+        }
+        add_bucket(
+            rec.fuel_kind,
+            rec.gallons,
+            &mut dyed_diesel,
+            &mut undyed_off_road_diesel,
+            &mut off_road_gasoline,
+            &mut highway_diesel,
+            &mut highway_gasoline,
+        );
+        total_spend += rec.total_cost;
+        purchase_count += 1;
+    }
+
+    // Also include any unreversed GL journal lines tagged with `fuel_kind` + `fuel_gallons`
+    // that were posted outside `record_fuel_purchase` (e.g., via bills, checks, or receipts).
+    let je_events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("journal".to_string()),
+        event_type: Some("journal.posted".to_string()),
+        ..Default::default()
+    })?;
+    for ev in je_events {
+        let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload) else {
+            continue;
+        };
+        if je.posting_date.year() != tax_year
+            || reversed_je_ids.contains(&je.id)
+            || seen_je_ids.contains(&je.id)
+        {
+            continue;
+        }
+        for line in &je.lines {
+            if line.debit <= Decimal::ZERO {
+                continue;
+            }
+            let Some(ref dims) = line.dimensions else {
+                continue;
+            };
+            let Some(kind_str) = dims.custom.get("fuel_kind") else {
+                continue;
+            };
+            let Some(gal_str) = dims.custom.get("fuel_gallons") else {
+                continue;
+            };
+            if let (Some(kind), Ok(gal)) = (FuelKind::from_tag(kind_str), gal_str.trim().parse::<Decimal>()) {
+                if gal > Decimal::ZERO {
+                    add_bucket(
+                        kind,
+                        gal.round_dp(3),
+                        &mut dyed_diesel,
+                        &mut undyed_off_road_diesel,
+                        &mut off_road_gasoline,
+                        &mut highway_diesel,
+                        &mut highway_gasoline,
+                    );
+                    total_spend += line.functional_debit;
+                    purchase_count += 1;
+                }
+            }
+        }
+    }
+
+    let undyed_diesel_rate: Decimal = FORM_4136_UNDYED_DIESEL_RATE
+        .parse()
+        .expect("valid decimal");
+    let gasoline_rate: Decimal = FORM_4136_GASOLINE_RATE.parse().expect("valid decimal");
+    let credit = round_ccy(
+        undyed_off_road_diesel * undyed_diesel_rate + off_road_gasoline * gasoline_rate,
+        Currency::USD,
+    );
+    let total_gallons = (dyed_diesel
+        + undyed_off_road_diesel
+        + off_road_gasoline
+        + highway_diesel
+        + highway_gasoline)
+        .round_dp(3);
+
+    Ok(FuelTaxCreditSummary {
+        tax_year,
+        dyed_off_road_diesel_gallons: dyed_diesel.round_dp(3),
+        undyed_off_road_diesel_gallons: undyed_off_road_diesel.round_dp(3),
+        off_road_gasoline_gallons: off_road_gasoline.round_dp(3),
+        highway_diesel_gallons: highway_diesel.round_dp(3),
+        highway_gasoline_gallons: highway_gasoline.round_dp(3),
+        total_gallons,
+        total_fuel_spend: round_ccy(total_spend, ws.currency()),
+        undyed_diesel_credit_rate: undyed_diesel_rate,
+        gasoline_credit_rate: gasoline_rate,
+        estimated_form_4136_credit: credit,
+        purchase_count,
+        compliance_note: "IRS Form 4136: Dyed off-road diesel is purchased federal-excise-tax-free ($0.00 credit; tracked separately to prevent double-claiming). Tax-paid undyed off-road diesel ($0.243/gal) and off-road gasoline ($0.183/gal) qualify for refundable credit (excludes nonrefundable $0.001/gal LUST tax). Highway fuel is ineligible.".to_string(),
+    })
+}
+
+/// Ensures a standard Books account exists in the vault's persisted Chart of Accounts.
+pub(crate) fn ensure_system_books_account(
+    ws: &BooksWorkspace,
+    sign_off: &ActionSignOff,
+    code: &str,
+    name: &str,
+    account_type: AccountType,
+    role: AccountRole,
+    tax_line_hint: Option<&str>,
+) -> ErpResult<()> {
+    let catalog = load_accounts_catalog(ws)?;
+    if catalog.contains_key(&AccountCode::from(code)) {
+        return Ok(());
+    }
+    let _ = create_account(
+        ws,
+        CreateAccountRequest {
+            code: code.to_string(),
+            name: name.to_string(),
+            account_type,
+            role,
+            tax_line_hint: tax_line_hint.map(ToOwned::to_owned),
+            sign_off: sign_off.clone(),
+        },
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+    use tempfile::TempDir;
+
+    use crate::accounts::{OpeningBalanceLine, OpeningBalanceRequest, record_opening_balances};
+    use crate::vault::CreateCompanyRequest;
+
+    use super::*;
+
+    fn dec(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    fn owner() -> ActionSignOff {
+        ActionSignOff::owner_confirmed("derek")
+    }
+
+    fn new_vault() -> (TempDir, BooksWorkspace) {
+        let tmp = TempDir::new().unwrap();
+        let ws = BooksWorkspace::create_blank(
+            tmp.path().join("tax-vault"),
+            CreateCompanyRequest {
+                company_code: "FARM01".into(),
+                legal_name: "Voss Family Farms LLC".into(),
+                currency: Currency::USD,
+                fiscal_year_start_month: 1,
+                linked_cad_project: None,
+                tax_id: Some("47-5544332".into()),
+                street: None,
+                city: Some("Wahoo".into()),
+                state: Some("NE".into()),
+                postal_code: Some("68066".into()),
+                country_iso2: "US".into(),
+            },
+        )
+        .unwrap();
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "INIT-1".into(),
+                date: d(2026, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("50000.00"),
+                        side: None,
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("50000.00"),
+                        side: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        (tmp, ws)
+    }
+
+    #[test]
+    fn persisted_tax_profile_and_category_taxability_work_without_transient_nexus() {
+        let (_tmp, ws) = new_vault();
+
+        // Persist CA, OH, TX, NE, WI nexus once into the vault!
+        let saved = upsert_tax_profile(
+            &ws,
+            UpsertTaxProfileRequest {
+                nexus_states: vec!["CA".into(), "OH".into(), "TX".into(), "NE".into(), "WI".into()],
+                sign_off: owner(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.nexus_states, vec!["CA", "NE", "OH", "TX", "WI"]);
+
+        let loaded = get_tax_profile(&ws).unwrap();
+        assert_eq!(loaded.nexus_states, vec!["CA", "NE", "OH", "TX", "WI"]);
+
+        // Quote WITHOUT passing transient `nexus_states` — uses persisted TaxProfile!
+        // 1. CA San Francisco lawn mowing = EXEMPT (0%)
+        let ca_lawn = calculate_bounded_us_tax(
+            &ws,
+            BoundedUsTaxV2Request {
+                date: d(2026, 6, 15),
+                ship_to_state: "CA".into(),
+                ship_to_city: "San Francisco".into(),
+                ship_to_postal_code: "94107".into(),
+                ship_to_country: "US".into(),
+                subtotal: dec("400.00"),
+                item_category: Some(TaxableCategory::LawnCareMaintenance),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ca_lawn.supported);
+        assert_eq!(ca_lawn.tax_total, Decimal::ZERO);
+
+        // 2. OH Columbus lawn care = TAXABLE (7.5%)
+        let oh_lawn = calculate_bounded_us_tax(
+            &ws,
+            BoundedUsTaxV2Request {
+                date: d(2026, 6, 15),
+                ship_to_state: "OH".into(),
+                ship_to_city: "Columbus".into(),
+                ship_to_postal_code: "43215".into(),
+                ship_to_country: "US".into(),
+                subtotal: dec("400.00"),
+                item_category: Some(TaxableCategory::LawnCareMaintenance),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(oh_lawn.supported);
+        assert_eq!(oh_lawn.tax_total, dec("30.00"));
+
+        // 3. NE Wahoo (68066) agricultural input = EXEMPT (0%) vs retail goods = 5.5% (NOT Omaha 7%!)
+        let ne_ag = calculate_bounded_us_tax(
+            &ws,
+            BoundedUsTaxV2Request {
+                date: d(2026, 6, 15),
+                ship_to_state: "NE".into(),
+                ship_to_city: "Wahoo".into(),
+                ship_to_postal_code: "68066".into(),
+                ship_to_country: "US".into(),
+                subtotal: dec("10000.00"),
+                item_category: Some(TaxableCategory::AgriculturalInput),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ne_ag.supported);
+        assert_eq!(ne_ag.tax_total, Decimal::ZERO);
+
+        let ne_goods = calculate_bounded_us_tax(
+            &ws,
+            BoundedUsTaxV2Request {
+                date: d(2026, 6, 15),
+                ship_to_state: "NE".into(),
+                ship_to_city: "Wahoo".into(),
+                ship_to_postal_code: "68066".into(),
+                ship_to_country: "US".into(),
+                subtotal: dec("1000.00"),
+                item_category: Some(TaxableCategory::TangibleGoods),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ne_goods.supported);
+        assert_eq!(ne_goods.tax_total, dec("55.00"));
+
+        // 4. Unlisted CA city (Fresno 93721) tangible goods -> unsupported, NOT San Jose 9.375%!
+        let fresno = calculate_bounded_us_tax(
+            &ws,
+            BoundedUsTaxV2Request {
+                date: d(2026, 6, 15),
+                ship_to_state: "CA".into(),
+                ship_to_city: "Fresno".into(),
+                ship_to_postal_code: "93721".into(),
+                ship_to_country: "US".into(),
+                subtotal: dec("1000.00"),
+                item_category: Some(TaxableCategory::TangibleGoods),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!fresno.supported);
+        assert!(!fresno.local_rate_verified);
+        assert_eq!(fresno.state_baseline_rate, Some(dec("0.0725")));
+    }
+
+    #[test]
+    fn form_943_h2a_payroll_routes_employer_taxes_to_2230_never_2200() {
+        let (_tmp, ws) = new_vault();
+        let res = import_payroll_register(
+            &ws,
+            PayrollRegisterImportV2Request {
+                batch_id: "FARM-2026-07".into(),
+                provider_name: "AgPayroll Pro".into(),
+                pay_period_start: d(2026, 7, 1),
+                pay_period_end: d(2026, 7, 15),
+                posting_date: d(2026, 7, 15),
+                bank_account: "1100".into(),
+                lines: vec![
+                    PayrollLineV2Input {
+                        cost_center: "CC-GRAIN".into(),
+                        gross_wages: dec("3000.00"),
+                        employer_taxes: dec("229.50"),
+                        employee_withholdings: dec("500.00"),
+                        net_pay: dec("2500.00"),
+                        is_h2a_exempt: false,
+                        h2a_exempt_wages: None,
+                        enterprise_tag: Some("corn".into()),
+                    },
+                    PayrollLineV2Input {
+                        cost_center: "CC-H2A-HARVEST".into(),
+                        gross_wages: dec("4000.00"),
+                        employer_taxes: dec("0.00"),
+                        employee_withholdings: dec("0.00"),
+                        net_pay: dec("4000.00"),
+                        is_h2a_exempt: true,
+                        h2a_exempt_wages: None,
+                        enterprise_tag: Some("corn".into()),
+                    },
+                ],
+                tax_remittance_date: None,
+                payroll_form: "943".into(),
+                is_agricultural_form_943: true,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        assert!(res.is_agricultural_form_943);
+        assert_eq!(res.payroll_form, "943");
+        assert_eq!(res.total_gross_wages, dec("7000.00"));
+        assert_eq!(res.total_fica_subject_wages, dec("3000.00"));
+        assert_eq!(res.total_h2a_exempt_wages, dec("4000.00"));
+        assert_eq!(res.employer_tax_liability_account, AccountCode::from("2230"));
+
+        // Verify Trial Balance: 2230 has $229.50 credit, 2220 has $500.00 credit, 2200 is $0.00!
+        let engine = build_finance_engine(&ws).unwrap();
+        let tb = engine
+            .trial_balance(ws.store(), ws.company(), d(2026, 7, 31))
+            .unwrap();
+        assert_eq!(-tb.account_debit_minus_credit(accounts::TAX_PAYABLE), Decimal::ZERO);
+        assert_eq!(
+            -tb.account_debit_minus_credit(accounts::EMPLOYER_PAYROLL_TAX_PAYABLE),
+            dec("229.50")
+        );
+        assert_eq!(
+            -tb.account_debit_minus_credit(accounts::WITHHOLDING_TAX_PAYABLE),
+            dec("500.00")
+        );
+
+        let annual = payroll_tax_filing_summary(&ws, 2026).unwrap();
+        assert_eq!(annual.form_943_batch_count, 1);
+        assert_eq!(annual.total_h2a_exempt_wages, dec("4000.00"));
+        assert_eq!(annual.total_fica_subject_wages, dec("3000.00"));
+    }
+
+    #[test]
+    fn form_4136_fuel_tax_credit_separates_dyed_undyed_and_highway_gallons() {
+        let (_tmp, ws) = new_vault();
+
+        // 1. Dyed off-road diesel: 2,500 gal -> $0.00 Form 4136 credit (bought tax-free!)
+        record_fuel_purchase(
+            &ws,
+            RecordFuelPurchaseRequest {
+                purchase_id: "FUEL-01".into(),
+                date: d(2026, 4, 15),
+                vendor_name: "Frontier Cooperative".into(),
+                fuel_kind: FuelKind::DyedOffRoadDiesel,
+                gallons: dec("2500"),
+                total_cost: dec("8125.00"),
+                farming_use: true,
+                post_to_ledger: true,
+                paid_from_account: "1100".into(),
+                linked_journal_id: None,
+                enterprise_tag: Some("corn".into()),
+                notes: "Bulk dyed farm diesel".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 2. Undyed clear diesel used off-road on combine: 1,000 gal -> $243.00 Form 4136 credit!
+        record_fuel_purchase(
+            &ws,
+            RecordFuelPurchaseRequest {
+                purchase_id: "FUEL-02".into(),
+                date: d(2026, 10, 10),
+                vendor_name: "Highway Pump".into(),
+                fuel_kind: FuelKind::UndyedOffRoadDiesel,
+                gallons: dec("1000"),
+                total_cost: dec("3800.00"),
+                farming_use: true,
+                post_to_ledger: false,
+                paid_from_account: "1100".into(),
+                linked_journal_id: None,
+                enterprise_tag: Some("soybeans".into()),
+                notes: "Emergency clear diesel for combine".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 3. Off-road gasoline for farm ATV/auger: 200 gal -> $36.60 Form 4136 credit!
+        record_fuel_purchase(
+            &ws,
+            RecordFuelPurchaseRequest {
+                purchase_id: "FUEL-03".into(),
+                date: d(2026, 5, 20),
+                vendor_name: "Local Station".into(),
+                fuel_kind: FuelKind::OffRoadGasoline,
+                gallons: dec("200"),
+                total_cost: dec("680.00"),
+                farming_use: true,
+                post_to_ledger: false,
+                paid_from_account: "1100".into(),
+                linked_journal_id: None,
+                enterprise_tag: None,
+                notes: "Off-road equipment gas".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 4. Highway diesel for grain semi: 800 gal -> $0.00 credit!
+        record_fuel_purchase(
+            &ws,
+            RecordFuelPurchaseRequest {
+                purchase_id: "FUEL-04".into(),
+                date: d(2026, 10, 22),
+                vendor_name: "Truck Stop".into(),
+                fuel_kind: FuelKind::HighwayDiesel,
+                gallons: dec("800"),
+                total_cost: dec("3120.00"),
+                farming_use: false,
+                post_to_ledger: false,
+                paid_from_account: "1100".into(),
+                linked_journal_id: None,
+                enterprise_tag: None,
+                notes: "On-road semi haul".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let sum = fuel_tax_credit_summary(&ws, 2026).unwrap();
+        assert_eq!(sum.dyed_off_road_diesel_gallons, dec("2500.000"));
+        assert_eq!(sum.undyed_off_road_diesel_gallons, dec("1000.000"));
+        assert_eq!(sum.off_road_gasoline_gallons, dec("200.000"));
+        assert_eq!(sum.highway_diesel_gallons, dec("800.000"));
+        assert_eq!(sum.total_gallons, dec("4500.000"));
+        assert_eq!(sum.estimated_form_4136_credit, dec("279.60")); // 1000*0.243 + 200*0.183
+    }
 }

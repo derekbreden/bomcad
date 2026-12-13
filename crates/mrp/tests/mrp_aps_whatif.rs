@@ -966,13 +966,21 @@ fn rt5_p2_p1_01_negative_initial_stock_preserves_wbs_pegging_through_bom_explosi
         .filter(|o| o.part_id == sub)
         .collect();
     assert_eq!(sub_plos.len(), 2);
+    // Iterative OMDU rescheduling expedites PO-OPEN-5 (qty 5, day+5) to planning_date to cover
+    // 5 of the -7 opening deficit (leaving PLO-1 qty 2 on planning_date), and plans all 10 units
+    // of WBS-DEM-10 cleanly on day+20!
+    let plo_open = sub_plos
+        .iter()
+        .find(|o| o.due_date == planning_date)
+        .expect("expected SUB PLO for remaining opening deficit on planning_date");
+    assert_eq!(plo_open.qty, Decimal::from(2));
     let plo_wbs = sub_plos
         .iter()
         .find(|o| o.due_date == day_20)
         .expect("expected SUB PLO for day+20 WBS demand");
-    assert_eq!(plo_wbs.qty, Decimal::from(5));
+    assert_eq!(plo_wbs.qty, Decimal::from(10));
 
-    // PLO-2 (day+20, qty 5) MUST be pegged to WBS-DEM-10 at level 0!
+    // PLO-2 (day+20, qty 10) MUST be pegged to WBS-DEM-10 at level 0!
     let sub_wbs_links: Vec<&PeggingLink> = out
         .pegging_links
         .iter()
@@ -984,10 +992,10 @@ fn rt5_p2_p1_01_negative_initial_stock_preserves_wbs_pegging_through_bom_explosi
         sub_wbs_links[0].root_source,
         DemandSource::Wbs(WbsId::new("WBS-DEM-10"))
     );
-    assert_eq!(sub_wbs_links[0].pegged_qty, Decimal::from(5));
+    assert_eq!(sub_wbs_links[0].pegged_qty, Decimal::from(10));
     assert_eq!(sub_wbs_links[0].level, 0);
 
-    // Exploded LEAF PLO for PLO-2 (qty 10) MUST propagate WBS-DEM-10 at level 1!
+    // Exploded LEAF PLO for PLO-2 (qty 20) MUST propagate WBS-DEM-10 at level 1!
     let leaf_wbs_links: Vec<&PeggingLink> = out
         .pegging_links
         .iter()
@@ -999,7 +1007,7 @@ fn rt5_p2_p1_01_negative_initial_stock_preserves_wbs_pegging_through_bom_explosi
         leaf_wbs_links[0].root_source,
         DemandSource::Wbs(WbsId::new("WBS-DEM-10"))
     );
-    assert_eq!(leaf_wbs_links[0].pegged_qty, Decimal::from(10));
+    assert_eq!(leaf_wbs_links[0].pegged_qty, Decimal::from(20));
     assert_eq!(leaf_wbs_links[0].level, 1);
 }
 

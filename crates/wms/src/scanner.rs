@@ -1088,10 +1088,14 @@ impl ScanSession {
                 "putaway weight_kg and volume_m3 cannot be negative".into(),
             ));
         }
-        if matches!(input.bucket, StockBucket::InTransit) {
-            return Err(WmsError::Validation(
-                "cannot put away InTransit stock into physical bin".into(),
-            ));
+        if matches!(
+            input.bucket,
+            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+        ) {
+            return Err(WmsError::Validation(format!(
+                "cannot put away {:?} stock into physical bin",
+                input.bucket
+            )));
         }
 
         self.with_occ_retry(store, |proj, expected_version, ts| {
@@ -2878,7 +2882,9 @@ impl WmsProjection {
         let mut incompatible_raw_qty: BTreeMap<StockPoolKey, Decimal> = BTreeMap::new();
 
         for pos in ledger.positions() {
-            if pos.key.plant == self.plant {
+            if pos.key.plant == self.plant
+                && !matches!(pos.key.bucket, StockBucket::AtSubcontractor { .. })
+            {
                 let k = (
                     pos.key.part_id.clone(),
                     pos.key.bucket.clone(),
@@ -2986,8 +2992,8 @@ impl WmsProjection {
 
 fn validate_zone_bucket_isolation(bin: &BinLocation, bucket: &StockBucket) -> WmsResult<()> {
     match bucket {
-        StockBucket::InTransit => Err(WmsError::Validation(
-            "cannot store InTransit stock in a physical bin".into(),
+        StockBucket::InTransit | StockBucket::AtSubcontractor { .. } => Err(WmsError::Validation(
+            format!("cannot store {:?} stock in a physical bin", bucket),
         )),
         StockBucket::ProjectQStock(_) if bin.zone != WarehouseZone::ProjectQZone => {
             Err(WmsError::Validation(format!(

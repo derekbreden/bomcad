@@ -13,16 +13,17 @@ use bomcad_ledger::{
 };
 use bomcad_manifold::Manifold;
 use bomcad_mes::{
-    ChildLotOrSerial, ClearanceTrafficLight, CompleteOperationInput, CompleteUnitHandoffInput,
-    ComponentScanMetadata, DispatchPriority, ExecutionKey, FitOverlayState, MesEngine, MesStation,
-    OperationExecutionStatus, OperationGate, PauseOperationInput, QueueItemStatus,
-    ResumeOperationInput, StartOperationInput, StationId, StationMeasurementInput,
-    StationQueueItem, StepFitSpec, caliper_measurement_mm, compute_step_3d_clearance_overlay,
-    hipot_measurement_volts, torque_measurement_nm,
+    ChildLotOrSerial, ClearanceTrafficLight, ClockAction, CompleteOperationInput,
+    CompleteSetupInput, CompleteUnitHandoffInput, ComponentScanMetadata, DispatchPriority,
+    ExecutionKey, FitOverlayState, MesEngine, MesStation, OperationExecutionStatus, OperationGate,
+    PauseOperationInput, QueueItemStatus, ResumeOperationInput, StartOperationInput, StartRunInput,
+    StartSetupInput, StartUnattendedSpindleInput, StationId, StationMeasurementInput,
+    StationQueueItem, StepFitSpec, TimerPhase, caliper_measurement_mm,
+    compute_step_3d_clearance_overlay, hipot_measurement_volts, torque_measurement_nm,
 };
 use bomcad_ops::{
-    ComponentReservation, CreateWorkOrderInput, OpsEngine, Routing, RoutingId, RoutingOperation,
-    WorkCenter, WorkCenterId, WorkCenterKind, WorkOrderId,
+    CompleteOrderInput, ComponentReservation, CreateWorkOrderInput, OpsEngine, Routing, RoutingId,
+    RoutingOperation, WorkCenter, WorkCenterId, WorkCenterKind, WorkOrderId, WorkOrderStatus,
 };
 use bomcad_quality::{
     Characteristic, DigitalCheckKind, Disposition, DispositionDecision, InspectionPlan,
@@ -812,9 +813,12 @@ fn full_shop_floor_mes_workflow_with_3d_fit_genealogy_qa_ncr_mrb_and_jsonl_repla
         completed_op10.execution.status,
         OperationExecutionStatus::Completed
     );
+    // No explicit Setup phase was clocked -> honest actuals: 0 setup, 50 run (never fabricated from target!)
     assert_eq!(completed_op10.execution.actual_labor_minutes, Decimal::from(50));
-    assert_eq!(completed_op10.execution.actual_setup_minutes, Decimal::from(15));
-    assert_eq!(completed_op10.execution.actual_run_minutes, Decimal::from(35));
+    assert_eq!(completed_op10.execution.actual_setup_minutes, Decimal::ZERO);
+    assert_eq!(completed_op10.execution.actual_run_minutes, Decimal::from(50));
+    assert_eq!(completed_op10.execution.setup_elapsed_secs, 0);
+    assert_eq!(completed_op10.execution.run_elapsed_secs, 3000);
     assert_eq!(completed_op10.execution.actual_machine_minutes, Decimal::from(40)); // 50 * 0.8
     assert_eq!(
         completed_op10.execution.labor_efficiency_pct,
@@ -5013,5 +5017,365 @@ fn rt4_p3_p1_01_replay_guard_parity_and_checked_handoff_totals() {
         )
         .expect_err("Decimal::MAX + Decimal::MAX machine minutes must return Validation error");
     assert!(matches!(ovf_err, ErpError::Validation(_)));
+}
+
+#[test]
+fn real_setup_run_unattended_spindle_clocking_and_wip_posting_bridge() {
+    let temp = TempDir::new().unwrap();
+    let store = JsonlSqliteStore::open(temp.path()).unwrap();
+    let admin = Actor::system_admin("owen");
+    let operator = shop_operator("op-cnc-1", "US-01");
+    let (mut ops, _quality, _sub, main_rtg) = setup_ops_and_quality();
+
+    let wo_id = WorkOrderId::new("WO-MES-SETUP-RUN-01");
+    let wo_out = ops
+        .create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: wo_id.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("REEL-ASSY-500A"),
+                revision: Revision::new("B"),
+                planned_qty: Qty::each(10),
+                routing_id: main_rtg.id.clone(),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: None,
+                planned_start: d(2026, 7, 1),
+                planned_due: d(2026, 7, 10),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+        .unwrap();
+    let wo = ops
+        .release_work_order(&store, &admin, &wo_id, d(2026, 7, 1))
+        .unwrap()
+        .order;
+
+    let mut mes = MesEngine::new("mes-cnc-1");
+    let stn_id = StationId::new("STN-CNC-01");
+    mes.register_station(
+        &store,
+        &admin,
+        MesStation::new(
+            stn_id.clone(),
+            CompanyCode::new("US01"),
+            PlantId::new("US-01"),
+            WorkCenterId::new("WC-ASSY-01"),
+            "CNC Cell 1",
+            true,
+        ),
+    )
+    .unwrap();
+    mes.register_work_order(&store, &admin, wo.clone(), Some(main_rtg.clone()))
+        .unwrap();
+    mes.station_login(&store, &operator, &stn_id, ts(2026, 7, 1, 8, 0, 0))
+        .unwrap();
+
+    // Dispatch Op 10 (routing setup_target = 15 min)
+    let op10 = main_rtg.operation(10).unwrap();
+    mes.dispatch_to_station(
+        &store,
+        &admin,
+        &stn_id,
+        StationQueueItem::from_work_order_step(
+            &wo,
+            op10,
+            DispatchPriority::High,
+            None,
+            vec![],
+            vec![],
+        ),
+    )
+    .unwrap();
+
+    // 1. StartSetup at 08:00 -> Pause at 08:20 (20 min setup) -> Resume at 08:30 (still Setup!) -> CompleteSetup at 08:45 (+15 min = 35 min REAL setup > 15 min target!)
+    let s1 = mes
+        .execute_clock_action(
+            &store,
+            &operator,
+            ClockAction::StartSetup(StartSetupInput {
+                station_id: stn_id.clone(),
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 10,
+                parent_serial: None,
+                started_at: ts(2026, 7, 1, 8, 0, 0),
+                machine_ratio: Some(Decimal::ONE),
+            }),
+        )
+        .unwrap();
+    assert_eq!(s1.execution.active_phase, TimerPhase::Setup);
+
+    mes.execute_clock_action(
+        &store,
+        &operator,
+        ClockAction::Pause(PauseOperationInput {
+            work_order_id: wo_id.clone(),
+            routing_step_seq: 10,
+            parent_serial: None,
+            paused_at: ts(2026, 7, 1, 8, 20, 0),
+            reason: "Waiting for fixture clamp".into(),
+        }),
+    )
+    .unwrap();
+    let resumed_setup = mes
+        .execute_clock_action(
+            &store,
+            &operator,
+            ClockAction::Resume(ResumeOperationInput {
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 10,
+                parent_serial: None,
+                resumed_at: ts(2026, 7, 1, 8, 30, 0),
+            }),
+        )
+        .unwrap();
+    assert_eq!(resumed_setup.execution.active_phase, TimerPhase::Setup);
+
+    let done_setup = mes
+        .execute_clock_action(
+            &store,
+            &operator,
+            ClockAction::CompleteSetup(CompleteSetupInput {
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 10,
+                parent_serial: None,
+                completed_at: ts(2026, 7, 1, 8, 45, 0),
+            }),
+        )
+        .unwrap();
+    assert_eq!(done_setup.execution.status, OperationExecutionStatus::Paused);
+    assert_eq!(done_setup.execution.setup_elapsed_secs, 35 * 60);
+    assert_eq!(done_setup.execution.actual_setup_minutes, Decimal::from(35));
+
+    // 2. StartRun at 08:50 -> 25 min attended Run -> StartUnattendedSpindle at 09:15 for 60 min lights-out!
+    let run_started = mes
+        .execute_clock_action(
+            &store,
+            &operator,
+            ClockAction::StartRun(StartRunInput {
+                station_id: stn_id.clone(),
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 10,
+                parent_serial: None,
+                started_at: ts(2026, 7, 1, 8, 50, 0),
+                machine_ratio: None,
+            }),
+        )
+        .unwrap();
+    assert_eq!(run_started.execution.active_phase, TimerPhase::Run);
+
+    let unatt_started = mes
+        .execute_clock_action(
+            &store,
+            &operator,
+            ClockAction::StartUnattendedSpindle(StartUnattendedSpindleInput {
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 10,
+                parent_serial: None,
+                started_at: ts(2026, 7, 1, 9, 15, 0),
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        unatt_started.execution.active_phase,
+        TimerPhase::UnattendedSpindle
+    );
+
+    // 3. Complete at 10:15 via complete_operation_with_wip_posting -> absorbs Labor (5200) + Machine (5210) into WIP (1310)!
+    // Setup = 35 min (2100s), Run = 25 min (1500s) -> Operator Labor = 60 min ($55.00 on WC-ASSY-01).
+    // Unattended Spindle = 60 min (3600s) -> Total Machine = 60 * 1.0 + 60 = 120 min ($30.00 on WC-ASSY-01 @ $15/hr).
+    let bridged = mes
+        .complete_operation_with_wip_posting(
+            &store,
+            &mut ops,
+            &operator,
+            CompleteOperationInput {
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 10,
+                parent_serial: None,
+                completed_at: ts(2026, 7, 1, 10, 15, 0),
+                good_qty: Decimal::from(10),
+                scrap_qty: Decimal::ZERO,
+                actual_setup_minutes_override: None,
+                actual_machine_minutes_override: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    // Real clocked setup = 35 min (NEVER capped at 15 min target!)
+    assert_eq!(bridged.execution.setup_elapsed_secs, 2100);
+    assert_eq!(bridged.execution.run_elapsed_secs, 1500);
+    assert_eq!(bridged.execution.unattended_elapsed_secs, 3600);
+    assert_eq!(bridged.execution.actual_setup_minutes, Decimal::from(35));
+    assert_eq!(bridged.execution.actual_run_minutes, Decimal::from(25));
+    assert_eq!(bridged.execution.actual_labor_minutes, Decimal::from(60));
+    assert_eq!(bridged.execution.actual_machine_minutes, Decimal::from(120));
+
+    // Live OpsEngine + GL WIP posting verified!
+    // WC-ASSY-01: labor = $60/hr (60 min -> $60.00), machine = $30/hr (120 min -> $60.00)
+    assert_eq!(bridged.work_order.wip_labor_cost, Decimal::new(6000, 2));
+    assert_eq!(bridged.work_order.wip_machine_cost, Decimal::new(6000, 2));
+    assert_eq!(bridged.journal_entries.len(), 1);
+    let je = &bridged.journal_entries[0];
+    je.validate_balanced().unwrap();
+    assert!(je
+        .lines
+        .iter()
+        .any(|l| l.account.as_str() == accounts::DIRECT_LABOR_APPLIED && l.credit == Decimal::new(6000, 2)));
+    assert!(je
+        .lines
+        .iter()
+        .any(|l| l.account.as_str() == accounts::MACHINE_OVERHEAD_APPLIED && l.credit == Decimal::new(6000, 2)));
+    let wip_dr: Decimal = je
+        .lines
+        .iter()
+        .filter(|l| l.account.as_str() == accounts::INVENTORY_WIP)
+        .map(|l| l.debit)
+        .sum();
+    assert_eq!(wip_dr, Decimal::new(12000, 2));
+    assert_eq!(bridged.ops_events[0].event_type, "wo.operation_confirmed");
+
+    // 4. Cold-start replay parity on JsonlSqliteStore!
+    let mut replayed = MesEngine::new("mes-replay");
+    replayed
+        .replay_from_store(&store, Some(&CompanyCode::new("US01")))
+        .unwrap();
+    let ex_replayed = replayed
+        .execution(&ExecutionKey::new(wo_id.clone(), None, 10))
+        .unwrap();
+    assert_eq!(ex_replayed, &bridged.execution);
+    let _ = wo_out;
+}
+
+#[test]
+fn dispatch_queue_excludes_completed_and_closed_work_orders_live_and_after_replay() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("marcus");
+    let operator = shop_operator("op-marcus", "US-01");
+    let (mut ops, _quality, _sub, main_rtg) = setup_ops_and_quality();
+
+    let wo_id = WorkOrderId::new("WO-CLOSED-FILTER-01");
+    ops.create_work_order(
+        &store,
+        &admin,
+        CreateWorkOrderInput {
+            id: wo_id.clone(),
+            company: CompanyCode::new("US01"),
+            plant: PlantId::new("US-01"),
+            part_id: PartId::new("REEL-ASSY-500A"),
+            revision: Revision::new("B"),
+            planned_qty: Qty::each(1),
+            routing_id: main_rtg.id.clone(),
+            wbs_id: None,
+            currency: Currency::USD,
+            functional_currency: Currency::USD,
+            fx_rate: Decimal::ONE,
+            standard_unit_cost: Some(Decimal::from(100)),
+            planned_start: d(2026, 7, 1),
+            planned_due: d(2026, 7, 5),
+            git_commit: None,
+            reservations: vec![],
+        },
+    )
+    .unwrap();
+    let wo = ops
+        .release_work_order(&store, &admin, &wo_id, d(2026, 7, 1))
+        .unwrap()
+        .order;
+
+    let mut mes = MesEngine::new("mes-filter");
+    let stn = StationId::new("STN-ASSY-F1");
+    mes.register_station(
+        &store,
+        &admin,
+        MesStation::new(
+            stn.clone(),
+            CompanyCode::new("US01"),
+            PlantId::new("US-01"),
+            WorkCenterId::new("WC-ASSY-01"),
+            "Assembly 1",
+            true,
+        ),
+    )
+    .unwrap();
+    mes.register_work_order(&store, &admin, wo.clone(), Some(main_rtg.clone()))
+        .unwrap();
+    mes.station_login(&store, &operator, &stn, ts(2026, 7, 1, 8, 0, 0))
+        .unwrap();
+    mes.dispatch_to_station(
+        &store,
+        &admin,
+        &stn,
+        StationQueueItem::from_work_order_step(
+            &wo,
+            main_rtg.operation(10).unwrap(),
+            DispatchPriority::Normal,
+            None,
+            vec![],
+            vec![],
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(mes.open_queue_for_station(&stn).len(), 1);
+    assert!(mes.next_ready_for_station(&stn).is_some());
+
+    // Complete & close the work order in OpsEngine (emits `wo.completed` and `wo.closed` into store).
+    ops.complete_order(
+        &store,
+        &admin,
+        &wo_id,
+        CompleteOrderInput {
+            good_qty: Decimal::ONE,
+            completion_date: d(2026, 7, 2),
+            backflush_remaining: false,
+        },
+    )
+    .unwrap();
+    ops.close_order(&store, &admin, &wo_id, d(2026, 7, 2)).unwrap();
+
+    // After replay from store, MES sees `wo.closed` and NEVER surfaces the closed WO as open/dispatchable!
+    let mut replayed = MesEngine::new("mes-replay");
+    replayed
+        .replay_from_store(&store, Some(&CompanyCode::new("US01")))
+        .unwrap();
+    assert!(replayed.queue_for_station(&stn).is_empty());
+    assert!(replayed.open_queue_for_station(&stn).is_empty());
+    assert!(
+        replayed
+            .open_queue_for_work_center(&WorkCenterId::new("WC-ASSY-01"))
+            .is_empty()
+    );
+    assert!(replayed.next_ready_for_station(&stn).is_none());
+
+    // Attempting to dispatch or start a Closed WO MUST fail closed!
+    let disp_err = replayed
+        .dispatch_to_station(
+            &store,
+            &admin,
+            &stn,
+            StationQueueItem::from_work_order_step(
+                &wo,
+                main_rtg.operation(10).unwrap(),
+                DispatchPriority::Urgent,
+                None,
+                vec![],
+                vec![],
+            ),
+        )
+        .unwrap_err();
+    assert!(matches!(disp_err, ErpError::Validation(_)));
+
+    // Live sync_work_order_status also immediately hides Completed/Closed work orders!
+    mes.sync_work_order_status(&wo_id, WorkOrderStatus::Completed);
+    assert!(mes.open_queue_for_station(&stn).is_empty());
+    assert!(mes.queue_for_station(&stn).is_empty());
 }
 

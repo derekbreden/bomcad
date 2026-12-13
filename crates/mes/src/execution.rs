@@ -5,11 +5,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bomcad_erp_core::{
-    Actor, CompanyCode, ErpError, ErpResult, EventEnvelope, Permission, PlantId, Qty, SerialNo,
-    Unit,
+    Actor, CompanyCode, ErpError, ErpResult, EventEnvelope, JournalEntry, Permission, PlantId,
+    Qty, SerialNo, Unit,
 };
 use bomcad_fit::{Kind as FitKind, Options as FitOptions, State as FitState, measure as fit_measure};
-use bomcad_ops::{OperationConfirmationInput, WorkCenterId, WorkOrderId};
+use bomcad_ops::{OperationConfirmationInput, WorkCenterId, WorkOrder, WorkOrderId};
 use bomcad_quality::{CheckVerdict, DigitalCheckEvidence, DigitalCheckKind};
 use bomcad_query::Prepared;
 use bomcad_scene::Scene;
@@ -77,6 +77,17 @@ pub enum OperationExecutionStatus {
     Completed,
 }
 
+/// Explicit shop-floor clocking phase distinguishing human Setup, active Run, and lights-out
+/// Unattended Spindle machining so setup vs. run actuals are never fabricated from routing targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TimerPhase {
+    Setup,
+    #[default]
+    Run,
+    UnattendedSpindle,
+}
+
 /// One active working interval between start/resume and pause/complete.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimerInterval {
@@ -86,6 +97,9 @@ pub struct TimerInterval {
     pub operator_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
+    /// Explicit timer phase clocked during this interval (`Setup`, `Run`, or `UnattendedSpindle`).
+    #[serde(default)]
+    pub phase: TimerPhase,
 }
 
 impl TimerInterval {
@@ -136,11 +150,25 @@ pub struct OperationExecution {
     #[serde(with = "rust_decimal::serde::str")]
     pub machine_ratio: Decimal,
     pub status: OperationExecutionStatus,
+    /// Currently active (or most recently paused) timer phase.
+    #[serde(default)]
+    pub active_phase: TimerPhase,
     pub started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_completed_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<DateTime<Utc>>,
     pub intervals: Vec<TimerInterval>,
     pub pauses: Vec<PauseSegment>,
+    /// Cumulative elapsed seconds explicitly clocked in [`TimerPhase::Setup`].
+    #[serde(default)]
+    pub setup_elapsed_secs: u64,
+    /// Cumulative elapsed seconds explicitly clocked in [`TimerPhase::Run`].
+    #[serde(default)]
+    pub run_elapsed_secs: u64,
+    /// Cumulative elapsed seconds explicitly clocked in [`TimerPhase::UnattendedSpindle`].
+    #[serde(default)]
+    pub unattended_elapsed_secs: u64,
     #[serde(with = "rust_decimal::serde::str")]
     pub actual_setup_minutes: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
@@ -184,6 +212,66 @@ impl OperationExecution {
             .saturating_add(self.run_target_minutes)
     }
 
+    /// Exact active working milliseconds in a specific [`TimerPhase`].
+    pub fn elapsed_phase_millis(
+        &self,
+        phase: TimerPhase,
+        as_of: Option<DateTime<Utc>>,
+    ) -> ErpResult<i64> {
+        let mut total_ms: i64 = 0;
+        for interval in &self.intervals {
+            if interval.phase != phase {
+                continue;
+            }
+            let ms = interval.duration_millis(as_of)?;
+            total_ms = total_ms.checked_add(ms).ok_or_else(|| {
+                ErpError::Validation("elapsed phase timer duration overflow".into())
+            })?;
+        }
+        Ok(total_ms)
+    }
+
+    /// Exact active working whole seconds in a specific [`TimerPhase`].
+    pub fn elapsed_phase_secs(
+        &self,
+        phase: TimerPhase,
+        as_of: Option<DateTime<Utc>>,
+    ) -> ErpResult<u64> {
+        let ms = self.elapsed_phase_millis(phase, as_of)?;
+        Ok((ms / 1_000) as u64)
+    }
+
+    /// Exact active Setup minutes summed across all [`TimerPhase::Setup`] intervals.
+    pub fn elapsed_setup_minutes(&self, as_of: Option<DateTime<Utc>>) -> ErpResult<Decimal> {
+        Ok(millis_to_minutes(
+            self.elapsed_phase_millis(TimerPhase::Setup, as_of)?,
+        ))
+    }
+
+    /// Exact active Run minutes summed across all [`TimerPhase::Run`] intervals.
+    pub fn elapsed_run_minutes(&self, as_of: Option<DateTime<Utc>>) -> ErpResult<Decimal> {
+        Ok(millis_to_minutes(
+            self.elapsed_phase_millis(TimerPhase::Run, as_of)?,
+        ))
+    }
+
+    /// Exact Unattended Spindle minutes summed across all [`TimerPhase::UnattendedSpindle`] intervals.
+    pub fn elapsed_unattended_minutes(&self, as_of: Option<DateTime<Utc>>) -> ErpResult<Decimal> {
+        Ok(millis_to_minutes(
+            self.elapsed_phase_millis(TimerPhase::UnattendedSpindle, as_of)?,
+        ))
+    }
+
+    /// Exact attended operator labor minutes (`Setup + Run`, excluding `UnattendedSpindle`).
+    pub fn elapsed_labor_minutes(&self, as_of: Option<DateTime<Utc>>) -> ErpResult<Decimal> {
+        let setup_ms = self.elapsed_phase_millis(TimerPhase::Setup, as_of)?;
+        let run_ms = self.elapsed_phase_millis(TimerPhase::Run, as_of)?;
+        let total_ms = setup_ms.checked_add(run_ms).ok_or_else(|| {
+            ErpError::Validation("elapsed labor timer duration overflow".into())
+        })?;
+        Ok(millis_to_minutes(total_ms))
+    }
+
     /// Exact active working minutes summed across all intervals (optionally including a running
     /// interval up to `as_of`).
     pub fn elapsed_active_minutes(&self, as_of: Option<DateTime<Utc>>) -> ErpResult<Decimal> {
@@ -195,6 +283,47 @@ impl OperationExecution {
             })?;
         }
         Ok(millis_to_minutes(total_ms))
+    }
+
+    /// Computes actual machine minutes from clocked phases:
+    /// `((Setup + Run) * machine_ratio) + UnattendedSpindle`.
+    pub fn compute_machine_minutes_from_phases(
+        &self,
+        as_of: Option<DateTime<Utc>>,
+    ) -> ErpResult<Decimal> {
+        let labor_min = self.elapsed_labor_minutes(as_of)?;
+        let unattended_min = self.elapsed_unattended_minutes(as_of)?;
+        let attended_machine = labor_min
+            .checked_mul(self.machine_ratio)
+            .ok_or_else(|| {
+                ErpError::Validation("actual_machine_minutes decimal overflow".into())
+            })?;
+        let total = attended_machine.checked_add(unattended_min).ok_or_else(|| {
+            ErpError::Validation("actual_machine_minutes unattended addition overflow".into())
+        })?;
+        Ok(total
+            .round_dp_with_strategy(4, RoundingStrategy::MidpointNearestEven)
+            .normalize())
+    }
+
+    /// Recomputes `setup_elapsed_secs`, `run_elapsed_secs`, `unattended_elapsed_secs`,
+    /// `actual_setup_minutes`, `actual_run_minutes`, `actual_labor_minutes`, and
+    /// `actual_machine_minutes` directly from recorded timer intervals.
+    pub fn sync_phase_counters(&mut self, as_of: Option<DateTime<Utc>>) -> ErpResult<()> {
+        let setup_ms = self.elapsed_phase_millis(TimerPhase::Setup, as_of)?;
+        let run_ms = self.elapsed_phase_millis(TimerPhase::Run, as_of)?;
+        let unattended_ms = self.elapsed_phase_millis(TimerPhase::UnattendedSpindle, as_of)?;
+        self.setup_elapsed_secs = (setup_ms / 1_000) as u64;
+        self.run_elapsed_secs = (run_ms / 1_000) as u64;
+        self.unattended_elapsed_secs = (unattended_ms / 1_000) as u64;
+        self.actual_setup_minutes = millis_to_minutes(setup_ms);
+        self.actual_run_minutes = millis_to_minutes(run_ms);
+        let labor_ms = setup_ms.checked_add(run_ms).ok_or_else(|| {
+            ErpError::Validation("elapsed labor timer duration overflow".into())
+        })?;
+        self.actual_labor_minutes = millis_to_minutes(labor_ms);
+        self.actual_machine_minutes = self.compute_machine_minutes_from_phases(as_of)?;
+        Ok(())
     }
 
     /// Exact paused minutes summed across all pause segments (optionally including an open pause up to `as_of`).
@@ -318,11 +447,95 @@ pub struct CompleteOperationInput {
     pub actual_machine_minutes_override: Option<Decimal>,
 }
 
-/// Result returned by `start_operation`, `pause_operation`, `resume_operation`, and `complete_operation`.
+/// Input parameters for starting explicit Setup clocking ([`TimerPhase::Setup`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartSetupInput {
+    pub station_id: StationId,
+    pub work_order_id: WorkOrderId,
+    pub routing_step_seq: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_serial: Option<SerialNo>,
+    pub started_at: DateTime<Utc>,
+    /// Optional ratio of machine time to active labor time (defaults to `1.0`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub machine_ratio: Option<Decimal>,
+}
+
+/// Input parameters for closing the Setup timer phase before transitioning to Run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompleteSetupInput {
+    pub work_order_id: WorkOrderId,
+    pub routing_step_seq: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_serial: Option<SerialNo>,
+    pub completed_at: DateTime<Utc>,
+}
+
+/// Input parameters for starting explicit Run clocking ([`TimerPhase::Run`]), either immediately
+/// after [`CompleteSetupInput`] or directly without setup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartRunInput {
+    pub station_id: StationId,
+    pub work_order_id: WorkOrderId,
+    pub routing_step_seq: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_serial: Option<SerialNo>,
+    pub started_at: DateTime<Utc>,
+    /// Optional ratio of machine time to active labor time (defaults to `1.0` when creating a new execution).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub machine_ratio: Option<Decimal>,
+}
+
+/// Input parameters for switching an operation into [`TimerPhase::UnattendedSpindle`] (lights-out
+/// machine run where machine spindle time accumulates without operator direct labor time).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartUnattendedSpindleInput {
+    pub work_order_id: WorkOrderId,
+    pub routing_step_seq: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_serial: Option<SerialNo>,
+    pub started_at: DateTime<Utc>,
+}
+
+/// Unified shop-floor timer clock action covering explicit Setup vs. Run vs. Unattended Spindle
+/// transitions, pauses, resumes, and operation completion.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ClockAction {
+    StartSetup(StartSetupInput),
+    CompleteSetup(CompleteSetupInput),
+    StartRun(StartRunInput),
+    StartUnattendedSpindle(StartUnattendedSpindleInput),
+    Pause(PauseOperationInput),
+    Resume(ResumeOperationInput),
+    CompleteOperation(CompleteOperationInput),
+}
+
+/// Result returned by `start_operation`, `start_setup`, `complete_setup`, `start_run`,
+/// `start_unattended_spindle`, `pause_operation`, `resume_operation`, and `complete_operation`.
 #[derive(Debug, Clone)]
 pub struct OperationExecutionOutcome {
     pub execution: OperationExecution,
     pub events: Vec<EventEnvelope>,
+}
+
+/// Combined MES + Ops/GL outcome returned by [`crate::MesEngine::complete_operation_with_wip_posting`],
+/// proving Direct Labor (`5200`) and Machine Overhead (`5210`) absorbed into WIP (`1310`).
+#[derive(Debug, Clone)]
+pub struct CompleteOperationWithWipOutcome {
+    pub execution: OperationExecution,
+    pub work_order: WorkOrder,
+    pub journal_entries: Vec<JournalEntry>,
+    pub mes_events: Vec<EventEnvelope>,
+    pub ops_events: Vec<EventEnvelope>,
 }
 
 // ============================================================================

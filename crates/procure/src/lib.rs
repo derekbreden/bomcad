@@ -6,6 +6,7 @@
 
 pub mod homesodamachine;
 pub mod landed;
+pub mod landed_cost;
 pub mod match3;
 pub mod po;
 pub mod sourcing;
@@ -16,16 +17,22 @@ pub use landed::{
     BatchLandedCostSummary, LandedCostAllocationResult, LandedCostCharge,
     LandedCostPostingContext, LandedCostTargetLine, LandedCostType,
 };
+pub use landed_cost::{
+    capitalize_landed_cost_to_receipt, match_landed_cost_invoice, section_301_tariff_charge,
+    CapitalizedLandedCostResult, CapitalizedReceiptLine, LandedCostInvoice,
+    LandedCostInvoiceMatchResult, PoLandedCostCapitalizedPayload, PoLandedCostInvoicedPayload,
+};
 pub use match3::{
     match_and_post_vendor_invoice, three_way_match, LineMatchDetail, MatchBlockReason,
     MatchTolerance, ThreeWayMatchResult, VendorInvoice, VendorInvoiceLine,
 };
 pub use po::{
-    convert_rfq_to_po, GoodsReceipt, GoodsReceiptLine, GoodsReceiptLineInput, GoodsReceiptRequest,
-    PoLine, PoStatus, PreparedGoodsReceipt, PurchaseOrder, QuotedLineEval, RankedQuote, Rfq,
+    convert_rfq_to_po, CapitalizedChargeRecord, GoodsReceipt, GoodsReceiptLine,
+    GoodsReceiptLineInput, GoodsReceiptRequest, PoLine, PoLineUpdate, PoStatus,
+    PreparedGoodsReceipt, PurchaseOrder, PurchaseOrderUpdate, QuotedLineEval, RankedQuote, Rfq,
     RfqComparison, RfqLine, RfqStatus, VendorQuote, VendorQuoteLine,
 };
 pub use sourcing::{
-    best_source_for, rank_sources_for, PriceBreak, PurchasingInfoRecord, SourceOption,
-    SourcingCatalog, Vendor,
+    best_source_for, rank_sources_for, PriceBreak, PurchaseRequisition, PurchaseRequisitionLine,
+    PurchaseRequisitionStatus, PurchasingInfoRecord, SourceOption, SourcingCatalog, Vendor,
 };

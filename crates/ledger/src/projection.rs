@@ -9,6 +9,7 @@ use bomcad_erp_core::{
     JournalEntry, LotId, PartId, PlantId, SerialNo, StorageLocation, Unit, WbsId, accounts,
 };
 
+use crate::remnants::{RemnantCutPayload, RemnantReceivedPayload, RemnantScrappedPayload};
 use crate::types::{
     CostLayer, InventoryClass, LayerDelta, MovementType, ReservationDelta, StockBucket,
     StockEventPayload, StockKey, ValuationMethod,
@@ -78,6 +79,8 @@ pub struct PartStockSummary {
     pub in_transit: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub blocked: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub at_subcontractor: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_on_hand: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
@@ -86,7 +89,7 @@ pub struct PartStockSummary {
     pub total_value: Decimal,
 }
 
-/// Subledger-to-GL inventory reconciliation proof (`1300`+`1310`+`1320`+`1330`+`1340`+`1390`).
+/// Subledger-to-GL inventory reconciliation proof (`1300`+`1310`+`1315`+`1320`+`1330`+`1340`+`1390`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InventoryReconciliation {
     pub company: CompanyCode,
@@ -101,6 +104,8 @@ pub struct InventoryReconciliation {
     pub gl_raw_1300: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub gl_wip_1310: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub gl_at_subcontractor_1315: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub gl_fg_1320: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
@@ -210,6 +215,7 @@ pub struct StockLedger {
     pub company: CompanyCode,
     positions: BTreeMap<StockKey, StockPosition>,
     wip_by_order: BTreeMap<String, Decimal>,
+    remnant_raw_value: Decimal,
     gl_balances: BTreeMap<AccountCode, Decimal>,
     reversed_event_ids: BTreeSet<EventId>,
     stock_history: Vec<(EventEnvelope, StockEventPayload)>,
@@ -238,6 +244,7 @@ impl StockLedger {
             company: company.clone(),
             positions: BTreeMap::new(),
             wip_by_order: BTreeMap::new(),
+            remnant_raw_value: Decimal::ZERO,
             gl_balances: BTreeMap::new(),
             reversed_event_ids: BTreeSet::new(),
             stock_history: Vec::new(),
@@ -261,6 +268,23 @@ impl StockLedger {
             }
             let payload: StockEventPayload = serde_json::from_value(ev.payload.clone())?;
             self.apply_stock_event(ev, payload);
+        } else if ev.aggregate_type == "remnant" {
+            match ev.event_type.as_str() {
+                "stock.remnant_received" => {
+                    let p: RemnantReceivedPayload = serde_json::from_value(ev.payload.clone())?;
+                    self.remnant_raw_value += p.remnant.original_value;
+                }
+                "stock.remnant_cut" => {
+                    let p: RemnantCutPayload = serde_json::from_value(ev.payload.clone())?;
+                    self.remnant_raw_value -= p.cut_value;
+                    *self.wip_by_order.entry(p.order_id).or_insert(Decimal::ZERO) += p.cut_value;
+                }
+                "stock.remnant_scrapped" => {
+                    let p: RemnantScrappedPayload = serde_json::from_value(ev.payload.clone())?;
+                    self.remnant_raw_value -= p.scrapped_value;
+                }
+                _ => {}
+            }
         } else if ev.aggregate_type == "journal"
             && (ev.event_type == "journal.posted" || ev.event_type == "journal.reversed")
         {
@@ -316,10 +340,10 @@ impl StockLedger {
                 existing.inventory_class = Some(delta.inventory_class);
             }
             if existing.remaining_qty > Decimal::ZERO
-                && matches!(
+                && (matches!(
                     delta.valuation_method,
                     ValuationMethod::MovingAverage | ValuationMethod::StandardCost { .. }
-                )
+                ) || (delta.qty_delta.is_zero() && !delta.value_delta.is_zero()))
             {
                 existing.unit_cost =
                     (existing.remaining_value / existing.remaining_qty).round_dp(6);
@@ -454,6 +478,7 @@ impl StockLedger {
             quarantine: Decimal::ZERO,
             in_transit: Decimal::ZERO,
             blocked: Decimal::ZERO,
+            at_subcontractor: Decimal::ZERO,
             total_on_hand: Decimal::ZERO,
             fifo_layer_value: Decimal::ZERO,
             total_value: Decimal::ZERO,
@@ -474,8 +499,6 @@ impl StockLedger {
                 continue;
             }
             summary.base_unit = Some(pos.base_unit);
-            summary.reserved += pos.reserved;
-            summary.available += pos.available();
             summary.total_on_hand += pos.on_hand;
 
             let val = pos.total_value();
@@ -485,7 +508,10 @@ impl StockLedger {
             }
 
             match &pos.key.bucket {
-                StockBucket::Unrestricted => summary.unrestricted += pos.on_hand,
+                StockBucket::Unrestricted => {
+                    summary.unrestricted += pos.on_hand;
+                    summary.reserved += pos.reserved;
+                }
                 StockBucket::ProjectQStock(wbs) => {
                     summary.q_stock += pos.on_hand;
                     if !pos.on_hand.is_zero() {
@@ -498,8 +524,14 @@ impl StockLedger {
                 StockBucket::Quarantine => summary.quarantine += pos.on_hand,
                 StockBucket::InTransit => summary.in_transit += pos.on_hand,
                 StockBucket::Blocked => summary.blocked += pos.on_hand,
+                StockBucket::AtSubcontractor { .. } => summary.at_subcontractor += pos.on_hand,
             }
         }
+
+        // General available stock is strictly unrestricted minus unrestricted reservations;
+        // project-dedicated Q-stock (1330), quarantine, in-transit, blocked, and subcontractor
+        // stock are isolated and must NEVER leak into general available stock.
+        summary.available = (summary.unrestricted - summary.reserved).max(Decimal::ZERO);
 
         summary
     }
@@ -538,6 +570,25 @@ impl StockLedger {
             .collect()
     }
 
+    pub fn at_subcontractor_positions(&self) -> Vec<&StockPosition> {
+        self.positions
+            .values()
+            .filter(|p| {
+                !p.on_hand.is_zero() && matches!(p.key.bucket, StockBucket::AtSubcontractor { .. })
+            })
+            .collect()
+    }
+
+    pub fn at_subcontractor_for_vendor(&self, vendor_id: &str) -> Vec<&StockPosition> {
+        self.positions
+            .values()
+            .filter(|p| {
+                !p.on_hand.is_zero()
+                    && matches!(&p.key.bucket, StockBucket::AtSubcontractor { vendor_id: v } if v == vendor_id)
+            })
+            .collect()
+    }
+
     /// Sum of open FIFO layer inventory values across all FIFO-valued positions.
     pub fn total_fifo_layer_value(&self) -> Decimal {
         self.positions
@@ -546,11 +597,11 @@ impl StockLedger {
             .fold(Decimal::ZERO, |acc, p| acc + p.total_value())
     }
 
-    /// Total subledger value of all physical & in-transit stock positions.
+    /// Total subledger value of all physical, in-transit, subcontractor, and tracked bar-remnant stock.
     pub fn total_stock_value(&self) -> Decimal {
         self.positions
             .values()
-            .fold(Decimal::ZERO, |acc, p| acc + p.total_value())
+            .fold(self.remnant_raw_value, |acc, p| acc + p.total_value())
     }
 
     /// Total subledger WIP (`1310`) balance across open work orders.
@@ -581,10 +632,11 @@ impl StockLedger {
             .unwrap_or(Decimal::ZERO)
     }
 
-    /// Total inventory GL balance (`1300`+`1310`+`1320`+`1330`+`1340`+`1390`).
+    /// Total inventory GL balance (`1300`+`1310`+`1315`+`1320`+`1330`+`1340`+`1390`).
     pub fn inventory_gl_balance(&self) -> Decimal {
         self.gl_balance(accounts::INVENTORY_RAW)
             + self.gl_balance(accounts::INVENTORY_WIP)
+            + self.gl_balance(accounts::INVENTORY_AT_SUBCONTRACTOR)
             + self.gl_balance(accounts::INVENTORY_FG)
             + self.gl_balance(accounts::INVENTORY_Q_STOCK)
             + self.gl_balance(accounts::INVENTORY_QUARANTINE)
@@ -621,12 +673,13 @@ impl StockLedger {
         ordered
     }
 
-    /// Proves subledger inventory valuation equals GL inventory balance (`1300..1390`) to exact `0.00`.
+    /// Proves subledger inventory valuation equals GL inventory balance (`1300..1390` incl. `1315`) to exact `0.00`.
     pub fn reconcile(&self) -> InventoryReconciliation {
         let mut subledger_by_account: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
         for code in [
             accounts::INVENTORY_RAW,
             accounts::INVENTORY_WIP,
+            accounts::INVENTORY_AT_SUBCONTRACTOR,
             accounts::INVENTORY_FG,
             accounts::INVENTORY_Q_STOCK,
             accounts::INVENTORY_QUARANTINE,
@@ -635,7 +688,12 @@ impl StockLedger {
             subledger_by_account.insert(AccountCode::from(code), Decimal::ZERO);
         }
 
-        let mut subledger_stock_value = Decimal::ZERO;
+        let mut subledger_stock_value = self.remnant_raw_value;
+        if !self.remnant_raw_value.is_zero() {
+            *subledger_by_account
+                .entry(AccountCode::from(accounts::INVENTORY_RAW))
+                .or_insert(Decimal::ZERO) += self.remnant_raw_value;
+        }
         for pos in self.positions.values() {
             for layer in &pos.layers {
                 let val = layer.remaining_value;
@@ -657,12 +715,14 @@ impl StockLedger {
 
         let gl_raw_1300 = self.gl_balance(accounts::INVENTORY_RAW);
         let gl_wip_1310 = self.gl_balance(accounts::INVENTORY_WIP);
+        let gl_at_subcontractor_1315 = self.gl_balance(accounts::INVENTORY_AT_SUBCONTRACTOR);
         let gl_fg_1320 = self.gl_balance(accounts::INVENTORY_FG);
         let gl_q_stock_1330 = self.gl_balance(accounts::INVENTORY_Q_STOCK);
         let gl_quarantine_1340 = self.gl_balance(accounts::INVENTORY_QUARANTINE);
         let gl_in_transit_1390 = self.gl_balance(accounts::INTERCOMPANY_IN_TRANSIT);
         let gl_inventory_total = gl_raw_1300
             + gl_wip_1310
+            + gl_at_subcontractor_1315
             + gl_fg_1320
             + gl_q_stock_1330
             + gl_quarantine_1340
@@ -678,6 +738,7 @@ impl StockLedger {
         };
         let per_account_reconciled = sub_for(accounts::INVENTORY_RAW) == gl_raw_1300
             && sub_for(accounts::INVENTORY_WIP) == gl_wip_1310
+            && sub_for(accounts::INVENTORY_AT_SUBCONTRACTOR) == gl_at_subcontractor_1315
             && sub_for(accounts::INVENTORY_FG) == gl_fg_1320
             && sub_for(accounts::INVENTORY_Q_STOCK) == gl_q_stock_1330
             && sub_for(accounts::INVENTORY_QUARANTINE) == gl_quarantine_1340
@@ -691,6 +752,7 @@ impl StockLedger {
             subledger_by_account,
             gl_raw_1300,
             gl_wip_1310,
+            gl_at_subcontractor_1315,
             gl_fg_1320,
             gl_q_stock_1330,
             gl_quarantine_1340,

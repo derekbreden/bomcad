@@ -7,10 +7,11 @@ use bomcad_erp_core::{
     StorageLocation, Unit,
 };
 use bomcad_maintenance::{
-    ChecklistTask, CompleteMaintenanceOrderInput, CreateMaintenanceOrderInput, Equipment,
-    EquipmentCategory, EquipmentCriticality, EquipmentId, EquipmentStatus, MaintenanceLaborInput,
-    MaintenanceOrderKind, MaintenanceOrderStatus, MaintenanceRegistry, PmPlan, PmPlanId, PmTrigger,
-    PmTriggerReason, ReportBreakdownInput, SparePartIssueInput, SparePartReservation,
+    active_work_center_outages, ChecklistTask, CompleteMaintenanceOrderInput,
+    CreateMaintenanceOrderInput, Equipment, EquipmentCategory, EquipmentCriticality, EquipmentId,
+    EquipmentStatus, MaintenanceLaborInput, MaintenanceOrderKind, MaintenanceOrderStatus,
+    MaintenanceRegistry, PmPlan, PmPlanId, PmTrigger, PmTriggerReason, ReportBreakdownInput,
+    SparePartIssueInput, SparePartReservation,
 };
 use bomcad_mrp::{
     ApsConfig, CapacityExceptionKind, DemandSource, PeggingLink, PlannedOrder, PlannedOrderKind,
@@ -2077,5 +2078,133 @@ fn rt4_p3_p1_02_meter_auth_before_oracle_scoped_pm_eval_replay_hardening_and_spa
         ),
         "mutation on terminal Completed order",
     );
+}
+
+#[test]
+fn persistent_breakdown_reported_and_resolved_survives_reload_for_md04_aps() {
+    let dir = tempdir().unwrap();
+    let store = JsonlSqliteStore::open(dir.path()).unwrap();
+    let admin = Actor::system_admin("marcus");
+    let us_co = CompanyCode::new("US01");
+    let de_co = CompanyCode::new("DE01");
+    let plant_us = PlantId::new("US-01");
+    let plant_de = PlantId::new("DE-01");
+
+    let mut reg_us = MaintenanceRegistry::new(plant_us.clone(), "pm-us-01");
+    reg_us
+        .register_equipment(
+            &store,
+            &admin,
+            Equipment::new(
+                "EQ-VF2-01",
+                us_co.clone(),
+                plant_us.clone(),
+                WorkCenterId::new("WC-CNC-01"),
+                "Haas VF-2SS Spindle",
+                EquipmentCategory::CncMill,
+                "SN-HAAS-VF2-001",
+                "Haas Automation",
+                d(2024, 1, 15),
+                EquipmentCriticality::Critical,
+            ),
+        )
+        .unwrap();
+
+    let mut reg_de = MaintenanceRegistry::new(plant_de.clone(), "pm-de-01");
+    reg_de
+        .register_equipment(
+            &store,
+            &admin,
+            Equipment::new(
+                "EQ-DMG-01",
+                de_co.clone(),
+                plant_de.clone(),
+                WorkCenterId::new("WC-CNC-DE"),
+                "DMG Mori 5-Axis",
+                EquipmentCategory::CncMill,
+                "SN-DMG-5X-001",
+                "DMG Mori",
+                d(2024, 3, 1),
+                EquipmentCriticality::Critical,
+            ),
+        )
+        .unwrap();
+
+    // 1. Report breakdown on Haas VF-2SS (emits canonical `pm.breakdown_reported`).
+    let brk = reg_us
+        .report_breakdown(
+            &store,
+            &admin,
+            ReportBreakdownInput {
+                order_id: None,
+                equipment_id: EquipmentId::new("EQ-VF2-01"),
+                reported_date: d(2026, 7, 6),
+                estimated_repair_end: d(2026, 7, 9),
+                estimated_downtime_minutes: 1440,
+                failure_mode: "Spindle Bearing Seizure".into(),
+                description: "Main spindle cartridge over-temp and locked".into(),
+                technician_cost_center: CostCenter::new("CC-MAINT"),
+                currency: Currency::USD,
+                spare_reservations: vec![],
+                waiting_for_parts: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(brk.events.len(), 1);
+    assert_eq!(brk.events[0].event_type, "pm.breakdown_reported");
+    assert_eq!(brk.equipment.status, EquipmentStatus::BreakdownDown);
+
+    // 2. Drop in-memory registry & store to simulate a full server restart!
+    let brk_order_id = brk.order.order_id.clone();
+    drop(reg_us);
+    drop(reg_de);
+    drop(store);
+
+    let reopened = JsonlSqliteStore::open(dir.path()).unwrap();
+
+    // MD04 / APS calls `active_work_center_outages` directly against persistent EventStore!
+    let us_outages = active_work_center_outages(&reopened, &us_co, d(2026, 7, 7)).unwrap();
+    assert_eq!(us_outages.len(), 1);
+    assert_eq!(us_outages[0].order_id, brk_order_id);
+    assert_eq!(us_outages[0].work_center_id, WorkCenterId::new("WC-CNC-01"));
+    assert_eq!(us_outages[0].start_date, d(2026, 7, 6));
+    assert_eq!(us_outages[0].end_date, d(2026, 7, 9));
+    assert_eq!(us_outages[0].reduced_capacity_minutes, 0);
+
+    // Unresolved breakdown past estimated_repair_end stays active (extended to as_of)!
+    let overdue = active_work_center_outages(&reopened, &us_co, d(2026, 7, 12)).unwrap();
+    assert_eq!(overdue.len(), 1);
+    assert_eq!(overdue[0].end_date, d(2026, 7, 12));
+
+    // Tenant isolation: DE01 has zero outages!
+    assert!(active_work_center_outages(&reopened, &de_co, d(2026, 7, 7))
+        .unwrap()
+        .is_empty());
+
+    // 3. Reload registry and resolve breakdown -> emits canonical `pm.order_completed` + `pm.breakdown_resolved`!
+    let mut reloaded_us = MaintenanceRegistry::replay(&reopened, &plant_us).unwrap();
+    let resolved = reloaded_us
+        .resolve_breakdown(
+            &reopened,
+            &admin,
+            &brk_order_id,
+            d(2026, 7, 8),
+            960,
+            Some("Replaced angular-contact spindle bearing cartridge".into()),
+        )
+        .unwrap();
+    assert_eq!(resolved.equipment.status, EquipmentStatus::Operational);
+    assert!(resolved
+        .events
+        .iter()
+        .any(|e| e.event_type == "pm.breakdown_resolved"));
+
+    // 4. After reload & resolution, active_work_center_outages returns empty!
+    assert!(active_work_center_outages(&reopened, &us_co, d(2026, 7, 8))
+        .unwrap()
+        .is_empty());
+    assert!(active_work_center_outages(&reopened, &us_co, d(2026, 7, 12))
+        .unwrap()
+        .is_empty());
 }
 

@@ -272,10 +272,14 @@ pub fn suggest_putaway_bin(
             request.volume_m3
         )));
     }
-    if matches!(request.bucket, StockBucket::InTransit) {
-        return Err(WmsError::Validation(
-            "cannot put away StockBucket::InTransit directly into storage bins".into(),
-        ));
+    if matches!(
+        request.bucket,
+        StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+    ) {
+        return Err(WmsError::Validation(format!(
+            "cannot put away {:?} directly into storage bins",
+            request.bucket
+        )));
     }
 
     let mut slots_by_bin: BTreeMap<&BinId, Vec<&BinStockSlot>> = BTreeMap::new();
@@ -553,7 +557,7 @@ fn score_bin(
                 }
             }
         }
-        StockBucket::InTransit => 0,
+        StockBucket::InTransit | StockBucket::AtSubcontractor { .. } => 0,
     };
 
     if request.preferred_zone == Some(bin.zone) {

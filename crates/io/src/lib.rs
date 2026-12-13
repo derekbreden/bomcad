@@ -15,12 +15,17 @@ mod obj;
 mod payload;
 mod shared;
 mod step;
+pub mod step_cache;
 mod stl;
 mod stream;
 #[cfg(feature = "threemf")]
 mod threemf;
 
 pub use step::{NodeConverter, StepConverter, kept_conversion, set_step_converter};
+pub use step_cache::{
+    DEFAULT_CACHE_SUBDIR, StepCacheStats, StepDiskCache, cache_key as step_cache_key,
+    default_cache_dir as default_step_cache_dir,
+};
 pub use cache::{STEP_CACHE_BYTES, trim_step_cache};
 pub use gltf::unstated_extent as unstated_gltf_extent;
 pub use stream::{Stream, digest_file, stream};

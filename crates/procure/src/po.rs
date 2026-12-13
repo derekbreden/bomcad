@@ -4,13 +4,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{OnceLock, RwLock};
 
 use chrono::{DateTime, NaiveDate, Utc};
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
-    accounts, Actor, Authorizer, CompanyCode, Currency, ErpError, ErpResult, EventEnvelope,
-    EventFilter, EventId, EventStore, FiscalPeriod, FxTable, JournalEntry, JournalLine, LotId,
-    Money, PartId, PeriodStatus, Permission, PlantId, Unit, VendorId, WbsId,
+    accounts, AccountCode, Actor, Authorizer, CompanyCode, Currency, ErpError, ErpResult,
+    EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod, FxTable, JournalEntry,
+    JournalLine, LotId, Money, PartId, PeriodStatus, Permission, PlantId, Unit, UnitCost,
+    VendorId, WbsId,
+};
+
+use crate::landed::LandedCostCharge;
+use crate::landed_cost::{
+    CapitalizedLandedCostResult, CapitalizedReceiptLine, PoLandedCostCapitalizedPayload,
+    PoLandedCostInvoicedPayload, capitalize_landed_cost_to_receipt,
 };
 
 fn check_single_period_writable(
@@ -600,6 +607,41 @@ impl PoLine {
         })?;
         Ok(Money::new(raw, currency).rounded())
     }
+
+    /// Returns this line's high-precision 6-decimal-place [`UnitCost`].
+    pub fn unit_cost(&self, currency: Currency) -> UnitCost {
+        UnitCost::new(self.unit_price, currency)
+    }
+
+    /// Returns `unit_price` rounded to 6 decimal places via banker's rounding (`MidpointNearestEven`).
+    pub fn unit_price_6dp(&self) -> Decimal {
+        self.unit_price
+            .round_dp_with_strategy(6, RoundingStrategy::MidpointNearestEven)
+            .normalize()
+    }
+
+    /// Computes an exact 6-decimal-place `unit_price` from an extended line total and positive
+    /// quantity (e.g. `$192.00 / 144 in = $1.333333/in` with zero `$0.48` GR/IR drift).
+    pub fn unit_price_from_total(total: Decimal, qty: Decimal) -> ErpResult<Decimal> {
+        if qty <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "PO line quantity must be positive, got {qty}"
+            )));
+        }
+        if total < Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "PO line total cannot be negative, got {total}"
+            )));
+        }
+        let raw = total.checked_div(qty).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "numeric overflow dividing PO line total ({total}) by qty ({qty})"
+            ))
+        })?;
+        Ok(raw
+            .round_dp_with_strategy(6, RoundingStrategy::MidpointNearestEven)
+            .normalize())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -641,6 +683,13 @@ pub struct GoodsReceiptLine {
     pub wbs_id: Option<WbsId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_location: Option<String>,
+}
+
+impl GoodsReceiptLine {
+    /// Returns this receipt line's 6-decimal-place [`UnitCost`].
+    pub fn unit_cost(&self, currency: Currency) -> UnitCost {
+        UnitCost::new(self.unit_price, currency)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -722,6 +771,20 @@ pub(crate) struct PoInvoiceMatchedPayload {
     pub journal_entry_id: String,
 }
 
+/// Durable accrual record for a landed cost charge capitalized onto a Goods Receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapitalizedChargeRecord {
+    pub charge_id: String,
+    pub gr_id: String,
+    pub currency: Currency,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount_tx: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount_fn: Decimal,
+    pub credit_account: AccountCode,
+    pub line_allocations: Vec<(u32, Decimal)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PoGrIrMetadata {
     /// Per `gr_id` -> `(fx_rate, Vec<(po_line_no, functional_amount)>)`.
@@ -731,6 +794,10 @@ pub(crate) struct PoGrIrMetadata {
     /// Cumulative actual GR quantity cleared per PO line (distinct from cumulative invoiced_qty
     /// when a prior partial invoice overbilled within qty tolerance before subsequent GRs arrived).
     pub cleared_gr_qty_by_line: BTreeMap<u32, Decimal>,
+    /// Capitalized landed cost charges keyed by `charge_id`.
+    pub capitalized_landed_charges: BTreeMap<String, CapitalizedChargeRecord>,
+    /// Landed cost charge IDs already cleared against a carrier/customs/broker vendor invoice.
+    pub invoiced_landed_charge_ids: BTreeSet<String>,
 }
 
 type PoMetaKey = (CompanyCode, String, DateTime<Utc>);
@@ -790,6 +857,80 @@ pub(crate) fn snapshot_po_gr_ir_meta(po: &PurchaseOrder) -> PoGrIrMetadata {
         .ok()
         .and_then(|g| g.get(&(po.company.clone(), po.id.clone(), po.created_at)).cloned())
         .unwrap_or_default()
+}
+
+pub(crate) fn record_po_landed_cost_capitalized_meta(
+    po: &PurchaseOrder,
+    record: CapitalizedChargeRecord,
+) {
+    if let Ok(mut g) = po_gr_ir_meta_cache().write() {
+        let entry = g
+            .entry((po.company.clone(), po.id.clone(), po.created_at))
+            .or_default();
+        entry
+            .capitalized_landed_charges
+            .insert(record.charge_id.clone(), record);
+    }
+}
+
+pub(crate) fn record_po_landed_cost_invoiced_meta(po: &PurchaseOrder, charge_id: &str) {
+    if let Ok(mut g) = po_gr_ir_meta_cache().write() {
+        let entry = g
+            .entry((po.company.clone(), po.id.clone(), po.created_at))
+            .or_default();
+        entry
+            .invoiced_landed_charge_ids
+            .insert(charge_id.to_string());
+    }
+}
+
+/// Per-line field amendments for [`PurchaseOrder::update`] (`po.updated`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoLineUpdate {
+    pub line_no: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub ordered_qty: Option<Decimal>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub unit_price: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_delivery: Option<Option<NaiveDate>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs_id: Option<Option<WbsId>>,
+}
+
+/// Live Purchase Order amendment request persisted as `po.updated`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurchaseOrderUpdate {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line_updates: Vec<PoLineUpdate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_lines: Vec<PoLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_line_nos: Vec<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub fx_rate_to_functional: Option<Decimal>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PoUpdatedPayload {
+    updated_by: String,
+    updated_at: DateTime<Utc>,
+    update: PurchaseOrderUpdate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -982,6 +1123,225 @@ impl PurchaseOrder {
             .ok_or_else(|| ErpError::Storage("po.approved event was not appended".into()))?)
     }
 
+    /// Applies a live amendment to an open (`Draft`, `Approved`, or `PartiallyReceived`) PO
+    /// and persists `po.updated`, preserving 6-dp `unit_price` and guarding already-received lines.
+    pub fn update(
+        &mut self,
+        update: PurchaseOrderUpdate,
+        actor: &Actor,
+        store: &dyn EventStore,
+        writer_id: &str,
+    ) -> ErpResult<EventEnvelope> {
+        let required_perm = match self.status {
+            PoStatus::Draft => Permission::WriteDraft,
+            PoStatus::Approved | PoStatus::PartiallyReceived => Permission::ApprovePo,
+            other => {
+                return Err(ErpError::Validation(format!(
+                    "PO '{}' cannot be updated in status {other:?}",
+                    self.id
+                )));
+            }
+        };
+        Authorizer::check(actor, required_perm, &self.company, Some(&self.plant))?;
+
+        if update.reason.trim().is_empty() {
+            return Err(ErpError::Validation(format!(
+                "PO '{}' update requires a non-empty reason",
+                self.id
+            )));
+        }
+        if update.line_updates.is_empty()
+            && update.add_lines.is_empty()
+            && update.remove_line_nos.is_empty()
+            && update.fx_rate_to_functional.is_none()
+        {
+            return Err(ErpError::Validation(format!(
+                "PO '{}' update must specify at least one change",
+                self.id
+            )));
+        }
+
+        // Cross-check durable store state so a stale handle cannot mutate a cancelled/closed/received PO.
+        let store_po = Self::replay_from_store_for_company(store, &self.company, &self.id)?;
+        if matches!(
+            store_po.status,
+            PoStatus::Cancelled | PoStatus::Closed | PoStatus::Invoiced | PoStatus::Received
+        ) {
+            return Err(ErpError::Validation(format!(
+                "PO '{}' is in status {:?} in event store and cannot be updated",
+                self.id, store_po.status
+            )));
+        }
+        if store_po.receipts.len() != self.receipts.len() {
+            return Err(ErpError::Validation(format!(
+                "stale PO '{}' handle: store has {} receipts, in-memory handle has {}",
+                self.id,
+                store_po.receipts.len(),
+                self.receipts.len()
+            )));
+        }
+
+        let mut next_fx = self.fx_rate_to_functional;
+        if let Some(fx) = update.fx_rate_to_functional {
+            if fx <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "PO '{}' update fx_rate_to_functional must be positive, got {fx}",
+                    self.id
+                )));
+            }
+            if self.currency == self.functional_currency && fx != Decimal::ONE {
+                return Err(ErpError::Validation(format!(
+                    "PO '{}' update fx_rate_to_functional must be 1 when currency == functional_currency",
+                    self.id
+                )));
+            }
+            next_fx = fx;
+        }
+
+        let mut next_lines = self.lines.clone();
+
+        for &rm_no in &update.remove_line_nos {
+            let idx = next_lines
+                .iter()
+                .position(|l| l.line_no == rm_no)
+                .ok_or_else(|| {
+                    ErpError::NotFound(format!(
+                        "PO '{}' line {} not found for removal",
+                        self.id, rm_no
+                    ))
+                })?;
+            if next_lines[idx].received_qty > Decimal::ZERO
+                || next_lines[idx].invoiced_qty > Decimal::ZERO
+            {
+                return Err(ErpError::Validation(format!(
+                    "PO '{}' line {} already has receipts/invoices and cannot be removed",
+                    self.id, rm_no
+                )));
+            }
+            next_lines.remove(idx);
+        }
+
+        for lu in &update.line_updates {
+            let line = next_lines
+                .iter_mut()
+                .find(|l| l.line_no == lu.line_no)
+                .ok_or_else(|| {
+                    ErpError::NotFound(format!(
+                        "PO '{}' line {} not found for update",
+                        self.id, lu.line_no
+                    ))
+                })?;
+            if let Some(qty) = lu.ordered_qty {
+                if qty <= Decimal::ZERO {
+                    return Err(ErpError::Validation(format!(
+                        "PO '{}' line {} updated ordered_qty must be positive, got {qty}",
+                        self.id, lu.line_no
+                    )));
+                }
+                if qty < line.received_qty {
+                    return Err(ErpError::Validation(format!(
+                        "PO '{}' line {} updated ordered_qty ({qty}) cannot be less than already received_qty ({})",
+                        self.id, lu.line_no, line.received_qty
+                    )));
+                }
+                line.ordered_qty = qty;
+            }
+            if let Some(price) = lu.unit_price {
+                if price < Decimal::ZERO {
+                    return Err(ErpError::Validation(format!(
+                        "PO '{}' line {} updated unit_price cannot be negative, got {price}",
+                        self.id, lu.line_no
+                    )));
+                }
+                if line.received_qty > Decimal::ZERO && price != line.unit_price {
+                    return Err(ErpError::Validation(format!(
+                        "PO '{}' line {} already has goods receipts; cannot retroactively change unit_price",
+                        self.id, lu.line_no
+                    )));
+                }
+                line.unit_price = price;
+            }
+            if let Some(exp) = lu.expected_delivery {
+                line.expected_delivery = exp;
+            }
+            if let Some(ref desc) = lu.description {
+                line.description = desc.clone();
+            }
+            if let Some(ref wbs_opt) = lu.wbs_id {
+                if line.received_qty > Decimal::ZERO && &line.wbs_id != wbs_opt {
+                    return Err(ErpError::Validation(format!(
+                        "PO '{}' line {} already has goods receipts; cannot change wbs_id",
+                        self.id, lu.line_no
+                    )));
+                }
+                line.wbs_id = wbs_opt.clone();
+            }
+        }
+
+        for add in &update.add_lines {
+            if add.ordered_qty <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "PO '{}' added line {} ordered_qty must be positive",
+                    self.id, add.line_no
+                )));
+            }
+            if add.unit_price < Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "PO '{}' added line {} unit_price cannot be negative",
+                    self.id, add.line_no
+                )));
+            }
+            if !add.received_qty.is_zero() || !add.invoiced_qty.is_zero() {
+                return Err(ErpError::Validation(format!(
+                    "PO '{}' added line {} must start with zero received and invoiced qty",
+                    self.id, add.line_no
+                )));
+            }
+            if next_lines.iter().any(|l| l.line_no == add.line_no) {
+                return Err(ErpError::Validation(format!(
+                    "PO '{}' duplicate added line_no {}",
+                    self.id, add.line_no
+                )));
+            }
+            next_lines.push(add.clone());
+        }
+
+        if next_lines.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "PO '{}' must retain at least one line after update",
+                self.id
+            )));
+        }
+
+        for l in &next_lines {
+            l.checked_extended_ordered(self.currency)?;
+        }
+
+        let payload = PoUpdatedPayload {
+            updated_by: actor.id.clone(),
+            updated_at: Utc::now(),
+            update,
+        };
+        let env = EventEnvelope::new(
+            self.company.clone(),
+            Some(self.plant.clone()),
+            &actor.id,
+            writer_id,
+            "po",
+            &self.id,
+            "po.updated",
+            serde_json::to_value(&payload)?,
+        );
+        let appended = store.append(&[env])?;
+        self.fx_rate_to_functional = next_fx;
+        self.lines = next_lines;
+        self.status = self.derive_status(false, false);
+        Ok(appended
+            .into_iter()
+            .next()
+            .ok_or_else(|| ErpError::Storage("po.updated event was not appended".into()))?)
+    }
+
     /// Cancels a PO that has not received any goods.
     pub fn cancel(
         &mut self,
@@ -1001,6 +1361,19 @@ impl PurchaseOrder {
             return Err(ErpError::Validation(format!(
                 "PO '{}' already has goods receipts and cannot be cancelled",
                 self.id
+            )));
+        }
+        // Cross-check durable store state so a stale handle cannot cancel a PO with persisted GRs.
+        let store_po = Self::replay_from_store_for_company(store, &self.company, &self.id)?;
+        if !matches!(store_po.status, PoStatus::Draft | PoStatus::Approved)
+            || !store_po.receipts.is_empty()
+            || store_po.lines.iter().any(|l| l.received_qty > Decimal::ZERO)
+        {
+            return Err(ErpError::Validation(format!(
+                "PO '{}' cannot be cancelled: event store shows status {:?} with {} receipts",
+                self.id,
+                store_po.status,
+                store_po.receipts.len()
             )));
         }
         let reason = reason.into();
@@ -1025,6 +1398,94 @@ impl PurchaseOrder {
             .into_iter()
             .next()
             .ok_or_else(|| ErpError::Storage("po.cancelled event was not appended".into()))?)
+    }
+
+    /// Allocates and capitalizes landed cost charges (freight, customs brokerage, Section 301
+    /// tariffs) onto Goods Receipt `gr_id` of this Purchase Order (`Dr 1300/1330 / Cr 2110 GR/IR`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn capitalize_landed_cost(
+        &self,
+        gr_id: &str,
+        charges: &[LandedCostCharge],
+        posting_date: NaiveDate,
+        fx_rate_to_functional: Option<Decimal>,
+        actor: &Actor,
+        store: &dyn EventStore,
+        writer_id: &str,
+    ) -> ErpResult<CapitalizedLandedCostResult> {
+        capitalize_landed_cost_to_receipt(
+            self,
+            gr_id,
+            charges,
+            posting_date,
+            fx_rate_to_functional,
+            actor,
+            store,
+            writer_id,
+        )
+    }
+
+    /// Computes the current capitalized 6-dp FIFO unit costs for every line of `gr_id` after
+    /// replaying all `po.landed_cost_capitalized` events from `store`.
+    pub fn capitalized_line_costs(
+        &self,
+        store: &dyn EventStore,
+        gr_id: &str,
+    ) -> ErpResult<Vec<CapitalizedReceiptLine>> {
+        let gr = self
+            .receipts
+            .iter()
+            .find(|r| r.gr_id == gr_id)
+            .ok_or_else(|| {
+                ErpError::NotFound(format!(
+                    "goods receipt '{gr_id}' not found on PO '{}'",
+                    self.id
+                ))
+            })?;
+        let meta = self.load_gr_ir_meta_from_store(store)?;
+        let mut landed_by_line: BTreeMap<u32, Decimal> = BTreeMap::new();
+        for rec in meta.capitalized_landed_charges.values() {
+            if rec.gr_id == gr_id {
+                for (ln, amt) in &rec.line_allocations {
+                    *landed_by_line.entry(*ln).or_insert(Decimal::ZERO) += *amt;
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(gr.lines.len());
+        for gl in &gr.lines {
+            let added = Money::new(
+                landed_by_line
+                    .get(&gl.po_line_no)
+                    .copied()
+                    .unwrap_or(Decimal::ZERO),
+                gr.currency,
+            )
+            .rounded();
+            let cap_ext = gl.extended_value.checked_add(added)?.rounded();
+            let adder_uc = (added.amount / gl.quantity_received)
+                .round_dp_with_strategy(6, RoundingStrategy::MidpointNearestEven)
+                .normalize();
+            let cap_uc = (cap_ext.amount / gl.quantity_received)
+                .round_dp_with_strategy(6, RoundingStrategy::MidpointNearestEven)
+                .normalize();
+            out.push(CapitalizedReceiptLine {
+                gr_id: gr.gr_id.clone(),
+                po_id: self.id.clone(),
+                po_line_no: gl.po_line_no,
+                part_id: gl.part_id.clone(),
+                lot_id: gl.lot_id.clone(),
+                wbs_id: gl.wbs_id.clone(),
+                quantity_received: gl.quantity_received,
+                base_unit_cost: gl.unit_price,
+                base_extended_value: gl.extended_value,
+                allocated_landed_cost: added,
+                landed_unit_cost_adder: adder_uc,
+                capitalized_unit_cost: cap_uc,
+                capitalized_unit_cost_money: Money::new(cap_uc, gr.currency).rounded(),
+                capitalized_extended_value: cap_ext,
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -1707,6 +2168,14 @@ impl PurchaseOrder {
                         }
                     }
                 }
+                "po.landed_cost_capitalized" => {
+                    let p: PoLandedCostCapitalizedPayload = serde_json::from_value(ev.payload)?;
+                    apply_landed_cost_capitalized_to_meta(&mut meta, &p);
+                }
+                "po.landed_cost_invoiced" => {
+                    let p: PoLandedCostInvoicedPayload = serde_json::from_value(ev.payload)?;
+                    meta.invoiced_landed_charge_ids.insert(p.charge_id);
+                }
                 _ => {}
             }
         }
@@ -1982,6 +2451,75 @@ impl PurchaseOrder {
                     }
                     po.status = po.derive_status(is_closed, is_cancelled);
                 }
+                "po.updated" => {
+                    if !matches!(
+                        po.status,
+                        PoStatus::Draft | PoStatus::Approved | PoStatus::PartiallyReceived
+                    ) {
+                        continue;
+                    }
+                    let p: PoUpdatedPayload = serde_json::from_value(ev.payload)?;
+                    if let Some(fx) = p.update.fx_rate_to_functional
+                        && fx > Decimal::ZERO
+                    {
+                        po.fx_rate_to_functional = fx;
+                    }
+                    for rm_no in &p.update.remove_line_nos {
+                        if let Some(idx) = po.lines.iter().position(|l| l.line_no == *rm_no)
+                            && po.lines[idx].received_qty.is_zero()
+                            && po.lines[idx].invoiced_qty.is_zero()
+                            && po.lines.len() > 1
+                        {
+                            po.lines.remove(idx);
+                        }
+                    }
+                    for lu in &p.update.line_updates {
+                        if let Some(line) = po.lines.iter_mut().find(|l| l.line_no == lu.line_no) {
+                            if let Some(qty) = lu.ordered_qty
+                                && qty > Decimal::ZERO
+                                && qty >= line.received_qty
+                            {
+                                line.ordered_qty = qty;
+                            }
+                            if let Some(price) = lu.unit_price
+                                && price >= Decimal::ZERO
+                                && line.received_qty.is_zero()
+                            {
+                                line.unit_price = price;
+                            }
+                            if let Some(exp) = lu.expected_delivery {
+                                line.expected_delivery = exp;
+                            }
+                            if let Some(ref desc) = lu.description {
+                                line.description = desc.clone();
+                            }
+                            if let Some(ref wbs_opt) = lu.wbs_id
+                                && line.received_qty.is_zero()
+                            {
+                                line.wbs_id = wbs_opt.clone();
+                            }
+                        }
+                    }
+                    for add in p.update.add_lines {
+                        if add.ordered_qty > Decimal::ZERO
+                            && add.unit_price >= Decimal::ZERO
+                            && add.received_qty.is_zero()
+                            && add.invoiced_qty.is_zero()
+                            && !po.lines.iter().any(|l| l.line_no == add.line_no)
+                        {
+                            po.lines.push(add);
+                        }
+                    }
+                    po.status = po.derive_status(is_closed, is_cancelled);
+                }
+                "po.landed_cost_capitalized" => {
+                    let p: PoLandedCostCapitalizedPayload = serde_json::from_value(ev.payload)?;
+                    apply_landed_cost_capitalized_to_meta(&mut replayed_meta, &p);
+                }
+                "po.landed_cost_invoiced" => {
+                    let p: PoLandedCostInvoicedPayload = serde_json::from_value(ev.payload)?;
+                    replayed_meta.invoiced_landed_charge_ids.insert(p.charge_id);
+                }
                 "po.closed" => {
                     if po.status != PoStatus::Invoiced {
                         continue;
@@ -2007,6 +2545,38 @@ impl PurchaseOrder {
         }
         replace_po_gr_ir_meta(&po, replayed_meta);
         Ok(po)
+    }
+}
+
+fn apply_landed_cost_capitalized_to_meta(
+    meta: &mut PoGrIrMetadata,
+    p: &PoLandedCostCapitalizedPayload,
+) {
+    if !p.charge_records.is_empty() {
+        for rec in &p.charge_records {
+            meta.capitalized_landed_charges
+                .entry(rec.charge_id.clone())
+                .or_insert_with(|| rec.clone());
+        }
+        return;
+    }
+    for (idx, (ch_id, credit_acct, amt_tx, amt_fn)) in p.charge_accruals.iter().enumerate() {
+        let per_line = if idx == 0 {
+            p.line_allocations.clone()
+        } else {
+            Vec::new()
+        };
+        meta.capitalized_landed_charges
+            .entry(ch_id.clone())
+            .or_insert_with(|| CapitalizedChargeRecord {
+                charge_id: ch_id.clone(),
+                gr_id: p.gr_id.clone(),
+                currency: p.currency,
+                amount_tx: *amt_tx,
+                amount_fn: *amt_fn,
+                credit_account: credit_acct.clone(),
+                line_allocations: per_line,
+            });
     }
 }
 

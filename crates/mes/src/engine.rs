@@ -13,18 +13,20 @@ use bomcad_erp_core::{
     EventStore, LotId, PartId, PlantId, Qty, Revision, SerialNo,
 };
 use bomcad_field::AsBuiltComponent;
-use bomcad_ops::{Routing, RoutingId, WorkOrder, WorkOrderId};
+use bomcad_ops::{OpsEngine, Routing, RoutingId, WorkCenterId, WorkOrder, WorkOrderId, WorkOrderStatus};
 use bomcad_quality::{Disposition, InspectionVerdict, NcrId, QualityEngine};
 use bomcad_scene::Scene;
 use chrono::{DateTime, Duration, Utc};
-use rust_decimal::{Decimal, RoundingStrategy};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::execution::{
-    CompleteOperationInput, ExecutionKey, MAX_MACHINE_RATIO, OperationExecution,
-    OperationExecutionOutcome, OperationExecutionStatus, PauseOperationInput, PauseSegment,
-    ResumeOperationInput, StartOperationInput, StepClearanceOverlay, TimerInterval,
-    compute_efficiency_pct, compute_step_3d_clearance_overlay, require_mes_permission,
+    ClockAction, CompleteOperationInput, CompleteOperationWithWipOutcome, CompleteSetupInput,
+    ExecutionKey, MAX_MACHINE_RATIO, OperationExecution, OperationExecutionOutcome,
+    OperationExecutionStatus, PauseOperationInput, PauseSegment, ResumeOperationInput,
+    StartOperationInput, StartRunInput, StartSetupInput, StartUnattendedSpindleInput,
+    StepClearanceOverlay, TimerInterval, TimerPhase, compute_efficiency_pct,
+    compute_step_3d_clearance_overlay, millis_to_minutes, require_mes_permission,
 };
 use crate::genealogy::{
     ChildLotOrSerial, ComponentScanMetadata, GenealogyBindOutcome, GenealogyBoundPayload,
@@ -130,6 +132,31 @@ struct WorkDispatchedPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OperationStartedPayload {
     execution: OperationExecution,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SetupCompletedPayload {
+    key: ExecutionKey,
+    station_id: StationId,
+    completed_at: DateTime<Utc>,
+    setup_elapsed_secs: u64,
+    #[serde(with = "rust_decimal::serde::str")]
+    actual_setup_minutes: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    actual_labor_minutes: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    actual_machine_minutes: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PhaseTransitionPayload {
+    key: ExecutionKey,
+    station_id: StationId,
+    operator_id: String,
+    phase: TimerPhase,
+    started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    setup_completed_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -432,8 +459,46 @@ impl MesEngine {
         &self.dispatch_queue
     }
 
+    /// Returns ordered queue items for `station_id`, automatically excluding any work order whose
+    /// status is [`WorkOrderStatus::Completed`] or [`WorkOrderStatus::Closed`].
     pub fn queue_for_station(&self, station_id: &StationId) -> Vec<&StationQueueItem> {
-        self.dispatch_queue.ordered_for_station(station_id)
+        self.dispatch_queue
+            .ordered_for_station_excluding_closed(station_id, &self.work_orders)
+    }
+
+    /// Returns only open (non-completed) dispatchable items for `station_id`, strictly excluding
+    /// [`WorkOrderStatus::Completed`] and [`WorkOrderStatus::Closed`] work orders.
+    pub fn open_queue_for_station(&self, station_id: &StationId) -> Vec<&StationQueueItem> {
+        self.dispatch_queue
+            .open_for_station(station_id, &self.work_orders)
+    }
+
+    /// Returns only open (non-completed) dispatchable items for `work_center_id`, strictly
+    /// excluding [`WorkOrderStatus::Completed`] and [`WorkOrderStatus::Closed`] work orders.
+    pub fn open_queue_for_work_center(
+        &self,
+        work_center_id: &WorkCenterId,
+    ) -> Vec<(&StationId, &StationQueueItem)> {
+        self.dispatch_queue
+            .open_for_work_center_with_orders(work_center_id, &self.work_orders)
+    }
+
+    /// Picks the highest-priority `Queued` item waiting at `station_id` whose parent work order
+    /// is still open (never `Completed` or `Closed`).
+    pub fn next_ready_for_station(&self, station_id: &StationId) -> Option<&StationQueueItem> {
+        self.dispatch_queue
+            .next_ready_for_station_with_orders(station_id, &self.work_orders)
+    }
+
+    /// Synchronizes an external [`WorkOrderStatus`] transition (such as `Completed` or `Closed`
+    /// from [`OpsEngine`]) into MES so closed/completed orders never remain open in dispatch queues.
+    pub fn sync_work_order_status(&mut self, work_order_id: &WorkOrderId, status: WorkOrderStatus) {
+        if let Some(wo) = self.work_orders.get_mut(work_order_id) {
+            wo.status = status;
+        }
+        if matches!(status, WorkOrderStatus::Completed | WorkOrderStatus::Closed) {
+            self.dispatch_queue.mark_work_order_closed(work_order_id);
+        }
     }
 
     pub fn execution(&self, key: &ExecutionKey) -> Option<&OperationExecution> {
@@ -641,6 +706,12 @@ impl MesEngine {
                 rtg,
             );
         }
+        if matches!(
+            order.status,
+            WorkOrderStatus::Completed | WorkOrderStatus::Closed
+        ) {
+            self.dispatch_queue.mark_work_order_closed(&order.id);
+        }
         self.work_orders.insert(order.id.clone(), order);
         appended
             .into_iter()
@@ -751,6 +822,15 @@ impl MesEngine {
         require_mes_permission(actor, &station.company, &station.plant)?;
         if let Some(order) = self.work_orders.get(&item.work_order_id) {
             require_mes_permission(actor, &order.company, &order.plant)?;
+            if matches!(
+                order.status,
+                WorkOrderStatus::Completed | WorkOrderStatus::Closed
+            ) {
+                return Err(ErpError::Validation(format!(
+                    "cannot dispatch work order '{}' in terminal status {:?}",
+                    order.id, order.status
+                )));
+            }
         }
         self.ensure_work_order_tenant_ownership(
             &item.work_order_id,
@@ -849,12 +929,57 @@ impl MesEngine {
         Ok(())
     }
 
-    /// Starts a shop-floor routing operation and live labor/machine timer (`mes.operation_started`).
+    /// Starts a shop-floor routing operation in explicit [`TimerPhase::Run`] (`mes.operation_started`).
+    ///
+    /// To track separate Setup vs. Run actuals, call [`Self::start_setup`] -> [`Self::complete_setup`]
+    /// -> [`Self::start_run`] (or [`Self::execute_clock_action`]).
     pub fn start_operation(
         &mut self,
         store: &dyn EventStore,
         actor: &Actor,
         input: StartOperationInput,
+    ) -> ErpResult<OperationExecutionOutcome> {
+        self.start_operation_in_phase(
+            store,
+            actor,
+            input,
+            TimerPhase::Run,
+            "mes.operation_started",
+        )
+    }
+
+    /// Starts explicit Setup phase clocking (`TimerPhase::Setup`) for a routing operation
+    /// (`mes.setup_started`).
+    pub fn start_setup(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        input: StartSetupInput,
+    ) -> ErpResult<OperationExecutionOutcome> {
+        self.start_operation_in_phase(
+            store,
+            actor,
+            StartOperationInput {
+                station_id: input.station_id,
+                work_order_id: input.work_order_id,
+                routing_step_seq: input.routing_step_seq,
+                parent_serial: input.parent_serial,
+                started_at: input.started_at,
+                machine_ratio: input.machine_ratio,
+            },
+            TimerPhase::Setup,
+            "mes.setup_started",
+        )
+    }
+
+    /// Internal shared starter supporting explicit `TimerPhase::Setup` or `TimerPhase::Run`.
+    fn start_operation_in_phase(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        input: StartOperationInput,
+        phase: TimerPhase,
+        event_type: &str,
     ) -> ErpResult<OperationExecutionOutcome> {
         let station = self.stations.get(&input.station_id).ok_or_else(|| {
             ErpError::NotFound(format!("MES station '{}' not found", input.station_id))
@@ -862,6 +987,15 @@ impl MesEngine {
         require_mes_permission(actor, &station.company, &station.plant)?;
         if let Some(order) = self.work_orders.get(&input.work_order_id) {
             require_mes_permission(actor, &order.company, &order.plant)?;
+            if matches!(
+                order.status,
+                WorkOrderStatus::Completed | WorkOrderStatus::Closed
+            ) {
+                return Err(ErpError::Validation(format!(
+                    "cannot start operation on work order '{}' in terminal status {:?}",
+                    order.id, order.status
+                )));
+            }
         }
         self.ensure_work_order_tenant_ownership(
             &input.work_order_id,
@@ -898,7 +1032,7 @@ impl MesEngine {
         );
         if let Some(existing) = self.executions.get(&key) {
             return Err(ErpError::Validation(format!(
-                "operation {} step {} (serial {:?}) already exists in status {:?}; use resume_operation if paused",
+                "operation {} step {} (serial {:?}) already exists in status {:?}; use resume_operation or start_run",
                 existing.work_order_id,
                 existing.routing_step_seq,
                 existing.parent_serial.as_ref().map(|s| s.as_str()),
@@ -993,15 +1127,21 @@ impl MesEngine {
             run_target_minutes: run_target,
             machine_ratio,
             status: OperationExecutionStatus::Running,
+            active_phase: phase,
             started_at: input.started_at,
+            setup_completed_at: None,
             completed_at: None,
             intervals: vec![TimerInterval {
                 started_at: input.started_at,
                 ended_at: None,
                 operator_id: actor.id.clone(),
                 pause_reason: None,
+                phase,
             }],
             pauses: Vec::new(),
+            setup_elapsed_secs: 0,
+            run_elapsed_secs: 0,
+            unattended_elapsed_secs: 0,
             actual_setup_minutes: Decimal::ZERO,
             actual_run_minutes: Decimal::ZERO,
             actual_labor_minutes: Decimal::ZERO,
@@ -1019,7 +1159,7 @@ impl MesEngine {
             plant.clone(),
             &actor.id,
             &plant_stream,
-            "mes.operation_started",
+            event_type,
             serde_json::to_value(OperationStartedPayload {
                 execution: execution.clone(),
             })?,
@@ -1055,6 +1195,367 @@ impl MesEngine {
 
         Ok(OperationExecutionOutcome {
             execution,
+            events: appended,
+        })
+    }
+
+    /// Completes the active Setup phase (`TimerPhase::Setup`), finalizing `setup_elapsed_secs` and
+    /// `actual_setup_minutes` and leaving the operation paused ready for [`Self::start_run`]
+    /// (`mes.setup_completed`).
+    pub fn complete_setup(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        input: CompleteSetupInput,
+    ) -> ErpResult<OperationExecutionOutcome> {
+        let key = ExecutionKey::new(
+            input.work_order_id.clone(),
+            input.parent_serial.clone(),
+            input.routing_step_seq,
+        );
+        let current = self.executions.get(&key).ok_or_else(|| {
+            ErpError::NotFound(format!(
+                "operation execution {} step {} not found",
+                input.work_order_id, input.routing_step_seq
+            ))
+        })?;
+        require_mes_permission(actor, &current.company, &current.plant)?;
+        if current.status != OperationExecutionStatus::Running {
+            return Err(ErpError::Validation(format!(
+                "operation {} step {} must be Running in Setup phase to complete_setup, got {:?}",
+                current.work_order_id, current.routing_step_seq, current.status
+            )));
+        }
+        if current.active_phase != TimerPhase::Setup {
+            return Err(ErpError::Validation(format!(
+                "operation {} step {} is in phase {:?}, not Setup",
+                current.work_order_id, current.routing_step_seq, current.active_phase
+            )));
+        }
+
+        let mut updated = current.clone();
+        let active = updated.intervals.last_mut().ok_or_else(|| {
+            ErpError::Validation("running setup operation has no active timer interval".into())
+        })?;
+        if input.completed_at < active.started_at {
+            return Err(ErpError::Validation(format!(
+                "setup completed_at ({}) cannot precede interval started_at ({})",
+                input.completed_at, active.started_at
+            )));
+        }
+        active.ended_at = Some(input.completed_at);
+        updated.setup_completed_at = Some(input.completed_at);
+        updated.status = OperationExecutionStatus::Paused;
+        updated.pauses.push(PauseSegment {
+            paused_at: input.completed_at,
+            resumed_at: None,
+            reason: "Setup completed; awaiting Run start".into(),
+        });
+        updated.sync_phase_counters(None)?;
+
+        let git_commit = self
+            .work_orders
+            .get(&updated.work_order_id)
+            .and_then(|wo| wo.git_commit.clone());
+        let plant_stream = plant_stream_id(&updated.company, &updated.plant);
+        let ev = self.make_envelope(
+            updated.company.clone(),
+            updated.plant.clone(),
+            &actor.id,
+            &plant_stream,
+            "mes.setup_completed",
+            serde_json::to_value(SetupCompletedPayload {
+                key: key.clone(),
+                station_id: updated.station_id.clone(),
+                completed_at: input.completed_at,
+                setup_elapsed_secs: updated.setup_elapsed_secs,
+                actual_setup_minutes: updated.actual_setup_minutes,
+                actual_labor_minutes: updated.actual_labor_minutes,
+                actual_machine_minutes: updated.actual_machine_minutes,
+            })?,
+            git_commit.clone(),
+        );
+        let station_ev = self.make_envelope(
+            updated.company.clone(),
+            updated.plant.clone(),
+            &actor.id,
+            &plant_stream,
+            "mes.station_occupancy_released",
+            serde_json::to_value(StationOccupancyPayload {
+                station_id: updated.station_id.clone(),
+                work_order_id: updated.work_order_id.clone(),
+                routing_step_seq: updated.routing_step_seq,
+                parent_serial: updated.parent_serial.clone(),
+            })?,
+            git_commit,
+        );
+        let appended = self.append_mes_expected(store, &plant_stream, &[ev, station_ev])?;
+
+        if let Some(st) = self.stations.get_mut(&updated.station_id)
+            && st.active_work_order.as_ref() == Some(&updated.work_order_id)
+            && st.active_operation_seq == Some(updated.routing_step_seq)
+        {
+            st.active_work_order = None;
+            st.active_operation_seq = None;
+        }
+        self.dispatch_queue.set_status(
+            &updated.station_id,
+            &updated.work_order_id,
+            updated.routing_step_seq,
+            QueueItemStatus::Paused,
+        );
+        self.executions.insert(key, updated.clone());
+
+        Ok(OperationExecutionOutcome {
+            execution: updated,
+            events: appended,
+        })
+    }
+
+    /// Starts explicit Run phase clocking (`TimerPhase::Run`).
+    ///
+    /// - If the operation already exists (e.g., after [`Self::complete_setup`], paused, or currently
+    ///   in `Setup` / `UnattendedSpindle`), closes the prior interval/pause and opens a `Run`
+    ///   interval (`mes.run_started`).
+    /// - If no execution exists yet, creates one directly in `TimerPhase::Run` (`mes.operation_started`).
+    pub fn start_run(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        input: StartRunInput,
+    ) -> ErpResult<OperationExecutionOutcome> {
+        let key = ExecutionKey::new(
+            input.work_order_id.clone(),
+            input.parent_serial.clone(),
+            input.routing_step_seq,
+        );
+        if !self.executions.contains_key(&key) {
+            return self.start_operation_in_phase(
+                store,
+                actor,
+                StartOperationInput {
+                    station_id: input.station_id,
+                    work_order_id: input.work_order_id,
+                    routing_step_seq: input.routing_step_seq,
+                    parent_serial: input.parent_serial,
+                    started_at: input.started_at,
+                    machine_ratio: input.machine_ratio,
+                },
+                TimerPhase::Run,
+                "mes.operation_started",
+            );
+        }
+        self.transition_phase(
+            store,
+            actor,
+            key,
+            TimerPhase::Run,
+            input.started_at,
+            "mes.run_started",
+        )
+    }
+
+    /// Switches an active or paused operation into [`TimerPhase::UnattendedSpindle`] (lights-out
+    /// machine cycle accumulating `unattended_elapsed_secs` and machine overhead without operator
+    /// direct labor hours; emits `mes.unattended_spindle_started`).
+    pub fn start_unattended_spindle(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        input: StartUnattendedSpindleInput,
+    ) -> ErpResult<OperationExecutionOutcome> {
+        let key = ExecutionKey::new(
+            input.work_order_id.clone(),
+            input.parent_serial.clone(),
+            input.routing_step_seq,
+        );
+        self.transition_phase(
+            store,
+            actor,
+            key,
+            TimerPhase::UnattendedSpindle,
+            input.started_at,
+            "mes.unattended_spindle_started",
+        )
+    }
+
+    /// Unified dispatcher for explicit shop-floor clock actions (`StartSetup`, `CompleteSetup`,
+    /// `StartRun`, `StartUnattendedSpindle`, `Pause`, `Resume`, `CompleteOperation`).
+    pub fn execute_clock_action(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        action: ClockAction,
+    ) -> ErpResult<OperationExecutionOutcome> {
+        match action {
+            ClockAction::StartSetup(i) => self.start_setup(store, actor, i),
+            ClockAction::CompleteSetup(i) => self.complete_setup(store, actor, i),
+            ClockAction::StartRun(i) => self.start_run(store, actor, i),
+            ClockAction::StartUnattendedSpindle(i) => self.start_unattended_spindle(store, actor, i),
+            ClockAction::Pause(i) => self.pause_operation(store, actor, i),
+            ClockAction::Resume(i) => self.resume_operation(store, actor, i),
+            ClockAction::CompleteOperation(i) => self.complete_operation(store, actor, i),
+        }
+    }
+
+    fn transition_phase(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        key: ExecutionKey,
+        target_phase: TimerPhase,
+        started_at: DateTime<Utc>,
+        event_type: &str,
+    ) -> ErpResult<OperationExecutionOutcome> {
+        let current = self.executions.get(&key).ok_or_else(|| {
+            ErpError::NotFound(format!(
+                "operation execution {} step {} not found",
+                key.work_order_id, key.routing_step_seq
+            ))
+        })?;
+        require_mes_permission(actor, &current.company, &current.plant)?;
+        if let Some(order) = self.work_orders.get(&key.work_order_id)
+            && matches!(
+                order.status,
+                WorkOrderStatus::Completed | WorkOrderStatus::Closed
+            )
+        {
+            return Err(ErpError::Validation(format!(
+                "cannot transition phase on work order '{}' in terminal status {:?}",
+                order.id, order.status
+            )));
+        }
+        self.ensure_not_blocked_by_ncr(
+            &key.work_order_id,
+            key.parent_serial.as_ref(),
+            Some(key.routing_step_seq),
+        )?;
+        if current.completed_at.is_some()
+            || !matches!(
+                current.status,
+                OperationExecutionStatus::Running | OperationExecutionStatus::Paused
+            )
+        {
+            return Err(ErpError::Validation(format!(
+                "operation {} step {} cannot enter {:?} in status {:?}",
+                current.work_order_id, current.routing_step_seq, target_phase, current.status
+            )));
+        }
+        let station = self.stations.get(&current.station_id).ok_or_else(|| {
+            ErpError::NotFound(format!("MES station '{}' not found", current.station_id))
+        })?;
+        if !station.is_logged_in() {
+            return Err(ErpError::Validation(format!(
+                "station '{}' requires an active operator login",
+                station.station_id
+            )));
+        }
+        let other_running = self.executions.iter().any(|(k, ex)| {
+            k != &key
+                && ex.station_id == current.station_id
+                && ex.status == OperationExecutionStatus::Running
+        });
+        if other_running {
+            return Err(ErpError::Validation(format!(
+                "station '{}' already has another Running operation",
+                current.station_id
+            )));
+        }
+
+        let was_paused = current.status == OperationExecutionStatus::Paused;
+        let mut updated = current.clone();
+        if updated.status == OperationExecutionStatus::Running {
+            let active = updated.intervals.last_mut().ok_or_else(|| {
+                ErpError::Validation("running operation has no active timer interval".into())
+            })?;
+            if started_at < active.started_at {
+                return Err(ErpError::Validation(format!(
+                    "phase transition timestamp ({started_at}) precedes current interval started_at ({})",
+                    active.started_at
+                )));
+            }
+            active.ended_at = Some(started_at);
+            if active.phase == TimerPhase::Setup && updated.setup_completed_at.is_none() {
+                updated.setup_completed_at = Some(started_at);
+            }
+        } else if let Some(last_pause) = updated.pauses.last_mut()
+            && last_pause.resumed_at.is_none()
+        {
+            if started_at < last_pause.paused_at {
+                return Err(ErpError::Validation(format!(
+                    "phase transition timestamp ({started_at}) precedes paused_at ({})",
+                    last_pause.paused_at
+                )));
+            }
+            last_pause.resumed_at = Some(started_at);
+        }
+
+        updated.intervals.push(TimerInterval {
+            started_at,
+            ended_at: None,
+            operator_id: actor.id.clone(),
+            pause_reason: None,
+            phase: target_phase,
+        });
+        updated.active_phase = target_phase;
+        updated.status = OperationExecutionStatus::Running;
+        updated.operator_id = actor.id.clone();
+        updated.sync_phase_counters(Some(started_at))?;
+
+        let git_commit = self
+            .work_orders
+            .get(&updated.work_order_id)
+            .and_then(|wo| wo.git_commit.clone());
+        let plant_stream = plant_stream_id(&updated.company, &updated.plant);
+        let ev = self.make_envelope(
+            updated.company.clone(),
+            updated.plant.clone(),
+            &actor.id,
+            &plant_stream,
+            event_type,
+            serde_json::to_value(PhaseTransitionPayload {
+                key: key.clone(),
+                station_id: updated.station_id.clone(),
+                operator_id: actor.id.clone(),
+                phase: target_phase,
+                started_at,
+                setup_completed_at: updated.setup_completed_at,
+            })?,
+            git_commit.clone(),
+        );
+        let mut batch = vec![ev];
+        if was_paused {
+            batch.push(self.make_envelope(
+                updated.company.clone(),
+                updated.plant.clone(),
+                &actor.id,
+                &plant_stream,
+                "mes.station_occupancy_claimed",
+                serde_json::to_value(StationOccupancyPayload {
+                    station_id: updated.station_id.clone(),
+                    work_order_id: updated.work_order_id.clone(),
+                    routing_step_seq: updated.routing_step_seq,
+                    parent_serial: updated.parent_serial.clone(),
+                })?,
+                git_commit,
+            ));
+        }
+        let appended = self.append_mes_expected(store, &plant_stream, &batch)?;
+
+        if let Some(st) = self.stations.get_mut(&updated.station_id) {
+            st.active_work_order = Some(updated.work_order_id.clone());
+            st.active_operation_seq = Some(updated.routing_step_seq);
+        }
+        self.dispatch_queue.set_status(
+            &updated.station_id,
+            &updated.work_order_id,
+            updated.routing_step_seq,
+            QueueItemStatus::InProgress,
+        );
+        self.executions.insert(key, updated.clone());
+
+        Ok(OperationExecutionOutcome {
+            execution: updated,
             events: appended,
         })
     }
@@ -1106,15 +1607,7 @@ impl MesEngine {
             reason: input.reason.clone(),
         });
         updated.status = OperationExecutionStatus::Paused;
-        updated.actual_labor_minutes = updated.elapsed_active_minutes(None)?;
-        updated.actual_machine_minutes = updated
-            .actual_labor_minutes
-            .checked_mul(updated.machine_ratio)
-            .ok_or_else(|| {
-                ErpError::Validation("actual_machine_minutes decimal overflow".into())
-            })?
-            .round_dp_with_strategy(4, RoundingStrategy::MidpointNearestEven)
-            .normalize();
+        updated.sync_phase_counters(None)?;
 
         let git_commit = self
             .work_orders
@@ -1246,6 +1739,7 @@ impl MesEngine {
             ended_at: None,
             operator_id: actor.id.clone(),
             pause_reason: None,
+            phase: updated.active_phase,
         });
         updated.status = OperationExecutionStatus::Running;
         updated.operator_id = actor.id.clone();
@@ -1383,19 +1877,27 @@ impl MesEngine {
             _ => {}
         }
 
-        let actual_labor = updated.elapsed_active_minutes(None)?;
-        let actual_setup = match input.actual_setup_minutes_override {
+        let setup_ms = updated.elapsed_phase_millis(TimerPhase::Setup, None)?;
+        let run_ms = updated.elapsed_phase_millis(TimerPhase::Run, None)?;
+        let unattended_ms = updated.elapsed_phase_millis(TimerPhase::UnattendedSpindle, None)?;
+        let labor_ms = setup_ms.checked_add(run_ms).ok_or_else(|| {
+            ErpError::Validation("elapsed labor timer duration overflow".into())
+        })?;
+        let actual_labor = millis_to_minutes(labor_ms);
+        let measured_setup = millis_to_minutes(setup_ms);
+        let measured_run = millis_to_minutes(run_ms);
+        let (actual_setup, actual_run) = match input.actual_setup_minutes_override {
             Some(s) => {
                 if s < Decimal::ZERO {
                     return Err(ErpError::Validation(
                         "actual_setup_minutes_override cannot be negative".into(),
                     ));
                 }
-                s.min(actual_labor)
+                let clamped = s.min(actual_labor);
+                (clamped, (actual_labor - clamped).max(Decimal::ZERO))
             }
-            None => updated.setup_target_minutes.min(actual_labor),
+            None => (measured_setup, measured_run),
         };
-        let actual_run = (actual_labor - actual_setup).max(Decimal::ZERO);
         let actual_machine = match input.actual_machine_minutes_override {
             Some(m) => {
                 if m < Decimal::ZERO {
@@ -1405,16 +1907,13 @@ impl MesEngine {
                 }
                 m
             }
-            None => actual_labor
-                .checked_mul(updated.machine_ratio)
-                .ok_or_else(|| {
-                    ErpError::Validation("actual_machine_minutes decimal overflow".into())
-                })?
-                .round_dp_with_strategy(4, RoundingStrategy::MidpointNearestEven)
-                .normalize(),
+            None => updated.compute_machine_minutes_from_phases(None)?,
         };
 
         let target_total = updated.target_total_minutes();
+        updated.setup_elapsed_secs = (setup_ms / 1_000) as u64;
+        updated.run_elapsed_secs = (run_ms / 1_000) as u64;
+        updated.unattended_elapsed_secs = (unattended_ms / 1_000) as u64;
         updated.actual_setup_minutes = actual_setup;
         updated.actual_run_minutes = actual_run;
         updated.actual_labor_minutes = actual_labor;
@@ -1477,6 +1976,72 @@ impl MesEngine {
         Ok(OperationExecutionOutcome {
             execution: updated,
             events: appended,
+        })
+    }
+
+    /// Completes an MES operation AND immediately bridges into `bomcad_ops::OpsEngine::confirm_operation`
+    /// so Direct Labor (`5200`) and Machine Overhead (`5210`) (plus any Scrap `5120`) are absorbed
+    /// into WIP (`1310`) as balanced journal entries and persisted `wo.operation_confirmed` events
+    /// in the live `EventStore`.
+    pub fn complete_operation_with_wip_posting(
+        &mut self,
+        store: &dyn EventStore,
+        ops: &mut OpsEngine,
+        actor: &Actor,
+        input: CompleteOperationInput,
+        scrap_reason: Option<String>,
+    ) -> ErpResult<CompleteOperationWithWipOutcome> {
+        // Pre-validate OpsEngine readiness before mutating MES so we never complete MES on a
+        // closed/missing work order or missing routing step.
+        let wo = ops.work_order(&input.work_order_id).ok_or_else(|| {
+            ErpError::NotFound(format!(
+                "work order '{}' not found in OpsEngine for WIP posting",
+                input.work_order_id
+            ))
+        })?;
+        if !matches!(
+            wo.status,
+            WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
+        ) {
+            return Err(ErpError::Validation(format!(
+                "work order '{}' cannot post WIP confirmation in status {:?}",
+                wo.id, wo.status
+            )));
+        }
+        let rtg = ops.routing(&wo.routing_id).ok_or_else(|| {
+            ErpError::NotFound(format!("routing '{}' not found in OpsEngine", wo.routing_id))
+        })?;
+        let op = rtg.operation(input.routing_step_seq).ok_or_else(|| {
+            ErpError::NotFound(format!(
+                "operation seq {} not found on routing '{}'",
+                input.routing_step_seq, rtg.id
+            ))
+        })?;
+        if ops.work_center(&op.work_center_id).is_none() {
+            return Err(ErpError::NotFound(format!(
+                "work center '{}' not found in OpsEngine",
+                op.work_center_id
+            )));
+        }
+
+        let wo_id = input.work_order_id.clone();
+        let confirmed_date = input.completed_at.date_naive();
+        let mes_outcome = self.complete_operation(store, actor, input)?;
+        let confirm_input = mes_outcome
+            .execution
+            .to_ops_confirmation_input(confirmed_date, scrap_reason);
+        let ops_outcome = ops.confirm_operation(store, actor, &wo_id, confirm_input)?;
+
+        // Keep MES cached work order synchronized with latest OpsEngine WIP & status.
+        self.work_orders
+            .insert(ops_outcome.order.id.clone(), ops_outcome.order.clone());
+
+        Ok(CompleteOperationWithWipOutcome {
+            execution: mes_outcome.execution,
+            work_order: ops_outcome.order,
+            journal_entries: ops_outcome.journal_entries,
+            mes_events: mes_outcome.events,
+            ops_events: ops_outcome.events,
         })
     }
 
@@ -1774,17 +2339,7 @@ impl MesEngine {
                                 reason: format!("Auto-locked by {ncr_id}"),
                             });
                         }
-                        ex.actual_labor_minutes = ex.elapsed_active_minutes(None)?;
-                        ex.actual_machine_minutes = ex
-                            .actual_labor_minutes
-                            .checked_mul(ex.machine_ratio)
-                            .ok_or_else(|| {
-                                ErpError::Validation(
-                                    "actual_machine_minutes decimal overflow".into(),
-                                )
-                            })?
-                            .round_dp_with_strategy(4, RoundingStrategy::MidpointNearestEven)
-                            .normalize();
+                        ex.sync_phase_counters(None)?;
                     }
                     ex.status = OperationExecutionStatus::BlockedByNcr;
                     ex.gate = outcome.gate.clone();
@@ -2266,6 +2821,12 @@ impl MesEngine {
                             rtg,
                         );
                     }
+                    if matches!(
+                        p.order.status,
+                        WorkOrderStatus::Completed | WorkOrderStatus::Closed
+                    ) {
+                        self.dispatch_queue.mark_work_order_closed(&p.order.id);
+                    }
                     self.work_orders.insert(p.order.id.clone(), p.order);
                 }
                 "mes.work_dispatched" => {
@@ -2292,7 +2853,7 @@ impl MesEngine {
                     }
                     self.dispatch_queue.enqueue(&p.station_id, p.item)?;
                 }
-                "mes.operation_started" => {
+                "mes.operation_started" | "mes.setup_started" => {
                     let p: OperationStartedPayload = serde_json::from_value(ev.payload.clone())?;
                     let key = p.execution.key();
                     let Some(plant) = ev.plant.as_ref() else {
@@ -2342,6 +2903,132 @@ impl MesEngine {
                         self.executions.insert(key, p.execution);
                     }
                 }
+                "mes.setup_completed" => {
+                    let p: SetupCompletedPayload = serde_json::from_value(ev.payload.clone())?;
+                    let Some(plant) = ev.plant.as_ref() else {
+                        continue;
+                    };
+                    let station_ok = self.stations.get(&p.station_id).is_some_and(|st| {
+                        st.company == ev.company && st.plant == *plant
+                    });
+                    let can_complete_setup = station_ok
+                        && self.executions.get(&p.key).is_some_and(|ex| {
+                            ex.company == ev.company
+                                && ex.plant == *plant
+                                && ex.station_id == p.station_id
+                                && ex.status == OperationExecutionStatus::Running
+                                && ex.active_phase == TimerPhase::Setup
+                                && ex.intervals.last().is_some_and(|active| {
+                                    active.ended_at.is_none()
+                                        && p.completed_at >= active.started_at
+                                })
+                        });
+                    if !can_complete_setup {
+                        continue;
+                    }
+                    if let Some(ex) = self.executions.get_mut(&p.key) {
+                        if let Some(active) = ex.intervals.last_mut() {
+                            active.ended_at = Some(p.completed_at);
+                        }
+                        ex.setup_completed_at = Some(p.completed_at);
+                        ex.status = OperationExecutionStatus::Paused;
+                        ex.pauses.push(PauseSegment {
+                            paused_at: p.completed_at,
+                            resumed_at: None,
+                            reason: "Setup completed; awaiting Run start".into(),
+                        });
+                        let _ = ex.sync_phase_counters(None);
+                        ex.setup_elapsed_secs = p.setup_elapsed_secs;
+                        ex.actual_setup_minutes = p.actual_setup_minutes;
+                        ex.actual_labor_minutes = p.actual_labor_minutes;
+                        ex.actual_machine_minutes = p.actual_machine_minutes;
+                    }
+                    if let Some(st) = self.stations.get_mut(&p.station_id)
+                        && st.active_work_order.as_ref() == Some(&p.key.work_order_id)
+                        && st.active_operation_seq == Some(p.key.routing_step_seq)
+                    {
+                        st.active_work_order = None;
+                        st.active_operation_seq = None;
+                    }
+                    self.dispatch_queue.set_status(
+                        &p.station_id,
+                        &p.key.work_order_id,
+                        p.key.routing_step_seq,
+                        QueueItemStatus::Paused,
+                    );
+                }
+                "mes.run_started" | "mes.unattended_spindle_started" => {
+                    let p: PhaseTransitionPayload = serde_json::from_value(ev.payload.clone())?;
+                    let Some(plant) = ev.plant.as_ref() else {
+                        continue;
+                    };
+                    let station_ok = self.stations.get(&p.station_id).is_some_and(|st| {
+                        st.company == ev.company && st.plant == *plant
+                    });
+                    let can_transition = station_ok
+                        && self.executions.get(&p.key).is_some_and(|ex| {
+                            ex.company == ev.company
+                                && ex.plant == *plant
+                                && ex.station_id == p.station_id
+                                && ex.completed_at.is_none()
+                                && matches!(
+                                    ex.status,
+                                    OperationExecutionStatus::Running
+                                        | OperationExecutionStatus::Paused
+                                )
+                        });
+                    if !can_transition {
+                        continue;
+                    }
+                    let blocked = self.executions.iter().any(|(k, ex)| {
+                        k != &p.key
+                            && ex.station_id == p.station_id
+                            && ex.status == OperationExecutionStatus::Running
+                    }) || self
+                        .ensure_not_blocked_by_ncr(
+                            &p.key.work_order_id,
+                            p.key.parent_serial.as_ref(),
+                            Some(p.key.routing_step_seq),
+                        )
+                        .is_err();
+                    if !blocked {
+                        if let Some(ex) = self.executions.get_mut(&p.key) {
+                            if ex.status == OperationExecutionStatus::Running {
+                                if let Some(active) = ex.intervals.last_mut() {
+                                    active.ended_at = Some(p.started_at);
+                                }
+                            } else if let Some(last_pause) = ex.pauses.last_mut()
+                                && last_pause.resumed_at.is_none()
+                            {
+                                last_pause.resumed_at = Some(p.started_at);
+                            }
+                            if p.setup_completed_at.is_some() {
+                                ex.setup_completed_at = p.setup_completed_at;
+                            }
+                            ex.intervals.push(TimerInterval {
+                                started_at: p.started_at,
+                                ended_at: None,
+                                operator_id: p.operator_id.clone(),
+                                pause_reason: None,
+                                phase: p.phase,
+                            });
+                            ex.active_phase = p.phase;
+                            ex.status = OperationExecutionStatus::Running;
+                            ex.operator_id = p.operator_id;
+                            let _ = ex.sync_phase_counters(Some(p.started_at));
+                        }
+                        if let Some(st) = self.stations.get_mut(&p.station_id) {
+                            st.active_work_order = Some(p.key.work_order_id.clone());
+                            st.active_operation_seq = Some(p.key.routing_step_seq);
+                        }
+                        self.dispatch_queue.set_status(
+                            &p.station_id,
+                            &p.key.work_order_id,
+                            p.key.routing_step_seq,
+                            QueueItemStatus::InProgress,
+                        );
+                    }
+                }
                 "mes.operation_paused" => {
                     let p: OperationPausedPayload = serde_json::from_value(ev.payload.clone())?;
                     let Some(plant) = ev.plant.as_ref() else {
@@ -2379,6 +3066,7 @@ impl MesEngine {
                             reason: p.reason,
                         });
                         ex.status = OperationExecutionStatus::Paused;
+                        let _ = ex.sync_phase_counters(None);
                         ex.actual_labor_minutes = p.actual_labor_minutes;
                         ex.actual_machine_minutes = p.actual_machine_minutes;
                     }
@@ -2438,11 +3126,13 @@ impl MesEngine {
                             if let Some(last_pause) = ex.pauses.last_mut() {
                                 last_pause.resumed_at = Some(p.resumed_at);
                             }
+                            let phase = ex.active_phase;
                             ex.intervals.push(TimerInterval {
                                 started_at: p.resumed_at,
                                 ended_at: None,
                                 operator_id: p.operator_id.clone(),
                                 pause_reason: None,
+                                phase,
                             });
                             ex.status = OperationExecutionStatus::Running;
                             ex.operator_id = p.operator_id;
@@ -2766,6 +3456,31 @@ impl MesEngine {
                     self.frozen_as_built.entry(freeze_key).or_insert(p.handoff);
                 }
                 _ => {}
+            }
+        }
+
+        // Sync terminal `wo.completed` and `wo.closed` lifecycle transitions from `store` so
+        // completed/closed WorkOrders never linger as open dispatchable operations after replay.
+        let wo_events = store.query(&EventFilter {
+            company: company.cloned(),
+            aggregate_type: Some("wo".to_string()),
+            ..Default::default()
+        })?;
+        for wev in &wo_events {
+            let new_status = match wev.event_type.as_str() {
+                "wo.completed" => Some(WorkOrderStatus::Completed),
+                "wo.closed" => Some(WorkOrderStatus::Closed),
+                _ => None,
+            };
+            if let Some(status) = new_status {
+                let wo_id = WorkOrderId::new(wev.aggregate_id.clone());
+                if let Some(wo) = self.work_orders.get_mut(&wo_id)
+                    && wo.company == wev.company
+                    && wev.plant.as_ref() == Some(&wo.plant)
+                {
+                    wo.status = status;
+                    self.dispatch_queue.mark_work_order_closed(&wo_id);
+                }
             }
         }
 

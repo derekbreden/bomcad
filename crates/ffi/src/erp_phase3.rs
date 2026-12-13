@@ -2987,6 +2987,7 @@ fn build_part_stock_section(
                 StockBucket::Quarantine => co_quarantine += pos.on_hand,
                 StockBucket::InTransit => co_in_transit += pos.on_hand,
                 StockBucket::Blocked => co_blocked += pos.on_hand,
+                StockBucket::AtSubcontractor { .. } => {}
             }
         }
 

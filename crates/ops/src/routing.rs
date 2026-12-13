@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use bomcad_erp_core::{Currency, ErpError, ErpResult, PartId, PlantId, Revision};
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
 use crate::work_center::{WorkCenter, WorkCenterId};
@@ -96,6 +96,164 @@ impl RoutingOperation {
                     self.seq
                 ))
             })
+    }
+
+    /// Pairs this operation with an outside-processing [`SubcontractOperation`] specification.
+    pub fn with_subcontract(self, subcontract: SubcontractOperation) -> SubcontractRoutingOperation {
+        SubcontractRoutingOperation {
+            operation: self,
+            subcontract,
+        }
+    }
+}
+
+/// Outside-processing / subcontracting cost & vendor configuration attached to a [`RoutingOperation`]
+/// (e.g., Type III hard anodizing, heat-treat, plating, EDM, passivating, or NDT).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubcontractOperation {
+    #[serde(default)]
+    pub is_outside_process: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subcontract_vendor_id: Option<String>,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub outside_min_lot_charge: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub outside_per_unit_charge: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_spec: Option<String>,
+    #[serde(default)]
+    pub lead_time_days: u32,
+}
+
+impl Default for SubcontractOperation {
+    fn default() -> Self {
+        Self {
+            is_outside_process: false,
+            subcontract_vendor_id: None,
+            outside_min_lot_charge: Decimal::ZERO,
+            outside_per_unit_charge: Decimal::ZERO,
+            process_spec: None,
+            lead_time_days: 0,
+        }
+    }
+}
+
+impl SubcontractOperation {
+    /// Creates an active outside-processing subcontract specification with vendor ID,
+    /// minimum lot charge floor, and per-unit processing rate.
+    pub fn outside_process(
+        subcontract_vendor_id: impl Into<String>,
+        outside_min_lot_charge: Decimal,
+        outside_per_unit_charge: Decimal,
+    ) -> Self {
+        Self {
+            is_outside_process: true,
+            subcontract_vendor_id: Some(subcontract_vendor_id.into()),
+            outside_min_lot_charge,
+            outside_per_unit_charge,
+            process_spec: None,
+            lead_time_days: 0,
+        }
+    }
+
+    pub fn with_process_spec(mut self, spec: impl Into<String>) -> Self {
+        self.process_spec = Some(spec.into());
+        self
+    }
+
+    pub fn with_lead_time_days(mut self, days: u32) -> Self {
+        self.lead_time_days = days;
+        self
+    }
+
+    pub fn validate(&self) -> ErpResult<()> {
+        if self.outside_min_lot_charge < Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "outside_min_lot_charge cannot be negative ({})",
+                self.outside_min_lot_charge
+            )));
+        }
+        if self.outside_per_unit_charge < Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "outside_per_unit_charge cannot be negative ({})",
+                self.outside_per_unit_charge
+            )));
+        }
+        if let Some(vendor) = &self.subcontract_vendor_id
+            && vendor.trim().is_empty()
+        {
+            return Err(ErpError::Validation(
+                "subcontract_vendor_id must not be blank when specified".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Computes total outside-processing lot cost: `max(outside_min_lot_charge, qty * outside_per_unit_charge)`
+    /// rounded to `currency` minor units. Returns `0` when `!is_outside_process` or `qty <= 0`.
+    pub fn planned_lot_cost(&self, qty: Decimal, currency: Currency) -> ErpResult<Decimal> {
+        self.validate()?;
+        if !self.is_outside_process || qty <= Decimal::ZERO {
+            return Ok(Decimal::ZERO);
+        }
+        let variable = qty
+            .checked_mul(self.outside_per_unit_charge)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "outside processing variable cost overflow ({qty} * {})",
+                    self.outside_per_unit_charge
+                ))
+            })?;
+        let raw = variable.max(self.outside_min_lot_charge);
+        Ok(raw.round_dp_with_strategy(
+            currency.minor_units(),
+            RoundingStrategy::MidpointNearestEven,
+        ))
+    }
+
+    /// Amortized outside-processing cost per unit for a production batch of `qty`,
+    /// directly replacing hardcoded `subcontract_cost_per_unit: Decimal::ZERO` in cost rollups.
+    pub fn subcontract_cost_per_unit(
+        &self,
+        qty: Decimal,
+        currency: Currency,
+    ) -> ErpResult<Decimal> {
+        if !self.is_outside_process || qty <= Decimal::ZERO {
+            return Ok(Decimal::ZERO);
+        }
+        let total = self.planned_lot_cost(qty, currency)?;
+        let unit = total.checked_div(qty).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "outside processing per-unit cost division overflow ({total} / {qty})"
+            ))
+        })?;
+        Ok(unit.round_dp_with_strategy(4, RoundingStrategy::MidpointNearestEven))
+    }
+}
+
+/// Paired [`RoutingOperation`] + [`SubcontractOperation`] helper view for outside-processed steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubcontractRoutingOperation {
+    pub operation: RoutingOperation,
+    #[serde(default)]
+    pub subcontract: SubcontractOperation,
+}
+
+impl SubcontractRoutingOperation {
+    pub fn is_outside_process(&self) -> bool {
+        self.subcontract.is_outside_process
+    }
+
+    pub fn planned_lot_cost(&self, qty: Decimal, currency: Currency) -> ErpResult<Decimal> {
+        self.subcontract.planned_lot_cost(qty, currency)
+    }
+
+    pub fn subcontract_cost_per_unit(
+        &self,
+        qty: Decimal,
+        currency: Currency,
+    ) -> ErpResult<Decimal> {
+        self.subcontract.subcontract_cost_per_unit(qty, currency)
     }
 }
 
@@ -201,5 +359,31 @@ impl Routing {
             })?;
         }
         Ok((total_labor, total_machine))
+    }
+
+    /// Computes planned `(labor, machine, outside_subcontract)` conversion cost across all
+    /// operations for `qty`, applying [`SubcontractOperation`] minimum lot & per-unit charges.
+    pub fn planned_total_conversion_cost(
+        &self,
+        qty: Decimal,
+        work_centers: &BTreeMap<WorkCenterId, WorkCenter>,
+        subcontract_ops: &BTreeMap<u32, SubcontractOperation>,
+        currency: Currency,
+    ) -> ErpResult<(Decimal, Decimal, Decimal)> {
+        let (total_labor, total_machine) =
+            self.planned_conversion_cost(qty, work_centers, currency)?;
+        let mut total_subcontract = Decimal::ZERO;
+        for op in &self.operations {
+            if let Some(sub) = subcontract_ops.get(&op.seq) {
+                let cost = sub.planned_lot_cost(qty, currency)?;
+                total_subcontract = total_subcontract.checked_add(cost).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "routing '{}' planned subcontract cost numeric overflow at op {}",
+                        self.id, op.seq
+                    ))
+                })?;
+            }
+        }
+        Ok((total_labor, total_machine, total_subcontract))
     }
 }

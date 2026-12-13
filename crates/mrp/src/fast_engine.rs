@@ -1,9 +1,15 @@
+use std::collections::BTreeMap;
+
 use bomcad_erp_core::{ErpError, ErpResult};
 use rayon::prelude::*;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
-use crate::model::{LotSizingRule, MakeOrBuy, MrpInput};
+use crate::engine::{
+    assemble_mrp_output, compile_multiplant_plan, plan_node_at_level, take_node_demands,
+    DemandSlot, NodePlanOutcome,
+};
+use crate::model::{LotSizingRule, MakeOrBuy, MrpInput, MrpOutput, MrpV2Input, PlanningSegment};
 
 /// Fixed-point scaling factor for quantities inside [`FastMrpEngine`] (`1.000` unit = `1_000`).
 pub const MILLI_SCALE: i64 = 1_000;
@@ -896,4 +902,60 @@ fn checked_decimal_to_milli(d: Decimal, ctx: &str) -> ErpResult<i64> {
             "FastMrpEngine {ctx}: quantity {d} exceeds i64 milli-unit range"
         ))
     })
+}
+
+/// Executes the full multi-plant SAP PP MRP II engine in parallel across independent
+/// `(PartId, PlantId)` partitions inside each Low-Level Code tier using `rayon`.
+///
+/// Designed for live production server runs — returns a full [`MrpOutput`] (with multi-plant
+/// `md04_by_key`, pegging, SAP exceptions, discrete `FX` splitting, STO `SOBSL=40` propagation,
+/// and iterative `OMDU` rescheduling) that is bit-for-bit deterministic and identical to [`crate::run_mrp`].
+pub fn run_fast_multiplant_mrp(input: &MrpInput) -> ErpResult<MrpOutput> {
+    let v2 = input.to_v2();
+    run_fast_multiplant_mrp_v2(&v2)
+}
+
+/// Full [`MrpV2Input`] variant of [`run_fast_multiplant_mrp`] executing every independent
+/// `(PartId, PlantId)` node within each LLC level concurrently via `rayon`.
+pub fn run_fast_multiplant_mrp_v2(input: &MrpV2Input) -> ErpResult<MrpOutput> {
+    let plan = compile_multiplant_plan(input)?;
+    let mut pending_demands = plan.initial_demands.clone();
+    let mut all_outcomes: Vec<NodePlanOutcome> = Vec::with_capacity(plan.bom.idx_to_node.len());
+
+    for level in 0..=plan.bom.max_llc {
+        let level_nodes = plan.bom.nodes_at_level(level);
+        if level_nodes.is_empty() {
+            continue;
+        }
+
+        // Partition incoming demands for each independent `(PartId, PlantId)` node at this LLC.
+        let jobs: Vec<(u32, BTreeMap<PlanningSegment, Vec<DemandSlot>>)> = level_nodes
+            .iter()
+            .map(|&node_idx| {
+                let (part_id, plant_id) = &plan.bom.idx_to_node[node_idx as usize];
+                let incoming = take_node_demands(&mut pending_demands, part_id, plant_id);
+                (node_idx, incoming)
+            })
+            .collect();
+
+        // Execute all independent plant/SKU partitions at this LLC in parallel via `rayon`,
+        // preserving exact deterministic indexed collection order!
+        let level_results: Vec<ErpResult<NodePlanOutcome>> = jobs
+            .into_par_iter()
+            .map(|(node_idx, incoming)| plan_node_at_level(&plan, node_idx, level, incoming))
+            .collect();
+
+        for res in level_results {
+            let outcome = res?;
+            for (target_key, dem) in &outcome.outgoing_demands {
+                pending_demands
+                    .entry(target_key.clone())
+                    .or_default()
+                    .push(dem.clone());
+            }
+            all_outcomes.push(outcome);
+        }
+    }
+
+    assemble_mrp_output(&plan, all_outcomes)
 }

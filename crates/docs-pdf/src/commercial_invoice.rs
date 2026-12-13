@@ -198,6 +198,8 @@ pub fn render_commercial_invoice_pdf(data: &CommercialInvoiceData) -> PdfResult<
         data.invoice_number
     );
     meta.author = data.exporter.legal_name.clone();
+    meta.header_eyebrow = Some(data.exporter.legal_name.clone());
+    meta.show_barcode = true;
 
     let mut doc = PdfDocument::new(page_size, meta);
 

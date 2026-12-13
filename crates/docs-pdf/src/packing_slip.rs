@@ -103,6 +103,8 @@ pub fn render_packing_slip_pdf(data: &PackingSlipData) -> PdfResult<Vec<u8>> {
         data.shipment_id, data.sales_order_id
     );
     meta.author = data.ship_from.name.clone();
+    meta.header_eyebrow = Some(data.ship_from.name.clone());
+    meta.show_barcode = true;
 
     let mut doc = PdfDocument::new(page_size, meta);
 

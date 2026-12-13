@@ -123,10 +123,13 @@ fn coa_covers_all_canonical_erp_core_accounts() {
     let coa = ChartOfAccounts::standard();
     let expected = [
         (accounts::CASH, AccountType::Asset, NormalBalance::Debit),
+        (accounts::UNDEPOSITED_FUNDS, AccountType::Asset, NormalBalance::Debit),
+        (accounts::PROCESSOR_CLEARING, AccountType::Asset, NormalBalance::Debit),
         (accounts::ACCOUNTS_RECEIVABLE, AccountType::Asset, NormalBalance::Debit),
         (accounts::INTERCOMPANY_RECEIVABLE, AccountType::Asset, NormalBalance::Debit),
         (accounts::INVENTORY_RAW, AccountType::Asset, NormalBalance::Debit),
         (accounts::INVENTORY_WIP, AccountType::Asset, NormalBalance::Debit),
+        (accounts::INVENTORY_AT_SUBCONTRACTOR, AccountType::Asset, NormalBalance::Debit),
         (accounts::INVENTORY_FG, AccountType::Asset, NormalBalance::Debit),
         (accounts::INVENTORY_Q_STOCK, AccountType::Asset, NormalBalance::Debit),
         (accounts::INVENTORY_QUARANTINE, AccountType::Asset, NormalBalance::Debit),
@@ -136,21 +139,33 @@ fn coa_covers_all_canonical_erp_core_accounts() {
             AccountType::ContraAsset,
             NormalBalance::Credit,
         ),
+        (accounts::PREPAID_EXPENSES, AccountType::Asset, NormalBalance::Debit),
         (accounts::INPUT_VAT_RECEIVABLE, AccountType::Asset, NormalBalance::Debit),
+        (accounts::FIXED_ASSETS, AccountType::Asset, NormalBalance::Debit),
+        (accounts::ACCUMULATED_DEPRECIATION, AccountType::ContraAsset, NormalBalance::Credit),
+        (accounts::CREDIT_CARD, AccountType::Liability, NormalBalance::Credit),
         (accounts::ACCOUNTS_PAYABLE, AccountType::Liability, NormalBalance::Credit),
         (accounts::GR_IR_CLEARING, AccountType::Clearing, NormalBalance::Credit),
         (accounts::TAX_PAYABLE, AccountType::Liability, NormalBalance::Credit),
         (accounts::WITHHOLDING_TAX_PAYABLE, AccountType::Liability, NormalBalance::Credit),
+        (accounts::EMPLOYER_PAYROLL_TAX_PAYABLE, AccountType::Liability, NormalBalance::Credit),
+        (accounts::CREW_TIPS_PAYABLE, AccountType::Liability, NormalBalance::Credit),
         (accounts::INTERCOMPANY_PAYABLE, AccountType::Liability, NormalBalance::Credit),
+        (accounts::OPERATING_LOC, AccountType::Liability, NormalBalance::Credit),
         (accounts::DEFERRED_REVENUE, AccountType::Liability, NormalBalance::Credit),
+        (accounts::LOANS_PAYABLE, AccountType::Liability, NormalBalance::Credit),
         (accounts::COMMON_STOCK, AccountType::Equity, NormalBalance::Credit),
         (accounts::RETAINED_EARNINGS, AccountType::Equity, NormalBalance::Credit),
         (accounts::CTA_FX_TRANSLATION, AccountType::Equity, NormalBalance::Credit),
+        (accounts::OWNERS_DRAW, AccountType::Equity, NormalBalance::Credit),
         (accounts::PRODUCT_REVENUE, AccountType::Revenue, NormalBalance::Credit),
         (accounts::INTERCOMPANY_REVENUE, AccountType::Revenue, NormalBalance::Credit),
         (accounts::ETO_PROJECT_REVENUE, AccountType::Revenue, NormalBalance::Credit),
         (accounts::SPARE_PARTS_REVENUE, AccountType::Revenue, NormalBalance::Credit),
+        (accounts::SERVICE_REVENUE, AccountType::Revenue, NormalBalance::Credit),
+        (accounts::TIPS_REVENUE, AccountType::Revenue, NormalBalance::Credit),
         (accounts::COGS, AccountType::Expense, NormalBalance::Debit),
+        (accounts::SUBCONTRACT_COGS, AccountType::Expense, NormalBalance::Debit),
         (accounts::INTERCOMPANY_COGS, AccountType::Expense, NormalBalance::Debit),
         (accounts::INTERCOMPANY_SELLER_COGS, AccountType::Expense, NormalBalance::Debit),
         (accounts::PURCHASE_PRICE_VARIANCE, AccountType::Expense, NormalBalance::Debit),
@@ -161,6 +176,19 @@ fn coa_covers_all_canonical_erp_core_accounts() {
         (accounts::PAYROLL_EXPENSE, AccountType::Expense, NormalBalance::Debit),
         (accounts::FX_REALIZED_GAIN_LOSS, AccountType::Expense, NormalBalance::Debit),
         (accounts::FX_UNREALIZED_GAIN_LOSS, AccountType::Expense, NormalBalance::Debit),
+        (accounts::PAYMENT_PROCESSING_FEES, AccountType::Expense, NormalBalance::Debit),
+        (accounts::BANK_FEES, AccountType::Expense, NormalBalance::Debit),
+        (accounts::RENT_LEASE_EXPENSE, AccountType::Expense, NormalBalance::Debit),
+        (accounts::SOFTWARE_SAAS_EXPENSE, AccountType::Expense, NormalBalance::Debit),
+        (accounts::OFFICE_SHOP_SUPPLIES, AccountType::Expense, NormalBalance::Debit),
+        (accounts::SHIPPING_FREIGHT_EXPENSE, AccountType::Expense, NormalBalance::Debit),
+        (accounts::INSURANCE_EXPENSE, AccountType::Expense, NormalBalance::Debit),
+        (accounts::UTILITIES_EXPENSE, AccountType::Expense, NormalBalance::Debit),
+        (accounts::OUTSIDE_SERVICES_EXPENSE, AccountType::Expense, NormalBalance::Debit),
+        (accounts::REPAIRS_MAINTENANCE_EXPENSE, AccountType::Expense, NormalBalance::Debit),
+        (accounts::FUEL_OIL_EXPENSE, AccountType::Expense, NormalBalance::Debit),
+        (accounts::DEPRECIATION_EXPENSE, AccountType::Expense, NormalBalance::Debit),
+        (accounts::INTEREST_EXPENSE, AccountType::Expense, NormalBalance::Debit),
     ];
 
     assert_eq!(coa.len(), expected.len());
@@ -884,7 +912,8 @@ fn payroll_batch_import_and_validation() {
     let bs = engine.balance_sheet(&store, &us01, d(2026, 1, 31)).unwrap();
     assert!(bs.is_balanced);
     assert_eq!(bs.liability(accounts::WITHHOLDING_TAX_PAYABLE), dec("8300.00"));
-    assert_eq!(bs.liability(accounts::TAX_PAYABLE), dec("2677.50"));
+    assert_eq!(bs.liability(accounts::EMPLOYER_PAYROLL_TAX_PAYABLE), dec("2677.50"));
+    assert_eq!(bs.liability(accounts::TAX_PAYABLE), dec("0.00"));
 
     let cf = engine
         .cash_flow_statement(&store, &us01, d(2026, 1, 1), d(2026, 1, 31))

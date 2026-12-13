@@ -4,8 +4,16 @@
 //! Every reply names the scene digest, so a measurement can never be mistaken for one of
 //! another file. A value that could not be measured is `null` and its field is listed under
 //! `unknown`; nothing is estimated in its place.
+pub mod cnc_analysis;
 pub mod geometry;
 pub mod words;
+
+pub use cnc_analysis::{
+    AlloyKind, AlloyMassEstimate, BarStockProfile, DetectedHole, DetectedPocket, DisplayUnits,
+    HoleKind, MM_PER_INCH, MM2_PER_IN2, MM3_PER_IN3, MeshMassProps, OrientedBoundingBox,
+    RecommendedBarStock, SceneCncAnalysis, SolidCncAnalysis, StockAllowances, analyze_scene,
+    analyze_solid, mesh_volume_and_area, minimum_volume_obb, recommend_bar_stock,
+};
 
 use anyhow::{Result, anyhow, ensure};
 use bomcad_scene::Scene;
@@ -266,6 +274,15 @@ pub enum Query {
         direction: [f64; 3],
         #[serde(default = "ray_max")]
         max_distance: f64,
+    },
+    /// CNC machinability, volumetric, OBB, bar-stock sizing, hole/pocket, and alloy mass analysis.
+    CncAnalysis {
+        #[serde(default)]
+        pattern: String,
+        #[serde(default)]
+        units: DisplayUnits,
+        #[serde(default)]
+        allowances: Option<StockAllowances>,
     },
 }
 
@@ -810,11 +827,83 @@ pub fn answer(prepared: &Prepared, query: &Query) -> Result<Value> {
             *direction,
             *max_distance,
         )?,
+        Query::CncAnalysis {
+            pattern,
+            units,
+            allowances,
+        } => {
+            let allowances = allowances.unwrap_or_default();
+            let ids = prepared.matches(pattern);
+            let mut solids = Vec::with_capacity(ids.len());
+            for id in ids {
+                let solid = prepared.solid(id)?;
+                solids.push(cnc_analysis::analyze_solid(solid, *units, &allowances));
+            }
+            let total_volume_mm3: f64 = solids.iter().map(|s| s.volume_mm3).sum();
+            let total_surface_area_mm2: f64 = solids.iter().map(|s| s.surface_area_mm2).sum();
+            let total_material_removal_mm3: f64 =
+                solids.iter().map(|s| s.material_removal_mm3).sum();
+            let total_holes: usize = solids.iter().map(|s| s.detected_holes.len()).sum();
+            let total_pockets: usize = solids.iter().map(|s| s.detected_pockets.len()).sum();
+            json!({
+                "display_units": units,
+                "solid_count": solids.len(),
+                "total_volume_mm3": total_volume_mm3,
+                "total_volume_in3": total_volume_mm3 / cnc_analysis::MM3_PER_IN3,
+                "total_surface_area_mm2": total_surface_area_mm2,
+                "total_surface_area_in2": total_surface_area_mm2 / cnc_analysis::MM2_PER_IN2,
+                "total_material_removal_mm3": total_material_removal_mm3,
+                "total_holes": total_holes,
+                "total_pockets": total_pockets,
+                "solids": solids,
+            })
+        }
     };
     Ok(
         json!({"digest": prepared.scene.digest, "format": prepared.scene.format.name(), "units": "mm",
         "frame": "world millimetres, +Z up", "data": data}),
     )
+}
+
+/// Answer a query with explicit [`DisplayUnits`] (`Mm | In | Dual`), enriching `Where` replies
+/// with inch/dual CNC dimensional & volumetric metrics (`size_in`, `volume_in3`, `obb_mm`,
+/// `obb_in`, `recommended_bar_stock_in`, `mrr_pct`, `estimated_setups`, `detected_holes`,
+/// `alloy_mass_lb`) while keeping [`answer`] 100% backwards-compatible.
+pub fn answer_with_units(
+    prepared: &Prepared,
+    query: &Query,
+    units: DisplayUnits,
+) -> Result<Value> {
+    let mut reply = answer(prepared, query)?;
+    reply["display_units"] = json!(units);
+    if matches!(units, DisplayUnits::In | DisplayUnits::Dual)
+        && let Query::Where { pattern } = query
+        && !pattern.contains("::")
+    {
+        let ids = prepared.matches(pattern);
+        let allowances = StockAllowances::default();
+        if let Some(parts) = reply["data"]["parts"].as_array_mut() {
+            for (row, &id) in parts.iter_mut().zip(&ids) {
+                if let Ok(solid) = prepared.solid(id) {
+                    let cnc = cnc_analysis::analyze_solid(solid, units, &allowances);
+                    row["size_in"] = json!(cnc.size_in);
+                    row["volume_mm3"] = json!(cnc.volume_mm3);
+                    row["volume_in3"] = json!(cnc.volume_in3);
+                    row["obb_mm"] = json!(cnc.obb_mm);
+                    row["obb_in"] = json!(cnc.obb_in);
+                    row["recommended_bar_stock_in"] = json!(cnc.recommended_bar_stock_in);
+                    row["mrr_pct"] = json!(cnc.mrr_pct);
+                    row["estimated_setups"] = json!(cnc.estimated_setups);
+                    row["detected_holes"] = json!(cnc.detected_holes);
+                    row["alloy_mass_lb"] = json!(cnc.alloy_mass_lb);
+                    row["formatted_size"] = json!(cnc.formatted_size);
+                    row["formatted_obb"] = json!(cnc.formatted_obb);
+                    row["formatted_volume"] = json!(cnc.formatted_volume);
+                }
+            }
+        }
+    }
+    Ok(reply)
 }
 
 #[cfg(test)]

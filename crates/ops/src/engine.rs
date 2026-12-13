@@ -10,11 +10,14 @@ use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Serialize};
 
-use crate::routing::{Routing, RoutingId};
+use crate::costing::{compute_job_costing_sheet, compute_job_costing_sheet_with_quote, JobCostingSheet};
+use crate::routing::{Routing, RoutingId, SubcontractOperation};
 use crate::work_center::{WorkCenter, WorkCenterId};
 use crate::work_order::{
     ComponentReservation, KitIssueLine, OperationConfirmation, OperationConfirmationInput,
-    WorkOrder, WorkOrderId, WorkOrderStatus,
+    OutsideProcessReceiptInput, OutsideProcessRecord, OutsideProcessSendInput, RemnantReturnInput,
+    RemnantReturnRecord, ReplacementMaterialRequirement, ScrapAndRemakeInput, ScrapRemakeRecord,
+    WorkOrder, WorkOrderId, WorkOrderRemakeSummary, WorkOrderStatus,
 };
 
 /// Input payload to create a new planned [`WorkOrder`].
@@ -131,10 +134,54 @@ struct WoCompletedPayload {
     journal_entry_id: Option<String>,
 }
 
+/// Result returned by [`OpsEngine::record_scrap_and_remake`].
+#[derive(Debug, Clone)]
+pub struct ScrapRemakeOutcome {
+    pub order: WorkOrder,
+    pub record: ScrapRemakeRecord,
+    pub summary: WorkOrderRemakeSummary,
+    pub journal_entries: Vec<JournalEntry>,
+    pub events: Vec<EventEnvelope>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WoClosedPayload {
     work_order_id: WorkOrderId,
     close_date: NaiveDate,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WoScrappedWithRemakePayload {
+    record: ScrapRemakeRecord,
+    #[serde(with = "rust_decimal::serde::str")]
+    functional_wip_credit: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WoRemnantReturnedPayload {
+    record: RemnantReturnRecord,
+    #[serde(with = "rust_decimal::serde::str")]
+    functional_wip_credit: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WoOutsideProcessPayload {
+    record: OutsideProcessRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WoQuoteLinkedPayload {
+    work_order_id: WorkOrderId,
+    #[serde(with = "rust_decimal::serde::str")]
+    quoted_revenue: Decimal,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    quoted_cost_total: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quote_ref: Option<String>,
 }
 
 struct StagedKitIssue {
@@ -151,7 +198,14 @@ pub struct OpsEngine {
     pub writer_id: String,
     work_centers: BTreeMap<WorkCenterId, WorkCenter>,
     routings: BTreeMap<RoutingId, Routing>,
+    subcontract_ops: BTreeMap<(RoutingId, u32), SubcontractOperation>,
     orders: BTreeMap<WorkOrderId, WorkOrder>,
+    qty_remake: BTreeMap<WorkOrderId, Decimal>,
+    scrap_remake_records: BTreeMap<WorkOrderId, Vec<ScrapRemakeRecord>>,
+    remnant_returns: BTreeMap<WorkOrderId, Vec<RemnantReturnRecord>>,
+    outside_process_records: BTreeMap<WorkOrderId, Vec<OutsideProcessRecord>>,
+    wip_at_subcontractor: BTreeMap<WorkOrderId, Decimal>,
+    quoted_revenues: BTreeMap<WorkOrderId, (Decimal, Option<Decimal>)>,
     journal_seq: u64,
 }
 
@@ -161,7 +215,14 @@ impl OpsEngine {
             writer_id: writer_id.into(),
             work_centers: BTreeMap::new(),
             routings: BTreeMap::new(),
+            subcontract_ops: BTreeMap::new(),
             orders: BTreeMap::new(),
+            qty_remake: BTreeMap::new(),
+            scrap_remake_records: BTreeMap::new(),
+            remnant_returns: BTreeMap::new(),
+            outside_process_records: BTreeMap::new(),
+            wip_at_subcontractor: BTreeMap::new(),
+            quoted_revenues: BTreeMap::new(),
             journal_seq: 0,
         }
     }
@@ -184,6 +245,177 @@ impl OpsEngine {
         }
         self.routings.insert(routing.id.clone(), routing);
         Ok(())
+    }
+
+    /// Registers an outside-processing [`SubcontractOperation`] (minimum lot charge + per-unit
+    /// vendor rate) on operation `seq` of an already-registered [`Routing`].
+    pub fn register_subcontract_operation(
+        &mut self,
+        routing_id: &RoutingId,
+        seq: u32,
+        subcontract: SubcontractOperation,
+    ) -> ErpResult<()> {
+        subcontract.validate()?;
+        let routing = self.routings.get(routing_id).ok_or_else(|| {
+            ErpError::NotFound(format!("routing '{routing_id}' not found"))
+        })?;
+        if routing.operation(seq).is_none() {
+            return Err(ErpError::NotFound(format!(
+                "operation seq {seq} not found on routing '{routing_id}'"
+            )));
+        }
+        self.subcontract_ops
+            .insert((routing_id.clone(), seq), subcontract);
+        Ok(())
+    }
+
+    pub fn subcontract_operation(
+        &self,
+        routing_id: &RoutingId,
+        seq: u32,
+    ) -> Option<&SubcontractOperation> {
+        self.subcontract_ops.get(&(routing_id.clone(), seq))
+    }
+
+    pub fn subcontract_operations_for_routing(
+        &self,
+        routing_id: &RoutingId,
+    ) -> BTreeMap<u32, SubcontractOperation> {
+        self.subcontract_ops
+            .iter()
+            .filter(|((rid, _), _)| rid == routing_id)
+            .map(|((_, seq), sub)| (*seq, sub.clone()))
+            .collect()
+    }
+
+    /// Returns the amortized outside-processing subcontract cost per unit for `(routing_id, seq)`
+    /// at batch size `qty` (respecting `outside_min_lot_charge` floor).
+    pub fn subcontract_cost_per_unit(
+        &self,
+        routing_id: &RoutingId,
+        seq: u32,
+        qty: Decimal,
+        currency: Currency,
+    ) -> ErpResult<Decimal> {
+        match self.subcontract_operation(routing_id, seq) {
+            Some(sub) => sub.subcontract_cost_per_unit(qty, currency),
+            None => Ok(Decimal::ZERO),
+        }
+    }
+
+    /// Computes total planned outside-processing subcontract cost across all outside-processed
+    /// operations on `routing_id` for `qty`.
+    pub fn planned_subcontract_cost(
+        &self,
+        routing_id: &RoutingId,
+        qty: Decimal,
+        currency: Currency,
+    ) -> ErpResult<Decimal> {
+        let routing = self.routings.get(routing_id).ok_or_else(|| {
+            ErpError::NotFound(format!("routing '{routing_id}' not found"))
+        })?;
+        let mut total = Decimal::ZERO;
+        for op in &routing.operations {
+            if let Some(sub) = self.subcontract_operation(routing_id, op.seq) {
+                let cost = sub.planned_lot_cost(qty, currency)?;
+                total = total.checked_add(cost).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "routing '{routing_id}' planned subcontract cost numeric overflow at op {}",
+                        op.seq
+                    ))
+                })?;
+            }
+        }
+        Ok(total)
+    }
+
+    pub fn qty_remake(&self, id: &WorkOrderId) -> Decimal {
+        self.qty_remake.get(id).copied().unwrap_or(Decimal::ZERO)
+    }
+
+    /// Remaining good customer-deliverable units (`planned_qty - completed_qty`), preserving the
+    /// full customer target quantity when scrapped units have been scheduled for remake.
+    pub fn remaining_good_qty_to_deliver(&self, id: &WorkOrderId) -> Decimal {
+        let Some(order) = self.orders.get(id) else {
+            return Decimal::ZERO;
+        };
+        let remake = self.qty_remake(id);
+        let unremade_scrap = order.scrapped_qty.saturating_sub(remake).max(Decimal::ZERO);
+        order
+            .planned_qty
+            .value
+            .saturating_sub(order.completed_qty)
+            .saturating_sub(unremade_scrap)
+            .max(Decimal::ZERO)
+    }
+
+    pub fn remake_summary(&self, id: &WorkOrderId) -> Option<WorkOrderRemakeSummary> {
+        let order = self.orders.get(id)?;
+        let remake = self.qty_remake(id);
+        let replacement_requirements = self
+            .scrap_remake_records
+            .get(id)
+            .map(|recs| {
+                recs.iter()
+                    .flat_map(|r| r.replacement_requirements.iter().cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(WorkOrderRemakeSummary {
+            work_order_id: order.id.clone(),
+            target_good_qty: order.planned_qty.value,
+            qty_remake: remake,
+            gross_qty_to_start: order.planned_qty.value.saturating_add(remake),
+            completed_qty: order.completed_qty,
+            scrapped_qty: order.scrapped_qty,
+            remaining_good_qty_to_deliver: self.remaining_good_qty_to_deliver(id),
+            replacement_requirements,
+        })
+    }
+
+    pub fn scrap_remake_records(&self, id: &WorkOrderId) -> &[ScrapRemakeRecord] {
+        self.scrap_remake_records
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn remnant_returns(&self, id: &WorkOrderId) -> &[RemnantReturnRecord] {
+        self.remnant_returns
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn outside_process_records(&self, id: &WorkOrderId) -> &[OutsideProcessRecord] {
+        self.outside_process_records
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn wip_at_subcontractor_balance(&self, id: &WorkOrderId) -> Decimal {
+        self.wip_at_subcontractor
+            .get(id)
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+    }
+
+    /// Computes the Quoted-vs-Actual [`JobCostingSheet`] for `work_order_id` from live `store` events.
+    pub fn compute_job_costing_sheet(
+        &self,
+        work_order_id: &WorkOrderId,
+        store: &dyn EventStore,
+    ) -> ErpResult<JobCostingSheet> {
+        let order = self.orders.get(work_order_id).ok_or_else(|| {
+            ErpError::NotFound(format!("work order '{work_order_id}' not found"))
+        })?;
+        match self.quoted_revenues.get(work_order_id) {
+            Some(&(rev, cost_opt)) => {
+                compute_job_costing_sheet_with_quote(order, store, Some(rev), cost_opt)
+            }
+            None => compute_job_costing_sheet(order, store),
+        }
     }
 
     pub fn work_center(&self, id: &WorkCenterId) -> Option<&WorkCenter> {
@@ -488,14 +720,17 @@ impl OpsEngine {
                         ))
                     })?;
                 }
-                let (lab_total, mach_total) = routing.planned_conversion_cost(
+                let sub_map = self.subcontract_operations_for_routing(&input.routing_id);
+                let (lab_total, mach_total, sub_total) = routing.planned_total_conversion_cost(
                     input.planned_qty.value,
                     &self.work_centers,
+                    &sub_map,
                     input.currency,
                 )?;
                 let total_std = mat_total
                     .checked_add(lab_total)
                     .and_then(|v| v.checked_add(mach_total))
+                    .and_then(|v| v.checked_add(sub_total))
                     .ok_or_else(|| {
                         ErpError::Validation(format!(
                             "work order '{}' total planned standard cost numeric overflow",
@@ -1314,6 +1549,943 @@ impl OpsEngine {
         })
     }
 
+    /// Links a quoted revenue (and optional quoted total cost) to a [`WorkOrder`], persisting
+    /// `wo.quote_linked` in `store` so [`compute_job_costing_sheet`] computes exact quoted vs.
+    /// actual gross margins and effective shop rate ($/hr).
+    pub fn link_quoted_revenue(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        work_order_id: &WorkOrderId,
+        quoted_revenue: Decimal,
+        quoted_cost_total: Option<Decimal>,
+        quote_ref: Option<String>,
+    ) -> ErpResult<EventEnvelope> {
+        let order = self.orders.get(work_order_id).ok_or_else(|| {
+            ErpError::NotFound(format!("work order '{work_order_id}' not found"))
+        })?;
+        Authorizer::check(actor, Permission::WriteDraft, &order.company, Some(&order.plant))?;
+        if quoted_revenue < Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "quoted_revenue cannot be negative".into(),
+            ));
+        }
+        if let Some(c) = quoted_cost_total
+            && c < Decimal::ZERO
+        {
+            return Err(ErpError::Validation(
+                "quoted_cost_total cannot be negative".into(),
+            ));
+        }
+        let rev = Self::round_ccy(quoted_revenue, order.currency);
+        let cost_opt = quoted_cost_total.map(|c| Self::round_ccy(c, order.currency));
+
+        let ev = EventEnvelope::new(
+            order.company.clone(),
+            Some(order.plant.clone()),
+            actor.id.clone(),
+            self.writer_id.clone(),
+            "wo",
+            order.id.as_str(),
+            "wo.quote_linked",
+            serde_json::to_value(WoQuoteLinkedPayload {
+                work_order_id: order.id.clone(),
+                quoted_revenue: rev,
+                quoted_cost_total: cost_opt,
+                quote_ref,
+            })?,
+        );
+        let appended = store.append(&[ev])?;
+        self.quoted_revenues
+            .insert(work_order_id.clone(), (rev, cost_opt));
+        appended
+            .into_iter()
+            .next()
+            .ok_or_else(|| ErpError::Storage("wo.quote_linked not appended".into()))
+    }
+
+    /// Credits usable material remnants / bar-stock drops returned from WIP back to inventory
+    /// (`DR 1300 Raw / 1330 Q-Stock`, `CR 1310 WIP`), lowering net WIP material cost and
+    /// emitting `wo.remnant_returned`.
+    pub fn record_remnant_return(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        work_order_id: &WorkOrderId,
+        input: RemnantReturnInput,
+    ) -> ErpResult<WorkOrderOutcome> {
+        let order = self.orders.get(work_order_id).ok_or_else(|| {
+            ErpError::NotFound(format!("work order '{work_order_id}' not found"))
+        })?;
+        Authorizer::check(actor, Permission::PostStock, &order.company, Some(&order.plant))?;
+        if !matches!(
+            order.status,
+            WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
+        ) {
+            return Err(ErpError::Validation(format!(
+                "work order '{work_order_id}' cannot accept remnant return in status {:?}",
+                order.status
+            )));
+        }
+        if input.returned_qty.value <= Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "remnant returned_qty must be positive".into(),
+            ));
+        }
+
+        let unit_cost = match input.unit_cost {
+            Some(c) => {
+                if c < Decimal::ZERO {
+                    return Err(ErpError::Validation(
+                        "remnant unit_cost cannot be negative".into(),
+                    ));
+                }
+                c
+            }
+            None => order
+                .reservations
+                .iter()
+                .find(|r| r.part_id == input.part_id)
+                .map(|r| r.unit_standard_cost)
+                .ok_or_else(|| {
+                    ErpError::NotFound(format!(
+                        "part '{}' is not reserved on work order '{work_order_id}' and no unit_cost provided",
+                        input.part_id
+                    ))
+                })?,
+        };
+
+        let raw_credit = input
+            .returned_qty
+            .value
+            .checked_mul(unit_cost)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "remnant credit numeric overflow ({} * {})",
+                    input.returned_qty.value, unit_cost
+                ))
+            })?;
+        let credit_tx = Self::round_ccy(raw_credit, order.currency);
+        if credit_tx > order.wip_material_cost {
+            return Err(ErpError::Validation(format!(
+                "remnant credit ({credit_tx}) exceeds work order '{work_order_id}' wip_material_cost ({})",
+                order.wip_material_cost
+            )));
+        }
+
+        let mut updated = order.clone();
+        let mat_acct = Self::inventory_material_account(&updated.wbs_id);
+        let mut next_seq = self.journal_seq;
+        let mut journal_entries = Vec::new();
+        let mut fn_credit = Decimal::ZERO;
+
+        let je_id = if credit_tx > Decimal::ZERO {
+            let dr = JournalLine::debit(
+                mat_acct,
+                credit_tx,
+                updated.currency,
+                format!(
+                    "Remnant return {} ({}) from {}",
+                    input.part_id, input.returned_qty, updated.id
+                ),
+            )
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
+            .with_wbs(updated.wbs_id.clone())
+            .with_part(Some(input.part_id.clone()), None);
+            let cr = JournalLine::credit(
+                accounts::INVENTORY_WIP,
+                credit_tx,
+                updated.currency,
+                format!(
+                    "Credit WIP for remnant {} ({}) on {}",
+                    input.part_id, input.returned_qty, updated.id
+                ),
+            )
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
+            .with_wbs(updated.wbs_id.clone())
+            .with_part(Some(updated.part_id.clone()), None);
+            fn_credit = cr.functional_credit;
+
+            let id = Self::allocate_journal_id(&mut next_seq, &updated.id, "REM")?;
+            let je = JournalEntry {
+                id: id.clone(),
+                company: updated.company.clone(),
+                posting_date: input.return_date,
+                document_date: input.return_date,
+                period: FiscalPeriod::from_date(input.return_date),
+                reference: updated.id.0.clone(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![dr, cr],
+                posted_by: actor.id.clone(),
+            };
+            je.validate_balanced()?;
+            journal_entries.push(je);
+            Some(id)
+        } else {
+            None
+        };
+
+        updated.wip_material_cost = updated
+            .wip_material_cost
+            .checked_sub(credit_tx)
+            .ok_or_else(|| ErpError::Validation("wip_material_cost underflow on remnant".into()))?;
+        updated.wip_functional_balance = updated
+            .wip_functional_balance
+            .checked_sub(fn_credit)
+            .ok_or_else(|| {
+                ErpError::Validation("wip_functional_balance underflow on remnant".into())
+            })?;
+        updated.checked_current_wip_balance()?;
+
+        let record = RemnantReturnRecord {
+            work_order_id: updated.id.clone(),
+            part_id: input.part_id,
+            remnant_lot_id: input.remnant_lot_id,
+            returned_qty: input.returned_qty,
+            unit_cost,
+            credit_value: credit_tx,
+            return_date: input.return_date,
+            note: input.note,
+            journal_entry_id: je_id,
+        };
+
+        let ev = EventEnvelope::new(
+            updated.company.clone(),
+            Some(updated.plant.clone()),
+            actor.id.clone(),
+            self.writer_id.clone(),
+            "wo",
+            updated.id.as_str(),
+            "wo.remnant_returned",
+            serde_json::to_value(WoRemnantReturnedPayload {
+                record: record.clone(),
+                functional_wip_credit: fn_credit,
+            })?,
+        );
+        if let Some(je) = journal_entries.first_mut() {
+            je.source_event_id = Some(ev.id);
+        }
+        let appended = store.append(&[ev])?;
+        self.journal_seq = next_seq;
+        self.orders.insert(updated.id.clone(), updated.clone());
+        self.remnant_returns
+            .entry(updated.id.clone())
+            .or_default()
+            .push(record);
+
+        Ok(WorkOrderOutcome {
+            order: updated,
+            journal_entries,
+            events: appended,
+        })
+    }
+
+    /// Transfers WIP parts out to an outside-processing vendor (`DR 1315 INVENTORY_AT_SUBCONTRACTOR`,
+    /// `CR 1310 INVENTORY_WIP`) and emits `wo.outside_process_sent`.
+    pub fn send_to_outside_process(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        input: OutsideProcessSendInput,
+    ) -> ErpResult<WorkOrderOutcome> {
+        let order = self.orders.get(&input.work_order_id).ok_or_else(|| {
+            ErpError::NotFound(format!("work order '{}' not found", input.work_order_id))
+        })?;
+        Authorizer::check(actor, Permission::PostStock, &order.company, Some(&order.plant))?;
+        if !matches!(
+            order.status,
+            WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
+        ) {
+            return Err(ErpError::Validation(format!(
+                "work order '{}' cannot ship to outside process in status {:?}",
+                order.id, order.status
+            )));
+        }
+        if input.vendor_id.trim().is_empty() {
+            return Err(ErpError::Validation(
+                "outside process vendor_id must not be empty".into(),
+            ));
+        }
+        if input.qty <= Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "outside process qty must be positive".into(),
+            ));
+        }
+        if input.transferred_wip_value < Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "transferred_wip_value cannot be negative".into(),
+            ));
+        }
+        let routing = self.routings.get(&order.routing_id).ok_or_else(|| {
+            ErpError::NotFound(format!("routing '{}' not found", order.routing_id))
+        })?;
+        if routing.operation(input.seq).is_none() {
+            return Err(ErpError::NotFound(format!(
+                "operation seq {} not found on routing '{}'",
+                input.seq, routing.id
+            )));
+        }
+
+        let transfer_tx = Self::round_ccy(input.transferred_wip_value, order.currency);
+        let mut updated = order.clone();
+        updated.status = WorkOrderStatus::InProgress;
+        if updated.actual_start.is_none() {
+            updated.actual_start = Some(input.sent_date);
+        }
+
+        let mut next_seq = self.journal_seq;
+        let mut journal_entries = Vec::new();
+        let je_id = if transfer_tx > Decimal::ZERO {
+            let dr = JournalLine::debit(
+                accounts::INVENTORY_AT_SUBCONTRACTOR,
+                transfer_tx,
+                updated.currency,
+                format!(
+                    "WIP sent to outside process vendor {} op {} ({})",
+                    input.vendor_id, input.seq, updated.id
+                ),
+            )
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
+            .with_wbs(updated.wbs_id.clone())
+            .with_part(Some(updated.part_id.clone()), None);
+            let cr = JournalLine::credit(
+                accounts::INVENTORY_WIP,
+                transfer_tx,
+                updated.currency,
+                format!(
+                    "Relieve WIP to subcontractor {} op {} ({})",
+                    input.vendor_id, input.seq, updated.id
+                ),
+            )
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
+            .with_wbs(updated.wbs_id.clone())
+            .with_part(Some(updated.part_id.clone()), None);
+            let id = Self::allocate_journal_id(&mut next_seq, &updated.id, &format!("OSS{}", input.seq))?;
+            let je = JournalEntry {
+                id: id.clone(),
+                company: updated.company.clone(),
+                posting_date: input.sent_date,
+                document_date: input.sent_date,
+                period: FiscalPeriod::from_date(input.sent_date),
+                reference: updated.id.0.clone(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![dr, cr],
+                posted_by: actor.id.clone(),
+            };
+            je.validate_balanced()?;
+            journal_entries.push(je);
+            Some(id)
+        } else {
+            None
+        };
+
+        let record = OutsideProcessRecord {
+            work_order_id: updated.id.clone(),
+            seq: input.seq,
+            vendor_id: input.vendor_id,
+            qty: input.qty,
+            wip_transferred_to_subcontractor: transfer_tx,
+            wip_returned_from_subcontractor: Decimal::ZERO,
+            outside_service_cost: Decimal::ZERO,
+            date: input.sent_date,
+            po_ref: input.po_ref,
+            cert_ref: input.process_spec,
+            vendor_invoice_ref: None,
+            journal_entry_id: je_id,
+        };
+
+        let ev = EventEnvelope::new(
+            updated.company.clone(),
+            Some(updated.plant.clone()),
+            actor.id.clone(),
+            self.writer_id.clone(),
+            "wo",
+            updated.id.as_str(),
+            "wo.outside_process_sent",
+            serde_json::to_value(WoOutsideProcessPayload {
+                record: record.clone(),
+            })?,
+        );
+        if let Some(je) = journal_entries.first_mut() {
+            je.source_event_id = Some(ev.id);
+        }
+        let appended = store.append(&[ev])?;
+        self.journal_seq = next_seq;
+        self.orders.insert(updated.id.clone(), updated.clone());
+        let sub_bal = self
+            .wip_at_subcontractor
+            .entry(updated.id.clone())
+            .or_insert(Decimal::ZERO);
+        *sub_bal = sub_bal.saturating_add(transfer_tx);
+        self.outside_process_records
+            .entry(updated.id.clone())
+            .or_default()
+            .push(record);
+
+        Ok(WorkOrderOutcome {
+            order: updated,
+            journal_entries,
+            events: appended,
+        })
+    }
+
+    /// Receives parts back from an outside-processing subcontractor:
+    /// - Reclaims WIP custody (`DR 1310 INVENTORY_WIP / CR 1315 INVENTORY_AT_SUBCONTRACTOR`),
+    /// - Books the actual outside-processing vendor service charge (`DR 5020 SUBCONTRACT_COGS / CR 2110 GR_IR_CLEARING`),
+    /// - Emits `wo.outside_process_received`.
+    pub fn receive_from_outside_process(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        input: OutsideProcessReceiptInput,
+    ) -> ErpResult<WorkOrderOutcome> {
+        let order = self.orders.get(&input.work_order_id).ok_or_else(|| {
+            ErpError::NotFound(format!("work order '{}' not found", input.work_order_id))
+        })?;
+        Authorizer::check(actor, Permission::PostStock, &order.company, Some(&order.plant))?;
+        if !matches!(
+            order.status,
+            WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
+        ) {
+            return Err(ErpError::Validation(format!(
+                "work order '{}' cannot receive outside process in status {:?}",
+                order.id, order.status
+            )));
+        }
+        if input.vendor_id.trim().is_empty() {
+            return Err(ErpError::Validation(
+                "outside process vendor_id must not be empty".into(),
+            ));
+        }
+        if input.qty_received <= Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "outside process qty_received must be positive".into(),
+            ));
+        }
+        if input.outside_service_cost < Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "outside_service_cost cannot be negative".into(),
+            ));
+        }
+
+        let open_sub_wip = self.wip_at_subcontractor_balance(&order.id);
+        let release_tx = Self::round_ccy(
+            input.release_wip_at_subcontractor.unwrap_or(open_sub_wip),
+            order.currency,
+        );
+        if release_tx < Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "release_wip_at_subcontractor cannot be negative".into(),
+            ));
+        }
+        if release_tx > open_sub_wip {
+            return Err(ErpError::Validation(format!(
+                "release_wip_at_subcontractor ({release_tx}) exceeds open 1315 balance ({open_sub_wip}) on '{}'",
+                order.id
+            )));
+        }
+
+        let service_tx = Self::round_ccy(input.outside_service_cost, order.currency);
+        let mut updated = order.clone();
+        updated.status = WorkOrderStatus::InProgress;
+        if updated.actual_start.is_none() {
+            updated.actual_start = Some(input.received_date);
+        }
+
+        let mut je_lines = Vec::new();
+        if release_tx > Decimal::ZERO {
+            let dr_wip = JournalLine::debit(
+                accounts::INVENTORY_WIP,
+                release_tx,
+                updated.currency,
+                format!(
+                    "Return WIP from subcontractor {} op {} ({})",
+                    input.vendor_id, input.seq, updated.id
+                ),
+            )
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
+            .with_wbs(updated.wbs_id.clone())
+            .with_part(Some(updated.part_id.clone()), None);
+            let cr_sub = JournalLine::credit(
+                accounts::INVENTORY_AT_SUBCONTRACTOR,
+                release_tx,
+                updated.currency,
+                format!(
+                    "Clear subcontractor custody {} op {} ({})",
+                    input.vendor_id, input.seq, updated.id
+                ),
+            )
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
+            .with_wbs(updated.wbs_id.clone())
+            .with_part(Some(updated.part_id.clone()), None);
+            je_lines.push(dr_wip);
+            je_lines.push(cr_sub);
+        }
+        if service_tx > Decimal::ZERO {
+            let dr_svc = JournalLine::debit(
+                accounts::SUBCONTRACT_COGS,
+                service_tx,
+                updated.currency,
+                format!(
+                    "Outside processing fee vendor {} op {} ({})",
+                    input.vendor_id, input.seq, updated.id
+                ),
+            )
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
+            .with_wbs(updated.wbs_id.clone())
+            .with_part(Some(updated.part_id.clone()), None);
+            let cr_grir = JournalLine::credit(
+                accounts::GR_IR_CLEARING,
+                service_tx,
+                updated.currency,
+                format!(
+                    "GR/IR accrual outside process vendor {} op {} ({})",
+                    input.vendor_id, input.seq, updated.id
+                ),
+            )
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
+            .with_wbs(updated.wbs_id.clone())
+            .with_part(Some(updated.part_id.clone()), None);
+            je_lines.push(dr_svc);
+            je_lines.push(cr_grir);
+        }
+
+        let mut next_seq = self.journal_seq;
+        let mut journal_entries = Vec::new();
+        let je_id = if !je_lines.is_empty() {
+            let id =
+                Self::allocate_journal_id(&mut next_seq, &updated.id, &format!("OSR{}", input.seq))?;
+            let je = JournalEntry {
+                id: id.clone(),
+                company: updated.company.clone(),
+                posting_date: input.received_date,
+                document_date: input.received_date,
+                period: FiscalPeriod::from_date(input.received_date),
+                reference: updated.id.0.clone(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: je_lines,
+                posted_by: actor.id.clone(),
+            };
+            je.validate_balanced()?;
+            journal_entries.push(je);
+            Some(id)
+        } else {
+            None
+        };
+
+        let record = OutsideProcessRecord {
+            work_order_id: updated.id.clone(),
+            seq: input.seq,
+            vendor_id: input.vendor_id,
+            qty: input.qty_received,
+            wip_transferred_to_subcontractor: Decimal::ZERO,
+            wip_returned_from_subcontractor: release_tx,
+            outside_service_cost: service_tx,
+            date: input.received_date,
+            po_ref: None,
+            cert_ref: input.cert_ref,
+            vendor_invoice_ref: input.vendor_invoice_ref,
+            journal_entry_id: je_id,
+        };
+
+        let ev = EventEnvelope::new(
+            updated.company.clone(),
+            Some(updated.plant.clone()),
+            actor.id.clone(),
+            self.writer_id.clone(),
+            "wo",
+            updated.id.as_str(),
+            "wo.outside_process_received",
+            serde_json::to_value(WoOutsideProcessPayload {
+                record: record.clone(),
+            })?,
+        );
+        if let Some(je) = journal_entries.first_mut() {
+            je.source_event_id = Some(ev.id);
+        }
+        let appended = store.append(&[ev])?;
+        self.journal_seq = next_seq;
+        self.orders.insert(updated.id.clone(), updated.clone());
+        let sub_bal = self
+            .wip_at_subcontractor
+            .entry(updated.id.clone())
+            .or_insert(Decimal::ZERO);
+        *sub_bal = sub_bal.saturating_sub(release_tx).max(Decimal::ZERO);
+        self.outside_process_records
+            .entry(updated.id.clone())
+            .or_default()
+            .push(record);
+
+        Ok(WorkOrderOutcome {
+            order: updated,
+            journal_entries,
+            events: appended,
+        })
+    }
+
+    /// Records mid-routing scrap with an automatic remake so the work order still delivers its
+    /// full customer target `planned_qty` good parts:
+    /// 1. Computes exact accrued WIP cost through operation `input.seq` (material + operations
+    ///    with `c.seq <= input.seq`, excluding unexecuted downstream ops),
+    /// 2. Posts balanced GL write-off (`DR 5120 SCRAP_CYCLE_VARIANCE / CR 1310 INVENTORY_WIP`),
+    /// 3. Emits replacement material requirements (e.g., `+2.375"` bar stock) and adds them to
+    ///    the work order's reservations so replacement stock can be kitted immediately,
+    /// 4. Increments `qty_remake` and appends `wo.scrapped_with_remake` to `store`.
+    pub fn record_scrap_and_remake(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        work_order_id: &WorkOrderId,
+        input: ScrapAndRemakeInput,
+    ) -> ErpResult<ScrapRemakeOutcome> {
+        let order = self.orders.get(work_order_id).ok_or_else(|| {
+            ErpError::NotFound(format!("work order '{work_order_id}' not found"))
+        })?;
+        Authorizer::check(actor, Permission::PostStock, &order.company, Some(&order.plant))?;
+        if !matches!(
+            order.status,
+            WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
+        ) {
+            return Err(ErpError::Validation(format!(
+                "work order '{work_order_id}' cannot record scrap/remake in status {:?}",
+                order.status
+            )));
+        }
+        if input.scrap_qty <= Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "scrap_qty must be positive for record_scrap_and_remake".into(),
+            ));
+        }
+        if input.reason.trim().is_empty() {
+            return Err(ErpError::Validation(
+                "scrap reason must not be empty".into(),
+            ));
+        }
+        let routing = self.routings.get(&order.routing_id).ok_or_else(|| {
+            ErpError::NotFound(format!("routing '{}' not found", order.routing_id))
+        })?;
+        if routing.operation(input.seq).is_none() {
+            return Err(ErpError::NotFound(format!(
+                "operation seq {} not found on routing '{}'",
+                input.seq, routing.id
+            )));
+        }
+
+        let prior_remake = self.qty_remake(work_order_id);
+        let gross_prior_units = order
+            .planned_qty
+            .value
+            .checked_add(prior_remake)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{work_order_id}' gross_prior_units overflow"
+                ))
+            })?;
+        let active_lot_units = gross_prior_units
+            .saturating_sub(order.scrapped_qty)
+            .max(Decimal::ONE);
+
+        // 1. Compute exact accrued WIP cost through `input.seq` (excluding downstream ops > seq).
+        let (material_wip_written_off, conversion_wip_written_off, total_scrap_tx) =
+            match input.accrued_unit_wip_cost_override {
+                Some(unit_override) => {
+                    if unit_override < Decimal::ZERO {
+                        return Err(ErpError::Validation(
+                            "accrued_unit_wip_cost_override cannot be negative".into(),
+                        ));
+                    }
+                    let raw = input.scrap_qty.checked_mul(unit_override).ok_or_else(|| {
+                        ErpError::Validation("scrap write-off numeric overflow".into())
+                    })?;
+                    let total = Self::round_ccy(raw, order.currency);
+                    (Decimal::ZERO, total, total)
+                }
+                None => {
+                    let mat_per_unit = if order.wip_material_cost > Decimal::ZERO
+                        && gross_prior_units > Decimal::ZERO
+                    {
+                        order.wip_material_cost / gross_prior_units
+                    } else {
+                        Decimal::ZERO
+                    };
+                    let mut conv_per_unit = Decimal::ZERO;
+                    for c in &order.confirmations {
+                        if c.seq <= input.seq {
+                            let op_cost = c.labor_cost.saturating_add(c.machine_cost);
+                            if op_cost > Decimal::ZERO {
+                                let op_units = c.good_qty.saturating_add(c.scrap_qty);
+                                let denom = if c.seq == input.seq
+                                    && c.scrap_qty.is_zero()
+                                    && op_units.saturating_add(input.scrap_qty) <= active_lot_units
+                                {
+                                    op_units.saturating_add(input.scrap_qty)
+                                } else if op_units > Decimal::ZERO {
+                                    op_units
+                                } else {
+                                    active_lot_units
+                                };
+                                conv_per_unit = conv_per_unit.saturating_add(op_cost / denom);
+                            }
+                        }
+                    }
+                    let mat_off = Self::round_ccy(
+                        mat_per_unit.saturating_mul(input.scrap_qty),
+                        order.currency,
+                    );
+                    let conv_off = Self::round_ccy(
+                        conv_per_unit.saturating_mul(input.scrap_qty),
+                        order.currency,
+                    );
+                    let total = mat_off.checked_add(conv_off).ok_or_else(|| {
+                        ErpError::Validation("accrued WIP scrap write-off overflow".into())
+                    })?;
+                    if total.is_zero() && order.standard_unit_cost > Decimal::ZERO {
+                        let fallback = Self::round_ccy(
+                            input.scrap_qty.saturating_mul(order.standard_unit_cost),
+                            order.currency,
+                        );
+                        (Decimal::ZERO, fallback, fallback)
+                    } else {
+                        (mat_off, conv_off, total)
+                    }
+                }
+            };
+
+        // 2. Build replacement material requirements (explicit or proportionally derived).
+        let mut replacement_requirements: Vec<ReplacementMaterialRequirement> = Vec::new();
+        if !input.replacement_materials.is_empty() {
+            for rm in &input.replacement_materials {
+                if rm.qty.value <= Decimal::ZERO {
+                    return Err(ErpError::Validation(format!(
+                        "replacement material '{}' qty must be positive",
+                        rm.part_id
+                    )));
+                }
+                let existing = order.reservations.iter().find(|r| r.part_id == rm.part_id);
+                let unit_std = rm
+                    .unit_standard_cost
+                    .or_else(|| existing.map(|r| r.unit_standard_cost))
+                    .unwrap_or(Decimal::ZERO);
+                if unit_std < Decimal::ZERO {
+                    return Err(ErpError::Validation(format!(
+                        "replacement material '{}' unit_standard_cost cannot be negative",
+                        rm.part_id
+                    )));
+                }
+                let loc = rm
+                    .storage_location
+                    .clone()
+                    .or_else(|| existing.map(|r| r.storage_location.clone()))
+                    .unwrap_or_else(|| bomcad_erp_core::StorageLocation::new("RAW"));
+                let est = Self::round_ccy(rm.qty.value.saturating_mul(unit_std), order.currency);
+                replacement_requirements.push(ReplacementMaterialRequirement {
+                    part_id: rm.part_id.clone(),
+                    additional_qty: rm.qty,
+                    unit_standard_cost: unit_std,
+                    estimated_cost: est,
+                    storage_location: loc,
+                });
+            }
+        } else if gross_prior_units > Decimal::ZERO {
+            for res in &order.reservations {
+                let per_unit = res.required_qty.value / gross_prior_units;
+                let add_val = (per_unit * input.scrap_qty)
+                    .round_dp_with_strategy(4, RoundingStrategy::MidpointNearestEven)
+                    .normalize();
+                if add_val > Decimal::ZERO {
+                    let est =
+                        Self::round_ccy(add_val.saturating_mul(res.unit_standard_cost), order.currency);
+                    replacement_requirements.push(ReplacementMaterialRequirement {
+                        part_id: res.part_id.clone(),
+                        additional_qty: Qty::new(add_val, res.required_qty.unit),
+                        unit_standard_cost: res.unit_standard_cost,
+                        estimated_cost: est,
+                        storage_location: res.storage_location.clone(),
+                    });
+                }
+            }
+        }
+
+        // 3. Apply state mutation to cloned order and stage balanced GL JE (DR 5120 / CR 1310).
+        let mut updated = order.clone();
+        updated.status = WorkOrderStatus::InProgress;
+        if updated.actual_start.is_none() {
+            updated.actual_start = Some(input.scrap_date);
+        }
+        updated.scrapped_qty = updated
+            .scrapped_qty
+            .checked_add(input.scrap_qty)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' scrapped_qty numeric overflow",
+                    updated.id
+                ))
+            })?;
+        updated.wip_scrapped_cost = updated
+            .wip_scrapped_cost
+            .checked_add(total_scrap_tx)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' wip_scrapped_cost numeric overflow",
+                    updated.id
+                ))
+            })?;
+
+        for req in &replacement_requirements {
+            if let Some(res) = updated
+                .reservations
+                .iter_mut()
+                .find(|r| r.part_id == req.part_id)
+            {
+                let converted = req.additional_qty.convert_to(res.required_qty.unit)?;
+                res.required_qty.value = res
+                    .required_qty
+                    .value
+                    .checked_add(converted.value)
+                    .ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "work order '{}' replacement reservation overflow for '{}'",
+                            updated.id, req.part_id
+                        ))
+                    })?;
+            } else {
+                updated.reservations.push(ComponentReservation {
+                    part_id: req.part_id.clone(),
+                    required_qty: req.additional_qty,
+                    issued_qty: Decimal::ZERO,
+                    unit_standard_cost: req.unit_standard_cost,
+                    storage_location: req.storage_location.clone(),
+                    backflush: false,
+                });
+            }
+        }
+
+        let mut next_seq = self.journal_seq;
+        let mut journal_entries = Vec::new();
+        let mut fn_scrap_credit = Decimal::ZERO;
+        let je_id = if total_scrap_tx > Decimal::ZERO {
+            let dr = JournalLine::debit(
+                accounts::SCRAP_CYCLE_VARIANCE,
+                total_scrap_tx,
+                updated.currency,
+                format!(
+                    "Scrap & remake write-off ({} units at op {}) on {}: {}",
+                    input.scrap_qty, input.seq, updated.id, input.reason
+                ),
+            )
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
+            .with_wbs(updated.wbs_id.clone())
+            .with_part(Some(updated.part_id.clone()), None);
+            let cr = JournalLine::credit(
+                accounts::INVENTORY_WIP,
+                total_scrap_tx,
+                updated.currency,
+                format!(
+                    "Relieve accrued WIP through op {} for scrapped units on {}",
+                    input.seq, updated.id
+                ),
+            )
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
+            .with_wbs(updated.wbs_id.clone())
+            .with_part(Some(updated.part_id.clone()), None);
+            fn_scrap_credit = cr.functional_credit;
+
+            let id = Self::allocate_journal_id(
+                &mut next_seq,
+                &updated.id,
+                &format!("SCR{}", input.seq),
+            )?;
+            let je = JournalEntry {
+                id: id.clone(),
+                company: updated.company.clone(),
+                posting_date: input.scrap_date,
+                document_date: input.scrap_date,
+                period: FiscalPeriod::from_date(input.scrap_date),
+                reference: updated.id.0.clone(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![dr, cr],
+                posted_by: actor.id.clone(),
+            };
+            je.validate_balanced()?;
+            journal_entries.push(je);
+            Some(id)
+        } else {
+            None
+        };
+
+        updated.wip_functional_balance = updated
+            .wip_functional_balance
+            .checked_sub(fn_scrap_credit)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' wip_functional_balance overflow on scrap/remake",
+                    updated.id
+                ))
+            })?;
+        updated.checked_current_wip_balance()?;
+
+        let cumulative_qty_remake = prior_remake
+            .checked_add(input.scrap_qty)
+            .ok_or_else(|| ErpError::Validation("qty_remake numeric overflow".into()))?;
+
+        let record = ScrapRemakeRecord {
+            work_order_id: updated.id.clone(),
+            seq: input.seq,
+            scrap_qty: input.scrap_qty,
+            qty_remake_added: input.scrap_qty,
+            cumulative_qty_remake,
+            material_wip_written_off,
+            conversion_wip_written_off,
+            accrued_wip_written_off: total_scrap_tx,
+            reason: input.reason,
+            date: input.scrap_date,
+            replacement_requirements,
+            journal_entry_id: je_id,
+        };
+
+        let ev = EventEnvelope::new(
+            updated.company.clone(),
+            Some(updated.plant.clone()),
+            actor.id.clone(),
+            self.writer_id.clone(),
+            "wo",
+            updated.id.as_str(),
+            "wo.scrapped_with_remake",
+            serde_json::to_value(WoScrappedWithRemakePayload {
+                record: record.clone(),
+                functional_wip_credit: fn_scrap_credit,
+            })?,
+        );
+        if let Some(je) = journal_entries.first_mut() {
+            je.source_event_id = Some(ev.id);
+        }
+        let appended = store.append(&[ev])?;
+        self.journal_seq = next_seq;
+        self.orders.insert(updated.id.clone(), updated.clone());
+        self.qty_remake
+            .insert(updated.id.clone(), cumulative_qty_remake);
+        self.scrap_remake_records
+            .entry(updated.id.clone())
+            .or_default()
+            .push(record.clone());
+
+        let summary = self
+            .remake_summary(&updated.id)
+            .expect("work order inserted above");
+
+        Ok(ScrapRemakeOutcome {
+            order: updated,
+            record,
+            summary,
+            journal_entries,
+            events: appended,
+        })
+    }
+
     /// Closes a `Completed` work order after verifying WIP has settled to zero, emitting `wo.closed`.
     pub fn close_order(
         &mut self,
@@ -1342,6 +2514,12 @@ impl OpsEngine {
             return Err(ErpError::Validation(format!(
                 "work order '{work_order_id}' has unsettled WIP balance ({wip_tx} tx / {} fn)",
                 order.wip_functional_balance
+            )));
+        }
+        let sub_wip = self.wip_at_subcontractor_balance(work_order_id);
+        if !sub_wip.is_zero() {
+            return Err(ErpError::Validation(format!(
+                "work order '{work_order_id}' has unsettled WIP at subcontractor balance ({sub_wip} on 1315)"
             )));
         }
 
@@ -1383,6 +2561,16 @@ impl OpsEngine {
             ..Default::default()
         })?;
         let mut replayed_orders: BTreeMap<WorkOrderId, WorkOrder> = BTreeMap::new();
+        let mut replayed_qty_remake: BTreeMap<WorkOrderId, Decimal> = BTreeMap::new();
+        let mut replayed_scrap_remakes: BTreeMap<WorkOrderId, Vec<ScrapRemakeRecord>> =
+            BTreeMap::new();
+        let mut replayed_remnants: BTreeMap<WorkOrderId, Vec<RemnantReturnRecord>> =
+            BTreeMap::new();
+        let mut replayed_outside_ops: BTreeMap<WorkOrderId, Vec<OutsideProcessRecord>> =
+            BTreeMap::new();
+        let mut replayed_sub_wip: BTreeMap<WorkOrderId, Decimal> = BTreeMap::new();
+        let mut replayed_quotes: BTreeMap<WorkOrderId, (Decimal, Option<Decimal>)> =
+            BTreeMap::new();
         let mut replayed_journal_seq: u64 = 0;
 
         for ev in &events {
@@ -1599,6 +2787,189 @@ impl OpsEngine {
                         o.wip_functional_balance = Decimal::ZERO;
                     }
                 }
+                "wo.scrapped_with_remake" => {
+                    let Ok(p) = serde_json::from_value::<WoScrappedWithRemakePayload>(
+                        ev.payload.clone(),
+                    ) else {
+                        continue;
+                    };
+                    if p.record.work_order_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
+                    if let Some(o) = replayed_orders.get_mut(&p.record.work_order_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
+                        Self::observe_journal_id(
+                            &mut replayed_journal_seq,
+                            p.record.journal_entry_id.as_deref(),
+                        );
+                        o.status = WorkOrderStatus::InProgress;
+                        if o.actual_start.is_none() {
+                            o.actual_start = Some(p.record.date);
+                        }
+                        o.scrapped_qty = o
+                            .scrapped_qty
+                            .checked_add(p.record.scrap_qty)
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "replay overflow on work order '{}' scrapped_qty",
+                                    o.id
+                                ))
+                            })?;
+                        o.wip_scrapped_cost = o
+                            .wip_scrapped_cost
+                            .checked_add(p.record.accrued_wip_written_off)
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "replay overflow on work order '{}' wip_scrapped_cost",
+                                    o.id
+                                ))
+                            })?;
+                        o.wip_functional_balance = o
+                            .wip_functional_balance
+                            .checked_sub(p.functional_wip_credit)
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "replay overflow on work order '{}' wip_functional_balance",
+                                    o.id
+                                ))
+                            })?;
+                        for req in &p.record.replacement_requirements {
+                            if let Some(res) =
+                                o.reservations.iter_mut().find(|r| r.part_id == req.part_id)
+                            {
+                                if let Ok(converted) =
+                                    req.additional_qty.convert_to(res.required_qty.unit)
+                                {
+                                    res.required_qty.value =
+                                        res.required_qty.value.saturating_add(converted.value);
+                                }
+                            } else {
+                                o.reservations.push(ComponentReservation {
+                                    part_id: req.part_id.clone(),
+                                    required_qty: req.additional_qty,
+                                    issued_qty: Decimal::ZERO,
+                                    unit_standard_cost: req.unit_standard_cost,
+                                    storage_location: req.storage_location.clone(),
+                                    backflush: false,
+                                });
+                            }
+                        }
+                        let rem_entry = replayed_qty_remake
+                            .entry(o.id.clone())
+                            .or_insert(Decimal::ZERO);
+                        *rem_entry = rem_entry.saturating_add(p.record.qty_remake_added);
+                        replayed_scrap_remakes
+                            .entry(o.id.clone())
+                            .or_default()
+                            .push(p.record);
+                    }
+                }
+                "wo.remnant_returned" => {
+                    let Ok(p) =
+                        serde_json::from_value::<WoRemnantReturnedPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if p.record.work_order_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
+                    if let Some(o) = replayed_orders.get_mut(&p.record.work_order_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
+                        Self::observe_journal_id(
+                            &mut replayed_journal_seq,
+                            p.record.journal_entry_id.as_deref(),
+                        );
+                        o.wip_material_cost =
+                            o.wip_material_cost.saturating_sub(p.record.credit_value);
+                        o.wip_functional_balance =
+                            o.wip_functional_balance.saturating_sub(p.functional_wip_credit);
+                        replayed_remnants
+                            .entry(o.id.clone())
+                            .or_default()
+                            .push(p.record);
+                    }
+                }
+                "wo.outside_process_sent" => {
+                    let Ok(p) =
+                        serde_json::from_value::<WoOutsideProcessPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if p.record.work_order_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
+                    if let Some(o) = replayed_orders.get_mut(&p.record.work_order_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
+                        Self::observe_journal_id(
+                            &mut replayed_journal_seq,
+                            p.record.journal_entry_id.as_deref(),
+                        );
+                        o.status = WorkOrderStatus::InProgress;
+                        if o.actual_start.is_none() {
+                            o.actual_start = Some(p.record.date);
+                        }
+                        let bal = replayed_sub_wip
+                            .entry(o.id.clone())
+                            .or_insert(Decimal::ZERO);
+                        *bal = bal.saturating_add(p.record.wip_transferred_to_subcontractor);
+                        replayed_outside_ops
+                            .entry(o.id.clone())
+                            .or_default()
+                            .push(p.record);
+                    }
+                }
+                "wo.outside_process_received" => {
+                    let Ok(p) =
+                        serde_json::from_value::<WoOutsideProcessPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if p.record.work_order_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
+                    if let Some(o) = replayed_orders.get_mut(&p.record.work_order_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
+                        Self::observe_journal_id(
+                            &mut replayed_journal_seq,
+                            p.record.journal_entry_id.as_deref(),
+                        );
+                        o.status = WorkOrderStatus::InProgress;
+                        let bal = replayed_sub_wip
+                            .entry(o.id.clone())
+                            .or_insert(Decimal::ZERO);
+                        *bal = bal
+                            .saturating_sub(p.record.wip_returned_from_subcontractor)
+                            .max(Decimal::ZERO);
+                        replayed_outside_ops
+                            .entry(o.id.clone())
+                            .or_default()
+                            .push(p.record);
+                    }
+                }
+                "wo.quote_linked" => {
+                    let Ok(p) = serde_json::from_value::<WoQuoteLinkedPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if p.work_order_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
+                    if let Some(o) = replayed_orders.get(&p.work_order_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
+                        replayed_quotes
+                            .insert(o.id.clone(), (p.quoted_revenue, p.quoted_cost_total));
+                    }
+                }
                 "wo.closed" => {
                     let Ok(p) = serde_json::from_value::<WoClosedPayload>(ev.payload.clone())
                     else {
@@ -1618,6 +2989,12 @@ impl OpsEngine {
             }
         }
         self.orders = replayed_orders;
+        self.qty_remake = replayed_qty_remake;
+        self.scrap_remake_records = replayed_scrap_remakes;
+        self.remnant_returns = replayed_remnants;
+        self.outside_process_records = replayed_outside_ops;
+        self.wip_at_subcontractor = replayed_sub_wip;
+        self.quoted_revenues = replayed_quotes;
         self.journal_seq = replayed_journal_seq;
         Ok(self.orders.len())
     }

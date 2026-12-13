@@ -18,6 +18,7 @@ pub mod audit;
 pub mod b1;
 pub mod error;
 pub mod federate;
+pub mod ltmc;
 pub mod s4;
 mod serde_helpers;
 
@@ -25,4 +26,5 @@ pub use audit::*;
 pub use b1::*;
 pub use error::{SapBridgeError, SapBridgeResult};
 pub use federate::*;
+pub use ltmc::*;
 pub use s4::*;

@@ -35,7 +35,8 @@ static CONVERTING: Mutex<()> = Mutex::new(());
 
 /// Makes `converter` the way this process reads STEP files, keeping each conversion under
 /// `cache/step/` when `cache` is given. Until this is called, STEP is read through the Node
-/// helper with no cache.
+/// helper backed by the deterministic SHA-256 disk cache in
+/// [`crate::step_cache::default_cache_dir`].
 pub fn set_step_converter(converter: Arc<dyn StepConverter>, cache: Option<&Path>) {
     let host = Host { converter, cache: cache.map(Path::to_path_buf) };
     *HOST.write().unwrap_or_else(|e| e.into_inner()) = Some(host);
@@ -44,7 +45,7 @@ pub fn set_step_converter(converter: Arc<dyn StepConverter>, cache: Option<&Path
 fn host() -> (Arc<dyn StepConverter>, Option<PathBuf>) {
     match &*HOST.read().unwrap_or_else(|e| e.into_inner()) {
         Some(host) => (host.converter.clone(), host.cache.clone()),
-        None => (Arc::new(NodeConverter), None),
+        None => (Arc::new(NodeConverter), Some(crate::step_cache::default_cache_dir())),
     }
 }
 
@@ -99,7 +100,14 @@ impl StepConverter for NodeConverter {
 
     fn convert(&self, step: &Path, out: &Path) -> Result<()> {
         let helper = Self::helper()?;
-        let output = match Command::new("node").arg(&helper).arg(step).arg("--out").arg(out).output() {
+        let output = match Command::new("node")
+            .arg(&helper)
+            .arg(step)
+            .arg("--out")
+            .arg(out)
+            .arg("--brep-summary")
+            .output()
+        {
             Ok(output) => output,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
                 "reading STEP needs Node.js: `node` is not on PATH; install Node.js and run `npm install` in the \
@@ -128,8 +136,7 @@ fn scratch(dir: &Path, stem: &str) -> PathBuf {
 /// Where the cache under `dir` keeps the conversion of STEP bytes whose digest is `digest`.
 fn conversion_path(converter: &dyn StepConverter, dir: &Path, digest: &str) -> Result<PathBuf> {
     let version = converter.version()?;
-    let key = format!("{:x}", Sha256::digest(format!("{digest}|{version}").as_bytes()));
-    Ok(dir.join("step").join(format!("{}.mesh", &key[..32])))
+    Ok(crate::step_cache::StepDiskCache::new(dir).entry_path(digest, &version))
 }
 
 /// The kept conversion of STEP bytes whose SHA-256 is `digest`, when the cache holds one: a flat

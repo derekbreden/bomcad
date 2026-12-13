@@ -344,3 +344,207 @@ impl WorkOrder {
         }
     }
 }
+
+/// Optional explicit replacement material line requested when scrapping and remaking part(s)
+/// (e.g., `+2.375"` of 6061-T6 bar stock cut length for a scrapped CNC part).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplacementMaterialInput {
+    pub part_id: PartId,
+    pub qty: Qty,
+    /// Optional standard unit cost override (defaults to existing reservation unit_standard_cost).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub unit_standard_cost: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_location: Option<StorageLocation>,
+}
+
+/// Emitted replacement material requirement added to a [`WorkOrder`]'s reservations when a part is
+/// scrapped and scheduled for remake so the job still delivers full `planned_qty` good parts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplacementMaterialRequirement {
+    pub part_id: PartId,
+    pub additional_qty: Qty,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub unit_standard_cost: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub estimated_cost: Decimal,
+    pub storage_location: StorageLocation,
+}
+
+/// Input payload for [`crate::OpsEngine::record_scrap_and_remake`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrapAndRemakeInput {
+    /// Routing operation sequence where the scrap occurred (accrued WIP through this op is written off).
+    pub seq: u32,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub scrap_qty: Decimal,
+    pub reason: String,
+    pub scrap_date: NaiveDate,
+    /// Explicit replacement material requirements (e.g. `+2.375 in` bar stock). If empty,
+    /// proportional per-unit requirements are auto-derived from the work order's reservations.
+    #[serde(default)]
+    pub replacement_materials: Vec<ReplacementMaterialInput>,
+    /// Optional explicit accrued WIP unit cost through `seq` (if `None`, calculated automatically
+    /// from issued material + confirmations with `c.seq <= seq`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub accrued_unit_wip_cost_override: Option<Decimal>,
+}
+
+/// Persisted record of a `wo.scrapped_with_remake` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrapRemakeRecord {
+    pub work_order_id: WorkOrderId,
+    pub seq: u32,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub scrap_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty_remake_added: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub cumulative_qty_remake: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub material_wip_written_off: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub conversion_wip_written_off: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub accrued_wip_written_off: Decimal,
+    pub reason: String,
+    pub date: NaiveDate,
+    pub replacement_requirements: Vec<ReplacementMaterialRequirement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_entry_id: Option<String>,
+}
+
+/// Summary of remake status on a work order ensuring customer `planned_qty` good parts are delivered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkOrderRemakeSummary {
+    pub work_order_id: WorkOrderId,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub target_good_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty_remake: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub gross_qty_to_start: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub completed_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub scrapped_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub remaining_good_qty_to_deliver: Decimal,
+    pub replacement_requirements: Vec<ReplacementMaterialRequirement>,
+}
+
+/// Input to credit a usable material remnant / drop returned from WIP back to stock
+/// (`DR 1300 Raw / 1330 Q-Stock`, `CR 1310 WIP`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemnantReturnInput {
+    pub part_id: PartId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remnant_lot_id: Option<String>,
+    pub returned_qty: Qty,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub unit_cost: Option<Decimal>,
+    pub return_date: NaiveDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Persisted record of a `wo.remnant_returned` material drop credit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemnantReturnRecord {
+    pub work_order_id: WorkOrderId,
+    pub part_id: PartId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remnant_lot_id: Option<String>,
+    pub returned_qty: Qty,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub unit_cost: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub credit_value: Decimal,
+    pub return_date: NaiveDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_entry_id: Option<String>,
+}
+
+/// Input for sending WIP parts out to an outside-processing subcontractor (`DR 1315 / CR 1310`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutsideProcessSendInput {
+    pub work_order_id: WorkOrderId,
+    pub seq: u32,
+    pub vendor_id: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    /// WIP value physically transferred to subcontractor custody (`1315 INVENTORY_AT_SUBCONTRACTOR`).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub transferred_wip_value: Decimal,
+    pub sent_date: NaiveDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub po_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_spec: Option<String>,
+}
+
+/// Input for receiving processed parts back from an outside-processing subcontractor
+/// (`DR 1310 / CR 1315` for returned WIP + `DR 5020 SUBCONTRACT_COGS / CR 2110 GR_IR_CLEARING`
+/// for the actual outside processing fee).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutsideProcessReceiptInput {
+    pub work_order_id: WorkOrderId,
+    pub seq: u32,
+    pub vendor_id: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty_received: Decimal,
+    /// Actual outside-processing invoice/service cost (`5020 SUBCONTRACT_COGS`).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub outside_service_cost: Decimal,
+    /// WIP custody value returned from `1315 INVENTORY_AT_SUBCONTRACTOR` back to `1310 INVENTORY_WIP`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub release_wip_at_subcontractor: Option<Decimal>,
+    pub received_date: NaiveDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_invoice_ref: Option<String>,
+}
+
+/// Persisted outside-processing send/receive record for job costing & traceability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutsideProcessRecord {
+    pub work_order_id: WorkOrderId,
+    pub seq: u32,
+    pub vendor_id: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub wip_transferred_to_subcontractor: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub wip_returned_from_subcontractor: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub outside_service_cost: Decimal,
+    pub date: NaiveDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub po_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_invoice_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_entry_id: Option<String>,
+}

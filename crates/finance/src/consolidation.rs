@@ -116,6 +116,133 @@ pub struct ConsolidatedBalanceSheet {
     pub is_balanced: bool,
 }
 
+/// Multi-LLC combined Balance Sheet (e.g. `Voss Farm` + `Voss Land`) summing entity assets,
+/// liabilities, and equity in `reporting_currency` with automatic matched inter-entity AR/AP
+/// elimination and an exact `total_assets == total_liabilities + total_equity` invariant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CombinedBalanceSheet {
+    pub as_of: NaiveDate,
+    pub reporting_currency: Currency,
+    pub entities: Vec<BalanceSheet>,
+    pub assets: BTreeMap<AccountCode, Decimal>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_assets: Decimal,
+    pub liabilities: BTreeMap<AccountCode, Decimal>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_liabilities: Decimal,
+    pub equity_accounts: BTreeMap<AccountCode, Decimal>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub current_period_net_income: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_equity: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub intercompany_arap_eliminated: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub balance_difference: Decimal,
+    pub is_balanced: bool,
+}
+
+/// Combines pre-computed entity [`BalanceSheet`] snapshots (including from separate per-LLC
+/// vaults such as `Voss Farm` + `Voss Land`) into one balanced [`CombinedBalanceSheet`],
+/// translating via `fx` when needed and eliminating matched `1250`/`2300` intercompany balances.
+pub fn combine_balance_sheets(
+    sheets: &[BalanceSheet],
+    as_of: NaiveDate,
+    reporting_currency: Currency,
+    fx: &FxTable,
+) -> ErpResult<CombinedBalanceSheet> {
+    if sheets.is_empty() {
+        return Err(ErpError::Validation(
+            "combine_balance_sheets requires at least one entity balance sheet".into(),
+        ));
+    }
+
+    let mut assets: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+    let mut liabilities: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+    let mut equity_accounts: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+    let mut current_period_net_income = Decimal::ZERO;
+
+    for bs in sheets {
+        let rate = fx.rate(bs.functional_currency, reporting_currency, as_of)?;
+        let mut ent_assets = Decimal::ZERO;
+        let mut ent_liabs = Decimal::ZERO;
+        let mut ent_eq = Decimal::ZERO;
+
+        for (code, val) in &bs.assets {
+            let t = translate_amount(*val, rate, reporting_currency);
+            *assets.entry(code.clone()).or_insert(Decimal::ZERO) += t;
+            ent_assets += t;
+        }
+        for (code, val) in &bs.liabilities {
+            let t = translate_amount(*val, rate, reporting_currency);
+            *liabilities.entry(code.clone()).or_insert(Decimal::ZERO) += t;
+            ent_liabs += t;
+        }
+        for (code, val) in &bs.equity_accounts {
+            let t = translate_amount(*val, rate, reporting_currency);
+            *equity_accounts.entry(code.clone()).or_insert(Decimal::ZERO) += t;
+            ent_eq += t;
+        }
+        let ent_ni = translate_amount(bs.current_period_net_income, rate, reporting_currency);
+        current_period_net_income += ent_ni;
+
+        // Absorb any sub-cent FX translation rounding residual into CTA (3200) so the combined
+        // balance sheet satisfies Assets == Liabilities + Equity to exact 0.00.
+        let cta_delta = ent_assets - (ent_liabs + ent_eq + ent_ni);
+        if !cta_delta.is_zero() {
+            *equity_accounts
+                .entry(AccountCode::from(accounts::CTA_FX_TRANSLATION))
+                .or_insert(Decimal::ZERO) += cta_delta;
+        }
+    }
+
+    // Eliminate matched intra-group Intercompany Receivable (1250) vs Intercompany Payable (2300).
+    let ic_rec_code = AccountCode::from(accounts::INTERCOMPANY_RECEIVABLE);
+    let ic_pay_code = AccountCode::from(accounts::INTERCOMPANY_PAYABLE);
+    let ic_rec = assets.get(&ic_rec_code).copied().unwrap_or(Decimal::ZERO);
+    let ic_pay = liabilities.get(&ic_pay_code).copied().unwrap_or(Decimal::ZERO);
+    let intercompany_arap_eliminated = if ic_rec > Decimal::ZERO && ic_pay > Decimal::ZERO {
+        let elim = ic_rec.min(ic_pay);
+        *assets.entry(ic_rec_code).or_insert(Decimal::ZERO) -= elim;
+        *liabilities.entry(ic_pay_code).or_insert(Decimal::ZERO) -= elim;
+        elim
+    } else {
+        Decimal::ZERO
+    };
+
+    assets.retain(|_, v| !v.is_zero());
+    liabilities.retain(|_, v| !v.is_zero());
+    equity_accounts.retain(|_, v| !v.is_zero());
+
+    let total_assets: Decimal = assets.values().copied().sum();
+    let total_liabilities: Decimal = liabilities.values().copied().sum();
+    let posted_equity: Decimal = equity_accounts.values().copied().sum();
+    let total_equity = posted_equity + current_period_net_income;
+    let balance_difference = total_assets - (total_liabilities + total_equity);
+
+    if !balance_difference.is_zero() {
+        return Err(ErpError::Validation(format!(
+            "combined balance sheet out of balance by {balance_difference} {reporting_currency}"
+        )));
+    }
+
+    Ok(CombinedBalanceSheet {
+        as_of,
+        reporting_currency,
+        entities: sheets.to_vec(),
+        assets,
+        total_assets,
+        liabilities,
+        total_liabilities,
+        equity_accounts,
+        current_period_net_income,
+        total_equity,
+        intercompany_arap_eliminated,
+        balance_difference,
+        is_balanced: true,
+    })
+}
+
 /// Full multi-entity group consolidation package.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsolidationReport {
@@ -3953,5 +4080,27 @@ impl FinanceEngine {
                 is_balanced: true,
             },
         })
+    }
+
+    /// Generates a combined multi-entity Balance Sheet (e.g. `Voss Farm` + `Voss Land`) as of
+    /// `as_of` in `reporting_currency`, automatically eliminating matched `1250`/`2300` balances.
+    pub fn combine_entities_balance_sheet(
+        &self,
+        store: &dyn EventStore,
+        companies: &[CompanyCode],
+        as_of: NaiveDate,
+        reporting_currency: Currency,
+        fx: &FxTable,
+    ) -> ErpResult<CombinedBalanceSheet> {
+        if companies.is_empty() {
+            return Err(ErpError::Validation(
+                "combine_entities_balance_sheet requires at least one company".into(),
+            ));
+        }
+        let mut sheets = Vec::with_capacity(companies.len());
+        for co in companies {
+            sheets.push(self.balance_sheet(store, co, as_of)?);
+        }
+        combine_balance_sheets(&sheets, as_of, reporting_currency, fx)
     }
 }
