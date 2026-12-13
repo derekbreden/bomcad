@@ -7,6 +7,8 @@ node_modules/
 /tmp/
 /.local/
 .bomcad-cache/
+**/.bomcad/books-vaults/
+**/.bomcad/books-exports/
 app/build/
 app/DerivedData/
 app/*.xcodeproj/
