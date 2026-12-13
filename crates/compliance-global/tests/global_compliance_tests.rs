@@ -2773,9 +2773,18 @@ fn rt2_br_nfe_full_vnf_formula_indtot_zero_and_all_9_chave_checks() {
     // 1. Full SEFAZ NF-e 4.00 vNF formula:
     //    vNF = vProd - vDesc - vICMSDeson + vST + vFCPST + vFrete + vSeg + vOutro + vII + vIPI + vIPIDevol
     //    Baseline vProd=1000.00, vIPI=50.00 -> vNF=1050.00.
-    //    With vICMSDeson=25.00, vFCPST=10.00, vIPIDevol=5.00 -> expected vNF = 1050 - 25 + 10 + 5 = 1040.00.
+    //    With item-level + ICMSTot vICMSDeson=25.00, vFCPST=10.00, vIPIDevol=5.00 -> expected vNF = 1050 - 25 + 10 + 5 = 1040.00.
+    let orig_icms00 = "<ICMS><ICMS00><orig>0</orig><CST>00</CST><modBC>3</modBC><vBC>1000.00</vBC><pICMS>12.00</pICMS><vICMS>120.00</vICMS></ICMS00></ICMS>";
+    let icms90_with_fcpst_and_deson = "<ICMS><ICMS90><orig>0</orig><CST>90</CST><modBC>3</modBC><vBC>1000.00</vBC><pICMS>12.00</pICMS><vICMS>120.00</vICMS><modBCST>4</modBCST><vBCST>1000.00</vBCST><pICMSST>18.00</pICMSST><vICMSST>0.00</vICMSST><vBCFCPST>1000.00</vBCFCPST><pFCPST>1.00</pFCPST><vFCPST>10.00</vFCPST><vICMSDeson>25.00</vICMSDeson><motDesICMS>9</motDesICMS></ICMS90></ICMS>";
     let valid_vnf_inf = base_inf
+        .replacen(orig_icms00, icms90_with_fcpst_and_deson, 1)
+        .replacen(
+            "</imposto></det>",
+            "</imposto><impostoDevol><pDevol>10.00</pDevol><IPI><vIPIDevol>5.00</vIPIDevol></IPI></impostoDevol></det>",
+            1,
+        )
         .replacen("<vICMSDeson>0.00</vICMSDeson>", "<vICMSDeson>25.00</vICMSDeson>", 1)
+        .replacen("<vBCST>0.00</vBCST>", "<vBCST>1000.00</vBCST>", 1)
         .replacen("<vFCPST>0.00</vFCPST>", "<vFCPST>10.00</vFCPST>", 1)
         .replacen("<vIPIDevol>0.00</vIPIDevol>", "<vIPIDevol>5.00</vIPIDevol>", 1)
         .replacen("<vNF>1050.00</vNF>", "<vNF>1040.00</vNF>", 1)
@@ -2788,7 +2797,9 @@ fn rt2_br_nfe_full_vnf_formula_indtot_zero_and_all_9_chave_checks() {
     );
 
     // Leaving vNF at 1050.00 when vICMSDeson=25.00 MUST FAIL [NFe-Math] ICMSTot/vNF!
+    let icms90_deson_only = "<ICMS><ICMS90><orig>0</orig><CST>90</CST><modBC>3</modBC><vBC>1000.00</vBC><pICMS>12.00</pICMS><vICMS>120.00</vICMS><vICMSDeson>25.00</vICMSDeson><motDesICMS>9</motDesICMS></ICMS90></ICMS>";
     let bad_vnf_inf = base_inf
+        .replacen(orig_icms00, icms90_deson_only, 1)
         .replacen("<vICMSDeson>0.00</vICMSDeson>", "<vICMSDeson>25.00</vICMSDeson>", 1);
     let rep_vnf_bad = validate_mutated(&bad_vnf_inf);
     assert!(
@@ -2890,4 +2901,181 @@ fn rt2_br_nfe_full_vnf_formula_indtot_zero_and_all_9_chave_checks() {
             rep.errors
         );
     }
+}
+
+#[test]
+fn rt2_p1_02_br_nfe_reconciles_all_9_det_adjustment_fields_against_icmstot() {
+    let a1 = RsaX509Credentials::generate_rsa2048("BR-RT2-P1-02", "BOMCAD", "BR", None)
+        .expect("generate self-signed A1");
+    let pack = BrNfePack::new().with_a1_cert(a1.clone());
+    let sefaz = MockSefazTransport::new();
+
+    let mut inv = make_br_invoice("BR-RT2-P1-02", "8902", br_rj_buyer(), None);
+    inv.lines = vec![TaxInvoiceLine {
+        line_no: 1,
+        part_id: PartId::new("BR-ADJ-VALVE"),
+        description: "Valvula Proporcional Industrial".into(),
+        quantity: Decimal::from(1),
+        unit: Unit::Ea,
+        unit_price: Decimal::new(1000000, 2), // R$ 10,000.00 -> vIPI=500.00 -> vNF=10500.00
+        line_total: Decimal::ZERO,
+        commodity_code: Some("84818090".into()),
+        tax_category: String::new(),
+        tax_rate: Decimal::ZERO,
+        tax_amount: Decimal::ZERO,
+        withholding_rate: Decimal::ZERO,
+        withholding_amount: Decimal::ZERO,
+    }];
+
+    let art = pack.generate_einvoice(&inv).expect("generate baseline BR NF-e");
+    let base_xml = String::from_utf8(art.content.clone()).unwrap();
+    assert!(pack.validate_artifact(&art).unwrap().valid);
+
+    let inf_start = base_xml.find("<infNFe").unwrap();
+    let inf_end = base_xml.find("</infNFe>").unwrap() + "</infNFe>".len();
+    let base_inf = &base_xml[inf_start..inf_end];
+
+    let resign_art = |mut_inf: &str| {
+        let signed = resign_nfe_inf(&base_xml, mut_inf, &a1);
+        ComplianceArtifact {
+            content: signed.into_bytes(),
+            ..art.clone()
+        }
+    };
+
+    // 1. Fabricating ANY of the 9 ICMSTot adjustment fields (even while keeping vNF & vPag
+    //    internally balanced!) MUST be rejected by BOTH validate_artifact and MockSefazTransport!
+    let fabricated_cases: &[(&str, &str, &str)] = &[
+        ("vDesc", "9999.00", "501.00"),          // 10500 - 9999 = 501.00
+        ("vICMSDeson", "10000.00", "500.00"),    // 10500 - 10000 = 500.00
+        ("vFrete", "250.00", "10750.00"),        // 10500 + 250 = 10750.00
+        ("vSeg", "100.00", "10600.00"),          // 10500 + 100 = 10600.00
+        ("vOutro", "75.00", "10575.00"),         // 10500 + 75 = 10575.00
+        ("vST", "300.00", "10800.00"),           // 10500 + 300 = 10800.00
+        ("vFCPST", "50.00", "10550.00"),         // 10500 + 50 = 10550.00
+        ("vII", "400.00", "10900.00"),           // 10500 + 400 = 10900.00
+        ("vIPIDevol", "80.00", "10580.00"),      // 10500 + 80 = 10580.00
+    ];
+
+    for &(tag, fake_val, new_vnf) in fabricated_cases {
+        let mut_inf = base_inf
+            .replacen(
+                &format!("<{tag}>0.00</{tag}>"),
+                &format!("<{tag}>{fake_val}</{tag}>"),
+                1,
+            )
+            .replacen("<vNF>10500.00</vNF>", &format!("<vNF>{new_vnf}</vNF>"), 1)
+            .replacen("<vPag>10500.00</vPag>", &format!("<vPag>{new_vnf}</vPag>"), 1);
+        let mutated_art = resign_art(&mut_inf);
+
+        let rep = pack.validate_artifact(&mutated_art).unwrap();
+        assert!(
+            !rep.valid,
+            "fabricated header ICMSTot/{tag}={fake_val} without matching <det> MUST be rejected"
+        );
+        assert!(
+            rep.errors
+                .iter()
+                .any(|e| e.contains("[NFe-Math]") && e.contains(&format!("ICMSTot/{tag}"))),
+            "expected [NFe-Math] ICMSTot/{tag} mismatch error, got {:?}",
+            rep.errors
+        );
+        assert!(
+            sefaz.submit(mutated_art).is_err(),
+            "MockSefazTransport::submit MUST reject fabricated ICMSTot/{tag}={fake_val}"
+        );
+    }
+
+    // 2. Phantom discount on an `indTot="0"` item MUST NOT be accepted in ICMSTot/vDesc!
+    let det2_indtot0_disc = "\
+<det nItem=\"2\">\
+<prod>\
+<cProd>BONUS-INDTOT0</cProd>\
+<cEAN>SEM GTIN</cEAN>\
+<xProd>Amostra Nao Totalizada</xProd>\
+<NCM>84818090</NCM>\
+<CFOP>6101</CFOP>\
+<uCom>UN</uCom>\
+<qCom>1.0000</qCom>\
+<vUnCom>500.0000</vUnCom>\
+<vProd>500.00</vProd>\
+<cEANTrib>SEM GTIN</cEANTrib>\
+<uTrib>UN</uTrib>\
+<qTrib>1.0000</qTrib>\
+<vUnTrib>500.0000</vUnTrib>\
+<vDesc>500.00</vDesc>\
+<indTot>0</indTot>\
+</prod>\
+<imposto>\
+<vTotTrib>0.00</vTotTrib>\
+<ICMS><ICMS40><orig>0</orig><CST>41</CST></ICMS40></ICMS>\
+<IPI><cEnq>999</cEnq><IPINT><CST>53</CST></IPINT></IPI>\
+<PIS><PISNT><CST>08</CST></PISNT></PIS>\
+<COFINS><COFINSNT><CST>08</CST></COFINSNT></COFINS>\
+</imposto>\
+</det>";
+    let phantom_disc_inf = base_inf
+        .replacen("<total>", &format!("{det2_indtot0_disc}<total>"), 1)
+        .replacen("<vDesc>0.00</vDesc>", "<vDesc>500.00</vDesc>", 1)
+        .replacen("<vNF>10500.00</vNF>", "<vNF>10000.00</vNF>", 1)
+        .replacen("<vPag>10500.00</vPag>", "<vPag>10000.00</vPag>", 1);
+    let rep_phantom = pack.validate_artifact(&resign_art(&phantom_disc_inf)).unwrap();
+    assert!(
+        !rep_phantom.valid,
+        "vDesc on indTot=0 item MUST NOT reconcile with ICMSTot/vDesc"
+    );
+    assert!(
+        rep_phantom.errors.iter().any(|e| e.contains("ICMSTot/vDesc")),
+        "expected ICMSTot/vDesc error for indTot=0 discount, got {:?}",
+        rep_phantom.errors
+    );
+
+    // 3. Legitimate NF-e with ALL 9 adjustment fields genuinely populated at <det> level and
+    //    matching ICMSTot + vNF + vPag MUST pass offline XSD, validate_artifact, and SEFAZ submit!
+    //    vProd=10000.00, vIPI=500.00, vFrete=40.00, vSeg=15.00, vDesc=30.00, vOutro=12.00,
+    //    vICMSDeson=25.00, vICMSST=60.00, vFCPST=10.00, vII=80.00, vIPIDevol=5.00
+    //    vNF = 10000 - 30 - 25 + 60 + 10 + 40 + 15 + 12 + 80 + 500 + 5 = 10667.00
+    let orig_icms00 = "<ICMS><ICMS00><orig>0</orig><CST>00</CST><modBC>3</modBC><vBC>10000.00</vBC><pICMS>12.00</pICMS><vICMS>1200.00</vICMS></ICMS00></ICMS>";
+    let icms90_full = "<ICMS><ICMS90><orig>0</orig><CST>90</CST><modBC>3</modBC><vBC>10000.00</vBC><pICMS>12.00</pICMS><vICMS>1200.00</vICMS><modBCST>4</modBCST><vBCST>10000.00</vBCST><pICMSST>18.00</pICMSST><vICMSST>60.00</vICMSST><vBCFCPST>10000.00</vBCFCPST><pFCPST>0.10</pFCPST><vFCPST>10.00</vFCPST><vICMSDeson>25.00</vICMSDeson><motDesICMS>9</motDesICMS></ICMS90></ICMS>";
+    let valid_all9_inf = base_inf
+        .replacen(
+            "<indTot>1</indTot>",
+            "<vFrete>40.00</vFrete><vSeg>15.00</vSeg><vDesc>30.00</vDesc><vOutro>12.00</vOutro><indTot>1</indTot>",
+            1,
+        )
+        .replacen(orig_icms00, icms90_full, 1)
+        .replacen(
+            "</IPI>",
+            "</IPI><II><vBC>1000.00</vBC><vDespAdu>0.00</vDespAdu><vII>80.00</vII><vIOF>0.00</vIOF></II>",
+            1,
+        )
+        .replacen(
+            "</imposto></det>",
+            "</imposto><impostoDevol><pDevol>1.00</pDevol><IPI><vIPIDevol>5.00</vIPIDevol></IPI></impostoDevol></det>",
+            1,
+        )
+        .replacen("<vICMSDeson>0.00</vICMSDeson>", "<vICMSDeson>25.00</vICMSDeson>", 1)
+        .replacen("<vBCST>0.00</vBCST>", "<vBCST>10000.00</vBCST>", 1)
+        .replacen("<vST>0.00</vST>", "<vST>60.00</vST>", 1)
+        .replacen("<vFCPST>0.00</vFCPST>", "<vFCPST>10.00</vFCPST>", 1)
+        .replacen("<vFrete>0.00</vFrete>", "<vFrete>40.00</vFrete>", 1)
+        .replacen("<vSeg>0.00</vSeg>", "<vSeg>15.00</vSeg>", 1)
+        .replacen("<vDesc>0.00</vDesc>", "<vDesc>30.00</vDesc>", 1)
+        .replacen("<vII>0.00</vII>", "<vII>80.00</vII>", 1)
+        .replacen("<vIPIDevol>0.00</vIPIDevol>", "<vIPIDevol>5.00</vIPIDevol>", 1)
+        .replacen("<vOutro>0.00</vOutro>", "<vOutro>12.00</vOutro>", 1)
+        .replacen("<vNF>10500.00</vNF>", "<vNF>10667.00</vNF>", 1)
+        .replacen("<vPag>10500.00</vPag>", "<vPag>10667.00</vPag>", 1);
+
+    let valid_all9_art = resign_art(&valid_all9_inf);
+    let rep_all9 = pack.validate_artifact(&valid_all9_art).unwrap();
+    assert!(
+        rep_all9.valid,
+        "NF-e with all 9 <det> adjustment fields matching ICMSTot MUST pass: {:?}",
+        rep_all9.errors
+    );
+    let authorized = sefaz
+        .submit(valid_all9_art)
+        .expect("MockSefazTransport::submit must authorize balanced 9-adjustment NF-e");
+    assert!(pack.validate_artifact(&authorized).unwrap().valid);
 }

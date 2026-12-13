@@ -4687,3 +4687,512 @@ fn rt1_p7_p1_02_unchecked_decimal_overflow_returns_validation_error_never_panics
         assert!(matches!(res.unwrap(), Err(ErpError::Validation(_))));
     }
 }
+
+#[test]
+fn rt1_p0_04_intercompany_sto_receive_converts_sender_base_unit_m_to_mm_and_kg_to_g() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::from("US01");
+    let de01 = CompanyCode::from("DE01");
+
+    let mut policy = LedgerPolicy::new(Currency::USD)
+        .with_company_currency("US01", Currency::USD)
+        .with_company_currency("DE01", Currency::EUR);
+    policy
+        .fx_table
+        .add_rate(Currency::USD, Currency::EUR, dec(90, 2), d(2026, 1, 1), "ECB")
+        .unwrap();
+    policy
+        .fx_table
+        .add_rate(Currency::EUR, Currency::USD, dec(110, 2), d(2026, 1, 1), "ECB")
+        .unwrap();
+
+    // Direction 1: US01 stocks CABLE-01 in meters (m); DE01 stocks CABLE-01 in millimeters (mm).
+    policy.register_company_part(
+        "US01",
+        PartValuationConfig::new(
+            "CABLE-01",
+            Unit::M,
+            ValuationMethod::Fifo,
+            InventoryClass::Raw,
+            Currency::USD,
+        ),
+    );
+    policy.register_company_part(
+        "DE01",
+        PartValuationConfig::new(
+            "CABLE-01",
+            Unit::Mm,
+            ValuationMethod::Fifo,
+            InventoryClass::Raw,
+            Currency::EUR,
+        ),
+    );
+
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "CABLE-01",
+            Qty::new(dec(5, 0), Unit::M),
+            dec(1000, 2),
+            d(2026, 1, 5),
+            "PO-CABLE-1",
+        ),
+    )
+    .unwrap();
+
+    let mut ship1 = MovementRequest::sto_ship(
+        "US01",
+        "US-01",
+        "RAW",
+        "US-01",
+        "RAW",
+        "CABLE-01",
+        Qty::new(dec(2, 0), Unit::M),
+        d(2026, 1, 6),
+        "STO-M-MM-1",
+    );
+    ship1.partner_company = Some(de01.clone());
+    LedgerService::post_movement(&store, &admin, &policy, ship1).unwrap();
+
+    let mut recv1 = MovementRequest::sto_receive(
+        "DE01",
+        "DE-01",
+        "RAW",
+        "CABLE-01",
+        Qty::new(dec(2000, 0), Unit::Mm),
+        d(2026, 1, 7),
+        "STO-M-MM-1",
+    );
+    recv1.source_plant = Some(PlantId::from("US-01"));
+    recv1.source_storage_location = Some(StorageLocation::from("RAW"));
+    recv1.partner_company = Some(us01.clone());
+    LedgerService::post_movement(&store, &admin, &policy, recv1).unwrap();
+
+    let us_after_1 = StockLedger::project(&store, &us01).unwrap();
+    let de_after_1 = StockLedger::project(&store, &de01).unwrap();
+    assert_fully_reconciled(&us_after_1);
+    assert_fully_reconciled(&de_after_1);
+    assert_eq!(us_after_1.part_summary(&PartId::from("CABLE-01")).in_transit, Decimal::ZERO);
+    assert_eq!(us_after_1.part_summary(&PartId::from("CABLE-01")).unrestricted, dec(3, 0));
+    assert_eq!(de_after_1.part_summary(&PartId::from("CABLE-01")).unrestricted, dec(2000, 0));
+    assert_eq!(us_after_1.gl_balance(accounts::INTERCOMPANY_IN_TRANSIT), Decimal::ZERO);
+
+    // Direction 2 (reverse): DE01 stocks RESIN-01 in grams (g); US01 stocks RESIN-01 in kilograms (kg).
+    policy.register_company_part(
+        "DE01",
+        PartValuationConfig::new(
+            "RESIN-01",
+            Unit::G,
+            ValuationMethod::Fifo,
+            InventoryClass::Raw,
+            Currency::EUR,
+        ),
+    );
+    policy.register_company_part(
+        "US01",
+        PartValuationConfig::new(
+            "RESIN-01",
+            Unit::Kg,
+            ValuationMethod::Fifo,
+            InventoryClass::Raw,
+            Currency::USD,
+        ),
+    );
+
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "DE01",
+            "DE-01",
+            "RAW",
+            "RESIN-01",
+            Qty::new(dec(5000, 0), Unit::G),
+            dec(2, 2), // €0.02/g = €100.00
+            d(2026, 1, 8),
+            "PO-RESIN-1",
+        ),
+    )
+    .unwrap();
+
+    let mut ship2 = MovementRequest::sto_ship(
+        "DE01",
+        "DE-01",
+        "RAW",
+        "DE-01",
+        "RAW",
+        "RESIN-01",
+        Qty::new(dec(2000, 0), Unit::G),
+        d(2026, 1, 9),
+        "STO-G-KG-1",
+    );
+    ship2.partner_company = Some(us01.clone());
+    LedgerService::post_movement(&store, &admin, &policy, ship2).unwrap();
+
+    let mut recv2 = MovementRequest::sto_receive(
+        "US01",
+        "US-01",
+        "RAW",
+        "RESIN-01",
+        Qty::new(dec(2, 0), Unit::Kg),
+        d(2026, 1, 10),
+        "STO-G-KG-1",
+    );
+    recv2.source_plant = Some(PlantId::from("DE-01"));
+    recv2.source_storage_location = Some(StorageLocation::from("RAW"));
+    recv2.partner_company = Some(de01.clone());
+    LedgerService::post_movement(&store, &admin, &policy, recv2).unwrap();
+
+    let us_after_2 = StockLedger::project(&store, &us01).unwrap();
+    let de_after_2 = StockLedger::project(&store, &de01).unwrap();
+    assert_fully_reconciled(&us_after_2);
+    assert_fully_reconciled(&de_after_2);
+    assert_eq!(de_after_2.part_summary(&PartId::from("RESIN-01")).in_transit, Decimal::ZERO);
+    assert_eq!(de_after_2.part_summary(&PartId::from("RESIN-01")).unrestricted, dec(3000, 0));
+    assert_eq!(us_after_2.part_summary(&PartId::from("RESIN-01")).unrestricted, dec(2, 0));
+    assert_eq!(de_after_2.gl_balance(accounts::INTERCOMPANY_IN_TRANSIT), Decimal::ZERO);
+}
+
+#[test]
+fn rt1_p1_04_mr21_rejects_inventory_control_accounts_as_variance_account() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("admin");
+    let mut policy = LedgerPolicy::new(Currency::USD);
+    policy.register_part(PartValuationConfig::new(
+        "MR21-CTRL",
+        Unit::Ea,
+        ValuationMethod::StandardCost {
+            standard_unit_cost: dec(1000, 2),
+        },
+        InventoryClass::Raw,
+        Currency::USD,
+    ));
+
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "MR21-CTRL",
+            Qty::each(10),
+            dec(1000, 2),
+            d(2026, 1, 5),
+            "PO-MR21-CTRL",
+        ),
+    )
+    .unwrap();
+
+    for ctrl_acct in [
+        accounts::INVENTORY_RAW,
+        accounts::INVENTORY_WIP,
+        accounts::INVENTORY_FG,
+        accounts::INVENTORY_Q_STOCK,
+        accounts::INVENTORY_QUARANTINE,
+        accounts::INTERCOMPANY_IN_TRANSIT,
+    ] {
+        let err = LedgerService::revalue_standard_cost(
+            &store,
+            &admin,
+            &policy,
+            StandardCostRevaluationCommand {
+                company: CompanyCode::from("US01"),
+                part_id: PartId::from("MR21-CTRL"),
+                posting_date: d(2026, 1, 10),
+                new_standard_cost: dec(1200, 2),
+                reference: format!("MR21-BAD-{ctrl_acct}"),
+                variance_account: Some(AccountCode::from(ctrl_acct)),
+                cost_center: None,
+                wbs_id: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ErpError::Validation(_)),
+            "MR21 must reject inventory control account '{ctrl_acct}' as variance_account, got {err:?}"
+        );
+    }
+
+    let ledger = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    assert_fully_reconciled(&ledger);
+    assert_eq!(ledger.total_stock_value(), dec(10000, 2));
+}
+
+#[test]
+fn rt1_p1_05_part_config_for_never_copies_standard_cost_across_currencies() {
+    let part = PartId::from("STD-XCCY");
+    let us01 = CompanyCode::from("US01");
+    let jp01 = CompanyCode::from("JP01");
+    let mx01 = CompanyCode::from("MX01");
+
+    let mut policy = LedgerPolicy::new(Currency::USD)
+        .with_company_currency("US01", Currency::USD)
+        .with_company_currency("JP01", Currency::JPY)
+        .with_company_currency("MX01", Currency::MXN)
+        .with_part(PartValuationConfig::new(
+            part.clone(),
+            Unit::Ea,
+            ValuationMethod::StandardCost {
+                standard_unit_cost: dec(10000, 2), // $100.00 USD
+            },
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+    policy
+        .fx_table
+        .add_rate(Currency::USD, Currency::MXN, dec(1850, 2), d(2026, 1, 1), "BANXICO")
+        .unwrap();
+
+    // Same currency (US01 USD) preserves exact $100.00 StandardCost
+    let us_cfg = policy.part_config_for(&us01, &part);
+    assert_eq!(
+        us_cfg.valuation_method,
+        ValuationMethod::StandardCost {
+            standard_unit_cost: dec(10000, 2),
+        }
+    );
+
+    // Different currency with FX rate (MX01 MXN) converts via FX ($100 * 18.50 = 1850 MXN)
+    let mx_cfg = policy.part_config_for(&mx01, &part);
+    assert_eq!(mx_cfg.currency, Currency::MXN);
+    assert_eq!(
+        mx_cfg.valuation_method,
+        ValuationMethod::StandardCost {
+            standard_unit_cost: dec(1850, 0),
+        }
+    );
+
+    // Different currency WITHOUT FX rate (JP01 JPY) falls back to Fifo (never copies 100 USD as 100 JPY!)
+    let jp_cfg = policy.part_config_for(&jp01, &part);
+    assert_eq!(jp_cfg.currency, Currency::JPY);
+    assert_eq!(jp_cfg.valuation_method, ValuationMethod::Fifo);
+}
+
+#[test]
+fn rt1_p1_06_per_layer_inventory_class_survives_old_raw_reversal_without_reclassifying_fg() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::from("US01");
+
+    let raw_policy = LedgerPolicy::new(Currency::USD)
+        .with_company_currency("US01", Currency::USD)
+        .with_part(PartValuationConfig::new(
+            "MIX-CLS",
+            Unit::Ea,
+            ValuationMethod::Fifo,
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+    let fg_policy = LedgerPolicy::new(Currency::USD)
+        .with_company_currency("US01", Currency::USD)
+        .with_part(PartValuationConfig::new(
+            "MIX-CLS",
+            Unit::Ea,
+            ValuationMethod::Fifo,
+            InventoryClass::FinishedGoods,
+            Currency::USD,
+        ));
+
+    // 1. Receive 10 Ea Raw ($100 in 1300), then fully issue 10 Ea to WO-MIX (drains stock to 0).
+    let raw_gr = LedgerService::post_movement(
+        &store,
+        &admin,
+        &raw_policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "MAIN",
+            "MIX-CLS",
+            Qty::each(10),
+            dec(1000, 2),
+            d(2026, 1, 5),
+            "PO-RAW-MIX",
+        ),
+    )
+    .unwrap();
+    let raw_issue = LedgerService::post_movement(
+        &store,
+        &admin,
+        &raw_policy,
+        MovementRequest::goods_issue_to_order(
+            "US01",
+            "US-01",
+            "MAIN",
+            "MIX-CLS",
+            Qty::each(10),
+            d(2026, 1, 6),
+            "WO-MIX",
+        ),
+    )
+    .unwrap();
+
+    // 2. Receive 5 Ea FinishedGoods ($150 in 1320) into the SAME StockKey.
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &fg_policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "MAIN",
+            "MIX-CLS",
+            Qty::each(5),
+            dec(3000, 2),
+            d(2026, 1, 7),
+            "PO-FG-MIX",
+        ),
+    )
+    .unwrap();
+
+    // 3. Reverse the old Raw issue -> restores 10 Ea Raw ($100 in 1300) alongside 5 Ea FG ($150 in 1320).
+    LedgerService::reverse_movement(
+        &store,
+        &admin,
+        raw_issue.stock_event_id,
+        "undo old raw issue",
+        d(2026, 1, 8),
+    )
+    .unwrap();
+
+    let mid = StockLedger::project(&store, &us01).unwrap();
+    let mid_rec = mid.reconcile();
+    assert!(
+        mid_rec.is_reconciled,
+        "mixed Raw (1300) + FG (1320) layers must reconcile per-account: {mid_rec:?}"
+    );
+    assert_eq!(mid_rec.gl_raw_1300, dec(10000, 2));
+    assert_eq!(mid_rec.gl_fg_1320, dec(15000, 2));
+
+    // 4. Now reverse the old Raw receipt -> removes Raw layer without reclassifying newer FG layer!
+    LedgerService::reverse_movement(
+        &store,
+        &admin,
+        raw_gr.stock_event_id,
+        "undo old raw receipt",
+        d(2026, 1, 9),
+    )
+    .unwrap();
+
+    let after = StockLedger::project(&store, &us01).unwrap();
+    let after_rec = after.reconcile();
+    assert!(
+        after_rec.is_reconciled,
+        "reversing old Raw movement must never reclassify newer FG layer: {after_rec:?}"
+    );
+    assert_eq!(after_rec.gl_raw_1300, Decimal::ZERO);
+    assert_eq!(after_rec.gl_fg_1320, dec(15000, 2));
+}
+
+#[test]
+fn rt1_p1_02_prepare_sto_rescue_batch_is_single_transaction_atomic() {
+    use bomcad_erp_core::EventStore;
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::from("US01");
+    let de01 = CompanyCode::from("DE01");
+
+    let mut policy = LedgerPolicy::new(Currency::USD)
+        .with_company_currency("US01", Currency::USD)
+        .with_company_currency("DE01", Currency::EUR);
+    policy
+        .fx_table
+        .add_rate(Currency::USD, Currency::EUR, dec(90, 2), d(2026, 1, 1), "ECB")
+        .unwrap();
+    policy
+        .fx_table
+        .add_rate(Currency::EUR, Currency::USD, dec(110, 2), d(2026, 1, 1), "ECB")
+        .unwrap();
+
+    // Seed two distinct lots in US01 so rescue spans 2 slices (4 movements total).
+    for (lot, qty) in [("LOT-A", 3), ("LOT-B", 4)] {
+        let mut gr = MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "FG",
+            "RESCUE-PART",
+            Qty::each(qty),
+            dec(5000, 2),
+            d(2026, 1, 5),
+            format!("PO-{lot}"),
+        );
+        gr.lot_id = Some(LotId::from(lot));
+        LedgerService::post_movement(&store, &admin, &policy, gr).unwrap();
+    }
+
+    let mut pairs = Vec::new();
+    for (lot, qty) in [("LOT-A", 3), ("LOT-B", 2)] {
+        let mut ship = MovementRequest::sto_ship(
+            "US01",
+            "US-01",
+            "FG",
+            "US-01",
+            "FG",
+            "RESCUE-PART",
+            Qty::each(qty),
+            d(2026, 1, 10),
+            "STO-ATOMIC-1",
+        );
+        ship.lot_id = Some(LotId::from(lot));
+        ship.partner_company = Some(de01.clone());
+
+        let mut recv = MovementRequest::sto_receive(
+            "DE01",
+            "DE-01",
+            "FG",
+            "RESCUE-PART",
+            Qty::each(qty),
+            d(2026, 1, 10),
+            "STO-ATOMIC-1",
+        );
+        recv.source_plant = Some(PlantId::from("US-01"));
+        recv.source_storage_location = Some(StorageLocation::from("FG"));
+        recv.lot_id = Some(LotId::from(lot));
+        recv.partner_company = Some(us01.clone());
+        pairs.push((ship, recv));
+    }
+
+    let prepared = LedgerService::prepare_sto_rescue_batch(&store, &admin, &policy, pairs).unwrap();
+    assert_eq!(prepared.ship_event_ids.len(), 2);
+    assert_eq!(prepared.receive_event_ids.len(), 2);
+
+    // Stale expected_version aborts the ENTIRE batch with ZERO 1390 InTransit stranded!
+    let conflict = store
+        .append_expected_all(
+            &[("stock", prepared.stock_aggregate_id.as_str(), prepared.stock_expected_version + 1)],
+            &prepared.events,
+        )
+        .unwrap_err();
+    assert!(matches!(conflict, ErpError::ConcurrencyConflict { .. }));
+    assert_eq!(
+        StockLedger::project(&store, &us01)
+            .unwrap()
+            .gl_balance(accounts::INTERCOMPANY_IN_TRANSIT),
+        Decimal::ZERO
+    );
+
+    // Single atomic commit succeeds with exact 0.00 GL reconciliation across both entities!
+    store
+        .append_expected_all(
+            &[("stock", prepared.stock_aggregate_id.as_str(), prepared.stock_expected_version)],
+            &prepared.events,
+        )
+        .unwrap();
+
+    let us_after = StockLedger::project(&store, &us01).unwrap();
+    let de_after = StockLedger::project(&store, &de01).unwrap();
+    assert_fully_reconciled(&us_after);
+    assert_fully_reconciled(&de_after);
+    assert_eq!(us_after.gl_balance(accounts::INTERCOMPANY_IN_TRANSIT), Decimal::ZERO);
+    assert_eq!(us_after.part_summary(&PartId::from("RESCUE-PART")).unrestricted, dec(2, 0));
+    assert_eq!(de_after.part_summary(&PartId::from("RESCUE-PART")).unrestricted, dec(5, 0));
+}

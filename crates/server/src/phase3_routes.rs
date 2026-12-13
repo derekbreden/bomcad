@@ -45,7 +45,7 @@ use crate::ops_api::{
 use crate::rbac::{
     authorize, authorize_any_company, extract_actor_for_state, is_agent_or_auditor_only,
 };
-use crate::state::AppState;
+use crate::state::{AppState, CpqCacheDirStatus, verify_confined_real_dir};
 
 type ApiResult = Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)>;
 
@@ -217,22 +217,14 @@ fn list_cad_mesh_files(state: &AppState) -> Vec<String> {
     let mut names = BTreeSet::new();
     let canon_ws = fs::canonicalize(&state.inner.workspace)
         .unwrap_or_else(|_| state.inner.workspace.clone());
-    let cad_dir = state.inner.workspace.join("cad");
+    let cad_dir = canon_ws.join("cad");
 
     let mut verified_dirs = Vec::with_capacity(2);
-    if let Ok(meta) = fs::symlink_metadata(&cad_dir)
-        && !meta.file_type().is_symlink()
-        && meta.is_dir()
-        && let Ok(canon_cad) = fs::canonicalize(&cad_dir)
-        && canon_cad.starts_with(&canon_ws)
-    {
+    if let Some(canon_cad) = verify_confined_real_dir(&cad_dir, &canon_ws) {
         verified_dirs.push(canon_cad);
     }
-    if let Ok(meta) = fs::symlink_metadata(&state.inner.cpq_cache_dir)
-        && !meta.file_type().is_symlink()
-        && meta.is_dir()
-    {
-        verified_dirs.push(state.inner.cpq_cache_dir.clone());
+    if let CpqCacheDirStatus::Valid(cpq_dir) = state.verify_cpq_cache_dir() {
+        verified_dirs.push(cpq_dir);
     }
 
     for dir in &verified_dirs {
@@ -678,21 +670,12 @@ fn build_live_ledger_policy(
 ) -> LedgerPolicy {
     let snap = &state.inner.snapshot;
     let fx = snap.fx_table();
-    let mut policy: LedgerPolicy = companies
-        .iter()
-        .find_map(|co| {
-            snap.valuation_policies
-                .get(co.as_str())
-                .and_then(|v| parse_ledger_policy_value(v, &fx))
-        })
-        .or_else(|| {
-            snap.valuation_policies
-                .values()
-                .find_map(|v| parse_ledger_policy_value(v, &fx))
-        })
-        .unwrap_or_else(|| LedgerPolicy::new(Currency::USD));
-
+    // Never seed company-specific StandardCost entries into cross-company `policy.parts`;
+    // initialize a clean LedgerPolicy and register each entity's parts strictly under
+    // `policy.company_parts` so distinct currencies/standards never bleed across entities.
+    let mut policy = LedgerPolicy::new(Currency::USD);
     policy.writer_id = WRITER_ID.to_string();
+
     // Merge workspace FX rates into policy.fx_table
     if !snap.fx_table.0.is_empty() {
         for r in &snap.fx_table.0 {
@@ -711,19 +694,53 @@ fn build_live_ledger_policy(
         }
     }
 
-    // Merge each entity's own valuation policy into `company_parts` so distinct legal entities
-    // never overwrite each other's inventory class or currency-denominated standard costs.
+    let known_company_codes: BTreeSet<&str> = snap
+        .companies
+        .iter()
+        .map(|c| c.code.as_str())
+        .chain(companies.iter().map(CompanyCode::as_str))
+        .collect();
+
+    // Carry non-company shared policy metadata (FX, company_currencies, and non-StandardCost
+    // part unit/class defaults) without ever copying company-specific StandardCost into `parts`.
+    for (pol_key, val) in &snap.valuation_policies {
+        let Some(parsed) = parse_ledger_policy_value(val, &fx) else {
+            continue;
+        };
+        for (ccy_co, ccy) in parsed.company_currencies {
+            policy.company_currencies.entry(ccy_co).or_insert(ccy);
+        }
+        for ((cfg_co, _), mut cfg) in parsed.company_parts {
+            let co_ccy = policy.functional_currency(&cfg_co);
+            if cfg.currency == co_ccy || !matches!(cfg.valuation_method, ValuationMethod::StandardCost { .. }) {
+                cfg.currency = co_ccy;
+                policy.register_company_part(cfg_co, cfg);
+            }
+        }
+        if !known_company_codes.contains(pol_key.as_str()) {
+            for (_, mut cfg) in parsed.parts {
+                if matches!(cfg.valuation_method, ValuationMethod::StandardCost { .. }) {
+                    cfg.valuation_method = ValuationMethod::Fifo;
+                }
+                policy.parts.entry(cfg.part_id.clone()).or_insert(cfg);
+            }
+        }
+    }
+
+    // Merge each requested entity's own valuation policy strictly into `company_parts` so distinct
+    // legal entities never overwrite each other's inventory class or currency-denominated standards.
     for co in companies {
         if let Some(val) = snap.valuation_policies.get(co.as_str())
             && let Some(co_pol) = parse_ledger_policy_value(val, &fx)
         {
+            let co_ccy = policy.functional_currency(co);
             for (_, mut cfg) in co_pol.parts {
-                cfg.currency = policy.functional_currency(co);
+                cfg.currency = co_ccy;
                 policy.register_company_part(co.clone(), cfg);
             }
             for ((cfg_co, _), mut cfg) in co_pol.company_parts {
                 if &cfg_co == co {
-                    cfg.currency = policy.functional_currency(co);
+                    cfg.currency = co_ccy;
                     policy.register_company_part(cfg_co, cfg);
                 }
             }
@@ -2350,6 +2367,7 @@ async fn api_finance_journal_list(
         entry: JournalEntry,
     }
 
+    let allow_company_wide_financials = actor.allowed_plants.is_empty();
     let mut rows: Vec<RawJournalRow> = Vec::new();
     let mut reversed_by_orig_entry: BTreeMap<(CompanyCode, String), String> = BTreeMap::new();
     let mut reversed_by_orig_event: BTreeMap<String, String> = BTreeMap::new();
@@ -2364,6 +2382,9 @@ async fn api_finance_journal_list(
             .map_err(|e| map_phase3_erp_err(e, &hint))?;
         for ev in events {
             if !actor.can_access_scope(&ev.company, ev.plant.as_ref()) {
+                continue;
+            }
+            if !allow_company_wide_financials && ev.plant.is_none() {
                 continue;
             }
             if ev.event_type != "journal.posted" && ev.event_type != "journal.reversed" {
@@ -2758,6 +2779,23 @@ async fn api_finance_journal_post(
 
     let company_str = req.company.trim();
     if company_str.is_empty() {
+        let known = state.inner.snapshot.known_companies(&*store);
+        let allowed_cos =
+            authorize_any_company(&actor, Permission::PostJournal, &known, &default_co)
+                .map_err(map_rbac_err)?;
+        if !actor.allowed_plants.is_empty()
+            && !allowed_cos
+                .iter()
+                .any(|co| has_company_wide_plant_scope(&state, &actor, co))
+        {
+            return Err(err_json(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "unauthorized: plant-restricted actor '{}' does not hold full company-wide plant scope to post manual journal entries",
+                    actor.id
+                ),
+            ));
+        }
         return Err(err_json(
             StatusCode::UNPROCESSABLE_ENTITY,
             "company code must not be empty",
@@ -2792,8 +2830,10 @@ async fn api_finance_journal_post(
         ));
     }
 
-    // Serialize validate -> append critical section to prevent duplicate JE ID / OB52 TOCTOU races.
+    // Serialize validate -> append critical section to prevent duplicate JE ID / OB52 TOCTOU races,
+    // and re-read `state.store()` after acquiring `write_lock` in case graduation swapped stores.
     let _write_guard = state.inner.write_lock.lock().await;
+    let store = state.store();
 
     // Enforce OB52 closed-period protection before building/posting
     let period = ensure_period_open_ob52(&state, &*store, &actor, &company, posting_date)?;
@@ -3062,7 +3102,7 @@ async fn api_finance_journal_post(
 
     let before_seq = store.latest_seq().unwrap_or(0);
     let posted = engine
-        .post_journal(&*store, &actor, entry)
+        .post_manual_journal(&*store, &actor, entry)
         .map_err(|e| map_phase3_erp_err(e, &hint))?;
     state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
@@ -3166,8 +3206,10 @@ async fn api_finance_journal_reverse(
         ));
     }
 
-    // Serialize validate -> reverse critical section so concurrent double-reversal is impossible.
+    // Serialize validate -> reverse critical section so concurrent double-reversal is impossible,
+    // and re-read `state.store()` after acquiring `write_lock` in case graduation swapped stores.
     let _write_guard = state.inner.write_lock.lock().await;
+    let store = state.store();
 
     // Scope journal lookup strictly to `(actor, req_company)` so foreign-company IDs return 404
     // (eliminating 403 vs 404 cross-tenant existence oracles).
@@ -3384,30 +3426,53 @@ async fn api_finance_periods(
 
     // Non-mutating consolidation lookup over `as_of_fy_start..=as_of` matching `?as_of=`
     // to cross-check exact IAS 21 / ASC 830 CTA (3200) per entity.
+    // Filter to entities with complete closing+average FX rates so one entity missing FX (e.g. JP01)
+    // never blanks exact IAS 21 CTA for healthy foreign subsidiaries (e.g. DE01, MX01).
     let consolidation_cta: BTreeMap<CompanyCode, (Decimal, Decimal, Decimal)> =
         if allow_company_wide_financials && !target_companies.is_empty() {
-            engine
-                .consolidate_group(
-                    &*store,
-                    &target_companies,
-                    reporting_ccy,
-                    &fx_table,
-                    as_of_fy_start,
-                    as_of,
-                )
-                .ok()
-                .map(|rep| {
-                    rep.entities
-                        .into_iter()
-                        .map(|e| {
-                            (
-                                e.company,
-                                (e.average_fx_rate, e.closing_fx_rate, e.cta_adjustment),
+            let fx_ready_companies: Vec<CompanyCode> = target_companies
+                .iter()
+                .filter(|co| {
+                    let func_ccy = company_functional_currency(&state, &*store, co);
+                    func_ccy == reporting_ccy
+                        || (fx_table.rate(func_ccy, reporting_ccy, as_of).is_ok()
+                            && period_average_fx_rate(
+                                &fx_table,
+                                func_ccy,
+                                reporting_ccy,
+                                as_of_fy_start,
+                                as_of,
                             )
-                        })
-                        .collect()
+                            .is_ok())
                 })
-                .unwrap_or_default()
+                .cloned()
+                .collect();
+            if fx_ready_companies.is_empty() {
+                BTreeMap::new()
+            } else {
+                engine
+                    .consolidate_group(
+                        &*store,
+                        &fx_ready_companies,
+                        reporting_ccy,
+                        &fx_table,
+                        as_of_fy_start,
+                        as_of,
+                    )
+                    .ok()
+                    .map(|rep| {
+                        rep.entities
+                            .into_iter()
+                            .map(|e| {
+                                (
+                                    e.company,
+                                    (e.average_fx_rate, e.closing_fx_rate, e.cta_adjustment),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
         } else {
             BTreeMap::new()
         };
@@ -3990,8 +4055,10 @@ async fn api_procure_create_order(
 
     let parts_json = load_parts_json_map(&state.inner.workspace);
 
-    // Serialize validate -> append critical section to prevent duplicate PO ID races.
+    // Serialize validate -> append critical section to prevent duplicate PO ID races,
+    // and re-read `state.store()` after acquiring `write_lock` in case graduation swapped stores.
     let _write_guard = state.inner.write_lock.lock().await;
+    let store = state.store();
 
     let existing_pos = live_purchase_orders_for_actor(&state, &actor);
     let mut po_lines = Vec::with_capacity(raw_lines.len());
@@ -4236,6 +4303,13 @@ pub fn deterministic_receipt_event_id(
     EventId(Uuid::from_bytes(bytes))
 }
 
+fn parse_po_line_reason(reason: Option<&str>) -> Option<u32> {
+    reason
+        .and_then(|s| s.trim().strip_prefix("po_line:"))
+        .and_then(|num| num.trim().parse::<u32>().ok())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stock_event_matches_receipt(
     stock_ev: &bomcad_erp_core::EventEnvelope,
     company: &CompanyCode,
@@ -4244,6 +4318,10 @@ fn stock_event_matches_receipt(
     part_id: &PartId,
     po_id: &str,
     expected_base_qty: Decimal,
+    expected_bucket: &StockBucket,
+    expected_actual_func: Decimal,
+    expected_po_line_no: Option<u32>,
+    existing_po_ev: Option<&bomcad_erp_core::EventEnvelope>,
     posting_date: NaiveDate,
     lot_id: Option<&LotId>,
 ) -> Option<StockEventPayload> {
@@ -4259,17 +4337,228 @@ fn stock_event_matches_receipt(
     {
         return None;
     }
+    if payload.wbs_id.as_ref() != expected_bucket.wbs_id() {
+        return None;
+    }
+    let recorded_actual_func = payload
+        .total_value
+        .checked_add(payload.variance_amount.unwrap_or(Decimal::ZERO))?;
+    if recorded_actual_func != expected_actual_func {
+        return None;
+    }
+    if let Some(exp_line) = expected_po_line_no {
+        if let Some(recorded_line) = parse_po_line_reason(payload.reason.as_deref())
+            && recorded_line != exp_line
+        {
+            return None;
+        }
+        if let Some(po_ev) = existing_po_ev
+            && let Some(lines) = po_ev
+                .payload
+                .get("receipt")
+                .and_then(|r| r.get("lines"))
+                .and_then(|l| l.as_array())
+        {
+            let matches_line = lines.iter().any(|l| {
+                l.get("po_line_no").and_then(|v| v.as_u64()) == Some(u64::from(exp_line))
+            });
+            if !matches_line {
+                return None;
+            }
+        }
+    }
     let delta_matches = payload.layer_deltas.iter().any(|d| {
         &d.stock_key.company == company
             && &d.stock_key.plant == plant
             && &d.stock_key.storage_location == sloc
             && &d.stock_key.part_id == part_id
+            && &d.stock_key.bucket == expected_bucket
             && d.stock_key.lot_id.as_ref() == lot_id
     });
     if !delta_matches {
         return None;
     }
     Some(payload)
+}
+
+/// Reconstructs the exact balanced `journal.posted` entry and envelope matching an already-persisted
+/// MIGO 101 `stock.received` event when recovering from a split-state interrupted receipt.
+/// Preserves the exact inventory GL account (`1300`..`1390`) from `(bucket, inventory_class)`,
+/// `stock_payload.total_value`, and any `StandardCost` `5100` PPV variance.
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_migo_receipt_journal(
+    stock_ev: &bomcad_erp_core::EventEnvelope,
+    stock_payload: &StockEventPayload,
+    company: &CompanyCode,
+    plant: &PlantId,
+    tx_ccy: Currency,
+    actual_tx_total: Decimal,
+    actual_func_total: Decimal,
+    actor_id: &str,
+    journal_event_id: EventId,
+    corr_id: &str,
+    je_id_override: Option<String>,
+) -> Result<(JournalEntry, bomcad_erp_core::EventEnvelope), ErpError> {
+    let bucket = stock_payload
+        .dest_key
+        .as_ref()
+        .map(|k| &k.bucket)
+        .or_else(|| stock_payload.layer_deltas.first().map(|d| &d.stock_key.bucket))
+        .unwrap_or(&StockBucket::Unrestricted);
+    let inv_acct = bucket.inventory_account(stock_payload.inventory_class);
+    let func_ccy = stock_payload.currency;
+    let inv_value_func = stock_payload.total_value;
+    let wbs = stock_payload
+        .wbs_id
+        .clone()
+        .or_else(|| bucket.wbs_id().cloned());
+    let inv_memo = format!("PO GR 101 {}", stock_payload.reference);
+    let offset_memo = "GR/IR clearing";
+    let var_memo = "Purchase price variance";
+    let var_acct = stock_payload
+        .variance_account
+        .clone()
+        .unwrap_or_else(|| AccountCode::from(accounts::PURCHASE_PRICE_VARIANCE));
+    let is_std = matches!(
+        stock_payload.valuation_method,
+        ValuationMethod::StandardCost { .. }
+    );
+    let variance_func = if is_std {
+        stock_payload
+            .variance_amount
+            .unwrap_or(actual_func_total - inv_value_func)
+    } else {
+        stock_payload.variance_amount.unwrap_or(Decimal::ZERO)
+    };
+    let offset_func = inv_value_func + variance_func;
+
+    let mut lines = Vec::new();
+    if tx_ccy != func_ccy && !is_std && variance_func.is_zero() {
+        let mut dr = JournalLine::debit(inv_acct.clone(), actual_tx_total, tx_ccy, &inv_memo)
+            .with_wbs(wbs.clone())
+            .with_part(
+                Some(stock_payload.part_id.clone()),
+                stock_payload.lot_id.clone(),
+            );
+        dr.functional_currency = func_ccy;
+        dr.functional_debit = inv_value_func;
+
+        let mut cr = JournalLine::credit(
+            AccountCode::from(accounts::GR_IR_CLEARING),
+            actual_tx_total,
+            tx_ccy,
+            offset_memo,
+        )
+        .with_wbs(wbs.clone())
+        .with_part(
+            Some(stock_payload.part_id.clone()),
+            stock_payload.lot_id.clone(),
+        );
+        cr.functional_currency = func_ccy;
+        cr.functional_credit = inv_value_func;
+
+        lines.push(dr);
+        lines.push(cr);
+    } else {
+        if !inv_value_func.is_zero() {
+            lines.push(
+                JournalLine::debit(inv_acct.clone(), inv_value_func, func_ccy, &inv_memo)
+                    .with_wbs(wbs.clone())
+                    .with_part(
+                        Some(stock_payload.part_id.clone()),
+                        stock_payload.lot_id.clone(),
+                    ),
+            );
+        }
+        if variance_func > Decimal::ZERO {
+            lines.push(
+                JournalLine::debit(var_acct, variance_func, func_ccy, var_memo)
+                    .with_wbs(wbs.clone())
+                    .with_part(
+                        Some(stock_payload.part_id.clone()),
+                        stock_payload.lot_id.clone(),
+                    ),
+            );
+        } else if variance_func < Decimal::ZERO {
+            lines.push(
+                JournalLine::credit(var_acct, -variance_func, func_ccy, var_memo)
+                    .with_wbs(wbs.clone())
+                    .with_part(
+                        Some(stock_payload.part_id.clone()),
+                        stock_payload.lot_id.clone(),
+                    ),
+            );
+        }
+        if !offset_func.is_zero() {
+            lines.push(
+                JournalLine::credit(
+                    AccountCode::from(accounts::GR_IR_CLEARING),
+                    offset_func,
+                    func_ccy,
+                    offset_memo,
+                )
+                .with_wbs(wbs.clone())
+                .with_part(
+                    Some(stock_payload.part_id.clone()),
+                    stock_payload.lot_id.clone(),
+                ),
+            );
+        }
+        if lines.is_empty() {
+            lines.push(
+                JournalLine::debit(inv_acct, Decimal::ZERO, func_ccy, &inv_memo)
+                    .with_wbs(wbs.clone())
+                    .with_part(
+                        Some(stock_payload.part_id.clone()),
+                        stock_payload.lot_id.clone(),
+                    ),
+            );
+            lines.push(
+                JournalLine::credit(
+                    AccountCode::from(accounts::GR_IR_CLEARING),
+                    Decimal::ZERO,
+                    func_ccy,
+                    offset_memo,
+                )
+                .with_wbs(wbs)
+                .with_part(
+                    Some(stock_payload.part_id.clone()),
+                    stock_payload.lot_id.clone(),
+                ),
+            );
+        }
+    }
+
+    let je_id = je_id_override.unwrap_or_else(|| format!("JE-{}", stock_ev.id));
+    let je = JournalEntry {
+        id: je_id,
+        company: company.clone(),
+        posting_date: stock_payload.posting_date,
+        document_date: stock_payload.posting_date,
+        period: FiscalPeriod::from_date(stock_payload.posting_date),
+        reference: stock_payload.reference.clone(),
+        source_event_id: Some(stock_ev.id),
+        reverses_entry_id: None,
+        lines,
+        posted_by: actor_id.to_string(),
+    };
+    je.validate_balanced()?;
+
+    let mut je_env = bomcad_erp_core::EventEnvelope::new(
+        company.clone(),
+        Some(plant.clone()),
+        actor_id.to_string(),
+        WRITER_ID,
+        "journal",
+        je.id.clone(),
+        "journal.posted",
+        serde_json::to_value(&je)?,
+    )
+    .with_occurred_at(stock_ev.occurred_at + chrono::Duration::microseconds(1));
+    je_env.id = journal_event_id;
+    je_env.causation_id = Some(stock_ev.id);
+    je_env.correlation_id = Some(corr_id.to_string());
+    Ok((je, je_env))
 }
 
 fn is_stock_event_reversed(
@@ -4331,6 +4620,11 @@ async fn api_procure_receive(
             .unwrap_or_else(|| default_co.clone());
         authorize(&actor, Permission::PostStock, &owner, Some(pl)).map_err(map_rbac_err)?;
     }
+    if req_company.is_none() && req_plant.is_none() {
+        let known = state.inner.snapshot.known_companies(&*store);
+        authorize_any_company(&actor, Permission::PostStock, &known, &default_co)
+            .map_err(map_rbac_err)?;
+    }
 
     let po_id = req.po_id.trim();
     let part_id_str = req.part_id.trim();
@@ -4375,8 +4669,10 @@ async fn api_procure_receive(
         None => default_open_posting_date(&state),
     };
 
-    // Serialize validate -> append critical section so concurrent MIGO over-receipt is impossible.
+    // Serialize validate -> append critical section so concurrent MIGO over-receipt is impossible,
+    // and re-read `state.store()` after acquiring `write_lock` in case graduation swapped stores.
     let _write_guard = state.inner.write_lock.lock().await;
+    let store = state.store();
 
     // Look up PO strictly scoped to `(actor, req_company)` so unauthorized cross-tenant POs
     // return 404 identically to unknown PO IDs (zero 403 vs 404 existence oracle).
@@ -4446,18 +4742,82 @@ async fn api_procure_receive(
             ));
         }
 
+        // For multi-line same-part POs, if `explicit_gr_id` was already recorded on `po.receipts`
+        // (or on an interrupted `stock.received` event), bind to that receipt's `po_line_no` first
+        // and fail closed with 409 Conflict if the caller passed a conflicting `req.po_line_no`.
+        let prior_gr_line_no: Option<u32> = if let Some(ref gid) = explicit_gr_id {
+            if let Some(existing_gr) = po.receipts.iter().find(|r| r.gr_id == *gid) {
+                if let Some(req_lno) = req.po_line_no {
+                    if let Some(rec_line) = existing_gr
+                        .lines
+                        .iter()
+                        .find(|l| l.po_line_no == req_lno && l.part_id.as_str() == part_id_str)
+                    {
+                        Some(rec_line.po_line_no)
+                    } else {
+                        return Err(err_json(
+                            StatusCode::CONFLICT,
+                            format!(
+                                "idempotency conflict: gr_id '{gid}' on PO '{}' was recorded on a different line/part than line {req_lno} ('{part_id_str}')",
+                                po.id
+                            ),
+                        ));
+                    }
+                } else if let Some(rec_line) = existing_gr
+                    .lines
+                    .iter()
+                    .find(|l| l.part_id.as_str() == part_id_str)
+                {
+                    Some(rec_line.po_line_no)
+                } else {
+                    return Err(err_json(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "idempotency conflict: gr_id '{gid}' on PO '{}' was recorded for a different part than '{part_id_str}'",
+                            po.id
+                        ),
+                    ));
+                }
+            } else {
+                let probe_stock_id =
+                    deterministic_receipt_event_id(&po.company, &po.id, gid, "stock");
+                if let Ok(Some(stock_ev)) = store.get(probe_stock_id)
+                    && let Ok(sp) = serde_json::from_value::<StockEventPayload>(stock_ev.payload)
+                    && let Some(rec_lno) = parse_po_line_reason(sp.reason.as_deref())
+                {
+                    if let Some(req_lno) = req.po_line_no
+                        && req_lno != rec_lno
+                    {
+                        return Err(err_json(
+                            StatusCode::CONFLICT,
+                            format!(
+                                "idempotency conflict: interrupted gr_id '{gid}' on PO '{}' belongs to line {rec_lno}, not line {req_lno}",
+                                po.id
+                            ),
+                        ));
+                    }
+                    Some(rec_lno)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let target_line_no = prior_gr_line_no.or(req.po_line_no);
         let po_line = po
             .lines
             .iter()
             .find(|l| {
                 l.part_id.as_str() == part_id_str
-                    && req.po_line_no.is_none_or(|no| l.line_no == no)
-                    && (req.po_line_no.is_some() || l.open_qty() > Decimal::ZERO)
+                    && target_line_no.is_none_or(|no| l.line_no == no)
+                    && (target_line_no.is_some() || l.open_qty() > Decimal::ZERO)
             })
             .or_else(|| {
                 po.lines.iter().find(|l| {
                     l.part_id.as_str() == part_id_str
-                        && req.po_line_no.is_none_or(|no| l.line_no == no)
+                        && target_line_no.is_none_or(|no| l.line_no == no)
                 })
             })
             .ok_or_else(|| {
@@ -4672,6 +5032,45 @@ async fn api_procure_receive(
     );
     let mut updated_po_status: Option<PoStatus> = None;
 
+    let expected_bucket = match &wbs_opt {
+        Some(wbs) => StockBucket::ProjectQStock(wbs.clone()),
+        None => StockBucket::Unrestricted,
+    };
+    let func_ccy = policy.functional_currency(&company);
+    let expected_actual_tx = (receipt_qty
+        .checked_mul(unit_cost)
+        .ok_or_else(|| {
+            err_json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "receipt extended total numeric overflow",
+            )
+        })?)
+    .round_dp_with_strategy(tx_ccy.minor_units(), RoundingStrategy::MidpointNearestEven);
+    let eff_fx_rate = if tx_ccy == func_ccy {
+        Decimal::ONE
+    } else if let Some(r) = fx_rate_opt {
+        r
+    } else {
+        policy
+            .fx_table
+            .rate(tx_ccy, func_ccy, posting_date)
+            .map_err(|e| map_phase3_erp_err(e, &hint))?
+    };
+    let expected_actual_func = if tx_ccy == func_ccy {
+        expected_actual_tx
+    } else {
+        (expected_actual_tx
+            .checked_mul(eff_fx_rate)
+            .ok_or_else(|| {
+                err_json(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "receipt functional total numeric overflow",
+                )
+            })?)
+        .round_dp_with_strategy(func_ccy.minor_units(), RoundingStrategy::MidpointNearestEven)
+    };
+    let expected_po_line_no = matched_po_gr.as_ref().map(|(_, ln)| *ln);
+
     let mut handled_existing = false;
     if explicit_gr_id.is_some() {
         let existing_stock = store
@@ -4704,6 +5103,10 @@ async fn api_procure_receive(
                 &part_id,
                 po_id,
                 expected_base_qty.value,
+                &expected_bucket,
+                expected_actual_func,
+                expected_po_line_no,
+                existing_po_ev.as_ref(),
                 posting_date,
                 lot_id.as_ref(),
             ) else {
@@ -4728,8 +5131,9 @@ async fn api_procure_receive(
             match matched_po_gr {
                 Some((ref mut live_po, line_no)) if existing_po_ev.is_none() && !po_has_gr_id => {
                     // Interrupted split-receipt recovery: stock landed before crash without `po.received`
-                    // (and possibly without `journal.posted`). Complete ONLY the missing event(s)
-                    // atomically with `append_expected_all` so stock is never duplicated.
+                    // (and possibly without `journal.posted`). Reconstruct any missing journal directly
+                    // from `stock_payload` (exact inventory class 1300..1390 + StandardCost 5100 PPV)
+                    // and commit ONLY the missing event(s) atomically with `append_expected_all`.
                     match live_po.status {
                         PoStatus::Approved | PoStatus::PartiallyReceived => {}
                         PoStatus::Received | PoStatus::Invoiced | PoStatus::Closed => {
@@ -4760,7 +5164,29 @@ async fn api_procure_receive(
                         })
                         .map_err(|e| map_phase3_erp_err(e, &hint))?
                         .len() as u64;
-                    let linked_je_id = existing_je.as_ref().map(|j| j.id.clone());
+
+                    let mut recovery_events = Vec::new();
+                    let resolved_je = if let Some(je) = existing_je {
+                        je
+                    } else {
+                        let (je, je_env) = reconstruct_migo_receipt_journal(
+                            &stock_ev,
+                            &stock_payload,
+                            &company,
+                            &plant,
+                            tx_ccy,
+                            expected_actual_tx,
+                            expected_actual_func,
+                            &actor.id,
+                            journal_event_id,
+                            &corr_id,
+                            None,
+                        )
+                        .map_err(|e| map_phase3_erp_err(e, &hint))?;
+                        recovery_events.push(je_env);
+                        je
+                    };
+
                     let po_prepared = live_po
                         .prepare_receive_goods(
                             GoodsReceiptRequest {
@@ -4778,53 +5204,82 @@ async fn api_procure_receive(
                             &actor,
                             &*store,
                             WRITER_ID,
-                            linked_je_id.clone(),
+                            Some(resolved_je.id.clone()),
                             Some(po_event_id),
                             Some(stock_ev.id),
                             Some(corr_id.clone()),
                         )
                         .map_err(|e| map_phase3_erp_err(e, &hint))?;
 
-                    let mut recovery_events = Vec::new();
-                    let resolved_je = if let Some(je) = existing_je {
-                        Some(je)
-                    } else {
-                        let mut je = po_prepared.journal.clone();
-                        if let Some(id) = linked_je_id {
-                            je.id = id;
-                        }
-                        je.source_event_id = Some(stock_ev.id);
-                        je.validate_balanced()
-                            .map_err(|e| map_phase3_erp_err(e, &hint))?;
-                        let mut je_env = bomcad_erp_core::EventEnvelope::new(
-                            company.clone(),
-                            Some(plant.clone()),
-                            actor.id.clone(),
-                            WRITER_ID,
-                            "journal",
-                            je.id.clone(),
-                            "journal.posted",
-                            serde_json::to_value(&je).map_err(|e| {
-                                map_phase3_erp_err(ErpError::Serialization(e), &hint)
-                            })?,
-                        )
-                        .with_occurred_at(
-                            stock_ev.occurred_at + chrono::Duration::microseconds(1),
-                        );
-                        je_env.id = journal_event_id;
-                        je_env.causation_id = Some(stock_ev.id);
-                        je_env.correlation_id = Some(corr_id.clone());
-                        recovery_events.push(je_env);
-                        Some(je)
-                    };
-                    recovery_events.push(po_prepared.event.clone());
+                    let mut po_event = po_prepared.event.clone();
+                    po_event.occurred_at = stock_ev.occurred_at + chrono::Duration::microseconds(2);
+                    recovery_events.push(po_event);
 
                     store
                         .append_expected_all(&[("po", po_id, po_version)], &recovery_events)
                         .map_err(|e| map_phase3_erp_err(e, &hint))?;
-                    live_po.apply_prepared_receipt(&po_prepared);
+                    live_po
+                        .apply_prepared_receipt(&po_prepared)
+                        .map_err(|e| map_phase3_erp_err(e, &hint))?;
                     updated_po_status = Some(live_po.status);
-                    final_journal_entry = resolved_je;
+                    final_journal_entry = Some(resolved_je);
+                    recovered_interrupted_receipt = true;
+                    handled_existing = true;
+                }
+                Some((ref live_po, _)) if existing_je.is_none() => {
+                    // Interrupted split-receipt where stock + PO receipt exist, but `journal.posted`
+                    // was missing: reconstruct and append the exact missing journal so GL reconciles!
+                    ensure_period_open_ob52(&state, &*store, &actor, &company, posting_date)?;
+                    let linked_je_id = live_po
+                        .receipts
+                        .iter()
+                        .find(|r| r.gr_id == gr_id)
+                        .map(|r| r.journal_entry_id.clone())
+                        .filter(|s| !s.trim().is_empty());
+                    let (je, je_env) = reconstruct_migo_receipt_journal(
+                        &stock_ev,
+                        &stock_payload,
+                        &company,
+                        &plant,
+                        tx_ccy,
+                        expected_actual_tx,
+                        expected_actual_func,
+                        &actor.id,
+                        journal_event_id,
+                        &corr_id,
+                        linked_je_id,
+                    )
+                    .map_err(|e| map_phase3_erp_err(e, &hint))?;
+                    store
+                        .append_expected_all(&[], &[je_env])
+                        .map_err(|e| map_phase3_erp_err(e, &hint))?;
+                    updated_po_status = Some(live_po.status);
+                    final_journal_entry = Some(je);
+                    recovered_interrupted_receipt = true;
+                    handled_existing = true;
+                }
+                None if existing_je.is_none() => {
+                    // Scheduled receipt where `stock.received` landed without `journal.posted`:
+                    // reconstruct and append the exact missing journal so GL reconciles!
+                    ensure_period_open_ob52(&state, &*store, &actor, &company, posting_date)?;
+                    let (je, je_env) = reconstruct_migo_receipt_journal(
+                        &stock_ev,
+                        &stock_payload,
+                        &company,
+                        &plant,
+                        tx_ccy,
+                        expected_actual_tx,
+                        expected_actual_func,
+                        &actor.id,
+                        journal_event_id,
+                        &corr_id,
+                        None,
+                    )
+                    .map_err(|e| map_phase3_erp_err(e, &hint))?;
+                    store
+                        .append_expected_all(&[], &[je_env])
+                        .map_err(|e| map_phase3_erp_err(e, &hint))?;
+                    final_journal_entry = Some(je);
                     recovered_interrupted_receipt = true;
                     handled_existing = true;
                 }
@@ -4840,6 +5295,13 @@ async fn api_procure_receive(
                     handled_existing = true;
                 }
             }
+        } else if existing_journal.is_some() {
+            return Err(err_json(
+                StatusCode::CONFLICT,
+                format!(
+                    "idempotency conflict: journal event for gr_id '{gr_id}' on PO '{po_id}' already exists without matching stock event"
+                ),
+            ));
         } else if existing_po_ev.is_some() || po_has_gr_id {
             return Err(err_json(
                 StatusCode::CONFLICT,
@@ -4897,12 +5359,13 @@ async fn api_procure_receive(
                 ));
             }
         } else if let Some(remaining_sr) = sr_remaining
-            && receipt_qty > remaining_sr
+            && expected_base_qty.value > remaining_sr
         {
             return Err(err_json(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 format!(
-                    "receipt qty ({receipt_qty}) exceeds remaining scheduled receipt quantity ({remaining_sr}) on '{po_id}'"
+                    "receipt base qty ({}) exceeds remaining scheduled receipt quantity ({remaining_sr}) on '{po_id}'",
+                    expected_base_qty
                 ),
             ));
         }
@@ -4923,6 +5386,9 @@ async fn api_procure_receive(
         mov.fx_rate = fx_rate_opt;
         mov.lot_id = lot_id.clone();
         mov.correlation_id = Some(corr_id.clone());
+        if let Some((_, line_no)) = matched_po_gr {
+            mov.reason = Some(format!("po_line:{line_no}"));
+        }
         if let Some(ref wbs) = wbs_opt {
             mov.wbs_id = Some(wbs.clone());
             mov.bucket = StockBucket::ProjectQStock(wbs.clone());
@@ -4971,12 +5437,15 @@ async fn api_procure_receive(
                 )
                 .map_err(|e| map_phase3_erp_err(e, &hint))?;
 
+            let mut po_event = po_prepared.event.clone();
+            po_event.occurred_at =
+                prepared_mov.events[0].occurred_at + chrono::Duration::microseconds(2);
             let mut all_events = prepared_mov.events.clone();
-            all_events.push(po_prepared.event.clone());
+            all_events.push(po_event);
 
             // Single atomic multi-stream commit across stock + journal + purchase order:
-            // an order write failure or crash aborts the entire transaction with zero orphan stock
-            // or journal entries (no reliance on a best-effort reversal that could also fail).
+            // all three events share the exact same `period_bucket()` on Tier 1 JSONL and commit
+            // atomically so an order write failure or crash leaves zero orphan stock or journals.
             store
                 .append_expected_all(
                     &[
@@ -4991,7 +5460,9 @@ async fn api_procure_receive(
                 )
                 .map_err(|e| map_phase3_erp_err(e, &hint))?;
 
-            live_po.apply_prepared_receipt(&po_prepared);
+            live_po
+                .apply_prepared_receipt(&po_prepared)
+                .map_err(|e| map_phase3_erp_err(e, &hint))?;
             updated_po_status = Some(live_po.status);
         } else {
             store
@@ -5318,8 +5789,10 @@ async fn api_sales_sto_rescue(
     };
 
     // Serialize validate -> multi-slice commit critical section so concurrent STO rescues
-    // cannot race on donor stock or strand inventory in 1390 InTransit.
+    // cannot race on donor stock or strand inventory in 1390 InTransit, and re-read `state.store()`
+    // after acquiring `write_lock` in case graduation swapped stores.
     let _write_guard = state.inner.write_lock.lock().await;
+    let store = state.store();
 
     // Pre-validate OB52 open periods across BOTH legal entities BEFORE writing any events!
     ensure_period_open_ob52(&state, &*store, &actor, &from_company, posting_date)?;
@@ -5547,22 +6020,7 @@ async fn api_sales_sto_rescue(
     }
 
     let before_seq = store.latest_seq().unwrap_or(0);
-    let mut ship_event_ids = Vec::new();
-    let mut receive_event_ids = Vec::new();
-    let mut committed_event_ids: Vec<EventId> = Vec::new();
-    let mut journal_ids = Vec::new();
-
-    let rollback_committed = |committed: &[EventId]| {
-        for &ev_id in committed.iter().rev() {
-            let _ = LedgerService::reverse_movement(
-                &*store,
-                &actor,
-                ev_id,
-                format!("rollback failed STO rescue {sto_id}"),
-                posting_date,
-            );
-        }
-    };
+    let mut pairs = Vec::with_capacity(slices.len());
 
     for (from_sloc, lot_id, serial_no, slice_qty) in slices {
         let qty = Qty::new(slice_qty, base_unit);
@@ -5591,19 +6049,6 @@ async fn api_sales_sto_rescue(
             ship_req.partner_company = Some(to_company.clone());
         }
 
-        let ship_res = match LedgerService::post_movement(&*store, &actor, &policy, ship_req) {
-            Ok(r) => r,
-            Err(e) => {
-                rollback_committed(&committed_event_ids);
-                return Err(map_phase3_erp_err(e, &hint));
-            }
-        };
-        committed_event_ids.push(ship_res.stock_event_id);
-        ship_event_ids.push(ship_res.stock_event_id);
-        if let Some(je) = ship_res.journal_entry {
-            journal_ids.push(je.id);
-        }
-
         // 2. Movement 101-STO (StoReceive): clears 1390 InTransit -> receiver Unrestricted (1300/1320)
         //    For intercompany, atomically posts sender IC COGS/AR/Rev + receiver Inventory/IC Payable!
         let mut recv_req = MovementRequest::sto_receive(
@@ -5625,21 +6070,28 @@ async fn api_sales_sto_rescue(
             recv_req.unit_cost = req.unit_cost;
         }
 
-        let recv_res = match LedgerService::post_movement(&*store, &actor, &policy, recv_req) {
-            Ok(r) => r,
-            Err(e) => {
-                rollback_committed(&committed_event_ids);
-                return Err(map_phase3_erp_err(e, &hint));
-            }
-        };
-        committed_event_ids.push(recv_res.stock_event_id);
-        receive_event_ids.push(recv_res.stock_event_id);
-        for je_ev in &recv_res.journal_events {
-            if !journal_ids.contains(&je_ev.aggregate_id) {
-                journal_ids.push(je_ev.aggregate_id.clone());
-            }
-        }
+        pairs.push((ship_req, recv_req));
     }
+
+    // Prepare ALL 641 + 101-STO stock and journal events across every slice in memory and commit
+    // them in ONE single atomic `append_expected_all` transaction — zero `1390 InTransit`
+    // stranding window on crash or I/O error!
+    let prepared_rescue = LedgerService::prepare_sto_rescue_batch(&*store, &actor, &policy, pairs)
+        .map_err(|e| map_phase3_erp_err(e, &hint))?;
+    store
+        .append_expected_all(
+            &[(
+                "stock",
+                prepared_rescue.stock_aggregate_id.as_str(),
+                prepared_rescue.stock_expected_version,
+            )],
+            &prepared_rescue.events,
+        )
+        .map_err(|e| map_phase3_erp_err(e, &hint))?;
+
+    let ship_event_ids = prepared_rescue.ship_event_ids;
+    let receive_event_ids = prepared_rescue.receive_event_ids;
+    let journal_ids = prepared_rescue.journal_ids;
 
     state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);

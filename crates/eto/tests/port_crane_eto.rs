@@ -30,7 +30,7 @@ fn dec(s: &str) -> Decimal {
 
 fn seller_us() -> PartyTaxInfo {
     PartyTaxInfo {
-        legal_name: "Vahle Marine Systems US Inc.".into(),
+        legal_name: "VoltTrack Marine Systems US Inc.".into(),
         tax_id: "47-1234567".into(),
         country_iso2: "US".into(),
         postal_code: "77041".into(),
@@ -38,7 +38,7 @@ fn seller_us() -> PartyTaxInfo {
         city: "Houston".into(),
         street: "1200 Port Industrial Pkwy".into(),
         tax_regime: None,
-        email: Some("billing@vahle-us.example".into()),
+        email: Some("billing@volttrack-us.example".into()),
         electronic_address: None,
         electronic_scheme: None,
         exemption_certificate: None,
@@ -279,8 +279,8 @@ fn build_sourcing_catalog(store: &dyn EventStore, admin: &Actor) -> SourcingCata
     let pl = Some(PlantId::from("US-01"));
 
     for (id, name, country) in [
-        ("V-COPPER-DE", "Aurubis Marine Copper GmbH", "DE"),
-        ("V-DRIVES-DE", "SEW Eurodrive Marine", "DE"),
+        ("V-COPPER-DE", "Nordic Marine Copper GmbH", "DE"),
+        ("V-DRIVES-DE", "HanseDrive Marine GmbH", "DE"),
         ("V-SLIPRING-US", "Gulf Coast Slip Rings Inc.", "US"),
         ("V-FAB-US", "Houston Heavy Steelworks", "US"),
     ] {
@@ -350,7 +350,7 @@ fn build_sourcing_catalog(store: &dyn EventStore, admin: &Actor) -> SourcingCata
 fn port_crane_eto_full_lifecycle_q_stock_bom_freeze_billing_and_evm() {
     let tmp = TempDir::new().unwrap();
     let store = JsonlSqliteStore::open(tmp.path()).unwrap();
-    let admin = Actor::system_admin("pm-derek");
+    let admin = Actor::system_admin("pm-harborlift");
     let finance = FinanceEngine::new("eto-fin");
 
     let mut project = build_port_crane_project(&store, &admin);

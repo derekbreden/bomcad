@@ -2216,7 +2216,7 @@ fn rt5_p2_p1_06_purchase_order_pdf_preserves_subcent_unit_prices_and_reconciles_
     let lines = vec![
         PoLine {
             line_no: 10,
-            part_id: PartId::new("B07C9ZV4PG"),
+            part_id: PartId::new("SYN-PART-001"),
             description: "18 AWG Silicone Hookup Wire Spool (600 in pack)".into(),
             ordered_qty: d("1800"),
             received_qty: Decimal::ZERO,
@@ -3514,5 +3514,440 @@ fn rt2_verify_pdfa3_facturx_container_rejects_every_container_violation() {
         let err = verify_pdfa3_facturx_container(&pdf)
             .expect_err("XML missing from Catalog /AF must fail");
         assert!(err.contains("/AF"), "unexpected error: {err}");
+    }
+}
+
+// ============================================================================
+// Pass 2 Red-Team Regression Tests (RT2-P0-01, RT2-P0-02, RT2-P1-01)
+// ============================================================================
+
+#[test]
+fn rt2_p0_01_pdf_dictionary_parser_blocks_comment_hex_escape_and_name_value_bypasses() {
+    let xml = b"<?xml version=\"1.0\"?><CrossIndustryInvoice>rt2-p0-01</CrossIndustryInvoice>";
+
+    let make_base = || -> (Vec<Vec<u8>>, usize, usize, usize, usize) {
+        let mut objs: Vec<Vec<u8>> = vec![Vec::new(); 3];
+        objs[1] = b"<< /Type /Filespec /F (factur-x.xml) /UF (factur-x.xml) /AFRelationship /Alternative /EF << /F 3 0 R /UF 3 0 R >> >>".to_vec();
+        let mut ef = format!(
+            "<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
+            xml.len()
+        )
+        .into_bytes();
+        ef.extend_from_slice(xml);
+        ef.extend_from_slice(b"\nendstream");
+        objs[2] = ef;
+        let (pages_id, oi_id, xmp_id) = append_synthetic_pdfa3_scaffolding(&mut objs, "factur-x.xml");
+        objs[0] = format!(
+            "<< /Type /Catalog /Pages {pages_id} 0 R /AF [ 2 0 R ] /Names << /EmbeddedFiles << /Names [ (factur-x.xml) 2 0 R ] >> >> /OutputIntents [ {oi_id} 0 R ] /Metadata {xmp_id} 0 R >>"
+        )
+        .into_bytes();
+        // In append_synthetic_pdfa3_scaffolding:
+        // 4=ff2, 5=fd, 6=good_font, 7=pages, 8=page, 9=icc, 10=oi, 11=xmp
+        let page_id = pages_id + 1;
+        (objs, pages_id, page_id, oi_id, xmp_id)
+    };
+
+    let bad_font_body =
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec();
+
+    // 1. Comment between key and value: `/Font %x\n << /F1 <unembedded Helvetica> >>`
+    {
+        let (mut objs, pages_id, page_id, _, _) = make_base();
+        objs.push(bad_font_body.clone());
+        let bad_font_id = objs.len();
+        objs[page_id - 1] = format!(
+            "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 595 842] /Resources << /Font %x\n << /F1 {bad_font_id} 0 R >> >> >>"
+        )
+        .into_bytes();
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let err = verify_pdfa3_facturx_container(&pdf)
+            .expect_err("unembedded font hidden after `%x\\n` comment MUST be rejected");
+        assert!(err.contains("not embedded"), "unexpected error: {err}");
+    }
+
+    // 2. ISO 32000-1 §7.3.5 `#XX` Name hex escapes: `/Res#6furces << /Fo#6et << /F1 ... >> >>`
+    {
+        let (mut objs, pages_id, page_id, _, _) = make_base();
+        objs.push(bad_font_body.clone());
+        let bad_font_id = objs.len();
+        objs[page_id - 1] = format!(
+            "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 595 842] /Res#6furces << /Fo#6et << /F1 {bad_font_id} 0 R >> >> >>"
+        )
+        .into_bytes();
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let err = verify_pdfa3_facturx_container(&pdf)
+            .expect_err("unembedded font hidden behind `/Fo#6et` hex escape MUST be rejected");
+        assert!(err.contains("not embedded"), "unexpected error: {err}");
+    }
+
+    // 3. Name VALUE matching key name: `/X /Font /Font << /F1 ... >>`
+    {
+        let (mut objs, pages_id, page_id, _, _) = make_base();
+        objs.push(bad_font_body);
+        let bad_font_id = objs.len();
+        objs[page_id - 1] = format!(
+            "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 595 842] /Resources << /X /Font /Font << /F1 {bad_font_id} 0 R >> >> >>"
+        )
+        .into_bytes();
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let err = verify_pdfa3_facturx_container(&pdf)
+            .expect_err("unembedded font after `/X /Font` name value MUST be rejected");
+        assert!(err.contains("not embedded"), "unexpected error: {err}");
+    }
+
+    // 4. Incremental trailer using hex-escaped `/Pr#65v %c\n <offset>` still resolves cleanly!
+    {
+        let (objs, _, _, _, _) = make_base();
+        let v2_xml = b"<?xml version=\"1.0\"?><CrossIndustryInvoice>prev-hex-ok</CrossIndustryInvoice>";
+        let mut inc_pdf = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut rev1_offsets = Vec::with_capacity(objs.len());
+        for (idx, body) in objs.iter().enumerate() {
+            rev1_offsets.push(inc_pdf.len());
+            inc_pdf.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+            inc_pdf.extend_from_slice(body);
+            inc_pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let rev1_xref = inc_pdf.len();
+        inc_pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for off in &rev1_offsets {
+            inc_pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        inc_pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{rev1_xref}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+
+        let rev2_obj3 = inc_pdf.len();
+        inc_pdf.extend_from_slice(
+            format!(
+                "3 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
+                v2_xml.len()
+            )
+            .as_bytes(),
+        );
+        inc_pdf.extend_from_slice(v2_xml);
+        inc_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let rev2_xref = inc_pdf.len();
+        inc_pdf.extend_from_slice(
+            format!(
+                "xref\n3 1\n{rev2_obj3:010} 00000 n \ntrailer\n<< /X /Prev /Size {} /Root 1 0 R /Pr#65v %comment\r\n {rev1_xref} >>\nstartxref\n{rev2_xref}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+
+        let (fname, extracted) = verify_pdfa3_facturx_container(&inc_pdf)
+            .expect("hex-escaped `/Pr#65v` with comment and decoy `/X /Prev` must resolve");
+        assert_eq!(fname, "factur-x.xml");
+        assert_eq!(extracted, v2_xml);
+    }
+}
+
+#[test]
+fn rt2_p0_02_xmp_parser_rejects_cdata_and_text_node_attribute_smuggling() {
+    let xml = b"<?xml version=\"1.0\"?><CrossIndustryInvoice>rt2-p0-02</CrossIndustryInvoice>";
+
+    let build_with_xmp = |xmp_bytes: &[u8]| -> Vec<u8> {
+        let mut objs: Vec<Vec<u8>> = vec![Vec::new(); 3];
+        objs[1] = b"<< /Type /Filespec /F (factur-x.xml) /UF (factur-x.xml) /AFRelationship /Alternative /EF << /F 3 0 R /UF 3 0 R >> >>".to_vec();
+        let mut ef = format!(
+            "<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
+            xml.len()
+        )
+        .into_bytes();
+        ef.extend_from_slice(xml);
+        ef.extend_from_slice(b"\nendstream");
+        objs[2] = ef;
+        let (pages_id, oi_id, xmp_id) = append_synthetic_pdfa3_scaffolding(&mut objs, "factur-x.xml");
+        let mut xmp_obj = format!(
+            "<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n",
+            xmp_bytes.len()
+        )
+        .into_bytes();
+        xmp_obj.extend_from_slice(xmp_bytes);
+        xmp_obj.extend_from_slice(b"\nendstream");
+        objs[xmp_id - 1] = xmp_obj;
+        objs[0] = format!(
+            "<< /Type /Catalog /Pages {pages_id} 0 R /AF [ 2 0 R ] /Names << /EmbeddedFiles << /Names [ (factur-x.xml) 2 0 R ] >> >> /OutputIntents [ {oi_id} 0 R ] /Metadata {xmp_id} 0 R >>"
+        )
+        .into_bytes();
+        assemble_pdf_from_objects(&objs, 1)
+    };
+
+    // 1. CDATA smuggling inside `<dc:description>` MUST be rejected.
+    let cdata_smuggle = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <dc:description><![CDATA[<pdfaid:part>3</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance><fx:DocumentFileName>factur-x.xml</fx:DocumentFileName>]]></dc:description>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+    let err1 = verify_pdfa3_facturx_container(&build_with_xmp(cdata_smuggle))
+        .expect_err("CDATA-smuggled XMP pdfaid/fx elements MUST be rejected");
+    assert!(err1.contains("pdfaid:part"), "unexpected error: {err1}");
+
+    // 2. CDATA smuggling directly inside `<rdf:Description>` MUST be rejected.
+    let cdata_direct = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about=""><![CDATA[<pdfaid:part>3</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance><fx:DocumentFileName>factur-x.xml</fx:DocumentFileName>]]></rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+    let err2 = verify_pdfa3_facturx_container(&build_with_xmp(cdata_direct))
+        .expect_err("direct CDATA smuggling inside rdf:Description MUST be rejected");
+    assert!(err2.contains("pdfaid:part"), "unexpected error: {err2}");
+
+    // 3. Text-node attribute smuggling inside `<dc:description>` MUST be rejected.
+    let text_attr_smuggle = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <dc:description> pdfaid:part="3" pdfaid:conformance="B" fx:DocumentFileName="factur-x.xml"</dc:description>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+    let err3 = verify_pdfa3_facturx_container(&build_with_xmp(text_attr_smuggle))
+        .expect_err("text-node attribute smuggling MUST be rejected");
+    assert!(err3.contains("pdfaid:part"), "unexpected error: {err3}");
+
+    // 4. Spoofed namespace URI with matching prefix names MUST be rejected.
+    let spoofed_ns = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about=""
+        xmlns:pdfaid="http://evil.invalid/pdfa/ns/id/"
+        xmlns:fx="urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#"
+        pdfaid:part="3" pdfaid:conformance="B" fx:DocumentFileName="factur-x.xml"/>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+    let err4 = verify_pdfa3_facturx_container(&build_with_xmp(spoofed_ns))
+        .expect_err("spoofed pdfaid namespace URI MUST be rejected");
+    assert!(err4.contains("pdfaid:part"), "unexpected error: {err4}");
+
+    // 5. Legitimate attribute-shorthand form on `<rdf:Description>` with custom prefixes MUST PASS.
+    let valid_attr_shorthand = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about=""
+        xmlns:p="http://www.aiim.org/pdfa/ns/id/"
+        xmlns:facturx="urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#"
+        p:part="3" p:conformance="B" facturx:DocumentFileName="factur-x.xml"/>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+    let (fname, extracted) = verify_pdfa3_facturx_container(&build_with_xmp(valid_attr_shorthand))
+        .expect("legitimate rdf:Description attribute shorthand with exact namespace URIs must pass");
+    assert_eq!(fname, "factur-x.xml");
+    assert_eq!(extracted, xml);
+}
+
+#[test]
+fn rt2_p1_01_nested_xobject_pattern_type3_annot_fonts_and_array_decodeparms() {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let xml = b"<?xml version=\"1.0\"?><CrossIndustryInvoice>rt2-p1-01</CrossIndustryInvoice>";
+
+    let make_base = || -> (Vec<Vec<u8>>, usize, usize, usize) {
+        let mut objs: Vec<Vec<u8>> = vec![Vec::new(); 3];
+        objs[1] = b"<< /Type /Filespec /F (factur-x.xml) /UF (factur-x.xml) /AFRelationship /Alternative /EF << /F 3 0 R /UF 3 0 R >> >>".to_vec();
+        let mut ef = format!(
+            "<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
+            xml.len()
+        )
+        .into_bytes();
+        ef.extend_from_slice(xml);
+        ef.extend_from_slice(b"\nendstream");
+        objs[2] = ef;
+        let (pages_id, oi_id, xmp_id) = append_synthetic_pdfa3_scaffolding(&mut objs, "factur-x.xml");
+        objs[0] = format!(
+            "<< /Type /Catalog /Pages {pages_id} 0 R /AF [ 2 0 R ] /Names << /EmbeddedFiles << /Names [ (factur-x.xml) 2 0 R ] >> >> /OutputIntents [ {oi_id} 0 R ] /Metadata {xmp_id} 0 R >>"
+        )
+        .into_bytes();
+        let good_font_id = 6;
+        let page_id = pages_id + 1;
+        (objs, pages_id, page_id, good_font_id)
+    };
+
+    let bad_font =
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec();
+
+    // 1. Unembedded font inside a Form XObject (`/Resources /XObject` -> `/Subtype /Form` -> `/Resources`) MUST be rejected!
+    {
+        let (mut objs, pages_id, page_id, good_font_id) = make_base();
+        objs.push(bad_font.clone());
+        let bad_font_id = objs.len();
+        objs.push(
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << /FBad {bad_font_id} 0 R >> >> /Length 0 >>\nstream\n\nendstream"
+            )
+            .into_bytes(),
+        );
+        let form_id = objs.len();
+        objs[page_id - 1] = format!(
+            "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 {good_font_id} 0 R >> /XObject << /Fm1 {form_id} 0 R >> >> >>"
+        )
+        .into_bytes();
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let err = verify_pdfa3_facturx_container(&pdf)
+            .expect_err("unembedded font inside Form XObject MUST be rejected");
+        assert!(err.contains("not embedded"), "unexpected error: {err}");
+    }
+
+    // 2. Unembedded font inside a Tiling Pattern (`/Resources /Pattern` -> `/PatternType 1` -> `/Resources`) MUST be rejected!
+    {
+        let (mut objs, pages_id, page_id, good_font_id) = make_base();
+        objs.push(bad_font.clone());
+        let bad_font_id = objs.len();
+        objs.push(
+            format!(
+                "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << /Font << /FPat {bad_font_id} 0 R >> >> /Length 0 >>\nstream\n\nendstream"
+            )
+            .into_bytes(),
+        );
+        let pat_id = objs.len();
+        objs[page_id - 1] = format!(
+            "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 {good_font_id} 0 R >> /Pattern << /P1 {pat_id} 0 R >> >> >>"
+        )
+        .into_bytes();
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let err = verify_pdfa3_facturx_container(&pdf)
+            .expect_err("unembedded font inside Tiling Pattern MUST be rejected");
+        assert!(err.contains("not embedded"), "unexpected error: {err}");
+    }
+
+    // 3. Unembedded font inside Type3 font's `/Resources` MUST be rejected!
+    {
+        let (mut objs, pages_id, page_id, _) = make_base();
+        objs.push(bad_font.clone());
+        let bad_font_id = objs.len();
+        objs.push(
+            format!(
+                "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << >> /Resources << /Font << /FT3 {bad_font_id} 0 R >> >> >>"
+            )
+            .into_bytes(),
+        );
+        let t3_id = objs.len();
+        objs[page_id - 1] = format!(
+            "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 {t3_id} 0 R >> >> >>"
+        )
+        .into_bytes();
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let err = verify_pdfa3_facturx_container(&pdf)
+            .expect_err("unembedded font inside Type3 /Resources MUST be rejected");
+        assert!(err.contains("not embedded"), "unexpected error: {err}");
+    }
+
+    // 4. Unembedded font inside Page `/Annots` -> `/AP` -> `/N` appearance stream (and `/D` subdict) MUST be rejected!
+    {
+        let (mut objs, pages_id, page_id, good_font_id) = make_base();
+        objs.push(bad_font);
+        let bad_font_id = objs.len();
+        objs.push(
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 50 20] /Resources << /Font << /FAp {bad_font_id} 0 R >> >> /Length 0 >>\nstream\n\nendstream"
+            )
+            .into_bytes(),
+        );
+        let ap_stream_id = objs.len();
+        objs.push(
+            format!(
+                "<< /Type /Annot /Subtype /Stamp /Rect [0 0 50 20] /AP << /N << /On {ap_stream_id} 0 R >> >> >>"
+            )
+            .into_bytes(),
+        );
+        let annot_id = objs.len();
+        objs[page_id - 1] = format!(
+            "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 {good_font_id} 0 R >> >> /Annots [ {annot_id} 0 R ] >>"
+        )
+        .into_bytes();
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let err = verify_pdfa3_facturx_container(&pdf)
+            .expect_err("unembedded font inside Page /Annots /AP appearance MUST be rejected");
+        assert!(err.contains("not embedded"), "unexpected error: {err}");
+    }
+
+    // 5. Cyclic Form XObject self-reference with valid embedded font MUST terminate cleanly & pass!
+    {
+        let (mut objs, pages_id, page_id, good_font_id) = make_base();
+        let form_id = objs.len() + 1;
+        objs.push(
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << /F1 {good_font_id} 0 R >> /XObject << /Self {form_id} 0 R >> >> /Length 0 >>\nstream\n\nendstream"
+            )
+            .into_bytes(),
+        );
+        objs[page_id - 1] = format!(
+            "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 {good_font_id} 0 R >> /XObject << /Fm1 {form_id} 0 R >> >> >>"
+        )
+        .into_bytes();
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let (fname, extracted) = verify_pdfa3_facturx_container(&pdf)
+            .expect("cyclic Form XObject with embedded fonts must terminate via visited_objs");
+        assert_eq!(fname, "factur-x.xml");
+        assert_eq!(extracted, xml);
+    }
+
+    // 6. Array-form `/DecodeParms [ << /Predictor 12 >> ]` (and stacked `[ null << /Predictor 12 >> ]`) MUST be rejected!
+    {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(xml).unwrap();
+        let flated = enc.finish().unwrap();
+
+        for dp_clause in [
+            "/Filter [ /FlateDecode ] /DecodeParms [ << /Predictor 12 >> ]",
+            "/Filter /FlateDecode /De#63odeParms [ << /Predictor 12 >> ]",
+        ] {
+            let (mut objs, _, _, _) = make_base();
+            let mut ef = format!(
+                "<< /Type /EmbeddedFile /Subtype /text#2Fxml {dp_clause} /Length {} >>\nstream\n",
+                flated.len()
+            )
+            .into_bytes();
+            ef.extend_from_slice(&flated);
+            ef.extend_from_slice(b"\nendstream");
+            objs[2] = ef;
+            let pdf = assemble_pdf_from_objects(&objs, 1);
+            let err = verify_pdfa3_facturx_container(&pdf).expect_err(&format!(
+                "array-form DecodeParms with Predictor 12 ({dp_clause}) MUST be rejected"
+            ));
+            assert!(
+                err.contains("Predictor 12"),
+                "expected Predictor 12 error for {dp_clause}, got: {err}"
+            );
+        }
+
+        // Array-form `/DecodeParms [ null << /Predictor 1 >> ]` on stacked filter array MUST pass!
+        let mut hex_encoded = String::with_capacity(flated.len() * 2 + 1);
+        for b in &flated {
+            hex_encoded.push_str(&format!("{b:02X}"));
+        }
+        hex_encoded.push('>');
+        let (mut objs, _, _, _) = make_base();
+        let mut ef = format!(
+            "<< /Type /EmbeddedFile /Subtype /text#2Fxml /Filter [ /ASCIIHexDecode /FlateDecode ] /DecodeParms [ null << /Predictor 1 >> ] /Length {} >>\nstream\n",
+            hex_encoded.len()
+        )
+        .into_bytes();
+        ef.extend_from_slice(hex_encoded.as_bytes());
+        ef.extend_from_slice(b"\nendstream");
+        objs[2] = ef;
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let (_, extracted) = verify_pdfa3_facturx_container(&pdf)
+            .expect("array-form DecodeParms with Predictor 1 must succeed");
+        assert_eq!(extracted, xml);
     }
 }

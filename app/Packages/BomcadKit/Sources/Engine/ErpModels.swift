@@ -1523,8 +1523,8 @@ public struct ErpJournalReport: Decodable, Hashable, Sendable {
         public let isReversal: Bool
         public let currency: String
         public let functionalCurrency: String
-        public let totalDebit: String
-        public let totalCredit: String
+        public let totalDebit: String?
+        public let totalCredit: String?
         public let totalFunctionalDebit: String
         public let totalFunctionalCredit: String
         public let isBalanced: Bool

@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 
 use crate::ops_api::{
     build_scoped_aps_config, decimal_from_json, deserialize_decimal_flex,
-    deserialize_opt_decimal_flex, scope_mrp_input_for_actor,
+    deserialize_opt_decimal_flex, safe_join_under, scope_mrp_input_for_actor,
 };
 use crate::phase2_ops::{
     RunInvoiceMatchInput, RunShortageCopilotInput, build_docs_catalog_for_actor,
@@ -46,7 +46,7 @@ use crate::phase2_ops::{
     run_sap_repair_copilot_live, run_shortage_copilot_live, summarize_queue_for_actor,
 };
 use crate::rbac::{authorize, authorize_any_company, extract_actor_for_state};
-use crate::state::AppState;
+use crate::state::{AppState, verify_confined_real_dir};
 
 type ApiResult = Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)>;
 
@@ -902,6 +902,7 @@ async fn api_wms_scan(
         }
     };
 
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
     let proj = WmsProjection::replay(&*store, &plant).map_err(map_wms_err)?;
     let conservation = proj.verify_conservation();
@@ -967,10 +968,22 @@ async fn api_mes_stations(State(state): State<AppState>, headers: HeaderMap) -> 
                     })
                     .map(|ov| ov.overlay.clone())
                     .or_else(|| {
-                        // Compute live 3D `bomcad-fit` clearance overlay from workspace `.mesh` if present on disk!
+                        // Compute live 3D `bomcad-fit` clearance overlay from workspace `.mesh`/`.glb`/`.gltf`
+                        // inside a verified non-symlinked `<workspace>/cad/` directory only.
                         let rel = item.scene_mesh_filename.as_deref()?;
                         let basename = Path::new(rel).file_name()?.to_str()?;
-                        let mesh_path = state.inner.workspace.join("cad").join(basename);
+                        let lower = basename.to_ascii_lowercase();
+                        if !(lower.ends_with(".mesh")
+                            || lower.ends_with(".glb")
+                            || lower.ends_with(".gltf"))
+                        {
+                            return None;
+                        }
+                        let canon_ws = std::fs::canonicalize(&state.inner.workspace)
+                            .unwrap_or_else(|_| state.inner.workspace.clone());
+                        let cad_dir = canon_ws.join("cad");
+                        let real_cad = verify_confined_real_dir(&cad_dir, &canon_ws)?;
+                        let mesh_path = safe_join_under(&real_cad, basename)?;
                         if !mesh_path.is_file() {
                             return None;
                         }
@@ -1565,6 +1578,7 @@ async fn api_mes_operation(
         _ => unreachable!(),
     };
 
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
     ok_json(json!({
         "action": action_norm,
@@ -1772,6 +1786,7 @@ async fn api_mes_genealogy(
         )
         .map_err(map_erp_err)?;
 
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
     ok_json(json!({
         "link": outcome.link,
@@ -2090,6 +2105,7 @@ async fn api_mes_qa(
         )
         .map_err(map_erp_err)?;
 
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
     ok_json(json!({
         "verdict": outcome.verdict,
@@ -2418,6 +2434,7 @@ async fn api_maintenance_meter(
             reading_date,
         )
         .map_err(map_erp_err)?;
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
     let due_evaluations = reg.preview_due_pm_plans(reading_date);
 
@@ -2609,6 +2626,7 @@ async fn api_maintenance_breakdown(
             },
         )
         .map_err(map_erp_err)?;
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
 
     // Run REAL `bomcad-mrp` finite-capacity APS CTP impact simulation scoped strictly to `actor`!
@@ -2786,6 +2804,7 @@ async fn api_copilots_run_shortage(
     let before_seq = store.latest_seq().unwrap_or(0);
     let report =
         run_shortage_copilot_live(&state, &*store, &actor, &input).map_err(map_erp_err)?;
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
     let queue = ApprovalQueue::replay(&*store).map_err(map_erp_err)?;
     let queue_summary = summarize_queue_for_actor(&queue, &actor);
@@ -2854,6 +2873,7 @@ async fn api_copilots_run_invoice_match(
     let before_seq = store.latest_seq().unwrap_or(0);
     let report =
         run_invoice_match_copilot_live(&state, &*store, &actor, &input).map_err(map_erp_err)?;
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
     let queue = ApprovalQueue::replay(&*store).map_err(map_erp_err)?;
     let queue_summary = summarize_queue_for_actor(&queue, &actor);
@@ -2878,6 +2898,7 @@ async fn api_copilots_run_sap_repair(
 
     let before_seq = store.latest_seq().unwrap_or(0);
     let report = run_sap_repair_copilot_live(&state, &*store, &actor).map_err(map_erp_err)?;
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
     let queue = ApprovalQueue::replay(&*store).map_err(map_erp_err)?;
     let queue_summary = summarize_queue_for_actor(&queue, &actor);
@@ -2911,6 +2932,7 @@ async fn api_copilots_proposal_approve(
     let proposal = queue
         .approve(&*store, &id, &actor, note)
         .map_err(map_erp_err)?;
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
 
     ok_json(json!({
@@ -2944,6 +2966,7 @@ async fn api_copilots_proposal_reject(
     let proposal = queue
         .reject(&*store, &id, &actor, reason)
         .map_err(map_erp_err)?;
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
 
     ok_json(json!({
@@ -2959,12 +2982,14 @@ async fn api_copilots_proposal_execute(
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult {
     let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
+    let _write_guard = state.inner.write_lock.lock().await;
     let store = state.store();
 
     let before_seq = store.latest_seq().unwrap_or(0);
     let mut queue = ApprovalQueue::replay(&*store).map_err(map_erp_err)?;
     // Strictly enforces human RBAC (Role::Agent -> 403) AND atomic optimistic-lock idempotency (double-execute -> 409)!
     let proposal = queue.execute(&*store, &id, &actor).map_err(map_erp_err)?;
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
 
     ok_json(json!({

@@ -107,8 +107,8 @@ fn build_2014_motorized_reel(store: &dyn EventStore, admin: &Actor) -> Installed
             sales_order_id: Some("SO-2014-0441".into()),
             wbs_id: None,
             site_location: SiteLocation {
-                site_name: "Hamburg Container Terminal Burchardkai — Crane #14".into(),
-                street: "Am Vulkanhafen 30".into(),
+                site_name: "HarborLift North Sea Terminal — Crane #14".into(),
+                street: "Hafenbeckenallee 14".into(),
                 city: "Hamburg".into(),
                 state: "HH".into(),
                 country_iso2: "DE".into(),
@@ -268,13 +268,13 @@ fn twelve_year_old_cable_reel_3d_pick_walks_three_chained_ecos_with_adapter_kit(
 
     // Build canonical TaxInvoice & balanced DR 1200 / CR 4200 (+ CR 2200 19% DE USt) JournalEntry!
     let seller = PartyTaxInfo {
-        legal_name: "Vahle GmbH & Co. KG".into(),
+        legal_name: "VoltTrack Motion Systems GmbH".into(),
         tax_id: "DE123456789".into(),
         country_iso2: "DE".into(),
-        postal_code: "59174".into(),
+        postal_code: "44137".into(),
         state: "NW".into(),
-        city: "Kamen".into(),
-        street: "Westicker Str. 52".into(),
+        city: "Dortmund".into(),
+        street: "Industrieparkweg 88".into(),
         tax_regime: None,
         email: None,
         electronic_address: None,
@@ -282,13 +282,13 @@ fn twelve_year_old_cable_reel_3d_pick_walks_three_chained_ecos_with_adapter_kit(
         exemption_certificate: None,
     };
     let buyer = PartyTaxInfo {
-        legal_name: "HHLA Container Terminal Burchardkai GmbH".into(),
+        legal_name: "HarborLift North Sea Terminal GmbH".into(),
         tax_id: "DE987654321".into(),
         country_iso2: "DE".into(),
         postal_code: "20457".into(),
         state: "HH".into(),
         city: "Hamburg".into(),
-        street: "Am Vulkanhafen 30".into(),
+        street: "Hafenbeckenallee 14".into(),
         tax_regime: None,
         email: None,
         electronic_address: None,

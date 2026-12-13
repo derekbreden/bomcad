@@ -1173,11 +1173,31 @@ export async function renderFinance(stage, ctx, isStale) {
     const fxEntities = Array.isArray(fx.entities) ? fx.entities : [];
     const openFxItems = Array.isArray(fx.open_foreign_items) ? fx.open_foreign_items : [];
     const repCcy = fx.reporting_currency || "USD";
+    const missingFxRates = Array.isArray(fx.missing_fx_rates) ? fx.missing_fx_rates.filter(Boolean) : [];
+    const ctaIsNull = fx.total_cta_delta_usd === null;
+    const ctaMissing = ctaIsNull || fx.total_cta_delta_usd === undefined;
+    const fx6110IsNull = fx.total_unrealized_fx_6110 === null;
+    const fx6110Missing = fx6110IsNull || fx.total_unrealized_fx_6110 === undefined;
+    const ctaTotalDisplay = ctaIsNull
+      ? "Incomplete (FX Missing)"
+      : ctaMissing
+        ? "—"
+        : fmtMoney(fx.total_cta_delta_usd, repCcy, { signed: true });
+    const fx6110TotalDisplay = fx6110IsNull
+      ? "Incomplete (FX Missing)"
+      : fx6110Missing
+        ? "—"
+        : fmtMoney(fx.total_unrealized_fx_6110, repCcy, { signed: true });
 
     stage.innerHTML = `
       ${renderHeader()}
 
       ${periodsError ? errorBanner(periodsError, { context: "Could not load /api/finance/periods" }) : ""}
+      ${!periodsLoading && missingFxRates.length ? banner({
+        tone: "warn",
+        title: "Incomplete FX Revaluation — Missing Exchange Rates",
+        message: `Missing FX rates: ${missingFxRates.join(", ")}. Group totals are marked incomplete until all closing and average rates are loaded.`,
+      }) : ""}
 
       ${periodsLoading ? loadingState("Loading OB52 Period Close Matrix & FAGL_FCV FX Revaluation…") : `
         <div class="kpi-grid">
@@ -1195,17 +1215,21 @@ export async function renderFinance(stage, ctx, isStale) {
           })}
           ${kpiCard({
             label: `Total CTA Translation (${fx.cta_account || "3200"})`,
-            value: fmtMoney(fx.total_cta_delta_usd ?? 0, repCcy, { signed: true }),
-            meta: `IAS 21 / ASC 830 non-mutating preview`,
-            tone: "accent",
+            value: ctaTotalDisplay,
+            meta: ctaMissing && missingFxRates.length
+              ? `Missing FX: ${missingFxRates.join(", ")}`
+              : `IAS 21 / ASC 830 non-mutating preview`,
+            tone: ctaMissing ? "warn" : "accent",
           })}
           ${kpiCard({
             label: `Open FX Unrealized (${fx.unrealized_fx_account || "6110"})`,
-            value: fmtMoney(fx.total_unrealized_fx_6110 ?? 0, repCcy, { signed: true }),
+            value: fx6110TotalDisplay,
             meta: fx.total_unrealized_fx_6110_by_currency && Object.keys(fx.total_unrealized_fx_6110_by_currency).length
               ? `${openFxItems.length} open items · ${Object.entries(fx.total_unrealized_fx_6110_by_currency).sort(([a], [b]) => a.localeCompare(b)).map(([c, v]) => `${c} ${fmtMoney(v, c, { signed: true })}`).join(" · ")}`
-              : `${openFxItems.length} open foreign-currency AP/AR items`,
-            tone: openFxItems.length ? "warn" : "pass",
+              : fx6110Missing && missingFxRates.length
+                ? `Missing FX: ${missingFxRates.join(", ")}`
+                : `${openFxItems.length} open foreign-currency AP/AR items`,
+            tone: fx6110Missing || openFxItems.length ? "warn" : "pass",
           })}
         </div>
 
@@ -1310,19 +1334,19 @@ export async function renderFinance(stage, ctx, isStale) {
                         </td>
                         <td class="mono">${badge(e.functional_currency, "neutral")}</td>
                         <td class="num mono">${esc(fmtMoney(e.book_balance_local, e.functional_currency))}</td>
-                        <td class="num mono">${esc(fmtNum(e.average_fx_rate, 6))}</td>
-                        <td class="num mono">${esc(fmtNum(e.closing_fx_rate, 6))}</td>
-                        <td class="num mono">${esc(fmtMoney(e.book_usd, repCcy))}</td>
-                        <td class="num mono">${esc(fmtMoney(e.revalued_usd, repCcy))}</td>
-                        <td class="num mono ${toNum(e.unrealized_delta_usd, 0) >= 0 ? "text-pass" : "text-danger"}">${esc(fmtMoney(e.unrealized_delta_usd, repCcy, { signed: true }))}</td>
-                        <td class="num mono"><strong>${esc(fmtMoney(e.cta_adjustment_3200, repCcy, { signed: true }))}</strong></td>
-                        <td class="num mono">${esc(fmtMoney(e.open_foreign_unrealized_6110, e.functional_currency, { signed: true }))}</td>
+                        <td class="num mono">${esc(e.average_fx_rate == null ? "—" : fmtNum(e.average_fx_rate, 6))}</td>
+                        <td class="num mono">${esc(e.closing_fx_rate == null ? "—" : fmtNum(e.closing_fx_rate, 6))}</td>
+                        <td class="num mono">${esc(e.book_usd == null ? "—" : fmtMoney(e.book_usd, repCcy))}</td>
+                        <td class="num mono">${esc(e.revalued_usd == null ? "—" : fmtMoney(e.revalued_usd, repCcy))}</td>
+                        <td class="num mono ${e.unrealized_delta_usd == null ? "muted" : toNum(e.unrealized_delta_usd, 0) >= 0 ? "text-pass" : "text-danger"}">${esc(e.unrealized_delta_usd == null ? "—" : fmtMoney(e.unrealized_delta_usd, repCcy, { signed: true }))}</td>
+                        <td class="num mono">${e.cta_adjustment_3200 == null ? badge("Incomplete (FX Missing)", "warn") : `<strong>${esc(fmtMoney(e.cta_adjustment_3200, repCcy, { signed: true }))}</strong>`}</td>
+                        <td class="num mono">${esc(e.open_foreign_unrealized_6110 == null ? "—" : fmtMoney(e.open_foreign_unrealized_6110, e.functional_currency, { signed: true }))}</td>
                       </tr>
                     `).join("")}
                     <tr class="row-total">
                       <td colspan="8">Total Group CTA Translation Preview (${esc(fx.cta_account || "3200")})</td>
-                      <td class="num mono">${esc(fmtMoney(fx.total_cta_delta_usd ?? 0, repCcy, { signed: true }))}</td>
-                      <td class="num mono">${esc(fmtMoney(fx.total_unrealized_fx_6110 ?? 0, repCcy, { signed: true }))}</td>
+                      <td class="num mono">${esc(ctaTotalDisplay)}</td>
+                      <td class="num mono">${esc(fx6110TotalDisplay)}</td>
                     </tr>
                   </tbody>
                 </table>

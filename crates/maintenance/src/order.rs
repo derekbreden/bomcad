@@ -106,7 +106,9 @@ impl SparePartReservation {
     }
 
     pub fn remaining_reserved_qty(&self) -> Decimal {
-        (self.reserved_qty - self.issued_qty).max(Decimal::ZERO)
+        self.reserved_qty
+            .saturating_sub(self.issued_qty)
+            .max(Decimal::ZERO)
     }
 }
 
@@ -287,14 +289,55 @@ pub struct MaintenanceOrder {
 
 impl MaintenanceOrder {
     pub fn total_labor_hours(&self) -> Decimal {
-        self.labor_entries.iter().map(|e| e.hours).sum()
+        self.labor_entries
+            .iter()
+            .fold(Decimal::ZERO, |acc, e| acc.saturating_add(e.hours))
     }
 
-    /// Recomputes `total_parts_cost`, `total_labor_cost`, and `total_maintenance_cost` from line records.
-    pub fn recompute_costs(&mut self) {
-        self.total_parts_cost = self.issued_spares.iter().map(|s| s.line_cost).sum();
-        self.total_labor_cost = self.labor_entries.iter().map(|l| l.cost).sum();
-        self.total_maintenance_cost = self.total_parts_cost + self.total_labor_cost;
+    pub(crate) fn checked_total_labor_hours(&self) -> ErpResult<Decimal> {
+        let mut total = Decimal::ZERO;
+        for e in &self.labor_entries {
+            total = total.checked_add(e.hours).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "total labor hours decimal overflow on maintenance order '{}'",
+                    self.order_id
+                ))
+            })?;
+        }
+        Ok(total)
+    }
+
+    /// Recomputes `total_parts_cost`, `total_labor_cost`, and `total_maintenance_cost` from line
+    /// records using checked Decimal arithmetic.
+    pub fn recompute_costs(&mut self) -> ErpResult<()> {
+        let mut parts_cost = Decimal::ZERO;
+        for s in &self.issued_spares {
+            parts_cost = parts_cost.checked_add(s.line_cost).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "total_parts_cost decimal overflow on maintenance order '{}'",
+                    self.order_id
+                ))
+            })?;
+        }
+        let mut labor_cost = Decimal::ZERO;
+        for l in &self.labor_entries {
+            labor_cost = labor_cost.checked_add(l.cost).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "total_labor_cost decimal overflow on maintenance order '{}'",
+                    self.order_id
+                ))
+            })?;
+        }
+        let total = parts_cost.checked_add(labor_cost).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "total_maintenance_cost decimal overflow on maintenance order '{}'",
+                self.order_id
+            ))
+        })?;
+        self.total_parts_cost = parts_cost;
+        self.total_labor_cost = labor_cost;
+        self.total_maintenance_cost = total;
+        Ok(())
     }
 
     /// Builds a balanced Universal Journal Entry (`DR 5210 Machine Overhead / CR Inventory + Labor`)
@@ -309,7 +352,15 @@ impl MaintenanceOrder {
         inventory_account: Option<&str>,
         labor_account: Option<&str>,
     ) -> ErpResult<Option<JournalEntry>> {
-        let total = self.total_parts_cost + self.total_labor_cost;
+        let total = self
+            .total_parts_cost
+            .checked_add(self.total_labor_cost)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "maintenance cost journal total overflow on order '{}'",
+                    self.order_id
+                ))
+            })?;
         if total <= Decimal::ZERO {
             return Ok(None);
         }
@@ -354,7 +405,7 @@ impl MaintenanceOrder {
 
         // CR 5200 Direct Labor Applied for actual technician hours.
         if self.total_labor_cost > Decimal::ZERO {
-            let total_hrs = self.total_labor_hours();
+            let total_hrs = self.checked_total_labor_hours()?;
             let mut cr_labor = JournalLine::credit(
                 cr_labor_acct,
                 self.total_labor_cost,
@@ -410,7 +461,13 @@ pub(crate) fn validate_labor_input(
             input.hourly_rate
         )));
     }
-    let cost = round_money(input.hours * input.hourly_rate, currency);
+    let raw_cost = input.hours.checked_mul(input.hourly_rate).ok_or_else(|| {
+        ErpError::Validation(format!(
+            "labor cost decimal overflow ({} hours * {} hourly_rate)",
+            input.hours, input.hourly_rate
+        ))
+    })?;
+    let cost = round_money(raw_cost, currency);
     Ok(MaintenanceLaborEntry {
         technician_id: input.technician_id.clone(),
         work_date: input.work_date,

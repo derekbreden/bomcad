@@ -288,6 +288,18 @@ pub struct PreparedMovement {
     pub stock_expected_version: u64,
 }
 
+/// Validated multi-slice STO rescue (`641` + `101-STO` intra-company or intercompany) prepared
+/// for a single atomic [`EventStore::append_expected_all`] commit with zero `1390` stranding window.
+#[derive(Debug, Clone)]
+pub struct PreparedStoRescue {
+    pub events: Vec<EventEnvelope>,
+    pub ship_event_ids: Vec<EventId>,
+    pub receive_event_ids: Vec<EventId>,
+    pub journal_ids: Vec<String>,
+    pub stock_aggregate_id: String,
+    pub stock_expected_version: u64,
+}
+
 impl LedgerService {
     /// Enforces RBAC, validates stock availability & UoM conversion, computes exact valuation and
     /// cost-layer deltas, builds a balanced Universal Journal entry (`ACDOCA`), and prepares
@@ -303,6 +315,40 @@ impl LedgerService {
         movement: MovementRequest,
         stock_event_id_override: Option<EventId>,
         journal_event_id_override: Option<EventId>,
+    ) -> ErpResult<PreparedMovement> {
+        let stock_aggregate_id = movement.part_id.as_str().to_string();
+        let stock_expected_version = store
+            .query(&EventFilter {
+                aggregate_type: Some("stock".to_string()),
+                aggregate_id: Some(stock_aggregate_id.clone()),
+                ..Default::default()
+            })?
+            .len() as u64;
+        let ledger = StockLedger::project(store, &movement.company)?;
+        Self::prepare_movement_on_ledger(
+            store,
+            &ledger,
+            actor,
+            policy,
+            movement,
+            stock_event_id_override,
+            journal_event_id_override,
+            stock_aggregate_id,
+            stock_expected_version,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_movement_on_ledger(
+        store: &dyn EventStore,
+        ledger: &StockLedger,
+        actor: &Actor,
+        policy: &LedgerPolicy,
+        movement: MovementRequest,
+        stock_event_id_override: Option<EventId>,
+        journal_event_id_override: Option<EventId>,
+        stock_aggregate_id: String,
+        stock_expected_version: u64,
     ) -> ErpResult<PreparedMovement> {
         if movement.movement_type == MovementType::Reversal {
             return Err(ErpError::Validation(
@@ -406,28 +452,19 @@ impl LedgerService {
             )));
         }
 
-        // 3. Project current state, observe exact aggregate version, and determine monotonic timestamp
-        let stock_aggregate_id = movement.part_id.as_str().to_string();
-        let stock_expected_version = store
-            .query(&EventFilter {
-                aggregate_type: Some("stock".to_string()),
-                aggregate_id: Some(stock_aggregate_id.clone()),
-                ..Default::default()
-            })?
-            .len() as u64;
-        let ledger = StockLedger::project(store, &movement.company)?;
+        // 3. Validate valuation compatibility and determine monotonic timestamp on `ledger`
         let enforce_std_match = matches!(
             movement.movement_type,
             MovementType::GoodsReceiptPo | MovementType::GoodsReceiptFromOrder
         ) || (movement.movement_type == MovementType::CycleCountAdjustment
             && base_qty.value > Decimal::ZERO);
         ensure_valuation_method_compatible(
-            &ledger,
+            ledger,
             &movement.part_id,
             part_cfg.valuation_method,
             enforce_std_match,
         )?;
-        let occurred_at = resolve_occurred_at(&ledger, movement.posting_date, movement.occurred_at);
+        let occurred_at = resolve_occurred_at(ledger, movement.posting_date, movement.occurred_at);
 
         let fx_rate = resolve_fx_rate(policy, tx_ccy, func_ccy, movement.posting_date, movement.fx_rate)?;
         let stock_event_id = stock_event_id_override.unwrap_or_else(EventId::now);
@@ -439,7 +476,7 @@ impl LedgerService {
 
         let (payload, journal_entry, variance) = match movement.movement_type {
             MovementType::GoodsReceiptPo => Self::build_goods_receipt_po(
-                &ledger,
+                ledger,
                 &part_cfg,
                 &movement,
                 base_qty,
@@ -452,7 +489,7 @@ impl LedgerService {
                 actor,
             )?,
             MovementType::GoodsIssueToOrder => Self::build_goods_issue_to_order(
-                &ledger,
+                ledger,
                 &part_cfg,
                 &movement,
                 base_qty,
@@ -463,7 +500,7 @@ impl LedgerService {
                 actor,
             )?,
             MovementType::GoodsReceiptFromOrder => Self::build_goods_receipt_from_order(
-                &ledger,
+                ledger,
                 &part_cfg,
                 &movement,
                 base_qty,
@@ -476,7 +513,7 @@ impl LedgerService {
                 actor,
             )?,
             MovementType::StorageTransfer => Self::build_storage_transfer(
-                &ledger,
+                ledger,
                 &part_cfg,
                 &movement,
                 base_qty,
@@ -487,7 +524,7 @@ impl LedgerService {
                 actor,
             )?,
             MovementType::PlantTransfer => Self::build_plant_transfer(
-                &ledger,
+                ledger,
                 &part_cfg,
                 &movement,
                 base_qty,
@@ -498,7 +535,7 @@ impl LedgerService {
                 actor,
             )?,
             MovementType::StoShip => Self::build_sto_ship(
-                &ledger,
+                ledger,
                 &part_cfg,
                 &movement,
                 base_qty,
@@ -509,7 +546,7 @@ impl LedgerService {
                 actor,
             )?,
             MovementType::StoReceive => Self::build_intracompany_sto_receive(
-                &ledger,
+                ledger,
                 &part_cfg,
                 &movement,
                 base_qty,
@@ -520,7 +557,7 @@ impl LedgerService {
                 actor,
             )?,
             MovementType::SalesDelivery => Self::build_sales_delivery(
-                &ledger,
+                ledger,
                 &part_cfg,
                 &movement,
                 base_qty,
@@ -531,7 +568,7 @@ impl LedgerService {
                 actor,
             )?,
             MovementType::Scrap => Self::build_scrap(
-                &ledger,
+                ledger,
                 &part_cfg,
                 &movement,
                 base_qty,
@@ -542,7 +579,7 @@ impl LedgerService {
                 actor,
             )?,
             MovementType::CycleCountAdjustment => Self::build_cycle_count(
-                &ledger,
+                ledger,
                 &part_cfg,
                 &movement,
                 base_qty,
@@ -555,7 +592,7 @@ impl LedgerService {
                 actor,
             )?,
             MovementType::MoveToQuarantine => Self::build_move_to_quarantine(
-                &ledger,
+                ledger,
                 &part_cfg,
                 &movement,
                 base_qty,
@@ -566,7 +603,7 @@ impl LedgerService {
                 actor,
             )?,
             MovementType::ReleaseFromQuarantine => Self::build_release_from_quarantine(
-                &ledger,
+                ledger,
                 &part_cfg,
                 &movement,
                 base_qty,
@@ -577,14 +614,14 @@ impl LedgerService {
                 actor,
             )?,
             MovementType::Reserve => Self::build_reserve(
-                &ledger,
+                ledger,
                 &part_cfg,
                 &movement,
                 base_qty,
                 func_ccy,
             )?,
             MovementType::Unreserve => Self::build_unreserve(
-                &ledger,
+                ledger,
                 &part_cfg,
                 &movement,
                 base_qty,
@@ -595,8 +632,8 @@ impl LedgerService {
             }
         };
 
-        ensure_not_backdated_before_active_mr21(&ledger, &payload, movement.posting_date)?;
-        ensure_not_backdated_before_subsequent_movements(&ledger, &payload, movement.posting_date)?;
+        ensure_not_backdated_before_active_mr21(ledger, &payload, movement.posting_date)?;
+        ensure_not_backdated_before_subsequent_movements(ledger, &payload, movement.posting_date)?;
 
         let total_value = Money::new(payload.total_value, func_ccy);
 
@@ -644,6 +681,196 @@ impl LedgerService {
             base_qty: Qty::new(payload.base_qty, payload.base_unit),
             total_value,
             variance,
+            stock_aggregate_id,
+            stock_expected_version,
+        })
+    }
+
+    /// Prepares a multi-slice STO rescue (`641` + `101-STO`, intra-company or intercompany) in
+    /// memory against cloned [`StockLedger`] projections so the caller can commit ALL ship and
+    /// receive stock + journal events in ONE atomic [`EventStore::append_expected_all`] call,
+    /// eliminating any `1390 InTransit` stranding window on crash or I/O failure.
+    pub fn prepare_sto_rescue_batch(
+        store: &dyn EventStore,
+        actor: &Actor,
+        policy: &LedgerPolicy,
+        pairs: Vec<(MovementRequest, MovementRequest)>,
+    ) -> ErpResult<PreparedStoRescue> {
+        if pairs.is_empty() {
+            return Err(ErpError::Validation(
+                "STO rescue batch must contain at least one ship/receive pair".into(),
+            ));
+        }
+        let from_company = pairs[0].0.company.clone();
+        let to_company = pairs[0].1.company.clone();
+        let part_id = pairs[0].0.part_id.clone();
+        let is_intercompany = from_company != to_company;
+
+        for (ship_req, recv_req) in &pairs {
+            if ship_req.movement_type != MovementType::StoShip
+                || recv_req.movement_type != MovementType::StoReceive
+            {
+                return Err(ErpError::Validation(
+                    "STO rescue batch pairs must be (StoShip, StoReceive)".into(),
+                ));
+            }
+            if ship_req.company != from_company
+                || recv_req.company != to_company
+                || ship_req.part_id != part_id
+                || recv_req.part_id != part_id
+            {
+                return Err(ErpError::Validation(
+                    "all STO rescue batch pairs must share the same part_id and (from_company, to_company)"
+                        .into(),
+                ));
+            }
+        }
+
+        let stock_aggregate_id = part_id.as_str().to_string();
+        let stock_expected_version = store
+            .query(&EventFilter {
+                aggregate_type: Some("stock".to_string()),
+                aggregate_id: Some(stock_aggregate_id.clone()),
+                ..Default::default()
+            })?
+            .len() as u64;
+
+        let mut sender_ledger = StockLedger::project(store, &from_company)?;
+        let mut recv_ledger = if is_intercompany {
+            Some(StockLedger::project(store, &to_company)?)
+        } else {
+            None
+        };
+
+        let mut all_events = Vec::new();
+        let mut ship_event_ids = Vec::with_capacity(pairs.len());
+        let mut receive_event_ids = Vec::with_capacity(pairs.len());
+        let mut journal_ids = Vec::new();
+
+        for (ship_req, recv_req) in pairs {
+            // 1. Prepare 641 StoShip against current in-memory sender_ledger
+            let prepared_ship = Self::prepare_movement_on_ledger(
+                store,
+                &sender_ledger,
+                actor,
+                policy,
+                ship_req,
+                None,
+                None,
+                stock_aggregate_id.clone(),
+                stock_expected_version,
+            )?;
+            for ev in &prepared_ship.events {
+                sender_ledger.apply_envelope(ev)?;
+            }
+            ship_event_ids.push(prepared_ship.stock_event_id);
+            if let Some(je) = &prepared_ship.journal_entry
+                && !journal_ids.contains(&je.id)
+            {
+                journal_ids.push(je.id.clone());
+            }
+            all_events.extend(prepared_ship.events);
+
+            // 2. Prepare paired 101-STO StoReceive against updated in-memory ledger(s)
+            if is_intercompany {
+                let recv_co = recv_req.company.clone();
+                let src_plant = recv_req.source_plant.as_ref().unwrap_or(&recv_req.plant);
+                Authorizer::check(actor, Permission::PostStock, &recv_co, Some(&recv_req.plant))?;
+                Authorizer::check(actor, Permission::PostStock, &from_company, Some(src_plant))?;
+                ensure_period_writable_for_stock(store, actor, &recv_co, recv_req.posting_date)?;
+                ensure_period_writable_for_stock(
+                    store,
+                    actor,
+                    &from_company,
+                    recv_req.posting_date,
+                )?;
+
+                let recv_part_cfg = policy.part_config(&recv_co, &recv_req.part_id);
+                if let ValuationMethod::StandardCost { standard_unit_cost } =
+                    recv_part_cfg.valuation_method
+                    && standard_unit_cost < Decimal::ZERO
+                {
+                    return Err(ErpError::Validation(format!(
+                        "standard_unit_cost for part '{}' cannot be negative",
+                        recv_req.part_id
+                    )));
+                }
+                if let Some(uc) = recv_req.unit_cost
+                    && uc < Decimal::ZERO
+                {
+                    return Err(ErpError::Validation("unit_cost cannot be negative".into()));
+                }
+                let base_qty = recv_part_cfg.to_base_qty(recv_req.qty)?;
+                if base_qty.value <= Decimal::ZERO {
+                    return Err(ErpError::Validation(format!(
+                        "movement {:?} requires positive quantity, got {}",
+                        recv_req.movement_type, base_qty
+                    )));
+                }
+                if recv_req.serial_no.is_some() && base_qty.value.abs() != Decimal::ONE {
+                    return Err(ErpError::Validation(format!(
+                        "serialized movement must have base quantity of 1, got {}",
+                        base_qty
+                    )));
+                }
+                let r_ledger = recv_ledger.as_mut().expect("intercompany recv_ledger");
+                ensure_valuation_method_compatible(
+                    r_ledger,
+                    &recv_req.part_id,
+                    recv_part_cfg.valuation_method,
+                    true,
+                )?;
+                let recv_occurred_at =
+                    resolve_occurred_at(r_ledger, recv_req.posting_date, recv_req.occurred_at);
+                let (ic_events, ic_recv_id, _recv_je, _inv_val, _var_out) =
+                    Self::prepare_intercompany_sto_receive_on_ledgers(
+                        store,
+                        actor,
+                        policy,
+                        &sender_ledger,
+                        r_ledger,
+                        &recv_part_cfg,
+                        recv_req,
+                        base_qty,
+                        recv_occurred_at,
+                    )?;
+                for ev in &ic_events {
+                    sender_ledger.apply_envelope(ev)?;
+                    r_ledger.apply_envelope(ev)?;
+                    if ev.aggregate_type == "journal" && !journal_ids.contains(&ev.aggregate_id) {
+                        journal_ids.push(ev.aggregate_id.clone());
+                    }
+                }
+                receive_event_ids.push(ic_recv_id);
+                all_events.extend(ic_events);
+            } else {
+                let prepared_recv = Self::prepare_movement_on_ledger(
+                    store,
+                    &sender_ledger,
+                    actor,
+                    policy,
+                    recv_req,
+                    None,
+                    None,
+                    stock_aggregate_id.clone(),
+                    stock_expected_version,
+                )?;
+                for ev in &prepared_recv.events {
+                    sender_ledger.apply_envelope(ev)?;
+                    if ev.aggregate_type == "journal" && !journal_ids.contains(&ev.aggregate_id) {
+                        journal_ids.push(ev.aggregate_id.clone());
+                    }
+                }
+                receive_event_ids.push(prepared_recv.stock_event_id);
+                all_events.extend(prepared_recv.events);
+            }
+        }
+
+        Ok(PreparedStoRescue {
+            events: all_events,
+            ship_event_ids,
+            receive_event_ids,
+            journal_ids,
             stock_aggregate_id,
             stock_expected_version,
         })
@@ -786,6 +1013,22 @@ impl LedgerService {
                 "standard-cost revaluation reference must not be empty".into(),
             ));
         }
+        if let Some(ref var_acct) = cmd.variance_account
+            && matches!(
+                var_acct.as_str(),
+                accounts::INVENTORY_RAW
+                    | accounts::INVENTORY_WIP
+                    | accounts::INVENTORY_FG
+                    | accounts::INVENTORY_Q_STOCK
+                    | accounts::INVENTORY_QUARANTINE
+                    | accounts::INTERCOMPANY_IN_TRANSIT
+            )
+        {
+            return Err(ErpError::Validation(format!(
+                "standard-cost revaluation variance_account cannot be inventory control account '{}'",
+                var_acct.as_str()
+            )));
+        }
         Authorizer::check(actor, Permission::PostJournal, &cmd.company, None)?;
         ensure_period_writable_for_stock(store, actor, &cmd.company, cmd.posting_date)?;
 
@@ -832,12 +1075,13 @@ impl LedgerService {
             if first_plant.is_none() {
                 first_plant = Some(pos.key.plant.clone());
             }
-            let acct = pos.inventory_account();
             let method_changed = pos.valuation_method != new_method;
             for layer in &pos.layers {
                 if layer.remaining_qty <= Decimal::ZERO {
                     continue;
                 }
+                let layer_cls = layer.inventory_class.unwrap_or(pos.inventory_class);
+                let acct = pos.key.bucket.inventory_account(layer_cls);
                 total_qty += layer.remaining_qty;
                 let scaled = layer
                     .remaining_qty
@@ -867,7 +1111,7 @@ impl LedgerService {
                     value_delta: delta,
                     currency: func_ccy,
                     base_unit: pos.base_unit,
-                    inventory_class: pos.inventory_class,
+                    inventory_class: layer_cls,
                     valuation_method: new_method,
                 });
             }
@@ -2099,7 +2343,7 @@ impl LedgerService {
     }
 
     /// Intercompany STO receipt (`101-STO` across legal entities): atomically clears sender's
-    /// `InTransit` (`1390` -> `5050` IC COGS & `1250` IC AR / `4050` IC Rev) and receives into
+    /// `InTransit` (`1390` -> `5055` IC Seller COGS & `1250` IC AR / `4050` IC Rev) and receives into
     /// receiver's inventory (`1300`/`1320`/`1330`/`1340` + optional `5100` PPV -> `2300` IC AP).
     #[allow(clippy::too_many_arguments)]
     fn post_intercompany_sto_receive(
@@ -2115,16 +2359,86 @@ impl LedgerService {
         let sender_co = m.partner_company.clone().ok_or_else(|| {
             ErpError::Validation("intercompany StoReceive requires partner_company".into())
         })?;
+        let sender_ledger = StockLedger::project(store, &sender_co)?;
+        let (batch, recv_stock_id, recv_je, inv_value, var_out) =
+            Self::prepare_intercompany_sto_receive_on_ledgers(
+                store,
+                actor,
+                policy,
+                &sender_ledger,
+                recv_ledger,
+                recv_part_cfg,
+                m,
+                base_qty,
+                recv_occurred_at,
+            )?;
+
+        let appended = store.append(&batch)?;
+        let stock_events = appended
+            .iter()
+            .filter(|e| e.aggregate_type == "stock")
+            .cloned()
+            .collect();
+        let journal_events = appended
+            .iter()
+            .filter(|e| e.aggregate_type == "journal")
+            .cloned()
+            .collect();
+
+        Ok(PostMovementResult {
+            stock_event_id: recv_stock_id,
+            stock_events,
+            journal_events,
+            journal_entry: Some(recv_je),
+            base_qty,
+            total_value: inv_value,
+            variance: var_out,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn prepare_intercompany_sto_receive_on_ledgers(
+        store: &dyn EventStore,
+        actor: &Actor,
+        policy: &LedgerPolicy,
+        sender_ledger: &StockLedger,
+        recv_ledger: &StockLedger,
+        recv_part_cfg: &PartValuationConfig,
+        m: MovementRequest,
+        base_qty: Qty,
+        recv_occurred_at: DateTime<Utc>,
+    ) -> ErpResult<(
+        Vec<EventEnvelope>,
+        EventId,
+        JournalEntry,
+        Money,
+        Option<(AccountCode, Money)>,
+    )> {
+        let sender_co = m.partner_company.clone().ok_or_else(|| {
+            ErpError::Validation("intercompany StoReceive requires partner_company".into())
+        })?;
         ensure_period_writable_for_stock(store, actor, &m.company, m.posting_date)?;
         ensure_period_writable_for_stock(store, actor, &sender_co, m.posting_date)?;
-        let sender_ledger = StockLedger::project(store, &sender_co)?;
         let sender_part_cfg = policy.part_config(&sender_co, &m.part_id);
         ensure_valuation_method_compatible(
-            &sender_ledger,
+            sender_ledger,
             &m.part_id,
             sender_part_cfg.valuation_method,
             false,
         )?;
+        let sender_base_qty = sender_part_cfg.to_base_qty(m.qty)?;
+        if sender_base_qty.value <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "intercompany StoReceive sender quantity must be positive, got {}",
+                sender_base_qty
+            )));
+        }
+        if m.serial_no.is_some() && sender_base_qty.value.abs() != Decimal::ONE {
+            return Err(ErpError::Validation(format!(
+                "serialized intercompany StoReceive must have sender base quantity of 1, got {}",
+                sender_base_qty
+            )));
+        }
         let sender_ccy = policy.functional_currency(&sender_co);
         let recv_ccy = policy.functional_currency(&m.company);
 
@@ -2162,12 +2476,12 @@ impl LedgerService {
         );
         ensure_serial_not_on_hand(recv_ledger, &recv_dest_key)?;
 
-        // Deplete sender's InTransit stock
+        // Deplete sender's InTransit stock using sender's base-unit conversion (not receiver's).
         let sender_dep = deplete_stock(
-            &sender_ledger,
+            sender_ledger,
             &sender_transit_key,
             &sender_part_cfg,
-            base_qty.value,
+            sender_base_qty.value,
             sender_ccy,
             false,
             m.qty.unit != sender_part_cfg.base_unit,
@@ -2226,7 +2540,7 @@ impl LedgerService {
             .correlation_id
             .clone()
             .unwrap_or_else(|| format!("IC-STO-{recv_stock_id}"));
-        let sender_occurred_at = resolve_occurred_at(&sender_ledger, m.posting_date, m.occurred_at);
+        let sender_occurred_at = resolve_occurred_at(sender_ledger, m.posting_date, m.occurred_at);
 
         // Build receiver layer & valuation
         let recv_unit_cost_tx = if !m.qty.value.is_zero() {
@@ -2403,10 +2717,10 @@ impl LedgerService {
             reason: m.reason.clone(),
         };
 
-        ensure_not_backdated_before_active_mr21(&sender_ledger, &sender_payload, m.posting_date)?;
+        ensure_not_backdated_before_active_mr21(sender_ledger, &sender_payload, m.posting_date)?;
         ensure_not_backdated_before_active_mr21(recv_ledger, &recv_payload, m.posting_date)?;
         ensure_not_backdated_before_subsequent_movements(
-            &sender_ledger,
+            sender_ledger,
             &sender_payload,
             m.posting_date,
         )?;
@@ -2478,32 +2792,18 @@ impl LedgerService {
         recv_je_env.causation_id = Some(recv_stock_id);
         recv_je_env.git_commit = m.git_commit.clone();
 
-        let appended = store.append(&[
-            sender_stock_env,
-            sender_je_env,
-            recv_stock_env,
-            recv_je_env,
-        ])?;
-        let stock_events = appended
-            .iter()
-            .filter(|e| e.aggregate_type == "stock")
-            .cloned()
-            .collect();
-        let journal_events = appended
-            .iter()
-            .filter(|e| e.aggregate_type == "journal")
-            .cloned()
-            .collect();
-
-        Ok(PostMovementResult {
-            stock_event_id: recv_stock_id,
-            stock_events,
-            journal_events,
-            journal_entry: Some(recv_je),
-            base_qty,
-            total_value: Money::new(rv.inv_value_func, recv_ccy),
-            variance: var_out,
-        })
+        Ok((
+            vec![
+                sender_stock_env,
+                sender_je_env,
+                recv_stock_env,
+                recv_je_env,
+            ],
+            recv_stock_id,
+            recv_je,
+            Money::new(rv.inv_value_func, recv_ccy),
+            var_out,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3719,7 +4019,7 @@ fn deplete_stock(
                     value_delta: -taken_val,
                     currency: func_ccy,
                     base_unit: part_cfg.base_unit,
-                    inventory_class: pos.inventory_class,
+                    inventory_class: layer.inventory_class.unwrap_or(pos.inventory_class),
                     valuation_method: pos.valuation_method,
                 });
                 consumed_slices.push((layer.clone(), take, taken_val));
@@ -3820,7 +4120,7 @@ fn deplete_stock(
                     value_delta: -take_val,
                     currency: func_ccy,
                     base_unit: part_cfg.base_unit,
-                    inventory_class: pos.inventory_class,
+                    inventory_class: layer.inventory_class.unwrap_or(pos.inventory_class),
                     valuation_method: pos.valuation_method,
                 });
                 consumed_slices.push((layer.clone(), take_qty, take_val));

@@ -492,12 +492,16 @@ impl Erp {
                     .first()
                     .map(|l| l.functional_currency)
                     .unwrap_or(primary_ccy);
+                let mut distinct_tx_ccys: BTreeSet<Currency> = BTreeSet::new();
+                let mut distinct_fn_ccys: BTreeSet<Currency> = BTreeSet::new();
 
                 let lines_json: Vec<Value> = e
                     .lines
                     .iter()
                     .enumerate()
                     .map(|(idx, l)| {
+                        distinct_tx_ccys.insert(l.currency);
+                        distinct_fn_ccys.insert(l.functional_currency);
                         tx_debit += l.debit;
                         tx_credit += l.credit;
                         fn_debit += l.functional_debit;
@@ -533,6 +537,27 @@ impl Erp {
                     })
                     .collect();
 
+                let is_mixed_tx = distinct_tx_ccys.len() > 1;
+                let is_mixed_fn = distinct_fn_ccys.len() > 1;
+                let (entry_ccy, total_debit_val, total_credit_val) = if is_mixed_tx {
+                    ("MIXED", Value::Null, Value::Null)
+                } else {
+                    (
+                        primary_ccy.as_str(),
+                        json!(format_currency_amount(tx_debit, primary_ccy)),
+                        json!(format_currency_amount(tx_credit, primary_ccy)),
+                    )
+                };
+                let (entry_fn_ccy, total_fn_debit_val, total_fn_credit_val) = if is_mixed_fn {
+                    ("MIXED", Value::Null, Value::Null)
+                } else {
+                    (
+                        primary_fn_ccy.as_str(),
+                        json!(format_currency_amount(fn_debit, primary_fn_ccy)),
+                        json!(format_currency_amount(fn_credit, primary_fn_ccy)),
+                    )
+                };
+
                 let entry_balanced = e.validate_balanced().is_ok();
                 json!({
                     "id": e.id,
@@ -550,12 +575,12 @@ impl Erp {
                     "source_event_id": e.source_event_id.map(|id| id.to_string()),
                     "reverses_entry_id": e.reverses_entry_id,
                     "is_reversal": e.reverses_entry_id.is_some() || row.event_type == "journal.reversed",
-                    "currency": primary_ccy.as_str(),
-                    "functional_currency": primary_fn_ccy.as_str(),
-                    "total_debit": format_currency_amount(tx_debit, primary_ccy),
-                    "total_credit": format_currency_amount(tx_credit, primary_ccy),
-                    "total_functional_debit": format_currency_amount(fn_debit, primary_fn_ccy),
-                    "total_functional_credit": format_currency_amount(fn_credit, primary_fn_ccy),
+                    "currency": entry_ccy,
+                    "functional_currency": entry_fn_ccy,
+                    "total_debit": total_debit_val,
+                    "total_credit": total_credit_val,
+                    "total_functional_debit": total_fn_debit_val,
+                    "total_functional_credit": total_fn_credit_val,
                     "is_balanced": entry_balanced,
                     "line_count": lines_json.len(),
                     "lines": lines_json,
@@ -717,7 +742,11 @@ impl Erp {
             ));
         }
 
+        let _perm_guard = PrivateWorkspacePermissionGuard {
+            ws_path: ws_path.clone(),
+        };
         let ctx = self.open_workspace(&ws_path, false, false)?;
+        preserve_private_workspace_permissions(&ws_path);
         let store = ctx.store.as_ref();
 
         // Fail-closed plant-to-company resolution: never allow plant-only scope to leave
@@ -791,6 +820,7 @@ impl Erp {
         let after_seq = store.latest_seq().unwrap_or(before_seq);
         let events_emitted = after_seq.saturating_sub(before_seq);
         let summary = queue.summary_for_actor(&actor);
+        preserve_private_workspace_permissions(&ws_path);
 
         Ok(json!({
             "workspace": ws_path.to_string_lossy(),
@@ -807,6 +837,108 @@ impl Erp {
                 "rejected": summary.rejected,
             },
         }))
+    }
+}
+
+// ============================================================================
+// Private Workspace Unix Permission Preservation (Owner-Only Workspaces)
+// ============================================================================
+
+struct PrivateWorkspacePermissionGuard {
+    ws_path: PathBuf,
+}
+
+impl Drop for PrivateWorkspacePermissionGuard {
+    fn drop(&mut self) {
+        preserve_private_workspace_permissions(&self.ws_path);
+    }
+}
+
+#[cfg(unix)]
+fn is_owner_only_path(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|m| !m.file_type().is_symlink() && (m.permissions().mode() & 0o077) == 0)
+}
+
+#[cfg(unix)]
+fn strip_group_other_bits_if_regular(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || (!meta.is_dir() && !meta.is_file()) {
+        return;
+    }
+    let cur = meta.permissions().mode() & 0o777;
+    let target = cur & !0o077;
+    if cur != target {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(target));
+    }
+}
+
+#[cfg(unix)]
+fn tighten_sqlite_and_sidecars(db_path: &Path) {
+    strip_group_other_bits_if_regular(db_path);
+    if let Some(name) = db_path.file_name().and_then(|n| n.to_str())
+        && let Some(parent) = db_path.parent()
+    {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            strip_group_other_bits_if_regular(&parent.join(format!("{name}{suffix}")));
+        }
+    }
+}
+
+fn preserve_private_workspace_permissions(workspace: &Path) {
+    #[cfg(unix)]
+    {
+        let canon_ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        let db_path = canon_ws.join("server.sqlite");
+        let dot_bomcad = canon_ws.join(".bomcad");
+        let tier1_db = dot_bomcad.join("ledger.sqlite");
+        let is_private_ws = is_owner_only_path(&canon_ws)
+            || is_owner_only_path(&db_path)
+            || is_owner_only_path(&tier1_db);
+        if !is_private_ws {
+            return;
+        }
+
+        tighten_sqlite_and_sidecars(&db_path);
+        strip_group_other_bits_if_regular(&dot_bomcad);
+        strip_group_other_bits_if_regular(&dot_bomcad.join("cpq-cache"));
+        tighten_sqlite_and_sidecars(&tier1_db);
+
+        let ledger_dir = canon_ws.join("ledger");
+        strip_group_other_bits_if_regular(&ledger_dir);
+        for sub in ["events", "checkpoints"] {
+            let sub_dir = ledger_dir.join(sub);
+            strip_group_other_bits_if_regular(&sub_dir);
+            let sub_is_real_dir = fs::symlink_metadata(&sub_dir)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+            if !sub_is_real_dir {
+                continue;
+            }
+            if let Ok(entries) = fs::read_dir(&sub_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    strip_group_other_bits_if_regular(&p);
+                    let is_real_dir = fs::symlink_metadata(&p)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+                    if is_real_dir
+                        && let Ok(inner) = fs::read_dir(&p)
+                    {
+                        for child in inner.flatten() {
+                            strip_group_other_bits_if_regular(&child.path());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = workspace;
     }
 }
 
@@ -1123,12 +1255,18 @@ fn build_ob52_matrix(
         period_cols.push(fp);
     }
 
-    // Replay sticky period status transitions per (COMPANY_UPPER, PERIOD_KEY) in seq order.
+    // Replay sticky period status transitions per (COMPANY_UPPER, PERIOD_KEY) in canonical
+    // `(occurred_at, id)` order matching `FinanceEngine::period_status` and `EventStore::query`.
     let mut ordered_period_events: Vec<&EventEnvelope> = events
         .iter()
         .filter(|ev| ev.aggregate_type == "period")
         .collect();
-    ordered_period_events.sort_by_key(|ev| ev.seq.unwrap_or(0));
+    ordered_period_events.sort_by(|a, b| {
+        a.occurred_at
+            .cmp(&b.occurred_at)
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.seq.cmp(&b.seq))
+    });
 
     let mut period_states: BTreeMap<(String, String), PeriodCellState> = BTreeMap::new();
     for ev in ordered_period_events {

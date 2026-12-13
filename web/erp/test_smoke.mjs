@@ -2080,5 +2080,141 @@ await test("Behavioral: ACDOCA Universal Journal displays EUR, MXN, USD separate
   assert.ok(!usOnlyStage.innerHTML.includes('data-currency="EUR"') && !usOnlyStage.innerHTML.includes('data-currency="MXN"'), "Filtered US01 view must exclude EUR and MXN");
 });
 
+await test("Behavioral (RT3-P1-5): statusTone structural negation guard blocks all negated/privative false-positive pass badges", async () => {
+  const ui = await import(pathToFileURL(path.join(ERP_ROOT, "lib/ui.js")).href);
+
+  for (const neg of [
+    "not_compliant",
+    "NotCompliant",
+    "non_valid",
+    "in-valid",
+    "non_balanced",
+    "un-balanced",
+    "non_reconciled",
+    "un-reconciled",
+    "de-commissioned",
+    "not_commissioned",
+    "non_operational",
+    "not_in_service",
+    "not_passed",
+    "0 passed",
+    "not_complete",
+    "mis-matched",
+    "does_not_fit",
+    "no_fit",
+    "interference_fit",
+    "non_ok",
+    "un-approved",
+    "dis_approved",
+    "un-verified",
+    "not_healthy",
+    "not_received",
+    "not_shipped",
+    "SafetyStockBreach",
+    "safety_stock_breach",
+    "failed_to_ship",
+    "cannot_verify",
+    "did_not_pass",
+    "never_approved",
+    "zero_passed",
+  ]) {
+    assert.equal(ui.statusTone(neg), "danger", `statusTone(${JSON.stringify(neg)}) must be 'danger', got '${ui.statusTone(neg)}'`);
+  }
+
+  for (const [label, expected] of [
+    ["partially_shipped", "warn"],
+    ["PartiallyShipped", "warn"],
+    ["partially_received", "warn"],
+    ["PartiallyReceived", "warn"],
+    ["under_repair", "warn"],
+    ["UnderRepair", "warn"],
+    ["not_closed", "warn"],
+    ["unclosed", "warn"],
+    ["soft_closed", "warn"],
+    ["unrestricted", "neutral"],
+    ["Unrestricted", "neutral"],
+    ["unlocked", "pass"],
+    ["Unlocked", "pass"],
+    ["compliant", "pass"],
+    ["operational", "pass"],
+    ["4 passed", "pass"],
+  ]) {
+    assert.equal(ui.statusTone(label), expected, `statusTone(${JSON.stringify(label)}) must be '${expected}', got '${ui.statusTone(label)}'`);
+  }
+});
+
+await test("Behavioral (RT1-P1-3): FAGL_FCV view renders Incomplete (FX Missing) & warning banner for null FX totals (never +$0.00 USD)", async () => {
+  const { renderFinance } = await import(pathToFileURL(path.join(ERP_ROOT, "views/finance.js")).href);
+
+  const stage = makeInteractiveStageStub();
+  await renderFinance(
+    stage,
+    makeCtxStub({
+      ...serverShapedApi,
+      financePeriods: async () => ({
+        fiscal_year: 2026,
+        as_of: "2026-12-31",
+        next_open_period: "2027-01",
+        period_columns: ["2026-12", "2027-01"],
+        companies: [
+          { company: "DE01", legal_name: "VoltTrack GmbH", functional_currency: "EUR", closed_count: 1, open_count: 1, periods: [] },
+          { company: "JP01", legal_name: "VoltTrack KK", functional_currency: "JPY", closed_count: 1, open_count: 1, periods: [] },
+        ],
+        fx_revaluation_preview: {
+          non_mutating: true,
+          as_of: "2026-12-31",
+          reporting_currency: "USD",
+          cta_account: "3200",
+          unrealized_fx_account: "6110",
+          entities: [
+            {
+              company: "DE01",
+              legal_name: "VoltTrack GmbH",
+              functional_currency: "EUR",
+              book_balance_local: "10000.00",
+              average_fx_rate: "1.100000",
+              closing_fx_rate: "1.120000",
+              book_usd: "11000.00",
+              revalued_usd: "11200.00",
+              unrealized_delta_usd: "200.00",
+              cta_adjustment_3200: "200.00",
+              open_foreign_unrealized_6110: "0.00",
+              fx_rate_missing: false,
+            },
+            {
+              company: "JP01",
+              legal_name: "VoltTrack KK",
+              functional_currency: "JPY",
+              book_balance_local: "150000",
+              average_fx_rate: null,
+              closing_fx_rate: null,
+              book_usd: null,
+              revalued_usd: null,
+              unrealized_delta_usd: null,
+              cta_adjustment_3200: null,
+              open_foreign_unrealized_6110: "0",
+              fx_rate_missing: true,
+            },
+          ],
+          open_foreign_items: [],
+          total_cta_delta_usd: null,
+          total_unrealized_fx_6110: null,
+          total_unrealized_fx_6110_by_currency: {},
+          missing_fx_rates: ["JPY->USD"],
+        },
+      }),
+    }),
+    () => false,
+  );
+  await stage.getBtn("[data-fin-top-tab]", { finTopTab: "periods" }).trigger("click");
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.ok(stage.innerHTML.includes("Incomplete (FX Missing)"), "Null FX totals must display 'Incomplete (FX Missing)'");
+  assert.ok(stage.innerHTML.includes("JPY-&gt;USD") || stage.innerHTML.includes("JPY->USD"), "Missing FX rate warning banner must list 'JPY->USD'");
+  assert.ok(stage.innerHTML.includes("banner-warn"), "Missing FX rates must render a warning banner");
+  assert.ok(!stage.innerHTML.includes("+$0.00 USD"), "Null FX totals must NEVER fabricate '+$0.00 USD'");
+  assert.ok(stage.innerHTML.includes("+$200.00 USD"), "Healthy DE01 entity CTA must still render alongside missing JP01");
+});
+
 console.log(`\nSummary: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

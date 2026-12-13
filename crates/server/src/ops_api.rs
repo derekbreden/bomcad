@@ -1542,7 +1542,7 @@ fn validate_fr_bytes(
     fmt: &str,
     filename: &str,
     fname_lower: &str,
-    _invoice_id_hint: Option<&str>,
+    invoice_id_hint: Option<&str>,
     bytes: &[u8],
 ) -> ErpResult<ValidationReport> {
     // Hybrid PDF/A-3b: verify ISO 19005-3 container, extract embedded `factur-x.xml`, and validate against D16B + Factur-X XSD!
@@ -1603,12 +1603,22 @@ fn validate_fr_bytes(
                 });
             }
         };
-        // Always validate the actual on-disk / supplied DGFiP basename (never substitute metadata hints).
+        // Always validate the actual on-disk / supplied DGFiP basename (never let metadata
+        // hints mask a non-conforming filename on disk). Only fall back to `invoice_id_hint`
+        // when the HTTP inline endpoint omitted `filename` and synthesized the `"inline.*"` placeholder.
         let base = Path::new(filename)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(filename);
-        return Ok(validate_fec_export(base, content));
+        let fec_name = if matches!(base, "inline.xml" | "inline.txt") {
+            invoice_id_hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(base)
+        } else {
+            base
+        };
+        return Ok(validate_fec_export(fec_name, content));
     }
 
     let pack = FrFacturXPack::default();

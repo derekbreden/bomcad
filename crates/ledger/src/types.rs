@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use chrono::{DateTime, NaiveDate};
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
@@ -394,30 +394,60 @@ impl LedgerPolicy {
             .unwrap_or(self.default_currency)
     }
 
+    fn convert_standard_cost(
+        &self,
+        standard_unit_cost: Decimal,
+        from_ccy: Currency,
+        to_ccy: Currency,
+    ) -> Option<Decimal> {
+        if from_ccy == to_ccy {
+            return Some(standard_unit_cost);
+        }
+        let rate = self.fx_table.rate(from_ccy, to_ccy, NaiveDate::MAX).ok()?;
+        let converted = standard_unit_cost.checked_mul(rate)?;
+        Some(
+            converted
+                .round_dp_with_strategy(6, RoundingStrategy::MidpointNearestEven)
+                .normalize(),
+        )
+    }
+
+    fn adapt_part_config_currency(
+        &self,
+        mut cfg: PartValuationConfig,
+        target_ccy: Currency,
+    ) -> PartValuationConfig {
+        if cfg.currency != target_ccy {
+            if let ValuationMethod::StandardCost { standard_unit_cost } = cfg.valuation_method {
+                cfg.valuation_method = self
+                    .convert_standard_cost(standard_unit_cost, cfg.currency, target_ccy)
+                    .map(|converted| ValuationMethod::StandardCost {
+                        standard_unit_cost: converted,
+                    })
+                    .unwrap_or(ValuationMethod::Fifo);
+            }
+            cfg.currency = target_ccy;
+        }
+        cfg
+    }
+
     pub fn part_config_for(&self, company: &CompanyCode, part_id: &PartId) -> PartValuationConfig {
+        let target_ccy = self.functional_currency(company);
         if let Some(cfg) = self
             .company_parts
             .get(&(company.clone(), part_id.clone()))
         {
-            let mut cloned = cfg.clone();
-            if let Some(co_ccy) = self.company_currencies.get(company) {
-                cloned.currency = *co_ccy;
-            }
-            return cloned;
+            return self.adapt_part_config_currency(cfg.clone(), target_ccy);
         }
         if let Some(cfg) = self.parts.get(part_id) {
-            let mut cloned = cfg.clone();
-            if let Some(co_ccy) = self.company_currencies.get(company) {
-                cloned.currency = *co_ccy;
-            }
-            return cloned;
+            return self.adapt_part_config_currency(cfg.clone(), target_ccy);
         }
         PartValuationConfig {
             part_id: part_id.clone(),
             base_unit: self.default_base_unit,
             valuation_method: self.default_valuation,
             inventory_class: self.default_inventory_class,
-            currency: self.functional_currency(company),
+            currency: target_ccy,
             unit_factors: BTreeMap::new(),
         }
     }
@@ -1109,6 +1139,8 @@ pub struct CostLayer {
     #[serde(with = "rust_decimal::serde::str")]
     pub remaining_value: Decimal,
     pub currency: Currency,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_class: Option<InventoryClass>,
 }
 
 /// Immutable per-layer quantity & valuation delta recorded inside every `stock.*` event.

@@ -245,21 +245,29 @@ impl StockLedger {
         };
 
         for ev in ordered {
-            if ev.aggregate_type == "stock" && ev.event_type.starts_with("stock.") {
-                if let Some(target) = ev.reverses {
-                    ledger.reversed_event_ids.insert(target);
-                }
-                let payload: StockEventPayload = serde_json::from_value(ev.payload.clone())?;
-                ledger.apply_stock_event(ev, payload);
-            } else if ev.aggregate_type == "journal"
-                && (ev.event_type == "journal.posted" || ev.event_type == "journal.reversed")
-            {
-                let je: JournalEntry = serde_json::from_value(ev.payload.clone())?;
-                ledger.apply_journal_entry(je);
-            }
+            ledger.apply_envelope(ev)?;
         }
 
         Ok(ledger)
+    }
+
+    pub(crate) fn apply_envelope(&mut self, ev: &EventEnvelope) -> ErpResult<()> {
+        if ev.company != self.company {
+            return Ok(());
+        }
+        if ev.aggregate_type == "stock" && ev.event_type.starts_with("stock.") {
+            if let Some(target) = ev.reverses {
+                self.reversed_event_ids.insert(target);
+            }
+            let payload: StockEventPayload = serde_json::from_value(ev.payload.clone())?;
+            self.apply_stock_event(ev, payload);
+        } else if ev.aggregate_type == "journal"
+            && (ev.event_type == "journal.posted" || ev.event_type == "journal.reversed")
+        {
+            let je: JournalEntry = serde_json::from_value(ev.payload.clone())?;
+            self.apply_journal_entry(je);
+        }
+        Ok(())
     }
 
     fn apply_stock_event(&mut self, env: &EventEnvelope, payload: StockEventPayload) {
@@ -299,12 +307,14 @@ impl StockLedger {
 
         pos.base_unit = delta.base_unit;
         pos.currency = delta.currency;
-        pos.inventory_class = delta.inventory_class;
         pos.valuation_method = delta.valuation_method;
 
         if let Some(existing) = pos.layers.iter_mut().find(|l| l.layer_id == delta.layer_id) {
             existing.remaining_qty += delta.qty_delta;
             existing.remaining_value += delta.value_delta;
+            if existing.inventory_class.is_none() {
+                existing.inventory_class = Some(delta.inventory_class);
+            }
             if existing.remaining_qty > Decimal::ZERO
                 && matches!(
                     delta.valuation_method,
@@ -325,6 +335,7 @@ impl StockLedger {
                 remaining_qty: delta.qty_delta,
                 remaining_value: delta.value_delta,
                 currency: delta.currency,
+                inventory_class: Some(delta.inventory_class),
             });
             pos.layers
                 .sort_by(|a, b| a.received_at.cmp(&b.received_at).then(a.layer_id.cmp(&b.layer_id)));
@@ -332,6 +343,11 @@ impl StockLedger {
 
         pos.layers
             .retain(|l| !l.remaining_qty.is_zero() || !l.remaining_value.is_zero());
+        if let Some(active_class) = pos.layers.last().and_then(|l| l.inventory_class) {
+            pos.inventory_class = active_class;
+        } else {
+            pos.inventory_class = delta.inventory_class;
+        }
         pos.on_hand = pos
             .layers
             .iter()
@@ -621,11 +637,15 @@ impl StockLedger {
 
         let mut subledger_stock_value = Decimal::ZERO;
         for pos in self.positions.values() {
-            let val = pos.total_value();
-            subledger_stock_value += val;
-            *subledger_by_account
-                .entry(pos.inventory_account())
-                .or_insert(Decimal::ZERO) += val;
+            for layer in &pos.layers {
+                let val = layer.remaining_value;
+                subledger_stock_value += val;
+                let cls = layer.inventory_class.unwrap_or(pos.inventory_class);
+                let acct = pos.key.bucket.inventory_account(cls);
+                *subledger_by_account
+                    .entry(acct)
+                    .or_insert(Decimal::ZERO) += val;
+            }
         }
 
         let subledger_wip_value = self.total_wip_value();

@@ -2029,7 +2029,7 @@ fn verify_pdfa3_xmp_metadata(
             )));
         }
     }
-    if find_key_pos(meta_dict, b"/Filter").is_some() {
+    if !find_dict_entries(meta_dict, b"/Filter").is_empty() {
         return Err(PdfError::Parse(
             "PDF/A-3b forbids compressed /Metadata XMP stream (ISO 19005-3 §6.6.2.1)".into(),
         ));
@@ -2038,39 +2038,7 @@ fn verify_pdfa3_xmp_metadata(
     let xmp_bytes = extract_stream_bytes(&meta_body, meta_obj_num, xref_offsets, pdf_bytes)?;
     let xmp_str = std::str::from_utf8(&xmp_bytes)
         .map_err(|_| PdfError::Parse("Catalog /Metadata XMP stream is not valid UTF-8".into()))?;
-    let xmp_clean = strip_xml_comments(xmp_str);
-
-    if !xmp_clean.contains("<x:xmpmeta") || !xmp_clean.contains("<rdf:RDF") {
-        return Err(PdfError::Parse(
-            "Catalog /Metadata XMP stream missing <x:xmpmeta>/<rdf:RDF> structure".into(),
-        ));
-    }
-    let part = parse_xmp_property(&xmp_clean, "pdfaid:part").ok_or_else(|| {
-        PdfError::Parse("XMP metadata missing pdfaid:part declaration (expected 3)".into())
-    })?;
-    if part.trim() != "3" {
-        return Err(PdfError::Parse(format!(
-            "XMP metadata pdfaid:part is '{part}', expected '3' for PDF/A-3b"
-        )));
-    }
-    let conf = parse_xmp_property(&xmp_clean, "pdfaid:conformance").ok_or_else(|| {
-        PdfError::Parse("XMP metadata missing pdfaid:conformance declaration (expected B)".into())
-    })?;
-    if conf.trim() != "B" {
-        return Err(PdfError::Parse(format!(
-            "XMP metadata pdfaid:conformance is '{conf}', expected 'B' for PDF/A-3b"
-        )));
-    }
-    let doc_filename = parse_xmp_property(&xmp_clean, "fx:DocumentFileName").ok_or_else(|| {
-        PdfError::Parse("XMP metadata missing Factur-X fx:DocumentFileName declaration".into())
-    })?;
-    let doc_filename = doc_filename.trim().to_string();
-    if doc_filename.is_empty() || !doc_filename.to_ascii_lowercase().ends_with(".xml") {
-        return Err(PdfError::Parse(format!(
-            "XMP fx:DocumentFileName '{doc_filename}' must be a non-empty .xml filename"
-        )));
-    }
-    Ok(doc_filename)
+    parse_and_verify_pdfa3_xmp(xmp_str)
 }
 
 fn verify_pdfa3_output_intents(
@@ -2122,6 +2090,8 @@ fn verify_pdfa3_output_intents(
     ))
 }
 
+const MAX_PDF_RESOURCE_DEPTH: usize = 64;
+
 fn verify_pdfa3_page_fonts(
     catalog_body: &[u8],
     xref_offsets: &BTreeMap<usize, usize>,
@@ -2132,14 +2102,16 @@ fn verify_pdfa3_page_fonts(
         PdfError::Parse("PDF/A-3b Catalog missing /Pages page tree reference".into())
     })?;
     let mut visited_nodes = BTreeSet::from([root_obj_num]);
+    let mut visited_objs = BTreeSet::new();
     let mut verified_fonts = BTreeSet::new();
     let mut page_count = 0usize;
     verify_page_tree_node(
         pages_obj_num,
-        None,
+        &[],
         xref_offsets,
         pdf_bytes,
         &mut visited_nodes,
+        &mut visited_objs,
         &mut verified_fonts,
         &mut page_count,
     )?;
@@ -2151,12 +2123,14 @@ fn verify_pdfa3_page_fonts(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_page_tree_node(
     node_obj_num: usize,
-    inherited_resources: Option<&[u8]>,
+    inherited_resources: &[Vec<u8>],
     xref_offsets: &BTreeMap<usize, usize>,
     pdf_bytes: &[u8],
     visited_nodes: &mut BTreeSet<usize>,
+    visited_objs: &mut BTreeSet<usize>,
     verified_fonts: &mut BTreeSet<usize>,
     page_count: &mut usize,
 ) -> PdfResult<()> {
@@ -2166,10 +2140,15 @@ fn verify_page_tree_node(
         )));
     }
     let node_body = slice_indirect_object(pdf_bytes, xref_offsets, node_obj_num)?;
-    let mut res_visited = BTreeSet::from([node_obj_num]);
-    let own_resources =
-        resolve_dict_after_key(&node_body, b"/Resources", xref_offsets, pdf_bytes, &mut res_visited);
-    let effective_resources = own_resources.as_deref().or(inherited_resources);
+    let own_res_vals: Vec<Vec<u8>> = find_dict_entries(&node_body, b"/Resources")
+        .into_iter()
+        .filter(|v| !is_pdf_null(v))
+        .collect();
+    let effective_res_vals: &[Vec<u8>] = if own_res_vals.is_empty() {
+        inherited_resources
+    } else {
+        &own_res_vals
+    };
 
     match parse_name_after_key(&node_body, b"/Type").as_deref() {
         Some("Pages") => {
@@ -2184,10 +2163,11 @@ fn verify_page_tree_node(
             for kid_obj in kids {
                 verify_page_tree_node(
                     kid_obj,
-                    effective_resources,
+                    effective_res_vals,
                     xref_offsets,
                     pdf_bytes,
                     visited_nodes,
+                    visited_objs,
                     verified_fonts,
                     page_count,
                 )?;
@@ -2195,26 +2175,31 @@ fn verify_page_tree_node(
         }
         Some("Page") => {
             *page_count += 1;
-            if let Some(res_dict) = effective_resources {
-                let mut f_visited = BTreeSet::from([node_obj_num]);
-                if let Some(font_res_dict) = resolve_dict_after_key(
-                    res_dict,
-                    b"/Font",
+            for res_val in effective_res_vals {
+                if let Some((res_dict, _)) = resolve_dict_value_strict(
+                    res_val,
                     xref_offsets,
                     pdf_bytes,
-                    &mut f_visited,
-                ) {
-                    for (font_alias, font_val) in iter_dict_entries(&font_res_dict) {
-                        verify_single_page_font(
-                            &font_alias,
-                            &font_val,
-                            xref_offsets,
-                            pdf_bytes,
-                            verified_fonts,
-                        )?;
-                    }
+                    visited_objs,
+                    "Page /Resources",
+                )? {
+                    verify_resources_dict(
+                        &res_dict,
+                        xref_offsets,
+                        pdf_bytes,
+                        visited_objs,
+                        verified_fonts,
+                        0,
+                    )?;
                 }
             }
+            verify_page_annotations(
+                &node_body,
+                xref_offsets,
+                pdf_bytes,
+                visited_objs,
+                verified_fonts,
+            )?;
         }
         other => {
             return Err(PdfError::Parse(format!(
@@ -2226,16 +2211,364 @@ fn verify_page_tree_node(
     Ok(())
 }
 
+fn is_stream_body(body: &[u8]) -> bool {
+    let first = skip_pdf_ws_and_comments(body, 0);
+    if !body[first..].starts_with(b"<<") {
+        return false;
+    }
+    if let Some(dict_end) = find_dict_end(body, first) {
+        let after = skip_pdf_ws_and_comments(body, dict_end);
+        body[after..].starts_with(b"stream")
+            && matches!(body.get(after + 6), Some(b'\n' | b'\r'))
+    } else {
+        false
+    }
+}
+
+fn resolve_dict_value_strict(
+    val: &[u8],
+    xref_offsets: &BTreeMap<usize, usize>,
+    pdf_bytes: &[u8],
+    visited_objs: &mut BTreeSet<usize>,
+    context: &str,
+) -> PdfResult<Option<(Vec<u8>, Option<usize>)>> {
+    let start = skip_pdf_ws_and_comments(val, 0);
+    let trimmed = &val[start..];
+    if trimmed.is_empty() || is_pdf_null(trimmed) {
+        return Ok(None);
+    }
+    if let Some((obj_num, consumed)) = parse_leading_indirect_ref(trimmed)
+        && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
+    {
+        if !visited_objs.insert(obj_num) {
+            return Ok(None);
+        }
+        let body = slice_indirect_object(pdf_bytes, xref_offsets, obj_num)?;
+        let b_start = skip_pdf_ws_and_comments(&body, 0);
+        if is_pdf_null(&body[b_start..]) {
+            return Ok(None);
+        }
+        return Ok(Some((body, Some(obj_num))));
+    }
+    if trimmed.starts_with(b"<<") {
+        let end = find_dict_end(trimmed, 0)
+            .ok_or_else(|| PdfError::Parse(format!("unclosed inline dictionary in {context}")))?;
+        return Ok(Some((trimmed[..end].to_vec(), None)));
+    }
+    Err(PdfError::Parse(format!(
+        "expected dictionary or indirect reference in {context}"
+    )))
+}
+
+fn verify_resources_dict(
+    res_dict: &[u8],
+    xref_offsets: &BTreeMap<usize, usize>,
+    pdf_bytes: &[u8],
+    visited_objs: &mut BTreeSet<usize>,
+    verified_fonts: &mut BTreeSet<usize>,
+    depth: usize,
+) -> PdfResult<()> {
+    if depth > MAX_PDF_RESOURCE_DEPTH {
+        return Err(PdfError::Parse(format!(
+            "PDF /Resources nesting exceeds maximum depth ({MAX_PDF_RESOURCE_DEPTH})"
+        )));
+    }
+
+    // 1. Verify every font in `/Resources /Font`.
+    for font_res_val in find_dict_entries(res_dict, b"/Font") {
+        if let Some((font_res_dict, _)) = resolve_dict_value_strict(
+            &font_res_val,
+            xref_offsets,
+            pdf_bytes,
+            visited_objs,
+            "/Resources /Font",
+        )? {
+            for (font_alias, font_val) in iter_dict_entries(&font_res_dict) {
+                verify_single_page_font(
+                    &font_alias,
+                    &font_val,
+                    xref_offsets,
+                    pdf_bytes,
+                    visited_objs,
+                    verified_fonts,
+                    depth + 1,
+                )?;
+            }
+        }
+    }
+
+    // 2. Recurse into Form XObjects (`/Resources /XObject` where `/Subtype /Form`) -> `/Resources`.
+    for xobj_res_val in find_dict_entries(res_dict, b"/XObject") {
+        if let Some((xobj_res_dict, _)) = resolve_dict_value_strict(
+            &xobj_res_val,
+            xref_offsets,
+            pdf_bytes,
+            visited_objs,
+            "/Resources /XObject",
+        )? {
+            for (_xobj_alias, xobj_val) in iter_dict_entries(&xobj_res_dict) {
+                let Some((xobj_body, _)) = resolve_dict_value_strict(
+                    &xobj_val,
+                    xref_offsets,
+                    pdf_bytes,
+                    visited_objs,
+                    "/Resources /XObject entry",
+                )?
+                else {
+                    continue;
+                };
+                if parse_name_after_key(&xobj_body, b"/Subtype").as_deref() == Some("Form") {
+                    for child_res_val in find_dict_entries(&xobj_body, b"/Resources") {
+                        if let Some((child_res_dict, _)) = resolve_dict_value_strict(
+                            &child_res_val,
+                            xref_offsets,
+                            pdf_bytes,
+                            visited_objs,
+                            "Form XObject /Resources",
+                        )? {
+                            verify_resources_dict(
+                                &child_res_dict,
+                                xref_offsets,
+                                pdf_bytes,
+                                visited_objs,
+                                verified_fonts,
+                                depth + 1,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Recurse into Tiling Patterns (`/Resources /Pattern` with `/PatternType 1`) -> `/Resources`.
+    for pat_res_val in find_dict_entries(res_dict, b"/Pattern") {
+        if let Some((pat_res_dict, _)) = resolve_dict_value_strict(
+            &pat_res_val,
+            xref_offsets,
+            pdf_bytes,
+            visited_objs,
+            "/Resources /Pattern",
+        )? {
+            for (_pat_alias, pat_val) in iter_dict_entries(&pat_res_dict) {
+                let Some((pat_body, _)) = resolve_dict_value_strict(
+                    &pat_val,
+                    xref_offsets,
+                    pdf_bytes,
+                    visited_objs,
+                    "/Resources /Pattern entry",
+                )?
+                else {
+                    continue;
+                };
+                if parse_usize_after_key(&pat_body, b"/PatternType") == Some(1)
+                    || find_dict_entry(&pat_body, b"/Resources").is_some()
+                {
+                    for child_res_val in find_dict_entries(&pat_body, b"/Resources") {
+                        if let Some((child_res_dict, _)) = resolve_dict_value_strict(
+                            &child_res_val,
+                            xref_offsets,
+                            pdf_bytes,
+                            visited_objs,
+                            "Tiling Pattern /Resources",
+                        )? {
+                            verify_resources_dict(
+                                &child_res_dict,
+                                xref_offsets,
+                                pdf_bytes,
+                                visited_objs,
+                                verified_fonts,
+                                depth + 1,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_page_annotations(
+    page_dict: &[u8],
+    xref_offsets: &BTreeMap<usize, usize>,
+    pdf_bytes: &[u8],
+    visited_objs: &mut BTreeSet<usize>,
+    verified_fonts: &mut BTreeSet<usize>,
+) -> PdfResult<()> {
+    for annots_val in find_dict_entries(page_dict, b"/Annots") {
+        let start = skip_pdf_ws_and_comments(&annots_val, 0);
+        let trimmed = &annots_val[start..];
+        if trimmed.is_empty() || is_pdf_null(trimmed) {
+            continue;
+        }
+        let arr_bytes = if trimmed.starts_with(b"[") {
+            let end = find_bracket_array_end(trimmed, 0)
+                .ok_or_else(|| PdfError::Parse("unclosed Page /Annots array".into()))?;
+            trimmed[..end].to_vec()
+        } else if let Some((arr_obj, consumed)) = parse_leading_indirect_ref(trimmed)
+            && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
+        {
+            if !visited_objs.insert(arr_obj) {
+                continue;
+            }
+            slice_indirect_object(pdf_bytes, xref_offsets, arr_obj)?
+        } else {
+            return Err(PdfError::Parse(
+                "invalid Page /Annots entry (expected array or indirect ref)".into(),
+            ));
+        };
+
+        let Some(arr_start) = find_byte_outside_strings(&arr_bytes, b'[') else {
+            continue;
+        };
+        let Some(arr_end) = find_bracket_array_end(&arr_bytes, arr_start) else {
+            return Err(PdfError::Parse("unclosed Page /Annots array".into()));
+        };
+        let inner = &arr_bytes[arr_start + 1..arr_end - 1];
+        let mut i = 0;
+        while i < inner.len() {
+            i = skip_pdf_ws_and_comments(inner, i);
+            if i >= inner.len() {
+                break;
+            }
+            let annot_body = if inner[i..].starts_with(b"<<") {
+                let d_end = find_dict_end(inner, i).ok_or_else(|| {
+                    PdfError::Parse("unclosed inline annotation dict in /Annots".into())
+                })?;
+                let body = inner[i..d_end].to_vec();
+                i = d_end;
+                Some(body)
+            } else if let Some((annot_obj, consumed)) = parse_leading_indirect_ref(&inner[i..]) {
+                i += consumed;
+                if visited_objs.insert(annot_obj) {
+                    Some(slice_indirect_object(pdf_bytes, xref_offsets, annot_obj)?)
+                } else {
+                    None
+                }
+            } else if inner[i] == b'(' {
+                i = skip_pdf_literal_string(inner, i);
+                None
+            } else if inner[i] == b'<' {
+                i = skip_pdf_hex_string(inner, i);
+                None
+            } else {
+                i += 1;
+                None
+            };
+
+            let Some(annot_dict) = annot_body else {
+                continue;
+            };
+            for ap_val in find_dict_entries(&annot_dict, b"/AP") {
+                let Some((ap_dict, _)) = resolve_dict_value_strict(
+                    &ap_val,
+                    xref_offsets,
+                    pdf_bytes,
+                    visited_objs,
+                    "Annotation /AP",
+                )?
+                else {
+                    continue;
+                };
+                for ap_key in [b"/N".as_slice(), b"/R".as_slice(), b"/D".as_slice()] {
+                    for entry_val in find_dict_entries(&ap_dict, ap_key) {
+                        verify_appearance_entry(
+                            &entry_val,
+                            xref_offsets,
+                            pdf_bytes,
+                            visited_objs,
+                            verified_fonts,
+                            0,
+                            true,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_appearance_entry(
+    val: &[u8],
+    xref_offsets: &BTreeMap<usize, usize>,
+    pdf_bytes: &[u8],
+    visited_objs: &mut BTreeSet<usize>,
+    verified_fonts: &mut BTreeSet<usize>,
+    depth: usize,
+    allow_subdict: bool,
+) -> PdfResult<()> {
+    if depth > MAX_PDF_RESOURCE_DEPTH {
+        return Err(PdfError::Parse(format!(
+            "Annotation /AP nesting exceeds maximum depth ({MAX_PDF_RESOURCE_DEPTH})"
+        )));
+    }
+    let Some((body, _)) = resolve_dict_value_strict(
+        val,
+        xref_offsets,
+        pdf_bytes,
+        visited_objs,
+        "Annotation /AP appearance",
+    )?
+    else {
+        return Ok(());
+    };
+
+    let is_stream = is_stream_body(&body);
+    let is_form = parse_name_after_key(&body, b"/Subtype").as_deref() == Some("Form");
+    if is_stream || is_form {
+        for child_res_val in find_dict_entries(&body, b"/Resources") {
+            if let Some((child_res_dict, _)) = resolve_dict_value_strict(
+                &child_res_val,
+                xref_offsets,
+                pdf_bytes,
+                visited_objs,
+                "Annotation /AP stream /Resources",
+            )? {
+                verify_resources_dict(
+                    &child_res_dict,
+                    xref_offsets,
+                    pdf_bytes,
+                    visited_objs,
+                    verified_fonts,
+                    depth + 1,
+                )?;
+            }
+        }
+    } else if allow_subdict {
+        for (_state, state_val) in iter_dict_entries(&body) {
+            verify_appearance_entry(
+                &state_val,
+                xref_offsets,
+                pdf_bytes,
+                visited_objs,
+                verified_fonts,
+                depth + 1,
+                false,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn verify_single_page_font(
     font_alias: &str,
     font_val: &[u8],
     xref_offsets: &BTreeMap<usize, usize>,
     pdf_bytes: &[u8],
+    visited_objs: &mut BTreeSet<usize>,
     verified_fonts: &mut BTreeSet<usize>,
+    depth: usize,
 ) -> PdfResult<()> {
-    let trimmed = skip_ws(font_val);
-    let (font_dict, font_obj_id) = if let Some((obj_num, _)) = parse_leading_indirect_ref(trimmed) {
-        if verified_fonts.contains(&obj_num) {
+    let start = skip_pdf_ws_and_comments(font_val, 0);
+    let trimmed = &font_val[start..];
+    let (font_dict, font_obj_id) = if let Some((obj_num, consumed)) =
+        parse_leading_indirect_ref(trimmed)
+        && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
+    {
+        if !verified_fonts.insert(obj_num) {
             return Ok(());
         }
         let body = slice_indirect_object(pdf_bytes, xref_offsets, obj_num)?;
@@ -2254,10 +2587,28 @@ fn verify_single_page_font(
 
     match subtype.as_str() {
         "Type3" => {
-            if find_key_pos(&font_dict, b"/CharProcs").is_none() {
+            if find_dict_entry(&font_dict, b"/CharProcs").is_none() {
                 return Err(PdfError::Parse(format!(
                     "page Type3 font /{font_alias} missing /CharProcs glyph definitions"
                 )));
+            }
+            for t3_res_val in find_dict_entries(&font_dict, b"/Resources") {
+                if let Some((t3_res_dict, _)) = resolve_dict_value_strict(
+                    &t3_res_val,
+                    xref_offsets,
+                    pdf_bytes,
+                    visited_objs,
+                    "Type3 font /Resources",
+                )? {
+                    verify_resources_dict(
+                        &t3_res_dict,
+                        xref_offsets,
+                        pdf_bytes,
+                        visited_objs,
+                        verified_fonts,
+                        depth + 1,
+                    )?;
+                }
             }
         }
         "Type0" => {
@@ -2290,9 +2641,6 @@ fn verify_single_page_font(
         }
     }
 
-    if let Some(id) = font_obj_id {
-        verified_fonts.insert(id);
-    }
     Ok(())
 }
 
@@ -2438,7 +2786,7 @@ fn try_extract_verified_xml_filespec(
         )));
     }
     let subtype = parse_name_after_key(ef_dict_slice, b"/Subtype")
-        .map(|s| decode_pdf_name_escapes(&s).to_ascii_lowercase())
+        .map(|s| s.to_ascii_lowercase())
         .ok_or_else(|| {
             PdfError::Parse(format!(
                 "PDF/A-3b /EmbeddedFile object {stream_obj_num} missing MIME /Subtype (ISO 19005-3 §6.8)"
@@ -2736,19 +3084,8 @@ fn extract_stream_bytes(
     let mut filter_visited = BTreeSet::from([obj_num]);
     let filters = parse_stream_filters(dict, xref, pdf, &mut filter_visited)?;
 
-    // Reject unsupported FlateDecode /DecodeParms /Predictor > 1.
-    if filters.iter().any(|f| f == "FlateDecode" || f == "Fl") {
-        let mut dp_visited = BTreeSet::from([obj_num]);
-        if let Some(dp_dict) =
-            resolve_dict_after_key(dict, b"/DecodeParms", xref, pdf, &mut dp_visited)
-            && let Some(pred) = parse_usize_after_key(&dp_dict, b"/Predictor")
-            && pred > 1
-        {
-            return Err(PdfError::Parse(format!(
-                "unsupported /FlateDecode /DecodeParms /Predictor {pred} in stream object {obj_num}"
-            )));
-        }
-    }
+    // Reject unsupported FlateDecode /DecodeParms /Predictor (both dict and array forms).
+    verify_flate_decode_parms(dict, obj_num, &filters, xref, pdf)?;
 
     let mut data = if raw.len() > MAX_EMBEDDED_XML_BYTES && filters.is_empty() {
         return Err(PdfError::Compression(format!(
@@ -2802,17 +3139,148 @@ fn extract_stream_bytes(
     Ok(data)
 }
 
+fn verify_flate_decode_parms(
+    dict: &[u8],
+    obj_num: usize,
+    filters: &[String],
+    xref: &BTreeMap<usize, usize>,
+    pdf: &[u8],
+) -> PdfResult<()> {
+    if !filters.iter().any(|f| f == "FlateDecode" || f == "Fl") {
+        return Ok(());
+    }
+    for dp_val in find_dict_entries(dict, b"/DecodeParms") {
+        let mut dp_visited = BTreeSet::from([obj_num]);
+        let dp_dicts = collect_decode_parms_dicts(&dp_val, xref, pdf, &mut dp_visited)?;
+        for dp_dict in dp_dicts {
+            let pred = if let Some(pred_obj) =
+                parse_indirect_ref_after_key(&dp_dict, b"/Predictor")
+            {
+                let mut pv = BTreeSet::from([obj_num]);
+                let body = slice_indirect_object_inner(pdf, xref, pred_obj, &mut pv, false)?;
+                parse_first_usize(&body)
+            } else {
+                parse_usize_after_key(&dp_dict, b"/Predictor")
+            };
+            if let Some(pred) = pred
+                && pred != 1
+            {
+                return Err(PdfError::Parse(format!(
+                    "unsupported /FlateDecode /DecodeParms /Predictor {pred} in stream object {obj_num}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_decode_parms_dicts(
+    buf: &[u8],
+    xref: &BTreeMap<usize, usize>,
+    pdf: &[u8],
+    visited: &mut BTreeSet<usize>,
+) -> PdfResult<Vec<Vec<u8>>> {
+    let start = skip_pdf_ws_and_comments(buf, 0);
+    let trimmed = &buf[start..];
+    if trimmed.is_empty() || is_pdf_null(trimmed) {
+        return Ok(Vec::new());
+    }
+    if let Some((ref_obj, consumed)) = parse_leading_indirect_ref(trimmed)
+        && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
+    {
+        if !visited.insert(ref_obj) {
+            return Err(PdfError::Parse(format!(
+                "cyclic indirect /DecodeParms reference involving object {ref_obj}"
+            )));
+        }
+        let mut slice_visited = visited.clone();
+        slice_visited.remove(&ref_obj);
+        let body = slice_indirect_object_inner(pdf, xref, ref_obj, &mut slice_visited, false)?;
+        return collect_decode_parms_dicts(&body, xref, pdf, visited);
+    }
+    if trimmed.starts_with(b"<<") {
+        let end = find_dict_end(trimmed, 0)
+            .ok_or_else(|| PdfError::Parse("unclosed /DecodeParms dictionary".into()))?;
+        return Ok(vec![trimmed[..end].to_vec()]);
+    }
+    if trimmed.starts_with(b"[") {
+        let end = find_bracket_array_end(trimmed, 0)
+            .ok_or_else(|| PdfError::Parse("unclosed /DecodeParms array".into()))?;
+        let inner = &trimmed[1..end - 1];
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < inner.len() {
+            i = skip_pdf_ws_and_comments(inner, i);
+            if i >= inner.len() {
+                break;
+            }
+            if inner[i..].starts_with(b"null")
+                && !inner.get(i + 4).copied().is_some_and(is_pdf_name_char)
+            {
+                i += 4;
+            } else if inner[i..].starts_with(b"<<") {
+                let d_end = find_dict_end(inner, i).ok_or_else(|| {
+                    PdfError::Parse("unclosed dictionary inside /DecodeParms array".into())
+                })?;
+                out.push(inner[i..d_end].to_vec());
+                i = d_end;
+            } else if let Some((ref_obj, consumed)) = parse_leading_indirect_ref(&inner[i..]) {
+                if !visited.insert(ref_obj) {
+                    return Err(PdfError::Parse(format!(
+                        "cyclic indirect /DecodeParms entry involving object {ref_obj}"
+                    )));
+                }
+                let mut slice_visited = visited.clone();
+                slice_visited.remove(&ref_obj);
+                let body =
+                    slice_indirect_object_inner(pdf, xref, ref_obj, &mut slice_visited, false)?;
+                let b_start = skip_pdf_ws_and_comments(&body, 0);
+                let b_trimmed = &body[b_start..];
+                if !b_trimmed.is_empty() && !is_pdf_null(b_trimmed) {
+                    if b_trimmed.starts_with(b"<<") {
+                        let d_end = find_dict_end(b_trimmed, 0).ok_or_else(|| {
+                            PdfError::Parse("unclosed indirect /DecodeParms dictionary".into())
+                        })?;
+                        out.push(b_trimmed[..d_end].to_vec());
+                    } else {
+                        return Err(PdfError::Parse(
+                            "non-dictionary indirect entry inside /DecodeParms array".into(),
+                        ));
+                    }
+                }
+                i += consumed;
+            } else {
+                return Err(PdfError::Parse(
+                    "malformed entry inside stream /DecodeParms array".into(),
+                ));
+            }
+        }
+        return Ok(out);
+    }
+    Err(PdfError::Parse(
+        "malformed /DecodeParms value in stream dictionary".into(),
+    ))
+}
+
 fn parse_stream_filters(
     dict: &[u8],
     xref: &BTreeMap<usize, usize>,
     pdf: &[u8],
     visited: &mut BTreeSet<usize>,
 ) -> PdfResult<Vec<String>> {
-    let Some(pos) = find_key_pos(dict, b"/Filter") else {
+    let entries: Vec<Vec<u8>> = find_dict_entries(dict, b"/Filter")
+        .into_iter()
+        .filter(|v| !is_pdf_null(v))
+        .collect();
+    if entries.is_empty() {
         return Ok(Vec::new());
-    };
-    let after = &dict[skip_pdf_ws_and_comments(dict, pos)..];
-    parse_filter_value(after, xref, pdf, visited)
+    }
+    if entries.len() > 1 {
+        return Err(PdfError::Parse(
+            "duplicate /Filter key in stream dictionary".into(),
+        ));
+    }
+    parse_filter_value(&entries[0], xref, pdf, visited)
 }
 
 fn parse_filter_value(
@@ -2822,15 +3290,27 @@ fn parse_filter_value(
     visited: &mut BTreeSet<usize>,
 ) -> PdfResult<Vec<String>> {
     let trimmed = &buf[skip_pdf_ws_and_comments(buf, 0)..];
-    if let Some((obj_num, _)) = parse_leading_indirect_ref(trimmed) {
-        let body = slice_indirect_object_inner(pdf, xref, obj_num, visited, false)?;
+    if is_pdf_null(trimmed) {
+        return Ok(Vec::new());
+    }
+    if let Some((obj_num, consumed)) = parse_leading_indirect_ref(trimmed)
+        && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
+    {
+        if !visited.insert(obj_num) {
+            return Err(PdfError::Parse(format!(
+                "cyclic indirect /Filter reference involving object {obj_num}"
+            )));
+        }
+        let mut slice_visited = visited.clone();
+        slice_visited.remove(&obj_num);
+        let body = slice_indirect_object_inner(pdf, xref, obj_num, &mut slice_visited, false)?;
         return parse_filter_value(&body, xref, pdf, visited);
     }
     if trimmed.starts_with(b"/") {
         let (name, _) = parse_leading_pdf_name(trimmed).ok_or_else(|| {
             PdfError::Parse("malformed PDF Name token in stream /Filter".into())
         })?;
-        return Ok(vec![decode_pdf_name_escapes(&name)]);
+        return Ok(vec![name]);
     }
     if trimmed.starts_with(b"[") {
         let end = find_bracket_array_end(trimmed, 0)
@@ -2847,7 +3327,22 @@ fn parse_filter_value(
                 let (name, consumed) = parse_leading_pdf_name(&inner[i..]).ok_or_else(|| {
                     PdfError::Parse("malformed PDF Name token inside /Filter array".into())
                 })?;
-                filters.push(decode_pdf_name_escapes(&name));
+                filters.push(name);
+                i += consumed;
+            } else if let Some((ref_obj, consumed)) = parse_leading_indirect_ref(&inner[i..]) {
+                if !visited.insert(ref_obj) {
+                    return Err(PdfError::Parse(format!(
+                        "cyclic indirect /Filter entry involving object {ref_obj}"
+                    )));
+                }
+                let mut slice_visited = visited.clone();
+                slice_visited.remove(&ref_obj);
+                let body =
+                    slice_indirect_object_inner(pdf, xref, ref_obj, &mut slice_visited, false)?;
+                let (name, _) = parse_leading_pdf_name(&body).ok_or_else(|| {
+                    PdfError::Parse("non-Name indirect entry inside stream /Filter array".into())
+                })?;
+                filters.push(name);
                 i += consumed;
             } else {
                 return Err(PdfError::Parse(
@@ -3129,89 +3624,25 @@ fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn parse_first_usize(buf: &[u8]) -> Option<usize> {
-    let start = buf.iter().position(|b| b.is_ascii_digit())?;
-    let end = buf[start..]
-        .iter()
-        .position(|b| !b.is_ascii_digit())
-        .map(|p| start + p)
-        .unwrap_or(buf.len());
+    let start = skip_pdf_ws_and_comments(buf, 0);
+    let mut end = start;
+    while end < buf.len() && buf[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == start || buf.get(end).copied().is_some_and(is_pdf_name_char) {
+        return None;
+    }
     std::str::from_utf8(&buf[start..end]).ok()?.parse().ok()
 }
 
-fn find_key_pos(dict: &[u8], key: &[u8]) -> Option<usize> {
-    if key.is_empty() || key.len() > dict.len() {
-        return None;
-    }
-    let mut i = 0;
-    let mut depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut seen_outer = false;
-    while i < dict.len() {
-        match dict[i] {
-            b'(' => i = skip_pdf_literal_string(dict, i),
-            b'<' if dict.get(i + 1) == Some(&b'<') => {
-                depth += 1;
-                seen_outer = true;
-                i += 2;
-            }
-            b'>' if dict.get(i + 1) == Some(&b'>') => {
-                depth = depth.saturating_sub(1);
-                i += 2;
-                if seen_outer && depth == 0 {
-                    break;
-                }
-            }
-            b'<' => i = skip_pdf_hex_string(dict, i),
-            b'[' => {
-                bracket_depth += 1;
-                i += 1;
-            }
-            b']' => {
-                bracket_depth = bracket_depth.saturating_sub(1);
-                i += 1;
-            }
-            b'%' => {
-                while i < dict.len() && dict[i] != b'\n' && dict[i] != b'\r' {
-                    i += 1;
-                }
-            }
-            _ => {
-                if depth == 1 && bracket_depth == 0 && dict[i..].starts_with(key) {
-                    let after = dict.get(i + key.len()).copied();
-                    if !after.is_some_and(is_pdf_name_char) {
-                        return Some(i + key.len());
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    None
-}
-
-fn parse_leading_pdf_name(buf: &[u8]) -> Option<(String, usize)> {
+fn is_pdf_null(buf: &[u8]) -> bool {
     let start = skip_pdf_ws_and_comments(buf, 0);
-    if buf.get(start) != Some(&b'/') {
-        return None;
-    }
-    let mut end = start + 1;
-    while end < buf.len() && is_pdf_name_char(buf[end]) {
-        end += 1;
-    }
-    if end == start + 1 {
-        return None;
-    }
-    let name = std::str::from_utf8(&buf[start + 1..end]).ok()?.to_string();
-    Some((name, end))
+    buf[start..].starts_with(b"null")
+        && !buf.get(start + 4).copied().is_some_and(is_pdf_name_char)
+        && skip_pdf_ws_and_comments(buf, start + 4) == buf.len()
 }
 
-fn parse_name_after_key(dict: &[u8], key: &[u8]) -> Option<String> {
-    let pos = find_key_pos(dict, key)?;
-    parse_leading_pdf_name(&dict[pos..]).map(|(n, _)| n)
-}
-
-fn decode_pdf_name_escapes(raw: &str) -> String {
-    let bytes = raw.as_bytes();
+fn decode_pdf_name_bytes(bytes: &[u8]) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -3230,7 +3661,56 @@ fn decode_pdf_name_escapes(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Walks top-level `(key_name, value_bytes)` pairs inside a PDF dictionary `<< ... >>`.
+/// Parses a leading PDF Name token (`/...`), skipping whitespace and `%...` comments, and
+/// decoding ISO 32000-1 §7.3.5 `#XX` hex escapes.
+fn parse_leading_pdf_name(buf: &[u8]) -> Option<(String, usize)> {
+    let start = skip_pdf_ws_and_comments(buf, 0);
+    if buf.get(start) != Some(&b'/') {
+        return None;
+    }
+    let mut end = start + 1;
+    while end < buf.len() && is_pdf_name_char(buf[end]) {
+        end += 1;
+    }
+    let name = decode_pdf_name_bytes(&buf[start + 1..end]);
+    Some((name, end))
+}
+
+fn normalize_dict_key(key: &[u8]) -> Option<&str> {
+    std::str::from_utf8(key.strip_prefix(b"/").unwrap_or(key)).ok()
+}
+
+fn find_dict_entries(dict: &[u8], key: &[u8]) -> Vec<Vec<u8>> {
+    let Some(target) = normalize_dict_key(key) else {
+        return Vec::new();
+    };
+    iter_dict_entries(dict)
+        .into_iter()
+        .filter_map(|(k, v)| (k == target).then_some(v))
+        .collect()
+}
+
+fn find_dict_entry(dict: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+    let target = normalize_dict_key(key)?;
+    iter_dict_entries(dict)
+        .into_iter()
+        .find(|(k, v)| k == target && !is_pdf_null(v))
+        .map(|(_, v)| v)
+}
+
+fn parse_name_after_key(dict: &[u8], key: &[u8]) -> Option<String> {
+    let val = find_dict_entry(dict, key)?;
+    let (name, consumed) = parse_leading_pdf_name(&val)?;
+    if skip_pdf_ws_and_comments(&val, consumed) == val.len() {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+/// Walks top-level `(decoded_key_name, value_bytes)` pairs inside a PDF dictionary `<< ... >>`,
+/// skipping PDF whitespace and `%...` comments between every token and decoding ISO 32000-1
+/// §7.3.5 `#XX` Name hex escapes on keys.
 fn iter_dict_entries(dict: &[u8]) -> Vec<(String, Vec<u8>)> {
     let mut entries = Vec::new();
     let start = skip_pdf_ws_and_comments(dict, 0);
@@ -3272,7 +3752,9 @@ fn iter_dict_entries(dict: &[u8]) -> Vec<(String, Vec<u8>)> {
             i + c
         } else {
             let mut end = i;
-            while end < inner.len() && !is_pdf_whitespace(inner[end]) && !is_pdf_delimiter(inner[end])
+            while end < inner.len()
+                && !is_pdf_whitespace(inner[end])
+                && !is_pdf_delimiter(inner[end])
             {
                 end += 1;
             }
@@ -3289,43 +3771,57 @@ fn iter_dict_entries(dict: &[u8]) -> Vec<(String, Vec<u8>)> {
 }
 
 fn parse_usize_after_key(dict: &[u8], key: &[u8]) -> Option<usize> {
-    let after = &dict[find_key_pos(dict, key)?..];
-    let trimmed = skip_ws(after);
-    let end = trimmed
-        .iter()
-        .position(|b| !b.is_ascii_digit())
-        .unwrap_or(trimmed.len());
-    if end == 0 {
+    let val = find_dict_entry(dict, key)?;
+    let start = skip_pdf_ws_and_comments(&val, 0);
+    let mut end = start;
+    while end < val.len() && val[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == start || skip_pdf_ws_and_comments(&val, end) != val.len() {
         return None;
     }
-    std::str::from_utf8(&trimmed[..end]).ok()?.parse().ok()
+    std::str::from_utf8(&val[start..end]).ok()?.parse().ok()
 }
 
 fn parse_indirect_ref_after_key(dict: &[u8], key: &[u8]) -> Option<usize> {
-    let after = skip_ws(&dict[find_key_pos(dict, key)?..]);
-    parse_leading_indirect_ref(after).map(|(obj, _)| obj)
+    let val = find_dict_entry(dict, key)?;
+    let (obj, consumed) = parse_leading_indirect_ref(&val)?;
+    if skip_pdf_ws_and_comments(&val, consumed) == val.len() {
+        Some(obj)
+    } else {
+        None
+    }
 }
 
 fn parse_leading_indirect_ref(buf: &[u8]) -> Option<(usize, usize)> {
-    let s = skip_ws(buf);
-    let d1_end = s.iter().position(|b| !b.is_ascii_digit())?;
-    if d1_end == 0 {
+    let i0 = skip_pdf_ws_and_comments(buf, 0);
+    let mut i = i0;
+    while i < buf.len() && buf[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == i0 {
         return None;
     }
-    let obj_num: usize = std::str::from_utf8(&s[..d1_end]).ok()?.parse().ok()?;
-    let rem1 = skip_ws(&s[d1_end..]);
-    let d2_end = rem1.iter().position(|b| !b.is_ascii_digit())?;
-    if d2_end == 0 {
+    let obj_num: usize = std::str::from_utf8(&buf[i0..i]).ok()?.parse().ok()?;
+    let i1 = skip_pdf_ws_and_comments(buf, i);
+    if i1 == i {
         return None;
     }
-    let rem2 = skip_ws(&rem1[d2_end..]);
-    if rem2.first() == Some(&b'R')
-        && !rem2
-            .get(1)
-            .is_some_and(|b| b.is_ascii_alphanumeric())
+    let mut j = i1;
+    while j < buf.len() && buf[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == i1 {
+        return None;
+    }
+    let i2 = skip_pdf_ws_and_comments(buf, j);
+    if i2 == j {
+        return None;
+    }
+    if buf.get(i2) == Some(&b'R')
+        && !buf.get(i2 + 1).copied().is_some_and(is_pdf_name_char)
     {
-        let consumed = (rem2.as_ptr() as usize - buf.as_ptr() as usize) + 1;
-        Some((obj_num, consumed))
+        Some((obj_num, i2 + 1))
     } else {
         None
     }
@@ -3407,12 +3903,15 @@ fn resolve_dict_after_key(
     pdf: &[u8],
     visited: &mut BTreeSet<usize>,
 ) -> Option<Vec<u8>> {
-    let pos = find_key_pos(parent_dict, key)?;
-    let after = skip_ws(&parent_dict[pos..]);
+    let val = find_dict_entry(parent_dict, key)?;
+    let start = skip_pdf_ws_and_comments(&val, 0);
+    let after = &val[start..];
     if after.starts_with(b"<<") {
         let end = find_dict_end(after, 0)?;
         Some(after[..end].to_vec())
-    } else if let Some((obj_num, _)) = parse_leading_indirect_ref(after) {
+    } else if let Some((obj_num, consumed)) = parse_leading_indirect_ref(after)
+        && skip_pdf_ws_and_comments(after, consumed) == after.len()
+    {
         if !visited.insert(obj_num) {
             return None;
         }
@@ -3429,12 +3928,15 @@ fn resolve_array_bytes_after_key(
     pdf: &[u8],
     visited: &mut BTreeSet<usize>,
 ) -> Option<Vec<u8>> {
-    let pos = find_key_pos(parent_dict, key)?;
-    let after = skip_ws(&parent_dict[pos..]);
+    let val = find_dict_entry(parent_dict, key)?;
+    let start = skip_pdf_ws_and_comments(&val, 0);
+    let after = &val[start..];
     if after.starts_with(b"[") {
         let end = find_bracket_array_end(after, 0)?;
         Some(after[..end].to_vec())
-    } else if let Some((obj_num, _)) = parse_leading_indirect_ref(after) {
+    } else if let Some((obj_num, consumed)) = parse_leading_indirect_ref(after)
+        && skip_pdf_ws_and_comments(after, consumed) == after.len()
+    {
         if !visited.insert(obj_num) {
             return None;
         }
@@ -3534,20 +4036,461 @@ fn collect_embedded_files_with_names_from_catalog(
     entries
 }
 
-fn strip_xml_comments(xml: &str) -> String {
-    let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
-    while let Some(start) = rest.find("<!--") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 4..];
-        if let Some(end) = after.find("-->") {
-            rest = &after[end + 3..];
+const XMP_NS_META: &str = "adobe:ns:meta/";
+const XMP_NS_RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const XMP_NS_PDFAID: &str = "http://www.aiim.org/pdfa/ns/id/";
+const XMP_NS_FACTURX: &str = "urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#";
+
+struct XmpElemFrame {
+    raw_qname: String,
+    ns_uri: Option<String>,
+    local_name: String,
+    ns_bindings: BTreeMap<String, String>,
+    text: String,
+    has_child_elements: bool,
+    is_doc_description: bool,
+}
+
+fn is_xml_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn skip_xml_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && is_xml_ws(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn is_xml_name_start_char(ch: char) -> bool {
+    ch == ':'
+        || ch == '_'
+        || ch.is_ascii_alphabetic()
+        || (!ch.is_ascii() && !ch.is_whitespace() && !ch.is_control())
+}
+
+fn is_xml_name_char(ch: char) -> bool {
+    is_xml_name_start_char(ch)
+        || ch == '-'
+        || ch == '.'
+        || ch.is_ascii_digit()
+        || ch == '\u{00B7}'
+}
+
+fn read_xml_name(s: &str, start: usize) -> PdfResult<(&str, usize)> {
+    let mut iter = s[start..].char_indices();
+    let Some((_, first)) = iter.next() else {
+        return Err(PdfError::Parse("unexpected EOF reading XML name in XMP".into()));
+    };
+    if !is_xml_name_start_char(first) {
+        return Err(PdfError::Parse(format!(
+            "invalid XML name start character '{first}' in XMP"
+        )));
+    }
+    let mut end = start + first.len_utf8();
+    for (rel, ch) in iter {
+        if is_xml_name_char(ch) {
+            end = start + rel + ch.len_utf8();
         } else {
-            return out;
+            break;
         }
     }
-    out.push_str(rest);
-    out
+    Ok((&s[start..end], end))
+}
+
+fn split_xml_qname(qname: &str) -> PdfResult<(Option<&str>, &str)> {
+    if let Some((prefix, local)) = qname.split_once(':') {
+        if prefix.is_empty() || local.is_empty() || local.contains(':') {
+            return Err(PdfError::Parse(format!("invalid XML QName '{qname}' in XMP")));
+        }
+        Ok((Some(prefix), local))
+    } else {
+        Ok((None, qname))
+    }
+}
+
+fn resolve_xml_qname(
+    qname: &str,
+    ns_bindings: &BTreeMap<String, String>,
+    is_attribute: bool,
+) -> PdfResult<(Option<String>, String)> {
+    let (prefix, local) = split_xml_qname(qname)?;
+    match prefix {
+        Some("xml") => Ok((
+            Some("http://www.w3.org/XML/1998/namespace".to_string()),
+            local.to_string(),
+        )),
+        Some(p) => {
+            let uri = ns_bindings.get(p).ok_or_else(|| {
+                PdfError::Parse(format!(
+                    "unbound XML namespace prefix '{p}' on '{qname}' in XMP"
+                ))
+            })?;
+            Ok((Some(uri.clone()), local.to_string()))
+        }
+        None if is_attribute => Ok((None, local.to_string())),
+        None => Ok((
+            ns_bindings.get("").filter(|u| !u.is_empty()).cloned(),
+            local.to_string(),
+        )),
+    }
+}
+
+fn record_xmp_prop(slot: &mut Option<String>, label: &str, value: &str) -> PdfResult<()> {
+    let trimmed = value.trim();
+    if let Some(existing) = slot.as_deref()
+        && existing != trimmed
+    {
+        return Err(PdfError::Parse(format!(
+            "conflicting XMP {label} declarations ('{existing}' vs '{trimmed}')"
+        )));
+    }
+    *slot = Some(trimmed.to_string());
+    Ok(())
+}
+
+/// Strict RFC/W3C XML 1.0 + Namespaces + XMP/RDF parser that skips `<!--...-->` comments,
+/// `<?...?>` processing instructions, and never parses markup inside text or `<![CDATA[...]]>`.
+/// Verifies `pdfaid:part == "3"`, `pdfaid:conformance == "B"`, and Factur-X `DocumentFileName`
+/// bound to their exact namespace URIs on real `<rdf:Description>` elements/attributes.
+fn parse_and_verify_pdfa3_xmp(raw_xmp: &str) -> PdfResult<String> {
+    let s = raw_xmp.strip_prefix('\u{FEFF}').unwrap_or(raw_xmp);
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut stack: Vec<XmpElemFrame> = Vec::new();
+    let mut seen_root = false;
+    let mut seen_xmpmeta = false;
+    let mut seen_rdf = false;
+    let mut pdfaid_part: Option<String> = None;
+    let mut pdfaid_conformance: Option<String> = None;
+    let mut fx_doc_filename: Option<String> = None;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if bytes[i..].starts_with(b"<!--") {
+                let search = &s[i + 4..];
+                let Some(rel_end) = search.find("-->") else {
+                    return Err(PdfError::Parse("unclosed XML comment in XMP".into()));
+                };
+                i = i + 4 + rel_end + 3;
+            } else if bytes[i..].starts_with(b"<![CDATA[") {
+                let Some(top) = stack.last_mut() else {
+                    return Err(PdfError::Parse(
+                        "unexpected CDATA section outside root XML element in XMP".into(),
+                    ));
+                };
+                let search = &s[i + 9..];
+                let Some(rel_end) = search.find("]]>") else {
+                    return Err(PdfError::Parse("unclosed CDATA section in XMP".into()));
+                };
+                // CDATA is strictly character data: append verbatim, NEVER parse as markup.
+                top.text.push_str(&search[..rel_end]);
+                i = i + 9 + rel_end + 3;
+            } else if bytes[i..].starts_with(b"<?") {
+                let search = &s[i + 2..];
+                let Some(rel_end) = search.find("?>") else {
+                    return Err(PdfError::Parse(
+                        "unclosed XML processing instruction in XMP".into(),
+                    ));
+                };
+                i = i + 2 + rel_end + 2;
+            } else if bytes[i..].starts_with(b"<!") {
+                return Err(PdfError::Parse(
+                    "forbidden XML DOCTYPE/ENTITY declaration in XMP".into(),
+                ));
+            } else if bytes[i..].starts_with(b"</") {
+                let (close_qname, after_name) = read_xml_name(s, i + 2)?;
+                let j = skip_xml_ws(bytes, after_name);
+                if bytes.get(j) != Some(&b'>') {
+                    return Err(PdfError::Parse(format!(
+                        "malformed XML closing tag '</{close_qname}' in XMP"
+                    )));
+                }
+                i = j + 1;
+
+                let frame = stack.pop().ok_or_else(|| {
+                    PdfError::Parse(format!(
+                        "unexpected XML closing tag '</{close_qname}>' in XMP"
+                    ))
+                })?;
+                if frame.raw_qname != close_qname {
+                    return Err(PdfError::Parse(format!(
+                        "mismatched XML closing tag '</{close_qname}>' for '<{}>' in XMP",
+                        frame.raw_qname
+                    )));
+                }
+
+                // Direct child property element of a document-level `<rdf:Description>`.
+                if stack.len() == 3
+                    && stack[2].is_doc_description
+                    && !frame.has_child_elements
+                {
+                    match (frame.ns_uri.as_deref(), frame.local_name.as_str()) {
+                        (Some(XMP_NS_PDFAID), "part") => {
+                            record_xmp_prop(&mut pdfaid_part, "pdfaid:part", &frame.text)?;
+                        }
+                        (Some(XMP_NS_PDFAID), "conformance") => {
+                            record_xmp_prop(
+                                &mut pdfaid_conformance,
+                                "pdfaid:conformance",
+                                &frame.text,
+                            )?;
+                        }
+                        (Some(XMP_NS_FACTURX), "DocumentFileName") => {
+                            record_xmp_prop(
+                                &mut fx_doc_filename,
+                                "fx:DocumentFileName",
+                                &frame.text,
+                            )?;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                // Opening or self-closing tag `<qname ...>` / `<qname .../>`.
+                let (tag_qname, mut j) = read_xml_name(s, i + 1)?;
+                let mut attrs: Vec<(&str, String)> = Vec::new();
+                let mut seen_attrs: BTreeSet<&str> = BTreeSet::new();
+                let mut is_empty = false;
+
+                loop {
+                    let ws_start = j;
+                    j = skip_xml_ws(bytes, j);
+                    if j >= bytes.len() {
+                        return Err(PdfError::Parse("unclosed XML start tag in XMP".into()));
+                    }
+                    if bytes[j] == b'>' {
+                        j += 1;
+                        break;
+                    }
+                    if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'>') {
+                        is_empty = true;
+                        j += 2;
+                        break;
+                    }
+                    if j == ws_start {
+                        return Err(PdfError::Parse(
+                            "missing whitespace before XML attribute in XMP".into(),
+                        ));
+                    }
+                    let (attr_name, next_j) = read_xml_name(s, j)?;
+                    j = skip_xml_ws(bytes, next_j);
+                    if bytes.get(j) != Some(&b'=') {
+                        return Err(PdfError::Parse(format!(
+                            "expected '=' after XML attribute '{attr_name}' in XMP"
+                        )));
+                    }
+                    j = skip_xml_ws(bytes, j + 1);
+                    let Some(&quote) = bytes.get(j) else {
+                        return Err(PdfError::Parse(
+                            "unexpected EOF in XML attribute value in XMP".into(),
+                        ));
+                    };
+                    if quote != b'"' && quote != b'\'' {
+                        return Err(PdfError::Parse(format!(
+                            "unquoted XML attribute '{attr_name}' in XMP"
+                        )));
+                    }
+                    j += 1;
+                    let val_start = j;
+                    while j < bytes.len() && bytes[j] != quote {
+                        if bytes[j] == b'<' {
+                            return Err(PdfError::Parse(
+                                "illegal '<' inside XML attribute value in XMP".into(),
+                            ));
+                        }
+                        j += 1;
+                    }
+                    if j >= bytes.len() {
+                        return Err(PdfError::Parse(
+                            "unclosed XML attribute quote in XMP".into(),
+                        ));
+                    }
+                    let raw_val = &s[val_start..j];
+                    j += 1;
+                    if !seen_attrs.insert(attr_name) {
+                        return Err(PdfError::Parse(format!(
+                            "duplicate XML attribute '{attr_name}' in XMP"
+                        )));
+                    }
+                    attrs.push((attr_name, xml_unescape(raw_val)));
+                }
+                i = j;
+
+                if stack.is_empty() {
+                    if seen_root {
+                        return Err(PdfError::Parse(
+                            "multiple root XML elements in XMP metadata".into(),
+                        ));
+                    }
+                    seen_root = true;
+                } else {
+                    if stack.len() >= 128 {
+                        return Err(PdfError::Parse("XMP XML nesting exceeds depth limit".into()));
+                    }
+                    stack.last_mut().unwrap().has_child_elements = true;
+                }
+
+                let mut ns_bindings = stack
+                    .last()
+                    .map(|f| f.ns_bindings.clone())
+                    .unwrap_or_default();
+                for (aname, aval) in &attrs {
+                    if *aname == "xmlns" {
+                        if aval.is_empty() {
+                            ns_bindings.remove("");
+                        } else {
+                            ns_bindings.insert(String::new(), aval.clone());
+                        }
+                    } else if let Some(prefix) = aname.strip_prefix("xmlns:") {
+                        if prefix.is_empty() || prefix.contains(':') {
+                            return Err(PdfError::Parse(format!(
+                                "invalid xmlns attribute '{aname}' in XMP"
+                            )));
+                        }
+                        if aval.is_empty() {
+                            ns_bindings.remove(prefix);
+                        } else {
+                            ns_bindings.insert(prefix.to_string(), aval.clone());
+                        }
+                    }
+                }
+
+                let (elem_ns, elem_local) = resolve_xml_qname(tag_qname, &ns_bindings, false)?;
+
+                let mut resolved_attrs: Vec<(Option<String>, String, String)> =
+                    Vec::with_capacity(attrs.len());
+                for (aname, aval) in attrs {
+                    if aname == "xmlns" || aname.starts_with("xmlns:") {
+                        continue;
+                    }
+                    let (ans, alocal) = resolve_xml_qname(aname, &ns_bindings, true)?;
+                    resolved_attrs.push((ans, alocal, aval));
+                }
+
+                if stack.is_empty()
+                    && elem_ns.as_deref() == Some(XMP_NS_META)
+                    && elem_local == "xmpmeta"
+                {
+                    seen_xmpmeta = true;
+                } else if stack.len() == 1
+                    && stack[0].ns_uri.as_deref() == Some(XMP_NS_META)
+                    && stack[0].local_name == "xmpmeta"
+                    && elem_ns.as_deref() == Some(XMP_NS_RDF)
+                    && elem_local == "RDF"
+                {
+                    seen_rdf = true;
+                }
+
+                let is_top_description = stack.len() == 2
+                    && stack[0].ns_uri.as_deref() == Some(XMP_NS_META)
+                    && stack[0].local_name == "xmpmeta"
+                    && stack[1].ns_uri.as_deref() == Some(XMP_NS_RDF)
+                    && stack[1].local_name == "RDF"
+                    && elem_ns.as_deref() == Some(XMP_NS_RDF)
+                    && elem_local == "Description";
+
+                let is_doc_description = is_top_description
+                    && !resolved_attrs.iter().any(|(ans, alocal, aval)| {
+                        ans.as_deref() == Some(XMP_NS_RDF)
+                            && alocal == "about"
+                            && !aval.trim().is_empty()
+                    });
+
+                // Attribute shorthand properties on a document-level `<rdf:Description>`.
+                if is_doc_description {
+                    for (ans, alocal, aval) in &resolved_attrs {
+                        match (ans.as_deref(), alocal.as_str()) {
+                            (Some(XMP_NS_PDFAID), "part") => {
+                                record_xmp_prop(&mut pdfaid_part, "pdfaid:part", aval)?;
+                            }
+                            (Some(XMP_NS_PDFAID), "conformance") => {
+                                record_xmp_prop(
+                                    &mut pdfaid_conformance,
+                                    "pdfaid:conformance",
+                                    aval,
+                                )?;
+                            }
+                            (Some(XMP_NS_FACTURX), "DocumentFileName") => {
+                                record_xmp_prop(
+                                    &mut fx_doc_filename,
+                                    "fx:DocumentFileName",
+                                    aval,
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                if !is_empty {
+                    stack.push(XmpElemFrame {
+                        raw_qname: tag_qname.to_string(),
+                        ns_uri: elem_ns,
+                        local_name: elem_local,
+                        ns_bindings,
+                        text: String::new(),
+                        has_child_elements: false,
+                        is_doc_description,
+                    });
+                }
+            }
+        } else {
+            let text_start = i;
+            while i < bytes.len() && bytes[i] != b'<' {
+                i += 1;
+            }
+            let chunk = &s[text_start..i];
+            if chunk.contains("]]>") {
+                return Err(PdfError::Parse("illegal ']]>' in XML text in XMP".into()));
+            }
+            if let Some(top) = stack.last_mut() {
+                top.text.push_str(&xml_unescape(chunk));
+            } else if !chunk.bytes().all(is_xml_ws) {
+                return Err(PdfError::Parse(
+                    "unexpected character data outside root XML element in XMP".into(),
+                ));
+            }
+        }
+    }
+
+    if !stack.is_empty() {
+        return Err(PdfError::Parse(format!(
+            "unclosed XML element '<{}>' in XMP",
+            stack.last().unwrap().raw_qname
+        )));
+    }
+    if !seen_xmpmeta || !seen_rdf {
+        return Err(PdfError::Parse(
+            "Catalog /Metadata XMP stream missing <x:xmpmeta>/<rdf:RDF> structure".into(),
+        ));
+    }
+
+    let part = pdfaid_part.ok_or_else(|| {
+        PdfError::Parse("XMP metadata missing pdfaid:part declaration (expected 3)".into())
+    })?;
+    if part != "3" {
+        return Err(PdfError::Parse(format!(
+            "XMP metadata pdfaid:part is '{part}', expected '3' for PDF/A-3b"
+        )));
+    }
+    let conf = pdfaid_conformance.ok_or_else(|| {
+        PdfError::Parse("XMP metadata missing pdfaid:conformance declaration (expected B)".into())
+    })?;
+    if conf != "B" {
+        return Err(PdfError::Parse(format!(
+            "XMP metadata pdfaid:conformance is '{conf}', expected 'B' for PDF/A-3b"
+        )));
+    }
+    let doc_filename = fx_doc_filename.ok_or_else(|| {
+        PdfError::Parse("XMP metadata missing Factur-X fx:DocumentFileName declaration".into())
+    })?;
+    if doc_filename.is_empty() || !doc_filename.to_ascii_lowercase().ends_with(".xml") {
+        return Err(PdfError::Parse(format!(
+            "XMP fx:DocumentFileName '{doc_filename}' must be a non-empty .xml filename"
+        )));
+    }
+    Ok(doc_filename)
 }
 
 fn xml_unescape(s: &str) -> String {
@@ -3592,54 +4535,6 @@ fn xml_unescape(s: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// Extracts an XMP RDF property value in either element form (`<qname>value</qname>`) or
-/// attribute shorthand form (`qname="value"` / `qname='value'`).
-fn parse_xmp_property(xmp: &str, qname: &str) -> Option<String> {
-    // 1. Element form: `<qname ...>value</qname>`
-    let open_prefix = format!("<{qname}");
-    let close_tag = format!("</{qname}>");
-    let mut search_pos = 0;
-    while let Some(rel) = xmp[search_pos..].find(&open_prefix) {
-        let start = search_pos + rel;
-        let after_name = start + open_prefix.len();
-        let next_b = xmp.as_bytes().get(after_name).copied();
-        if matches!(next_b, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
-            if let Some(gt_rel) = xmp[after_name..].find('>') {
-                let tag_end = after_name + gt_rel;
-                if xmp.as_bytes().get(tag_end.saturating_sub(1)) != Some(&b'/')
-                    && let Some(close_rel) = xmp[tag_end + 1..].find(&close_tag)
-                {
-                    let inner = &xmp[tag_end + 1..tag_end + 1 + close_rel];
-                    return Some(xml_unescape(inner.trim()));
-                }
-            }
-        }
-        search_pos = after_name;
-    }
-
-    // 2. Attribute shorthand form on `<rdf:Description ... qname="val" ...>`
-    let mut attr_pos = 0;
-    while let Some(rel) = xmp[attr_pos..].find(qname) {
-        let start = attr_pos + rel;
-        let prev_ok = start == 0 || xmp.as_bytes()[start - 1].is_ascii_whitespace();
-        let after_name = start + qname.len();
-        if prev_ok {
-            let tail = xmp[after_name..].trim_start();
-            if let Some(after_eq) = tail.strip_prefix('=') {
-                let val_tail = after_eq.trim_start();
-                if let Some(quote) = val_tail.as_bytes().first().copied()
-                    && (quote == b'"' || quote == b'\'')
-                    && let Some(end_q) = val_tail[1..].find(quote as char)
-                {
-                    return Some(xml_unescape(&val_tail[1..1 + end_q]));
-                }
-            }
-        }
-        attr_pos = after_name;
-    }
-    None
 }
 
 pub(crate) fn decode_winansi_byte(b: u8) -> char {
@@ -3760,19 +4655,13 @@ fn parse_leading_pdf_string(buf: &[u8]) -> Option<(String, usize)> {
 }
 
 fn extract_pdf_string_value(dict: &[u8], key: &[u8]) -> Option<String> {
-    let pos = find_key_pos(dict, key)?;
-    parse_leading_pdf_string(&dict[pos..]).map(|(s, _)| s)
-}
-
-fn skip_ws(mut buf: &[u8]) -> &[u8] {
-    while let Some(&b) = buf.first() {
-        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-            buf = &buf[1..];
-        } else {
-            break;
-        }
+    let val = find_dict_entry(dict, key)?;
+    let (s, consumed) = parse_leading_pdf_string(&val)?;
+    if skip_pdf_ws_and_comments(&val, consumed) == val.len() {
+        Some(s)
+    } else {
+        None
     }
-    buf
 }
 
 // ============================================================================

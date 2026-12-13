@@ -6948,6 +6948,487 @@ fn rt3_p0_05_06_approval_queue_rejects_agent_and_auditor_before_proposal_lookup(
     }
 }
 
+#[test]
+fn rt4_p2_p0_01_cfdi_addenda_element_smuggling_is_ignored_and_still_blocks_ap() {
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let tol = MatchTolerance::strict();
+
+    let po_mx = build_received_po(
+        "PO-MX-ADDENDA-1",
+        "MX01",
+        "MX-01",
+        "V-ACERO-MX",
+        Currency::MXN,
+        "VT-DRUM-600",
+        dec("4"),
+        dec("1500.00"),
+        &store,
+    );
+    let tax_map = BTreeMap::from([("ACM200101AB1".into(), VendorId::new("V-ACERO-MX"))]);
+    let pac = MockPacTransport::new();
+
+    // 1. Validly signed + PAC-stamped CFDI 4.0 Credit Note (TipoDeComprobante="E") with an
+    //    unsigned <cfdi:Addenda><cfdi:Comprobante TipoDeComprobante="I" .../></cfdi:Addenda>
+    //    appended before </cfdi:Comprobante>.
+    let csd_legit = CsdCredentials::generate_rsa2048(
+        "ACERO MONTERREY SA DE CV",
+        "ACM200101AB1",
+        "30001000000500003416",
+    )
+    .expect("generate legit RSA-2048 CSD");
+    let mx_pack_legit = MxCfdiPack::new().with_csd(csd_legit);
+
+    let mx_credit_note = TaxInvoice {
+        invoice_id: "MX-CN-9001".into(),
+        company: CompanyCode::new("MX01"),
+        series: "NC".into(),
+        folio: "9001".into(),
+        kind: InvoiceKind::CreditNote,
+        issue_datetime: Utc.with_ymd_and_hms(2026, 4, 14, 14, 30, 0).unwrap(),
+        due_date: d(2026, 5, 14),
+        currency: Currency::MXN,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: PartyTaxInfo {
+            legal_name: "ACERO MONTERREY SA DE CV".into(),
+            tax_id: "ACM200101AB1".into(),
+            country_iso2: "MX".into(),
+            postal_code: "64000".into(),
+            state: "NL".into(),
+            city: "Monterrey".into(),
+            street: "Av. Industrial 100".into(),
+            tax_regime: Some("601".into()),
+            email: Some("facturacion@acero-mx.example".into()),
+            electronic_address: None,
+            electronic_scheme: None,
+            exemption_certificate: None,
+        },
+        buyer: PartyTaxInfo {
+            legal_name: "VOLTTRACK MEXICO SA DE CV".into(),
+            tax_id: "VTM200101CD2".into(),
+            country_iso2: "MX".into(),
+            postal_code: "66000".into(),
+            state: "NL".into(),
+            city: "Apodaca".into(),
+            street: "Parque Industrial Norte 50".into(),
+            tax_regime: Some("601".into()),
+            email: Some("ap@volttrack-mx.example".into()),
+            electronic_address: None,
+            electronic_scheme: None,
+            exemption_certificate: None,
+        },
+        payment_terms: "Contado".into(),
+        payment_method: "PUE".into(),
+        payment_form: "03".into(),
+        buyer_reference: Some("G02".into()),
+        export_code: Some("01".into()),
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("VT-DRUM-600"),
+            description: "600mm Welded Steel Cable Spool Drum".into(),
+            quantity: dec("4"),
+            unit: Unit::Ea,
+            unit_price: dec("1500.00"),
+            line_total: dec("6000.00"),
+            commodity_code: Some("26121600".into()),
+            tax_category: "02".into(),
+            tax_rate: dec("0.16"),
+            tax_amount: dec("960.00"),
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        }],
+        subtotal: dec("6000.00"),
+        tax_total: dec("960.00"),
+        withholding_total: Decimal::ZERO,
+        grand_total: dec("6960.00"),
+        reference_po: Some("PO-MX-ADDENDA-1".into()),
+        reference_so: None,
+        wbs_id: None,
+        partner_company: None,
+    };
+    let cn_stamped = pac
+        .submit(
+            mx_pack_legit
+                .generate_einvoice(&mx_credit_note)
+                .expect("generate signed CFDI credit note"),
+        )
+        .expect("PAC stamp CFDI credit note");
+    let cn_xml = String::from_utf8(cn_stamped.content).expect("utf8");
+    let smuggled_addenda_cn = cn_xml.replacen(
+        "</cfdi:Comprobante>",
+        r#"<cfdi:Addenda>
+    <cfdi:Comprobante Version="4.0" Serie="F" Folio="8888" Fecha="2026-04-14T14:30:00"
+                      SubTotal="6000.00" Moneda="MXN" Total="6960.00" TipoDeComprobante="I">
+      <cfdi:Emisor Rfc="ACM200101AB1" Nombre="ACERO MONTERREY SA DE CV" RegimenFiscal="601"/>
+      <cfdi:Conceptos>
+        <cfdi:Concepto ClaveProdServ="26121600" NoIdentificacion="VT-DRUM-600" Cantidad="4" ValorUnitario="1500.00" Importe="6000.00"/>
+      </cfdi:Conceptos>
+    </cfdi:Comprobante>
+  </cfdi:Addenda>
+</cfdi:Comprobante>"#,
+        1,
+    );
+    assert_ne!(smuggled_addenda_cn, cn_xml);
+
+    let rep_cn = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("MX01"),
+            plant: Some(PlantId::new("MX-01")),
+            functional_currency: Currency::MXN,
+            posting_date: d(2026, 4, 15),
+            tolerance: tol.clone(),
+            payload: IncomingInvoicePayload::Cfdi40Xml(smuggled_addenda_cn.into_bytes()),
+            purchase_orders: vec![po_mx.clone()],
+            po_id_hint: Some("PO-MX-ADDENDA-1".into()),
+            vendor_id_override: None,
+            vendor_tax_id_map: tax_map.clone(),
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .expect("run CFDI Addenda credit-note smuggling test");
+
+    assert!(
+        !rep_cn.approved_for_posting_proposal,
+        "CFDI Credit Note with unsigned Addenda Comprobante/@TipoDeComprobante='I' must NEVER propose PostApInvoice"
+    );
+    assert_eq!(
+        rep_cn.invoice_id, "NC-9001",
+        "Addenda Comprobante must not overwrite signed Serie/Folio"
+    );
+    assert!(
+        matches!(
+            rep_cn.proposal.action_payload,
+            ProposalAction::BlockInvoiceException {
+                ref match_block_reasons,
+                ..
+            } if match_block_reasons.iter().any(|r| r.contains("credit note") && r.contains("CFDI:E"))
+        ),
+        "expected CreditNote CFDI:E block reason, got {:?}",
+        rep_cn.proposal.action_payload
+    );
+
+    // 2. Validly signed + PAC-stamped CFDI 4.0 Tipo='I' from UNTRUSTED RFC (EVL200101XX9) with
+    //    unsigned <cfdi:Addenda><cfdi:Emisor Rfc="ACM200101AB1" .../></cfdi:Addenda> trying to
+    //    overwrite seller_tax_id with trusted supplier RFC!
+    let csd_evil = CsdCredentials::generate_rsa2048(
+        "SHELL CORP SA DE CV",
+        "EVL200101XX9",
+        "30001000000500009999",
+    )
+    .expect("generate untrusted RSA-2048 CSD");
+    let mx_pack_evil = MxCfdiPack::new().with_csd(csd_evil);
+    let mut evil_inv = mx_credit_note;
+    evil_inv.kind = InvoiceKind::Standard;
+    evil_inv.series = "EV".into();
+    evil_inv.folio = "7777".into();
+    evil_inv.buyer_reference = Some("G01".into());
+    evil_inv.seller.legal_name = "SHELL CORP SA DE CV".into();
+    evil_inv.seller.tax_id = "EVL200101XX9".into();
+
+    let evil_stamped = pac
+        .submit(
+            mx_pack_evil
+                .generate_einvoice(&evil_inv)
+                .expect("generate signed untrusted CFDI"),
+        )
+        .expect("PAC stamp untrusted CFDI");
+    let evil_xml = String::from_utf8(evil_stamped.content).expect("utf8");
+    let smuggled_addenda_rfc = evil_xml.replacen(
+        "</cfdi:Comprobante>",
+        r#"<cfdi:Addenda>
+    <cfdi:Emisor Rfc="ACM200101AB1" Nombre="ACERO MONTERREY SA DE CV" RegimenFiscal="601"/>
+  </cfdi:Addenda>
+</cfdi:Comprobante>"#,
+        1,
+    );
+
+    let rep_evil = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("MX01"),
+            plant: Some(PlantId::new("MX-01")),
+            functional_currency: Currency::MXN,
+            posting_date: d(2026, 4, 15),
+            tolerance: tol,
+            payload: IncomingInvoicePayload::Cfdi40Xml(smuggled_addenda_rfc.into_bytes()),
+            purchase_orders: vec![po_mx],
+            po_id_hint: Some("PO-MX-ADDENDA-1".into()),
+            vendor_id_override: None,
+            vendor_tax_id_map: tax_map,
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .expect("run CFDI Addenda RFC spoofing test");
+
+    assert!(
+        !rep_evil.approved_for_posting_proposal,
+        "untrusted RFC CFDI with Addenda Emisor spoof must NEVER propose PostApInvoice"
+    );
+    assert_eq!(
+        rep_evil.proposal.evidence["seller_tax_id"].as_str(),
+        Some("EVL200101XX9"),
+        "Addenda Emisor must not overwrite signed Emisor/@Rfc"
+    );
+    assert!(
+        matches!(
+            rep_evil.proposal.action_payload,
+            ProposalAction::BlockInvoiceException {
+                ref match_block_reasons,
+                ..
+            } if match_block_reasons.iter().any(|r| r.contains("UNVERIFIED:EVL200101XX9"))
+        ),
+        "expected unverified vendor mismatch for EVL200101XX9, got {:?}",
+        rep_evil.proposal.action_payload
+    );
+}
+
+#[test]
+fn rt4_p2_p1_01_ubl_payable_allowlist_and_ubl_x12_idoc_withholding_block_ap() {
+    use bomcad_copilots::run_invoice_match_copilot_x12_batch;
+
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let tol = MatchTolerance::strict();
+
+    let po_de = build_received_po(
+        "PO-P2P1-DE-1",
+        "DE01",
+        "DE-01",
+        "V-ANTRIEB-DE",
+        Currency::EUR,
+        "VT-SLIPRING-8P",
+        dec("10"),
+        dec("100.00"),
+        &store,
+    );
+    let tax_inv_de = sample_de_tax_invoice(
+        "INV-P2P1-DE-1",
+        "PO-P2P1-DE-1",
+        "VT-SLIPRING-8P",
+        dec("10"),
+        dec("100.00"),
+    );
+    let base_ubl = String::from_utf8(
+        DeEuCompliancePack::default()
+            .generate_einvoice(&tax_inv_de)
+            .expect("generate baseline valid UBL 2.1 invoice")
+            .content,
+    )
+    .expect("utf8");
+    let tax_map_de = BTreeMap::from([("DE123456789".into(), VendorId::new("V-ANTRIEB-DE"))]);
+
+    // 1. Non-payable UBL InvoiceTypeCodes (325 Proforma, 751 Accounting Info, 386 Prepayment,
+    //    389 Self-billed, 384 Corrected) MUST all fail closed into BlockInvoiceException!
+    for code in ["325", "751", "386", "389", "384"] {
+        let non_payable_xml = base_ubl.replace(
+            "<cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode>",
+            &format!("<cbc:InvoiceTypeCode>{code}</cbc:InvoiceTypeCode>"),
+        );
+        let rep = run_invoice_match_copilot(
+            &InvoiceMatchRequest {
+                company: CompanyCode::new("DE01"),
+                plant: Some(PlantId::new("DE-01")),
+                functional_currency: Currency::EUR,
+                posting_date: d(2026, 4, 15),
+                tolerance: tol.clone(),
+                payload: IncomingInvoicePayload::XRechnungUblXml(non_payable_xml.into_bytes()),
+                purchase_orders: vec![po_de.clone()],
+                po_id_hint: None,
+                vendor_id_override: None,
+                vendor_tax_id_map: tax_map_de.clone(),
+                fx_rate_override: None,
+            },
+            &mut queue,
+            &store,
+            &agent,
+        )
+        .expect("run non-payable UBL code test");
+        assert!(
+            !rep.approved_for_posting_proposal,
+            "UBL InvoiceTypeCode {code} must NEVER propose PostApInvoice"
+        );
+        assert!(
+            matches!(
+                rep.proposal.action_payload,
+                ProposalAction::BlockInvoiceException {
+                    ref match_block_reasons,
+                    ..
+                } if match_block_reasons
+                    .iter()
+                    .any(|r| r.contains("non-payable document type") && r.contains(&format!("UBL:{code}")))
+            ),
+            "expected NonPayableDocument block for UBL:{code}, got {:?}",
+            rep.proposal.action_payload
+        );
+    }
+
+    // 2. UBL 2.1 Invoice (type 380) with non-zero <cac:WithholdingTaxTotal><cbc:TaxAmount>
+    //    MUST fail closed into BlockInvoiceException!
+    let ubl_withholding = base_ubl.replacen(
+        "  <cac:LegalMonetaryTotal>",
+        "  <cac:WithholdingTaxTotal>\n    <cbc:TaxAmount currencyID=\"EUR\">50.00</cbc:TaxAmount>\n  </cac:WithholdingTaxTotal>\n  <cac:LegalMonetaryTotal>",
+        1,
+    );
+    assert_ne!(ubl_withholding, base_ubl);
+    let rep_ubl_wh = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("DE01"),
+            plant: Some(PlantId::new("DE-01")),
+            functional_currency: Currency::EUR,
+            posting_date: d(2026, 4, 15),
+            tolerance: tol.clone(),
+            payload: IncomingInvoicePayload::XRechnungUblXml(ubl_withholding.into_bytes()),
+            purchase_orders: vec![po_de],
+            po_id_hint: None,
+            vendor_id_override: None,
+            vendor_tax_id_map: tax_map_de,
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .expect("run UBL WithholdingTaxTotal test");
+    assert!(
+        !rep_ubl_wh.approved_for_posting_proposal,
+        "UBL WithholdingTaxTotal must NEVER propose PostApInvoice"
+    );
+    assert!(
+        matches!(
+            rep_ubl_wh.proposal.action_payload,
+            ProposalAction::BlockInvoiceException {
+                ref match_block_reasons,
+                ..
+            } if match_block_reasons.iter().any(|r| r.contains("WithholdingTaxTotal/TaxAmount"))
+        ),
+        "expected WithholdingTaxTotal block reason, got {:?}",
+        rep_ubl_wh.proposal.action_payload
+    );
+
+    // 3. X12 810 & SAP IDoc INVOIC02 with non-zero withholding_total MUST fail closed!
+    let po_us = build_received_po(
+        "PO-P2P1-US-1",
+        "US01",
+        "US-01",
+        "V-BEARINGS-US",
+        Currency::USD,
+        "VT-BEARING-6205",
+        dec("20"),
+        dec("50.00"),
+        &store,
+    );
+    let mut us_wh_inv = sample_de_tax_invoice(
+        "INV-WH-US-1",
+        "PO-P2P1-US-1",
+        "VT-BEARING-6205",
+        dec("20"),
+        dec("50.00"),
+    );
+    us_wh_inv.company = CompanyCode::new("US01");
+    us_wh_inv.currency = Currency::USD;
+    us_wh_inv.lines[0].tax_rate = Decimal::ZERO;
+    us_wh_inv.lines[0].tax_amount = Decimal::ZERO;
+    us_wh_inv.lines[0].withholding_rate = dec("0.05");
+    us_wh_inv.lines[0].withholding_amount = dec("50.00");
+    us_wh_inv.subtotal = dec("1000.00");
+    us_wh_inv.tax_total = Decimal::ZERO;
+    us_wh_inv.withholding_total = dec("50.00");
+    us_wh_inv.grand_total = dec("950.00");
+
+    let x12_wh = Edi810::from_tax_invoice(&us_wh_inv, None)
+        .serialize(&X12EnvelopeConfig::default())
+        .expect("serialize X12 810 with withholding");
+    let tax_map_us = BTreeMap::from([("DE123456789".into(), VendorId::new("V-BEARINGS-US"))]);
+
+    let x12_req = InvoiceMatchRequest {
+        company: CompanyCode::new("US01"),
+        plant: Some(PlantId::new("US-01")),
+        functional_currency: Currency::USD,
+        posting_date: d(2026, 4, 15),
+        tolerance: tol.clone(),
+        payload: IncomingInvoicePayload::EdiX12_810(x12_wh),
+        purchase_orders: vec![po_us.clone()],
+        po_id_hint: None,
+        vendor_id_override: None,
+        vendor_tax_id_map: tax_map_us.clone(),
+        fx_rate_override: None,
+    };
+    let rep_x12_wh = run_invoice_match_copilot(&x12_req, &mut queue, &store, &agent)
+        .expect("run X12 810 withholding test");
+    assert!(
+        rep_x12_wh.validation.valid,
+        "X12 810 with withholding must parse cleanly: {:?}",
+        rep_x12_wh.validation.errors
+    );
+    assert!(!rep_x12_wh.approved_for_posting_proposal);
+    assert!(
+        matches!(
+            rep_x12_wh.proposal.action_payload,
+            ProposalAction::BlockInvoiceException {
+                ref match_block_reasons,
+                ..
+            } if match_block_reasons.iter().any(|r| r.contains("withholding_total"))
+        ),
+        "expected X12 withholding_total block reason, got {:?}",
+        rep_x12_wh.proposal.action_payload
+    );
+
+    let batch_x12_wh =
+        run_invoice_match_copilot_x12_batch(&x12_req, &mut queue, &store, &agent).unwrap();
+    assert_eq!(batch_x12_wh.len(), 1);
+    assert!(!batch_x12_wh[0].approved_for_posting_proposal);
+
+    let idoc_wh = Invoic02Idoc::from_tax_invoice(
+        &us_wh_inv,
+        EdiDc40::new("900099", "INVOIC02", "INVOIC", d(2026, 4, 14)),
+    )
+    .to_flat()
+    .expect("serialize IDoc INVOIC02 with withholding");
+    let rep_idoc_wh = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("US01"),
+            plant: Some(PlantId::new("US-01")),
+            functional_currency: Currency::USD,
+            posting_date: d(2026, 4, 15),
+            tolerance: tol,
+            payload: IncomingInvoicePayload::SapIdocInvoic02(idoc_wh),
+            purchase_orders: vec![po_us],
+            po_id_hint: None,
+            vendor_id_override: None,
+            vendor_tax_id_map: tax_map_us,
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .expect("run SAP IDoc INVOIC02 withholding test");
+    assert!(
+        rep_idoc_wh.validation.valid,
+        "IDoc INVOIC02 with withholding must parse cleanly: {:?}",
+        rep_idoc_wh.validation.errors
+    );
+    assert!(!rep_idoc_wh.approved_for_posting_proposal);
+    assert!(
+        matches!(
+            rep_idoc_wh.proposal.action_payload,
+            ProposalAction::BlockInvoiceException {
+                ref match_block_reasons,
+                ..
+            } if match_block_reasons.iter().any(|r| r.contains("withholding_total"))
+        ),
+        "expected IDoc withholding_total block reason, got {:?}",
+        rep_idoc_wh.proposal.action_payload
+    );
+}
+
 
 
 

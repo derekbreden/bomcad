@@ -1009,14 +1009,16 @@ fn erp_cli_configure_serve_help_and_hsm_reconciliation() {
     assert_eq!(clash["result"]["status"], "blocked_by_geometry");
     assert!(!clash["result"]["geometry_violations"].as_array().unwrap().is_empty());
 
-    // 5. Read-only `homesodamachine` reconciliation via CLI when present on disk
-    let hsm = Path::new("/Users/derekbredensteiner/Developer/homesodamachine");
-    if hsm.join("hardware/ledger/materials.json").is_file() {
-        let rec_out = bomcad(&here, &["--json", "erp", "reconcile-hsm", hsm.to_str().unwrap()]);
-        assert!(rec_out.status.success(), "{}", String::from_utf8_lossy(&rec_out.stderr));
-        let rec = json_of(&rec_out);
-        assert_eq!(rec["ok"], true);
-        assert_eq!(rec["result"]["purchase_spend_delta"]["amount"], "0.00");
-        assert!(rec["result"]["parts_total"].as_u64().unwrap() > 100);
+    // 5. Read-only `homesodamachine` reconciliation via CLI when `BOMCAD_HSM_ROOT` is set
+    if let Ok(hsm_env) = std::env::var("BOMCAD_HSM_ROOT") {
+        let hsm = Path::new(&hsm_env);
+        if hsm.join("hardware/ledger/materials.json").is_file() {
+            let rec_out = bomcad(&here, &["--json", "erp", "reconcile-hsm", hsm.to_str().unwrap()]);
+            assert!(rec_out.status.success(), "{}", String::from_utf8_lossy(&rec_out.stderr));
+            let rec = json_of(&rec_out);
+            assert_eq!(rec["ok"], true);
+            assert_eq!(rec["result"]["purchase_spend_delta"]["amount"], "0.00");
+            assert!(rec["result"]["parts_total"].as_u64().unwrap() > 100);
+        }
     }
 }

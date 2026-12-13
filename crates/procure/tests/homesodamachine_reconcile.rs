@@ -7,11 +7,20 @@ use tempfile::tempdir;
 use bomcad_erp_core::{Currency, ErpError, EventStore, JsonlSqliteStore, Money};
 use bomcad_procure::reconcile_homesodamachine;
 
-const LIVE_HSM_ROOT: &str = "/Users/derekbredensteiner/Developer/homesodamachine";
+fn live_hsm_root() -> Option<std::path::PathBuf> {
+    std::env::var_os("BOMCAD_HSM_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
 
 #[test]
 fn reconcile_live_homesodamachine_ledger_read_only() {
-    let hsm_root = Path::new(LIVE_HSM_ROOT);
+    let Some(hsm_root) = live_hsm_root() else {
+        eprintln!(
+            "Skipping live homesodamachine reconciliation test: BOMCAD_HSM_ROOT not set."
+        );
+        return;
+    };
     if !hsm_root.join("hardware").join("ledger").is_dir() {
         eprintln!(
             "Skipping live homesodamachine reconciliation test: '{}' not present on disk.",
@@ -21,7 +30,7 @@ fn reconcile_live_homesodamachine_ledger_read_only() {
     }
 
     let tmp_store = tempdir().expect("create isolated temp store dir");
-    let report = reconcile_homesodamachine(hsm_root, tmp_store.path())
+    let report = reconcile_homesodamachine(&hsm_root, tmp_store.path())
         .expect("reconcile_homesodamachine should succeed");
 
     println!(
@@ -479,9 +488,9 @@ fn rt5_p1_02_reconcile_parses_stock_match_planning_and_derives_balances() {
     fs::write(
         ledger_dir.join("purchases.md"),
         "| Date | Item | Qty | Total | Status | Purpose | Ref | Notes |\n\
-         | 2026-09-01 | [CR2032](https://www.amazon.com/dp/B0C15WJXL2) | 2 | $10.00 | ACQUIRED | components | R1 | <!--purchase:pur-aaa--> |\n\
-         | 2026-09-05 | [CR2032](https://www.amazon.com/dp/B0C15WJXL2) | 1 | $5.00 | ON-ORDER | components | R2 | <!--purchase:pur-bbb--> |\n\
-         | 2026-09-02 | [CR2032](https://www.amazon.com/dp/B0C15WJXL2) | 1 | $5.00 | ACQUIRED | components | R3 | <!--purchase:pur-excl--> |\n",
+         | 2026-09-01 | [CR2032](https://www.amazon.com/dp/B0SYNCELL1) | 2 | $10.00 | ACQUIRED | components | R1 | <!--purchase:pur-aaa--> |\n\
+         | 2026-09-05 | [CR2032](https://www.amazon.com/dp/B0SYNCELL1) | 1 | $5.00 | ON-ORDER | components | R2 | <!--purchase:pur-bbb--> |\n\
+         | 2026-09-02 | [CR2032](https://www.amazon.com/dp/B0SYNCELL1) | 1 | $5.00 | ACQUIRED | components | R3 | <!--purchase:pur-excl--> |\n",
     )
     .unwrap();
 
@@ -491,12 +500,12 @@ fn rt5_p1_02_reconcile_parses_stock_match_planning_and_derives_balances() {
             "schema": 3,
             "resources": [
                 {
-                    "id": "B0C15WJXL2",
-                    "name": "Duracell CR2032",
+                    "id": "B0SYNCELL1",
+                    "name": "Synthetic Coin Cell",
                     "unit": "pieces",
                     "materials": ["HSM-CELL"],
                     "match": {
-                        "asin": "B0C15WJXL2",
+                        "asin": "B0SYNCELL1",
                         "packSize": 9,
                         "exclude": ["pur-excl"]
                     },
@@ -538,12 +547,12 @@ fn rt5_p1_02_reconcile_parses_stock_match_planning_and_derives_balances() {
         .unwrap();
     assert_eq!(stock_evs.len(), 2);
 
-    let cell_ev = stock_evs.iter().find(|e| e.aggregate_id == "B0C15WJXL2").unwrap();
+    let cell_ev = stock_evs.iter().find(|e| e.aggregate_id == "B0SYNCELL1").unwrap();
     // 2 packs * 9 = 18 acquired - 3 deducted = 15 on_hand; 1 pack * 9 = 9 incoming; pur-excl excluded!
     assert_eq!(cell_ev.payload["derived_on_hand"], "15");
     assert_eq!(cell_ev.payload["derived_incoming"], "9");
     assert_eq!(cell_ev.payload["purchase_refs"].as_array().unwrap().len(), 2);
-    assert_eq!(cell_ev.payload["match"]["asin"], "B0C15WJXL2");
+    assert_eq!(cell_ev.payload["match"]["asin"], "B0SYNCELL1");
     assert_eq!(cell_ev.payload["planning"]["root"], "HSM-ROOT");
 
     let unk_ev = stock_evs.iter().find(|e| e.aggregate_id == "UNKNOWN-ITEM").unwrap();
@@ -801,7 +810,7 @@ fn rt5_p2_p1_04_reconcile_replays_stock_events_flags_invalid_overrides_and_check
             "currency_scales": { "USD": 2 },
             "orders": [],
             "purchases": [{
-                "purchase_id": "pur-1", "vendor": "Amazon", "description": "CR2032 B0C15WJXL2",
+                "purchase_id": "pur-1", "vendor": "Amazon", "description": "CR2032 B0SYNCELL1",
                 "section": "1", "purpose": "components", "stream": "purchase",
                 "record_role": "purchase", "fulfillment": "ACQUIRED", "contributes": true,
                 "currency": "USD", "amount_minor": 1000, "quantity": 2
@@ -829,26 +838,26 @@ fn rt5_p2_p1_04_reconcile_replays_stock_events_flags_invalid_overrides_and_check
         r#"{
             "schema": 3,
             "resources": [{
-                "id": "B0C15WJXL2",
-                "name": "Duracell CR2032",
+                "id": "B0SYNCELL1",
+                "name": "Synthetic Coin Cell",
                 "unit": "pieces",
                 "materials": ["HSM-CELL"],
                 "match": {
-                    "asin": "B0C15WJXL2",
+                    "asin": "B0SYNCELL1",
                     "packSize": 9,
                     "overrides": { "pur-1": { "packSize": 50 } }
                 }
             }],
             "events": [
-                { "id": "ev-1", "kind": "count", "resource": "B0C15WJXL2", "quantity": 99, "occurredAt": "2026-10-15" },
+                { "id": "ev-1", "kind": "count", "resource": "B0SYNCELL1", "quantity": 99, "occurredAt": "2026-10-15" },
                 { "id": "ev-2", "kind": "count", "resource": "NONEXISTENT-RES", "quantity": 5, "occurredAt": "2026-10-16" },
-                { "id": "ev-3", "kind": "receipt", "resource": "B0C15WJXL2", "quantity": 1, "occurredAt": "2026-10-17" },
+                { "id": "ev-3", "kind": "receipt", "resource": "B0SYNCELL1", "quantity": 1, "occurredAt": "2026-10-17" },
                 {
                     "id": "ev-4",
                     "kind": "completion",
                     "occurredAt": "2026-10-18",
                     "inputs": [
-                        { "resource": "B0C15WJXL2", "quantity": 120 },
+                        { "resource": "B0SYNCELL1", "quantity": 120 },
                         { "material": "NONEXISTENT-MAT", "quantity": 1 }
                     ],
                     "output": { "material": "HSM-ROOT", "quantity": 1 }
@@ -920,7 +929,7 @@ fn rt5_p2_p1_04_reconcile_replays_stock_events_flags_invalid_overrides_and_check
             ..Default::default()
         })
         .unwrap();
-    let cell_ev = stock_evs.iter().find(|e| e.aggregate_id == "B0C15WJXL2").unwrap();
+    let cell_ev = stock_evs.iter().find(|e| e.aggregate_id == "B0SYNCELL1").unwrap();
     assert_eq!(cell_ev.payload["derived_on_hand"], "-20");
     assert_eq!(cell_ev.payload["needs_count"], true);
     assert_eq!(cell_ev.payload["last_event"], "ev-4");

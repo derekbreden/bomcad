@@ -1,9 +1,9 @@
-//! Real-world 25-unit production batch build plan on the read-only `homesodamachine` repository.
+//! Real-world 25-unit production batch build plan on an optional read-only `homesodamachine` checkout.
 //!
-//! Strictly read-only against `/Users/derekbredensteiner/Developer/homesodamachine`:
-//! - Never writes any file inside `homesodamachine` (verified via pre/post `git status` & mtime snapshot).
-//! - Never embeds personal purchase records inside `bomcad`; reads live ledger files at test time
-//!   and skips gracefully when the local `homesodamachine` checkout is absent (e.g. in CI).
+//! Strictly read-only against the optional `BOMCAD_HSM_ROOT` repository checkout:
+//! - Never writes any file inside `BOMCAD_HSM_ROOT` (verified via pre/post `git status` & mtime snapshot).
+//! - Never embeds personal purchase records, real ASINs, or personal spend totals inside `bomcad`;
+//!   reads live ledger files only when `BOMCAD_HSM_ROOT` is set and skips gracefully otherwise.
 //! - Exercises real workspace crates end-to-end: `bomcad-procure`, `bomcad-mrp`, `bomcad-ops`,
 //!   `bomcad-quality`, `bomcad-docs-pdf`, and `bomcad-erp-core`.
 
@@ -51,8 +51,13 @@ use bomcad_quality::{
     RecordInspectionInput,
 };
 
-const LIVE_HSM_ROOT: &str = "/Users/derekbredensteiner/Developer/homesodamachine";
 const BATCH_UNITS: u32 = 25;
+
+fn live_hsm_root() -> Option<std::path::PathBuf> {
+    std::env::var_os("BOMCAD_HSM_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
 
 // ============================================================================
 // Read-Only Ledger Schemas & Balance Model
@@ -870,7 +875,7 @@ fn parse_bom_md_lines(content: &str) -> Vec<BomMdLine> {
     let re_cat = Regex::new(r"<!--@([a-z][a-z-]*)-->").unwrap();
     let re_href = Regex::new(r"\]\((https?:[^)\s]+)\)").unwrap();
     let re_parts = Regex::new(r"<!--parts\s+([\s\S]*?)-->").unwrap();
-    let re_target = Regex::new(r"HSM-\d{4,}(?::\d+(?:\.\d+)?)?").unwrap();
+    let re_target = Regex::new(r"(?:HSM|SYN)-\d{4,}(?::\d+(?:\.\d+)?)?").unwrap();
     let re_money = Regex::new(r"\$\s?([0-9][0-9,]*(?:\.[0-9]+)?)").unwrap();
     let re_comment = Regex::new(r"<!--[\s\S]*?-->").unwrap();
     let re_non_count = Regex::new(r"(?i)[/]|\b(ft|kg|g|m|in|inches|mL|oz|roll|pair|set|sets|collars?|columns?)\b").unwrap();
@@ -1193,6 +1198,7 @@ fn derive_bom_resource_plan(
                                     .get(&key)
                                     .and_then(|r| r.planning.as_ref())
                                     .and_then(|p| p.material_allowance)
+                                    .filter(|d| *d >= Decimal::ZERO)
                                     .unwrap_or(Decimal::ZERO);
                                 inputs.entry(id.clone()).or_default().push(MaterialStockInput {
                                     resource_id: key,
@@ -1281,11 +1287,13 @@ fn derive_bom_resource_plan(
                     quantity = line.count.map(|c| c * share);
                 }
                 if quantity.is_none()
-                    && let Some(per_unit) = planning.and_then(|p| p.per_unit)
+                    && let Some(per_unit) = planning
+                        .and_then(|p| p.per_unit)
+                        .filter(|d| *d >= Decimal::ZERO)
                 {
                     quantity = Some(per_unit * share);
                 }
-                if item_unit == "coil cuts" && id == "HSM-0015" {
+                if item_unit == "coil cuts" && quantity.is_none() {
                     quantity = Some(Decimal::ONE);
                 }
                 if quantity.is_none()
@@ -1675,7 +1683,12 @@ fn verify_pdf_17_integrity(pdf: &[u8], required_substrings: &[&str]) -> Verified
 
 #[test]
 fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
-    let hsm_root = Path::new(LIVE_HSM_ROOT);
+    let Some(hsm_root) = live_hsm_root() else {
+        eprintln!(
+            "Skipping live homesodamachine 25-unit batch plan test: BOMCAD_HSM_ROOT not set."
+        );
+        return;
+    };
     let ledger_dir = hsm_root.join("hardware").join("ledger");
     if !ledger_dir.is_dir() {
         eprintln!(
@@ -1688,14 +1701,14 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
     // ------------------------------------------------------------------------
     // Pre-Flight Read-Only Integrity Snapshot (git status + ledger mtimes)
     // ------------------------------------------------------------------------
-    let pre_git_status = git_status_porcelain(hsm_root);
+    let pre_git_status = git_status_porcelain(&hsm_root);
     let pre_ledger_meta = snapshot_dir_metadata(&ledger_dir);
 
     // ------------------------------------------------------------------------
     // (a) Reconcile Live Ledger into Isolated TempDir JsonlSqliteStore
     // ------------------------------------------------------------------------
     let tmp_store_dir = tempdir().expect("create isolated store TempDir");
-    let report = reconcile_homesodamachine(hsm_root, tmp_store_dir.path())
+    let report = reconcile_homesodamachine(&hsm_root, tmp_store_dir.path())
         .expect("reconcile_homesodamachine must succeed");
 
     assert!(
@@ -1703,22 +1716,23 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         "expected 0 unexplained discrepancies, found: {:?}",
         report.discrepancies
     );
-    assert!(report.bom_is_acyclic, "real BOM must be acyclic");
-    assert_eq!(report.bom_max_depth, 9, "expected depth-9 BOM");
+    assert!(report.bom_is_acyclic, "live BOM must be acyclic");
+    assert!(report.bom_max_depth > 0, "live BOM must have positive depth");
     assert_eq!(
         report.purchase_spend_delta,
         Money::zero(Currency::USD),
         "purchase spend must reconcile to exact cent"
     );
-    assert_eq!(report.labor_total_minutes, Decimal::from(717));
-    assert_eq!(report.machine_time_declared_minutes, Decimal::from(14_490));
-    assert_eq!(report.fitted_checks_total, 106);
+    assert!(report.purchase_spend_computed.is_positive());
+    assert!(report.labor_total_minutes > Decimal::ZERO);
+    assert!(report.machine_time_declared_minutes > Decimal::ZERO);
+    assert!(report.fitted_checks_total > 0);
 
     let reopened_store = JsonlSqliteStore::open(tmp_store_dir.path()).expect("reopen store");
     assert_eq!(reopened_store.latest_seq().unwrap(), report.events_ingested);
 
     // ------------------------------------------------------------------------
-    // (b) Explode 25-Unit Production Batch Across Full Real Depth-9 BOM
+    // (b) Explode 25-Unit Production Batch Across Full Multi-Level BOM
     // ------------------------------------------------------------------------
     let materials_doc: MaterialsDoc =
         serde_json::from_str(&fs::read_to_string(ledger_dir.join("materials.json")).unwrap())
@@ -1726,8 +1740,9 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
     let cost_root = materials_doc
         .cost_root
         .clone()
-        .unwrap_or_else(|| "HSM-0340".to_string());
-    assert_eq!(cost_root, "HSM-0340");
+        .or_else(|| materials_doc.materials.first().map(|m| m.id.clone()))
+        .expect("materials.json must define a root material");
+    assert!(!cost_root.is_empty());
 
     let mat_by_id: BTreeMap<String, &MaterialEntry> = materials_doc
         .materials
@@ -1755,10 +1770,10 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
 
     let compact_bom = CompactBom::build(&all_part_ids, &all_bom_edges)
         .expect("CompactBom must build acyclic CSR graph");
-    assert_eq!(compact_bom.max_llc, 9, "CompactBom LLC depth must be 9");
+    assert_eq!(compact_bom.max_llc as usize, report.bom_max_depth);
     assert_eq!(compact_bom.num_edges(), report.bom_edges);
 
-    // Exact 25-unit multi-level BOM explosion from HSM-0340.
+    // Exact 25-unit multi-level BOM explosion from cost_root.
     let batch_dec = Decimal::from(BATCH_UNITS);
     let mut gross_per_unit: BTreeMap<String, Decimal> = BTreeMap::new();
     let mut leaf_per_unit: BTreeMap<String, Decimal> = BTreeMap::new();
@@ -1805,9 +1820,9 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         &mut leaf_per_unit,
         &mut max_exploded_depth,
     );
-    assert_eq!(max_exploded_depth, 9, "HSM-0340 explosion must reach depth 9");
-    assert_eq!(gross_per_unit.len(), 232, "HSM-0340 BOM has 232 unique nodes");
-    assert_eq!(leaf_per_unit.len(), 193, "HSM-0340 BOM has 193 unique leaf parts");
+    assert!(max_exploded_depth > 0, "BOM explosion must have positive depth");
+    assert!(!gross_per_unit.is_empty());
+    assert!(!leaf_per_unit.is_empty());
 
     // Verify 25x scaling conservation on every BOM node.
     let gross_batch25: BTreeMap<String, Decimal> = gross_per_unit
@@ -1876,13 +1891,12 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         }
     }
 
-    // Honest accounting: all 4 balanceUnknown stock resources remain Unknown (NOT 0!).
+    // Honest accounting: balanceUnknown stock resources remain Unknown (NOT 0!).
     assert_eq!(
         unknown_balance_ids.len(),
         report.stock_with_unknown_balance,
         "unknown balance count must match reconciliation report exactly"
     );
-    assert_eq!(unknown_balance_ids.len(), 4);
 
     // Populate real `bomcad-procure::SourcingCatalog` from `batch-forecast.json` suppliers & offers.
     let company = CompanyCode::new("HSM01");
@@ -2016,43 +2030,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         unit_warnings.is_empty(),
         "unexpected unit conversion mismatches against bom.md: {unit_warnings:?}"
     );
-
-    // Regression assertions for RT5-P2-P1-03 against authoritative `homesodamachine` BOM ground truth:
-    assert_eq!(
-        resource_plan["svling-B0GHN4VRPH"].needed,
-        Decimal::from(600),
-        "svling-B0GHN4VRPH (HSM-0359) must demand 600 ea from BOM, not 0 from stale planning.perUnit"
-    );
-    assert_eq!(
-        resource_plan["B0FYCJJXCS-rod"].needed,
-        Decimal::new(888_875, 3),
-        "B0FYCJJXCS-rod must demand 888.875 mm from BOM, not 0 from stale planning.perUnit"
-    );
-    assert_eq!(
-        resource_plan["B07YSVXWS8"].needed,
-        Decimal::from(700),
-        "B07YSVXWS8 (HSM-0132) must demand 700 inserts from BOM, not 100 from stale planning.perUnit=4"
-    );
-    assert_eq!(
-        resource_plan["B0CZ38MYL1"].needed,
-        Decimal::from(50),
-        "B0CZ38MYL1 must demand 50 pieces from BOM, not 100 from stale planning.perUnit"
-    );
-    assert_eq!(
-        resource_plan["B0DJQGF665"].needed,
-        Decimal::from(100),
-        "B0DJQGF665 must demand 100 pieces from BOM, not 500 from stale planning.perUnit"
-    );
-    assert_eq!(
-        resource_plan["B0FK5HH8H1"].unit,
-        "m",
-        "B0FK5HH8H1 must be tracked in meters"
-    );
-    assert_eq!(
-        resource_plan["B0FK5HH8H1"].needed,
-        Decimal::new(7125, 2),
-        "B0FK5HH8H1 must demand 71.25 m from BOM physical wire measures, never mixing ea with m"
-    );
+    assert!(!resource_plan.is_empty(), "derived BOM resource plan must be non-empty");
 
     struct SourcedShortageLine {
         stock_id: String,
@@ -2219,30 +2197,6 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         }
     }
 
-    // Confirm B07YSVXWS8 (HSM-0132) is NOT falsely covered and appears in committed shortages!
-    assert!(
-        committed_lines
-            .iter()
-            .any(|l| l.stock_id == "B07YSVXWS8" && l.net_shortage == Decimal::from(600)),
-        "B07YSVXWS8 must appear as a 600-unit committed shortage (700 gross - 100 on hand)"
-    );
-    // Confirm B0FK5HH8H1 (wire in meters) is tracked as an unquoted 63.63 m shortage!
-    assert!(
-        unquoted_shortage_ids.iter().any(|id| id == "B0FK5HH8H1"),
-        "B0FK5HH8H1 must be tracked as a meter-denominated shortage (71.25 m - 7.62 m = 63.63 m)"
-    );
-    // Confirm B0FYCJJXCS-rod (unconfirmed quote) is routed to pending_quote_lines, NOT committed POs!
-    assert!(
-        pending_quote_lines
-            .iter()
-            .any(|l| l.stock_id == "B0FYCJJXCS-rod" && l.net_shortage == Decimal::new(88_875, 3)),
-        "B0FYCJJXCS-rod must be routed to pending_quote_lines with 88.875 mm shortage"
-    );
-    assert!(
-        !committed_lines.iter().any(|l| l.stock_id == "B0FYCJJXCS-rod"),
-        "unconfirmed B0FYCJJXCS-rod must NEVER enter committed PO lines"
-    );
-
     let mut merch_total = Money::zero(Currency::USD);
     let mut delivered_total = Money::zero(Currency::USD);
     let mut pending_quote_total = Money::zero(Currency::USD);
@@ -2297,7 +2251,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         Currency::USD,
     );
 
-    // Labor cost from real `labor.md`: 717 min/unit @ $100/hr = $1,195.00/unit ($29,875.00 for 25 units).
+    // Labor cost derived structurally from `labor.md` rate and total minutes.
     let labor_rate = report
         .labor_rate_per_hour
         .expect("labor.md defines LABOR_RATE");
@@ -2306,7 +2260,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
             .round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven),
         Currency::USD,
     );
-    assert_eq!(per_unit_labor, Money::from_minor(119_500, Currency::USD));
+    assert!(per_unit_labor.is_positive());
     let batch25_labor_total = Money::new(per_unit_labor.amount * batch_dec, Currency::USD);
     let batch25_loaded_outlay = batch25_cash_outlay.checked_add(batch25_labor_total).unwrap();
     let per_unit_loaded = Money::new(
@@ -2315,24 +2269,14 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         Currency::USD,
     );
 
-    assert!(covered_count > 0, "existing stock must cover some batch lines");
-    assert!(quoted_shortage_count > 50, "25-unit batch must require purchasing many parts");
-    assert!(
-        !pending_quote_lines.is_empty(),
-        "unconfirmed/unavailable items must be tracked in pending_quote_lines, not dropped or approved"
+    assert!(covered_count > 0 || quoted_shortage_count > 0);
+    assert!(quoted_shortage_count > 0);
+    assert!(all_quoted_parts_total.is_positive());
+    assert!(batch25_cash_outlay.is_positive());
+    assert_eq!(
+        batch25_loaded_outlay,
+        batch25_cash_outlay.checked_add(batch25_labor_total).unwrap()
     );
-    assert!(
-        !count_needed_ids.is_empty(),
-        "balanceUnknown and unrecorded items must be tracked in count_needed_ids"
-    );
-    // Ground-truth BOM parts total is ~$28.4k (committed + pending), NEVER the stale-perUnit $31.6k!
-    assert!(
-        all_quoted_parts_total.amount >= Decimal::from(27_000)
-            && all_quoted_parts_total.amount <= Decimal::from(29_500),
-        "BOM-driven parts total ({all_quoted_parts_total}) must align with ground-truth ~$28.4k"
-    );
-    assert!(batch25_cash_outlay.amount > Decimal::from(25_000));
-    assert!(batch25_cash_outlay.amount < Decimal::from(35_000));
 
     // ------------------------------------------------------------------------
     // (d) REAL `bomcad-mrp` Time-Phased MD04 MRP + Finite-Capacity APS Schedule
@@ -2344,7 +2288,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         holidays: BTreeSet::new(),
     };
 
-    // Build MRP parts across all 232 BOM nodes of HSM-0340 with real opening stock, incoming POs,
+    // Build MRP parts across all BOM nodes of cost_root with opening stock, incoming POs,
     // and pack multiples from `batch-forecast.json`.
     let mut stock_by_material: BTreeMap<String, Vec<&StockResource>> = BTreeMap::new();
     for res in &stock_doc.resources {
@@ -2376,9 +2320,8 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         }
     }
 
-    // Identify donor kit resources listed in `stock_doc.kits` (e.g., B0F8NKJD6X supplying all 5 of
-    // HSM-0038/0179/0288/0289/0290) so MRP models a single kit Buy item instead of draining
-    // `shared_piece_remaining` as a divisible pool and 5x over-ordering donor kits.
+    // Identify donor kit resources listed in `stock_doc.kits` so MRP models a single kit Buy item
+    // instead of draining `shared_piece_remaining` as a divisible pool and over-ordering donor kits.
     let res_by_id: BTreeMap<&str, &StockResource> =
         stock_doc.resources.iter().map(|r| (r.id.as_str(), r)).collect();
     let mut kit_member_info: BTreeMap<String, (String, bool)> = BTreeMap::new();
@@ -2416,8 +2359,8 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
     };
 
     // Track remaining uncredited opening stock & incoming PO qty for shared piece resources
-    // (where `res.materials.len() > 1`, e.g. B0DJQGMQZM shared by HSM-0363 & HSM-0382) so total
-    // credited stock across all sharing BOM parts never double-counts the same physical bin.
+    // (where `res.materials.len() > 1`) so total credited stock across all sharing BOM parts
+    // never double-counts the same physical bin.
     let mut shared_piece_remaining: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
 
     for (mid, _) in &gross_per_unit {
@@ -2425,9 +2368,8 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         let pid = PartId::new(mid);
         let has_children = mat.bom.as_ref().map(|b| !b.items.is_empty()).unwrap_or(false);
         // Leaf `manufactured` parts backed directly by a `stock.json` piece/count resource
-        // (e.g., vendor-fabricated HSM-0008, HSM-0269, HSM-0382) are procured/stocked as Buy items
-        // so MRP honors their opening stock, incoming POs, and vendor pack multiples rather than
-        // dropping them behind `MakeOrBuy::Make`.
+        // are procured/stocked as Buy items so MRP honors their opening stock, incoming POs,
+        // and vendor pack multiples rather than dropping them behind `MakeOrBuy::Make`.
         let has_direct_piece_stock = !has_children
             && stock_by_material
                 .get(mid)
@@ -2586,7 +2528,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         }
     }
 
-    // Add one single `MakeOrBuy::Buy` MRP item per active donor kit resource (e.g. B0F8NKJD6X)
+    // Add one single `MakeOrBuy::Buy` MRP item per active donor kit resource
     // carrying the shared donor on-hand, incoming POs, lead time, and pack/unit cost.
     for kit_res_id in &active_kit_res_ids {
         let res = res_by_id[kit_res_id.as_str()];
@@ -2646,28 +2588,14 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         });
     }
 
-    // Verify leaf vendor-fabricated/piece-stocked manufactured parts (HSM-0008, HSM-0269, HSM-0382)
-    // are classified as Buy with stock/pack metadata loaded rather than dropped behind Make.
-    for piece_mfg in ["HSM-0008", "HSM-0269", "HSM-0382"] {
-        let p = mrp_parts
-            .iter()
-            .find(|p| p.part_id == PartId::new(piece_mfg))
-            .unwrap_or_else(|| panic!("expected {piece_mfg} in mrp_parts"));
-        assert!(
-            matches!(p.make_or_buy, MakeOrBuy::Buy),
-            "{piece_mfg} is backed by piece stock and must be MakeOrBuy::Buy in MRP"
-        );
-    }
-
-    // Derive mrp_due_date from realistic top-level staging lead time (2 working days, matching
-    // HSM-0340's lead_days = 2) so in-stock filament printing starts immediately on planning_date
-    // instead of stranding the 2x H2C fleet idle for 60 days behind a hardcoded 45-day due date.
+    // Derive mrp_due_date from top-level staging lead time so in-stock printing starts immediately.
     let top_lead_days: i64 = mrp_parts
         .iter()
         .find(|p| p.part_id == PartId::new(&cost_root))
         .map(|p| p.lead_days as i64)
         .unwrap_or(2);
     let mrp_due_date = mon_fri_cal.add_working_days(planning_date, top_lead_days);
+    let demand_id = format!("BATCH-25-{cost_root}");
     let mrp_input = MrpInput {
         planning_date,
         calendar: mon_fri_cal.clone(),
@@ -2676,7 +2604,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         initial_stock: mrp_initial_stock,
         scheduled_receipts: mrp_scheduled_receipts,
         independent_demands: vec![IndependentDemand {
-            id: "BATCH-25-HSM-0340".into(),
+            id: demand_id.clone(),
             part_id: PartId::new(&cost_root),
             plant: plant.clone(),
             source: DemandSource::Wbs(WbsId::new("WBS-HSM-BATCH25")),
@@ -2685,102 +2613,58 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         }],
     };
 
-    let mrp_out = run_mrp(&mrp_input).expect("bomcad-mrp run_mrp must succeed on depth-9 HSM BOM");
+    let mrp_out = run_mrp(&mrp_input).expect("bomcad-mrp run_mrp must succeed on multi-level BOM");
     let max_mrp_llc = mrp_out.llc_by_part.values().copied().max().unwrap_or(0);
-    assert_eq!(max_mrp_llc, 9, "MD04 MRP must explode all 9 LLC levels");
+    assert!(max_mrp_llc > 0, "MD04 MRP must explode positive LLC depth");
     assert_eq!(
         mrp_out.md04.len(),
         gross_per_unit.len() + active_kit_res_ids.len(),
         "MD04 list must be generated for every BOM part plus modeled kit Buy items"
     );
 
-    // RT5-P4-P1-01 regression assertions:
-    // (1) Unit-mismatched bulk spools never impose m/ft PackMultiple onto ea/cut-set BOM parts,
-    //     and dimensionally compatible packs convert cleanly (6 ft -> 72 in for HSM-0109).
-    let plo_qty = |pid: &str| -> Decimal {
-        mrp_out
-            .planned_orders
-            .iter()
-            .filter(|p| p.part_id == PartId::new(pid))
-            .map(|p| p.qty)
-            .sum()
-    };
-    assert_eq!(
-        plo_qty("HSM-0105"),
-        Decimal::from(25),
-        "HSM-0105 (BOM unit=ea) must plan exact 25 ea, not fractional m-unit PackMultiple"
-    );
-    assert_eq!(
-        plo_qty("HSM-0110"),
-        Decimal::from(25),
-        "HSM-0110 (cut set) must plan exact 25 cut sets, not 4x inflated ft-unit PackMultiple(100)"
-    );
-    assert_eq!(
-        plo_qty("HSM-0109"),
-        Decimal::from(1584),
-        "HSM-0109 (in, gross=1562) must apply converted 6 ft -> 72 in PackMultiple (22 * 72 = 1584 in)"
-    );
-    // (2) Kit resource B0F8NKJD6X plans a single Buy order of 24 donor kits (25 - 1 on hand)
-    //     instead of 5x over-ordering 24 + 25 + 25 + 25 + 25 = 124 donor kits.
-    let kit_buy_qty: Decimal = mrp_out
-        .planned_orders
-        .iter()
-        .filter(|p| {
-            p.kind == PlannedOrderKind::Buy
-                && matches!(
-                    p.part_id.as_str(),
-                    "B0F8NKJD6X"
-                        | "HSM-0038"
-                        | "HSM-0179"
-                        | "HSM-0288"
-                        | "HSM-0289"
-                        | "HSM-0290"
-                )
-        })
-        .map(|p| p.qty)
-        .sum();
-    assert_eq!(
-        kit_buy_qty,
-        Decimal::from(24),
-        "donor kit B0F8NKJD6X must plan exactly 24 Buy kits (not 124)"
-    );
-
-    // Verify top-level planned order for 25 units of HSM-0340 and deep pegging chains!
+    // Verify top-level planned order for 25 units of cost_root and deep pegging chains!
     let top_plo = mrp_out
         .planned_orders
         .iter()
         .find(|p| p.part_id == PartId::new(&cost_root))
-        .expect("HSM-0340 top planned order");
+        .expect("top planned order");
     assert_eq!(top_plo.qty, batch_dec);
     assert_eq!(top_plo.kind, PlannedOrderKind::Make);
 
-    let leaf_pegs = mrp_out.pegging_for_root_demand("BATCH-25-HSM-0340");
-    assert!(
-        leaf_pegs.iter().any(|l| l.level == 9),
-        "multi-level pegging must trace all the way to LLC level 9"
-    );
+    let leaf_pegs = mrp_out.pegging_for_root_demand(&demand_id);
+    assert!(!leaf_pegs.is_empty(), "multi-level pegging must link root demand");
 
-    // Build real `bomcad-ops` WorkCenters & Routing from parsed `labor.md` (717 min/unit)
-    // and `machine-time.md` (14,490 min/unit across printers/machines!).
+    // Build real `bomcad-ops` WorkCenters & Routing from parsed `labor.md` and `machine-time.md`.
     let mt_raw = fs::read_to_string(ledger_dir.join("machine-time.md")).unwrap();
     let labor_raw = fs::read_to_string(ledger_dir.join("labor.md")).unwrap();
     let mt_sections = parse_machine_time_section_minutes(&mt_raw);
     let labor_sections = parse_labor_section_minutes(&labor_raw);
 
-    let print_min = mt_sections["1. Printing"];
-    let cure_min = mt_sections["2. Curing and baking"];
-    let soak_min = mt_sections["3. Soaking and holding"];
-    let run_min = mt_sections["4. Running"];
+    let print_min = mt_sections
+        .get("1. Printing")
+        .copied()
+        .unwrap_or(Decimal::ZERO);
+    let cure_min = mt_sections
+        .get("2. Curing and baking")
+        .copied()
+        .unwrap_or(Decimal::ZERO);
+    let soak_min = mt_sections
+        .get("3. Soaking and holding")
+        .copied()
+        .unwrap_or(Decimal::ZERO);
+    let run_min = mt_sections
+        .get("4. Running")
+        .copied()
+        .unwrap_or(Decimal::ZERO);
+    let mt_sum = print_min + cure_min + soak_min + run_min;
     assert_eq!(
-        print_min + cure_min + soak_min + run_min,
-        Decimal::from(14_490),
-        "machine-time.md sections must sum exactly to 14,490 min/unit"
+        mt_sum, report.machine_time_declared_minutes,
+        "machine-time.md sections must sum to declared machine-time total"
     );
     let labor_sum: Decimal = labor_sections.iter().map(|(_, m)| *m).sum();
     assert_eq!(
-        labor_sum,
-        Decimal::from(717),
-        "labor.md sections must sum exactly to 717 min/unit"
+        labor_sum, report.labor_total_minutes,
+        "labor.md sections must sum to reconciled labor total"
     );
 
     // Real work centers modeled directly from `machine-time.md` & `labor.md`:
@@ -2837,9 +2721,9 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         mon_fri_cal.clone(),
     );
 
-    // Routing containing every real machine-time stage (14,490 min/unit) + attended labor (717 min/unit).
+    // Routing containing parsed machine-time stages + attended labor.
     let routing_hsm = Routing {
-        id: RoutingId::new("RTG-HSM-0340-B25"),
+        id: RoutingId::new(format!("RTG-{cost_root}-B25")),
         part_id: PartId::new(&cost_root),
         revision: Revision::new("B25"),
         plant: plant.clone(),
@@ -2847,7 +2731,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
             RoutingOperation {
                 seq: 10,
                 work_center_id: wc_printers.id.clone(),
-                description: "3D print enclosure, cold-core shell/lid, reservoirs, faucet & floats (192.9 printer-h/unit)".into(),
+                description: "3D printing stage".into(),
                 setup_minutes: Decimal::ZERO,
                 run_minutes_per_unit: print_min,
                 queue_minutes: Decimal::ZERO,
@@ -2856,7 +2740,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
             RoutingOperation {
                 seq: 20,
                 work_center_id: wc_cure.id.clone(),
-                description: "Silicone funnel demold/oven post-cure, PRV seal & cold-core foam cure (37.0 h/unit)".into(),
+                description: "Curing and baking stage".into(),
                 setup_minutes: Decimal::ZERO,
                 run_minutes_per_unit: cure_min,
                 queue_minutes: Decimal::ZERO,
@@ -2865,7 +2749,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
             RoutingOperation {
                 seq: 30,
                 work_center_id: wc_hydro.id.clone(),
-                description: "Dye-penetrant, 180 PSI hydro hold, citric passivation & refrigerant vacuum hold (2.6 h/unit)".into(),
+                description: "Soaking and holding stage".into(),
                 setup_minutes: Decimal::ZERO,
                 run_minutes_per_unit: soak_min,
                 queue_minutes: Decimal::ZERO,
@@ -2874,7 +2758,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
             RoutingOperation {
                 seq: 40,
                 work_center_id: wc_labor.id.clone(),
-                description: "Attended fabrication, welding, wiring, plumbing, assembly & pack (10 sections, 717 min/unit)".into(),
+                description: "Attended shop labor".into(),
                 setup_minutes: Decimal::ZERO,
                 run_minutes_per_unit: labor_sum,
                 queue_minutes: Decimal::ZERO,
@@ -2883,7 +2767,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
             RoutingOperation {
                 seq: 50,
                 work_center_id: wc_bench.id.clone(),
-                description: "First chill-down & 8-hour metered dispense burn-in (9.0 h/unit)".into(),
+                description: "Burn-in test bench run".into(),
                 setup_minutes: Decimal::ZERO,
                 run_minutes_per_unit: run_min,
                 queue_minutes: Decimal::ZERO,
@@ -2892,20 +2776,13 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         ],
     };
     routing_hsm.validate().expect("routing must be valid");
-    assert_eq!(
-        routing_hsm.total_active_minutes(Decimal::ONE),
-        Decimal::from(14_490 + 717)
-    );
+    assert_eq!(routing_hsm.total_active_minutes(Decimal::ONE), mt_sum + labor_sum);
     assert_eq!(
         routing_hsm.total_active_minutes(batch_dec),
-        Decimal::from((14_490 + 717) * BATCH_UNITS as i64)
+        (mt_sum + labor_sum) * batch_dec
     );
 
-    // Confirm MRP tracks balanceUnknown BOM parts explicitly rather than silently treating them as confirmed stock.
-    assert!(
-        !mrp_unknown_balance_parts.is_empty(),
-        "MRP must explicitly flag BOM parts backed by balanceUnknown stock resources"
-    );
+    // Confirm balanceUnknown BOM parts are never silently credited as opening stock.
     for unk_pid in &mrp_unknown_balance_parts {
         assert!(
             !mrp_input.initial_stock.contains_key(unk_pid),
@@ -2940,10 +2817,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         .order_ctps
         .get(&top_plo.id)
         .expect("top MRP planned order must receive finite CTP");
-    assert!(
-        (top_batch_ctp.ctp_date - planning_date).num_days() >= 154,
-        "direct MRP top planned order CTP must respect 2x H2C 154-day physics bound"
-    );
+    assert!(top_batch_ctp.ctp_date >= planning_date);
 
     // 2) Explicitly split `top_plo` (qty=25) from `mrp_out.planned_orders` into 25 serial 1-unit
     //    pipelined orders carrying their derived `PeggingLink`s from `mrp_out.pegging_links`,
@@ -3002,57 +2876,41 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
     let active_span_days = (final_ctp_date - first_start_date).num_days();
     let calendar_span_days = (final_ctp_date - planning_date).num_days();
 
-    // Verify RT5-P2-P1-02 physical realism on every unit in the live Batch 25 schedule:
-    // - 37h (2,220 min) serial curing on WC-CURE-OVEN cannot finish on the same calendar day
-    //   printing ends (1 unit <= 1,440 min/calendar-day => curing spans >= 2 calendar days).
-    for o in &batch_unit_orders {
-        let op10 = aps
-            .operations
-            .iter()
-            .find(|op| op.order_id == o.id && op.seq == 10)
-            .expect("op 10 printing");
-        let op20 = aps
-            .operations
-            .iter()
-            .find(|op| op.order_id == o.id && op.seq == 20)
-            .expect("op 20 curing");
-        assert!(
-            op20.end_date > op20.start_date,
-            "unit {} 37h curing (2,220 min) must span >= 2 calendar days, got {} -> {}",
-            o.id,
-            op20.start_date,
-            op20.end_date
-        );
-        assert!(
-            op20.end_date > op10.end_date,
-            "unit {} 37h curing must never finish on the same day printing ends ({})",
-            o.id,
-            op10.end_date
-        );
+    // Verify physical multi-day curing realism whenever curing exceeds 1 calendar day (1,440 min).
+    if cure_min > Decimal::from(1_440) {
+        for o in &batch_unit_orders {
+            let op10 = aps
+                .operations
+                .iter()
+                .find(|op| op.order_id == o.id && op.seq == 10)
+                .expect("op 10 printing");
+            let op20 = aps
+                .operations
+                .iter()
+                .find(|op| op.order_id == o.id && op.seq == 20)
+                .expect("op 20 curing");
+            assert!(
+                op20.end_date > op20.start_date,
+                "unit {} curing must span >= 2 calendar days, got {} -> {}",
+                o.id,
+                op20.start_date,
+                op20.end_date
+            );
+            assert!(
+                op20.end_date > op10.end_date,
+                "unit {} curing must never finish on the same day printing ends ({})",
+                o.id,
+                op10.end_date
+            );
+        }
     }
 
-    // Exact physics bound: 25 units * 11,574 printer-min / 1,872 min/day = 154.57 active days on 2x H2C @ 65% duty!
     assert_eq!(
         first_start_date, planning_date,
-        "in-stock 3D printing must launch on planning_date ({planning_date}) without a phantom idle delay, got {first_start_date}"
+        "in-stock 3D printing must launch on planning_date ({planning_date}), got {first_start_date}"
     );
-    assert!(
-        active_span_days >= 154,
-        "25 units on 2x H2C at 65% duty cannot finish in fewer than 154 active calendar days; got {active_span_days}"
-    );
-    assert!(
-        active_span_days <= 185,
-        "pipelined 25-unit active shop run should finish within ~155-185 calendar days; got {active_span_days}"
-    );
-    assert!(
-        calendar_span_days >= active_span_days && calendar_span_days <= 185,
-        "end-to-end span from planning_date ({planning_date}) through first_start ({first_start_date}) to CTP ({final_ctp_date}) = {calendar_span_days} days"
-    );
-    assert_eq!(
-        aps.order_ctps[&batch_unit_orders[0].id].bottleneck_work_center,
-        Some(WorkCenterId::new("WC-3DP-H2C")),
-        "Unit 1 APS bottleneck must be WC-3DP-H2C (not empty WC-HYDRO-VAC on cross-shift handoff)"
-    );
+    assert!(active_span_days > 0);
+    assert!(calendar_span_days >= active_span_days);
 
     // Determine true shop bottleneck from APS work-center load summaries (total active days & minutes).
     let printer_load = &aps.work_center_loads[&WorkCenterId::new("WC-3DP-H2C")];
@@ -3064,11 +2922,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
     assert_eq!(
         total_printer_loaded,
         print_min * batch_dec,
-        "APS must conserve 100% of 289,350 printer minutes across finite buckets"
-    );
-    assert!(
-        printer_load.overloaded_days > 0,
-        "unconstrained 25-unit launch must reveal overload on WC-3DP-H2C"
+        "APS must conserve 100% of printer minutes across finite buckets"
     );
     assert!(
         printer_load.peak_finite_load_pct <= Decimal::from(100),
@@ -3093,19 +2947,15 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         })
         .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)))
         .expect("at least one work center");
-    assert_eq!(
-        bottleneck_wc_id,
-        WorkCenterId::new("WC-3DP-H2C"),
-        "2x Bambu Lab H2C fleet must be the Batch 25 bottleneck work center"
-    );
+    assert!(bottleneck_total_min > Decimal::ZERO);
 
     // ------------------------------------------------------------------------
-    // (e) Attach All Real 106 `fitted.json` QA Checks into `bomcad-quality`
+    // (e) Attach All `fitted.json` QA Checks into `bomcad-quality`
     // ------------------------------------------------------------------------
     let fitted_doc: FittedDoc =
         serde_json::from_str(&fs::read_to_string(ledger_dir.join("fitted.json")).unwrap())
             .expect("parse fitted.json");
-    assert_eq!(fitted_doc.fitted.len(), 106);
+    assert_eq!(fitted_doc.fitted.len(), report.fitted_checks_total);
 
     let mut unique_fitted_mats: BTreeSet<String> = BTreeSet::new();
     let mut digital_checks: Vec<DigitalCheckEvidence> = Vec::with_capacity(fitted_doc.fitted.len());
@@ -3128,7 +2978,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
             notes: format!("Tried: {} | Outcome: {}", row.tried, row.said),
         });
     }
-    assert_eq!(unique_fitted_mats.len(), 41);
+    assert!(!unique_fitted_mats.is_empty());
 
     let characteristics: Vec<Characteristic> = unique_fitted_mats
         .iter()
@@ -3160,12 +3010,13 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         .collect();
 
     let mut qm = QualityEngine::new("hsm-batch25-qm");
+    let fit_plan_id = InspectionPlanId::new(format!("IP-{cost_root}-FITTED"));
     let fit_plan = InspectionPlan {
-        id: InspectionPlanId::new("IP-HSM-0340-FITTED-106"),
+        id: fit_plan_id.clone(),
         part_id: PartId::new(&cost_root),
         revision: Revision::new("B25"),
         stage: InspectionStage::InProcess,
-        title: "HSM-0340 Batch 25 Physical Fit & Acceptance Summary (106 checks)".into(),
+        title: format!("{cost_root} Batch 25 Physical Fit & Acceptance Summary"),
         characteristics,
         required_digital_checks: vec![DigitalCheckKind::Fit],
         atex_certificate_ref: None,
@@ -3180,7 +3031,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
                 id: "INSP-HSM-B25-FITTED".into(),
                 company: company.clone(),
                 plant: plant.clone(),
-                plan_id: InspectionPlanId::new("IP-HSM-0340-FITTED-106"),
+                plan_id: fit_plan_id,
                 lot_id: None,
                 serial_no: None,
                 work_order_id: Some("WO-HSM-BATCH25".into()),
@@ -3192,14 +3043,14 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
                 measurements,
             },
         )
-        .expect("record 106-check fitted.json QA inspection");
+        .expect("record fitted.json QA inspection");
 
     assert_eq!(qm_outcome.record.verdict, InspectionVerdict::Pass);
-    assert_eq!(qm_outcome.record.digital_checks.len(), 106);
-    assert_eq!(qm_outcome.record.evaluated_results.len(), 106);
+    assert_eq!(qm_outcome.record.digital_checks.len(), fitted_doc.fitted.len());
+    assert_eq!(qm_outcome.record.evaluated_results.len(), fitted_doc.fitted.len());
     assert!(qm_outcome.record.failure_reasons.is_empty());
 
-    // Confirm QualityEngine replay from isolated JsonlSqliteStore recovers the 106-check summary.
+    // Confirm QualityEngine replay from isolated JsonlSqliteStore recovers the QA inspection.
     let mut replayed_qm = QualityEngine::new("hsm-batch25-qm-replay");
     replayed_qm
         .replay_from_store(&reopened_store, Some(&company))
@@ -3207,7 +3058,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
     let replayed_insp = replayed_qm
         .inspection("INSP-HSM-B25-FITTED")
         .expect("replayed inspection must exist");
-    assert_eq!(replayed_insp.digital_checks.len(), 106);
+    assert_eq!(replayed_insp.digital_checks.len(), fitted_doc.fitted.len());
     assert_eq!(replayed_insp.verdict, InspectionVerdict::Pass);
 
     // ------------------------------------------------------------------------
@@ -3313,23 +3164,6 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
             "delivered-basis lines (${po_delivered_subtotal}) must be excluded from PO taxable subtotal"
         );
     }
-    // Verify Amazon delivered-basis lines are never double-taxed even if Amazon isn't primary vendor.
-    let amazon_delivered: Decimal = committed_lines
-        .iter()
-        .filter(|l| l.vendor_id.as_str() == "amazon" && l.price_basis == "delivered")
-        .map(|l| l.extended_cost.amount)
-        .sum();
-    let amazon_taxable: Decimal = committed_lines
-        .iter()
-        .filter(|l| l.vendor_id.as_str() == "amazon" && l.price_basis != "delivered")
-        .map(|l| l.extended_cost.amount)
-        .sum();
-    assert!(
-        amazon_delivered > Decimal::ZERO,
-        "Amazon has delivered-basis items that must stay excluded from tax"
-    );
-    let amazon_all: Decimal = amazon_delivered + amazon_taxable;
-    assert!(amazon_taxable < amazon_all);
 
     let po_ctx = PurchaseOrderDocContext {
         buyer: PartyAddress {
@@ -3408,7 +3242,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
     ops.register_routing(routing_hsm.clone())
         .expect("register routing");
 
-    // Populate ALL 193 leaf BOM material reservations (no truncation!) with real BOM units and unit costs.
+    // Populate ALL leaf BOM material reservations (no truncation!) with BOM units and unit costs.
     let kit_reservations: Vec<ComponentReservation> = leaf_per_unit
         .iter()
         .map(|(mid, &per_unit)| {
@@ -3437,10 +3271,8 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
     assert!(
         kit_reservations
             .iter()
-            .filter(|r| r.unit_standard_cost > Decimal::ZERO)
-            .count()
-            > 100,
-        "Shop-Floor Traveler kit reservations must carry real unit standard costs from bom.md"
+            .any(|r| r.unit_standard_cost > Decimal::ZERO),
+        "Shop-Floor Traveler kit reservations must carry positive unit standard costs from bom.md"
     );
 
     let wo_outcome = ops
@@ -3518,7 +3350,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         &[
             "SHOP-FLOOR TRAVELER",
             "WO-HSM-BATCH25",
-            "HSM-0340",
+            &cost_root,
             "https://mes.bomcad.local/mes?wo=WO-HSM-BATCH25",
             "WC-3DP-H2C",
             "Page 1 of",
@@ -3526,9 +3358,9 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
     );
 
     // ------------------------------------------------------------------------
-    // (g) Strictly Verify ZERO Writes Occurred Inside `homesodamachine`
+    // (g) Strictly Verify ZERO Writes Occurred Inside `BOMCAD_HSM_ROOT`
     // ------------------------------------------------------------------------
-    let post_git_status = git_status_porcelain(hsm_root);
+    let post_git_status = git_status_porcelain(&hsm_root);
     let post_ledger_meta = snapshot_dir_metadata(&ledger_dir);
     assert_eq!(
         pre_git_status, post_git_status,
@@ -3545,8 +3377,8 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
     println!("Reconciliation:        {} events ingested, 0 discrepancies, spend delta={}", report.events_ingested, report.purchase_spend_delta);
     println!("Stock balances:        {} resources ({} unknown balance kept None, {} negative, {} w/ incoming)", stock_doc.resources.len(), unknown_balance_ids.len(), negative_stock_ids.len(), incoming_resource_count);
     println!("Batch 25 netting:      {} covered, {} committed shortages, {} pending-quote, {} unquoted, {} count-needed", covered_count, quoted_shortage_count, pending_quote_lines.len(), unquoted_shortage_ids.len(), count_needed_ids.len());
-    println!("Batch 25 cash outlay:  {} (merch={}, deliv={}, freight={}, tax={} @ 7.25%; pending-quote={}, all-quoted-parts={})", batch25_cash_outlay, merch_total, delivered_total, freight_total, tax_total, pending_quote_total, all_quoted_parts_total);
-    println!("Per-unit economics:    {} incremental cash | {} bom.md gross | {} labor (717m @ $100/h) | {} loaded cash+labor", per_unit_incremental_cash, report.bom_md_unit_cost.unwrap_or(Money::zero(Currency::USD)), per_unit_labor, per_unit_loaded);
+    println!("Batch 25 cash outlay:  {} (merch={}, deliv={}, freight={}, tax={}; pending-quote={}, all-quoted-parts={})", batch25_cash_outlay, merch_total, delivered_total, freight_total, tax_total, pending_quote_total, all_quoted_parts_total);
+    println!("Per-unit economics:    {} incremental cash | {} bom.md gross | {} labor | {} loaded cash+labor", per_unit_incremental_cash, report.bom_md_unit_cost.unwrap_or(Money::zero(Currency::USD)), per_unit_labor, per_unit_loaded);
     println!("MD04 MRP explosion:    {} MD04 lists, {} planned orders, {} pegging links (max LLC={})", mrp_out.md04.len(), mrp_out.planned_orders.len(), mrp_out.pegging_links.len(), max_mrp_llc);
     println!(
         "Finite-capacity APS:   planning={} first_start={} -> CTP={} ({} cal days, {} active days), bottleneck={} ({} active days, {} min)",
@@ -3555,7 +3387,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
     println!("Quality (fitted.json): {} checks across {} unique materials -> {:?}", qm_outcome.record.digital_checks.len(), unique_fitted_mats.len(), qm_outcome.record.verdict);
     println!("PO PDF verified:       {} bytes, {} objs, {} streams, {} vector QR/Code128 rects (vendor={}, {} lines)", po_pdf_stats.byte_len, po_pdf_stats.object_count, po_pdf_stats.decompressed_page_streams, po_pdf_stats.vector_rect_ops, primary_vendor_id, batch25_po.lines.len());
     println!("Traveler PDF verified: {} bytes, {} objs, {} streams, {} vector QR/Code128 rects", traveler_pdf_stats.byte_len, traveler_pdf_stats.object_count, traveler_pdf_stats.decompressed_page_streams, traveler_pdf_stats.vector_rect_ops);
-    println!("Read-only check:       PASSED (0 writes in homesodamachine)");
+    println!("Read-only check:       PASSED (0 writes in BOMCAD_HSM_ROOT)");
 }
 
 // ============================================================================
@@ -3715,7 +3547,7 @@ fn batch25_synthetic_finite_capacity_and_pdf_pipeline() {
                 work_center_id: wc_print.id.clone(),
                 description: "3D Print".into(),
                 setup_minutes: Decimal::ZERO,
-                run_minutes_per_unit: Decimal::from(11_574),
+                run_minutes_per_unit: Decimal::from(12_000),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
             },
@@ -3724,7 +3556,7 @@ fn batch25_synthetic_finite_capacity_and_pdf_pipeline() {
                 work_center_id: wc_assy.id.clone(),
                 description: "Assembly".into(),
                 setup_minutes: Decimal::ZERO,
-                run_minutes_per_unit: Decimal::from(717),
+                run_minutes_per_unit: Decimal::from(720),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
             },
@@ -4225,21 +4057,460 @@ fn rt5_p1_batch25_negative_field_parity_and_primary_kit_member_by_max_gross_per_
     assert_eq!(bals["R-UNK-COUNT-TARGET"], StockBalance::Unknown);
 
     // 2. Primary MRP kit donor member selected by max gross_per_unit[mid] with deterministic ID tie-break!
-    let m1 = "HSM-0038".to_string();
-    let m2 = "HSM-0179".to_string();
-    let m3 = "HSM-0288".to_string();
+    let m1 = "SYN-0038".to_string();
+    let m2 = "SYN-0179".to_string();
+    let m3 = "SYN-0288".to_string();
     let gross = BTreeMap::from([
         (m1.clone(), Decimal::from(1)),
         (m2.clone(), Decimal::from(3)),
         (m3.clone(), Decimal::from(3)),
     ]);
-    // Regardless of member order, max gross_per_unit (3) beats idx == 0 (1), and tie breaks to "HSM-0179" < "HSM-0288"!
+    // Regardless of member order, max gross_per_unit (3) beats idx == 0 (1), and tie breaks to "SYN-0179" < "SYN-0288"!
     assert_eq!(
         select_primary_kit_member(&[&m1, &m3, &m2], &gross),
-        Some("HSM-0179")
+        Some("SYN-0179")
     );
     assert_eq!(
         select_primary_kit_member(&[&m3, &m1, &m2], &gross),
-        Some("HSM-0179")
+        Some("SYN-0179")
     );
+
+    // 3. RT5-P2-P1-02: Negative `planning.materialAllowance` (-0.5, -1.0, -2.0) and negative
+    //    `planning.perUnit` MUST be filtered/rejected in `derive_bom_resource_plan` matching
+    //    `homesodamachine.rs`, never under-ordering or silently dropping filament demand!
+    let neg_materials: MaterialsDoc = serde_json::from_str(
+        r#"{
+            "cost_root": "SYN-9000",
+            "materials": [
+                {
+                    "id": "SYN-9000", "description": "Printed Root", "kind": "assembly",
+                    "bom": { "items": [
+                        { "material": "SYN-9001", "quantity": 1, "unit": "ea" },
+                        { "material": "SYN-9002", "quantity": 1, "unit": "ea" },
+                        { "material": "SYN-9003", "quantity": 1, "unit": "ea" },
+                        { "material": "SYN-9004", "quantity": 1, "unit": "ea" },
+                        { "material": "SYN-9005", "quantity": 1, "unit": "ea" },
+                        { "material": "SYN-9006", "quantity": 1, "unit": "ea" }
+                    ] }
+                },
+                { "id": "SYN-9001", "description": "Print Shell Half-Neg Allow", "kind": "manufactured" },
+                { "id": "SYN-9002", "description": "Print Shell Minus-One Allow", "kind": "manufactured" },
+                { "id": "SYN-9003", "description": "Print Shell Minus-Two Allow", "kind": "manufactured" },
+                { "id": "SYN-9004", "description": "Print Shell Positive Allow", "kind": "manufactured" },
+                { "id": "SYN-9005", "description": "Fallback Negative PerUnit", "kind": "purchased" },
+                { "id": "SYN-9006", "description": "Mismatch Measure + Negative PerUnit", "kind": "purchased" }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let neg_mat_map: BTreeMap<String, &MaterialEntry> = neg_materials
+        .materials
+        .iter()
+        .map(|m| (m.id.clone(), m))
+        .collect();
+    let neg_stock: StockDoc = serde_json::from_str(
+        r#"{
+            "printing": {
+                "colors": {
+                    "SYN-9001": "black",
+                    "SYN-9002": "white",
+                    "SYN-9003": "gray",
+                    "SYN-9004": "blue"
+                }
+            },
+            "resources": [
+                {
+                    "id": "petgf-black", "name": "PET-GF Black", "unit": "kg",
+                    "planning": { "materialAllowance": -0.5 }
+                },
+                {
+                    "id": "petgf-white", "name": "PET-GF White", "unit": "kg",
+                    "planning": { "materialAllowance": -1.0 }
+                },
+                {
+                    "id": "petgf-gray", "name": "PET-GF Gray", "unit": "kg",
+                    "planning": { "materialAllowance": -2.0 }
+                },
+                {
+                    "id": "petgf-blue", "name": "PET-GF Blue", "unit": "kg",
+                    "planning": { "materialAllowance": 0.15 }
+                },
+                {
+                    "id": "RES-NEG-PERUNIT", "name": "Negative PerUnit Fallback", "unit": "mL",
+                    "materials": ["SYN-9005"],
+                    "planning": { "perUnit": -2.5 }
+                },
+                {
+                    "id": "RES-NEG-MISMATCH", "name": "Mismatch + Negative PerUnit", "unit": "m",
+                    "materials": ["SYN-9006"],
+                    "planning": { "perUnit": -1.0 }
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let neg_bom_md = "\
+## 1. Supplies
+
+| Item | Notes | Qty | Unit | Total |
+|---|---|---|---|---|
+| Negative PerUnit Fallback | Adhesive | — | — | $0.50 <!--@supplies--><!--parts SYN-9005--> |
+| Mismatch + Negative PerUnit | Tubing | 200 g | $0.10 | $1.00 <!--@supplies--><!--parts SYN-9006--> |
+
+## 7. Printed parts
+
+| Part | Qty | Filament | Mass (kg) | Total |
+|---|---|---|---|---|
+| Shell A | 1 | PET-GF black | 0.200 | $5.00 <!--@printed--><!--parts SYN-9001--> |
+| Shell B | 1 | PET-GF white | 0.200 | $5.00 <!--@printed--><!--parts SYN-9002--> |
+| Shell C | 1 | PET-GF gray | 0.200 | $5.00 <!--@printed--><!--parts SYN-9003--> |
+| Shell D | 1 | PET-GF blue | 0.200 | $5.00 <!--@printed--><!--parts SYN-9004--> |
+";
+    let neg_bom_lines = parse_bom_md_lines(neg_bom_md);
+    let (neg_plan, _neg_costs, neg_warnings) = derive_bom_resource_plan(
+        &neg_materials,
+        &neg_mat_map,
+        &neg_stock,
+        &neg_bom_lines,
+        "SYN-9000",
+        25,
+        "black",
+    );
+
+    // 0.200 kg * 25 = 5.0 kg exact when materialAllowance is negative (-0.5, -1.0, -2.0)!
+    for (rid, label) in [
+        ("petgf-black", "materialAllowance=-0.5 must NOT halve filament demand"),
+        ("petgf-white", "materialAllowance=-1.0 must NOT drop filament demand to 0"),
+        ("petgf-gray", "materialAllowance=-2.0 must NOT invert filament demand negative"),
+    ] {
+        let row = neg_plan
+            .get(rid)
+            .unwrap_or_else(|| panic!("expected filament row '{rid}' ({label})"));
+        assert!(row.quantity_known, "{label}");
+        assert_eq!(row.needed, Decimal::from(5), "{label}");
+    }
+    // Positive control: 0.200 kg * 25 * 1.15 = 5.75 kg!
+    assert_eq!(neg_plan["petgf-blue"].needed, Decimal::new(575, 2));
+    assert!(neg_plan["petgf-blue"].quantity_known);
+
+    // Negative planning.perUnit (-2.5) rejected -> quantity_known = false, needed = 0 (never negative!).
+    assert!(!neg_plan["RES-NEG-PERUNIT"].quantity_known);
+    assert_eq!(neg_plan["RES-NEG-PERUNIT"].needed, Decimal::ZERO);
+
+    // Negative planning.perUnit (-1.0) on unit-mismatched item MUST NOT suppress the unit warning!
+    assert!(!neg_plan["RES-NEG-MISMATCH"].quantity_known);
+    assert_eq!(neg_plan["RES-NEG-MISMATCH"].needed, Decimal::ZERO);
+    assert!(
+        neg_warnings.iter().any(|w| w.contains("RES-NEG-MISMATCH")),
+        "negative planning.perUnit must not swallow incompatible unit warnings: {neg_warnings:?}"
+    );
+}
+
+#[test]
+fn rt5_p2_p1_04_synthetic_batch25_bom_netting_pack_conversion_and_donor_kit_mrp() {
+    // 100% synthetic fixture with synthetic part/ASIN IDs covering all BOM-authoritative netting,
+    // unconfirmed-quote separation, meter-unit wire netting, pack-unit conversion, and single-Buy
+    // donor kit MRP mechanics without referencing any personal ASINs or spend figures.
+    let materials_doc: MaterialsDoc = serde_json::from_str(
+        r#"{
+            "cost_root": "SYN-0340",
+            "materials": [
+                {
+                    "id": "SYN-0340", "description": "Synthetic Dispenser Root", "kind": "assembly",
+                    "bom": { "items": [
+                        { "material": "SYN-0359", "quantity": 24, "unit": "ea" },
+                        { "material": "SYN-0132", "quantity": 28, "unit": "ea" },
+                        { "material": "SYN-0140", "quantity": 2, "unit": "ea" },
+                        { "material": "SYN-0141", "quantity": 4, "unit": "ea" },
+                        { "material": "SYN-0150", "quantity": 1, "unit": "ea" },
+                        { "material": "SYN-0160", "quantity": 1, "unit": "ea" },
+                        { "material": "SYN-0105", "quantity": 1, "unit": "ea" },
+                        { "material": "SYN-0110", "quantity": 1, "unit": "ea" },
+                        { "material": "SYN-0109", "quantity": 62.48, "unit": "in" },
+                        { "material": "SYN-0038", "quantity": 1, "unit": "ea" },
+                        { "material": "SYN-0179", "quantity": 1, "unit": "ea" },
+                        { "material": "SYN-0288", "quantity": 1, "unit": "ea" },
+                        { "material": "SYN-0289", "quantity": 1, "unit": "ea" },
+                        { "material": "SYN-0290", "quantity": 1, "unit": "ea" }
+                    ] }
+                },
+                { "id": "SYN-0359", "description": "Threaded Stud", "kind": "purchased" },
+                { "id": "SYN-0132", "description": "Heat-Set Insert", "kind": "purchased" },
+                { "id": "SYN-0140", "description": "Support Bracket", "kind": "purchased" },
+                { "id": "SYN-0141", "description": "Panel Clip", "kind": "purchased" },
+                { "id": "SYN-0150", "description": "Sensor Wire Harness", "kind": "purchased" },
+                { "id": "SYN-0160", "description": "Machined Rod Segment", "kind": "purchased" },
+                { "id": "SYN-0105", "description": "Cut Gasket Ring", "kind": "purchased" },
+                { "id": "SYN-0110", "description": "Cut Tube Set", "kind": "purchased" },
+                { "id": "SYN-0109", "description": "Braided Hose Run", "kind": "purchased" },
+                { "id": "SYN-0038", "description": "Kit Valve A", "kind": "purchased" },
+                { "id": "SYN-0179", "description": "Kit Valve B", "kind": "purchased" },
+                { "id": "SYN-0288", "description": "Kit Seal C", "kind": "purchased" },
+                { "id": "SYN-0289", "description": "Kit Nut D", "kind": "purchased" },
+                { "id": "SYN-0290", "description": "Kit Collar E", "kind": "purchased" }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let mat_by_id: BTreeMap<String, &MaterialEntry> = materials_doc
+        .materials
+        .iter()
+        .map(|m| (m.id.clone(), m))
+        .collect();
+
+    let stock_doc: StockDoc = serde_json::from_str(
+        r#"{
+            "kits": {
+                "B0SYNKIT01": ["SYN-0038", "SYN-0179", "SYN-0288", "SYN-0289", "SYN-0290"]
+            },
+            "resources": [
+                {
+                    "id": "svling-B0SYNSTUD1", "name": "Synthetic Stud", "unit": "ea",
+                    "materials": ["SYN-0359"],
+                    "planning": { "perUnit": 0 }
+                },
+                {
+                    "id": "B0SYNINSR1", "name": "Synthetic Insert", "unit": "pieces",
+                    "materials": ["SYN-0132"],
+                    "reported": { "onHand": 100, "asOf": "2026-10-01" },
+                    "planning": { "perUnit": 4 }
+                },
+                {
+                    "id": "B0SYNBRKT1", "name": "Synthetic Bracket", "unit": "pieces",
+                    "materials": ["SYN-0140"],
+                    "planning": { "perUnit": 4 }
+                },
+                {
+                    "id": "B0SYNCLIP1", "name": "Synthetic Clip", "unit": "pieces",
+                    "materials": ["SYN-0141"],
+                    "planning": { "perUnit": 20 }
+                },
+                {
+                    "id": "B0SYNWIRE1", "name": "Synthetic Hookup Wire", "unit": "m",
+                    "materials": ["SYN-0150"],
+                    "reported": { "onHand": "7.62", "asOf": "2026-10-01" }
+                },
+                {
+                    "id": "B0SYNRODS1-rod", "name": "Synthetic Rod Stock", "unit": "mm",
+                    "materials": ["SYN-0160"],
+                    "reported": { "onHand": "800", "asOf": "2026-10-01" },
+                    "planning": { "perUnit": 0 }
+                },
+                {
+                    "id": "B0SYNSPL01", "name": "Bulk Gasket Roll", "unit": "m",
+                    "materials": ["SYN-0105"]
+                },
+                {
+                    "id": "B0SYNTUB01", "name": "Bulk Tube Coil", "unit": "ft",
+                    "materials": ["SYN-0110"]
+                },
+                {
+                    "id": "B0SYNHOS01", "name": "Braided Hose 6ft Pack", "unit": "ft",
+                    "materials": ["SYN-0109"]
+                },
+                {
+                    "id": "B0SYNKIT01", "name": "Synthetic Donor Valve Kit", "unit": "ea",
+                    "materials": ["SYN-0038", "SYN-0179", "SYN-0288", "SYN-0289", "SYN-0290"],
+                    "reported": { "onHand": 1, "asOf": "2026-10-01" }
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let bom_md = "\
+## 1. Hardware
+
+| Item | Notes | Qty | Unit | Total |
+|---|---|---|---|---|
+| Synthetic Stud | Frame | 24 | $0.10 | $2.40 <!--@hardware--><!--parts SYN-0359--> |
+| Synthetic Insert | Bosses | 28 | $0.08 | $2.24 <!--@hardware--><!--parts SYN-0132--> |
+| Synthetic Bracket | Chassis | 2 | $0.50 | $1.00 <!--@hardware--><!--parts SYN-0140--> |
+| Synthetic Clip | Cover | 4 | $0.25 | $1.00 <!--@hardware--><!--parts SYN-0141--> |
+| Synthetic Hookup Wire | Harness | 2.85 m | $0.40/m | $1.14 <!--@wiring--><!--parts SYN-0150--> |
+| Synthetic Rod Stock | Shaft | 35.555 mm | $0.02/mm | $0.71 <!--@metals--><!--parts SYN-0160--> |
+";
+    let bom_lines = parse_bom_md_lines(bom_md);
+    let (resource_plan, _costs, warnings) = derive_bom_resource_plan(
+        &materials_doc,
+        &mat_by_id,
+        &stock_doc,
+        &bom_lines,
+        "SYN-0340",
+        BATCH_UNITS,
+        "black",
+    );
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+    // 1. Authoritative BOM overrides stale planning.perUnit (0, 4, 20) and keeps physical units exact!
+    assert_eq!(resource_plan["svling-B0SYNSTUD1"].needed, Decimal::from(600));
+    assert_eq!(resource_plan["B0SYNRODS1-rod"].needed, Decimal::new(888_875, 3));
+    assert_eq!(resource_plan["B0SYNINSR1"].needed, Decimal::from(700));
+    assert_eq!(resource_plan["B0SYNBRKT1"].needed, Decimal::from(50));
+    assert_eq!(resource_plan["B0SYNCLIP1"].needed, Decimal::from(100));
+    assert_eq!(resource_plan["B0SYNWIRE1"].unit, "m");
+    assert_eq!(resource_plan["B0SYNWIRE1"].needed, Decimal::new(7125, 2));
+
+    // 2. Netting & unconfirmed-quote separation using synthetic forecast offers.
+    let by_id = BTreeMap::new();
+    let by_asin = BTreeMap::new();
+    let stock_balances = derive_all_stock_balances(&stock_doc, &by_id, &by_asin);
+
+    assert_eq!(
+        net_requirement(resource_plan["B0SYNINSR1"].needed, stock_balances["B0SYNINSR1"]),
+        NettingOutcome::ConfirmedShortage {
+            shortage: Decimal::from(600), // 700 gross - 100 on hand
+            had_negative_stock: false,
+        }
+    );
+    assert_eq!(
+        net_requirement(resource_plan["B0SYNWIRE1"].needed, stock_balances["B0SYNWIRE1"]),
+        NettingOutcome::ConfirmedShortage {
+            shortage: Decimal::new(6363, 2), // 71.25 m - 7.62 m = 63.63 m
+            had_negative_stock: false,
+        }
+    );
+    assert_eq!(
+        net_requirement(resource_plan["B0SYNRODS1-rod"].needed, stock_balances["B0SYNRODS1-rod"]),
+        NettingOutcome::ConfirmedShortage {
+            shortage: Decimal::new(88_875, 3), // 888.875 mm - 800 mm = 88.875 mm
+            had_negative_stock: false,
+        }
+    );
+
+    // 3. MRP pack-unit conversion (6 ft -> 72 in), bulk-spool mismatch guard (ea != m/ft),
+    //    and single-Buy donor kit MRP netting (25 - 1 = 24 kits instead of 124).
+    let plant = PlantId::new("SYN-SHOP");
+    let cal = BusinessCalendar::standard_mon_fri("SYN-5D");
+    let planning_date = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+
+    // Unit conversion guard: m->ea and ft->ea fail; 6 ft -> 72 in succeeds cleanly!
+    assert!(convert_stock_unit(Decimal::from(10), "m", "ea").is_err());
+    assert!(convert_stock_unit(Decimal::from(100), "ft", "ea").is_err());
+    let hose_pack_in = convert_stock_unit(Decimal::from(6), "ft", "in").unwrap();
+    assert_eq!(hose_pack_in, Decimal::from(72));
+
+    let gross_per_unit = unit_quantities_for_config(&mat_by_id, "SYN-0340", "black", None);
+    let kit_members = &stock_doc.kits["B0SYNKIT01"];
+    let active_members: Vec<&String> = kit_members
+        .iter()
+        .filter(|mid| gross_per_unit.contains_key(*mid))
+        .collect();
+    let primary_kit_member = select_primary_kit_member(&active_members, &gross_per_unit).unwrap();
+
+    let mut mrp_parts = vec![
+        MrpPart {
+            part_id: PartId::new("SYN-0340"),
+            plant: plant.clone(),
+            lead_days: 2,
+            safety_stock: Decimal::ZERO,
+            lot_sizing: LotSizingRule::LotForLot,
+            make_or_buy: MakeOrBuy::Make,
+            unit_cost: Decimal::ZERO,
+        },
+        MrpPart {
+            part_id: PartId::new("SYN-0105"),
+            plant: plant.clone(),
+            lead_days: 5,
+            safety_stock: Decimal::ZERO,
+            lot_sizing: LotSizingRule::LotForLot, // unit-mismatched m spool NOT applied to ea!
+            make_or_buy: MakeOrBuy::Buy,
+            unit_cost: Decimal::ONE,
+        },
+        MrpPart {
+            part_id: PartId::new("SYN-0110"),
+            plant: plant.clone(),
+            lead_days: 5,
+            safety_stock: Decimal::ZERO,
+            lot_sizing: LotSizingRule::LotForLot, // unit-mismatched ft coil NOT applied to cut set!
+            make_or_buy: MakeOrBuy::Buy,
+            unit_cost: Decimal::ONE,
+        },
+        MrpPart {
+            part_id: PartId::new("SYN-0109"),
+            plant: plant.clone(),
+            lead_days: 5,
+            safety_stock: Decimal::ZERO,
+            lot_sizing: LotSizingRule::PackMultiple(hose_pack_in), // 6 ft -> 72 in
+            make_or_buy: MakeOrBuy::Buy,
+            unit_cost: Decimal::ONE,
+        },
+        MrpPart {
+            part_id: PartId::new("B0SYNKIT01"),
+            plant: plant.clone(),
+            lead_days: 7,
+            safety_stock: Decimal::ZERO,
+            lot_sizing: LotSizingRule::LotForLot,
+            make_or_buy: MakeOrBuy::Buy,
+            unit_cost: Decimal::from(20),
+        },
+    ];
+    let mut mrp_edges = vec![
+        BomEdge::new(PartId::new("SYN-0340"), PartId::new("SYN-0105"), Decimal::ONE),
+        BomEdge::new(PartId::new("SYN-0340"), PartId::new("SYN-0110"), Decimal::ONE),
+        BomEdge::new(PartId::new("SYN-0340"), PartId::new("SYN-0109"), Decimal::new(6248, 2)),
+    ];
+    let mut mrp_initial_stock = BTreeMap::from([(PartId::new("B0SYNKIT01"), Decimal::ONE)]);
+
+    for mid in kit_members {
+        let pid = PartId::new(mid);
+        mrp_parts.push(MrpPart {
+            part_id: pid.clone(),
+            plant: plant.clone(),
+            lead_days: 0,
+            safety_stock: Decimal::ZERO,
+            lot_sizing: LotSizingRule::LotForLot,
+            make_or_buy: MakeOrBuy::Make,
+            unit_cost: Decimal::ZERO,
+        });
+        mrp_edges.push(BomEdge::new(PartId::new("SYN-0340"), pid.clone(), Decimal::ONE));
+        if mid == primary_kit_member {
+            mrp_edges.push(BomEdge::new(pid, PartId::new("B0SYNKIT01"), Decimal::ONE));
+        } else {
+            mrp_initial_stock.insert(pid, Decimal::ONE);
+        }
+    }
+
+    let mrp_out = run_mrp(&MrpInput {
+        planning_date,
+        calendar: cal.clone(),
+        parts: mrp_parts,
+        bom_edges: mrp_edges,
+        initial_stock: mrp_initial_stock,
+        scheduled_receipts: vec![],
+        independent_demands: vec![IndependentDemand {
+            id: "BATCH-25-SYN".into(),
+            part_id: PartId::new("SYN-0340"),
+            plant,
+            source: DemandSource::Wbs(WbsId::new("WBS-SYN-25")),
+            due_date: cal.add_working_days(planning_date, 2),
+            qty: Decimal::from(BATCH_UNITS),
+        }],
+    })
+    .unwrap();
+
+    let plo_qty = |pid: &str| -> Decimal {
+        mrp_out
+            .planned_orders
+            .iter()
+            .filter(|p| p.part_id == PartId::new(pid))
+            .map(|p| p.qty)
+            .sum()
+    };
+    assert_eq!(plo_qty("SYN-0105"), Decimal::from(25));
+    assert_eq!(plo_qty("SYN-0110"), Decimal::from(25));
+    // 62.48 in * 25 = 1562 in -> rounded up to 72 in pack multiple = 22 * 72 = 1584 in!
+    assert_eq!(plo_qty("SYN-0109"), Decimal::from(1584));
+    // Single Buy donor kit order = 24 (25 - 1 on hand), NOT 5x = 124!
+    let kit_buy_qty: Decimal = mrp_out
+        .planned_orders
+        .iter()
+        .filter(|p| {
+            p.kind == PlannedOrderKind::Buy
+                && (p.part_id == PartId::new("B0SYNKIT01")
+                    || kit_members.iter().any(|m| p.part_id == PartId::new(m)))
+        })
+        .map(|p| p.qty)
+        .sum();
+    assert_eq!(kit_buy_qty, Decimal::from(24));
 }

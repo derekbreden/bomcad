@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -31,8 +31,11 @@ use rust_decimal::Decimal;
 use serde_json::json;
 use tempfile::TempDir;
 
-const LIVE_VOLTTRACK_WORKSPACE: &str =
-    "/Users/derekbredensteiner/.gemini/antigravity/brain/e47eb27d-eeb0-49fd-a737-a970bb560845/scratch/volttrack-workspace";
+fn live_volttrack_workspace() -> Option<PathBuf> {
+    std::env::var_os("BOMCAD_VOLTTRACK_WORKSPACE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
 
 fn d(y: i32, m: u32, day: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(y, m, day).expect("valid date")
@@ -1207,12 +1210,11 @@ fn test3_concurrent_16_thread_sqlite_wal_server_store_hammer() {
 #[test]
 fn test4_multi_entity_chaos_shock_replay_on_live_volttrack_fork() {
     let fallback_tmp;
-    let workspace_dir = if Path::new(LIVE_VOLTTRACK_WORKSPACE).join("server.sqlite").is_file()
-        && Path::new(LIVE_VOLTTRACK_WORKSPACE)
-            .join("state/erp_state.json")
-            .is_file()
+    let workspace_dir = if let Some(live) = live_volttrack_workspace()
+        && live.join("server.sqlite").is_file()
+        && live.join("state/erp_state.json").is_file()
     {
-        Path::new(LIVE_VOLTTRACK_WORKSPACE).to_path_buf()
+        live
     } else {
         fallback_tmp = TempDir::new().expect("fallback VoltTrack temp workspace");
         run_simulation(&SimulationConfig::new(fallback_tmp.path()))

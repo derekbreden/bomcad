@@ -115,7 +115,7 @@ private let overviewFixture = #"""
       "total_financial_impact": "4850.00"
     },
     "homesodamachine": {
-      "hsm_root": "/Users/derekbredensteiner/Developer/homesodamachine",
+      "hsm_root": "/path/to/homesodamachine",
       "is_clean": true,
       "as_of": "2026-12-11",
       "parts_total": 182,
@@ -831,8 +831,9 @@ private func scriptedRequests(_ replies: [String: String]) -> Requests {
     defer { try? FileManager.default.removeItem(at: tmp) }
 
     let engine = try Engine(cacheDirectory: tmp)
-    let volttrackPath = "/Users/derekbredensteiner/.gemini/antigravity/brain/e47eb27d-eeb0-49fd-a737-a970bb560845/scratch/volttrack-workspace"
-    let hasVolttrack = FileManager.default.fileExists(atPath: volttrackPath + "/server.sqlite")
+    let volttrackPath = ProcessInfo.processInfo.environment["BOMCAD_VOLTTRACK_WORKSPACE"] ?? ""
+    let hasVolttrack = !volttrackPath.isEmpty
+        && FileManager.default.fileExists(atPath: volttrackPath + "/server.sqlite")
     let workspace = hasVolttrack
         ? volttrackPath
         : URL(fileURLWithPath: #filePath)

@@ -51,7 +51,7 @@ JSON API endpoints (every response is `{ "ok": true, "data": ... }` or `{ "ok": 
 - `POST /api/mrp/what-if` -> Body `{ scenario_name, rush_part_id, rush_qty, rush_due_date, lead_time_delta_days, outage_work_center }` -> Runs live branchable `WhatIfScenario` and returns exact `MrpDiff`!
 - `GET  /api/ops/work-orders` -> Live work centers, routings, and production orders
 - `GET  /api/procure/orders` -> Live POs, receipts, 3-way match statuses, and vendors
-- `GET  /api/procure/homesodamachine` -> Runs live read-only `reconcile_homesodamachine` against `/Users/derekbredensteiner/Developer/homesodamachine` (if present on disk) and returns exact `HsmReconciliationReport`
+- `GET  /api/procure/homesodamachine` -> Runs live read-only `reconcile_homesodamachine` against the `BOMCAD_HSM_ROOT` repository checkout (if configured and present on disk) and returns exact `HsmReconciliationReport`
 - `GET  /api/configurator/families` -> Lists `VT-MCR` (VoltTrack Motorized Cable Reel) and `HSM-CFG` (Kitchen Soda Dispenser) with all characteristics, valid domains, and rules
 - `POST /api/configurator/configure` -> Body `{ family_id, selections: { key: value } }` -> Runs LIVE constraint solver + parametric 3D mesh builder + REAL `bomcad-fit` clearance check! Writes live `.mesh` to cache and returns `{ status: "verified"|"blocked_by_geometry"|"invalid_constraints", mesh_url, fit_results, bom, routing, unit_cost, selling_price, margin_pct, lead_days, violations }`!
 - `GET  /api/ecm/ecos` -> Lists all ECOs with full 3D `bomcad-compare` geometric diff + ERP PO/WIP/Q-stock blast-radius reports + before/after `mesh_url`s!

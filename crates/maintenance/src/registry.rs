@@ -751,7 +751,13 @@ impl MaintenanceRegistry {
                     equipment_id, cumulative_cycles, eq.cycle_count
                 )));
             }
-            let delta_hours = cumulative_hours - eq.runtime_hours;
+            let delta_hours = cumulative_hours
+                .checked_sub(eq.runtime_hours)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "runtime_hours delta overflow on equipment '{equipment_id}'"
+                    ))
+                })?;
             let delta_cycles = cumulative_cycles - eq.cycle_count;
             reg.record_meter_reading_once(
                 store,
@@ -877,7 +883,10 @@ impl MaintenanceRegistry {
             ));
         }
         for res in &input.spare_reservations {
-            if res.reserved_qty <= Decimal::ZERO || res.unit_cost < Decimal::ZERO {
+            if res.reserved_qty <= Decimal::ZERO
+                || res.unit_cost < Decimal::ZERO
+                || res.issued_qty < Decimal::ZERO
+            {
                 return Err(ErpError::Validation(format!(
                     "invalid spare reservation for '{}'",
                     res.part_id
@@ -997,6 +1006,17 @@ impl MaintenanceRegistry {
             return Err(ErpError::Validation(
                 "breakdown description must not be empty".into(),
             ));
+        }
+        for res in &input.spare_reservations {
+            if res.reserved_qty <= Decimal::ZERO
+                || res.unit_cost < Decimal::ZERO
+                || res.issued_qty < Decimal::ZERO
+            {
+                return Err(ErpError::Validation(format!(
+                    "invalid spare reservation for '{}'",
+                    res.part_id
+                )));
+            }
         }
 
         self.with_occ_retry(store, |reg| {
@@ -1152,7 +1172,10 @@ impl MaintenanceRegistry {
     ) -> ErpResult<MaintenanceOrderOutcome> {
         let reason = reason.into();
         for res in &additional_spares {
-            if res.reserved_qty <= Decimal::ZERO || res.unit_cost < Decimal::ZERO {
+            if res.reserved_qty <= Decimal::ZERO
+                || res.unit_cost < Decimal::ZERO
+                || res.issued_qty < Decimal::ZERO
+            {
                 return Err(ErpError::Validation(format!(
                     "invalid spare reservation for '{}'",
                     res.part_id
@@ -1176,6 +1199,10 @@ impl MaintenanceRegistry {
                     order.status
                 )));
             }
+
+            // Pre-validate cumulative spare reservation sums before persisting any event.
+            let mut projected = order.clone();
+            apply_additional_spares_to_order(&mut projected, &additional_spares)?;
 
             let company = order.company.clone();
             let eq_id = order.equipment_id.clone();
@@ -1235,6 +1262,11 @@ impl MaintenanceRegistry {
             }
 
             let records = reg.resolve_spare_issues(order, issue_date, &lines)?;
+            // Pre-validate cumulative issued_qty and cost sums before persisting any event.
+            let mut projected = order.clone();
+            apply_spare_issues_to_order(&mut projected, &records)?;
+            projected.recompute_costs()?;
+
             let company = order.company.clone();
             let eq_id = order.equipment_id.clone();
             let ev = reg.build_event(
@@ -1283,6 +1315,12 @@ impl MaintenanceRegistry {
                 )));
             }
             let entry = validate_labor_input(&input, order.currency)?;
+            // Pre-validate cumulative labor hours and cost sums before persisting any event.
+            let mut projected = order.clone();
+            projected.labor_entries.push(entry.clone());
+            projected.checked_total_labor_hours()?;
+            projected.recompute_costs()?;
+
             let company = order.company.clone();
             let eq_id = order.equipment_id.clone();
             let ev = reg.build_event(
@@ -1349,7 +1387,7 @@ impl MaintenanceRegistry {
                 input.completion_date,
                 &input.spare_issues,
             )?;
-            apply_spare_issues_to_order(&mut projected, &final_spare_issues);
+            apply_spare_issues_to_order(&mut projected, &final_spare_issues)?;
 
             // 2. Optionally auto-issue any remaining unissued reserved quantities.
             if input.auto_issue_reserved_spares {
@@ -1371,7 +1409,7 @@ impl MaintenanceRegistry {
                         input.completion_date,
                         &auto_lines,
                     )?;
-                    apply_spare_issues_to_order(&mut projected, &auto_records);
+                    apply_spare_issues_to_order(&mut projected, &auto_records)?;
                     final_spare_issues.extend(auto_records);
                 }
             }
@@ -1384,7 +1422,8 @@ impl MaintenanceRegistry {
                 final_labor_entries.push(entry);
             }
 
-            projected.recompute_costs();
+            projected.checked_total_labor_hours()?;
+            projected.recompute_costs()?;
 
             // 4. Construct balanced GL JournalEntry (`DR 5210 / CR 1300 + CR 5200`) linked to event ID.
             let ev_id = EventId::now();
@@ -1793,7 +1832,13 @@ impl MaintenanceRegistry {
                 .clone()
                 .or_else(|| existing_res.map(|r| r.storage_location.clone()))
                 .unwrap_or_else(|| self.default_spares_location.clone());
-            let line_cost = round_money(line.qty * unit_cost, order.currency);
+            let raw_line_cost = line.qty.checked_mul(unit_cost).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "spare line cost decimal overflow for '{}' ({} * {})",
+                    line.part_id, line.qty, unit_cost
+                ))
+            })?;
+            let line_cost = round_money(raw_line_cost, order.currency);
             records.push(IssuedSpareRecord {
                 part_id: line.part_id.clone(),
                 qty: line.qty,
@@ -1925,21 +1970,8 @@ impl MaintenanceRegistry {
             "pm.order_waiting_parts" => {
                 let p: OrderWaitingPartsPayload = serde_json::from_value(ev.payload.clone())?;
                 let eq_id = if let Some(o) = self.orders.get_mut(&p.order_id) {
+                    apply_additional_spares_to_order(o, &p.additional_spares)?;
                     o.status = MaintenanceOrderStatus::WaitingParts;
-                    for res in p.additional_spares {
-                        if let Some(existing) = o
-                            .spare_reservations
-                            .iter_mut()
-                            .find(|r| r.part_id == res.part_id)
-                        {
-                            existing.reserved_qty += res.reserved_qty;
-                            if res.unit_cost > Decimal::ZERO {
-                                existing.unit_cost = res.unit_cost;
-                            }
-                        } else {
-                            o.spare_reservations.push(res);
-                        }
-                    }
                     Some(o.equipment_id.clone())
                 } else {
                     None
@@ -1951,15 +1983,16 @@ impl MaintenanceRegistry {
             "pm.spares_issued" => {
                 let p: SparesIssuedPayload = serde_json::from_value(ev.payload.clone())?;
                 if let Some(o) = self.orders.get_mut(&p.order_id) {
-                    apply_spare_issues_to_order(o, &p.lines);
-                    o.recompute_costs();
+                    apply_spare_issues_to_order(o, &p.lines)?;
+                    o.recompute_costs()?;
                 }
             }
             "pm.labor_booked" => {
                 let p: LaborBookedPayload = serde_json::from_value(ev.payload.clone())?;
                 if let Some(o) = self.orders.get_mut(&p.order_id) {
                     o.labor_entries.push(p.entry);
-                    o.recompute_costs();
+                    o.checked_total_labor_hours()?;
+                    o.recompute_costs()?;
                 }
             }
             "pm.order_completed" => {
@@ -1982,9 +2015,10 @@ impl MaintenanceRegistry {
                             }
                         }
                     }
-                    apply_spare_issues_to_order(o, &p.final_spare_issues);
+                    apply_spare_issues_to_order(o, &p.final_spare_issues)?;
                     o.labor_entries.extend(p.final_labor_entries);
-                    o.recompute_costs();
+                    o.checked_total_labor_hours()?;
+                    o.recompute_costs()?;
                     if let Some(je) = &p.journal_entry {
                         o.posted_journal_ids.push(je.id.clone());
                     }
@@ -2028,17 +2062,53 @@ impl MaintenanceRegistry {
     }
 }
 
-fn apply_spare_issues_to_order(order: &mut MaintenanceOrder, lines: &[IssuedSpareRecord]) {
+fn apply_additional_spares_to_order(
+    order: &mut MaintenanceOrder,
+    additional_spares: &[SparePartReservation],
+) -> ErpResult<()> {
+    for res in additional_spares {
+        if let Some(existing) = order
+            .spare_reservations
+            .iter_mut()
+            .find(|r| r.part_id == res.part_id)
+        {
+            existing.reserved_qty =
+                existing.reserved_qty.checked_add(res.reserved_qty).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "reserved_qty decimal overflow for spare '{}' on maintenance order '{}'",
+                        res.part_id, order.order_id
+                    ))
+                })?;
+            if res.unit_cost > Decimal::ZERO {
+                existing.unit_cost = res.unit_cost;
+            }
+        } else {
+            order.spare_reservations.push(res.clone());
+        }
+    }
+    Ok(())
+}
+
+fn apply_spare_issues_to_order(
+    order: &mut MaintenanceOrder,
+    lines: &[IssuedSpareRecord],
+) -> ErpResult<()> {
     for rec in lines {
         if let Some(res) = order
             .spare_reservations
             .iter_mut()
             .find(|r| r.part_id == rec.part_id)
         {
-            res.issued_qty += rec.qty;
+            res.issued_qty = res.issued_qty.checked_add(rec.qty).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "issued_qty decimal overflow for spare '{}' on maintenance order '{}'",
+                    rec.part_id, order.order_id
+                ))
+            })?;
         }
         order.issued_spares.push(rec.clone());
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2199,5 +2269,238 @@ mod tests {
         legitimate.estimated_downtime_minutes = 90;
         let ok = reg.update_pm_plan(&store, &us_planner, legitimate).unwrap();
         assert_eq!(ok.plan.estimated_downtime_minutes, 90);
+    }
+
+    #[test]
+    fn rt4_p2_p1_03_decimal_max_overflow_rejected_before_persist_and_replay_stays_healthy() {
+        let store = InMemoryEventStore::new();
+        let plant = PlantId::new("US-01");
+        let mut reg = MaintenanceRegistry::new(plant.clone(), "pm-ovf-test");
+        let admin = Actor::system_admin("admin");
+
+        let eq = Equipment::new(
+            "EQ-OVF-1",
+            "US01",
+            "US-01",
+            WorkCenterId::new("WC-OVF"),
+            "CNC Mill",
+            EquipmentCategory::CncMill,
+            SerialNo::new("SN-OVF-1"),
+            "Okuma",
+            d(2026, 1, 1),
+            EquipmentCriticality::Critical,
+        );
+        reg.register_equipment(&store, &admin, eq).unwrap();
+
+        let order_id = MaintenanceOrderId::new("MO-OVF-1");
+        reg.create_order(
+            &store,
+            &admin,
+            CreateMaintenanceOrderInput {
+                order_id: Some(order_id.clone()),
+                equipment_id: EquipmentId::new("EQ-OVF-1"),
+                kind: MaintenanceOrderKind::Preventive,
+                description: "Decimal overflow guard test".into(),
+                technician_cost_center: CostCenter::new("CC-MAINT"),
+                currency: Currency::USD,
+                scheduled_start: d(2026, 2, 1),
+                scheduled_end: d(2026, 2, 2),
+                estimated_downtime_minutes: 60,
+                checklist: Vec::new(),
+                spare_reservations: vec![SparePartReservation::new(
+                    "SP-BEARING",
+                    Decimal::MAX,
+                    Decimal::ONE,
+                    "SPARES",
+                )],
+                created_on: d(2026, 1, 20),
+            },
+        )
+        .unwrap();
+
+        let count_events = || {
+            store
+                .query(&EventFilter {
+                    plant: Some(plant.clone()),
+                    aggregate_type: Some(PM_AGGREGATE_TYPE.into()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .len()
+        };
+
+        // 1. mark_waiting_parts adding +1 to reserved_qty = Decimal::MAX must fail BEFORE persist!
+        let before_reserve = count_events();
+        let err_res = reg.mark_waiting_parts(
+            &store,
+            &admin,
+            &order_id,
+            d(2026, 2, 1),
+            "need 1 more bearing",
+            vec![SparePartReservation::new(
+                "SP-BEARING",
+                Decimal::ONE,
+                Decimal::ONE,
+                "SPARES",
+            )],
+        );
+        assert!(
+            matches!(err_res, Err(ErpError::Validation(_))),
+            "Decimal::MAX + 1 reserve must return Validation error, got {err_res:?}"
+        );
+        assert_eq!(
+            count_events(),
+            before_reserve,
+            "overflowing reserve must not persist a poison event"
+        );
+
+        // 2. issue_spares with Decimal::MAX * 2 must fail BEFORE persist!
+        let err_mul = reg.issue_spares(
+            &store,
+            &admin,
+            &order_id,
+            d(2026, 2, 1),
+            vec![SparePartIssueInput {
+                part_id: PartId::new("SP-BEARING"),
+                qty: Decimal::MAX,
+                unit_cost: Some(Decimal::from(2)),
+                storage_location: None,
+            }],
+        );
+        assert!(matches!(err_mul, Err(ErpError::Validation(_))));
+        assert_eq!(count_events(), before_reserve);
+
+        // 3. Issue Decimal::MAX * 1 (valid), then +1 must fail on cumulative issued_qty / parts_cost BEFORE persist!
+        reg.issue_spares(
+            &store,
+            &admin,
+            &order_id,
+            d(2026, 2, 1),
+            vec![SparePartIssueInput {
+                part_id: PartId::new("SP-BEARING"),
+                qty: Decimal::MAX,
+                unit_cost: Some(Decimal::ONE),
+                storage_location: None,
+            }],
+        )
+        .unwrap();
+        let after_max_issue = count_events();
+        assert_eq!(after_max_issue, before_reserve + 1);
+
+        let err_issue_add = reg.issue_spares(
+            &store,
+            &admin,
+            &order_id,
+            d(2026, 2, 1),
+            vec![SparePartIssueInput {
+                part_id: PartId::new("SP-BEARING"),
+                qty: Decimal::ONE,
+                unit_cost: Some(Decimal::ONE),
+                storage_location: None,
+            }],
+        );
+        assert!(
+            matches!(err_issue_add, Err(ErpError::Validation(_))),
+            "Decimal::MAX + 1 spare issue must return Validation error, got {err_issue_add:?}"
+        );
+        assert_eq!(
+            count_events(),
+            after_max_issue,
+            "overflowing spare issue must not persist a poison event"
+        );
+
+        // 4. book_labor with Decimal::MAX * 2 (mul overflow) AND with 1 * 1 (total_parts + labor overflow) must fail BEFORE persist!
+        let err_labor_mul = reg.book_labor(
+            &store,
+            &admin,
+            &order_id,
+            MaintenanceLaborInput {
+                technician_id: "tech-1".into(),
+                work_date: d(2026, 2, 1),
+                hours: Decimal::MAX,
+                hourly_rate: Decimal::from(2),
+                notes: None,
+            },
+        );
+        assert!(matches!(err_labor_mul, Err(ErpError::Validation(_))));
+        assert_eq!(count_events(), after_max_issue);
+
+        let err_labor_total = reg.book_labor(
+            &store,
+            &admin,
+            &order_id,
+            MaintenanceLaborInput {
+                technician_id: "tech-1".into(),
+                work_date: d(2026, 2, 1),
+                hours: Decimal::ONE,
+                hourly_rate: Decimal::ONE,
+                notes: None,
+            },
+        );
+        assert!(
+            matches!(err_labor_total, Err(ErpError::Validation(_))),
+            "parts(MAX) + labor(1) must fail BEFORE persist, got {err_labor_total:?}"
+        );
+        assert_eq!(
+            count_events(),
+            after_max_issue,
+            "overflowing labor booking must not persist a poison event"
+        );
+
+        // 5. Cumulative labor hours Decimal::MAX + 1 (at rate 0) must also fail BEFORE persist!
+        let order_id2 = MaintenanceOrderId::new("MO-OVF-2");
+        reg.create_order(
+            &store,
+            &admin,
+            CreateMaintenanceOrderInput {
+                order_id: Some(order_id2.clone()),
+                equipment_id: EquipmentId::new("EQ-OVF-1"),
+                kind: MaintenanceOrderKind::Preventive,
+                description: "Labor hours overflow guard".into(),
+                technician_cost_center: CostCenter::new("CC-MAINT"),
+                currency: Currency::USD,
+                scheduled_start: d(2026, 2, 1),
+                scheduled_end: d(2026, 2, 2),
+                estimated_downtime_minutes: 60,
+                checklist: Vec::new(),
+                spare_reservations: Vec::new(),
+                created_on: d(2026, 1, 20),
+            },
+        )
+        .unwrap();
+        reg.book_labor(
+            &store,
+            &admin,
+            &order_id2,
+            MaintenanceLaborInput {
+                technician_id: "tech-1".into(),
+                work_date: d(2026, 2, 1),
+                hours: Decimal::MAX,
+                hourly_rate: Decimal::ZERO,
+                notes: None,
+            },
+        )
+        .unwrap();
+        let before_hrs_ovf = count_events();
+        let err_hrs = reg.book_labor(
+            &store,
+            &admin,
+            &order_id2,
+            MaintenanceLaborInput {
+                technician_id: "tech-1".into(),
+                work_date: d(2026, 2, 1),
+                hours: Decimal::ONE,
+                hourly_rate: Decimal::ZERO,
+                notes: None,
+            },
+        );
+        assert!(matches!(err_hrs, Err(ErpError::Validation(_))));
+        assert_eq!(count_events(), before_hrs_ovf);
+
+        // 6. Full MaintenanceRegistry::replay MUST succeed cleanly (never bricked!).
+        let replayed = MaintenanceRegistry::replay(&store, &plant)
+            .expect("replay must succeed without bricking after rejected overflow attempts");
+        assert_eq!(replayed.order(&order_id).unwrap().total_parts_cost, Decimal::MAX);
+        assert_eq!(replayed.order(&order_id2).unwrap().total_labor_hours(), Decimal::MAX);
     }
 }

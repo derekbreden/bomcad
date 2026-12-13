@@ -1015,13 +1015,15 @@ fn erp_mcp_operator_tools_run_live_engines_end_to_end() {
     assert_eq!(spare["resolved_part"], "VT-SEAL-V2");
     assert_eq!(spare["required_adapter_kits"][0]["resolved_kit_part"], "VT-KIT-01");
 
-    // 7. `erp_reconcile_hsm` when homesodamachine exists on disk
-    let hsm_path = Path::new("/Users/derekbredensteiner/Developer/homesodamachine");
-    if hsm_path.join("hardware/ledger/materials.json").is_file() {
-        let hsm = kit.ok("erp_reconcile_hsm", json!({ "path": hsm_path.display().to_string() }));
-        assert_eq!(hsm["is_clean"], true);
-        assert_eq!(hsm["purchase_spend_delta"]["amount"], "0.00");
-        assert!(hsm["parts_total"].as_u64().unwrap() > 100);
+    // 7. `erp_reconcile_hsm` when `BOMCAD_HSM_ROOT` is set
+    if let Ok(hsm_env) = std::env::var("BOMCAD_HSM_ROOT") {
+        let hsm_path = Path::new(&hsm_env);
+        if hsm_path.join("hardware/ledger/materials.json").is_file() {
+            let hsm = kit.ok("erp_reconcile_hsm", json!({ "path": hsm_path.display().to_string() }));
+            assert_eq!(hsm["is_clean"], true);
+            assert_eq!(hsm["purchase_spend_delta"]["amount"], "0.00");
+            assert!(hsm["parts_total"].as_u64().unwrap() > 100);
+        }
     }
 }
 

@@ -9880,3 +9880,130 @@ fn two_desks_settle_a_bill_only_once() {
     assert!(engine.open_ap_items(&store, &company, date).unwrap().is_empty());
     assert!(engine.open_ar_items(&store, &company, date).unwrap().is_empty());
 }
+
+#[test]
+fn rt1_p0_01_post_manual_journal_enforces_control_accounts_source_id_scale_and_posted_by() {
+    use bomcad_erp_core::EventId;
+
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("test-manual");
+    let acct = accountant("real-accountant", vec!["US01", "JP01"]);
+    let us01 = CompanyCode::new("US01");
+    let jp01 = CompanyCode::new("JP01");
+    let p1 = FiscalPeriod::new(2026, 1).unwrap();
+
+    // 1. Reject all 6 inventory control accounts on manual journals.
+    for ctrl in [
+        accounts::INVENTORY_RAW,
+        accounts::INVENTORY_WIP,
+        accounts::INVENTORY_FG,
+        accounts::INVENTORY_Q_STOCK,
+        accounts::INVENTORY_QUARANTINE,
+        accounts::INTERCOMPANY_IN_TRANSIT,
+    ] {
+        let je = JournalEntry {
+            id: format!("JE-CTRL-{ctrl}"),
+            company: us01.clone(),
+            posting_date: d(2026, 1, 5),
+            document_date: d(2026, 1, 5),
+            period: p1,
+            reference: "CTRL".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines: vec![
+                JournalLine::debit(ctrl, dec("100.00"), Currency::USD, "Dr ctrl"),
+                JournalLine::credit(accounts::CASH, dec("100.00"), Currency::USD, "Cr cash"),
+            ],
+            posted_by: acct.id.clone(),
+        };
+        assert!(
+            matches!(engine.post_manual_journal(&store, &acct, je), Err(ErpError::Validation(_))),
+            "manual journal must reject inventory control account {ctrl}"
+        );
+    }
+
+    // 2. Reject caller-supplied source_event_id.
+    let src_je = JournalEntry {
+        id: "JE-SRC-SPOOF".into(),
+        company: us01.clone(),
+        posting_date: d(2026, 1, 5),
+        document_date: d(2026, 1, 5),
+        period: p1,
+        reference: "SRC".into(),
+        source_event_id: Some(EventId::now()),
+        reverses_entry_id: None,
+        lines: vec![
+            JournalLine::debit(accounts::PAYROLL_EXPENSE, dec("100.00"), Currency::USD, "Dr"),
+            JournalLine::credit(accounts::CASH, dec("100.00"), Currency::USD, "Cr"),
+        ],
+        posted_by: acct.id.clone(),
+    };
+    assert!(matches!(
+        engine.post_manual_journal(&store, &acct, src_je),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 3. Reject sub-minor-unit decimal precision (100.005 USD and 100.5 JPY).
+    let usd_frac = JournalEntry {
+        id: "JE-USD-FRAC".into(),
+        company: us01.clone(),
+        posting_date: d(2026, 1, 5),
+        document_date: d(2026, 1, 5),
+        period: p1,
+        reference: "FRAC".into(),
+        source_event_id: None,
+        reverses_entry_id: None,
+        lines: vec![
+            JournalLine::debit(accounts::PAYROLL_EXPENSE, dec("100.005"), Currency::USD, "Dr"),
+            JournalLine::credit(accounts::CASH, dec("100.005"), Currency::USD, "Cr"),
+        ],
+        posted_by: acct.id.clone(),
+    };
+    assert!(matches!(
+        engine.post_manual_journal(&store, &acct, usd_frac.clone()),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(matches!(
+        engine.post_journal(&store, &acct, usd_frac),
+        Err(ErpError::Validation(_))
+    ));
+
+    let jpy_frac = JournalEntry {
+        id: "JE-JPY-FRAC".into(),
+        company: jp01.clone(),
+        posting_date: d(2026, 1, 5),
+        document_date: d(2026, 1, 5),
+        period: p1,
+        reference: "JPY-FRAC".into(),
+        source_event_id: None,
+        reverses_entry_id: None,
+        lines: vec![
+            JournalLine::debit(accounts::PAYROLL_EXPENSE, dec("100.5"), Currency::JPY, "Dr"),
+            JournalLine::credit(accounts::CASH, dec("100.5"), Currency::JPY, "Cr"),
+        ],
+        posted_by: acct.id.clone(),
+    };
+    assert!(matches!(
+        engine.post_manual_journal(&store, &acct, jpy_frac),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 4. Overwrite spoofed posted_by with authenticated actor.id on valid manual entry.
+    let valid = JournalEntry {
+        id: "JE-VALID-MANUAL".into(),
+        company: us01.clone(),
+        posting_date: d(2026, 1, 5),
+        document_date: d(2026, 1, 5),
+        period: p1,
+        reference: "ACCRUAL".into(),
+        source_event_id: None,
+        reverses_entry_id: None,
+        lines: vec![
+            JournalLine::debit(accounts::PAYROLL_EXPENSE, dec("250.00"), Currency::USD, "Dr"),
+            JournalLine::credit(accounts::CASH, dec("250.00"), Currency::USD, "Cr"),
+        ],
+        posted_by: "forged-cfo".into(),
+    };
+    let posted = engine.post_manual_journal(&store, &acct, valid).unwrap();
+    assert_eq!(posted.entry.posted_by, "real-accountant");
+}

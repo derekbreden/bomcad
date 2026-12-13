@@ -574,7 +574,7 @@ pub fn plan_cartonization(
                 let rem_v = (max_vol_m3 - *used_vol).max(Decimal::ZERO);
                 let fit_w = if line.unit_weight_kg.is_zero() {
                     remaining
-                } else if rem_w.is_zero() {
+                } else if rem_w < line.unit_weight_kg {
                     0
                 } else {
                     rem_w
@@ -584,7 +584,7 @@ pub fn plan_cartonization(
                 };
                 let fit_v = if line.unit_volume_m3.is_zero() {
                     remaining
-                } else if rem_v.is_zero() {
+                } else if rem_v < line.unit_volume_m3 {
                     0
                 } else {
                     rem_v
@@ -595,6 +595,26 @@ pub fn plan_cartonization(
                 let take = remaining.min(fit_w).min(fit_v);
                 if take > 0 {
                     let take_dec = Decimal::from(take);
+                    let added_weight =
+                        line.unit_weight_kg.checked_mul(take_dec).ok_or_else(|| {
+                            WmsError::Validation(format!(
+                                "cartonization weight overflow for '{}'",
+                                line.part_id
+                            ))
+                        })?;
+                    let added_vol =
+                        line.unit_volume_m3.checked_mul(take_dec).ok_or_else(|| {
+                            WmsError::Validation(format!(
+                                "cartonization volume overflow for '{}'",
+                                line.part_id
+                            ))
+                        })?;
+                    let next_used_vol = used_vol.checked_add(added_vol).ok_or_else(|| {
+                        WmsError::Validation(format!(
+                            "cartonization used volume overflow for '{}'",
+                            line.part_id
+                        ))
+                    })?;
                     hu.pack_item(HandlingUnitItem {
                         part_id: line.part_id.clone(),
                         bucket: line.bucket.clone(),
@@ -602,10 +622,10 @@ pub fn plan_cartonization(
                         serial_no: None,
                         unit: line.unit,
                         qty: take_dec,
-                        net_weight_kg: line.unit_weight_kg * take_dec,
+                        net_weight_kg: added_weight,
                         wave_id: line.wave_id.clone(),
                     })?;
-                    *used_vol += line.unit_volume_m3 * take_dec;
+                    *used_vol = next_used_vol;
                     remaining -= take;
                     placed = true;
                     break;
@@ -684,6 +704,8 @@ pub fn build_shipment_manifest(
     generated_at: DateTime<Utc>,
 ) -> WmsResult<ShipmentManifest> {
     let manifest_id = manifest_id.into();
+    let company = company.into();
+    let plant = plant.into();
     let carrier = carrier.into();
     if manifest_id.trim().is_empty() {
         return Err(WmsError::Validation("manifest_id cannot be empty".into()));
@@ -698,8 +720,10 @@ pub fn build_shipment_manifest(
     }
 
     let mut sorted_hus: Vec<&HandlingUnit> = handling_units.to_vec();
-    sorted_hus.sort_by(|a, b| a.lpn.cmp(&b.lpn));
+    sorted_hus.sort_by(|a, b| a.lpn.cmp(&b.lpn).then_with(|| a.sscc18.cmp(&b.sscc18)));
 
+    let mut seen_lpns: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_sscc18s: BTreeSet<String> = BTreeSet::new();
     let mut tracking_numbers = Vec::new();
     let mut wave_set: BTreeSet<String> = BTreeSet::new();
     let mut manifest_hus = Vec::with_capacity(sorted_hus.len());
@@ -710,13 +734,31 @@ pub fn build_shipment_manifest(
     let mut total_units_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
 
     for hu in sorted_hus {
+        if hu.company != company || hu.plant != plant {
+            return Err(WmsError::Validation(format!(
+                "handling unit '{}' belongs to {}/{}, which does not match manifest tenant {}/{}",
+                hu.lpn, hu.company, hu.plant, company, plant
+            )));
+        }
+        if !seen_lpns.insert(hu.lpn.as_str()) {
+            return Err(WmsError::Validation(format!(
+                "duplicate handling unit LPN '{}' in shipment manifest '{}'",
+                hu.lpn, manifest_id
+            )));
+        }
+        let parsed_sscc = Sscc18::parse(hu.sscc18.as_str())?;
+        if !seen_sscc18s.insert(parsed_sscc.as_str().to_string()) {
+            return Err(WmsError::Validation(format!(
+                "duplicate handling unit SSCC-18 '{}' in shipment manifest '{}'",
+                parsed_sscc, manifest_id
+            )));
+        }
         if hu.items.is_empty() {
             return Err(WmsError::InvalidHandlingUnitState {
                 lpn: hu.lpn.clone(),
                 reason: "cannot include empty handling unit in shipment manifest".into(),
             });
         }
-        Sscc18::parse(hu.sscc18.as_str())?;
         if let Some(t) = &hu.tracking_no
             && !tracking_numbers.contains(t)
         {
@@ -726,15 +768,35 @@ pub fn build_shipment_manifest(
             wave_set.insert(wid.clone());
         }
         let vol = hu.dimensions_cm.volume_m3();
-        total_tare_weight_kg += hu.tare_weight_kg;
-        total_net_weight_kg += hu.net_weight_kg;
-        total_gross_weight_kg += hu.gross_weight_kg;
-        total_volume_m3 += vol;
+        total_tare_weight_kg = total_tare_weight_kg
+            .checked_add(hu.tare_weight_kg)
+            .ok_or_else(|| {
+                WmsError::Validation("shipment manifest total_tare_weight_kg overflow".into())
+            })?;
+        total_net_weight_kg = total_net_weight_kg
+            .checked_add(hu.net_weight_kg)
+            .ok_or_else(|| {
+                WmsError::Validation("shipment manifest total_net_weight_kg overflow".into())
+            })?;
+        total_gross_weight_kg = total_gross_weight_kg
+            .checked_add(hu.gross_weight_kg)
+            .ok_or_else(|| {
+                WmsError::Validation("shipment manifest total_gross_weight_kg overflow".into())
+            })?;
+        total_volume_m3 = total_volume_m3.checked_add(vol).ok_or_else(|| {
+            WmsError::Validation("shipment manifest total_volume_m3 overflow".into())
+        })?;
 
         for item in &hu.items {
-            *total_units_by_part
+            let entry = total_units_by_part
                 .entry(item.part_id.clone())
-                .or_insert(Decimal::ZERO) += item.qty;
+                .or_insert(Decimal::ZERO);
+            *entry = entry.checked_add(item.qty).ok_or_else(|| {
+                WmsError::Validation(format!(
+                    "shipment manifest total units overflow for part '{}'",
+                    item.part_id
+                ))
+            })?;
         }
 
         manifest_hus.push(ManifestHandlingUnit {
@@ -753,8 +815,8 @@ pub fn build_shipment_manifest(
 
     Ok(ShipmentManifest {
         manifest_id,
-        company: company.into(),
-        plant: plant.into(),
+        company,
+        plant,
         carrier,
         tracking_numbers,
         wave_ids: wave_set.into_iter().collect(),
@@ -864,5 +926,178 @@ mod tests {
         assert_eq!(spill_cartons.len(), 2);
         assert_eq!(spill_cartons[0].total_units(), Decimal::from(1));
         assert_eq!(spill_cartons[1].total_units(), Decimal::from(10));
+    }
+
+    #[test]
+    fn rt4_p2_p1_04_manifest_enforces_tenant_isolation_dedup_and_checked_totals() {
+        let now = Utc::now();
+        let dims = CartonDimensionsCm::new(
+            Decimal::from(50),
+            Decimal::from(40),
+            Decimal::from(30),
+        )
+        .unwrap();
+        let spec = CartonSpec::new(
+            "CTN-STD",
+            HandlingUnitKind::Carton,
+            dims,
+            Decimal::from(1),
+            Decimal::from(50),
+        )
+        .unwrap();
+
+        let make_packed_hu = |seq: u64, company: &str, plant: &str, qty: Decimal| {
+            let mut hu =
+                HandlingUnit::new(seq, "0012345", company, plant, &spec, now).unwrap();
+            hu.pack_item(HandlingUnitItem {
+                part_id: PartId::new("PART-A"),
+                bucket: StockBucket::Unrestricted,
+                lot_id: None,
+                serial_no: None,
+                unit: Unit::Ea,
+                qty,
+                net_weight_kg: Decimal::from(5),
+                wave_id: Some("WAVE-1".into()),
+            })
+            .unwrap();
+            hu
+        };
+
+        let hu_us1 = make_packed_hu(1, "US01", "US-01", Decimal::from(10));
+        let hu_us2 = make_packed_hu(2, "US01", "US-01", Decimal::from(5));
+        let hu_de1 = make_packed_hu(3, "DE01", "US-01", Decimal::from(4));
+        let hu_us_plant2 = make_packed_hu(4, "US01", "US-02", Decimal::from(4));
+
+        // 1. Clean same-tenant distinct HUs succeed.
+        let ok = build_shipment_manifest(
+            "MAN-OK-1",
+            "US01",
+            "US-01",
+            "FEDEX",
+            &[&hu_us1, &hu_us2],
+            now,
+        )
+        .unwrap();
+        assert_eq!(ok.total_cartons, 2);
+        assert_eq!(ok.total_units_by_part[&PartId::new("PART-A")], Decimal::from(15));
+
+        // 2. Cross-company HU MUST be rejected!
+        let err_co = build_shipment_manifest(
+            "MAN-BAD-CO",
+            "US01",
+            "US-01",
+            "FEDEX",
+            &[&hu_us1, &hu_de1],
+            now,
+        );
+        assert!(
+            matches!(err_co, Err(WmsError::Validation(ref m)) if m.contains("tenant")),
+            "cross-company HU must fail validation, got {err_co:?}"
+        );
+
+        // 3. Cross-plant HU MUST be rejected!
+        let err_pl = build_shipment_manifest(
+            "MAN-BAD-PL",
+            "US01",
+            "US-01",
+            "FEDEX",
+            &[&hu_us1, &hu_us_plant2],
+            now,
+        );
+        assert!(
+            matches!(err_pl, Err(WmsError::Validation(ref m)) if m.contains("tenant")),
+            "cross-plant HU must fail validation, got {err_pl:?}"
+        );
+
+        // 4. Duplicate LPN (same HU passed twice) MUST be rejected!
+        let err_dup_lpn = build_shipment_manifest(
+            "MAN-DUP-LPN",
+            "US01",
+            "US-01",
+            "FEDEX",
+            &[&hu_us1, &hu_us1],
+            now,
+        );
+        assert!(
+            matches!(err_dup_lpn, Err(WmsError::Validation(ref m)) if m.contains("duplicate") && m.contains("LPN")),
+            "duplicate LPN must fail validation, got {err_dup_lpn:?}"
+        );
+
+        // 5. Duplicate SSCC-18 across distinct LPNs MUST be rejected!
+        let mut hu_dup_sscc = hu_us2.clone();
+        hu_dup_sscc.sscc18 = hu_us1.sscc18.clone();
+        let err_dup_sscc = build_shipment_manifest(
+            "MAN-DUP-SSCC",
+            "US01",
+            "US-01",
+            "FEDEX",
+            &[&hu_us1, &hu_dup_sscc],
+            now,
+        );
+        assert!(
+            matches!(err_dup_sscc, Err(WmsError::Validation(ref m)) if m.contains("duplicate") && m.contains("SSCC-18")),
+            "duplicate SSCC-18 must fail validation, got {err_dup_sscc:?}"
+        );
+
+        // 6. Overflowing manifest totals (checked_add) return Validation error instead of panicking!
+        let hu_max_qty1 = make_packed_hu(10, "US01", "US-01", Decimal::MAX);
+        let hu_max_qty2 = make_packed_hu(11, "US01", "US-01", Decimal::ONE);
+        let err_ovf = build_shipment_manifest(
+            "MAN-OVF",
+            "US01",
+            "US-01",
+            "FEDEX",
+            &[&hu_max_qty1, &hu_max_qty2],
+            now,
+        );
+        assert!(
+            matches!(err_ovf, Err(WmsError::Validation(ref m)) if m.contains("overflow")),
+            "overflowing manifest unit totals must return Validation error, got {err_ovf:?}"
+        );
+
+        // 7. plan_cartonization guards rem_w < unit_weight_kg => 0 cleanly!
+        let small_spec = CartonSpec::new(
+            "CTN-SMALL",
+            HandlingUnitKind::Carton,
+            dims,
+            Decimal::from(1),
+            Decimal::from(11),
+        )
+        .unwrap();
+        let partial_lines = vec![
+            CartonizeLine {
+                part_id: PartId::new("BLOCK-9KG"),
+                bucket: StockBucket::Unrestricted,
+                lot_id: None,
+                unit: Unit::Ea,
+                qty_units: 1,
+                unit_weight_kg: Decimal::from(9),
+                unit_volume_m3: Decimal::new(1, 3),
+                wave_id: None,
+            },
+            CartonizeLine {
+                part_id: PartId::new("BLOCK-2KG"),
+                bucket: StockBucket::Unrestricted,
+                lot_id: None,
+                unit: Unit::Ea,
+                qty_units: 2,
+                unit_weight_kg: Decimal::from(2),
+                unit_volume_m3: Decimal::new(1, 3),
+                wave_id: None,
+            },
+        ];
+        let packed = plan_cartonization(
+            "US01",
+            "US-01",
+            "0012345",
+            20,
+            &small_spec,
+            &partial_lines,
+            now,
+        )
+        .unwrap();
+        assert_eq!(packed.len(), 2);
+        assert_eq!(packed[0].net_weight_kg, Decimal::from(9));
+        assert_eq!(packed[1].net_weight_kg, Decimal::from(4));
     }
 }

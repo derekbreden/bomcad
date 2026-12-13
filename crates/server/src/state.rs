@@ -171,10 +171,61 @@ impl AppState {
         let use_workspace_cache =
             !is_hsm_checkout && active_store.mode != WorkspaceMode::BareReadOnly;
         let (cpq_cache_dir, temp_guard) = if use_workspace_cache {
-            let dir = workspace.join(".bomcad").join("cpq-cache");
-            fs::create_dir_all(&dir)
-                .with_context(|| format!("creating CPQ cache dir {}", dir.display()))?;
-            (dir, None)
+            let dot_bomcad = workspace.join(".bomcad");
+            match fs::symlink_metadata(&dot_bomcad) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        anyhow::bail!(
+                            "refusing symlinked or non-directory workspace cache parent {}",
+                            dot_bomcad.display()
+                        );
+                    }
+                    let canon_dot = fs::canonicalize(&dot_bomcad).with_context(|| {
+                        format!("canonicalizing workspace .bomcad dir {}", dot_bomcad.display())
+                    })?;
+                    if !canon_dot.starts_with(&workspace) {
+                        anyhow::bail!(
+                            "workspace .bomcad dir {} escapes workspace boundary",
+                            dot_bomcad.display()
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&dot_bomcad)
+                        .with_context(|| format!("creating {}", dot_bomcad.display()))?;
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("inspecting {}", dot_bomcad.display()));
+                }
+            }
+
+            let dir = dot_bomcad.join("cpq-cache");
+            match fs::symlink_metadata(&dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        anyhow::bail!(
+                            "refusing symlinked or non-directory CPQ cache dir {}",
+                            dir.display()
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&dir)
+                        .with_context(|| format!("creating CPQ cache dir {}", dir.display()))?;
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("inspecting CPQ cache dir {}", dir.display()));
+                }
+            }
+            let verified_dir = verify_confined_real_dir(&dir, &workspace).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "CPQ cache dir {} is symlinked or escapes workspace boundary",
+                    dir.display()
+                )
+            })?;
+            (verified_dir, None)
         } else {
             let td = tempfile::tempdir().context("creating temporary CPQ cache dir")?;
             let dir = td.path().join("cpq-cache");
@@ -211,11 +262,40 @@ impl AppState {
         Ok(app)
     }
 
-    /// Preserves owner-only Unix permissions (`0700` dirs / `0600` data files) whenever the
-    /// workspace directory or `server.sqlite` is restricted to owner-only access (`mode & 0o077 == 0`).
-    /// Never follows symlinks and never alters public/shared workspace modes.
+    /// Preserves owner-only Unix permissions (clearing `0o077` bits without widening read-only
+    /// owner modes) whenever the workspace directory or `server.sqlite` is restricted to owner-only
+    /// access (`mode & 0o077 == 0`). Never follows symlinks and never alters public/shared modes.
     pub fn preserve_private_permissions(&self) {
         preserve_private_permissions_at(&self.inner.workspace, None);
+    }
+
+    /// Verifies `cpq_cache_dir` (and its `.bomcad` parent when workspace-backed) is a real,
+    /// non-symlinked directory confined to its allowed root.
+    pub(crate) fn verify_cpq_cache_dir(&self) -> CpqCacheDirStatus {
+        if let Some(ref td) = self.inner._temp_cache_guard {
+            let canon_root = fs::canonicalize(td.path()).unwrap_or_else(|_| td.path().to_path_buf());
+            return match verify_confined_real_dir(&self.inner.cpq_cache_dir, &canon_root) {
+                Some(p) => CpqCacheDirStatus::Valid(p),
+                None if fs::symlink_metadata(&self.inner.cpq_cache_dir).is_ok() => {
+                    CpqCacheDirStatus::SymlinkRejected
+                }
+                None => CpqCacheDirStatus::Missing,
+            };
+        }
+        let canon_ws = fs::canonicalize(&self.inner.workspace)
+            .unwrap_or_else(|_| self.inner.workspace.clone());
+        let dot_bomcad = canon_ws.join(".bomcad");
+        let cpq_dir = dot_bomcad.join("cpq-cache");
+        if let Some(p) = verify_confined_real_dir(&cpq_dir, &canon_ws) {
+            CpqCacheDirStatus::Valid(p)
+        } else if fs::symlink_metadata(&dot_bomcad).is_ok()
+            || fs::symlink_metadata(&cpq_dir).is_ok()
+            || fs::symlink_metadata(&self.inner.cpq_cache_dir).is_ok()
+        {
+            CpqCacheDirStatus::SymlinkRejected
+        } else {
+            CpqCacheDirStatus::Missing
+        }
     }
 
     pub fn store(&self) -> Arc<dyn EventStore> {
@@ -240,6 +320,7 @@ impl AppState {
     pub fn append_and_broadcast(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
         let store = self.store();
         let appended = store.append(events)?;
+        self.preserve_private_permissions();
         for ev in &appended {
             let _ = self.inner.sse_tx.send(ev.clone());
         }
@@ -557,6 +638,37 @@ pub struct GraduationOutcome {
     pub mode: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CpqCacheDirStatus {
+    Valid(PathBuf),
+    Missing,
+    SymlinkRejected,
+}
+
+/// Verifies `dir` is a real non-symlinked directory, that no path component from `canon_ws` to
+/// `dir` is a symlink, and that `canonicalize(dir)` remains strictly confined under `canon_ws`.
+pub(crate) fn verify_confined_real_dir(dir: &Path, canon_ws: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(dir).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    if let Ok(rel) = dir.strip_prefix(canon_ws) {
+        let mut cur = canon_ws.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            let m = fs::symlink_metadata(&cur).ok()?;
+            if m.file_type().is_symlink() || !m.is_dir() {
+                return None;
+            }
+        }
+    }
+    let canon = fs::canonicalize(dir).ok()?;
+    if !canon.starts_with(canon_ws) {
+        return None;
+    }
+    Some(canon)
+}
+
 #[cfg(unix)]
 fn is_owner_only_path(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -566,35 +678,30 @@ fn is_owner_only_path(path: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn tighten_mode_if_regular(path: &Path, dir_mode: u32, file_mode: u32) {
+fn tighten_mode_if_regular(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink() || !(meta.is_dir() || meta.is_file()) {
         return;
     }
-    let target = if meta.is_dir() {
-        dir_mode
-    } else if meta.is_file() {
-        file_mode
-    } else {
-        return;
-    };
-    let cur = meta.permissions().mode() & 0o777;
-    if cur != target {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(target));
+    let cur = meta.permissions().mode() & 0o7777;
+    // Clear group/other bits only — never widen owner-read-only modes such as 0400 or 0500.
+    let tightened = cur & !0o077;
+    if tightened != cur {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(tightened));
     }
 }
 
 #[cfg(unix)]
 fn tighten_sqlite_and_sidecars(db_path: &Path) {
-    tighten_mode_if_regular(db_path, 0o700, 0o600);
+    tighten_mode_if_regular(db_path);
     if let Some(name) = db_path.file_name().and_then(|n| n.to_str())
         && let Some(parent) = db_path.parent()
     {
         for suffix in ["-wal", "-shm", "-journal"] {
-            tighten_mode_if_regular(&parent.join(format!("{name}{suffix}")), 0o700, 0o600);
+            tighten_mode_if_regular(&parent.join(format!("{name}{suffix}")));
         }
     }
 }
@@ -602,41 +709,61 @@ fn tighten_sqlite_and_sidecars(db_path: &Path) {
 fn preserve_private_permissions_at(workspace: &Path, extra_sqlite: Option<&Path>) {
     #[cfg(unix)]
     {
-        let db_path = workspace.join("server.sqlite");
-        let extra_private = extra_sqlite.is_some_and(|p| {
-            is_owner_only_path(p) || p.parent().is_some_and(is_owner_only_path)
-        });
-        let is_private_ws =
-            is_owner_only_path(workspace) || is_owner_only_path(&db_path) || extra_private;
+        let canon_ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        let db_path = canon_ws.join("server.sqlite");
+        let is_private_ws = is_owner_only_path(&canon_ws) || is_owner_only_path(&db_path);
+
+        // Decouple `extra_sqlite` privacy from workspace-wide privacy: graduating a public
+        // workspace to a private custom `target_sqlite` tightens ONLY `extra_sqlite` (+ sidecars)
+        // and never alters unrelated public workspace directories.
+        if let Some(extra) = extra_sqlite {
+            let extra_private = is_owner_only_path(extra)
+                || extra.parent().is_some_and(is_owner_only_path);
+            if is_private_ws || extra_private {
+                tighten_sqlite_and_sidecars(extra);
+            }
+        }
         if !is_private_ws {
             return;
         }
-        tighten_sqlite_and_sidecars(&db_path);
-        if let Some(extra) = extra_sqlite {
-            tighten_sqlite_and_sidecars(extra);
-        }
-        let dot_bomcad = workspace.join(".bomcad");
-        tighten_mode_if_regular(&dot_bomcad, 0o700, 0o600);
-        tighten_mode_if_regular(&dot_bomcad.join("cpq-cache"), 0o700, 0o600);
-        tighten_sqlite_and_sidecars(&dot_bomcad.join("ledger.sqlite"));
 
-        let ledger_dir = workspace.join("ledger");
-        tighten_mode_if_regular(&ledger_dir, 0o700, 0o600);
-        for sub in ["events", "checkpoints"] {
-            let sub_dir = ledger_dir.join(sub);
-            tighten_mode_if_regular(&sub_dir, 0o700, 0o600);
-            if let Ok(entries) = fs::read_dir(&sub_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    tighten_mode_if_regular(&p, 0o700, 0o600);
-                    let is_real_dir = fs::symlink_metadata(&p)
-                        .map(|m| !m.file_type().is_symlink() && m.is_dir())
-                        .unwrap_or(false);
-                    if is_real_dir
-                        && let Ok(inner) = fs::read_dir(&p)
-                    {
-                        for child in inner.flatten() {
-                            tighten_mode_if_regular(&child.path(), 0o700, 0o600);
+        tighten_sqlite_and_sidecars(&db_path);
+
+        let dot_bomcad = canon_ws.join(".bomcad");
+        if let Some(real_dot_bomcad) = verify_confined_real_dir(&dot_bomcad, &canon_ws) {
+            tighten_mode_if_regular(&real_dot_bomcad);
+            tighten_sqlite_and_sidecars(&real_dot_bomcad.join("ledger.sqlite"));
+            let cpq_cache = real_dot_bomcad.join("cpq-cache");
+            if let Some(real_cpq) = verify_confined_real_dir(&cpq_cache, &canon_ws) {
+                tighten_mode_if_regular(&real_cpq);
+                if let Ok(entries) = fs::read_dir(&real_cpq) {
+                    for entry in entries.flatten() {
+                        tighten_mode_if_regular(&entry.path());
+                    }
+                }
+            }
+        }
+
+        let ledger_dir = canon_ws.join("ledger");
+        if let Some(real_ledger) = verify_confined_real_dir(&ledger_dir, &canon_ws) {
+            tighten_mode_if_regular(&real_ledger);
+            for sub in ["events", "checkpoints"] {
+                let sub_dir = real_ledger.join(sub);
+                if let Some(real_sub) = verify_confined_real_dir(&sub_dir, &canon_ws) {
+                    tighten_mode_if_regular(&real_sub);
+                    if let Ok(entries) = fs::read_dir(&real_sub) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            if let Some(real_child_dir) = verify_confined_real_dir(&p, &canon_ws) {
+                                tighten_mode_if_regular(&real_child_dir);
+                                if let Ok(inner) = fs::read_dir(&real_child_dir) {
+                                    for child in inner.flatten() {
+                                        tighten_mode_if_regular(&child.path());
+                                    }
+                                }
+                            } else {
+                                tighten_mode_if_regular(&p);
+                            }
                         }
                     }
                 }

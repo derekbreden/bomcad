@@ -3726,3 +3726,244 @@ fn rt3_p9_p0_01_sourcing_catalog_rebuild_ignores_malformed_and_cross_tenant_over
     assert_eq!(rebuilt.vendors.len(), 1);
     assert_eq!(rebuilt.vendors[&VendorId::new("V-SHARED")].name, "Legit Supplier");
 }
+
+#[test]
+fn rt5_p2_p1_01_apply_prepared_receipt_rejects_duplicate_wrong_po_and_stale_baseline() {
+    use bomcad_erp_core::EventStore;
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("proc-rt5-p2");
+    let us01 = CompanyCode::new("US01");
+    let de01 = CompanyCode::new("DE01");
+    let p1 = PlantId::new("US-01");
+    let p2 = PlantId::new("US-02");
+    let de_p1 = PlantId::new("DE-01");
+    let today = sample_date();
+
+    let mk_line = |qty: &str| PoLine {
+        line_no: 1,
+        part_id: PartId::new("PART-PREP-01"),
+        description: "Precision Bearing".into(),
+        ordered_qty: d(qty),
+        received_qty: Decimal::ZERO,
+        invoiced_qty: Decimal::ZERO,
+        unit: Unit::Ea,
+        unit_price: d("100.00"),
+        weight_kg_per_unit: None,
+        wbs_id: None,
+        expected_delivery: None,
+    };
+
+    let mut po_main = PurchaseOrder::draft(
+        "PO-PREP-MAIN",
+        us01.clone(),
+        p1.clone(),
+        VendorId::new("V-PREP"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![mk_line("10")],
+        &admin,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po_main.approve(&admin, &store, "w1").unwrap();
+
+    // 1. Double-apply of the same PreparedGoodsReceipt MUST fail closed without duplicating receipts.
+    let prepared_gr1 = po_main
+        .prepare_receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-PREP-01".into(),
+                receipt_date: today,
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("4"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &admin,
+            &store,
+            "w1",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    store
+        .append(std::slice::from_ref(prepared_gr1.event()))
+        .unwrap();
+    po_main.apply_prepared_receipt(&prepared_gr1).unwrap();
+    assert_eq!(po_main.receipts.len(), 1);
+    assert_eq!(po_main.lines[0].received_qty, d("4"));
+    assert_eq!(po_main.status, PoStatus::PartiallyReceived);
+
+    let dup_err = po_main.apply_prepared_receipt(&prepared_gr1).unwrap_err();
+    assert!(
+        matches!(dup_err, ErpError::Validation(_)),
+        "expected Validation on double-apply, got {dup_err:?}"
+    );
+    assert_eq!(po_main.receipts.len(), 1);
+    assert_eq!(po_main.lines[0].received_qty, d("4"));
+
+    // Mutating receipt.gr_id on a cloned PreparedGoodsReceipt must ALSO fail closed.
+    let mut tampered = prepared_gr1.clone();
+    tampered.receipt.gr_id = "GR-TAMPERED".into();
+    let tamper_err = po_main.apply_prepared_receipt(&tampered).unwrap_err();
+    assert!(matches!(tamper_err, ErpError::Validation(_)));
+    assert_eq!(po_main.receipts.len(), 1);
+
+    // 2. Applying a PreparedGoodsReceipt to a different PO (different id, plant, or company) fails closed.
+    let mut po_other_id = PurchaseOrder::draft(
+        "PO-PREP-OTHER",
+        us01.clone(),
+        p1.clone(),
+        VendorId::new("V-PREP"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![mk_line("10")],
+        &admin,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po_other_id.approve(&admin, &store, "w1").unwrap();
+    assert!(matches!(
+        po_other_id.apply_prepared_receipt(&prepared_gr1),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(po_other_id.receipts.is_empty());
+    assert_eq!(po_other_id.lines[0].received_qty, Decimal::ZERO);
+    assert_eq!(po_other_id.status, PoStatus::Approved);
+
+    // Different plant with same PO id (simulated separate store).
+    let store_p2 = InMemoryEventStore::new();
+    let mut po_other_plant = PurchaseOrder::draft(
+        "PO-PREP-MAIN",
+        us01.clone(),
+        p2,
+        VendorId::new("V-PREP"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![mk_line("10")],
+        &admin,
+        &store_p2,
+        "w1",
+    )
+    .unwrap();
+    po_other_plant.approve(&admin, &store_p2, "w1").unwrap();
+    assert!(matches!(
+        po_other_plant.apply_prepared_receipt(&prepared_gr1),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(po_other_plant.receipts.is_empty());
+
+    // Different company with same PO id.
+    let mut po_other_co = PurchaseOrder::draft(
+        "PO-PREP-MAIN",
+        de01,
+        de_p1,
+        VendorId::new("V-PREP"),
+        Currency::EUR,
+        Currency::EUR,
+        Decimal::ONE,
+        None,
+        vec![mk_line("10")],
+        &admin,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po_other_co.approve(&admin, &store, "w1").unwrap();
+    assert!(matches!(
+        po_other_co.apply_prepared_receipt(&prepared_gr1),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(po_other_co.receipts.is_empty());
+
+    // 3. Applying a stale PreparedGoodsReceipt after an intervening receipt MUST fail closed
+    //    without erasing the intervening received_qty!
+    let mut po_stale = PurchaseOrder::draft(
+        "PO-PREP-STALE",
+        us01,
+        p1,
+        VendorId::new("V-PREP"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![mk_line("10")],
+        &admin,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po_stale.approve(&admin, &store, "w1").unwrap();
+
+    // Prepare GR-STALE-B while received_qty == 0 (next received_qty would be 3).
+    let stale_prepared = po_stale
+        .prepare_receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-STALE-B".into(),
+                receipt_date: today,
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("3"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &admin,
+            &store,
+            "w1",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // Intervening receipt GR-STALE-A receives 5 units (received_qty becomes 5).
+    po_stale
+        .receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-STALE-A".into(),
+                receipt_date: today,
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("5"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &admin,
+            &store,
+            "w1",
+        )
+        .unwrap();
+    assert_eq!(po_stale.lines[0].received_qty, d("5"));
+    assert_eq!(po_stale.receipts.len(), 1);
+
+    // Applying stale_prepared must fail closed and leave received_qty == 5 intact!
+    let stale_err = po_stale.apply_prepared_receipt(&stale_prepared).unwrap_err();
+    assert!(
+        matches!(stale_err, ErpError::Validation(_)),
+        "expected Validation for stale PreparedGoodsReceipt, got {stale_err:?}"
+    );
+    assert_eq!(po_stale.lines[0].received_qty, d("5"));
+    assert_eq!(po_stale.receipts.len(), 1);
+    assert_eq!(po_stale.receipts[0].gr_id, "GR-STALE-A");
+}

@@ -21,8 +21,19 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Barrier;
 
-const LIVE_VOLTTRACK_WORKSPACE: &str =
-    "/Users/derekbredensteiner/.gemini/antigravity/brain/e47eb27d-eeb0-49fd-a737-a970bb560845/scratch/volttrack-workspace";
+fn resolve_volttrack_workspace_dir() -> Option<std::path::PathBuf> {
+    let raw = std::env::var("BOMCAD_VOLTTRACK_WORKSPACE").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(trimmed);
+    if path.join("server.sqlite").is_file() && path.join("state/erp_state.json").is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
 
 fn d(y: i32, m: u32, day: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(y, m, day).expect("valid date")
@@ -50,15 +61,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
     }
 }
 
-fn prepare_volttrack_workspace_copy() -> TempDir {
-    let live = Path::new(LIVE_VOLTTRACK_WORKSPACE);
-    assert!(
-        live.join("server.sqlite").is_file() && live.join("state/erp_state.json").is_file(),
-        "live VoltTrack FY2026 workspace not found at {}",
-        live.display()
-    );
+fn prepare_volttrack_workspace_copy() -> Option<TempDir> {
+    let live = resolve_volttrack_workspace_dir()?;
     let tmp = TempDir::new().expect("create temp workspace copy");
-    copy_dir_recursive(live, tmp.path());
+    copy_dir_recursive(&live, tmp.path());
     // Refresh the MX SAT <Acuse> cancellation artifact in the temp copy with the current
     // W3C C14N 1.0 XMLDSig signer in case the on-disk scratch snapshot predates C14N hardening.
     let acuse_path = tmp.path().join("compliance/mx-cancel-2026-001.xml");
@@ -84,7 +90,7 @@ fn prepare_volttrack_workspace_copy() -> TempDir {
             .expect("sign MX SAT AcuseCancelacion");
         fs::write(&acuse_path, acuse.xml.as_bytes()).expect("write refreshed MX acuse");
     }
-    tmp
+    Some(tmp)
 }
 
 async fn spawn_router_server(workspace: &Path) -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -341,7 +347,10 @@ const ALL_11_ROLES: [RoleMatrixExpectation; 11] = [
 
 #[tokio::test]
 async fn strict_11_role_rbac_audit_matrix_and_compliance_validation() {
-    let ws = prepare_volttrack_workspace_copy();
+    let Some(ws) = prepare_volttrack_workspace_copy() else {
+        eprintln!("skipping strict_11_role_rbac_audit_matrix_and_compliance_validation: BOMCAD_VOLTTRACK_WORKSPACE not set");
+        return;
+    };
 
     // Prepare a real Tier 1 JSONL source + custom target SQLite INSIDE the workspace so `admin`
     // graduation returns HTTP 200 while every non-admin role is rejected at the RBAC boundary (403).
@@ -694,7 +703,10 @@ async fn strict_11_role_rbac_audit_matrix_and_compliance_validation() {
 
 #[tokio::test]
 async fn concurrent_32_parallel_http_burst_zero_deadlocks() {
-    let ws = prepare_volttrack_workspace_copy();
+    let Some(ws) = prepare_volttrack_workspace_copy() else {
+        eprintln!("skipping concurrent_32_parallel_http_burst_zero_deadlocks: BOMCAD_VOLTTRACK_WORKSPACE not set");
+        return;
+    };
     let (addr, server_task) = spawn_router_server(ws.path()).await;
 
     const BURST_SIZE: usize = 32;

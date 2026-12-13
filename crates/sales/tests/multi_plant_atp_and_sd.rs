@@ -37,15 +37,15 @@ fn dec(s: &str) -> Decimal {
 
 fn seller_mx() -> PartyTaxInfo {
     PartyTaxInfo {
-        legal_name: "Vahle Conductix Mexico S.A. de C.V.".into(),
-        tax_id: "VCM200101AB1".into(),
+        legal_name: "VoltTrack Motion Mexico S.A. de C.V.".into(),
+        tax_id: "VTM200101AB1".into(),
         country_iso2: "MX".into(),
         postal_code: "64000".into(),
         state: "NL".into(),
         city: "Monterrey".into(),
         street: "Av. Parque Industrial 400".into(),
         tax_regime: Some("601".into()),
-        email: Some("facturacion@vahle-mx.example".into()),
+        email: Some("facturacion@volttrack-mx.example".into()),
         electronic_address: None,
         electronic_scheme: None,
         exemption_certificate: None,

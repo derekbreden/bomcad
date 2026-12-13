@@ -1003,17 +1003,20 @@ fn erp_ffi_tier1_jsonl_and_errors_and_homesodamachine() {
         "bad_request"
     );
 
-    // Live read-only homesodamachine reconciliation when repo exists on this Mac!
-    let hsm_path = Path::new("/Users/derekbredensteiner/Developer/homesodamachine");
-    if hsm_path.join("hardware/ledger/materials.json").is_file() {
+    // Optional live read-only homesodamachine reconciliation when BOMCAD_HSM_ROOT is set.
+    if let Some(hsm_path) = std::env::var_os("BOMCAD_HSM_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && hsm_path.join("hardware/ledger/materials.json").is_file()
+    {
         let hsm_ov = call(engine, json!({ "op": "erp.overview", "workspace": hsm_path }));
         assert_eq!(hsm_ov["ok"], true, "{hsm_ov}");
         assert_eq!(hsm_ov["result"]["mode"], "homesodamachine");
         let hsm = &hsm_ov["result"]["homesodamachine"];
         assert_eq!(hsm["is_clean"], true, "{hsm}");
         assert_eq!(hsm["purchase_spend_delta"], "0.00");
-        assert!(hsm["parts_total"].as_u64().unwrap() > 100);
-        assert!(hsm["events_ingested"].as_u64().unwrap() > 100);
+        assert!(hsm["parts_total"].as_u64().unwrap() > 0);
+        assert!(hsm["events_ingested"].as_u64().unwrap() > 0);
     }
 
     unsafe { bc_engine_free(engine) };
@@ -2729,6 +2732,314 @@ fn erp_ffi_wave9_parity_fec_consolidation_date_and_sap_cad_drift() {
     assert_eq!(ar["compliance"]["passed_count"], 1, "{ar}");
     assert_eq!(ar["compliance"]["failed_count"], 0, "{ar}");
     assert_eq!(ar["compliance"]["artifacts"][0]["valid"], true, "{ar}");
+
+    unsafe { bc_engine_free(engine) };
+}
+
+#[test]
+fn rt2_p1_03_04_tampered_unprefixed_us_tax_json_and_raw_compliance_path_matching() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("rt2-p1-compliance-ws");
+    let cache = tmp.path().join("cache");
+    let comp_dir = ws.join("compliance");
+    let nested_dir = comp_dir.join("nested");
+    fs::create_dir_all(&nested_dir).unwrap();
+    fs::create_dir_all(ws.join("state")).unwrap();
+
+    // Create minimal empty server.sqlite
+    let _store = SqliteWalServerStore::open(ws.join("server.sqlite")).unwrap();
+
+    // 1. RT2-P1-03: Generate a real US sales tax invoice JSON, then write a TAMPERED valid-JSON
+    //    copy under a NON-`us-` filename (`invoice-001.json`) that fails `UsSalesTaxArtifact`
+    //    deserialization while keeping real `UsSalesTaxArtifact` keys (`schema_version`, `seller_ein`,
+    //    `breakdown`, `nexus_applicable`, `sha256_digest`, `subtotal`, `tax_total`, `grand_total`).
+    let mut nexus = NexusConfig::new();
+    nexus
+        .add_nexus(StateNexus {
+            state: "TX".into(),
+            nexus_type: NexusType::Physical,
+            registration_id: "TX-RT2-001".into(),
+            effective_from: d(2020, 1, 1),
+            effective_until: None,
+        })
+        .unwrap();
+    let us_pack = UsSalesTaxPack::with_default_rates(nexus);
+    let mut us_inv = TaxInvoice {
+        invoice_id: "INV-US-RT2-001".into(),
+        company: CompanyCode::new("US01"),
+        series: "US".into(),
+        folio: "0001".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap(),
+        due_date: d(2026, 7, 15),
+        currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: PartyTaxInfo {
+            legal_name: "VoltTrack US Inc.".into(),
+            tax_id: "84-2190441".into(),
+            country_iso2: "US".into(),
+            postal_code: "78701".into(),
+            state: "TX".into(),
+            city: "Austin".into(),
+            street: "100 Congress Ave".into(),
+            tax_regime: None,
+            email: Some("billing@volttrack.example".into()),
+            electronic_address: None,
+            electronic_scheme: None,
+            exemption_certificate: None,
+        },
+        buyer: PartyTaxInfo {
+            legal_name: "HarborLift Houston LLC".into(),
+            tax_id: "74-9988776".into(),
+            country_iso2: "US".into(),
+            postal_code: "77002".into(),
+            state: "TX".into(),
+            city: "Houston".into(),
+            street: "500 Main St".into(),
+            tax_regime: None,
+            email: None,
+            electronic_address: None,
+            electronic_scheme: None,
+            exemption_certificate: None,
+        },
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("VT-MCR-600"),
+            description: "Motorized Cable Reel".into(),
+            commodity_code: Some("842890".into()),
+            quantity: dec(1),
+            unit: Unit::Ea,
+            unit_price: dec(1000),
+            line_total: dec(1000),
+            tax_category: "TAXABLE".into(),
+            tax_rate: Decimal::ZERO,
+            tax_amount: Decimal::ZERO,
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        }],
+        subtotal: dec(1000),
+        tax_total: Decimal::ZERO,
+        withholding_total: Decimal::ZERO,
+        grand_total: dec(1000),
+        payment_terms: "NET30".into(),
+        payment_method: "ACH".into(),
+        payment_form: "03".into(),
+        buyer_reference: None,
+        reference_po: None,
+        reference_so: None,
+        wbs_id: None,
+        export_code: None,
+        partner_company: None,
+    };
+    us_pack.calculate_tax(&mut us_inv).unwrap();
+    let us_art = us_pack.generate_einvoice(&us_inv).unwrap();
+    let mut tampered_us_json: Value = serde_json::from_slice(&us_art.content).unwrap();
+    // Corrupt `subtotal` into an invalid decimal string while staying valid JSON and preserving
+    // real UsSalesTaxArtifact keys (`schema_version`, `seller_ein`, `breakdown`, etc.).
+    tampered_us_json["subtotal"] = json!("CORRUPTED-AMOUNT");
+    fs::write(
+        comp_dir.join("invoice-001.json"),
+        serde_json::to_string_pretty(&tampered_us_json).unwrap(),
+    )
+    .unwrap();
+
+    // 2. RT2-P1-04: Generate a real DE XRechnung XML and put it ONLY inside `compliance/nested/`
+    //    (NOT at `compliance/de-xrechnung-001.xml`), while `erp_state.json` declares:
+    //    (a) `compliance/de-xrechnung-001.xml` (has dir separator -> MUST fail missing, NEVER matched by nested copy!)
+    //    (b) `bare-legacy-xrechnung.xml` (no dir separator -> MAY match `compliance/nested/bare-legacy-xrechnung.xml`!)
+    let de_pack = DeEuCompliancePack::default();
+    let mut de_inv = TaxInvoice {
+        invoice_id: "INV-DE-RT2-001".into(),
+        company: CompanyCode::new("DE01"),
+        series: "DE".into(),
+        folio: "0001".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap(),
+        due_date: d(2026, 7, 15),
+        currency: Currency::EUR,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: PartyTaxInfo {
+            legal_name: "VoltTrack Motion Systems GmbH".into(),
+            tax_id: "DE123456789".into(),
+            country_iso2: "DE".into(),
+            postal_code: "44137".into(),
+            state: "NW".into(),
+            city: "Dortmund".into(),
+            street: "Industrieparkweg 88".into(),
+            tax_regime: None,
+            email: Some("billing@volttrack-de.example".into()),
+            electronic_address: Some("billing@volttrack-de.example".into()),
+            electronic_scheme: Some("EM".into()),
+            exemption_certificate: None,
+        },
+        buyer: PartyTaxInfo {
+            legal_name: "HarborLift North Sea Terminal GmbH".into(),
+            tax_id: "DE987654321".into(),
+            country_iso2: "DE".into(),
+            postal_code: "20457".into(),
+            state: "HH".into(),
+            city: "Hamburg".into(),
+            street: "Hafenbeckenallee 14".into(),
+            tax_regime: None,
+            email: Some("ap@harborlift.example".into()),
+            electronic_address: Some("ap@harborlift.example".into()),
+            electronic_scheme: Some("EM".into()),
+            exemption_certificate: None,
+        },
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("VT-MCR-600"),
+            description: "Motorized Cable Reel".into(),
+            commodity_code: Some("842890".into()),
+            quantity: dec(1),
+            unit: Unit::Ea,
+            unit_price: dec(1000),
+            line_total: dec(1000),
+            tax_category: "S".into(),
+            tax_rate: Decimal::new(19, 2),
+            tax_amount: Decimal::new(190, 0),
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        }],
+        subtotal: dec(1000),
+        tax_total: dec(190),
+        withholding_total: Decimal::ZERO,
+        grand_total: dec(1190),
+        payment_terms: "NET30".into(),
+        payment_method: "SEPA".into(),
+        payment_form: "58".into(),
+        buyer_reference: Some("991-12345-67".into()),
+        reference_po: None,
+        reference_so: None,
+        wbs_id: None,
+        export_code: None,
+        partner_company: None,
+    };
+    de_pack.calculate_tax(&mut de_inv).unwrap();
+    let de_art = de_pack
+        .generate_einvoice_with_profile(&de_inv, EuEInvoiceProfile::XRechnung30)
+        .unwrap();
+    fs::write(nested_dir.join("de-xrechnung-001.xml"), &de_art.content).unwrap();
+    fs::write(nested_dir.join("bare-legacy-xrechnung.xml"), &de_art.content).unwrap();
+
+    let state_json = json!({
+        "workspace_name": "RT2ComplianceTest",
+        "fiscal_year": 2026,
+        "companies": [
+            {
+                "code": "US01",
+                "legal_name": "VoltTrack US Inc.",
+                "country_iso2": "US",
+                "functional_currency": "USD",
+                "tax_id": "84-2190441",
+                "fiscal_year_start_month": 1,
+                "erp_origin": "native"
+            },
+            {
+                "code": "DE01",
+                "legal_name": "VoltTrack Motion Systems GmbH",
+                "country_iso2": "DE",
+                "functional_currency": "EUR",
+                "tax_id": "DE123456789",
+                "fiscal_year_start_month": 1,
+                "erp_origin": "native"
+            }
+        ],
+        "plants": [],
+        "compliance_records": [
+            {
+                "id": "COMP-DE-ROOT-REQUIRED",
+                "jurisdiction": "DE",
+                "format": "XRechnung-3.0",
+                "filename": "compliance/de-xrechnung-001.xml",
+                "invoice_id": "INV-DE-RT2-001",
+                "company": "DE01",
+                "valid": true,
+                "validator": "xmllint",
+                "errors": [],
+                "warnings": [],
+                "summary": "Root XRechnung required at compliance/de-xrechnung-001.xml"
+            },
+            {
+                "id": "COMP-DE-BARE-LEGACY",
+                "jurisdiction": "DE",
+                "format": "XRechnung-3.0",
+                "filename": "bare-legacy-xrechnung.xml",
+                "invoice_id": "INV-DE-RT2-BARE",
+                "company": "DE01",
+                "valid": true,
+                "validator": "xmllint",
+                "errors": [],
+                "warnings": [],
+                "summary": "Legacy bare-name record"
+            }
+        ]
+    });
+    fs::write(
+        ws.join("state/erp_state.json"),
+        serde_json::to_string_pretty(&state_json).unwrap(),
+    )
+    .unwrap();
+
+    let engine = new_engine(&cache);
+    let audit = call(engine, json!({ "op": "erp.audit", "workspace": ws }));
+    assert_eq!(audit["ok"], true, "{audit}");
+    let artifacts = audit["result"]["compliance"]["artifacts"]
+        .as_array()
+        .expect("artifacts array");
+
+    // RT2-P1-03 assertion: tampered valid-JSON `invoice-001.json` (without `us-` prefix) MUST fail closed!
+    let us_tampered = artifacts
+        .iter()
+        .find(|a| a["filename"] == "invoice-001.json")
+        .unwrap_or_else(|| panic!("invoice-001.json was silently skipped! artifacts={artifacts:?}"));
+    assert_eq!(
+        us_tampered["valid"], false,
+        "tampered unprefixed US sales tax JSON must fail closed: {us_tampered}"
+    );
+    assert_eq!(us_tampered["jurisdiction"], "US");
+
+    // RT2-P1-04 assertion: `compliance/de-xrechnung-001.xml` MUST NOT be masked by `nested/de-xrechnung-001.xml`!
+    let missing_root = artifacts
+        .iter()
+        .find(|a| a["id"] == "COMP-DE-ROOT-REQUIRED")
+        .unwrap_or_else(|| {
+            panic!("COMP-DE-ROOT-REQUIRED must be reported as missing: {artifacts:?}")
+        });
+    assert_eq!(
+        missing_root["valid"], false,
+        "missing compliance/de-xrechnung-001.xml must fail closed: {missing_root}"
+    );
+    assert_eq!(missing_root["filename"], "compliance/de-xrechnung-001.xml");
+    assert!(
+        missing_root["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap_or("").contains("file missing or unreadable")),
+        "expected missing-file error: {missing_root}"
+    );
+
+    // And the decoy at `nested/de-xrechnung-001.xml` must NOT inherit COMP-DE-ROOT-REQUIRED metadata!
+    let nested_decoy = artifacts
+        .iter()
+        .find(|a| a["filename"] == "nested/de-xrechnung-001.xml")
+        .unwrap_or_else(|| panic!("nested decoy should be scanned independently: {artifacts:?}"));
+    assert_ne!(nested_decoy["id"], "COMP-DE-ROOT-REQUIRED");
+
+    // Meanwhile, a truly bare filename record (no `/` or `\` in raw filename) still resolves via basename!
+    let bare_legacy = artifacts
+        .iter()
+        .find(|a| a["id"] == "COMP-DE-BARE-LEGACY")
+        .unwrap_or_else(|| panic!("bare legacy record should match nested file: {artifacts:?}"));
+    assert_eq!(bare_legacy["valid"], true, "{bare_legacy}");
+    assert_eq!(bare_legacy["filename"], "nested/bare-legacy-xrechnung.xml");
+
+    assert!(
+        audit["result"]["compliance"]["failed_count"].as_u64().unwrap() >= 2,
+        "both tampered US JSON and missing root DE XML must count as failures: {}",
+        audit["result"]["compliance"]
+    );
 
     unsafe { bc_engine_free(engine) };
 }

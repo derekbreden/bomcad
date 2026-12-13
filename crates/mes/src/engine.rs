@@ -292,6 +292,7 @@ pub struct MesEngine {
     dispatch_queue: DispatchQueue,
     executions: BTreeMap<ExecutionKey, OperationExecution>,
     gates: BTreeMap<ExecutionKey, OperationGate>,
+    gate_owners: BTreeMap<ExecutionKey, (CompanyCode, PlantId)>,
     pre_lock_statuses: BTreeMap<ExecutionKey, OperationExecutionStatus>,
     quarantine_intents: Vec<QuarantineMovementIntent>,
     genealogy: GenealogyRegistry,
@@ -473,6 +474,58 @@ impl MesEngine {
             .ok_or_else(|| ErpError::Storage("mes.station_registered not appended".into()))
     }
 
+    /// Ensures `wo_id` is not already owned by a different `(company, plant)` across
+    /// `work_orders`, `executions`, `dispatch_queue`, or `gates`.
+    fn ensure_work_order_tenant_ownership(
+        &self,
+        wo_id: &WorkOrderId,
+        company: &CompanyCode,
+        plant: &PlantId,
+        context: &str,
+    ) -> ErpResult<()> {
+        if let Some(existing) = self.work_orders.get(wo_id)
+            && (&existing.company != company || &existing.plant != plant)
+        {
+            return Err(ErpError::Validation(format!(
+                "work order '{wo_id}' is already registered to {}/{}; cannot {context} under {company}/{plant}",
+                existing.company, existing.plant
+            )));
+        }
+        if let Some(ex) = self.executions.values().find(|ex| {
+            &ex.work_order_id == wo_id && (&ex.company != company || &ex.plant != plant)
+        }) {
+            return Err(ErpError::Validation(format!(
+                "work order '{wo_id}' already has execution step {} owned by {}/{}; cannot {context} under {company}/{plant}",
+                ex.routing_step_seq, ex.company, ex.plant
+            )));
+        }
+        for (st_id, st) in &self.stations {
+            if (&st.company != company || &st.plant != plant)
+                && self
+                    .dispatch_queue
+                    .ordered_for_station(st_id)
+                    .iter()
+                    .any(|item| &item.work_order_id == wo_id)
+            {
+                return Err(ErpError::Validation(format!(
+                    "work order '{wo_id}' is already dispatched to station '{st_id}' in {}/{}; cannot {context} under {company}/{plant}",
+                    st.company, st.plant
+                )));
+            }
+        }
+        for k in self.gates.keys() {
+            if &k.work_order_id == wo_id
+                && let Some((gc, gp)) = self.gate_owners.get(k)
+                && (gc != company || gp != plant)
+            {
+                return Err(ErpError::Validation(format!(
+                    "work order '{wo_id}' already has a QA gate owned by {gc}/{gp}; cannot {context} under {company}/{plant}",
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Registers a released `WorkOrder` (and optional `Routing`) into the MES execution context
     /// so BOM genealogy checks, routing targets, and QA NCR costs stay self-contained across replays.
     pub fn register_work_order(
@@ -483,14 +536,12 @@ impl MesEngine {
         routing: Option<Routing>,
     ) -> ErpResult<EventEnvelope> {
         require_mes_permission(actor, &order.company, &order.plant)?;
-        if let Some(existing) = self.work_orders.get(&order.id)
-            && (existing.company != order.company || existing.plant != order.plant)
-        {
-            return Err(ErpError::Validation(format!(
-                "work order '{}' is already registered to {}/{}; cannot re-register under {}/{}",
-                order.id, existing.company, existing.plant, order.company, order.plant
-            )));
-        }
+        self.ensure_work_order_tenant_ownership(
+            &order.id,
+            &order.company,
+            &order.plant,
+            "register work order",
+        )?;
         if let Some(ref rtg) = routing {
             rtg.validate()?;
             if rtg.id != order.routing_id {
@@ -628,18 +679,13 @@ impl MesEngine {
         require_mes_permission(actor, &station.company, &station.plant)?;
         if let Some(order) = self.work_orders.get(&item.work_order_id) {
             require_mes_permission(actor, &order.company, &order.plant)?;
-            if order.company != station.company || order.plant != station.plant {
-                return Err(ErpError::Validation(format!(
-                    "work order '{}' ({}/{}) cannot be dispatched to MES station '{}' ({}/{})",
-                    order.id,
-                    order.company,
-                    order.plant,
-                    station.station_id,
-                    station.company,
-                    station.plant
-                )));
-            }
         }
+        self.ensure_work_order_tenant_ownership(
+            &item.work_order_id,
+            &station.company,
+            &station.plant,
+            "dispatch work order",
+        )?;
         item.validate()?;
         if item.work_center_id != station.work_center_id {
             return Err(ErpError::Validation(format!(
@@ -744,18 +790,13 @@ impl MesEngine {
         require_mes_permission(actor, &station.company, &station.plant)?;
         if let Some(order) = self.work_orders.get(&input.work_order_id) {
             require_mes_permission(actor, &order.company, &order.plant)?;
-            if order.company != station.company || order.plant != station.plant {
-                return Err(ErpError::Validation(format!(
-                    "work order '{}' ({}/{}) cannot start on MES station '{}' ({}/{})",
-                    order.id,
-                    order.company,
-                    order.plant,
-                    station.station_id,
-                    station.company,
-                    station.plant
-                )));
-            }
         }
+        self.ensure_work_order_tenant_ownership(
+            &input.work_order_id,
+            &station.company,
+            &station.plant,
+            "start operation",
+        )?;
         if !station.is_logged_in() {
             return Err(ErpError::Validation(format!(
                 "station '{}' requires an active operator login before starting operations",
@@ -1609,6 +1650,8 @@ impl MesEngine {
                 let appended = self.append_mes_expected(store, &plant_stream, &batch)?;
                 quality.replay_from_store(store, None)?;
                 self.gates.insert(key.clone(), outcome.gate.clone());
+                self.gate_owners
+                    .insert(key.clone(), (order.company.clone(), order.plant.clone()));
                 if let Some(ex) = self.executions.get_mut(&key) {
                     ex.gate = outcome.gate.clone();
                 }
@@ -1702,6 +1745,8 @@ impl MesEngine {
 
                 self.ncr_seq = next_seq;
                 self.gates.insert(key.clone(), outcome.gate.clone());
+                self.gate_owners
+                    .insert(key.clone(), (order.company.clone(), order.plant.clone()));
                 if let Some(prev) = pre_lock_status {
                     self.pre_lock_statuses.insert(key.clone(), prev);
                 }
@@ -1792,6 +1837,8 @@ impl MesEngine {
             order.git_commit.clone(),
         );
         let appended = self.append_mes_expected(store, &plant_stream, &[ev])?;
+        self.gate_owners
+            .insert(key.clone(), (order.company.clone(), order.plant.clone()));
         self.apply_mrb_gate_decision(key, new_gate.clone());
 
         Ok(MrbUnlockOutcome {
@@ -1870,6 +1917,8 @@ impl MesEngine {
             .values()
             .filter(|ex| {
                 ex.work_order_id == input.work_order_id
+                    && ex.company == order.company
+                    && ex.plant == order.plant
                     && (ex.parent_serial.as_ref() == Some(&input.parent_serial)
                         || ex.parent_serial.is_none())
             })
@@ -1919,6 +1968,17 @@ impl MesEngine {
         let mut resolved_ncr_ids = Vec::new();
         for (k, gate) in &self.gates {
             if k.work_order_id != input.work_order_id {
+                continue;
+            }
+            let gate_matches_tenant = self
+                .gate_owners
+                .get(k)
+                .is_some_and(|(c, p)| c == &order.company && p == &order.plant)
+                || self
+                    .executions
+                    .get(k)
+                    .is_some_and(|ex| ex.company == order.company && ex.plant == order.plant);
+            if !gate_matches_tenant {
                 continue;
             }
             if k.parent_serial.as_ref() != Some(&input.parent_serial) && k.parent_serial.is_some() {
@@ -2001,6 +2061,7 @@ impl MesEngine {
         self.dispatch_queue.clear();
         self.executions.clear();
         self.gates.clear();
+        self.gate_owners.clear();
         self.pre_lock_statuses.clear();
         self.quarantine_intents.clear();
         self.genealogy.clear();
@@ -2023,12 +2084,7 @@ impl MesEngine {
                     let p: StationRegisteredPayload = serde_json::from_value(ev.payload.clone())?;
                     if p.station.company != ev.company
                         || ev.plant.as_ref() != Some(&p.station.plant)
-                    {
-                        continue;
-                    }
-                    if let Some(existing) = self.stations.get(&p.station.station_id)
-                        && (existing.company != ev.company
-                            || ev.plant.as_ref() != Some(&existing.plant))
+                        || self.stations.contains_key(&p.station.station_id)
                     {
                         continue;
                     }
@@ -2045,7 +2101,12 @@ impl MesEngine {
                 }
                 "mes.station_logged_out" => {
                     let p: StationLogoutPayload = serde_json::from_value(ev.payload.clone())?;
-                    if let Some(st) = self.stations.get_mut(&p.station_id)
+                    let has_running = self.executions.values().any(|ex| {
+                        ex.station_id == p.station_id
+                            && ex.status == OperationExecutionStatus::Running
+                    });
+                    if !has_running
+                        && let Some(st) = self.stations.get_mut(&p.station_id)
                         && st.company == ev.company
                         && ev.plant.as_ref() == Some(&st.plant)
                     {
@@ -2060,9 +2121,14 @@ impl MesEngine {
                     if p.order.company != ev.company || ev.plant.as_ref() != Some(&p.order.plant) {
                         continue;
                     }
-                    if let Some(existing) = self.work_orders.get(&p.order.id)
-                        && (existing.company != ev.company
-                            || ev.plant.as_ref() != Some(&existing.plant))
+                    if self
+                        .ensure_work_order_tenant_ownership(
+                            &p.order.id,
+                            &p.order.company,
+                            &p.order.plant,
+                            "replay work order registration",
+                        )
+                        .is_err()
                     {
                         continue;
                     }
@@ -2073,16 +2139,24 @@ impl MesEngine {
                 }
                 "mes.work_dispatched" => {
                     let p: WorkDispatchedPayload = serde_json::from_value(ev.payload.clone())?;
+                    let Some(plant) = ev.plant.as_ref() else {
+                        continue;
+                    };
                     let station_ok = self.stations.get(&p.station_id).is_some_and(|st| {
-                        st.company == ev.company && ev.plant.as_ref() == Some(&st.plant)
+                        st.company == ev.company
+                            && st.plant == *plant
+                            && st.work_center_id == p.item.work_center_id
                     });
-                    let order_ok = self
-                        .work_orders
-                        .get(&p.item.work_order_id)
-                        .is_none_or(|wo| {
-                            wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
-                        });
-                    if !station_ok || !order_ok {
+                    if !station_ok
+                        || self
+                            .ensure_work_order_tenant_ownership(
+                                &p.item.work_order_id,
+                                &ev.company,
+                                plant,
+                                "replay work dispatch",
+                            )
+                            .is_err()
+                    {
                         continue;
                     }
                     self.dispatch_queue.enqueue(&p.station_id, p.item)?;
@@ -2090,19 +2164,26 @@ impl MesEngine {
                 "mes.operation_started" => {
                     let p: OperationStartedPayload = serde_json::from_value(ev.payload.clone())?;
                     let key = p.execution.key();
-                    if p.execution.company != ev.company
-                        || ev.plant.as_ref() != Some(&p.execution.plant)
-                    {
+                    let Some(plant) = ev.plant.as_ref() else {
+                        continue;
+                    };
+                    if p.execution.company != ev.company || p.execution.plant != *plant {
                         continue;
                     }
-                    let order_ok = self.work_orders.get(&key.work_order_id).is_none_or(|wo| {
-                        wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
-                    });
                     let station_ok =
                         self.stations.get(&p.execution.station_id).is_some_and(|st| {
-                            st.company == ev.company && ev.plant.as_ref() == Some(&st.plant)
+                            st.company == ev.company && st.plant == *plant
                         });
-                    if !order_ok || !station_ok {
+                    if !station_ok
+                        || self
+                            .ensure_work_order_tenant_ownership(
+                                &key.work_order_id,
+                                &ev.company,
+                                plant,
+                                "replay operation start",
+                            )
+                            .is_err()
+                    {
                         continue;
                     }
                     let blocked = self
@@ -2132,70 +2213,76 @@ impl MesEngine {
                 }
                 "mes.operation_paused" => {
                     let p: OperationPausedPayload = serde_json::from_value(ev.payload.clone())?;
+                    let Some(plant) = ev.plant.as_ref() else {
+                        continue;
+                    };
                     let order_ok = self.work_orders.get(&p.key.work_order_id).is_none_or(|wo| {
-                        wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
+                        wo.company == ev.company && wo.plant == *plant
                     });
                     let station_ok = self.stations.get(&p.station_id).is_some_and(|st| {
-                        st.company == ev.company && ev.plant.as_ref() == Some(&st.plant)
+                        st.company == ev.company && st.plant == *plant
                     });
-                    if !order_ok || !station_ok {
+                    let can_pause = self.executions.get(&p.key).is_some_and(|ex| {
+                        ex.company == ev.company
+                            && ex.plant == *plant
+                            && ex.station_id == p.station_id
+                            && ex.status == OperationExecutionStatus::Running
+                    });
+                    if !order_ok || !station_ok || !can_pause {
                         continue;
                     }
-                    let is_ncr_blocked = self
-                        .executions
-                        .get(&p.key)
-                        .is_some_and(|ex| ex.status == OperationExecutionStatus::BlockedByNcr);
-                    if !is_ncr_blocked {
-                        if let Some(ex) = self.executions.get_mut(&p.key) {
-                            if let Some(active) = ex.intervals.last_mut() {
-                                active.ended_at = Some(p.paused_at);
-                                active.pause_reason = Some(p.reason.clone());
-                            }
-                            ex.pauses.push(PauseSegment {
-                                paused_at: p.paused_at,
-                                resumed_at: None,
-                                reason: p.reason,
-                            });
-                            ex.status = OperationExecutionStatus::Paused;
-                            ex.actual_labor_minutes = p.actual_labor_minutes;
-                            ex.actual_machine_minutes = p.actual_machine_minutes;
+                    if let Some(ex) = self.executions.get_mut(&p.key) {
+                        if let Some(active) = ex.intervals.last_mut() {
+                            active.ended_at = Some(p.paused_at);
+                            active.pause_reason = Some(p.reason.clone());
                         }
-                        if let Some(st) = self.stations.get_mut(&p.station_id)
-                            && st.active_work_order.as_ref() == Some(&p.key.work_order_id)
-                            && st.active_operation_seq == Some(p.key.routing_step_seq)
-                        {
-                            st.active_work_order = None;
-                            st.active_operation_seq = None;
-                        }
-                        self.dispatch_queue.set_status(
-                            &p.station_id,
-                            &p.key.work_order_id,
-                            p.key.routing_step_seq,
-                            QueueItemStatus::Paused,
-                        );
+                        ex.pauses.push(PauseSegment {
+                            paused_at: p.paused_at,
+                            resumed_at: None,
+                            reason: p.reason,
+                        });
+                        ex.status = OperationExecutionStatus::Paused;
+                        ex.actual_labor_minutes = p.actual_labor_minutes;
+                        ex.actual_machine_minutes = p.actual_machine_minutes;
                     }
+                    if let Some(st) = self.stations.get_mut(&p.station_id)
+                        && st.active_work_order.as_ref() == Some(&p.key.work_order_id)
+                        && st.active_operation_seq == Some(p.key.routing_step_seq)
+                    {
+                        st.active_work_order = None;
+                        st.active_operation_seq = None;
+                    }
+                    self.dispatch_queue.set_status(
+                        &p.station_id,
+                        &p.key.work_order_id,
+                        p.key.routing_step_seq,
+                        QueueItemStatus::Paused,
+                    );
                 }
                 "mes.operation_resumed" => {
                     let p: OperationResumedPayload = serde_json::from_value(ev.payload.clone())?;
+                    let Some(plant) = ev.plant.as_ref() else {
+                        continue;
+                    };
                     let order_ok = self.work_orders.get(&p.key.work_order_id).is_none_or(|wo| {
-                        wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
+                        wo.company == ev.company && wo.plant == *plant
                     });
                     let station_ok = self.stations.get(&p.station_id).is_some_and(|st| {
-                        st.company == ev.company && ev.plant.as_ref() == Some(&st.plant)
+                        st.company == ev.company && st.plant == *plant
                     });
-                    if !order_ok || !station_ok {
+                    let can_resume = self.executions.get(&p.key).is_some_and(|ex| {
+                        ex.company == ev.company
+                            && ex.plant == *plant
+                            && ex.station_id == p.station_id
+                            && ex.completed_at.is_none()
+                            && ex.status == OperationExecutionStatus::Paused
+                    });
+                    if !order_ok || !station_ok || !can_resume {
                         continue;
                     }
                     // Never allow a replayed `mes.operation_resumed` to bypass an active NCR lock,
                     // permanent MRB rejection, already-completed execution, or busy station.
-                    let blocked = self.executions.get(&p.key).is_some_and(|ex| {
-                        ex.completed_at.is_some()
-                            || matches!(
-                                ex.status,
-                                OperationExecutionStatus::BlockedByNcr
-                                    | OperationExecutionStatus::Completed
-                            )
-                    }) || self.executions.values().any(|ex| {
+                    let blocked = self.executions.values().any(|ex| {
                         ex.station_id == p.station_id
                             && ex.status == OperationExecutionStatus::Running
                     }) || self
@@ -2234,38 +2321,42 @@ impl MesEngine {
                 "mes.operation_completed" => {
                     let p: OperationCompletedPayload = serde_json::from_value(ev.payload.clone())?;
                     let key = p.execution.key();
-                    if p.execution.company != ev.company
-                        || ev.plant.as_ref() != Some(&p.execution.plant)
-                    {
+                    let Some(plant) = ev.plant.as_ref() else {
+                        continue;
+                    };
+                    if p.execution.company != ev.company || p.execution.plant != *plant {
                         continue;
                     }
                     let order_ok = self.work_orders.get(&key.work_order_id).is_none_or(|wo| {
-                        wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
+                        wo.company == ev.company && wo.plant == *plant
                     });
                     let station_ok =
                         self.stations.get(&p.execution.station_id).is_some_and(|st| {
-                            st.company == ev.company && ev.plant.as_ref() == Some(&st.plant)
+                            st.company == ev.company && st.plant == *plant
                         });
                     if !order_ok || !station_ok {
                         continue;
                     }
-                    // Never allow a replayed `mes.operation_completed` to overwrite an execution
-                    // currently in `BlockedByNcr`, already completed, or blocked by an active NCR / MRB rejection.
-                    let blocked = self.executions.get(&key).is_some_and(|ex| {
-                        ex.completed_at.is_some()
-                            || matches!(
+                    // Require an existing Running or Paused execution with matching tenant & station,
+                    // and never allow completion while blocked by an active NCR / MRB rejection.
+                    let can_complete = self.executions.get(&key).is_some_and(|ex| {
+                        ex.company == ev.company
+                            && ex.plant == *plant
+                            && ex.station_id == p.execution.station_id
+                            && ex.completed_at.is_none()
+                            && matches!(
                                 ex.status,
-                                OperationExecutionStatus::BlockedByNcr
-                                    | OperationExecutionStatus::Completed
+                                OperationExecutionStatus::Running
+                                    | OperationExecutionStatus::Paused
                             )
-                    }) || self
+                    }) && self
                         .ensure_not_blocked_by_ncr(
                             &key.work_order_id,
                             key.parent_serial.as_ref(),
                             Some(key.routing_step_seq),
                         )
-                        .is_err();
-                    if !blocked {
+                        .is_ok();
+                    if can_complete {
                         if let Some(st) = self.stations.get_mut(&p.execution.station_id)
                             && st.active_work_order.as_ref() == Some(&p.execution.work_order_id)
                             && st.active_operation_seq == Some(p.execution.routing_step_seq)
@@ -2291,24 +2382,47 @@ impl MesEngine {
                     if p.link.company != ev.company || ev.plant.as_ref() != Some(&p.link.plant) {
                         continue;
                     }
-                    let order_ok = self.work_orders.get(&p.link.work_order_id).is_none_or(|wo| {
+                    let order_ok = self.work_orders.get(&p.link.work_order_id).is_some_and(|wo| {
                         wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
                     });
-                    if !order_ok || self.frozen_as_built.contains_key(&p.link.parent_serial) {
+                    let ncr_ok = self
+                        .ensure_not_blocked_by_ncr(
+                            &p.link.work_order_id,
+                            Some(&p.link.parent_serial),
+                            p.link.routing_step_seq,
+                        )
+                        .is_ok();
+                    if !order_ok
+                        || !ncr_ok
+                        || self.frozen_as_built.contains_key(&p.link.parent_serial)
+                    {
                         continue;
                     }
                     self.genealogy.apply_replayed_link(p.link);
                 }
                 "mes.qa_passed" => {
                     let p: QaPassedPayload = serde_json::from_value(ev.payload.clone())?;
+                    let Some(plant) = ev.plant.as_ref() else {
+                        continue;
+                    };
                     let order_ok = self.work_orders.get(&p.key.work_order_id).is_some_and(|wo| {
-                        wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
+                        wo.company == ev.company && wo.plant == *plant
                     });
-                    if !order_ok {
+                    let station_ok = self.stations.get(&p.station_id).is_some_and(|st| {
+                        st.company == ev.company && st.plant == *plant
+                    });
+                    if !order_ok || !station_ok {
                         continue;
                     }
-                    // Never allow a replayed `mes.qa_passed` event to overwrite an active NCR lock
-                    // or a permanent MRB rejection (Scrap / ReturnToVendor).
+                    // Never allow a replayed `mes.qa_passed` event to bypass an active WO-level,
+                    // upstream-step, or same-step NCR lock or permanent MRB rejection.
+                    let ncr_ok = self
+                        .ensure_not_blocked_by_ncr(
+                            &p.key.work_order_id,
+                            p.key.parent_serial.as_ref(),
+                            Some(p.key.routing_step_seq),
+                        )
+                        .is_ok();
                     let locked_or_rejected = matches!(
                         self.gates.get(&p.key),
                         Some(
@@ -2316,26 +2430,60 @@ impl MesEngine {
                                 | OperationGate::RejectedByMrb { .. }
                         )
                     );
-                    if !locked_or_rejected {
+                    if ncr_ok && !locked_or_rejected {
                         self.gates.insert(p.key.clone(), p.gate.clone());
-                        if let Some(ex) = self.executions.get_mut(&p.key) {
+                        self.gate_owners
+                            .insert(p.key.clone(), (ev.company.clone(), plant.clone()));
+                        if let Some(ex) = self.executions.get_mut(&p.key)
+                            && ex.company == ev.company
+                            && ex.plant == *plant
+                        {
                             ex.gate = p.gate;
                         }
                     }
                 }
                 "mes.qa_failed_ncr_locked" => {
                     let p: QaFailedNcrLockedPayload = serde_json::from_value(ev.payload.clone())?;
+                    let Some(plant) = ev.plant.as_ref() else {
+                        continue;
+                    };
                     let order_ok = self.work_orders.get(&p.key.work_order_id).is_some_and(|wo| {
-                        wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
+                        wo.company == ev.company && wo.plant == *plant
                     });
                     let station_ok = self.stations.get(&p.station_id).is_some_and(|st| {
-                        st.company == ev.company && ev.plant.as_ref() == Some(&st.plant)
+                        st.company == ev.company && st.plant == *plant
                     });
                     if !order_ok || !station_ok {
                         continue;
                     }
+                    if self
+                        .ensure_not_blocked_by_ncr(
+                            &p.key.work_order_id,
+                            p.key.parent_serial.as_ref(),
+                            Some(p.key.routing_step_seq),
+                        )
+                        .is_err()
+                        || matches!(
+                            self.gates.get(&p.key),
+                            Some(
+                                OperationGate::BlockedByNcr(_)
+                                    | OperationGate::RejectedByMrb { .. }
+                            )
+                        )
+                    {
+                        continue;
+                    }
+                    if let Some(ref exec) = p.updated_execution
+                        && (exec.company != ev.company
+                            || exec.plant != *plant
+                            || exec.key() != p.key)
+                    {
+                        continue;
+                    }
                     self.ncr_seq += 1;
                     self.gates.insert(p.key.clone(), p.gate.clone());
+                    self.gate_owners
+                        .insert(p.key.clone(), (ev.company.clone(), plant.clone()));
                     let prev_status = p
                         .pre_lock_status
                         .or_else(|| self.executions.get(&p.key).map(|ex| ex.status));
@@ -2344,7 +2492,10 @@ impl MesEngine {
                     }
                     if let Some(exec) = p.updated_execution {
                         self.executions.insert(p.key.clone(), exec);
-                    } else if let Some(ex) = self.executions.get_mut(&p.key) {
+                    } else if let Some(ex) = self.executions.get_mut(&p.key)
+                        && ex.company == ev.company
+                        && ex.plant == *plant
+                    {
                         ex.status = OperationExecutionStatus::BlockedByNcr;
                         ex.gate = p.gate;
                     }
@@ -2365,12 +2516,32 @@ impl MesEngine {
                 }
                 "mes.mrb_gate_unlocked" | "mes.mrb_gate_rejected" => {
                     let p: MrbGateDecisionPayload = serde_json::from_value(ev.payload.clone())?;
+                    let Some(plant) = ev.plant.as_ref() else {
+                        continue;
+                    };
                     let order_ok = self.work_orders.get(&p.key.work_order_id).is_some_and(|wo| {
-                        wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
+                        wo.company == ev.company && wo.plant == *plant
                     });
-                    if !order_ok {
+                    let gate_matches_active_ncr = matches!(
+                        self.gates.get(&p.key),
+                        Some(OperationGate::BlockedByNcr(active)) if active == &p.ncr_id
+                    );
+                    let payload_gate_valid = match ev.event_type.as_str() {
+                        "mes.mrb_gate_unlocked" => matches!(
+                            &p.gate,
+                            OperationGate::UnlockedByMrb { ncr_id, .. } if ncr_id == &p.ncr_id
+                        ),
+                        "mes.mrb_gate_rejected" => matches!(
+                            &p.gate,
+                            OperationGate::RejectedByMrb { ncr_id, .. } if ncr_id == &p.ncr_id
+                        ),
+                        _ => false,
+                    };
+                    if !order_ok || !gate_matches_active_ncr || !payload_gate_valid {
                         continue;
                     }
+                    self.gate_owners
+                        .insert(p.key.clone(), (ev.company.clone(), plant.clone()));
                     self.apply_mrb_gate_decision(p.key, p.gate);
                 }
                 "mes.as_built_frozen" => {
@@ -2386,7 +2557,14 @@ impl MesEngine {
                         .is_some_and(|wo| {
                             wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
                         });
-                    if !order_ok {
+                    let ncr_ok = self
+                        .ensure_not_blocked_by_ncr(
+                            &p.handoff.work_order_id,
+                            Some(&p.handoff.parent_serial),
+                            None,
+                        )
+                        .is_ok();
+                    if !order_ok || !ncr_ok {
                         continue;
                     }
                     self.frozen_as_built
@@ -2732,6 +2910,443 @@ mod tests {
         assert!(
             matches!(re_export, Err(ErpError::Validation(ref msg)) if msg.contains("already frozen")),
             "expected frozen error on duplicate export, got {re_export:?}"
+        );
+    }
+
+    #[test]
+    fn rt4_p2_p1_02_unregistered_wo_cross_tenant_hijack_and_replay_guard_alignment() {
+        let store = InMemoryEventStore::new();
+        let mut engine = MesEngine::new("mes-p2-test");
+        let us_op = mes_actor("us-op", "US01", "US-01");
+        let de_op = mes_actor("de-op", "DE01", "DE-01");
+        let admin = Actor::system_admin("admin");
+
+        let st_us = StationId::new("ST-US-1");
+        let st_de = StationId::new("ST-DE-1");
+        engine
+            .register_station(
+                &store,
+                &us_op,
+                MesStation::new(
+                    st_us.clone(),
+                    "US01",
+                    "US-01",
+                    WorkCenterId::new("WC-1"),
+                    "US Bench",
+                    true,
+                ),
+            )
+            .unwrap();
+        engine
+            .register_station(
+                &store,
+                &de_op,
+                MesStation::new(
+                    st_de.clone(),
+                    "DE01",
+                    "DE-01",
+                    WorkCenterId::new("WC-1"),
+                    "DE Bench",
+                    true,
+                ),
+            )
+            .unwrap();
+
+        let t0 = Utc::now();
+        engine.station_login(&store, &us_op, &st_us, t0).unwrap();
+        engine.station_login(&store, &de_op, &st_de, t0).unwrap();
+
+        // 1. Tenant A dispatches & completes an UNREGISTERED WO (never called register_work_order).
+        let unreg_wo = WorkOrderId::new("WO-UNREG-HIJACK");
+        engine
+            .dispatch_to_station(
+                &store,
+                &us_op,
+                &st_us,
+                sample_queue_item("WO-UNREG-HIJACK", "WC-1"),
+            )
+            .unwrap();
+        engine
+            .start_operation(
+                &store,
+                &us_op,
+                StartOperationInput {
+                    station_id: st_us.clone(),
+                    work_order_id: unreg_wo.clone(),
+                    routing_step_seq: 10,
+                    parent_serial: None,
+                    started_at: t0 + Duration::minutes(1),
+                    machine_ratio: None,
+                },
+            )
+            .unwrap();
+        engine
+            .complete_operation(
+                &store,
+                &us_op,
+                CompleteOperationInput {
+                    work_order_id: unreg_wo.clone(),
+                    routing_step_seq: 10,
+                    parent_serial: None,
+                    completed_at: t0 + Duration::minutes(10),
+                    good_qty: Decimal::ONE,
+                    scrap_qty: Decimal::ZERO,
+                    actual_setup_minutes_override: None,
+                    actual_machine_minutes_override: None,
+                },
+            )
+            .unwrap();
+
+        // Tenant B MUST NOT be able to register, dispatch, or start Tenant A's unregistered WO!
+        let hijack_reg = engine.register_work_order(
+            &store,
+            &de_op,
+            sample_wo("WO-UNREG-HIJACK", "DE01", "DE-01"),
+            None,
+        );
+        assert!(
+            matches!(hijack_reg, Err(ErpError::Validation(_))),
+            "cross-tenant register_work_order on unregistered WO must fail, got {hijack_reg:?}"
+        );
+        let hijack_dispatch = engine.dispatch_to_station(
+            &store,
+            &admin,
+            &st_de,
+            sample_queue_item("WO-UNREG-HIJACK", "WC-1"),
+        );
+        assert!(
+            matches!(hijack_dispatch, Err(ErpError::Validation(_))),
+            "cross-tenant dispatch_to_station on unregistered WO must fail, got {hijack_dispatch:?}"
+        );
+        let hijack_start = engine.start_operation(
+            &store,
+            &de_op,
+            StartOperationInput {
+                station_id: st_de.clone(),
+                work_order_id: unreg_wo.clone(),
+                routing_step_seq: 20,
+                parent_serial: None,
+                started_at: t0 + Duration::minutes(11),
+                machine_ratio: None,
+            },
+        );
+        assert!(
+            matches!(hijack_start, Err(ErpError::Validation(_))),
+            "cross-tenant start_operation on unregistered WO must fail, got {hijack_start:?}"
+        );
+
+        // Even a dispatch-only (unstarted) unregistered WO in Tenant A blocks Tenant B takeover!
+        engine
+            .dispatch_to_station(
+                &store,
+                &us_op,
+                &st_us,
+                sample_queue_item("WO-DISP-ONLY", "WC-1"),
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.register_work_order(
+                &store,
+                &de_op,
+                sample_wo("WO-DISP-ONLY", "DE01", "DE-01"),
+                None,
+            ),
+            Err(ErpError::Validation(_))
+        ));
+
+        // 2. Replay guard alignment:
+        //    Register WO-RPL-1 under US01/US-01 and complete step 10.
+        let wo_rpl = WorkOrderId::new("WO-RPL-1");
+        let wo_rpl_obj = sample_wo("WO-RPL-1", "US01", "US-01");
+        engine
+            .register_work_order(&store, &us_op, wo_rpl_obj.clone(), None)
+            .unwrap();
+        engine
+            .dispatch_to_station(&store, &us_op, &st_us, sample_queue_item("WO-RPL-1", "WC-1"))
+            .unwrap();
+        engine
+            .start_operation(
+                &store,
+                &us_op,
+                StartOperationInput {
+                    station_id: st_us.clone(),
+                    work_order_id: wo_rpl.clone(),
+                    routing_step_seq: 10,
+                    parent_serial: None,
+                    started_at: t0 + Duration::minutes(12),
+                    machine_ratio: None,
+                },
+            )
+            .unwrap();
+        let completed_out = engine
+            .complete_operation(
+                &store,
+                &us_op,
+                CompleteOperationInput {
+                    work_order_id: wo_rpl.clone(),
+                    routing_step_seq: 10,
+                    parent_serial: None,
+                    completed_at: t0 + Duration::minutes(20),
+                    good_qty: Decimal::ONE,
+                    scrap_qty: Decimal::ZERO,
+                    actual_setup_minutes_override: None,
+                    actual_machine_minutes_override: None,
+                },
+            )
+            .unwrap();
+
+        let plant_stream = plant_stream_id(&CompanyCode::new("US01"), &PlantId::new("US-01"));
+        let mut poison_ts = t0 + Duration::minutes(25);
+        let mut next_poison = |event_type: &str, payload: serde_json::Value| {
+            poison_ts += Duration::seconds(1);
+            EventEnvelope::new(
+                CompanyCode::new("US01"),
+                Some(PlantId::new("US-01")),
+                "poison-writer",
+                "poison-writer",
+                "mes",
+                &plant_stream,
+                event_type,
+                payload,
+            )
+            .with_occurred_at(poison_ts)
+        };
+
+        // 2a. Duplicate mes.station_registered must NOT overwrite existing ST-US-1!
+        let dup_station_ev = next_poison(
+            "mes.station_registered",
+            serde_json::to_value(StationRegisteredPayload {
+                station: MesStation::new(
+                    st_us.clone(),
+                    "US01",
+                    "US-01",
+                    WorkCenterId::new("WC-1"),
+                    "HIJACKED STATION NAME",
+                    false,
+                ),
+            })
+            .unwrap(),
+        );
+
+        // 2b. mes.operation_paused on Completed step 10 must NOT revert Completed -> Paused!
+        let key10 = ExecutionKey::new(wo_rpl.clone(), None, 10);
+        let revert_pause_ev = next_poison(
+            "mes.operation_paused",
+            serde_json::to_value(OperationPausedPayload {
+                key: key10.clone(),
+                station_id: st_us.clone(),
+                paused_at: t0 + Duration::minutes(26),
+                reason: "poison revert".into(),
+                actual_labor_minutes: Decimal::ONE,
+                actual_machine_minutes: Decimal::ONE,
+            })
+            .unwrap(),
+        );
+
+        // 2c. mes.operation_completed for a non-existent step 99 must be ignored!
+        let mut phantom_exec = completed_out.execution.clone();
+        phantom_exec.routing_step_seq = 99;
+        let phantom_complete_ev = next_poison(
+            "mes.operation_completed",
+            serde_json::to_value(OperationCompletedPayload {
+                execution: phantom_exec,
+            })
+            .unwrap(),
+        );
+
+        // 2d. Lock step 20 with BlockedByNcr(NCR-1), permanently reject via RejectedByMrb,
+        //     then attempt to unlock RejectedByMrb via mes.mrb_gate_unlocked, downgrade via
+        //     mes.qa_failed_ncr_locked, pass downstream step 30 via mes.qa_passed, and bind
+        //     genealogy via mes.genealogy_bound!
+        let key20 = ExecutionKey::new(wo_rpl.clone(), None, 20);
+        let ncr1 = NcrId::new("NCR-SCRAP-1");
+        let dummy_intent = QuarantineMovementIntent {
+            sap_movement_code: "322".into(),
+            movement_type: bomcad_ledger::MovementType::MoveToQuarantine,
+            company: CompanyCode::new("US01"),
+            plant: PlantId::new("US-01"),
+            storage_location: StorageLocation::new("RAW1"),
+            part_id: PartId::new("ASM-1"),
+            revision: Revision::new("A"),
+            qty: Qty::new(Decimal::ONE, Unit::Ea),
+            lot_id: None,
+            serial_no: None,
+            work_order_id: wo_rpl.clone(),
+            routing_step_seq: 20,
+            ncr_id: ncr1.clone(),
+            reason: "out of tolerance".into(),
+            posting_date: NaiveDate::from_ymd_opt(2026, 4, 2).unwrap(),
+            movement_request: bomcad_ledger::MovementRequest::move_to_quarantine(
+                CompanyCode::new("US01"),
+                PlantId::new("US-01"),
+                StorageLocation::new("RAW1"),
+                PartId::new("ASM-1"),
+                Qty::new(Decimal::ONE, Unit::Ea),
+                NaiveDate::from_ymd_opt(2026, 4, 2).unwrap(),
+                "NCR-SCRAP-1",
+            ),
+        };
+        let qa_fail_ev = next_poison(
+            "mes.qa_failed_ncr_locked",
+            serde_json::to_value(QaFailedNcrLockedPayload {
+                key: key20.clone(),
+                station_id: st_us.clone(),
+                inspection_record_id: "INSP-FAIL-1".into(),
+                ncr_id: ncr1.clone(),
+                gate: OperationGate::BlockedByNcr(ncr1.clone()),
+                quarantine_intent: dummy_intent.clone(),
+                measured_at: t0 + Duration::minutes(27),
+                updated_execution: None,
+                pre_lock_status: None,
+            })
+            .unwrap(),
+        );
+        let mrb_reject_ev = next_poison(
+            "mes.mrb_gate_rejected",
+            serde_json::to_value(MrbGateDecisionPayload {
+                key: key20.clone(),
+                ncr_id: ncr1.clone(),
+                disposition: Disposition::Scrap,
+                gate: OperationGate::RejectedByMrb {
+                    ncr_id: ncr1.clone(),
+                    disposition: Disposition::Scrap,
+                },
+                unlocked_at: t0 + Duration::minutes(28),
+            })
+            .unwrap(),
+        );
+        let poison_unlock_ev = next_poison(
+            "mes.mrb_gate_unlocked",
+            serde_json::to_value(MrbGateDecisionPayload {
+                key: key20.clone(),
+                ncr_id: ncr1.clone(),
+                disposition: Disposition::UseAsIs,
+                gate: OperationGate::UnlockedByMrb {
+                    ncr_id: ncr1.clone(),
+                    disposition: Disposition::UseAsIs,
+                    decided_by: "attacker".into(),
+                    rework_routing_id: None,
+                },
+                unlocked_at: t0 + Duration::minutes(29),
+            })
+            .unwrap(),
+        );
+        let ncr2 = NcrId::new("NCR-DOWNGRADE-2");
+        let poison_downgrade_ev = next_poison(
+            "mes.qa_failed_ncr_locked",
+            serde_json::to_value(QaFailedNcrLockedPayload {
+                key: key20.clone(),
+                station_id: st_us.clone(),
+                inspection_record_id: "INSP-FAIL-2".into(),
+                ncr_id: ncr2.clone(),
+                gate: OperationGate::BlockedByNcr(ncr2.clone()),
+                quarantine_intent: dummy_intent,
+                measured_at: t0 + Duration::minutes(30),
+                updated_execution: None,
+                pre_lock_status: None,
+            })
+            .unwrap(),
+        );
+        let key30 = ExecutionKey::new(wo_rpl.clone(), Some(SerialNo::new("SN-RPL-1")), 30);
+        let poison_qa_pass_ev = next_poison(
+            "mes.qa_passed",
+            serde_json::to_value(QaPassedPayload {
+                key: key30.clone(),
+                station_id: st_us.clone(),
+                inspection_record_id: "INSP-BYPASS-30".into(),
+                gate: OperationGate::Unlocked {
+                    inspection_record_id: "INSP-BYPASS-30".into(),
+                    unlocked_next_step_seq: None,
+                },
+                measured_at: t0 + Duration::minutes(31),
+            })
+            .unwrap(),
+        );
+        let poison_genealogy_ev = next_poison(
+            "mes.genealogy_bound",
+            serde_json::to_value(GenealogyBoundPayload {
+                link: GenealogyLink {
+                    work_order_id: wo_rpl.clone(),
+                    company: CompanyCode::new("US01"),
+                    plant: PlantId::new("US-01"),
+                    parent_serial: SerialNo::new("SN-RPL-1"),
+                    component_part: PartId::new("COMP-A"),
+                    component_revision: Revision::new("A"),
+                    component_description: "Comp A".into(),
+                    child_lot_or_serial: ChildLotOrSerial::serial("SN-POISON-CHILD"),
+                    qty: Qty::new(Decimal::ONE, Unit::Ea),
+                    solid_name: "comp_a".into(),
+                    station_id: Some(st_us.clone()),
+                    routing_step_seq: Some(30),
+                    firmware_version: None,
+                    calibration_cert: None,
+                    is_wear_part: false,
+                    recommended_service_hours: None,
+                    bound_by: "attacker".into(),
+                    bound_at: t0 + Duration::minutes(32),
+                },
+            })
+            .unwrap(),
+        );
+
+        store
+            .append(&[
+                dup_station_ev,
+                revert_pause_ev,
+                phantom_complete_ev,
+                qa_fail_ev,
+                mrb_reject_ev,
+                poison_unlock_ev,
+                poison_downgrade_ev,
+                poison_qa_pass_ev,
+                poison_genealogy_ev,
+            ])
+            .unwrap();
+
+        let mut replayed = MesEngine::new("mes-replay-guard");
+        replayed.replay_from_store(&store, None).unwrap();
+
+        // Duplicate station_registered was rejected.
+        let st = replayed.station(&st_us).unwrap();
+        assert_eq!(st.display_name, "US Bench");
+        assert_eq!(st.active_operator.as_deref(), Some("us-op"));
+
+        // Completed -> Paused revert was rejected.
+        let ex10 = replayed.execution(&key10).unwrap();
+        assert_eq!(
+            ex10.status,
+            OperationExecutionStatus::Completed,
+            "replay must NEVER revert Completed execution back to Paused"
+        );
+
+        // Phantom operation_completed without prior execution was rejected.
+        assert!(
+            replayed
+                .execution(&ExecutionKey::new(wo_rpl.clone(), None, 99))
+                .is_none(),
+            "replay must reject mes.operation_completed for non-existent execution"
+        );
+
+        // RejectedByMrb was NEVER unlocked or downgraded back to BlockedByNcr!
+        assert_eq!(
+            replayed.operation_gate(&key20),
+            Some(&OperationGate::RejectedByMrb {
+                ncr_id: ncr1,
+                disposition: Disposition::Scrap,
+            }),
+            "replay must NEVER unlock or downgrade RejectedByMrb"
+        );
+
+        // Downstream step 30 qa_passed & genealogy_bound blocked by upstream WO-level RejectedByMrb!
+        assert!(
+            replayed.operation_gate(&key30).is_none(),
+            "replay must reject mes.qa_passed when upstream WO-level NCR/MRB blocks it"
+        );
+        assert!(
+            replayed
+                .genealogy_links_for_parent(&SerialNo::new("SN-RPL-1"))
+                .is_empty(),
+            "replay must reject mes.genealogy_bound when blocked by NCR/MRB"
         );
     }
 }

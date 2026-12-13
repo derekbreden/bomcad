@@ -2893,3 +2893,1109 @@ async fn journal_all_entity_pagination_separates_currencies_and_page_vs_filtered
     assert_eq!(page["EUR"]["total_debit"], "222.00");
     assert!(!page.contains_key("USD"), "page_totals_by_currency must reflect only visible page entries: {page:?}");
 }
+
+#[tokio::test]
+async fn rt1_p0_01_post_events_manual_journal_enforces_control_accounts_source_id_scale_and_posted_by() {
+    let tmp = tempfile::tempdir().unwrap();
+    build_rt_workspace(tmp.path(), true, false);
+    let state = AppState::open(ServerConfig::new(tmp.path())).unwrap();
+    let addr = spawn_server(state).await;
+
+    let acct_hdrs = [
+        ("X-Bomcad-Actor", "real-controller"),
+        ("X-Bomcad-Role", "accountant"),
+    ];
+
+    // 1. Reject every inventory control account (1300..1390) with HTTP 422
+    for ctrl in [
+        accounts::INVENTORY_RAW,
+        accounts::INVENTORY_WIP,
+        accounts::INVENTORY_FG,
+        accounts::INVENTORY_Q_STOCK,
+        accounts::INVENTORY_QUARANTINE,
+        accounts::INTERCOMPANY_IN_TRANSIT,
+    ] {
+        let je = JournalEntry {
+            id: format!("JE-EV-CTRL-{ctrl}"),
+            company: CompanyCode::from("US01"),
+            posting_date: d(2027, 1, 5),
+            document_date: d(2027, 1, 5),
+            period: FiscalPeriod::new(2027, 1).unwrap(),
+            reference: "CTRL-BYPASS".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            posted_by: "real-controller".into(),
+            lines: vec![
+                JournalLine::debit(ctrl, dec("50.00"), Currency::USD, "Dr ctrl"),
+                JournalLine::credit(accounts::CASH, dec("50.00"), Currency::USD, "Cr cash"),
+            ],
+        };
+        let (st, body) = http_json(
+            addr,
+            "POST",
+            "/api/events",
+            &acct_hdrs,
+            Some(&json!({
+                "company": "US01",
+                "aggregate_type": "journal",
+                "aggregate_id": je.id,
+                "event_type": "journal.posted",
+                "payload": je,
+            })),
+        )
+        .await;
+        assert_eq!(st, 422, "POST /api/events must reject control account {ctrl} with 422: {body}");
+    }
+
+    // 2. Reject caller-supplied source_event_id with HTTP 422
+    let src_je = JournalEntry {
+        id: "JE-EV-SRC-01".into(),
+        company: CompanyCode::from("US01"),
+        posting_date: d(2027, 1, 5),
+        document_date: d(2027, 1, 5),
+        period: FiscalPeriod::new(2027, 1).unwrap(),
+        reference: "SRC-BYPASS".into(),
+        source_event_id: Some(EventId::now()),
+        reverses_entry_id: None,
+        posted_by: "real-controller".into(),
+        lines: vec![
+            JournalLine::debit(accounts::PAYROLL_EXPENSE, dec("50.00"), Currency::USD, "Dr"),
+            JournalLine::credit(accounts::CASH, dec("50.00"), Currency::USD, "Cr"),
+        ],
+    };
+    let (st_src, body_src) = http_json(
+        addr,
+        "POST",
+        "/api/events",
+        &acct_hdrs,
+        Some(&json!({
+            "company": "US01",
+            "aggregate_type": "journal",
+            "aggregate_id": src_je.id,
+            "event_type": "journal.posted",
+            "payload": src_je,
+        })),
+    )
+    .await;
+    assert_eq!(st_src, 422, "POST /api/events must reject source_event_id with 422: {body_src}");
+
+    // 3. Reject currency minor-unit scale violations (10.005 USD and 100.5 JPY) with HTTP 422
+    let frac_usd = JournalEntry {
+        id: "JE-EV-SCALE-USD".into(),
+        company: CompanyCode::from("US01"),
+        posting_date: d(2027, 1, 5),
+        document_date: d(2027, 1, 5),
+        period: FiscalPeriod::new(2027, 1).unwrap(),
+        reference: "SCALE-USD".into(),
+        source_event_id: None,
+        reverses_entry_id: None,
+        posted_by: "real-controller".into(),
+        lines: vec![
+            JournalLine::debit(accounts::PAYROLL_EXPENSE, dec("10.005"), Currency::USD, "Dr"),
+            JournalLine::credit(accounts::CASH, dec("10.005"), Currency::USD, "Cr"),
+        ],
+    };
+    let (st_usd, body_usd) = http_json(
+        addr,
+        "POST",
+        "/api/events",
+        &acct_hdrs,
+        Some(&json!({
+            "company": "US01",
+            "aggregate_type": "journal",
+            "aggregate_id": frac_usd.id,
+            "event_type": "journal.posted",
+            "payload": frac_usd,
+        })),
+    )
+    .await;
+    assert_eq!(st_usd, 422, "POST /api/events must reject >2dp USD with 422: {body_usd}");
+
+    let frac_jpy = JournalEntry {
+        id: "JE-EV-SCALE-JPY".into(),
+        company: CompanyCode::from("JP01"),
+        posting_date: d(2027, 1, 5),
+        document_date: d(2027, 1, 5),
+        period: FiscalPeriod::new(2027, 1).unwrap(),
+        reference: "SCALE-JPY".into(),
+        source_event_id: None,
+        reverses_entry_id: None,
+        posted_by: "real-controller".into(),
+        lines: vec![
+            JournalLine::debit(accounts::PAYROLL_EXPENSE, dec("100.5"), Currency::JPY, "Dr"),
+            JournalLine::credit(accounts::CASH, dec("100.5"), Currency::JPY, "Cr"),
+        ],
+    };
+    let (st_jpy, body_jpy) = http_json(
+        addr,
+        "POST",
+        "/api/events",
+        &acct_hdrs,
+        Some(&json!({
+            "company": "JP01",
+            "aggregate_type": "journal",
+            "aggregate_id": frac_jpy.id,
+            "event_type": "journal.posted",
+            "payload": frac_jpy,
+        })),
+    )
+    .await;
+    assert_eq!(st_jpy, 422, "POST /api/events must reject fractional JPY with 422: {body_jpy}");
+
+    // 4. Valid manual journal overwrites spoofed posted_by with authenticated actor.id
+    let valid_je = JournalEntry {
+        id: "JE-EV-VALID-01".into(),
+        company: CompanyCode::from("US01"),
+        posting_date: d(2027, 1, 5),
+        document_date: d(2027, 1, 5),
+        period: FiscalPeriod::new(2027, 1).unwrap(),
+        reference: "VALID-ACCRUAL".into(),
+        source_event_id: None,
+        reverses_entry_id: None,
+        posted_by: "spoofed-cfo".into(),
+        lines: vec![
+            JournalLine::debit(accounts::PAYROLL_EXPENSE, dec("75.00"), Currency::USD, "Dr"),
+            JournalLine::credit(accounts::CASH, dec("75.00"), Currency::USD, "Cr"),
+        ],
+    };
+    let (st_ok, body_ok) = http_json(
+        addr,
+        "POST",
+        "/api/events",
+        &acct_hdrs,
+        Some(&json!({
+            "company": "US01",
+            "aggregate_type": "journal",
+            "aggregate_id": valid_je.id,
+            "event_type": "journal.posted",
+            "payload": valid_je,
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, 200, "valid manual journal via /api/events failed: {body_ok}");
+    assert_eq!(body_ok["data"]["payload"]["posted_by"], "real-controller");
+}
+
+#[tokio::test]
+async fn rt1_p0_02_scheduled_receipt_uom_conversion_blocks_over_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    build_rt_workspace(tmp.path(), false, false);
+
+    // Add a millimeter-stocked part + scheduled receipt for 100 mm in US-01.
+    let state_path = tmp.path().join("state/erp_state.json");
+    let mut snap: ErpStateSnapshot =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let us_pol_val = snap.valuation_policies.get_mut("US01").unwrap();
+    let mut us_pol: LedgerPolicy = serde_json::from_value(us_pol_val.clone()).unwrap();
+    us_pol.register_company_part(
+        "US01",
+        PartValuationConfig::new(
+            "VT-WIRE-MM",
+            Unit::Mm,
+            ValuationMethod::Fifo,
+            InventoryClass::Raw,
+            Currency::USD,
+        ),
+    );
+    *us_pol_val = serde_json::to_value(&us_pol).unwrap();
+    if let Some(ref mut mrp) = snap.mrp_input {
+        mrp.scheduled_receipts.push(ScheduledReceipt {
+            id: "SR-UOM-MM-01".into(),
+            part_id: PartId::from("VT-WIRE-MM"),
+            plant: PlantId::from("US-01"),
+            source: SupplySource::PurchaseOrder,
+            due_date: d(2027, 1, 20),
+            qty: dec("100"),
+        });
+    }
+    fs::write(&state_path, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
+
+    let state = AppState::open(ServerConfig::new(tmp.path())).unwrap();
+    let addr = spawn_server(state).await;
+    let wh = [("X-Bomcad-Actor", "wh"), ("X-Bomcad-Role", "warehouse")];
+
+    // 1 m = 1000 mm > 100 mm remaining -> MUST be rejected with 422!
+    let (st_over, body_over) = http_json(
+        addr,
+        "POST",
+        "/api/procure/receive",
+        &wh,
+        Some(&json!({
+            "po_id": "SR-UOM-MM-01",
+            "part_id": "VT-WIRE-MM",
+            "qty": "1",
+            "unit": "m",
+            "unit_cost": "10.00",
+            "sloc": "RAW1",
+            "posting_date": "2027-01-05"
+        })),
+    )
+    .await;
+    assert_eq!(st_over, 422, "1 m (=1000 mm) must fail over-receipt against 100 mm SR: {body_over}");
+
+    // 0.05 m = 50 mm <= 100 mm remaining -> succeeds!
+    let (st_ok, body_ok) = http_json(
+        addr,
+        "POST",
+        "/api/procure/receive",
+        &wh,
+        Some(&json!({
+            "po_id": "SR-UOM-MM-01",
+            "part_id": "VT-WIRE-MM",
+            "qty": "0.05",
+            "unit": "m",
+            "unit_cost": "100.00",
+            "sloc": "RAW1",
+            "posting_date": "2027-01-05",
+            "gr_id": "GR-SR-UOM-1"
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, 200, "0.05 m (=50 mm) receipt failed: {body_ok}");
+    assert_eq!(body_ok["data"]["movement"]["qty"], "50");
+
+    // Second receipt of 0.06 m = 60 mm > 50 mm remaining -> MUST be rejected with 422!
+    let (st_over2, body_over2) = http_json(
+        addr,
+        "POST",
+        "/api/procure/receive",
+        &wh,
+        Some(&json!({
+            "po_id": "SR-UOM-MM-01",
+            "part_id": "VT-WIRE-MM",
+            "qty": "0.06",
+            "unit": "m",
+            "unit_cost": "100.00",
+            "sloc": "RAW1",
+            "posting_date": "2027-01-05",
+            "gr_id": "GR-SR-UOM-2"
+        })),
+    )
+    .await;
+    assert_eq!(st_over2, 422, "0.06 m (=60 mm) must fail against 50 mm remaining: {body_over2}");
+}
+
+#[tokio::test]
+async fn rt1_p0_03_and_p1_01_migo101_split_state_recovery_standard_cost_fg_multiline_and_tier1_bucket() {
+    use bomcad_erp_core::JsonlSqliteStore;
+    use bomcad_server::phase3_routes::deterministic_receipt_event_id;
+
+    let tmp = tempfile::tempdir().unwrap();
+    build_rt_workspace(tmp.path(), false, false);
+    let db_path = tmp.path().join("server.sqlite");
+    let admin = Actor::system_admin("admin");
+    let wh_hdrs = [("X-Bomcad-Actor", "wh"), ("X-Bomcad-Role", "warehouse")];
+
+    // -------------------------------------------------------------------------
+    // Case A: Split-state recovery when BOTH journal.posted AND po.received are missing
+    // on a DE01 FinishedGoods (1320) + StandardCost (100 EUR) part with PO actual = 125 EUR (+25 PPV -> 5100)!
+    // -------------------------------------------------------------------------
+    {
+        let disk = SqliteWalServerStore::open(&db_path).unwrap();
+        let mut po_fg = PurchaseOrder::draft(
+            "PO-DE-FG-STD-01",
+            CompanyCode::from("DE01"),
+            PlantId::from("DE-01"),
+            VendorId::from("VEND-DE"),
+            Currency::EUR,
+            Currency::EUR,
+            Decimal::ONE,
+            None,
+            vec![PoLine {
+                line_no: 1,
+                part_id: PartId::from("VT-DUAL-STD"),
+                description: "DE FG Std Cost Part".into(),
+                ordered_qty: dec("4"),
+                received_qty: Decimal::ZERO,
+                invoiced_qty: Decimal::ZERO,
+                unit: Unit::Ea,
+                unit_price: dec("125.00"),
+                weight_kg_per_unit: None,
+                wbs_id: None,
+                expected_delivery: Some(d(2027, 1, 20)),
+            }],
+            &admin,
+            &disk,
+            "rt-seed",
+        )
+        .unwrap();
+        po_fg.approve(&admin, &disk, "rt-seed").unwrap();
+
+        let stock_id =
+            deterministic_receipt_event_id(&CompanyCode::from("DE01"), "PO-DE-FG-STD-01", "GR-STD-SPLIT-1", "stock");
+        let je_id =
+            deterministic_receipt_event_id(&CompanyCode::from("DE01"), "PO-DE-FG-STD-01", "GR-STD-SPLIT-1", "journal");
+        let mut pol = LedgerPolicy::new(Currency::EUR).with_company_currency("DE01", Currency::EUR);
+        pol.register_company_part(
+            "DE01",
+            PartValuationConfig::new(
+                "VT-DUAL-STD",
+                Unit::Ea,
+                ValuationMethod::StandardCost {
+                    standard_unit_cost: dec("100.00"),
+                },
+                InventoryClass::FinishedGoods,
+                Currency::EUR,
+            ),
+        );
+        let mut mov = MovementRequest::goods_receipt_po(
+            "DE01",
+            "DE-01",
+            "FG1",
+            "VT-DUAL-STD",
+            Qty::new(dec("4"), Unit::Ea),
+            dec("125.00"),
+            d(2027, 1, 5),
+            "PO-DE-FG-STD-01",
+        );
+        mov.reason = Some("po_line:1".into());
+        let prep = LedgerService::prepare_movement_with_ids(
+            &disk,
+            &admin,
+            &pol,
+            mov,
+            Some(stock_id),
+            Some(je_id),
+        )
+        .unwrap();
+        // Inject ONLY stock.received (omit BOTH journal.posted and po.received!)
+        let stock_only = prep
+            .events
+            .into_iter()
+            .find(|e| e.aggregate_type == "stock")
+            .unwrap();
+        disk.append(&[stock_only]).unwrap();
+    }
+
+    let state = AppState::open(ServerConfig::new(tmp.path())).unwrap();
+    let addr = spawn_server(state).await;
+
+    let (st_rec_a, body_rec_a) = http_json(
+        addr,
+        "POST",
+        "/api/procure/receive",
+        &wh_hdrs,
+        Some(&json!({
+            "po_id": "PO-DE-FG-STD-01",
+            "company": "DE01",
+            "part_id": "VT-DUAL-STD",
+            "qty": "4",
+            "sloc": "FG1",
+            "posting_date": "2027-01-05",
+            "gr_id": "GR-STD-SPLIT-1"
+        })),
+    )
+    .await;
+    assert_eq!(st_rec_a, 200, "split-state FG+StdCost recovery must succeed: {body_rec_a}");
+    assert_eq!(body_rec_a["data"]["recovered_interrupted_receipt"], true);
+    assert_eq!(body_rec_a["data"]["is_reconciled"], true);
+    assert!(body_rec_a["data"]["journal_id"].is_string());
+    let je_lines = body_rec_a["data"]["journal_entry"]["lines"].as_array().unwrap();
+    assert!(
+        je_lines.iter().any(|l| l["account"] == "1320" && l["debit"] == "400.00"),
+        "recovered journal must debit 1320 FG (400.00), NOT 1300: {je_lines:?}"
+    );
+    assert!(
+        je_lines.iter().any(|l| l["account"] == "5100" && l["debit"] == "100.00"),
+        "recovered journal must debit 5100 PPV (100.00): {je_lines:?}"
+    );
+    assert!(
+        je_lines.iter().any(|l| l["account"] == "2110" && l["credit"] == "500.00"),
+        "recovered journal must credit 2110 GR/IR (500.00): {je_lines:?}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Case B: Split-state where stock.received + po.received exist, ONLY journal.posted missing!
+    // -------------------------------------------------------------------------
+    {
+        let disk = SqliteWalServerStore::open(&db_path).unwrap();
+        let mut po_miss_je = PurchaseOrder::draft(
+            "PO-US-MISS-JE-01",
+            CompanyCode::from("US01"),
+            PlantId::from("US-01"),
+            VendorId::from("VEND-1"),
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            None,
+            vec![PoLine {
+                line_no: 1,
+                part_id: PartId::from("VT-MOTOR-IEC100"),
+                description: "Motor".into(),
+                ordered_qty: dec("2"),
+                received_qty: Decimal::ZERO,
+                invoiced_qty: Decimal::ZERO,
+                unit: Unit::Ea,
+                unit_price: dec("1000.00"),
+                weight_kg_per_unit: None,
+                wbs_id: None,
+                expected_delivery: Some(d(2027, 1, 20)),
+            }],
+            &admin,
+            &disk,
+            "rt-seed",
+        )
+        .unwrap();
+        po_miss_je.approve(&admin, &disk, "rt-seed").unwrap();
+
+        let stock_id =
+            deterministic_receipt_event_id(&CompanyCode::from("US01"), "PO-US-MISS-JE-01", "GR-MISS-JE-1", "stock");
+        let je_id =
+            deterministic_receipt_event_id(&CompanyCode::from("US01"), "PO-US-MISS-JE-01", "GR-MISS-JE-1", "journal");
+        let po_ev_id =
+            deterministic_receipt_event_id(&CompanyCode::from("US01"), "PO-US-MISS-JE-01", "GR-MISS-JE-1", "po");
+        let pol = LedgerPolicy::new(Currency::USD).with_company_currency("US01", Currency::USD);
+        let mut mov = MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW1",
+            "VT-MOTOR-IEC100",
+            Qty::new(dec("2"), Unit::Ea),
+            dec("1000.00"),
+            d(2027, 1, 5),
+            "PO-US-MISS-JE-01",
+        );
+        mov.reason = Some("po_line:1".into());
+        let prep = LedgerService::prepare_movement_with_ids(
+            &disk,
+            &admin,
+            &pol,
+            mov,
+            Some(stock_id),
+            Some(je_id),
+        )
+        .unwrap();
+        let stock_only = prep
+            .events
+            .into_iter()
+            .find(|e| e.aggregate_type == "stock")
+            .unwrap();
+        let po_prep = po_miss_je
+            .prepare_receive_goods(
+                bomcad_procure::GoodsReceiptRequest {
+                    gr_id: "GR-MISS-JE-1".into(),
+                    receipt_date: d(2027, 1, 5),
+                    delivery_note: None,
+                    fx_rate_to_functional: Some(Decimal::ONE),
+                    lines: vec![bomcad_procure::GoodsReceiptLineInput {
+                        po_line_no: 1,
+                        quantity_received: dec("2"),
+                        lot_id: None,
+                        storage_location: Some("RAW1".into()),
+                    }],
+                },
+                &admin,
+                &disk,
+                "rt-seed",
+                Some(format!("JE-{stock_id}")),
+                Some(po_ev_id),
+                Some(stock_id),
+                None,
+            )
+            .unwrap();
+        disk.append(&[stock_only, po_prep.event]).unwrap();
+    }
+    let (st_rec_b, body_rec_b) = http_json(
+        addr,
+        "POST",
+        "/api/procure/receive",
+        &wh_hdrs,
+        Some(&json!({
+            "po_id": "PO-US-MISS-JE-01",
+            "part_id": "VT-MOTOR-IEC100",
+            "qty": "2",
+            "sloc": "RAW1",
+            "posting_date": "2027-01-05",
+            "gr_id": "GR-MISS-JE-1"
+        })),
+    )
+    .await;
+    assert_eq!(st_rec_b, 200, "missing-journal-only recovery must succeed: {body_rec_b}");
+    assert_eq!(body_rec_b["data"]["recovered_interrupted_receipt"], true);
+    assert_eq!(body_rec_b["data"]["idempotent_replay"], false);
+    assert!(body_rec_b["data"]["journal_id"].is_string());
+    assert_eq!(body_rec_b["data"]["is_reconciled"], true);
+
+    // -------------------------------------------------------------------------
+    // Case C: Orphan journal.posted WITHOUT stock.received must fail closed with 409 Conflict!
+    // -------------------------------------------------------------------------
+    {
+        let disk = SqliteWalServerStore::open(&db_path).unwrap();
+        let je_id =
+            deterministic_receipt_event_id(&CompanyCode::from("US01"), "PO-US-OPEN-01", "GR-ORPHAN-JE", "journal");
+        let orphan_je = JournalEntry {
+            id: "JE-ORPHAN-TEST".into(),
+            company: CompanyCode::from("US01"),
+            posting_date: d(2027, 1, 5),
+            document_date: d(2027, 1, 5),
+            period: FiscalPeriod::new(2027, 1).unwrap(),
+            reference: "PO-US-OPEN-01".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            posted_by: "seed".into(),
+            lines: vec![
+                JournalLine::debit(accounts::PAYROLL_EXPENSE, dec("10.00"), Currency::USD, "Dr"),
+                JournalLine::credit(accounts::CASH, dec("10.00"), Currency::USD, "Cr"),
+            ],
+        };
+        let mut orphan_env = EventEnvelope::new(
+            "US01",
+            Some(PlantId::from("US-01")),
+            "seed",
+            "seed",
+            "journal",
+            &orphan_je.id,
+            "journal.posted",
+            serde_json::to_value(&orphan_je).unwrap(),
+        );
+        orphan_env.id = je_id;
+        disk.append(&[orphan_env]).unwrap();
+    }
+    let (st_orphan, body_orphan) = http_json(
+        addr,
+        "POST",
+        "/api/procure/receive",
+        &wh_hdrs,
+        Some(&json!({
+            "po_id": "PO-US-OPEN-01",
+            "part_id": "VT-MOTOR-IEC100",
+            "qty": "1",
+            "sloc": "RAW1",
+            "posting_date": "2027-01-05",
+            "gr_id": "GR-ORPHAN-JE"
+        })),
+    )
+    .await;
+    assert_eq!(st_orphan, 409, "orphan journal without stock must fail closed 409: {body_orphan}");
+
+    // -------------------------------------------------------------------------
+    // Case D: Multi-line same-part PO idempotency (line 1 vs line 2)
+    // -------------------------------------------------------------------------
+    {
+        let disk = SqliteWalServerStore::open(&db_path).unwrap();
+        let mut po_ml = PurchaseOrder::draft(
+            "PO-US-MULTILINE-01",
+            CompanyCode::from("US01"),
+            PlantId::from("US-01"),
+            VendorId::from("VEND-1"),
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            None,
+            vec![
+                PoLine {
+                    line_no: 1,
+                    part_id: PartId::from("VT-MOTOR-IEC100"),
+                    description: "Motor Line 1".into(),
+                    ordered_qty: dec("3"),
+                    received_qty: Decimal::ZERO,
+                    invoiced_qty: Decimal::ZERO,
+                    unit: Unit::Ea,
+                    unit_price: dec("900.00"),
+                    weight_kg_per_unit: None,
+                    wbs_id: None,
+                    expected_delivery: Some(d(2027, 1, 20)),
+                },
+                PoLine {
+                    line_no: 2,
+                    part_id: PartId::from("VT-MOTOR-IEC100"),
+                    description: "Motor Line 2".into(),
+                    ordered_qty: dec("5"),
+                    received_qty: Decimal::ZERO,
+                    invoiced_qty: Decimal::ZERO,
+                    unit: Unit::Ea,
+                    unit_price: dec("1100.00"),
+                    weight_kg_per_unit: None,
+                    wbs_id: None,
+                    expected_delivery: Some(d(2027, 1, 25)),
+                },
+            ],
+            &admin,
+            &disk,
+            "rt-seed",
+        )
+        .unwrap();
+        po_ml.approve(&admin, &disk, "rt-seed").unwrap();
+    }
+    // Receive full Line 1 (qty 3 @ 900)
+    let (st_ml1, body_ml1) = http_json(
+        addr,
+        "POST",
+        "/api/procure/receive",
+        &wh_hdrs,
+        Some(&json!({
+            "po_id": "PO-US-MULTILINE-01",
+            "part_id": "VT-MOTOR-IEC100",
+            "qty": "3",
+            "sloc": "RAW1",
+            "posting_date": "2027-01-05",
+            "gr_id": "GR-ML-LINE1"
+        })),
+    )
+    .await;
+    assert_eq!(st_ml1, 200, "multi-line receipt line 1 failed: {body_ml1}");
+
+    // Retry same gr_id WITHOUT po_line_no -> must resolve Line 1 idempotently (NOT Line 2!)
+    let (st_ml_replay, body_ml_replay) = http_json(
+        addr,
+        "POST",
+        "/api/procure/receive",
+        &wh_hdrs,
+        Some(&json!({
+            "po_id": "PO-US-MULTILINE-01",
+            "part_id": "VT-MOTOR-IEC100",
+            "qty": "3",
+            "sloc": "RAW1",
+            "posting_date": "2027-01-05",
+            "gr_id": "GR-ML-LINE1"
+        })),
+    )
+    .await;
+    assert_eq!(st_ml_replay, 200, "retry of line 1 without po_line_no must replay idempotently: {body_ml_replay}");
+    assert_eq!(body_ml_replay["data"]["idempotent_replay"], true);
+
+    // Retry same gr_id WITH conflicting explicit po_line_no: 2 -> 409 Conflict!
+    let (st_ml_conflict, _) = http_json(
+        addr,
+        "POST",
+        "/api/procure/receive",
+        &wh_hdrs,
+        Some(&json!({
+            "po_id": "PO-US-MULTILINE-01",
+            "part_id": "VT-MOTOR-IEC100",
+            "po_line_no": 2,
+            "qty": "3",
+            "sloc": "RAW1",
+            "posting_date": "2027-01-05",
+            "gr_id": "GR-ML-LINE1"
+        })),
+    )
+    .await;
+    assert_eq!(st_ml_conflict, 409, "reusing GR-ML-LINE1 with po_line_no=2 must return 409 Conflict");
+
+    // -------------------------------------------------------------------------
+    // Case E: Tier 1 JsonlSqliteStore MIGO 101 writes stock + journal + po into ONE period_bucket!
+    // -------------------------------------------------------------------------
+    let t1_tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(t1_tmp.path().join("state")).unwrap();
+    let t1_store = JsonlSqliteStore::open(t1_tmp.path()).unwrap();
+    let mut t1_po = PurchaseOrder::draft(
+        "PO-T1-BUCKET-01",
+        CompanyCode::from("US01"),
+        PlantId::from("US-01"),
+        VendorId::from("VEND-1"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::from("VT-MOTOR-IEC100"),
+            description: "Tier 1 Motor".into(),
+            ordered_qty: dec("2"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: dec("500.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: Some(d(2027, 1, 20)),
+        }],
+        &admin,
+        &t1_store,
+        "t1-seed",
+    )
+    .unwrap();
+    t1_po.approve(&admin, &t1_store, "t1-seed").unwrap();
+    drop(t1_store);
+
+    let t1_snap = ErpStateSnapshot {
+        schema_version: 1,
+        workspace_name: "Tier 1 Test".into(),
+        fiscal_year: 2026,
+        companies: vec![CompanyProfile {
+            code: CompanyCode::from("US01"),
+            legal_name: "US".into(),
+            country_iso2: "US".into(),
+            functional_currency: Currency::USD,
+            tax_id: "1".into(),
+            fiscal_year_start_month: 1,
+            erp_origin: ErpOrigin::SapS4Hana,
+        }],
+        plants: vec![PlantProfile {
+            id: PlantId::from("US-01"),
+            company: CompanyCode::from("US01"),
+            name: "Omaha".into(),
+            city: "Omaha".into(),
+            country_iso2: "US".into(),
+            calendar_id: "US-01".into(),
+            default_storage_location: StorageLocation::from("RAW1"),
+        }],
+        ..ErpStateSnapshot::default()
+    };
+    fs::write(
+        t1_tmp.path().join("state/erp_state.json"),
+        serde_json::to_string_pretty(&t1_snap).unwrap(),
+    )
+    .unwrap();
+
+    let t1_state = AppState::open(ServerConfig::new(t1_tmp.path())).unwrap();
+    let t1_addr = spawn_server(t1_state.clone()).await;
+    let (st_t1, body_t1) = http_json(
+        t1_addr,
+        "POST",
+        "/api/procure/receive",
+        &wh_hdrs,
+        Some(&json!({
+            "po_id": "PO-T1-BUCKET-01",
+            "part_id": "VT-MOTOR-IEC100",
+            "qty": "2",
+            "sloc": "RAW1",
+            "posting_date": "2027-02-15",
+            "gr_id": "GR-T1-01"
+        })),
+    )
+    .await;
+    assert_eq!(st_t1, 200, "Tier 1 MIGO 101 failed: {body_t1}");
+    let t1_evs = t1_state.store().query(&EventFilter::default()).unwrap();
+    let stock_t1 = t1_evs.iter().find(|e| e.event_type == "stock.received").unwrap();
+    let je_t1 = t1_evs.iter().find(|e| e.event_type == "journal.posted").unwrap();
+    let po_t1 = t1_evs.iter().find(|e| e.event_type == "po.received").unwrap();
+    assert_eq!(stock_t1.period_bucket(), "2027-02");
+    assert_eq!(je_t1.period_bucket(), "2027-02");
+    assert_eq!(
+        po_t1.period_bucket(),
+        "2027-02",
+        "Tier 1 MIGO 101 po.received must share the exact same period_bucket() as stock.received and journal.posted"
+    );
+}
+
+#[tokio::test]
+async fn rt1_p1_03_fagl_fcv_missing_fx_one_entity_preserves_healthy_entity_cta() {
+    let tmp = tempfile::tempdir().unwrap();
+    build_rt_workspace(tmp.path(), true, false);
+    let state = AppState::open(ServerConfig::new(tmp.path())).unwrap();
+    let addr = spawn_server(state.clone()).await;
+
+    let acct = [("X-Bomcad-Actor", "cfo"), ("X-Bomcad-Role", "accountant")];
+    let (st, body) = http_json(addr, "GET", "/api/finance/periods", &acct, None).await;
+    assert_eq!(st, 200, "{body}");
+
+    let fx = &body["data"]["fx_revaluation_preview"];
+    assert!(fx["total_cta_delta_usd"].is_null(), "total_cta_delta_usd must be null when JP01 FX is missing: {fx}");
+    let missing = fx["missing_fx_rates"].as_array().unwrap();
+    assert!(missing.iter().any(|v| v == "JPY->USD"), "missing_fx_rates must include JPY->USD: {missing:?}");
+
+    // Verify DE01 CTA matches exact FinanceEngine::consolidate_group (NOT blanked out by JP01!)
+    let store = state.store();
+    let engine = FinanceEngine::new("verify");
+    let fx_table = state.inner.snapshot.fx_table();
+    let rep = engine
+        .consolidate_group(
+            &*store,
+            &[CompanyCode::from("US01"), CompanyCode::from("DE01"), CompanyCode::from("MX01")],
+            Currency::USD,
+            &fx_table,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+        )
+        .unwrap();
+    let expected_de_cta = rep
+        .entities
+        .iter()
+        .find(|e| e.company == CompanyCode::from("DE01"))
+        .unwrap()
+        .cta_adjustment;
+
+    let de_row = fx["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["company"] == "DE01")
+        .unwrap();
+    assert_eq!(de_row["fx_rate_missing"], false);
+    assert_eq!(
+        dec(de_row["cta_adjustment_3200"].as_str().unwrap()),
+        expected_de_cta.round_dp(2),
+        "healthy DE01 must retain exact IAS 21 consolidation CTA even when JP01 lacks FX"
+    );
+}
+
+#[tokio::test]
+async fn rt1_p1_07_journal_list_hides_company_wide_entries_from_plant_scoped_actors() {
+    let tmp = tempfile::tempdir().unwrap();
+    build_rt_workspace(tmp.path(), false, false);
+    let state = AppState::open(ServerConfig::new(tmp.path())).unwrap();
+    let addr = spawn_server(state).await;
+
+    // Post a plant-tagged MIGO 101 journal on US-01 and a company-wide manual journal (plant: None)
+    let (st_gr, _) = http_json(
+        addr,
+        "POST",
+        "/api/procure/receive",
+        &[("X-Bomcad-Actor", "wh"), ("X-Bomcad-Role", "warehouse")],
+        Some(&json!({
+            "po_id": "PO-US-OPEN-01",
+            "part_id": "VT-MOTOR-IEC100",
+            "qty": "1",
+            "sloc": "RAW1",
+            "posting_date": "2027-01-05",
+            "gr_id": "GR-PL-FILTER-1"
+        })),
+    )
+    .await;
+    assert_eq!(st_gr, 200);
+
+    let (st_je, _) = http_json(
+        addr,
+        "POST",
+        "/api/finance/journal",
+        &[("X-Bomcad-Actor", "cfo"), ("X-Bomcad-Role", "accountant")],
+        Some(&json!({
+            "id": "JE-CORP-SECRET-01",
+            "company": "US01",
+            "posting_date": "2027-01-06",
+            "description": "Executive Compensation Accrual",
+            "lines": [
+                { "account": "5300", "debit": "9999.00" },
+                { "account": "1100", "credit": "9999.00" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_je, 200);
+
+    // Plant-scoped actor (US-01) calling GET /api/finance/journal must NOT see JE-CORP-SECRET-01!
+    let (st_list, body_list) = http_json(
+        addr,
+        "GET",
+        "/api/finance/journal?company=US01",
+        &[
+            ("X-Bomcad-Actor", "plant-auditor"),
+            ("X-Bomcad-Role", "auditor"),
+            ("X-Bomcad-Plants", "US-01"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st_list, 200, "{body_list}");
+    let entries = body_list["data"]["entries"].as_array().unwrap();
+    assert!(
+        !entries.iter().any(|e| e["id"] == "JE-CORP-SECRET-01"),
+        "plant-scoped actor must never see company-wide (plant: None) journal entries: {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|e| e["reference"] == "PO-US-OPEN-01"),
+        "plant-scoped actor should still see plant-tagged US-01 journal entries"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rt3_p0_01_p0_02_p1_02_p1_03_p1_04_symlinks_permissions_zero_scope_and_mes_cad_confinement() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // 1. AppState::open rejects symlinked `<workspace>/.bomcad` and `<workspace>/.bomcad/cpq-cache`
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws-sym-dot");
+        fs::create_dir_all(&ws).unwrap();
+        build_rt_workspace(&ws, false, false);
+        symlink(outside.path(), ws.join(".bomcad")).unwrap();
+        assert!(
+            AppState::open(ServerConfig::new(&ws)).is_err(),
+            "AppState::open must reject symlinked .bomcad directory"
+        );
+    }
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws-sym-cpq");
+        fs::create_dir_all(ws.join(".bomcad")).unwrap();
+        build_rt_workspace(&ws, false, false);
+        symlink(outside.path(), ws.join(".bomcad/cpq-cache")).unwrap();
+        assert!(
+            AppState::open(ServerConfig::new(&ws)).is_err(),
+            "AppState::open must reject symlinked .bomcad/cpq-cache directory"
+        );
+    }
+
+    // 2. Runtime symlink swap of `.bomcad/cpq-cache` rejected by `/cad/{file}` (400) and `list_cad_mesh_files`
+    //    + private permission hardening preserves 0400/0500 read-only modes and never follows symlinks!
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim_file = outside.path().join("secret.mesh");
+        fs::write(&victim_file, b"OUTSIDE-SECRET").unwrap();
+        fs::set_permissions(&victim_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let ws = tmp.path().join("ws-runtime");
+        fs::create_dir_all(&ws).unwrap();
+        build_rt_workspace(&ws, false, false);
+        fs::set_permissions(&ws, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(ws.join("server.sqlite"), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let state = AppState::open(ServerConfig::new(&ws)).unwrap();
+        let addr = spawn_server(state.clone()).await;
+
+        // Place an owner-read-only 0400 file inside cpq-cache and verify preserve_private_permissions does NOT widen it to 0600!
+        let ro_mesh = ws.join(".bomcad/cpq-cache/readonly.mesh");
+        fs::write(&ro_mesh, b"RO-MESH").unwrap();
+        fs::set_permissions(&ro_mesh, fs::Permissions::from_mode(0o400)).unwrap();
+        let wide_mesh = ws.join(".bomcad/cpq-cache/wide.mesh");
+        fs::write(&wide_mesh, b"WIDE-MESH").unwrap();
+        fs::set_permissions(&wide_mesh, fs::Permissions::from_mode(0o644)).unwrap();
+        state.preserve_private_permissions();
+        assert_eq!(
+            fs::symlink_metadata(&ro_mesh).unwrap().permissions().mode() & 0o777,
+            0o400,
+            "preserve_private_permissions must NEVER widen 0400 owner-read-only mode"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&wide_mesh).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "preserve_private_permissions must tighten 0644 files inside cpq-cache to 0600"
+        );
+
+        // Replace `.bomcad/cpq-cache` with a symlink to `outside` at runtime -> `/cad/secret.mesh` returns 400!
+        fs::set_permissions(&ro_mesh, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_dir_all(ws.join(".bomcad/cpq-cache")).unwrap();
+        symlink(outside.path(), ws.join(".bomcad/cpq-cache")).unwrap();
+        state.preserve_private_permissions();
+        assert_eq!(
+            fs::symlink_metadata(&victim_file).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "preserve_private_permissions must NEVER traverse symlinked cpq-cache into outside files"
+        );
+
+        let (st_cad, _, _) = http_raw(
+            addr,
+            "GET",
+            "/cad/secret.mesh",
+            &[("X-Bomcad-Role", "admin")],
+            None,
+        )
+        .await;
+        assert_eq!(st_cad, 400, "runtime symlinked cpq-cache must return 400 Bad Request");
+    }
+
+    // 3. Graduating a PUBLIC workspace to a PRIVATE custom target_sqlite tightens ONLY target_sqlite
+    //    and leaves public workspace directories untouched!
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws-public");
+        fs::create_dir_all(&ws).unwrap();
+        build_rt_workspace(&ws, false, false);
+        fs::set_permissions(&ws, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(ws.join("server.sqlite"), fs::Permissions::from_mode(0o644)).unwrap();
+
+        let t1_src = ws.join("t1-src");
+        {
+            let jsonl = bomcad_erp_core::JsonlSqliteStore::open(&t1_src).unwrap();
+            jsonl
+                .append(&[EventEnvelope::new(
+                    "US01",
+                    Some(PlantId::from("US-01")),
+                    "admin",
+                    "test",
+                    "master",
+                    "part:PUB-GRAD",
+                    "master.part_created",
+                    json!({ "part_id": "PUB-GRAD" }),
+                )])
+                .unwrap();
+        }
+        let priv_dir = ws.join("private-out");
+        fs::create_dir_all(&priv_dir).unwrap();
+        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let custom_db = priv_dir.join("grad.sqlite");
+
+        let state = AppState::open(ServerConfig::new(&ws)).unwrap();
+        fs::set_permissions(ws.join(".bomcad"), fs::Permissions::from_mode(0o755)).unwrap();
+        let addr = spawn_server(state).await;
+
+        let (st_grad, body_grad) = http_json(
+            addr,
+            "POST",
+            "/api/migrate/graduate",
+            &[("X-Bomcad-Actor", "admin"), ("X-Bomcad-Role", "admin")],
+            Some(&json!({
+                "source_dir": t1_src.to_string_lossy(),
+                "target_sqlite": custom_db.to_string_lossy()
+            })),
+        )
+        .await;
+        assert_eq!(st_grad, 200, "graduation failed: {body_grad}");
+        assert_eq!(
+            fs::symlink_metadata(&custom_db).unwrap().permissions().mode() & 0o077,
+            0,
+            "private target_sqlite must be tightened to owner-only"
+        );
+        assert_eq!(
+            fs::symlink_metadata(ws.join(".bomcad")).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "public workspace .bomcad must NOT be altered when graduating to a private target_sqlite"
+        );
+    }
+
+    // 4. Zero-scope RBAC returns 403 BEFORE 422/404 on BOTH /api/procure/receive and /api/finance/journal
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        build_rt_workspace(tmp.path(), false, false);
+        let state = AppState::open(ServerConfig::new(tmp.path())).unwrap();
+        let addr = spawn_server(state).await;
+
+        let (st_gr, _) = http_json(
+            addr,
+            "POST",
+            "/api/procure/receive",
+            &[
+                ("X-Bomcad-Actor", "zero-wh"),
+                ("X-Bomcad-Role", "warehouse"),
+                ("X-Bomcad-Companies", "NO_SUCH_CO"),
+            ],
+            Some(&json!({
+                "po_id": "",
+                "part_id": "",
+                "qty": "0",
+                "sloc": ""
+            })),
+        )
+        .await;
+        assert_eq!(st_gr, 403, "zero-scope warehouse actor must get 403 before 422 on /api/procure/receive");
+
+        let (st_je, _) = http_json(
+            addr,
+            "POST",
+            "/api/finance/journal",
+            &[
+                ("X-Bomcad-Actor", "zero-acct"),
+                ("X-Bomcad-Role", "accountant"),
+                ("X-Bomcad-Companies", "NO_SUCH_CO"),
+            ],
+            Some(&json!({
+                "company": "",
+                "posting_date": "2027-01-05",
+                "lines": []
+            })),
+        )
+        .await;
+        assert_eq!(st_je, 403, "zero-scope accountant actor must get 403 before 422 on /api/finance/journal");
+
+        // 5. GET /api/mes/stations ignores symlinked <workspace>/cad without panicking or escaping workspace
+        let outside_cad = tempfile::tempdir().unwrap();
+        fs::write(outside_cad.path().join("escaped.mesh"), b"NOT-A-VALID-MESH").unwrap();
+        fs::remove_dir_all(tmp.path().join("cad")).unwrap();
+        symlink(outside_cad.path(), tmp.path().join("cad")).unwrap();
+        let (st_mes, body_mes) = http_json(
+            addr,
+            "GET",
+            "/api/mes/stations",
+            &[("X-Bomcad-Actor", "admin"), ("X-Bomcad-Role", "admin")],
+            None,
+        )
+        .await;
+        assert_eq!(st_mes, 200, "GET /api/mes/stations must gracefully skip symlinked cad dir: {body_mes}");
+    }
+}

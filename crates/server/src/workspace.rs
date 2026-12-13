@@ -20,8 +20,8 @@ use bomcad_sap_bridge::ShadowAuditResult;
 use chrono::NaiveDate;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Default location of the real `homesodamachine` hardware repo on this Mac.
-pub const DEFAULT_HSM_PATH: &str = "/Users/derekbredensteiner/Developer/homesodamachine";
+/// Fallback placeholder when neither an explicit `--hsm-path` nor `BOMCAD_HSM_ROOT` is configured.
+pub const DEFAULT_HSM_PATH: &str = "";
 
 /// Pair of before/after 3D `.mesh` filenames associated with an ECO.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -770,9 +770,14 @@ pub fn detect_hsm_root(workspace: &Path, explicit: Option<&Path>) -> Option<Path
     if workspace.join("hardware/ledger/materials.json").is_file() {
         return Some(workspace.to_path_buf());
     }
-    let default = PathBuf::from(DEFAULT_HSM_PATH);
-    if default.join("hardware/ledger/materials.json").is_file() {
-        return Some(default);
+    if let Some(env_root) = std::env::var("BOMCAD_HSM_ROOT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        && env_root.join("hardware/ledger/materials.json").is_file()
+    {
+        return Some(env_root);
     }
     None
 }

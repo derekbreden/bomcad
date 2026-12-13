@@ -1035,10 +1035,33 @@ pub struct PreparedGoodsReceipt {
     pub event: EventEnvelope,
     pub receipt: GoodsReceipt,
     pub journal: JournalEntry,
-    pub next_lines: Vec<PoLine>,
-    pub new_status: PoStatus,
-    pub fx_rate: Decimal,
-    pub line_functional_amounts: Vec<(u32, Decimal)>,
+    next_lines: Vec<PoLine>,
+    new_status: PoStatus,
+    fx_rate: Decimal,
+    line_functional_amounts: Vec<(u32, Decimal)>,
+    base_received_by_line: Vec<(u32, Decimal)>,
+    expected_po_id: String,
+    expected_company: CompanyCode,
+    expected_plant: PlantId,
+    expected_gr_id: String,
+}
+
+impl PreparedGoodsReceipt {
+    pub fn event(&self) -> &EventEnvelope {
+        &self.event
+    }
+
+    pub fn receipt(&self) -> &GoodsReceipt {
+        &self.receipt
+    }
+
+    pub fn journal(&self) -> &JournalEntry {
+        &self.journal
+    }
+
+    pub fn new_status(&self) -> PoStatus {
+        self.new_status
+    }
 }
 
 impl PurchaseOrder {
@@ -1301,6 +1324,16 @@ impl PurchaseOrder {
         journal.validate_balanced()?;
         receipt.total_value()?;
 
+        let base_received_by_line: Vec<(u32, Decimal)> = self
+            .lines
+            .iter()
+            .map(|l| (l.line_no, l.received_qty))
+            .collect();
+        let expected_po_id = self.id.clone();
+        let expected_company = self.company.clone();
+        let expected_plant = self.plant.clone();
+        let expected_gr_id = receipt.gr_id.clone();
+
         Ok(PreparedGoodsReceipt {
             event: env,
             receipt,
@@ -1309,11 +1342,82 @@ impl PurchaseOrder {
             new_status,
             fx_rate,
             line_functional_amounts,
+            base_received_by_line,
+            expected_po_id,
+            expected_company,
+            expected_plant,
+            expected_gr_id,
         })
     }
 
-    /// Applies an already-persisted [`PreparedGoodsReceipt`] to the in-memory `PurchaseOrder`.
-    pub fn apply_prepared_receipt(&mut self, prepared: &PreparedGoodsReceipt) {
+    /// Applies an already-persisted [`PreparedGoodsReceipt`] to the in-memory `PurchaseOrder`,
+    /// failing closed on PO identity mismatch, duplicate `gr_id`, or stale pre-receipt baseline.
+    pub fn apply_prepared_receipt(&mut self, prepared: &PreparedGoodsReceipt) -> ErpResult<()> {
+        if prepared.receipt.po_id != prepared.expected_po_id
+            || prepared.receipt.company != prepared.expected_company
+            || prepared.receipt.plant != prepared.expected_plant
+            || prepared.receipt.gr_id != prepared.expected_gr_id
+        {
+            return Err(ErpError::Validation(format!(
+                "prepared goods receipt '{}' metadata does not match its validated identity for PO '{}'",
+                prepared.expected_gr_id, prepared.expected_po_id
+            )));
+        }
+        if prepared.receipt.po_id != self.id
+            || prepared.receipt.company != self.company
+            || prepared.receipt.plant != self.plant
+        {
+            return Err(ErpError::Validation(format!(
+                "prepared goods receipt '{}' belongs to PO '{}' ({}/{}), cannot apply to PO '{}' ({}/{})",
+                prepared.receipt.gr_id,
+                prepared.receipt.po_id,
+                prepared.receipt.company,
+                prepared.receipt.plant,
+                self.id,
+                self.company,
+                self.plant
+            )));
+        }
+        if !matches!(self.status, PoStatus::Approved | PoStatus::PartiallyReceived) {
+            return Err(ErpError::Validation(format!(
+                "PO '{}' cannot apply prepared goods receipt '{}' in status {:?}",
+                self.id, prepared.receipt.gr_id, self.status
+            )));
+        }
+        if self.receipts.iter().any(|r| r.gr_id == prepared.receipt.gr_id) {
+            return Err(ErpError::Validation(format!(
+                "duplicate goods receipt id '{}' already applied to PO '{}'",
+                prepared.receipt.gr_id, self.id
+            )));
+        }
+        let current_baseline: Vec<(u32, Decimal)> = self
+            .lines
+            .iter()
+            .map(|l| (l.line_no, l.received_qty))
+            .collect();
+        if current_baseline != prepared.base_received_by_line {
+            return Err(ErpError::Validation(format!(
+                "stale prepared goods receipt '{}' for PO '{}': line received quantities changed since preparation",
+                prepared.receipt.gr_id, self.id
+            )));
+        }
+        let lines_consistent = self.lines.len() == prepared.next_lines.len()
+            && self
+                .lines
+                .iter()
+                .zip(prepared.next_lines.iter())
+                .all(|(cur, nxt)| {
+                    cur.line_no == nxt.line_no
+                        && cur.ordered_qty == nxt.ordered_qty
+                        && cur.invoiced_qty == nxt.invoiced_qty
+                });
+        if !lines_consistent {
+            return Err(ErpError::Validation(format!(
+                "stale prepared goods receipt '{}' for PO '{}': PO line state diverged since preparation",
+                prepared.receipt.gr_id, self.id
+            )));
+        }
+
         self.lines = prepared.next_lines.clone();
         self.status = prepared.new_status;
         self.receipts.push(prepared.receipt.clone());
@@ -1323,6 +1427,7 @@ impl PurchaseOrder {
             prepared.fx_rate,
             prepared.line_functional_amounts.clone(),
         );
+        Ok(())
     }
 
     /// Posts a partial or full Goods Receipt against an approved/partially-received PO and emits
@@ -1337,7 +1442,7 @@ impl PurchaseOrder {
         let prepared =
             self.prepare_receive_goods(req, actor, store, writer_id, None, None, None, None)?;
         store.append(std::slice::from_ref(&prepared.event))?;
-        self.apply_prepared_receipt(&prepared);
+        self.apply_prepared_receipt(&prepared)?;
         Ok((prepared.receipt, prepared.journal))
     }
 }

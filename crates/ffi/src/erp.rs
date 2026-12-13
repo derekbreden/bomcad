@@ -104,7 +104,11 @@ const SUPPORTED_PDF_KINDS: [&str; 6] = [
 
 type Answer = Result<Value, (&'static str, String)>;
 
-const DEFAULT_HSM_PATH: &str = "/Users/derekbredensteiner/Developer/homesodamachine";
+fn default_hsm_root() -> Option<PathBuf> {
+    std::env::var_os("BOMCAD_HSM_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
 
 pub(crate) struct Erp {
     cache_dir: PathBuf,
@@ -1422,7 +1426,7 @@ impl Erp {
         }
         let candidate = explicit_root
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_HSM_PATH));
+            .or_else(default_hsm_root)?;
         if detect_hsm_root(&candidate).is_some() {
             return self.reconcile_hsm_cached(&candidate, refresh).ok();
         }
@@ -2143,10 +2147,16 @@ fn read_csv_ci(dir: &Path, stem: &str) -> Option<String> {
 
 fn normalize_compliance_rel(raw: &str) -> String {
     let slash = raw.trim().replace('\\', "/");
-    slash
+    let stripped = slash.strip_prefix("./").unwrap_or(&slash);
+    stripped
         .strip_prefix("compliance/")
-        .unwrap_or(&slash)
+        .unwrap_or(stripped)
         .to_ascii_lowercase()
+}
+
+fn raw_has_dir_separator(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.contains('/') || trimmed.contains('\\')
 }
 
 fn normalize_jurisdiction_code(raw: &str) -> String {
@@ -2475,8 +2485,22 @@ fn resolve_compliance_route(
             || lower_name.contains("salestax")
             || lower_name.contains("tax-return")
             || parsed_json.is_some_and(|v| {
+                // UsSalesTaxReturn keys
                 v.get("total_tax_due").is_some()
                     || v.get("total_gross_sales").is_some()
+                    || v.get("total_taxable_sales").is_some()
+                    || v.get("total_exempt_sales").is_some()
+                    || v.get("total_out_of_nexus_sales").is_some()
+                    // UsSalesTaxArtifact keys
+                    || v.get("schema_version").is_some()
+                    || v.get("seller_ein").is_some()
+                    || v.get("breakdown").is_some()
+                    || v.get("nexus_applicable").is_some()
+                    || v.get("sha256_digest").is_some()
+                    || v.get("subtotal").is_some()
+                    || v.get("tax_total").is_some()
+                    || v.get("grand_total").is_some()
+                    // Legacy / alternate key hints
                     || v.get("tax_breakdown").is_some()
                     || v.get("nexus_state").is_some()
                     || v.get("jurisdiction_lines").is_some()
@@ -2534,7 +2558,9 @@ fn validate_workspace_compliance(
     for r in state_records {
         let norm = normalize_compliance_rel(&r.filename);
         state_by_rel.insert(norm.clone(), r);
-        if !norm.contains('/') {
+        // Only allow bare-name fallback when the RAW filename had NO directory separator
+        // (before `normalize_compliance_rel` strips `compliance/`).
+        if !raw_has_dir_separator(&r.filename) {
             state_by_bare_name.entry(norm).or_insert(r);
         }
     }
@@ -2953,10 +2979,11 @@ fn validate_workspace_compliance(
     }
 
     // Any state compliance record whose file is missing on disk MUST fail validation (`valid: false`)
-    // rather than blindly trusting a cached `rec.valid: true`.
+    // rather than blindly trusting a cached `rec.valid: true`. Records whose raw filename included
+    // a directory separator (e.g., `compliance/<file>`) strictly require exact `seen_rel_paths` match.
     for rec in state_records {
         let norm_key = normalize_compliance_rel(&rec.filename);
-        let matched = if norm_key.contains('/') {
+        let matched = if raw_has_dir_separator(&rec.filename) {
             seen_rel_paths.contains(&norm_key)
         } else {
             seen_rel_paths.contains(&norm_key) || seen_basenames.contains(&norm_key)

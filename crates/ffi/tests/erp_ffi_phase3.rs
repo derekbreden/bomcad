@@ -2966,3 +2966,355 @@ fn rt1_rt3_journal_fagl_fcv_side_ob52_p13_lock_and_minor_units() {
 
     unsafe { bc_engine_free(engine) };
 }
+
+#[test]
+fn rt1_p1_8_journal_multi_tx_currency_and_ob52_occurred_at_order() {
+    use bomcad_erp_core::{EventEnvelope, PeriodStatus};
+    use chrono::{TimeZone, Utc};
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws-rt1-p1-8");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(ws.join("state")).unwrap();
+
+    let state_json = json!({
+        "schema_version": 1,
+        "workspace_name": "RT1-P1-8 Journal & OB52",
+        "fiscal_year": 2026,
+        "companies": [
+            {
+                "code": "US01",
+                "legal_name": "VoltTrack US Inc.",
+                "country_iso2": "US",
+                "functional_currency": "USD",
+                "tax_id": "84-2190441",
+                "fiscal_year_start_month": 1,
+                "erp_origin": "native"
+            }
+        ],
+        "plants": []
+    });
+    fs::write(
+        ws.join("state").join("erp_state.json"),
+        serde_json::to_string_pretty(&state_json).unwrap(),
+    )
+    .unwrap();
+
+    let store = SqliteWalServerStore::open(ws.join("server.sqlite")).unwrap();
+    let admin = Actor::system_admin("rt1-admin");
+    let fin = FinanceEngine::new("rt1-p1-8");
+
+    // 1. Multi-transaction-currency entry: balanced EUR legs (100 EUR = 110 USD) +
+    //    balanced USD legs (50 USD = 50 USD) in the same JournalEntry!
+    let mut eur_dr = JournalLine::debit(accounts::CASH, dec("100.00"), Currency::EUR, "EUR leg DR");
+    eur_dr.functional_currency = Currency::USD;
+    eur_dr.functional_debit = dec("110.00");
+    eur_dr.functional_credit = Decimal::ZERO;
+
+    let mut eur_cr = JournalLine::credit(
+        accounts::ACCOUNTS_RECEIVABLE,
+        dec("100.00"),
+        Currency::EUR,
+        "EUR leg CR",
+    );
+    eur_cr.functional_currency = Currency::USD;
+    eur_cr.functional_debit = Decimal::ZERO;
+    eur_cr.functional_credit = dec("110.00");
+
+    let usd_dr = JournalLine::debit(accounts::CASH, dec("50.00"), Currency::USD, "USD leg DR");
+    let usd_cr = JournalLine::credit(
+        accounts::PRODUCT_REVENUE,
+        dec("50.00"),
+        Currency::USD,
+        "USD leg CR",
+    );
+
+    fin.post_journal(
+        &store,
+        &admin,
+        JournalEntry {
+            id: "JE-MIXED-TX-01".into(),
+            company: CompanyCode::new("US01"),
+            posting_date: d(2026, 10, 15),
+            document_date: d(2026, 10, 15),
+            period: FiscalPeriod::new(2026, 10).unwrap(),
+            reference: "FX-MULTI-TX".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines: vec![eur_dr.clone(), eur_cr.clone(), usd_dr, usd_cr],
+            posted_by: "rt1-admin".into(),
+        },
+    )
+    .unwrap();
+
+    // Single-tx-currency foreign entry (EUR only, USD functional) for control comparison.
+    fin.post_journal(
+        &store,
+        &admin,
+        JournalEntry {
+            id: "JE-SINGLE-TX-EUR".into(),
+            company: CompanyCode::new("US01"),
+            posting_date: d(2026, 10, 16),
+            document_date: d(2026, 10, 16),
+            period: FiscalPeriod::new(2026, 10).unwrap(),
+            reference: "SINGLE-EUR".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines: vec![eur_dr, eur_cr],
+            posted_by: "rt1-admin".into(),
+        },
+    )
+    .unwrap();
+
+    // 2. Append period.soft_closed with LATER occurred_at FIRST (lower seq),
+    //    then period.opened with EARLIER occurred_at SECOND (higher seq).
+    //    FinanceEngine::period_status orders by (occurred_at, id) -> SoftClosed!
+    let t_early = Utc.with_ymd_and_hms(2026, 11, 10, 12, 0, 0).unwrap();
+    let t_late = Utc.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap();
+
+    let ev_soft_close_late = EventEnvelope::new(
+        CompanyCode::new("US01"),
+        None,
+        "controller",
+        "test",
+        "period",
+        "2026-11",
+        "period.soft_closed",
+        json!({ "period": { "year": 2026, "period": 11 }, "status": "soft_closed" }),
+    )
+    .with_occurred_at(t_late);
+    let ev_open_early = EventEnvelope::new(
+        CompanyCode::new("US01"),
+        None,
+        "controller",
+        "test",
+        "period",
+        "2026-11",
+        "period.opened",
+        json!({ "period": { "year": 2026, "period": 11 }, "status": "open" }),
+    )
+    .with_occurred_at(t_early);
+
+    let appended1 = store.append(&[ev_soft_close_late]).unwrap();
+    let appended2 = store.append(&[ev_open_early]).unwrap();
+    assert!(
+        appended1[0].seq.unwrap() < appended2[0].seq.unwrap(),
+        "soft_closed must have lower seq than backdated opened"
+    );
+    assert_eq!(
+        fin.period_status(&store, &CompanyCode::new("US01"), FiscalPeriod::new(2026, 11).unwrap())
+            .unwrap(),
+        PeriodStatus::SoftClosed
+    );
+    drop(store);
+
+    let engine = new_engine(&cache);
+    let res = call(engine, json!({ "op": "erp.journal", "workspace": ws }));
+    assert_eq!(res["ok"], true, "{res}");
+
+    let entries = res["result"]["entries"].as_array().unwrap();
+    let mixed = entries.iter().find(|e| e["id"] == "JE-MIXED-TX-01").unwrap();
+    assert_eq!(mixed["currency"], "MIXED", "mixed tx currencies must report MIXED: {mixed}");
+    assert!(
+        mixed["total_debit"].is_null(),
+        "mixed tx currencies must NOT sum EUR+USD into total_debit: {mixed}"
+    );
+    assert!(
+        mixed["total_credit"].is_null(),
+        "mixed tx currencies must NOT sum EUR+USD into total_credit: {mixed}"
+    );
+    assert_eq!(mixed["functional_currency"], "USD");
+    assert_eq!(mixed["total_functional_debit"], "160.00");
+    assert_eq!(mixed["total_functional_credit"], "160.00");
+    assert_eq!(mixed["is_balanced"], true);
+
+    let single = entries.iter().find(|e| e["id"] == "JE-SINGLE-TX-EUR").unwrap();
+    assert_eq!(single["currency"], "EUR");
+    assert_eq!(single["total_debit"], "100.00");
+    assert_eq!(single["total_credit"], "100.00");
+    assert_eq!(single["functional_currency"], "USD");
+    assert_eq!(single["total_functional_debit"], "110.00");
+    assert_eq!(single["total_functional_credit"], "110.00");
+
+    // Verify OB52 matrix agrees with FinanceEngine::period_status (SoftClosed, NOT Open)!
+    let us_ob52 = res["result"]["ob52"]["companies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["company"] == "US01")
+        .unwrap();
+    let nov_cell = &us_ob52["periods"][10];
+    assert_eq!(nov_cell["period"], "2026-11");
+    assert_eq!(
+        nov_cell["status"], "soft_closed",
+        "OB52 must sort period events by (occurred_at, id), not seq: {nov_cell}"
+    );
+    assert_eq!(nov_cell["posting_allowed"], false);
+
+    unsafe { bc_engine_free(engine) };
+}
+
+#[cfg(unix)]
+#[test]
+fn rt3_p1_4_copilot_decide_preserves_owner_only_unix_permissions_without_following_symlinks() {
+    use bomcad_erp_core::JsonlSqliteStore;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = TempDir::new().unwrap();
+    let cache = tmp.path().join("cache");
+    let engine = new_engine(&cache);
+
+    // Case A: Enterprise server.sqlite workspace with owner-only permissions (0700 dir / 0600 db)
+    //         plus an external 0644 file referenced via a symlink inside `ledger/events/`.
+    let ws_srv = tmp.path().join("ws-private-srv");
+    build_volttrack_phase3_workspace(&ws_srv);
+    let outside_target = tmp.path().join("outside-public.txt");
+    fs::write(&outside_target, "do not chmod me").unwrap();
+    fs::set_permissions(&outside_target, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::create_dir_all(ws_srv.join("ledger").join("events")).unwrap();
+    symlink(&outside_target, ws_srv.join("ledger").join("events").join("trap.jsonl")).unwrap();
+
+    fs::set_permissions(&ws_srv, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(ws_srv.join("server.sqlite"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    let approve = call(
+        engine,
+        json!({
+            "op": "erp.copilot_decide",
+            "workspace": ws_srv,
+            "proposal_id": "PROP-VT-001",
+            "decision": "approve",
+            "role": "buyer",
+            "actor": "sec-buyer"
+        }),
+    );
+    assert_eq!(approve["ok"], true, "{approve}");
+
+    for fname in ["server.sqlite", "server.sqlite-wal", "server.sqlite-shm"] {
+        let p = ws_srv.join(fname);
+        if p.exists() {
+            let mode = fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "private server workspace file {fname} leaked group/other bits: {mode:o}"
+            );
+        }
+    }
+    // Symlink target outside workspace MUST remain 0644 (never followed!).
+    let outside_mode = fs::symlink_metadata(&outside_target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        outside_mode, 0o644,
+        "permission tightening must NEVER follow symlinks: got {outside_mode:o}"
+    );
+
+    // Case B: Tier 1 JsonlSqliteStore workspace set to 0700 dir with a 0400 read-only checkpoint.
+    let ws_t1 = tmp.path().join("ws-private-t1");
+    fs::create_dir_all(ws_t1.join("ledger").join("events")).unwrap();
+    fs::create_dir_all(ws_t1.join("ledger").join("checkpoints")).unwrap();
+    fs::create_dir_all(ws_t1.join("state")).unwrap();
+    fs::write(ws_t1.join("state").join("erp_state.json"), "{}").unwrap();
+    let ro_cp = ws_t1.join("ledger").join("checkpoints").join("readonly.json");
+    fs::write(&ro_cp, "{}").unwrap();
+    fs::set_permissions(&ro_cp, fs::Permissions::from_mode(0o400)).unwrap();
+
+    let t1_store = JsonlSqliteStore::open(&ws_t1).unwrap();
+    let agent = Actor {
+        id: "t1-agent".into(),
+        display_name: "T1 Agent".into(),
+        roles: vec![Role::Agent],
+        allowed_companies: Vec::new(),
+        allowed_plants: Vec::new(),
+    };
+    let mut queue = ApprovalQueue::replay(&t1_store).unwrap();
+    queue
+        .propose(
+            &t1_store,
+            &agent,
+            ProposalRequest {
+                id: Some("PROP-T1-PRIV".into()),
+                copilot_kind: CopilotKind::ShortageReschedule,
+                company: CompanyCode::new("US01"),
+                plant: Some(PlantId::new("US-01")),
+                title: "Tier 1 Private Proposal".into(),
+                summary: "Test private Tier 1 permissions.".into(),
+                severity: ProposalSeverity::High,
+                required_human_roles: vec![Role::Buyer],
+                evidence: json!({}),
+                action_payload: ProposalAction::DraftPo {
+                    po_id: "PO-T1-PRIV".into(),
+                    vendor_id: VendorId::new("V-NORDDRIVE"),
+                    part_id: PartId::new("VT-MOTOR-IEC100"),
+                    description: "Motor".into(),
+                    quantity: dec("1"),
+                    unit: Unit::Ea,
+                    unit_price: dec("1000.00"),
+                    currency: Currency::USD,
+                    functional_currency: Currency::USD,
+                    fx_rate_to_functional: Decimal::ONE,
+                    needed_by: d(2027, 1, 20),
+                    lead_days: 5,
+                    expedite: false,
+                },
+            },
+        )
+        .unwrap();
+    drop(t1_store);
+
+    // Restrict workspace dir to 0700 while leaving ledger files with group/other bits from creation.
+    fs::set_permissions(&ws_t1, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let t1_approve = call(
+        engine,
+        json!({
+            "op": "erp.copilot_decide",
+            "workspace": ws_t1,
+            "proposal_id": "PROP-T1-PRIV",
+            "decision": "approve",
+            "role": "buyer",
+            "actor": "t1-buyer"
+        }),
+    );
+    assert_eq!(t1_approve["ok"], true, "{t1_approve}");
+
+    // Verify .bomcad, .bomcad/ledger.sqlite*, ledger, ledger/events, month subdirs & *.jsonl are owner-only!
+    for dir in [
+        ws_t1.join(".bomcad"),
+        ws_t1.join("ledger"),
+        ws_t1.join("ledger").join("events"),
+        ws_t1.join("ledger").join("checkpoints"),
+    ] {
+        let mode = fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0, "dir {} must be owner-only: {mode:o}", dir.display());
+    }
+    let t1_db_mode = fs::symlink_metadata(ws_t1.join(".bomcad").join("ledger.sqlite"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(t1_db_mode & 0o077, 0, "Tier 1 sqlite must be owner-only: {t1_db_mode:o}");
+
+    let mut found_jsonl = false;
+    for entry in fs::read_dir(ws_t1.join("ledger").join("events")).unwrap() {
+        let p = entry.unwrap().path();
+        let mode = fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0, "events entry {} leaked bits: {mode:o}", p.display());
+        if p.is_dir() {
+            for child in fs::read_dir(&p).unwrap() {
+                let cp = child.unwrap().path();
+                if cp.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                    found_jsonl = true;
+                }
+                let cmode = fs::symlink_metadata(&cp).unwrap().permissions().mode() & 0o777;
+                assert_eq!(cmode & 0o077, 0, "jsonl {} leaked bits: {cmode:o}", cp.display());
+            }
+        }
+    }
+    assert!(found_jsonl, "expected at least one Tier 1 jsonl shard");
+
+    // 0400 read-only file must NOT be widened to 0600 (strip only 0o077 bits!).
+    let ro_mode = fs::symlink_metadata(&ro_cp).unwrap().permissions().mode() & 0o777;
+    assert_eq!(ro_mode, 0o400, "0400 file owner bits must not be widened: {ro_mode:o}");
+
+    unsafe { bc_engine_free(engine) };
+}

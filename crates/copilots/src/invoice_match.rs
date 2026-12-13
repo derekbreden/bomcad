@@ -772,9 +772,22 @@ fn validate_and_parse_payload(
                     warnings: Vec::new(),
                 },
             };
-            let parsed = std::str::from_utf8(bytes)
-                .ok()
-                .and_then(|s| parse_ubl_invoice_xml(s, req.posting_date).ok());
+            let (mut validation, parsed) = (
+                validation,
+                std::str::from_utf8(bytes)
+                    .map_err(|e| format!("UBL XML is not valid UTF-8: {e}"))
+                    .and_then(|s| parse_ubl_invoice_xml(s, req.posting_date)),
+            );
+            let parsed = match parsed {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    if validation.valid {
+                        validation.valid = false;
+                        validation.errors.push(err);
+                    }
+                    None
+                }
+            };
             (validation, parsed)
         }
         IncomingInvoicePayload::Cfdi40Xml(bytes) => {
@@ -788,7 +801,7 @@ fn validate_and_parse_payload(
                 validation: None,
             };
             let pack = MxCfdiPack::new();
-            let validation = match pack.validate_artifact(&artifact) {
+            let mut validation = match pack.validate_artifact(&artifact) {
                 Ok(rep) => rep,
                 Err(e) => ValidationReport {
                     valid: false,
@@ -797,9 +810,19 @@ fn validate_and_parse_payload(
                     warnings: Vec::new(),
                 },
             };
-            let parsed = std::str::from_utf8(bytes)
-                .ok()
-                .and_then(|s| parse_cfdi_invoice_xml(s, req.posting_date).ok());
+            let parsed = match std::str::from_utf8(bytes)
+                .map_err(|e| format!("CFDI XML is not valid UTF-8: {e}"))
+                .and_then(|s| parse_cfdi_invoice_xml(s, req.posting_date))
+            {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    if validation.valid {
+                        validation.valid = false;
+                        validation.errors.push(err);
+                    }
+                    None
+                }
+            };
             (validation, parsed)
         }
         IncomingInvoicePayload::EdiX12_810(raw) => {
@@ -903,6 +926,22 @@ fn parsed_from_tax_invoice(inv: &TaxInvoice, explicit_fx: Option<Decimal>) -> Pa
         },
         InvoiceKind::Standard | InvoiceKind::Intercompany => ParsedDocumentKind::StandardInvoice,
     };
+    let mut adjustment_block_reasons = Vec::new();
+    if !inv.withholding_total.is_zero() {
+        adjustment_block_reasons.push(format!(
+            "non-zero invoice withholding_total ({}) cannot be auto-posted via 3-way match; requires manual AP review",
+            inv.withholding_total
+        ));
+    } else {
+        for l in &inv.lines {
+            if !l.withholding_amount.is_zero() {
+                adjustment_block_reasons.push(format!(
+                    "non-zero invoice line {} withholding_amount ({}) cannot be auto-posted via 3-way match; requires manual AP review",
+                    l.line_no, l.withholding_amount
+                ));
+            }
+        }
+    }
     ParsedInvoiceData {
         invoice_id: inv.invoice_id.clone(),
         document_kind,
@@ -927,7 +966,7 @@ fn parsed_from_tax_invoice(inv: &TaxInvoice, explicit_fx: Option<Decimal>) -> Pa
                 line_total: Some(l.line_total),
             })
             .collect(),
-        adjustment_block_reasons: Vec::new(),
+        adjustment_block_reasons,
     }
 }
 
@@ -1152,10 +1191,10 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
                 if path.is_empty() && root_tag.is_none() {
                     root_tag = Some(name.clone());
                 }
-                if name == "CreditNoteLine" {
+                if path.len() == 1 && name == "CreditNoteLine" {
                     saw_credit_note_line = true;
                 }
-                if name == "InvoiceLine" || name == "CreditNoteLine" {
+                if path.len() == 1 && (name == "InvoiceLine" || name == "CreditNoteLine") {
                     current_line = Some(UblLineAcc::default());
                 }
                 path.push(name);
@@ -1214,8 +1253,7 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
                     slot.push_str(chunk);
                 }
             }
-            Ok(Event::End(e)) => {
-                let name = local_name(e.name().as_ref());
+            Ok(Event::End(_)) => {
                 let raw_text = text_stack.pop().unwrap_or_default();
                 let text = raw_text.trim().to_string();
 
@@ -1224,10 +1262,22 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
                     match p.as_slice() {
                         [_root, "ID"] if invoice_id.is_empty() => invoice_id = text,
                         [_root, "InvoiceTypeCode"] => {
-                            doc_type_code = Some(text);
+                            if doc_type_code.is_some() {
+                                adjustment_block_reasons.push(
+                                    "UBL invoice contains duplicate InvoiceTypeCode element; requires manual AP review".into(),
+                                );
+                            } else {
+                                doc_type_code = Some(text);
+                            }
                         }
                         [_root, "CreditNoteTypeCode"] => {
-                            doc_type_code = Some(text);
+                            if doc_type_code.is_some() {
+                                adjustment_block_reasons.push(
+                                    "UBL invoice contains duplicate CreditNoteTypeCode element; requires manual AP review".into(),
+                                );
+                            } else {
+                                doc_type_code = Some(text);
+                            }
                             saw_credit_note_type_code = true;
                         }
                         [_root, "DueDate"] => {
@@ -1266,6 +1316,19 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
                                 Ok(d) => tax_total_amounts.push((ccy_attr, d)),
                                 Err(_) => adjustment_block_reasons.push(format!(
                                     "UBL TaxTotal/TaxAmount '{text}' is not a valid decimal"
+                                )),
+                            }
+                        }
+                        ["Invoice", "WithholdingTaxTotal", "TaxAmount"] => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) if !d.is_zero() => {
+                                    adjustment_block_reasons.push(format!(
+                                        "non-zero UBL WithholdingTaxTotal/TaxAmount ({d}) withholding adjustment cannot be auto-posted via 3-way match; requires manual AP review"
+                                    ));
+                                }
+                                Ok(_) => {}
+                                Err(_) => adjustment_block_reasons.push(format!(
+                                    "UBL WithholdingTaxTotal/TaxAmount '{text}' is not a valid decimal"
                                 )),
                             }
                         }
@@ -1422,6 +1485,11 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
                     }
                 } else if matches!(p.as_slice(), [_root, "TaxTotal", "TaxAmount"]) {
                     current_tax_amount_ccy = None;
+                } else if matches!(p.as_slice(), ["Invoice", "WithholdingTaxTotal", "TaxAmount"]) {
+                    adjustment_block_reasons.push(
+                        "UBL WithholdingTaxTotal/TaxAmount is empty; requires manual AP review"
+                            .into(),
+                    );
                 }
 
                 // Finalize structured containers on closing tag.
@@ -1479,7 +1547,7 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
                     }
                 }
 
-                if (name == "InvoiceLine" || name == "CreditNoteLine")
+                if matches!(p.as_slice(), [_root, "InvoiceLine" | "CreditNoteLine"])
                     && let Some(acc) = current_line.take()
                 {
                     let line_no = acc.line_no.unwrap_or((lines.len() + 1) as u32);
@@ -1640,26 +1708,40 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
         }
     }
 
-    let is_credit_type_code = doc_type_code.as_deref().is_some_and(|code| {
-        matches!(
-            code.trim(),
-            "381" | "382" | "396" | "81" | "83" | "261" | "262" | "308" | "458" | "532"
-        )
-    });
-    let is_credit_note = root_tag
+    let is_credit_root_or_line = root_tag
         .as_deref()
         .is_some_and(|r| r.eq_ignore_ascii_case("CreditNote"))
         || saw_credit_note_type_code
-        || saw_credit_note_line
-        || is_credit_type_code;
-    let document_kind = if is_credit_note {
-        let code = doc_type_code
-            .as_deref()
+        || saw_credit_note_line;
+    let trimmed_code = doc_type_code.as_deref().map(str::trim);
+    let document_kind = if is_credit_root_or_line
+        || matches!(
+            trimmed_code,
+            Some("381" | "383" | "396" | "261" | "262" | "308" | "527" | "81" | "83" | "532")
+        )
+    {
+        let code = trimmed_code
             .map(|c| format!("UBL:{c}"))
             .unwrap_or_else(|| "UBL:CreditNote".to_string());
         ParsedDocumentKind::CreditNote { source_code: code }
+    } else if root_tag
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("Invoice"))
+    {
+        match trimmed_code {
+            Some("380" | "388") => ParsedDocumentKind::StandardInvoice,
+            Some(other) => ParsedDocumentKind::NonPayableDocument {
+                source_code: format!("UBL:{other}"),
+            },
+            None => ParsedDocumentKind::NonPayableDocument {
+                source_code: "UBL:MISSING_TYPE_CODE".to_string(),
+            },
+        }
     } else {
-        ParsedDocumentKind::StandardInvoice
+        let root_label = root_tag.as_deref().unwrap_or("UNKNOWN");
+        ParsedDocumentKind::NonPayableDocument {
+            source_code: format!("UBL:ROOT:{root_label}"),
+        }
     };
 
     Ok(ParsedInvoiceData {
@@ -1702,6 +1784,11 @@ fn parse_cfdi_invoice_xml(
     let mut cfdi_trasladados = Decimal::ZERO;
     let mut adjustment_block_reasons: Vec<String> = Vec::new();
 
+    let mut saw_comprobante = false;
+    let mut saw_emisor = false;
+    let mut saw_impuestos = false;
+    let mut saw_tfd = false;
+
     let parse_attrs = |e: &quick_xml::events::BytesStart<'_>| -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
         for attr in e.attributes().flatten() {
@@ -1719,149 +1806,179 @@ fn parse_cfdi_invoice_xml(
         match ev {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let tag = local_name(e.name().as_ref());
-                path.push(tag.clone());
-                let is_top_level_impuestos =
-                    path.len() == 2 && path[0] == "Comprobante" && path[1] == "Impuestos";
+                path.push(tag);
 
-                match tag.as_str() {
-                    "Comprobante" => {
-                        let attrs = parse_attrs(e);
-                        serie = attrs.get("Serie").cloned().filter(|s| !s.is_empty());
-                        folio = attrs.get("Folio").cloned().filter(|s| !s.is_empty());
-                        tipo_de_comprobante = attrs
-                            .get("TipoDeComprobante")
-                            .map(|s| s.trim().to_ascii_uppercase())
-                            .filter(|s| !s.is_empty());
-                        if let Some(fecha) = attrs.get("Fecha")
-                            && let Some(date_prefix) =
-                                fecha.split('T').next().and_then(|s| s.get(..10))
-                            && let Ok(d) = NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d")
-                        {
-                            invoice_date = d;
-                        }
-                        if let Some(mon) = attrs.get("Moneda")
-                            && let Ok(c) = Currency::new(mon)
-                        {
-                            currency = c;
-                        }
-                        if let Some(tc) = attrs.get("TipoCambio") {
-                            fx_rate = tc.parse::<Decimal>().ok();
-                        }
-                        if let Some(desc_raw) = attrs.get("Descuento") {
-                            match desc_raw.trim().parse::<Decimal>() {
-                                Ok(d) if !d.is_zero() => {
-                                    adjustment_block_reasons.push(format!(
-                                        "non-zero CFDI Comprobante/@Descuento ({d}) cannot be auto-posted via 3-way match; requires manual AP review"
-                                    ));
-                                }
-                                Ok(_) => {}
-                                Err(_) => {
-                                    adjustment_block_reasons.push(format!(
-                                        "CFDI Comprobante/@Descuento '{desc_raw}' is not a valid decimal"
-                                    ));
+                // Completely ignore everything inside unsigned `<cfdi:Addenda>` subtrees
+                // and enforce exact SAT CFDI 4.0 XML element paths for all fiscal elements.
+                let in_addenda = path.iter().any(|seg| seg == "Addenda");
+                if !in_addenda {
+                    let p: Vec<&str> = path.iter().map(String::as_str).collect();
+                    match p.as_slice() {
+                        ["Comprobante"] => {
+                            if saw_comprobante {
+                                return Err(
+                                    "CFDI XML contains duplicate root Comprobante element".into(),
+                                );
+                            }
+                            saw_comprobante = true;
+                            let attrs = parse_attrs(e);
+                            serie = attrs.get("Serie").cloned().filter(|s| !s.is_empty());
+                            folio = attrs.get("Folio").cloned().filter(|s| !s.is_empty());
+                            tipo_de_comprobante = attrs
+                                .get("TipoDeComprobante")
+                                .map(|s| s.trim().to_ascii_uppercase())
+                                .filter(|s| !s.is_empty());
+                            if let Some(fecha) = attrs.get("Fecha")
+                                && let Some(date_prefix) =
+                                    fecha.split('T').next().and_then(|s| s.get(..10))
+                                && let Ok(d) = NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d")
+                            {
+                                invoice_date = d;
+                            }
+                            if let Some(mon) = attrs.get("Moneda")
+                                && let Ok(c) = Currency::new(mon)
+                            {
+                                currency = c;
+                            }
+                            if let Some(tc) = attrs.get("TipoCambio") {
+                                fx_rate = tc.parse::<Decimal>().ok();
+                            }
+                            if let Some(desc_raw) = attrs.get("Descuento") {
+                                match desc_raw.trim().parse::<Decimal>() {
+                                    Ok(d) if !d.is_zero() => {
+                                        adjustment_block_reasons.push(format!(
+                                            "non-zero CFDI Comprobante/@Descuento ({d}) cannot be auto-posted via 3-way match; requires manual AP review"
+                                        ));
+                                    }
+                                    Ok(_) => {}
+                                    Err(_) => {
+                                        adjustment_block_reasons.push(format!(
+                                            "CFDI Comprobante/@Descuento '{desc_raw}' is not a valid decimal"
+                                        ));
+                                    }
                                 }
                             }
-                        }
-                        if let Some(sub_raw) = attrs.get("SubTotal") {
-                            match sub_raw.trim().parse::<Decimal>() {
-                                Ok(d) => cfdi_subtotal = Some(d),
-                                Err(_) => adjustment_block_reasons.push(format!(
-                                    "CFDI Comprobante/@SubTotal '{sub_raw}' is not a valid decimal"
-                                )),
-                            }
-                        }
-                        if let Some(tot_raw) = attrs.get("Total") {
-                            match tot_raw.trim().parse::<Decimal>() {
-                                Ok(d) => cfdi_total = Some(d),
-                                Err(_) => adjustment_block_reasons.push(format!(
-                                    "CFDI Comprobante/@Total '{tot_raw}' is not a valid decimal"
-                                )),
-                            }
-                        }
-                    }
-                    "Emisor" => {
-                        let attrs = parse_attrs(e);
-                        seller_tax_id = attrs.get("Rfc").cloned();
-                        seller_name = attrs.get("Nombre").cloned();
-                    }
-                    "Concepto" => {
-                        let attrs = parse_attrs(e);
-                        let line_no = (lines.len() + 1) as u32;
-                        let part = attrs
-                            .get("NoIdentificacion")
-                            .filter(|s| !s.trim().is_empty())
-                            .or_else(|| attrs.get("ClaveProdServ"))
-                            .cloned()
-                            .unwrap_or_else(|| format!("CONCEPTO-{line_no}"));
-                        let qty = attrs
-                            .get("Cantidad")
-                            .and_then(|s| s.parse::<Decimal>().ok())
-                            .unwrap_or(Decimal::ZERO);
-                        let unit_price = attrs
-                            .get("ValorUnitario")
-                            .and_then(|s| s.parse::<Decimal>().ok())
-                            .unwrap_or(Decimal::ZERO);
-                        let line_total = attrs
-                            .get("Importe")
-                            .and_then(|s| s.parse::<Decimal>().ok());
-                        if let Some(desc_raw) = attrs.get("Descuento") {
-                            match desc_raw.trim().parse::<Decimal>() {
-                                Ok(d) if !d.is_zero() => {
-                                    adjustment_block_reasons.push(format!(
-                                        "non-zero CFDI Concepto line {line_no} @Descuento ({d}) cannot be auto-posted via 3-way match; requires manual AP review"
-                                    ));
+                            if let Some(sub_raw) = attrs.get("SubTotal") {
+                                match sub_raw.trim().parse::<Decimal>() {
+                                    Ok(d) => cfdi_subtotal = Some(d),
+                                    Err(_) => adjustment_block_reasons.push(format!(
+                                        "CFDI Comprobante/@SubTotal '{sub_raw}' is not a valid decimal"
+                                    )),
                                 }
-                                Ok(_) => {}
-                                Err(_) => {
-                                    adjustment_block_reasons.push(format!(
-                                        "CFDI Concepto line {line_no} @Descuento '{desc_raw}' is not a valid decimal"
-                                    ));
+                            }
+                            if let Some(tot_raw) = attrs.get("Total") {
+                                match tot_raw.trim().parse::<Decimal>() {
+                                    Ok(d) => cfdi_total = Some(d),
+                                    Err(_) => adjustment_block_reasons.push(format!(
+                                        "CFDI Comprobante/@Total '{tot_raw}' is not a valid decimal"
+                                    )),
                                 }
                             }
                         }
-                        lines.push(ParsedLine {
-                            line_no,
-                            po_line_no: None,
-                            part_id: PartId::new(part),
-                            quantity: qty,
-                            unit_price,
-                            line_total,
-                        });
-                    }
-                    "Impuestos" if is_top_level_impuestos => {
-                        let attrs = parse_attrs(e);
-                        if let Some(tras_raw) = attrs.get("TotalImpuestosTrasladados") {
-                            match tras_raw.trim().parse::<Decimal>() {
-                                Ok(d) => match cfdi_trasladados.checked_add(d) {
-                                    Some(next) => cfdi_trasladados = next,
-                                    None => adjustment_block_reasons.push(
-                                        "CFDI TotalImpuestosTrasladados overflow".into(),
-                                    ),
-                                },
-                                Err(_) => adjustment_block_reasons.push(format!(
-                                    "CFDI TotalImpuestosTrasladados '{tras_raw}' is not a valid decimal"
-                                )),
+                        ["Comprobante", "Emisor"] => {
+                            if saw_emisor {
+                                return Err(
+                                    "CFDI XML contains duplicate Comprobante/Emisor element".into(),
+                                );
                             }
+                            saw_emisor = true;
+                            let attrs = parse_attrs(e);
+                            seller_tax_id = attrs.get("Rfc").cloned();
+                            seller_name = attrs.get("Nombre").cloned();
                         }
-                        if let Some(ret_raw) = attrs.get("TotalImpuestosRetenidos") {
-                            match ret_raw.trim().parse::<Decimal>() {
-                                Ok(d) if !d.is_zero() => {
-                                    adjustment_block_reasons.push(format!(
-                                        "non-zero CFDI TotalImpuestosRetenidos ({d}) withholding adjustment cannot be auto-posted via 3-way match; requires manual AP review"
-                                    ));
+                        ["Comprobante", "Conceptos", "Concepto"] => {
+                            let attrs = parse_attrs(e);
+                            let line_no = (lines.len() + 1) as u32;
+                            let part = attrs
+                                .get("NoIdentificacion")
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| attrs.get("ClaveProdServ"))
+                                .cloned()
+                                .unwrap_or_else(|| format!("CONCEPTO-{line_no}"));
+                            let qty = attrs
+                                .get("Cantidad")
+                                .and_then(|s| s.parse::<Decimal>().ok())
+                                .unwrap_or(Decimal::ZERO);
+                            let unit_price = attrs
+                                .get("ValorUnitario")
+                                .and_then(|s| s.parse::<Decimal>().ok())
+                                .unwrap_or(Decimal::ZERO);
+                            let line_total = attrs
+                                .get("Importe")
+                                .and_then(|s| s.parse::<Decimal>().ok());
+                            if let Some(desc_raw) = attrs.get("Descuento") {
+                                match desc_raw.trim().parse::<Decimal>() {
+                                    Ok(d) if !d.is_zero() => {
+                                        adjustment_block_reasons.push(format!(
+                                            "non-zero CFDI Concepto line {line_no} @Descuento ({d}) cannot be auto-posted via 3-way match; requires manual AP review"
+                                        ));
+                                    }
+                                    Ok(_) => {}
+                                    Err(_) => {
+                                        adjustment_block_reasons.push(format!(
+                                            "CFDI Concepto line {line_no} @Descuento '{desc_raw}' is not a valid decimal"
+                                        ));
+                                    }
                                 }
-                                Ok(_) => {}
-                                Err(_) => adjustment_block_reasons.push(format!(
-                                    "CFDI TotalImpuestosRetenidos '{ret_raw}' is not a valid decimal"
-                                )),
+                            }
+                            lines.push(ParsedLine {
+                                line_no,
+                                po_line_no: None,
+                                part_id: PartId::new(part),
+                                quantity: qty,
+                                unit_price,
+                                line_total,
+                            });
+                        }
+                        ["Comprobante", "Impuestos"] => {
+                            if saw_impuestos {
+                                return Err(
+                                    "CFDI XML contains duplicate Comprobante/Impuestos element"
+                                        .into(),
+                                );
+                            }
+                            saw_impuestos = true;
+                            let attrs = parse_attrs(e);
+                            if let Some(tras_raw) = attrs.get("TotalImpuestosTrasladados") {
+                                match tras_raw.trim().parse::<Decimal>() {
+                                    Ok(d) => match cfdi_trasladados.checked_add(d) {
+                                        Some(next) => cfdi_trasladados = next,
+                                        None => adjustment_block_reasons.push(
+                                            "CFDI TotalImpuestosTrasladados overflow".into(),
+                                        ),
+                                    },
+                                    Err(_) => adjustment_block_reasons.push(format!(
+                                        "CFDI TotalImpuestosTrasladados '{tras_raw}' is not a valid decimal"
+                                    )),
+                                }
+                            }
+                            if let Some(ret_raw) = attrs.get("TotalImpuestosRetenidos") {
+                                match ret_raw.trim().parse::<Decimal>() {
+                                    Ok(d) if !d.is_zero() => {
+                                        adjustment_block_reasons.push(format!(
+                                            "non-zero CFDI TotalImpuestosRetenidos ({d}) withholding adjustment cannot be auto-posted via 3-way match; requires manual AP review"
+                                        ));
+                                    }
+                                    Ok(_) => {}
+                                    Err(_) => adjustment_block_reasons.push(format!(
+                                        "CFDI TotalImpuestosRetenidos '{ret_raw}' is not a valid decimal"
+                                    )),
+                                }
                             }
                         }
+                        ["Comprobante", "Complemento", "TimbreFiscalDigital"] => {
+                            if saw_tfd {
+                                return Err(
+                                    "CFDI XML contains duplicate TimbreFiscalDigital element"
+                                        .into(),
+                                );
+                            }
+                            saw_tfd = true;
+                            let attrs = parse_attrs(e);
+                            fiscal_uuid = attrs.get("UUID").cloned();
+                        }
+                        _ => {}
                     }
-                    "TimbreFiscalDigital" => {
-                        let attrs = parse_attrs(e);
-                        fiscal_uuid = attrs.get("UUID").cloned();
-                    }
-                    _ => {}
                 }
 
                 if is_empty {
@@ -1876,6 +1993,10 @@ fn parse_cfdi_invoice_xml(
             _ => {}
         }
         buf.clear();
+    }
+
+    if !saw_comprobante {
+        return Err("CFDI XML did not contain root Comprobante element".into());
     }
 
     let invoice_id = match (serie, folio) {
