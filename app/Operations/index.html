@@ -3,43 +3,202 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src bomcad-operations:; style-src bomcad-operations: 'unsafe-inline'; img-src data: blob:; worker-src bomcad-operations:; form-action 'none'; base-uri 'none'">
-  <title>Operations</title>
-  <link rel="stylesheet" href="./styles.css">
-  <link rel="stylesheet" href="./revisions.css">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src bomcad-app: bomcad-operations: 'unsafe-inline'; style-src bomcad-app: bomcad-operations: 'unsafe-inline'; img-src bomcad-app: bomcad-operations: data: blob:; font-src bomcad-app: bomcad-operations: data:; connect-src bomcad-app: bomcad-operations:; worker-src bomcad-app: bomcad-operations: blob:; form-action 'none'; base-uri 'none'">
+  <title>Bomcad</title>
+  <script src="/mount.js"></script>
   <style>
-    body { display: flex; }
-    .main-stage { height: 100%; width: 100%; }
-    .main-stage .view-title,
-    .main-stage .rev-title { display: none; }
-    .main-stage .view-subtitle,
-    .main-stage .rev-subtitle { margin-top: 0; }
-    body[data-route="overview"] main > :has(#ov-event-search),
-    body[data-route="mrp"] main > :has(#mrp-whatif-form),
-    body[data-route="ledger"] main > :has(#me21n-form) { order: -1; }
-    body[data-route="ledger"] main > .view-header,
-    body[data-route="mrp"] main > .view-header { order: -2; }
-    body[data-route="overview"] main:has(#ov-event-search) > .view-header,
-    body[data-route="copilots"] main > .view-header .view-actions { display: none; }
-    dialog { width: min(720px, 90vw); background: var(--surface); color: var(--fg); border: 1px solid var(--line); border-radius: 10px; }
-    dialog::backdrop { background: rgba(10,18,22,.36); }
+    :root {
+      --bg: #f4f6f8;
+      --surface: #ffffff;
+      --border: rgba(15, 23, 42, 0.10);
+      --fg: #111827;
+      --muted: #4b5563;
+      --accent: #007a76;
+      --ok: #15803d;
+      --warn: #b45309;
+      --pad: 24px;
+      --gap: 16px;
+      --radius: 12px;
+      --font-body: 14px;
+    }
+    :root[data-theme="dark"] {
+      --bg: #15191e;
+      --surface: #1e242b;
+      --border: rgba(255, 255, 255, 0.11);
+      --fg: #f3f6f9;
+      --muted: #9ca3af;
+      --accent: #38d9c8;
+      --ok: #4ade80;
+      --warn: #fbbf24;
+    }
+    :root[data-density="dense"] {
+      --pad: 14px;
+      --gap: 10px;
+      --radius: 8px;
+      --font-body: 12.5px;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      font-size: var(--font-body);
+      line-height: 1.45;
+    }
+    main {
+      max-width: 780px;
+      margin: 0 auto;
+      padding: var(--pad);
+      display: flex;
+      flex-direction: column;
+      gap: var(--gap);
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: var(--pad);
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 20px;
+      font-weight: 650;
+    }
+    h2 {
+      margin: 0 0 8px;
+      font-size: 14px;
+      font-weight: 600;
+    }
+    p { margin: 0 0 10px; color: var(--muted); }
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .pill-ok { color: var(--ok); }
+    .pill-warn { color: var(--warn); }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.92em;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: rgba(127, 127, 127, 0.14);
+    }
+    .tenants {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 8px;
+    }
   </style>
-  <script type="module" src="./mount.js"></script>
 </head>
 <body>
-  <main id="main-stage" class="main-stage">
-    <div class="loading-shell" role="status"><div class="spinner"></div>Opening workspace…</div>
-  </main>
-  <dialog aria-labelledby="detail-title">
-    <div class="drawer-header">
-      <div>
-        <h3 id="detail-title" class="drawer-title"></h3>
-        <div id="detail-subtitle" class="drawer-subtitle"></div>
+  <main id="main-stage">
+    <section class="card">
+      <h1 id="heading">Opening workspace…</h1>
+      <p id="subtitle">Connecting to the in-process <code>/api/v2</code> engine.</p>
+      <div class="meta">
+        <span class="pill" id="pill-area">area: —</span>
+        <span class="pill" id="pill-route">route: —</span>
+        <span class="pill" id="pill-v2">v2: checking…</span>
       </div>
-      <button type="button" class="icon-btn" aria-label="Close details">✕</button>
-    </div>
-    <pre class="code-block"></pre>
-  </dialog>
-  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+    </section>
+    <section class="card">
+      <h2>Unified Web App Bundle</h2>
+      <p>
+        Operations and Books in Bomcad for Mac host the shared <code>web/app/dist</code> bundle
+        directly over the in-process <code>/api/v2/*</code> bridge with zero open ports.
+      </p>
+      <p>
+        No prebuilt <code>web/app/dist/index.html</code> was found when staging resources.
+        Build <code>web/app</code> (<code>cd web/app &amp;&amp; npm run build</code>) and rebuild
+        Bomcad to mount the full interactive UI here.
+      </p>
+      <div class="tenants" id="tenants-list"></div>
+    </section>
+  </main>
+  <script>
+    (async () => {
+      const stage = document.getElementById("main-stage");
+      const heading = document.getElementById("heading");
+      const subtitle = document.getElementById("subtitle");
+      const pillArea = document.getElementById("pill-area");
+      const pillRoute = document.getElementById("pill-route");
+      const pillV2 = document.getElementById("pill-v2");
+      const tenantsList = document.getElementById("tenants-list");
+
+      const updateHeader = (area, route) => {
+        const cleanArea = area === "books" ? "Books" : "Operations";
+        const cleanRoute = route || (area === "books" ? "books/review" : "overview");
+        heading.textContent = cleanArea + " · " + cleanRoute;
+        pillArea.textContent = "area: " + (area || "operations");
+        pillRoute.textContent = "route: " + cleanRoute;
+        stage.dataset.area = area || "operations";
+        stage.dataset.route = cleanRoute;
+        stage.dataset.ready = cleanRoute;
+      };
+
+      const renderStatus = async () => {
+        try {
+          const ctx = await window.__BOMCAD_NATIVE__.getContext();
+          updateHeader(ctx.area, ctx.route);
+          subtitle.textContent = ctx.workspace || ctx.dataDir || "Local in-process platform";
+
+          const healthResp = await fetch("/api/v2/health");
+          if (!healthResp.ok) throw new Error("HTTP " + healthResp.status);
+          const health = await healthResp.json();
+          const statusText = (health.data && health.data.status) || "ok";
+          pillV2.textContent = "v2: " + statusText;
+          pillV2.className = "pill pill-ok";
+          stage.dataset.v2Status = statusText;
+
+          const tenantsResp = await fetch("/api/v2/tenants");
+          if (tenantsResp.ok) {
+            const body = await tenantsResp.json();
+            const tenants = (body.data && body.data.tenants) || [];
+            tenantsList.replaceChildren();
+            if (tenants.length === 0) {
+              const empty = document.createElement("span");
+              empty.className = "pill";
+              empty.textContent = "No tenants provisioned yet";
+              tenantsList.append(empty);
+            } else {
+              for (const t of tenants) {
+                const chip = document.createElement("span");
+                chip.className = "pill";
+                chip.textContent = t.slug + " (" + (t.companies || []).join(", ") + ")";
+                tenantsList.append(chip);
+              }
+            }
+          }
+        } catch (err) {
+          pillV2.textContent = "v2: error";
+          pillV2.className = "pill pill-warn";
+          subtitle.textContent = "Bridge check failed: " + (err && err.message ? err.message : String(err));
+          stage.setAttribute("role", "alert");
+        }
+      };
+
+      window.addEventListener("bomcad:route", (event) => {
+        const d = event.detail || {};
+        updateHeader(d.area || stage.dataset.area, d.route || stage.dataset.route);
+      });
+
+      await renderStatus();
+    })();
+  </script>
 </body>
 </html>

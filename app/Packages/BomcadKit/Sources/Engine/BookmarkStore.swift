@@ -17,11 +17,14 @@ public enum FolderPath {
         return path == folder || path.hasPrefix(folder + "/")
     }
 
-    /// A damaged Books company still belongs in Books. Only the Books engine verifies its records.
+    /// A Books company folder (either a v2 company vault or a legacy Books vault) stays in Books.
     public static func isCompanyFolder(_ folder: URL) -> Bool {
-        ["vault.json", "server.sqlite"].allSatisfy {
-            FileManager.default.fileExists(atPath: folder.appending(path: $0).path(percentEncoded: false))
+        let fm = FileManager.default
+        let isLegacy = ["vault.json", "server.sqlite"].allSatisfy {
+            fm.fileExists(atPath: folder.appending(path: $0).path(percentEncoded: false))
         }
+        if isLegacy { return true }
+        return fm.fileExists(atPath: folder.appending(path: "books-company.json").path(percentEncoded: false))
     }
 
     /// Whether a project's folder is still where it was: a folder at `path`, not in the Trash.

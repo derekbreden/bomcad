@@ -1,16 +1,20 @@
+import AVFoundation
 import Foundation
 import Observation
 import UIKit
 import WebKit
 import BomcadMobileCore
 
-/// Manages an origin-constrained `WKWebView` backed by a non-persistent `WKWebsiteDataStore`.
+/// Manages an origin-constrained `WKWebView` backed by a persistent, per-server/tenant
+/// `WKWebsiteDataStore` so the unified `web/app` PWA's `IndexedDB` offline queue
+/// (field visits, photo receipts, warehouse scans) and Service Worker caches survive
+/// app backgrounding, restarts, and airplane mode.
 ///
 /// Security invariants:
-/// - Navigation, redirects, subframes, `target="_blank"`, downloads, and JS bridge messages
-///   are strictly confined to `server.origin`.
-/// - Uses `WKWebsiteDataStore.nonPersistent()` so passwords, tokens, and session cookies are
-///   never persisted to disk across app launches or leaked across servers.
+/// - Navigation, redirects, subframes, `target="_blank"`, downloads, and both JS bridge
+///   channels (`bomcadBridge`, `bomcadNative`) are strictly confined to `server.origin`.
+/// - Persistent data stores are isolated per server origin + tenant slug via iOS 17+
+///   `WKWebsiteDataStore(forIdentifier:)` (with `.default()` fallback).
 /// - Handles server exports (`WKDownloadDelegate`) and JS Blob downloads into an isolated
 ///   session export vault for native Quick Look / Files / Share handling.
 @MainActor
@@ -35,6 +39,7 @@ final class BomcadWebViewController: NSObject {
 
     private var exportVault: SessionExportVault
     private var activeDownloads: [ObjectIdentifier: PendingDownload] = [:]
+    private var activePhotoCoordinator: NativePhotoCaptureCoordinator?
     private var lastLoadedHash: String?
     private var hasInitialLoad = false
     private(set) var desiredBooksVaultSlug: String?
@@ -51,16 +56,45 @@ final class BomcadWebViewController: NSObject {
         var destinationURL: URL?
     }
 
+    /// Creates or retrieves the persistent, tenant-isolated `WKWebsiteDataStore` so
+    /// `IndexedDB` offline queues and Service Workers survive restarts and airplane mode.
+    static func makePersistentDataStore(
+        for server: ValidatedServerURL,
+        tenantSlug: String? = nil
+    ) -> WKWebsiteDataStore {
+        if #available(iOS 17.0, *) {
+            let identifier = server.persistentDataStoreIdentifier(tenantSlug: tenantSlug)
+            return WKWebsiteDataStore(forIdentifier: identifier)
+        }
+        return WKWebsiteDataStore.default()
+    }
+
+    /// Permanently removes a server/tenant's persistent offline cache, cookies, and IndexedDB.
+    /// Invoked ONLY when the user explicitly requests "Clear Offline Cache & Sign Out".
+    static func purgePersistentDataStore(
+        for server: ValidatedServerURL,
+        tenantSlug: String? = nil
+    ) async {
+        if #available(iOS 17.0, *) {
+            let identifier = server.persistentDataStoreIdentifier(tenantSlug: tenantSlug)
+            try? await WKWebsiteDataStore.remove(forIdentifier: identifier)
+        } else {
+            let allTypes = WKWebsiteDataStore.allWebsiteDataTypes()
+            await WKWebsiteDataStore.default().removeData(ofTypes: allTypes, modifiedSince: .distantPast)
+        }
+    }
+
     init(
         server: ValidatedServerURL,
-        dataStore: WKWebsiteDataStore,
+        dataStore: WKWebsiteDataStore? = nil,
+        tenantSlug: String? = nil,
         exportVault: SessionExportVault,
         appearance: AppAppearanceMode,
         density: AppDensityMode,
         focused3DViewport: Bool = false
     ) {
         self.server = server
-        self.dataStore = dataStore
+        self.dataStore = dataStore ?? Self.makePersistentDataStore(for: server, tenantSlug: tenantSlug)
         self.exportVault = exportVault
         self.focused3DViewport = focused3DViewport
         super.init()
@@ -78,10 +112,12 @@ final class BomcadWebViewController: NSObject {
             forMainFrameOnly: true
         )
         contentController.addUserScript(script)
-        contentController.add(WeakScriptMessageHandler(delegate: self), name: WebBridgeProtocol.handlerName)
+        let weakHandler = WeakScriptMessageHandler(delegate: self)
+        contentController.add(weakHandler, name: WebBridgeProtocol.handlerName)
+        contentController.add(weakHandler, name: NativeBridgeProtocol.handlerName)
 
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = dataStore
+        config.websiteDataStore = self.dataStore
         config.userContentController = contentController
         config.allowsInlineMediaPlayback = true
         config.defaultWebpagePreferences.allowsContentJavaScript = true
@@ -105,15 +141,17 @@ final class BomcadWebViewController: NSObject {
     func tearDown() {
         webView?.stopLoading()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: WebBridgeProtocol.handlerName)
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: NativeBridgeProtocol.handlerName)
         webView?.navigationDelegate = nil
         webView?.uiDelegate = nil
+        activePhotoCoordinator = nil
         progressObservation = nil
         loadingObservation = nil
         canGoBackObservation = nil
         canGoForwardObservation = nil
     }
 
-    func load(hash: String, forceReload: Bool = false) {
+    func load(hash: String, forceReload: Bool = false, preferOfflineCache: Bool = false) {
         let normalizedHash = hash.hasPrefix("#") ? hash : "#\(hash)"
         blockedNavigationNotice = nil
         lastLoadError = nil
@@ -139,7 +177,8 @@ final class BomcadWebViewController: NSObject {
         lastLoadedHash = normalizedHash
         hasInitialLoad = true
         var request = URLRequest(url: targetURL)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
+        // Preserve Service Worker / persistent HTTP cache so offline field sync boots in airplane mode.
+        request.cachePolicy = preferOfflineCache ? .returnCacheDataElseLoad : .useProtocolCachePolicy
         webView.load(request)
     }
 
@@ -217,12 +256,130 @@ final class BomcadWebViewController: NSObject {
             Task { @MainActor in self?.canGoForward = value }
         }
     }
+
+    // MARK: - `window.bomcadNative` Dispatch
+
+    private func handleNativeBridgeMessage(_ message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any] else { return }
+        let origin = message.frameInfo.securityOrigin
+
+        let request: NativeBridgeRequest
+        do {
+            request = try NativeBridgeProtocol.parse(
+                body: body,
+                isMainFrame: message.frameInfo.isMainFrame,
+                senderScheme: origin.`protocol`,
+                senderHost: origin.host,
+                senderPort: origin.port,
+                configuredServer: server
+            )
+        } catch let error as NativeBridgeError {
+            if let rawID = body["id"] as? String, !rawID.isEmpty,
+               case .untrustedFrameOrOrigin = error
+            {
+                // Silently ignore untrusted frames without leaking details.
+                return
+            }
+            if let rawID = body["id"] as? String, !rawID.isEmpty {
+                rejectNative(requestID: rawID, code: "INVALID_REQUEST", message: error.localizedDescription)
+            }
+            return
+        } catch {
+            return
+        }
+
+        switch request {
+        case .getPlatformInfo(let requestID):
+            let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.0.0"
+            let device = UIDevice.current
+            let cameraReady = AVCaptureDevice.default(for: .video) != nil
+            let info = PlatformInfoResponse(
+                platform: "ios",
+                isNative: true,
+                bridgeVersion: NativeBridgeProtocol.bridgeVersion,
+                appVersion: appVersion,
+                osVersion: "\(device.systemName) \(device.systemVersion)",
+                deviceModel: device.model,
+                offlinePersistentStorage: dataStore.isPersistent,
+                capabilities: NativeBridgeCapabilities(
+                    barcodeScanner: cameraReady,
+                    receiptCamera: UIImagePickerController.isSourceTypeAvailable(.camera),
+                    photoLibrary: true,
+                    localOCR: true,
+                    haptics: true
+                ),
+                supportedBarcodeFormats: BomcadBarcodeFormat.defaultWarehouseFormats
+            )
+            resolveNative(requestID: requestID, payload: info)
+
+        case .scanBarcode(let requestID, let prompt, let formats):
+            guard let presenter = topViewController() else {
+                rejectNative(requestID: requestID, code: "PRESENTATION_UNAVAILABLE", message: "No active window available to present barcode scanner.")
+                return
+            }
+            let scanner = BarcodeScannerViewController(prompt: prompt, formats: formats) { [weak self] outcome in
+                guard let self else { return }
+                switch outcome {
+                case .scanned(let result):
+                    self.resolveNative(requestID: requestID, payload: result)
+                case .cancelled:
+                    self.rejectNative(requestID: requestID, code: "CANCELLED", message: "Barcode scan was cancelled.")
+                case .failed(let code, let msg):
+                    self.rejectNative(requestID: requestID, code: code, message: msg)
+                }
+            }
+            presenter.present(scanner, animated: true)
+
+        case .captureReceiptPhoto(let requestID, let source, let quality, let maxDimension):
+            guard let presenter = topViewController() else {
+                rejectNative(requestID: requestID, code: "PRESENTATION_UNAVAILABLE", message: "No active window available to present photo capture.")
+                return
+            }
+            let coordinator = NativePhotoCaptureCoordinator(
+                quality: quality,
+                maxDimension: maxDimension
+            ) { [weak self] outcome in
+                guard let self else { return }
+                self.activePhotoCoordinator = nil
+                switch outcome {
+                case .captured(let photo):
+                    self.resolveNative(requestID: requestID, payload: photo)
+                case .cancelled:
+                    self.rejectNative(requestID: requestID, code: "CANCELLED", message: "Receipt photo capture was cancelled.")
+                case .failed(let code, let msg):
+                    self.rejectNative(requestID: requestID, code: code, message: msg)
+                }
+            }
+            activePhotoCoordinator = coordinator
+            coordinator.present(from: presenter, source: source)
+        }
+    }
+
+    private func resolveNative<T: Encodable>(requestID: String, payload: T) {
+        do {
+            let json = try NativeBridgeProtocol.encodeJSONPayload(payload)
+            let js = WebChromeInjection.nativeResolveJS(requestID: requestID, jsonPayload: json)
+            webView.evaluateJavaScript(js) { _, _ in }
+        } catch {
+            rejectNative(requestID: requestID, code: "SERIALIZATION_ERROR", message: error.localizedDescription)
+        }
+    }
+
+    private func rejectNative(requestID: String, code: String, message: String) {
+        let js = WebChromeInjection.nativeRejectJS(requestID: requestID, code: code, message: message)
+        webView.evaluateJavaScript(js) { _, _ in }
+    }
 }
 
 // MARK: - WKScriptMessageHandler
 
 extension BomcadWebViewController: WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == NativeBridgeProtocol.handlerName {
+            handleNativeBridgeMessage(message)
+            return
+        }
+
         guard message.name == WebBridgeProtocol.handlerName,
               let body = message.body as? [String: Any]
         else {
@@ -273,7 +430,6 @@ extension BomcadWebViewController: WKScriptMessageHandler {
                 onBridgeMessage?(parsed)
             }
         } catch {
-            // Silently ignore untrusted frames; report explicit bridge decode errors when appropriate.
             if case WebBridgeError.blobExceedsLimit = error {
                 onExportFailed?(error.localizedDescription)
             } else if case WebBridgeError.invalidBlobEncoding = error {
@@ -367,7 +523,6 @@ extension BomcadWebViewController: WKNavigationDelegate {
 
     private func handleLoadError(_ error: any Error) {
         let nsError = error as NSError
-        // Ignore benign cancellations and download handoffs (WebKitErrorFrameLoadInterruptedByPolicyChange = 102).
         if nsError.code == NSURLErrorCancelled || (nsError.domain == "WebKitErrorDomain" && nsError.code == 102) {
             return
         }
@@ -479,7 +634,6 @@ extension BomcadWebViewController: WKUIDelegate {
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        // Confine `target="_blank"` links strictly to the configured server.
         let decision = WebNavigationPolicy.decideNavigation(
             url: navigationAction.request.url,
             isMainFrame: true,
@@ -491,7 +645,7 @@ extension BomcadWebViewController: WKUIDelegate {
             webView.load(navigationAction.request)
         case .download(let url):
             var req = URLRequest(url: url)
-            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.cachePolicy = .useProtocolCachePolicy
             webView.startDownload(using: req) { [weak self] download in
                 Task { @MainActor in
                     self?.attachDownload(download)

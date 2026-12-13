@@ -22,10 +22,6 @@ public struct PartPrintView: View {
                 FailureState("Couldn't show \(tab.current.name ?? "the print")", error: error)
             case .loaded(let view) where view.printFile == nil:
                 NoSliceView(resolution: view)
-                    .onAppear { tab.agentNote = view.brief(info: nil) }
-                    .onDisappear {
-                        if tab.agentNote == view.brief(info: nil) { tab.agentNote = nil }
-                    }
             case .loaded(let view):
                 TabStage(tab: tab) { stage in
                     PrintOverlay(tab: tab, stage: stage, resolution: view)
@@ -77,7 +73,7 @@ struct NoSliceView: View {
                 if resolution.model != nil || resolution.project != nil {
                     Text("Open \(resolution.title) in a slicer. Save the sliced file in this project to preview its layers here.")
                 } else {
-                    Text("Ask your agent to add a printable model or a sliced file for \(resolution.title).")
+                    Text("Add a printable model or a sliced file for \(resolution.title) to this project folder.")
                 }
             } actions: {
                 SlicerButton(resolution: resolution)
@@ -95,7 +91,6 @@ struct PrintOverlay: View {
     let tab: TabModel
     let stage: StageModel
     let resolution: PrintResolution
-    @State private var note: String?
     @State private var playback: PrintPlayback
 
     init(tab: TabModel, stage: StageModel, resolution: PrintResolution) {
@@ -156,14 +151,6 @@ struct PrintOverlay: View {
         }
         .background { PrintKeys(playback: playback) }
         .onAppear { playback.start() }
-        .onChange(of: playback.info, initial: true) { _, info in
-            guard let info, resolution.printFile == info.file else { return }
-            note = resolution.brief(info: info)
-            tab.agentNote = note
-        }
-        .onDisappear {
-            if tab.agentNote == note { tab.agentNote = nil }
-        }
         .task(id: stage.isLoading) {
             if !stage.isLoading && stage.failure == nil && stage.isShowing { await playback.loaded() }
         }

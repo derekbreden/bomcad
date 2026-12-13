@@ -16,6 +16,7 @@
 //!   re-running [`bomcad_sap_bridge::federate_and_audit`].
 
 pub mod invoice_match;
+pub mod proposal_bus;
 pub mod queue;
 pub mod sap_repair;
 pub mod shortage;
@@ -23,6 +24,14 @@ pub mod shortage;
 pub use invoice_match::{
     IncomingInvoicePayload, InvoiceMatchCopilotReport, InvoiceMatchRequest, parse_idoc_invoic02,
     parse_x12_810, run_invoice_match_copilot, run_invoice_match_copilot_x12_batch,
+};
+pub use proposal_bus::{
+    EVENT_ECO_PROPOSAL_RELEASED, EVENT_PROPOSAL_APPROVED, EVENT_PROPOSAL_CREATED,
+    EVENT_PROPOSAL_EXECUTED, EVENT_PROPOSAL_EXECUTION_CLAIMED, EVENT_PROPOSAL_EXECUTION_FAILED,
+    EVENT_PROPOSAL_REJECTED, EVENT_SAP_REPAIR_APPLIED, PROPOSAL_AGGREGATE_TYPE, ProposalBus,
+    ProposalBusSummary, ProposalKind, StageProposalRequest, VerificationContext,
+    build_proposal_deep_link, execute_books_op_in_vault, execute_bus_proposal_default,
+    execute_proposal, verify_proposal,
 };
 pub use queue::{
     AGGREGATE_TYPE, ApprovalProposal, ApprovalQueue, BlockedApInvoiceRecord,
@@ -34,14 +43,17 @@ pub use queue::{
     EVENT_STO_CREATED, IntercompanyAlignSide, InvoiceLineDiscrepancy, ProposalAction,
     ProposalRequest, ProposalSeverity, ProposalStatus, QueueSummary, SapRepairMutationRecord,
     SapTargetSystem, StockTransferOrderRecord, action_payload_accessible_to_actor,
-    is_agent_only_actor,
+    has_human_decision_role, is_agent_only_actor,
 };
 pub use sap_repair::{
     SapRepairCopilotReport, SapRepairVerification, ShadowMigrationReport, apply_approved_repairs,
     execute_and_apply_sap_repairs, run_sap_repair_copilot, run_sap_repair_from_anomalies,
 };
 pub use shortage::{
-    CrossPlantStockOption, ExpediteOption, ShortageCopilotReport, ShortageCopilotRequest,
-    SubstituteCandidate, SubstituteEvaluation, SubstituteFitMeasurement, SubstituteFitSpec,
-    measure_pair, run_shortage_copilot,
+    CrossPlantStockOption, DeterministicShortageReport, DeterministicShortageRequest,
+    ExpediteOption, RealPirBreak, RealVendorSourcing, ShortageCopilotReport,
+    ShortageCopilotRequest, ShortageRecommendation, SubstituteCandidate, SubstituteEvaluation,
+    SubstituteFitMeasurement, SubstituteFitSpec, SubstituteGeometryEvaluation, UnsourcedShortage,
+    VerifiedCrossPlantExcess, analyze_shortages_deterministic, evaluate_substitute_geometry,
+    measure_pair, run_shortage_copilot, stage_shortage_proposals,
 };

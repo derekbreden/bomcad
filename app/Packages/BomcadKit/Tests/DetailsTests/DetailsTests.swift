@@ -43,13 +43,31 @@ private func details() throws -> PartDetails {
     #expect(more == "and 40 more")
 }
 
-@Test func theSelectionIsOneRowWithTheWholePickAfterIdentityAndModel() throws {
-    let view = ViewSpec(view: "3d", name: "M-2", options: ["pick": .array([.string("a · face 1"), .string("a · edge 2")])])
-    let pick = pickText(stage: nil, view: view)
-    #expect(pick == "a · face 1\na · edge 2")
-    let sections = shownSections(try details().sections, pick: pick)
+@Test func theSelectionShowsStructuredPropertiesAfterIdentityAndModel() throws {
+    let pick = "file: cad/manifold.mesh\nsolid: manifold_body\nface: plane · n x=0.000 y=0.000 z=1.000\nclick: x=25.400 y=-12.700 z=50.800"
+    let view = ViewSpec(view: "3d", name: "M-2", options: ["pick": .string(pick)])
+    let resolvedPick = pickText(stage: nil, view: view)
+    #expect(resolvedPick == pick)
+    let live = SelectionDetails(
+        solid: "manifold_body",
+        part: "M-2",
+        faceIndex: 7,
+        mode: "face",
+        pointMm: [25.4, -12.7, 50.8],
+        label: "manifold_body · plane",
+        pick: pick,
+        box: BoundingBoxMm(min: [0, 0, 0], max: [120, 64, 40])
+    )
+    let sections = shownSections(try details().sections, pick: resolvedPick, selection: live)
     #expect(sections.map(\.title) == ["Identity", "Model", "Groups", "Selection", "Used in"])
-    #expect(sections[3].rows == [.copy(label: "Pick", "a · face 1\na · edge 2")])
+    let rows = sections[3].rows
+    #expect(rows.contains(.code(label: "Solid", "manifold_body")))
+    #expect(rows.contains(.code(label: "Part ID", "M-2")))
+    #expect(rows.contains(.value(label: "Feature", "Face #7 · Flat plane")))
+    #expect(rows.contains(.code(label: "World (mm)", "X 25.400, Y -12.700, Z 50.800 mm")))
+    #expect(rows.contains(.code(label: "World (in)", "X 1.0000, Y -0.5000, Z 2.0000 in")))
+    #expect(rows.contains(.value(label: "Box (mm)", "120.00 × 64.00 × 40.00 mm")))
+    #expect(rows.contains(.value(label: "Box (in)", "4.724 × 2.520 × 1.575 in")))
 }
 
 @Test func theStagesSelectionWinsOverTheLinksPicks() {
@@ -100,11 +118,12 @@ private func details() throws -> PartDetails {
     #expect(grouped("PM-0001") == "PM-0001")
 }
 
-@Test func theInspectorShowsIdentityOnceAndKeepsThePickAboveTheModel() throws {
+@Test func theInspectorShowsIdentityOnceAndKeepsTheSelectionAboveTheModelWithDualUnits() throws {
     let part = try details()
-    let groups = inspectorSections(shownSections(part.sections, pick: "bore"), item: part.item)
+    let groups = inspectorSections(shownSections(part.sections, pick: "bore", item: part.item), item: part.item)
     #expect(groups.map(\.title) == ["Selection", "Model", "Used in", "Groups"])
-    #expect(groups[0].rows == [.copy(label: "Pick", "bore")])
+    #expect(groups[0].rows == [.code(label: "Part ID", "M-2")])
+    #expect(groups[1].rows == [.value(label: "Size", "120 × 64 × 40 mm (4.724 × 2.520 × 1.575 in)")])
     #expect(groups[2].rows.first?.label == "Used in")
 }
 
@@ -135,7 +154,7 @@ private func details() throws -> PartDetails {
     ]
     let panel = inspectorSections(shownSections(raw, pick: nil), item: part)
     #expect(panel.map(\.title) == ["Model", "Documents", "Contains", "Groups", "Files"])
-    #expect(panel[0].rows == [.value(label: "Size", "80 × 20 × 30 mm")])
+    #expect(panel[0].rows == [.value(label: "Size", "80 × 20 × 30 mm (3.150 × 0.787 × 1.181 in)")])
     #expect(panel[1].rows == [
         .file(label: "Assembly", path: "docs/assembly.pdf", guide: guide),
         .file(label: "Group instructions", path: "docs/notes.md", guide: nil),
@@ -147,8 +166,8 @@ private func details() throws -> PartDetails {
 
 @Test func aPickedComponentOpensItsOwnModelAndPrintWithoutLosingTheAssembly() throws {
     let pick = "file: cad/mount.mesh\nsolid: top_cover\nface: plane · n x=0.000 y=0.000 z=1.000\nclick: x=0.000 y=0.000 z=1.000"
-    let selection = SelectionSummary(pick)
-    #expect(selection.title == "top cover · Flat face")
+    let selection = SelectionProperties(pick: pick)
+    #expect(selection.title == "top cover · Face · Flat plane")
     let reply = try JSONDecoder().decode(ViewDetails.self, from: Data(#"""
     {"sections":[],"components":[
       {"solids":["TOP_*"], "link":{"title":"Cover","view":{"view":"3d","name":"C"}},
@@ -156,9 +175,11 @@ private func details() throws -> PartDetails {
     ]}
     """#.utf8))
     let components = try #require(reply.components)
-    let rows = inspectorSections(shownSections([], pick: pick), item: nil, components: components)[0].rows
-    #expect(rows[0] == .copy(label: "Pick", pick))
-    guard case .links(_, let actions, _) = rows[1] else {
+    let rows = inspectorSections(shownSections([], pick: pick, components: components), item: nil, components: components)[0].rows
+    #expect(rows.contains(.code(label: "Solid", "top_cover")))
+    #expect(rows.contains(.code(label: "Part ID", "C")))
+    #expect(rows.contains(.value(label: "Feature", "Face · Flat plane")))
+    guard case .links(_, let actions, _) = rows.last else {
         Issue.record("No selected component actions")
         return
     }
@@ -167,8 +188,10 @@ private func details() throws -> PartDetails {
     #expect(actions[1].view == ViewSpec(view: "print", name: "Assembly", options: ["component": .string("C")]))
     let conflict = AssemblyComponent(solids: ["top_cover"], link: .init(title: "Other", view: .init(view: "parts", name: "other")), print: nil)
     #expect(AssemblyComponent.matching("top_cover", in: components + [conflict]) == nil)
-    #expect(SelectionSummary("solid: A\nsolid: B").title == "2 solids")
-    #expect(SelectionSummary("edge: circle ⌀8.000 · center x=0.000").title == "Circle · ⌀8.000 mm")
+    #expect(SelectionProperties(pick: "solid: A\nsolid: B").title == "2 solids")
+    let circle = SelectionProperties(pick: "edge: circle ⌀8.000 · center x=0.000 y=0.000 z=2.000")
+    #expect(circle.featureLabel == "Edge · Circle")
+    #expect(circle.measurement == "⌀8.000 mm (0.3150 in)")
 }
 
 @Test func filesStayInTheProjectAndOnlyKnownTextCanBeRead() throws {

@@ -88,7 +88,6 @@ enum MainMenu {
         menu.addItem(item("Select All", #selector(NSText.selectAll(_:)), "a"))
         menu.addItem(.separator())
         menu.addItem(item("Copy Link", #selector(ProjectWindowController.copyLink(_:)), "c", [.command, .shift]))
-        menu.addItem(item("Copy Pick", #selector(ProjectWindowController.copyPick(_:)), "c", [.command, .option]))
         menu.addItem(item("Copy Picture", #selector(ProjectWindowController.copyPicture(_:))))
         menu.addItem(item("Save Picture…", #selector(ProjectWindowController.savePicture(_:)), "s", [.command, .shift]))
         return menu

@@ -2,7 +2,7 @@
   "name": "bomcad",
   "displayName": "Bomcad",
   "version": "0.1.0",
-  "description": "Inspect 3D CAD models (.mesh, .glb, .stl) in a custom file viewer or side panel, pick faces straight into prompts, and measure hardware projects with Bomcad.",
+  "description": "Connect your harness to Bomcad across Engineering (3D CAD viewer & checks), Operations (MRP, 21-entity Master Data, FIFO stock), and Books (dual-basis accounting), staging verified drafts into Pending Review with clickable deep links.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Derek Bredensteiner",
@@ -11,8 +11,8 @@
   "homepage": "https://bomcad.com",
   "repository": "https://github.com/derekbreden/bomcad",
   "suggestedPrompts": [
-    "Show the pump mount assembly in the 3D side panel",
-    "Check clearances and fits in this hardware project",
-    "Inspect the bracket model and highlight any overlapping parts"
+    "Show the pump mount assembly in the 3D side panel and check clearances",
+    "Summarize cash, AR/AP aging, and uncategorized bank lines in Books",
+    "Run an MRP what-if for a rush order and stage a verified PO proposal"
   ]
 }

@@ -56,14 +56,47 @@ public enum DeepLinkRouter {
 
         case "books":
             let sectionRaw = segments.count > 1 ? segments[1] : "review"
-            let section = BooksSection(rawValue: sectionRaw) ?? .review
+            let section = Self.parseBooksSection(sectionRaw)
             return .books(section)
 
+        case "operations":
+            let routeRaw = segments.count > 1 ? segments[1] : "overview"
+            return .operations(Self.parseOperationsRoute(routeRaw))
+
         default:
-            if let ops = OperationsRoute(rawValue: routePart) {
-                return .operations(ops)
-            }
-            return .operations(.overview)
+            return .operations(Self.parseOperationsRoute(routePart))
+        }
+    }
+
+    private static func parseBooksSection(_ raw: String) -> BooksSection {
+        if let direct = BooksSection(rawValue: raw) {
+            return direct
+        }
+        switch raw.lowercased() {
+        case "overview", "inbox": return .review
+        case "bills", "expenses", "receipts", "vendors", "money-out": return .moneyOut
+        case "invoices", "customers", "quotes", "money-in": return .moneyIn
+        case "accounts", "reconcile", "transfers": return .banking
+        case "close", "reports", "statements", "builds-close": return .buildsClose
+        default: return .review
+        }
+    }
+
+    private static func parseOperationsRoute(_ raw: String) -> OperationsRoute {
+        if let direct = OperationsRoute(rawValue: raw) {
+            return direct
+        }
+        switch raw.lowercased() {
+        case "proposals", "approvals": return .copilots
+        case "planning", "md04", "md07": return .mrp
+        case "inventory", "stock", "remnants": return .ledger
+        case "shop-floor", "shop_floor", "work-orders": return .mes
+        case "warehouse", "wms", "maintenance": return .wmsPm
+        case "sales", "quotes", "atp": return .sapAtp
+        case "field-service", "field_service", "routes": return .field
+        case "journal", "accounting", "gl": return .finance
+        case "ecm", "changes": return .etoEcm
+        default: return .overview
         }
     }
 

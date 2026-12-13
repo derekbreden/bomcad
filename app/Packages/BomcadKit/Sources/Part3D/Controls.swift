@@ -67,7 +67,7 @@ struct ControlsCapsule: View {
     }
 }
 
-/// Above the controls while something is selected: its name, Copy Pick, Isolate, Hide, Frame.
+/// Above the controls while something is selected: its name, Isolate, Hide, Frame.
 struct SelectionCapsule: View {
     let selection: StagePick
     let model: StageModel
@@ -91,8 +91,6 @@ struct SelectionCapsule: View {
                     .frame(maxWidth: 220)
                     .help(selection.label)
                 Divider().frame(height: 18)
-                CopyButton("Copy Pick", text: selection.pick)
-                    .help("Copy Pick (⌥⌘C)")
                 Button("Isolate", systemImage: "circle.dashed.inset.filled") { options.isolate(selection.solid) }
                     .help("Show \(selection.solid) by itself")
                 Button("Hide", systemImage: "eye.slash") {

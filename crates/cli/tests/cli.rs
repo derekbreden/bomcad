@@ -404,7 +404,12 @@ fn mcp_speaks_json_rpc_on_stdio() {
             "project", "parts", "part", "bom", "link", "picture", "measure", "compare", "fit", "print", "checks",
             "pick", "reference", "view_3d", "open_model_file", "viewer_bytes",
             "erp_overview", "erp_configure", "erp_what_if", "erp_atp", "erp_pick_spare", "erp_reconcile_hsm",
-            "erp_copilot_shortage", "erp_copilot_invoice_match", "erp_copilot_sap_repair", "erp_approval_queue"
+            "erp_copilot_shortage", "erp_copilot_invoice_match", "erp_copilot_sap_repair", "erp_approval_queue",
+            "books_summary", "books_statements", "books_dimension_pnl", "books_stock", "books_invoices",
+            "books_bills", "books_bank_lines", "books_1099", "books_job_profitability",
+            "master_search", "proposals_list",
+            "propose_bank_categorizations", "propose_vendor_bill", "propose_quote", "propose_batch_invoices",
+            "propose_po", "propose_build", "propose_journal", "propose_eco"
         ]
     );
     let reply = &lines[2]["result"];
@@ -818,7 +823,11 @@ fn every_tool_answers_as_a_command_in_lines() {
     let json = json_of(&bomcad(&pump, &["--no-daemon", "--json", "print", "PM-0003", "plate=1"]));
     assert_eq!((json["result"]["seconds"].as_f64(), json["result"]["stale"].as_bool()), (Some(2211.0), Some(false)), "{json}");
     let primer = lines(&["--no-daemon", "reference"]);
-    assert!(primer.starts_with("bomcad answers questions") && primer.contains("Topics, each printed in full by `bomcad reference TOPIC`: project, costs, rules, links, picks, requests."), "{primer}");
+    assert!(
+        primer.starts_with("bomcad connects external agent harnesses")
+            && primer.contains("Topics, each printed in full by `bomcad reference TOPIC`: project, costs, rules, links, picks, requests."),
+        "{primer}"
+    );
     assert!(lines(&["--no-daemon", "reference", "links"]).starts_with("# Links, version 1"));
     let wrong = bomcad(&pump, &["--no-daemon", "print", "PM-0003", "plat=2"]);
     assert_eq!(wrong.status.code(), Some(1));

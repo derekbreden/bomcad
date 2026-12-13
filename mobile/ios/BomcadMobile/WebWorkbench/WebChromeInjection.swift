@@ -2,8 +2,11 @@ import Foundation
 import BomcadMobileCore
 
 /// Generates origin-verified, main-frame-only JavaScript injected into the connected
-/// Bomcad server's web/erp views so native iOS owns the single hierarchy (no duplicated
-/// topbar or sidebar) while preserving live server ERP, Books, and 3D viewer functionality.
+/// Bomcad server's `web/app` (and legacy `web/erp`) views so:
+/// 1. Native iOS owns the single navigation hierarchy without duplicated topbar/sidebar chrome.
+/// 2. 2×2 `Comfortable | Dense × Light | Dark` display settings stay synchronized across native and web.
+/// 3. `window.bomcadNative` exposes the identical cross-platform native bridge (`scanBarcode()`,
+///    `captureReceiptPhoto()`, `getPlatformInfo()`) as `mobile/android/src/native-bridge.ts`.
 enum WebChromeInjection {
     static func bootstrapScript(
         configuredOrigin: ServerOrigin,
@@ -14,7 +17,9 @@ enum WebChromeInjection {
         let originJSON = jsStringLiteral(configuredOrigin.displayString)
         let themeModeJSON = jsStringLiteral(appearance.rawValue)
         let densityJSON = jsStringLiteral(density.rawValue)
-        let handlerJSON = jsStringLiteral(WebBridgeProtocol.handlerName)
+        let bridgeHandlerJSON = jsStringLiteral(WebBridgeProtocol.handlerName)
+        let nativeHandlerJSON = jsStringLiteral(NativeBridgeProtocol.handlerName)
+        let bridgeVersionJSON = jsStringLiteral(NativeBridgeProtocol.bridgeVersion)
         let maxBytes = WebNavigationPolicy.maxBlobDownloadBytes
 
         let extraFocused3DCSS = focused3DViewport ? """
@@ -37,8 +42,12 @@ enum WebChromeInjection {
           }
           window.__bomcadIOSBridgeInstalled = true;
 
-          const HANDLER = \(handlerJSON);
+          const HANDLER = \(bridgeHandlerJSON);
+          const NATIVE_HANDLER = \(nativeHandlerJSON);
+          const BRIDGE_VERSION = \(bridgeVersionJSON);
           const MAX_BLOB_BYTES = \(maxBytes);
+
+          document.documentElement.setAttribute("data-native-shell", "ios");
 
           function post(payload) {
             try {
@@ -50,9 +59,78 @@ enum WebChromeInjection {
             } catch (_) {}
           }
 
-          // 1. Single-hierarchy CSS: hide duplicated web topbar, sidebar, and drawer scrim
-          //    while preserving DOM controls (#books-vault-select, #entity-select) so
-          //    native navigation can sync state cleanly.
+          // 0. Unified `window.bomcadNative` bridge (exact parity with mobile/android/src/native-bridge.ts).
+          const nativePending = new Map();
+          let nativeSeq = 0;
+
+          function invokeNative(action, options) {
+            return new Promise(function (resolve, reject) {
+              if (window.location.origin !== EXPECTED_ORIGIN) {
+                reject(Object.assign(new Error("Origin mismatch for bomcadNative."), { code: "ORIGIN_MISMATCH" }));
+                return;
+              }
+              const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[NATIVE_HANDLER];
+              if (!h || typeof h.postMessage !== "function") {
+                reject(Object.assign(new Error("Native bridge handler unavailable."), { code: "BRIDGE_UNAVAILABLE" }));
+                return;
+              }
+              const id = "bn-ios-" + (++nativeSeq) + "-" + Date.now();
+              nativePending.set(id, { resolve: resolve, reject: reject });
+              try {
+                h.postMessage({ id: id, action: action, options: options || {} });
+              } catch (err) {
+                nativePending.delete(id);
+                reject(Object.assign(new Error(String(err || "Failed to post native bridge request.")), { code: "POST_FAILED" }));
+              }
+            });
+          }
+
+          window.__bomcadNativeResolve = function (id, payload) {
+            const entry = nativePending.get(id);
+            if (!entry) return;
+            nativePending.delete(id);
+            entry.resolve(payload);
+          };
+
+          window.__bomcadNativeReject = function (id, code, message) {
+            const entry = nativePending.get(id);
+            if (!entry) return;
+            nativePending.delete(id);
+            const err = new Error(message || "Native bridge error");
+            err.code = code || "NATIVE_ERROR";
+            entry.reject(err);
+          };
+
+          const bomcadNative = Object.freeze({
+            platform: "ios",
+            bridgeVersion: BRIDGE_VERSION,
+            getPlatformInfo: function () {
+              return invokeNative("getPlatformInfo", {});
+            },
+            scanBarcode: function (options) {
+              return invokeNative("scanBarcode", options || {});
+            },
+            captureReceiptPhoto: function (options) {
+              return invokeNative("captureReceiptPhoto", options || {});
+            }
+          });
+          try {
+            Object.defineProperty(window, "bomcadNative", {
+              value: bomcadNative,
+              writable: false,
+              configurable: false,
+              enumerable: true
+            });
+          } catch (_) {
+            window.bomcadNative = bomcadNative;
+          }
+          try {
+            window.dispatchEvent(new CustomEvent("bomcad:native-ready", {
+              detail: { platform: "ios", bridgeVersion: BRIDGE_VERSION }
+            }));
+          } catch (_) {}
+
+          // 1. Single-hierarchy CSS: hide duplicated legacy web/erp chrome while respecting web/app layout.
           const styleText = `
             .erp-shell > header.topbar { display: none !important; }
             #sidebar, #nav-scrim { display: none !important; }
@@ -79,26 +157,36 @@ enum WebChromeInjection {
             document.addEventListener("DOMContentLoaded", ensureStyle, { once: true });
           }
 
-          // 2. Display synchronization (appearance + density) without touching RBAC/role state.
+          // 2. 2x2 Display synchronization (`Comfortable | Dense` x `Light | Dark` + System)
+          //    aligned with both unified `web/app` (`data-theme`, `data-density`) and legacy `web/erp`.
           function applyDisplay(mode, density) {
             try {
               const root = document.documentElement;
               const nextDensity = density === "dense" ? "dense" : "comfortable";
               root.setAttribute("data-density", nextDensity);
+              localStorage.setItem("bomcad.density", nextDensity);
               localStorage.setItem("bomcad.erp.density", nextDensity);
 
               const nextMode = (mode === "light" || mode === "dark" || mode === "system") ? mode : "system";
               const dark = nextMode === "dark" || (nextMode === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+              const resolvedTheme = dark ? "dark" : "light";
               root.setAttribute("data-theme-mode", nextMode);
-              root.setAttribute("data-theme", dark ? "dark" : "light");
+              root.setAttribute("data-theme", resolvedTheme);
+              root.style.colorScheme = resolvedTheme;
+              localStorage.setItem("bomcad.theme", resolvedTheme);
+              localStorage.setItem("bomcad.appearance", nextMode);
               localStorage.setItem("bomcad.erp.themeMode", nextMode);
-              localStorage.setItem("bomcad.erp.theme", dark ? "dark" : "light");
+              localStorage.setItem("bomcad.erp.theme", resolvedTheme);
+
+              window.dispatchEvent(new CustomEvent("bomcad:display-change", {
+                detail: { theme: resolvedTheme, appearance: nextMode, density: nextDensity }
+              }));
             } catch (_) {}
           }
           applyDisplay(\(themeModeJSON), \(densityJSON));
 
           // 3. Route & context observation with race-free queued sync for Books company vault
-          //    and Operations entity filter (survives async books.js/app.js renders).
+          //    and Operations entity filter (survives async mounts).
           let pendingBooksVault = null;
           let pendingEntityFilter = null;
           let lastHash = "";
@@ -165,8 +253,6 @@ enum WebChromeInjection {
           }
 
           function syncObservedSelects() {
-            // Drain queued native selections before reading DOM values so async view mounts
-            // never report a stale default company back to native iOS.
             applyPendingBooksVault();
             applyPendingEntityFilter();
 
@@ -221,7 +307,6 @@ enum WebChromeInjection {
             }
           }
 
-          // Expose strictly scoped helpers invoked by native SwiftUI controls.
           window.__bomcadIOS = {
             applyDisplay: applyDisplay,
             navigateHash: function (targetHash) {
@@ -399,6 +484,14 @@ enum WebChromeInjection {
 
     static func applyDisplayJS(appearance: AppAppearanceMode, density: AppDensityMode) -> String {
         "window.__bomcadIOS && window.__bomcadIOS.applyDisplay(\(jsStringLiteral(appearance.rawValue)), \(jsStringLiteral(density.rawValue)));"
+    }
+
+    static func nativeResolveJS(requestID: String, jsonPayload: String) -> String {
+        "window.__bomcadNativeResolve && window.__bomcadNativeResolve(\(jsStringLiteral(requestID)), \(jsonPayload));"
+    }
+
+    static func nativeRejectJS(requestID: String, code: String, message: String) -> String {
+        "window.__bomcadNativeReject && window.__bomcadNativeReject(\(jsStringLiteral(requestID)), \(jsStringLiteral(code)), \(jsStringLiteral(message)));"
     }
 
     static func jsStringLiteral(_ value: String) -> String {

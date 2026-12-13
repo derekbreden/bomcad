@@ -4,20 +4,29 @@
 //! forwarding live `Service` events via a weak subscriber, and emitting `remote.*`
 //! host events through the engine's `Gate`.
 
-use crate::{Gate, erp::Erp};
+use crate::Gate;
+use bomcad_erp_core::Role;
 use bomcad_remote::{
     DEFAULT_PAIR_TTL_SECONDS, DEFAULT_RELAY_URL, DEFAULT_WEB_URL, HostEventCallback, OpenProjects, RemoteManager, StartConfig,
 };
 use bomcad_render::model::Stage;
+use bomcad_server::{AppState, DefaultActorConfig, ServerConfig};
 use bomcad_service::Service;
 use serde_json::{Map, Value, json};
-use std::{io, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
+    time::Instant,
+};
 
 type Answer = Result<Value, (&'static str, String)>;
 
 pub(crate) struct Remote {
     manager: Arc<RemoteManager>,
     open_projects: Arc<OpenProjects>,
+    app_states: Mutex<BTreeMap<PathBuf, Weak<bomcad_server::state::ServerState>>>,
 }
 
 impl Remote {
@@ -30,11 +39,11 @@ impl Remote {
                 mgr.forward_service_event(event_json);
             }
         });
-        Self { manager, open_projects }
+        Self { manager, open_projects, app_states: Mutex::new(BTreeMap::new()) }
     }
 
     /// Answers `remote.*` requests before `Service::call`; returns `None` for any other op.
-    pub(crate) fn answer(&self, request: &str, erp: &Erp) -> Option<String> {
+    pub(crate) fn answer(&self, request: &str) -> Option<String> {
         if !request.contains("remote.") {
             return None;
         }
@@ -54,7 +63,7 @@ impl Remote {
             "remote.device.revoke" => self.device_revoke(fields),
             "remote.device.revoke_all" => self.device_revoke_all(fields),
             "remote.application.grant" | "remote.application.revoke" | "remote.application.vaults" => {
-                self.application(erp, op, fields)
+                self.application(op, fields)
             }
             "remote.mac_view" => self.mac_view(fields),
             other => Err(("unsupported", format!("no op named {other:?}"))),
@@ -176,13 +185,46 @@ impl Remote {
         Ok(json!(status))
     }
 
-    fn application(&self, erp: &Erp, op: &str, fields: &Map<String, Value>) -> Answer {
+    fn open_application_state(&self, root: &Path) -> anyhow::Result<AppState> {
+        let root = root.canonicalize()?;
+        anyhow::ensure!(root.is_dir(), "Choose an existing workspace folder.");
+        anyhow::ensure!(!root.join("vault.json").is_file(), "Open this company in Books.");
+        for file in [
+            "server.sqlite",
+            "server.sqlite-shm",
+            "server.sqlite-wal",
+            "server.sqlite-journal",
+        ] {
+            anyhow::ensure!(!root.join(file).is_symlink(), "Open the original workspace folder.");
+        }
+        let mut states = self
+            .app_states
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace unavailable."))?;
+        if let Some(inner) = states.get(&root).and_then(Weak::upgrade) {
+            return Ok(AppState { inner });
+        }
+        states.retain(|_, state| state.strong_count() != 0);
+        let actor = DefaultActorConfig {
+            role: Role::Auditor,
+            actor_id: "mac-auditor".into(),
+            display_name: "Mac reader".into(),
+        };
+        let config = ServerConfig::new(&root)
+            .with_default_actor(actor)
+            .with_hsm_path(Some(root.to_owned()));
+        let state = AppState::open_embedded(config)?;
+        states.insert(root, Arc::downgrade(&state.inner));
+        Ok(state)
+    }
+
+    fn application(&self, op: &str, fields: &Map<String, Value>) -> Answer {
         let project = required_text(fields, "project", op)?;
         let state = || {
             let root = self.open_projects.root_of(project)
                 .filter(|root| root.canonicalize().ok().as_ref() == Some(root))
                 .ok_or(("forbidden", "Open this project on the Mac first.".to_owned()))?;
-            erp.operations_state(&root, false)
+            self.open_application_state(&root)
                 .map_err(|_| ("unavailable", "The project workspace could not be opened.".to_owned()))
         };
         if op == "remote.application.vaults" {

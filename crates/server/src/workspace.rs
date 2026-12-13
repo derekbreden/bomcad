@@ -818,32 +818,40 @@ pub fn detect_hsm_root(workspace: &Path, explicit: Option<&Path>) -> Option<Path
     None
 }
 
-/// Resolves `web/erp/` static directory given optional `--web-dir`, workspace, CWD, executable,
-/// and compile-time repo root.
+/// Resolves the unified web application static bundle (`web/app/dist/` preferred, falling back
+/// to legacy `web/erp/` only if not yet built) given optional `--web-dir`, workspace, CWD,
+/// executable, and compile-time repo root.
 pub fn locate_web_erp_dir(explicit: Option<&Path>, workspace: &Path) -> Option<PathBuf> {
     if let Some(dir) = explicit {
         if dir.is_dir() {
             return Some(dir.to_path_buf());
         }
     }
-    let mut candidates = Vec::new();
-    candidates.push(workspace.join("web").join("erp"));
+    let mut roots = Vec::new();
+    roots.push(workspace.to_path_buf());
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("web").join("erp"));
+        roots.push(cwd);
     }
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors().take(5) {
-            candidates.push(anc.join("web").join("erp"));
+            roots.push(anc.to_path_buf());
         }
     }
-    let manifest_repo = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .map(|p| p.join("web").join("erp"));
-    if let Some(m) = manifest_repo {
-        candidates.push(m);
+    if let Some(m) = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2) {
+        roots.push(m.to_path_buf());
     }
-    candidates.into_iter().find(|p| p.is_dir())
+    // Prefer built unified React 19 / TS / Offline PWA bundle (`web/app/dist`).
+    for root in &roots {
+        let dist = root.join("web").join("app").join("dist");
+        if dist.join("index.html").is_file() {
+            return Some(dist);
+        }
+    }
+    // Fallback to legacy `web/erp/` if unified bundle has not been built.
+    roots
+        .into_iter()
+        .map(|r| r.join("web").join("erp"))
+        .find(|p| p.is_dir())
 }
 
 /// Resolves `web/viewer/` static directory for `<bomcad-viewer>`.
@@ -852,6 +860,9 @@ pub fn locate_web_viewer_dir(web_erp_dir: Option<&Path>, workspace: &Path) -> Op
     if let Some(erp) = web_erp_dir {
         if let Some(parent) = erp.parent() {
             candidates.push(parent.join("viewer"));
+            if let Some(grandparent) = parent.parent() {
+                candidates.push(grandparent.join("viewer"));
+            }
         }
     }
     candidates.push(workspace.join("web").join("viewer"));

@@ -119,7 +119,7 @@ pub(crate) fn view_3d(tools: &Tools, arguments: &Map<String, Value>) -> Out<Tool
     if text(arguments, "project").is_none() && text(arguments, "scene").is_none() {
         return Ok(ToolResult::Json(json!({
             "empty": true,
-            "message": "Ask your agent to show a part or model, or drop a .mesh, .glb, or .stl file here.",
+            "message": "Call view_3d with a project or model, or drop a .mesh, .glb, or .stl file here.",
         })));
     }
     let (place, model) = resolve_target(tools, arguments)?;

@@ -13,11 +13,13 @@ import {
 } from "./api.js";
 import { applicationAccess } from "./application.js";
 import { bomcadMark, clear, createToaster, h, icon } from "./dom.js";
+import { createE2eeFetch } from "./e2ee-fetch.js";
 import {
   AREA_LABELS,
   DESTINATIONS,
   SELECTION_MODES,
   assessSelectionForMode,
+  availableTenants,
   declaredFitsFromChecks,
   destinationForView,
   findPartByName,
@@ -71,7 +73,10 @@ export function mount(root, tunnel, session = {}) {
     themePref: readStorage(STORAGE_THEME) || "auto", // "auto" | "light" | "dark"
     status: { state: "connected", reason: "" },
     hostName: session.hostName || "Mac",
-    areas: supportedAreas(session, null),
+    areas: supportedAreas(session, null, null),
+    tenants: availableTenants(session, null, null),
+    activeTenant: null,
+    lastProjectsMeta: null,
     projects: [],
     projectHandle: null,
     partsData: { sections: [], all: [], total: 0 },
@@ -110,19 +115,12 @@ export function mount(root, tunnel, session = {}) {
 
   let paired = null;
 
-  function activeRevisionPart() {
-    if (!state.projectHandle) return null;
-    const viewKind = normalizeViewKind(state.currentView?.view);
-    const inPartView = isSelectionModeView(viewKind) || (viewKind === "parts" && Boolean(state.currentView?.name));
-    if (!inPartView) return null;
-    const matched =
-      (state.currentView?.name ? findPartByName(state.partsData, state.currentView.name) : null) ||
-      (state.selectedPartName ? findPartByName(state.partsData, state.selectedPartName) : null);
-    if (matched) return matched.kind === "file" ? null : matched;
-    if (state.partsData.all.length > 0) return null;
-    const fallback = (viewKind !== "fit" ? state.currentView?.name : null) || state.selectedPartName || null;
-    return fallback ? { name: fallback, title: fallback } : null;
-  }
+  const fetchV2 = createE2eeFetch({
+    tunnel,
+    getProject: () => state.projectHandle,
+    getTenant: () => state.activeTenant,
+    isActive: () => state.status.state === "connected",
+  });
 
   // Shared context passed into every workspace view
   const ctx = {
@@ -130,17 +128,10 @@ export function mount(root, tunnel, session = {}) {
     session,
     assets,
     toast,
+    fetchV2,
     getEffectiveTheme,
     navigate: (viewObj, opts = {}) => navigateTo(viewObj, opts),
     openOnMac: (viewObj) => openOnMac(viewObj || currentMacView()),
-    canOpenRevisions: () => Boolean(paired?.scope?.revisions),
-    getRevisionPart: () => activeRevisionPart(),
-    openRevisions: (partId) => {
-      const project = activeProject();
-      if (!project || !paired?.scope?.revisions) return;
-      const targetPart = typeof partId === "string" && partId.trim() ? partId.trim() : activeRevisionPart()?.name;
-      paired.open(shell, "revisions", project.name, getEffectiveTheme(), targetPart);
-    },
     openInspector: () => {
       state.inspectorOpen = true;
       state.inspectorUserOverride = true;
@@ -564,27 +555,20 @@ export function mount(root, tunnel, session = {}) {
   );
 
   // --- Center Main Workspace ---
+  const emptyProjectsTitle = h("h1", null, "Open a project in Bomcad on your Mac");
   const emptyProjectsSub = h(
     "p",
     null,
     `Connected securely to ${state.hostName}. As soon as you open a project folder in Bomcad for Mac, it will appear here automatically.`,
   );
+  const emptyProjectsActions = h("div", { class: "bc-empty-actions" });
   const emptyProjectsEl = h(
     "div",
     { class: "bc-empty-screen hidden" },
     bomcadMark(52),
-    h("h1", null, "Open a project in Bomcad on your Mac"),
+    emptyProjectsTitle,
     emptyProjectsSub,
-    h(
-      "button",
-      {
-        class: "bc-btn bc-btn--primary",
-        type: "button",
-        onClick: () => refreshProjects({ showToast: true }),
-      },
-      icon("refresh", 15),
-      "Check again",
-    ),
+    emptyProjectsActions,
   );
 
   const mainStage = h(
@@ -804,7 +788,12 @@ export function mount(root, tunnel, session = {}) {
       h(
         "dl",
         { class: "bc-kv-list bc-kv-list--compact" },
-        kvRow("Scope", "Engineering · Paired Mac"),
+        kvRow(
+          "Scope",
+          state.areas.length > 1
+            ? state.areas.map((a) => AREA_LABELS[a] || a).join(" · ")
+            : "Engineering · Paired Host",
+        ),
         kvRow("Device", session.label || "Paired device"),
         session.prefix ? kvRow("Key", session.prefix, true) : null,
         session.appVersion ? kvRow("Bomcad", `v${session.appVersion}`, true) : null,
@@ -910,7 +899,7 @@ export function mount(root, tunnel, session = {}) {
     statusDot.className = `bc-conn-dot is-${s}`;
     statusText.textContent = s === "connected" ? `Connected · ${state.hostName}` : statusLabel();
     areaHostLabel.textContent = s === "connected" ? `Paired · ${state.hostName}` : `${statusLabel()} · ${state.hostName}`;
-    emptyProjectsSub.textContent = `Connected securely to ${state.hostName}. As soon as you open a project folder in Bomcad for Mac, it will appear here automatically.`;
+    renderEmptyWorkspace();
 
     if (s === "connected") {
       connBanner.classList.add("hidden");
@@ -958,31 +947,170 @@ export function mount(root, tunnel, session = {}) {
     if (state.devicePopoverOpen) renderDevicePopover();
   }
 
-  paired = applicationAccess(tunnel, () => state.projectHandle, grant => {
-    for (const brand of [sidebarAreaHeader.firstChild, mobileAreaBrand]) {
-      brand?.setAttribute("aria-haspopup", grant ? "dialog" : "false");
-      brand?.setAttribute("title", grant ? "Switch area" : "Engineering — Parts catalog");
-      brand?.classList.toggle("bc-can-switch", Boolean(grant));
+  function openArea(areaId, tenantSlug = state.activeTenant) {
+    if (areaId === "engineering") {
+      if (state.projectHandle) {
+        navigateToDestination("parts");
+      } else if (paired.scope?.v2) {
+        paired.open(shell, "engineering", {
+          projectName: "",
+          hostName: state.hostName,
+          theme: getEffectiveTheme(),
+          tenant: tenantSlug,
+        });
+      }
+      return;
     }
+    if (paired.scope?.[areaId]) {
+      const project = activeProject();
+      paired.open(shell, areaId, {
+        projectName: project?.name || "",
+        hostName: state.hostName,
+        theme: getEffectiveTheme(),
+        tenant: tenantSlug,
+      });
+      return;
+    }
+    const href = session?.areaUrls?.[areaId] || null;
+    if (href && typeof window !== "undefined") {
+      window.open?.(href, "_blank", "noopener,noreferrer");
+    }
+  }
+
+  function renderEmptyWorkspace() {
+    clear(emptyProjectsActions);
+    const hasOps = Boolean(paired?.scope?.operations);
+    const hasBooks = Boolean(paired?.scope?.books);
+    const hasStandaloneAreas = hasOps || hasBooks;
+
+    if (hasStandaloneAreas) {
+      emptyProjectsTitle.textContent = `Connected to ${state.hostName}`;
+      emptyProjectsSub.textContent =
+        "No CAD project is open right now — switch directly to Operations or Books below, or open a CAD folder on your host for Engineering.";
+
+      if (state.tenants.length > 1) {
+        const tenantSelect = h(
+          "select",
+          {
+            class: "bc-tenant-select",
+            dataset: { role: "empty-tenant-select" },
+            "aria-label": "Active tenant",
+            onChange: (e) => {
+              state.activeTenant = e.target.value || null;
+              renderAreaCapabilities();
+            },
+          },
+          ...state.tenants.map((t) =>
+            h("option", { value: t.slug, selected: t.slug === state.activeTenant }, t.name),
+          ),
+        );
+        emptyProjectsActions.appendChild(tenantSelect);
+      }
+
+      if (hasOps) {
+        emptyProjectsActions.appendChild(
+          h(
+            "button",
+            {
+              class: "bc-btn bc-btn--primary",
+              type: "button",
+              dataset: { emptyArea: "operations" },
+              onClick: () => openArea("operations"),
+            },
+            "Open Operations",
+          ),
+        );
+      }
+      if (hasBooks) {
+        emptyProjectsActions.appendChild(
+          h(
+            "button",
+            {
+              class: hasOps ? "bc-btn" : "bc-btn bc-btn--primary",
+              type: "button",
+              dataset: { emptyArea: "books" },
+              onClick: () => openArea("books"),
+            },
+            "Open Books",
+          ),
+        );
+      }
+    } else {
+      emptyProjectsTitle.textContent = "Open a project in Bomcad on your Mac";
+      emptyProjectsSub.textContent = `Connected securely to ${state.hostName}. As soon as you open a project folder in Bomcad for Mac, it will appear here automatically.`;
+    }
+
+    emptyProjectsActions.appendChild(
+      h(
+        "button",
+        {
+          class: hasStandaloneAreas ? "bc-btn" : "bc-btn bc-btn--primary",
+          type: "button",
+          onClick: () => refreshProjects({ showToast: true }),
+        },
+        icon("refresh", 15),
+        "Check again",
+      ),
+    );
+  }
+
+  paired = applicationAccess(tunnel, () => state.projectHandle, (grant) => {
+    state.areas = supportedAreas(session, state.lastProjectsMeta, grant);
+    state.tenants = availableTenants(session, state.lastProjectsMeta, grant);
+    if (
+      state.tenants.length > 0 &&
+      (!state.activeTenant || !state.tenants.some((t) => t.slug === state.activeTenant))
+    ) {
+      state.activeTenant = grant?.activeTenant || state.tenants[0].slug;
+    } else if (state.tenants.length === 0) {
+      state.activeTenant = null;
+    }
+
+    const canSwitch = Boolean(grant && (grant.operations || grant.books));
+    for (const brand of [sidebarAreaHeader.firstChild, mobileAreaBrand]) {
+      brand?.setAttribute("aria-haspopup", canSwitch ? "dialog" : "false");
+      brand?.setAttribute("title", canSwitch ? "Switch area" : "Engineering — Parts catalog");
+      brand?.classList.toggle("bc-can-switch", canSwitch);
+    }
+    renderAreaCapabilities();
+    renderEmptyWorkspace();
+    if (state.devicePopoverOpen) renderDevicePopover();
     inspector.refresh();
   });
+
   function chooseArea() {
     if (!paired.scope) return navigateToDestination("parts");
     const project = activeProject();
+    const activeTenantObj = state.tenants.find((t) => t.slug === state.activeTenant) || state.tenants[0] || null;
     const sheet = h("dialog", { class: "bc-app-picker", "aria-label": "Switch area" });
-    const close = () => { sheet.close(); sheet.remove(); };
-    const handle = project?.handle;
+    const close = () => {
+      sheet.close();
+      sheet.remove();
+    };
     for (const id of ["engineering", "operations", "books"]) {
       if (id !== "engineering" && !paired.scope[id]) continue;
-      sheet.appendChild(h("button", {
-        type: "button", "aria-current": id === "engineering" ? "true" : "false",
-        onClick: () => {
-          close();
-          if (id !== "engineering" && paired.scope?.[id] && handle === state.projectHandle) {
-            paired.open(shell, id, project.name, getEffectiveTheme());
-          }
-        },
-      }, h("strong", null, AREA_LABELS[id]), h("span", null, id === "books" ? paired.scope.vault : project.name)));
+      const subtitle =
+        id === "books"
+          ? paired.scope.vault || activeTenantObj?.name || state.hostName
+          : id === "operations"
+            ? activeTenantObj?.name || project?.name || state.hostName
+            : project?.name || (paired.scope.v2 ? activeTenantObj?.name || state.hostName : "No CAD project open");
+      sheet.appendChild(
+        h(
+          "button",
+          {
+            type: "button",
+            dataset: { pickerArea: id },
+            "aria-current": id === "engineering" ? "true" : "false",
+            onClick: () => {
+              close();
+              openArea(id);
+            },
+          },
+          h("strong", null, AREA_LABELS[id]),
+          h("span", null, subtitle),
+        ),
+      );
     }
     sheet.appendChild(h("button", { type: "button", onClick: close }, "Cancel"));
     sheet.addEventListener("cancel", () => sheet.remove());
@@ -997,23 +1125,71 @@ export function mount(root, tunnel, session = {}) {
 
   function renderAreaCapabilities() {
     clear(areaLinksEl);
-    // Only show additional area pills (Operations / Books) if explicitly advertised by connection
     const extraAreas = state.areas.filter((a) => a !== "engineering");
-    if (!extraAreas.length) {
+    const hasInteractiveGrants = Boolean(paired?.scope && (paired.scope.operations || paired.scope.books));
+
+    if (!extraAreas.length && !hasInteractiveGrants) {
       areaLinksEl.classList.add("hidden");
       return;
     }
-    for (const areaId of extraAreas) {
-      const href = session?.areaUrls?.[areaId] || null;
-      if (!href) continue;
-      areaLinksEl.appendChild(
-        h(
-          "a",
-          { class: "bc-area-link", href, rel: "noopener noreferrer" },
-          AREA_LABELS[areaId] || areaId,
-        ),
-      );
+
+    if (hasInteractiveGrants) {
+      const switcher = h("div", {
+        class: "bc-area-switcher",
+        role: "group",
+        "aria-label": "Switch area",
+      });
+      for (const areaId of ["engineering", "operations", "books"]) {
+        if (areaId !== "engineering" && !paired.scope?.[areaId]) continue;
+        switcher.appendChild(
+          h(
+            "button",
+            {
+              class: `bc-area-pill ${areaId === "engineering" ? "is-active" : ""}`,
+              type: "button",
+              dataset: { areaSwitch: areaId },
+              "aria-current": areaId === "engineering" ? "true" : "false",
+              onClick: () => openArea(areaId),
+            },
+            AREA_LABELS[areaId] || areaId,
+          ),
+        );
+      }
+      areaLinksEl.appendChild(switcher);
+
+      if (state.tenants.length > 1) {
+        areaLinksEl.appendChild(
+          h(
+            "select",
+            {
+              class: "bc-tenant-select",
+              dataset: { role: "sidebar-tenant-select" },
+              "aria-label": "Active tenant",
+              onChange: (e) => {
+                state.activeTenant = e.target.value || null;
+                renderEmptyWorkspace();
+              },
+            },
+            ...state.tenants.map((t) =>
+              h("option", { value: t.slug, selected: t.slug === state.activeTenant }, t.name),
+            ),
+          ),
+        );
+      }
+    } else {
+      for (const areaId of extraAreas) {
+        const href = session?.areaUrls?.[areaId] || null;
+        if (!href) continue;
+        areaLinksEl.appendChild(
+          h(
+            "a",
+            { class: "bc-area-link", href, rel: "noopener noreferrer" },
+            AREA_LABELS[areaId] || areaId,
+          ),
+        );
+      }
     }
+
     areaLinksEl.classList.toggle("hidden", areaLinksEl.children.length === 0);
   }
 
@@ -1639,8 +1815,10 @@ export function mount(root, tunnel, session = {}) {
       const res = await tunnel.call("projects.list", {});
       const norm = normalizeProjects(res);
       state.loadingInitial = false;
+      state.lastProjectsMeta = res;
       state.projects = norm.projects;
-      state.areas = supportedAreas(session, res);
+      state.areas = supportedAreas(session, res, paired.scope);
+      state.tenants = availableTenants(session, res, paired.scope);
       renderAreaCapabilities();
       if (norm.hostName) state.hostName = norm.hostName;
       if (norm.active) {
@@ -1651,13 +1829,14 @@ export function mount(root, tunnel, session = {}) {
       renderProjectSwitcher();
 
       if (!state.projects.length) {
-        paired.reset();
         state.projectHandle = null;
         state.selectedPartName = null;
+        await paired.refresh();
         showWorkspace("parts");
+        renderEmptyWorkspace();
         renderSidebar();
         renderMobileNav();
-        if (showToast) toast("No projects open on Mac yet");
+        if (showToast) toast("No CAD projects open on host yet");
         return;
       }
 
@@ -1685,17 +1864,18 @@ export function mount(root, tunnel, session = {}) {
     if (!ev || typeof ev !== "object") return;
     switch (ev.event) {
       case "app.changed":
-        if (ev.project === state.projectHandle) paired.refresh();
+        if (!ev.project || ev.project === state.projectHandle) paired.refresh();
         break;
       case "projects.changed": {
         const norm = normalizeProjects({ projects: ev.projects });
         state.projects = norm.projects;
         renderProjectSwitcher();
         if (!state.projects.length) {
-          paired.reset();
           state.projectHandle = null;
           state.selectedPartName = null;
+          paired.refresh();
           showWorkspace("parts");
+          renderEmptyWorkspace();
           renderSidebar();
           renderMobileNav();
         } else if (!state.projects.some((p) => p.handle === state.projectHandle)) {

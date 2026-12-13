@@ -1,0 +1,19 @@
+{
+  "name": "Bomcad",
+  "short_name": "Bomcad",
+  "description": "Unified Engineering, Operations, and Books workspace with offline field sync.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#FCFDFD",
+  "theme_color": "#007A76",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

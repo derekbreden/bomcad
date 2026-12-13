@@ -6,6 +6,7 @@
 mod daemon;
 mod erp;
 mod mcp;
+mod migrate;
 mod places;
 mod project;
 mod say;
@@ -171,6 +172,8 @@ enum Action {
     Serve(erp::ServeArgs),
     /// Run live Horizon 4 ERP operations from the command line (reconcile-hsm, configure, compliance, graduate).
     Erp(erp::ErpArgs),
+    /// Import QuickBooks (.IIF/CSV/QBO JSON) or SAP LTMC extracts into a tenant vault with automatic tie-out.
+    Migrate(migrate::MigrateArgs),
     /// The resident daemon's state, if one is running.
     Status,
     /// Stop the resident daemon.
@@ -448,6 +451,18 @@ fn run() -> Result<i32> {
     let args = Args::from_arg_matches(&cli().get_matches()).unwrap_or_else(|e| e.exit());
     let started = Instant::now();
     let cwd = std::env::current_dir()?;
+    let command = match args.command {
+        Action::Migrate(migrate_args) => {
+            return migrate::run_migrate(
+                migrate_args,
+                &cwd,
+                args.root.as_deref(),
+                args.json,
+                started,
+            );
+        }
+        other => other,
+    };
     let start = match &args.root {
         Some(root) => cwd
             .join(root)
@@ -484,7 +499,8 @@ fn run() -> Result<i32> {
         direct: args.direct,
         config: args.config,
     };
-    let query = match args.command {
+    let query = match command {
+        Action::Migrate(_) => unreachable!("handled before --root canonicalize"),
         Action::Daemon => {
             daemon::serve(&socket, args.cache_mb, args.idle_minutes)?;
             return Ok(0);
@@ -505,8 +521,8 @@ fn run() -> Result<i32> {
                 "configuration": daemon::configuration(args.cache_mb), "running": client.running()}});
             return Ok(show(&context, &response, say::lines));
         }
-        Action::Status | Action::Stop => {
-            let stop = matches!(args.command, Action::Stop);
+        cmd @ (Action::Status | Action::Stop) => {
+            let stop = matches!(cmd, Action::Stop);
             let response =
                 client.ask_running(&json!({"op": if stop { "shutdown" } else { "status" }}));
             let response = response.unwrap_or_else(|| {

@@ -557,57 +557,35 @@ pass.run("assembly in 3D") {
     return (ok ? "PASS" : "FAIL", (seen.inside ? "drawn and framed whole: \(seen.why)" : "drawn but runs out of the clear area: \(seen.why)") + "; sidebar: \(pictures.said)")
 }
 
-// MARK: 3. Select on the stage, Details, and an outside read
+// MARK: 3. Select on the stage, Properties Inspector, and Face mode
 
-var selectedSolid: String?
 pass.run("select a part") {
     guard let window = driver.frontWindow, let image = pass.capture("before-click", window), let point = pass.modelPoint(image, window: window) else {
         return ("FAIL", "no model point to click")
     }
     driver.activate()
     driver.click(point)
-    if !wait(3, { pass.button("Copy Pick") != nil }) {
+    if !wait(3, { pass.button("Isolate") != nil }) {
         // A click on a window that is not key only brings it forward: click once more.
         driver.click(point)
     }
-    guard wait(5, { pass.button("Copy Pick") != nil }) else {
+    guard wait(5, { pass.button("Isolate") != nil }) else {
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == pass.pid
         return ("FAIL", "no selection capsule after clicks at \(Int(point.x)),\(Int(point.y)) (the app is \(front ? "" : "not ")frontmost)")
     }
     pause(1.5)
     _ = pass.capture("selected", window)
     let texts = pass.detailsText(window)
-    guard texts.contains("Selection"), !texts.contains(where: { $0.hasPrefix("file:") || $0.contains("solid: ") }) else {
-        return ("FAIL", "Details should identify the selection without displaying the raw pick")
+    guard texts.contains("Selection"), texts.contains("Solid"), texts.contains("World (mm)"), texts.contains("World (in)") else {
+        return ("FAIL", "Properties Inspector should show screenshot-legible Solid and dual mm/in coordinates")
     }
     let count = AX.readWhole(pass.pid)
     pause(1)
     guard driver.running else { return ("FAIL", "the app quit while its accessibility tree was read (\(count) elements)") }
-    return ("PASS", "Selection visible with Copy Pick available. Read \(count) elements.")
+    return ("PASS", "Selection capsule and Properties Inspector visible with dual mm/in coordinates. Read \(count) elements.")
 }
 
-// MARK: 4. Copy Pick
-
-var copiedPick: String?
-pass.run("Copy Pick") {
-    NSPasteboard.general.clearContents()
-    guard pressMenu(pass.pid, ["Edit", "Copy Pick"]) else { return ("FAIL", "Edit › Copy Pick is not enabled") }
-    pause(0.5)
-    guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return ("FAIL", "the clipboard is empty") }
-    copiedPick = text
-    selectedSolid = text.split(separator: "\n").first { $0.hasPrefix("solid: ") }.map { String($0.dropFirst(7)) }
-    guard selectedSolid != nil else { return ("FAIL", "No selected solid in the copied pick") }
-    let (read, status) = run(options.bomcad, ["--root", sampleRoot, "--no-daemon", "pick", "read", "--json", text])
-    guard status == 0, let reply = try? JSONSerialization.jsonObject(with: Data(read.utf8)) as? [String: Any] else {
-        return ("FAIL", "bomcad pick read refused it (exit \(status)): \(text.replacingOccurrences(of: "\n", with: " | "))")
-    }
-    let said = String(data: try! JSONSerialization.data(withJSONObject: reply), encoding: .utf8) ?? ""
-    let solid = selectedSolid ?? ""
-    guard solid.isEmpty || said.contains("\"\(solid)\"") else { return ("FAIL", "the pick reads to something other than \(solid): \(said.prefix(200))") }
-    return ("PASS", "the clipboard pick reads back to \(solid.isEmpty ? "a solid" : solid): \(text.replacingOccurrences(of: "\n", with: " | "))")
-}
-
-// MARK: 5. Face mode on the bracket's upright
+// MARK: 4. Face mode on the bracket's upright
 
 pass.run("face pick") {
     guard let window = show("3d/PM-0003?camera=right", titled: "Bracket") else { return ("FAIL", "the bracket's tab did not open") }
@@ -619,15 +597,10 @@ pass.run("face pick") {
     driver.click(CGPoint(x: frame.midX, y: frame.midY - 40))
     pause(1.5)
     _ = pass.capture("face", window)
-    NSPasteboard.general.clearContents()
-    pressMenu(pass.pid, ["Edit", "Copy Pick"])
-    pause(0.4)
-    let text = NSPasteboard.general.string(forType: .string) ?? ""
+    let texts = pass.detailsText(window)
     pass.button("Part")?.press()
-    guard !text.isEmpty else { return ("FAIL", "nothing selected by a Face click on the upright") }
-    let lines = text.split(separator: "\n").filter { !$0.hasPrefix("file:") && !$0.hasPrefix("sources:") }
-    let kind = lines.contains { $0.hasPrefix("face:") } ? "a face" : "no face line"
-    return (kind == "a face" ? "PASS" : "FAIL", "\(kind); Copy Pick wrote: \(lines.joined(separator: " | "))")
+    let hasFace = texts.contains { $0.contains("Face") }
+    return (hasFace ? "PASS" : "FAIL", "Properties Inspector face readout: \(texts.prefix(8).joined(separator: " | "))")
 }
 
 // MARK: 6. Copy Link and open it
@@ -658,7 +631,7 @@ pass.run("Copy Link") {
     guard let opened else { return ("FAIL", "the link opened no tab") }
     pause(2.5)
     _ = pass.capture("link-opened", opened)
-    let lit = pass.button("Copy Pick") != nil
+    let lit = pass.button("Isolate") != nil
     let picked = copied.contains("pick=")
     return (lit || !picked ? "PASS" : "FAIL", "the link (\(picked ? "with" : "without") a pick) opened “Pump mount” (\(before) → \(driver.windowList().count) windows); the selection is \(lit ? "lit" : "not lit")")
 }
@@ -935,7 +908,7 @@ pass.run("large project") {
     let image = pass.capture("large-orbited", window)
     if let point = pass.modelPoint(image, window: window) { driver.click(point) }
     pause(2)
-    let selected = pass.button("Copy Pick") != nil
+    let selected = pass.button("Isolate") != nil
     let count = AX.readWhole(pass.pid)
     _ = pass.capture("large-selected", window)
     guard driver.running else { return ("FAIL", said.joined(separator: "; ") + "; the app quit while its tree was read") }

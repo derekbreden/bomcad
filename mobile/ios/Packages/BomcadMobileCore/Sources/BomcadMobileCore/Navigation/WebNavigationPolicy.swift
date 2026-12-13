@@ -88,6 +88,12 @@ public enum WebNavigationPolicy {
         if !server.basePath.isEmpty && path.hasPrefix(server.basePath) {
             path = String(path.dropFirst(server.basePath.count))
         }
+        // `/api/v2/tenants/{tenant}/*` export & backup downloads
+        if path.hasPrefix("/api/v2/tenants/") {
+            if path.hasSuffix("/backup") { return true }
+            if path.contains("/exports/accountant/download") { return true }
+            if path.contains("/docs/") { return true }
+        }
         if path.hasPrefix("/api/books/vault/download") { return true }
         if path.hasPrefix("/api/books/attachment/") { return true }
         if path.hasPrefix("/api/books/invoice/") && path.hasSuffix("/pdf") { return true }

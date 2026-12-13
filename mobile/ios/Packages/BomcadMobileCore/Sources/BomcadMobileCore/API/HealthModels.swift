@@ -1,9 +1,13 @@
 import Foundation
 
-/// Response payload inside `GET /api/health` (`{ ok: true, data: ... }`).
+/// Response payload inside `GET /api/v2/health` or legacy `GET /api/health` (`{ ok: true, data: ... }`).
 public struct ServerHealth: Equatable, Sendable, Codable {
     public let status: String
+    public let apiVersion: String?
     public let version: String?
+    public let authMode: String?
+    public let storageBackend: String?
+    public let loopbackEnabled: Bool?
     public let workspace: String?
     public let workspaceName: String?
     public let mode: String?
@@ -15,7 +19,11 @@ public struct ServerHealth: Equatable, Sendable, Codable {
 
     public init(
         status: String,
+        apiVersion: String? = nil,
         version: String? = nil,
+        authMode: String? = nil,
+        storageBackend: String? = nil,
+        loopbackEnabled: Bool? = nil,
         workspace: String? = nil,
         workspaceName: String? = nil,
         mode: String? = nil,
@@ -26,7 +34,11 @@ public struct ServerHealth: Equatable, Sendable, Codable {
         webViewerAvailable: Bool = true
     ) {
         self.status = status
+        self.apiVersion = apiVersion
         self.version = version
+        self.authMode = authMode
+        self.storageBackend = storageBackend
+        self.loopbackEnabled = loopbackEnabled
         self.workspace = workspace
         self.workspaceName = workspaceName
         self.mode = mode
@@ -42,6 +54,10 @@ public struct ServerHealth: Equatable, Sendable, Codable {
         return lower == "ok" || lower == "healthy"
     }
 
+    public var isV2: Bool {
+        apiVersion?.lowercased() == "v2"
+    }
+
     public var displayWorkspaceName: String {
         if let name = workspaceName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             return name
@@ -54,7 +70,11 @@ public struct ServerHealth: Equatable, Sendable, Codable {
 
     enum CodingKeys: String, CodingKey {
         case status
+        case apiVersion = "api_version"
         case version
+        case authMode = "auth_mode"
+        case storageBackend = "storage_backend"
+        case loopbackEnabled = "loopback_enabled"
         case workspace
         case workspaceName = "workspace_name"
         case mode
@@ -68,7 +88,11 @@ public struct ServerHealth: Equatable, Sendable, Codable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         status = (try? c.decode(String.self, forKey: .status)) ?? "unknown"
+        apiVersion = try? c.decodeIfPresent(String.self, forKey: .apiVersion)
         version = try? c.decodeIfPresent(String.self, forKey: .version)
+        authMode = try? c.decodeIfPresent(String.self, forKey: .authMode)
+        storageBackend = try? c.decodeIfPresent(String.self, forKey: .storageBackend)
+        loopbackEnabled = try? c.decodeIfPresent(Bool.self, forKey: .loopbackEnabled)
         workspace = try? c.decodeIfPresent(String.self, forKey: .workspace)
         workspaceName = try? c.decodeIfPresent(String.self, forKey: .workspaceName)
         mode = try? c.decodeIfPresent(String.self, forKey: .mode)

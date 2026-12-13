@@ -42,8 +42,15 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_http._tcp</string>
+		<string>_bomcad._tcp</string>
+	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>Bomcad uses the camera to capture receipt photos for your company Books.</string>
+	<string>Bomcad uses the camera to scan warehouse bin, lot, MTR, and CNC traveler barcodes/QR codes and to capture receipt photos for your company Books.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Bomcad connects to local network Bomcad servers (such as http://192.168.x.x:3480 or http://*.local:3480) when you explicitly confirm and trust a local server address.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Bomcad reads selected photos so you can attach receipts to your company Books.</string>
 	<key>UIApplicationSceneManifest</key>

@@ -3159,11 +3159,15 @@ pub fn run_shortage_copilot_live(
     // Evaluate real actor-scoped baseline MRP (never synthesize fake demo stress demands).
     let baseline = run_mrp(&mrp_input)?;
 
-    // Build LIVE cross-plant unrestricted stock options strictly across actor-authorized transfer lanes.
+    // Build LIVE cross-plant excess unrestricted stock options strictly across actor-authorized
+    // transfer lanes (strictly excluding `ProjectQStock`/non-unrestricted buckets and subtracting
+    // the donor plant's own safety stock + open demands so source plants are never drained).
     let live_store = state.store();
     let mut cross_plant_options = Vec::new();
     for lane in &snap.transfer_lanes {
-        if lane.to_plant != plant {
+        if lane.to_plant != plant
+            || (lane.from_company == company && lane.from_plant == plant)
+        {
             continue;
         }
         if !actor.can_access_scope(&lane.from_company, Some(&lane.from_plant))
@@ -3177,54 +3181,45 @@ pub fn run_shortage_copilot_live(
                     && matches!(pos.key.bucket, StockBucket::Unrestricted)
                     && pos.on_hand > Decimal::ZERO
                 {
-                    cross_plant_options.push(CrossPlantStockOption {
-                        from_company: lane.from_company.clone(),
-                        from_plant: lane.from_plant.clone(),
-                        from_storage_location: pos.key.storage_location.clone(),
-                        to_storage_location: StorageLocation::new("RAW1"),
-                        part_id: pos.key.part_id.clone(),
-                        available_qty: pos.on_hand,
-                        unit: pos.base_unit,
-                        transit_working_days: lane.transit_working_days + lane.customs_days,
-                        transfer_cost_per_unit: lane.transfer_cost_per_unit,
-                        currency: lane.currency,
-                    });
+                    let source_safety: Decimal = full_mrp
+                        .parts
+                        .iter()
+                        .filter(|p| p.plant == lane.from_plant && p.part_id == pos.key.part_id)
+                        .map(|p| p.safety_stock.max(Decimal::ZERO))
+                        .sum();
+                    let source_demand: Decimal = full_mrp
+                        .independent_demands
+                        .iter()
+                        .filter(|d| d.plant == lane.from_plant && d.part_id == pos.key.part_id)
+                        .map(|d| d.qty.max(Decimal::ZERO))
+                        .sum();
+                    let excess_qty = (pos.on_hand - source_safety - source_demand).max(Decimal::ZERO);
+                    if excess_qty > Decimal::ZERO {
+                        cross_plant_options.push(CrossPlantStockOption {
+                            from_company: lane.from_company.clone(),
+                            from_plant: lane.from_plant.clone(),
+                            from_storage_location: pos.key.storage_location.clone(),
+                            to_storage_location: StorageLocation::new("RAW1"),
+                            part_id: pos.key.part_id.clone(),
+                            available_qty: excess_qty,
+                            unit: pos.base_unit,
+                            transit_working_days: lane.transit_working_days + lane.customs_days,
+                            transfer_cost_per_unit: lane.transfer_cost_per_unit,
+                            currency: lane.currency,
+                        });
+                    }
                 }
             }
         }
     }
 
-    // Build expedite options for Buy parts from actor-authorized workspace POs / MRP parts.
-    let default_vendor = snap
-        .vendors
-        .first()
-        .map(|v| v.id.clone())
-        .unwrap_or_else(|| VendorId::new("VEND-EXPEDITE-01"));
-    let mut expedite_options = Vec::new();
-    for part in &mrp_input.parts {
-        if matches!(part.make_or_buy, MakeOrBuy::Buy) {
-            let vendor_id = snap
-                .purchase_orders
-                .iter()
-                .filter(|po| actor.can_access_scope(&po.company, Some(&po.plant)))
-                .find(|po| po.lines.iter().any(|l| l.part_id == part.part_id))
-                .map(|po| po.vendor_id.clone())
-                .unwrap_or_else(|| default_vendor.clone());
-            expedite_options.push(ExpediteOption {
-                part_id: part.part_id.clone(),
-                vendor_id,
-                description: format!("Expedited Air Supply {}", part.part_id),
-                unit: Unit::Ea,
-                expedited_lead_days: (part.lead_days / 3).max(1),
-                expedited_unit_price: (part.unit_cost * dec("1.12")).round_dp(2),
-                currency: functional_currency,
-                fx_rate_to_functional: Decimal::ONE,
-            });
-        }
-    }
+    // Never fabricate synthetic `lead_days / 3` or `unit_cost * 1.12` expedite quotes and never
+    // fall back to `snap.vendors.first()`.
+    let expedite_options: Vec<ExpediteOption> = Vec::new();
 
     // Load REAL workspace CAD `.mesh` assemblies (or real parametric configurator CAD for
-    // `VT-MCR`/`HSM-CFG` product families) for `bomcad-fit` substitute verification.
+    // `VT-*`/`HSM-*` product families) for `bomcad-fit` substitute verification, using only
+    // real part metadata and real part-matched PO vendors (zero synthetic pricing/stock).
     let mut substitute_candidates = Vec::new();
     if input.include_3d_substitutes {
         let sub_target_part = baseline
@@ -3243,42 +3238,53 @@ pub fn run_shortage_copilot_live(
             && let Some(resolved) =
                 resolve_real_3d_substitute_scenes(state, &parent_id, &target_part_id)
         {
-            let base_cost = mrp_input
-                .parts
+            let target_part = mrp_input.parts.iter().find(|p| p.part_id == target_part_id);
+            let base_cost = target_part.map(|p| p.unit_cost).unwrap_or(Decimal::ZERO);
+            let base_lead_days = target_part.map(|p| p.lead_days).unwrap_or(0);
+            let matched_vendor = snap
+                .purchase_orders
                 .iter()
-                .find(|p| p.part_id == target_part_id)
-                .map(|p| p.unit_cost)
-                .unwrap_or_else(|| dec("850.00"));
+                .filter(|po| actor.can_access_scope(&po.company, Some(&po.plant)))
+                .find(|po| po.lines.iter().any(|l| l.part_id == target_part_id))
+                .map(|po| po.vendor_id.clone())
+                .unwrap_or_else(|| VendorId::new("UNASSIGNED"));
+
+            let primary_solid = resolved
+                .fit_specs
+                .first()
+                .and_then(|s| s.substitute_solids.first())
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_else(|| "CAD-SCENE".to_string());
 
             substitute_candidates.push(SubstituteCandidate {
-                substitute_part_id: PartId::new(format!("{}-ALT-FIT", target_part_id)),
+                substitute_part_id: PartId::new(format!("{target_part_id}-CAD-{primary_solid}")),
                 replaces_part_id: target_part_id.clone(),
                 parent_part_id: Some(parent_id.clone()),
-                description: format!("3D-Verified Drop-In Alternate for {target_part_id}"),
-                vendor_id: default_vendor.clone(),
+                description: format!("3D-Verified CAD Candidate for {target_part_id}"),
+                vendor_id: matched_vendor.clone(),
                 unit: Unit::Ea,
-                unit_cost: (base_cost * dec("1.04")).round_dp(2),
+                unit_cost: base_cost,
                 currency: functional_currency,
                 fx_rate_to_functional: Decimal::ONE,
-                lead_days: 2,
-                initial_stock: dec("25"),
+                lead_days: base_lead_days,
+                initial_stock: Decimal::ZERO,
                 assembly_scene: resolved.fit_scene,
                 fit_specs: resolved.fit_specs,
             });
 
             if let Some((clash_scene, clash_specs)) = resolved.clash_opt {
                 substitute_candidates.push(SubstituteCandidate {
-                    substitute_part_id: PartId::new(format!("{}-ALT-CLASH", target_part_id)),
+                    substitute_part_id: PartId::new(format!("{target_part_id}-CAD-INTERFERENCE")),
                     replaces_part_id: target_part_id.clone(),
                     parent_part_id: Some(parent_id),
-                    description: format!("Oversized Alternate for {target_part_id} (Clashes in 3D)"),
-                    vendor_id: default_vendor,
+                    description: format!("3D Interference Variant for {target_part_id}"),
+                    vendor_id: matched_vendor,
                     unit: Unit::Ea,
-                    unit_cost: (base_cost * dec("0.92")).round_dp(2),
+                    unit_cost: base_cost,
                     currency: functional_currency,
                     fx_rate_to_functional: Decimal::ONE,
-                    lead_days: 1,
-                    initial_stock: dec("50"),
+                    lead_days: base_lead_days,
+                    initial_stock: Decimal::ZERO,
                     assembly_scene: clash_scene,
                     fit_specs: clash_specs,
                 });

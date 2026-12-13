@@ -7,13 +7,21 @@ import BomcadMobileCore
 /// Single-source-of-truth session state for the connected Bomcad server.
 ///
 /// Guarantees:
-/// - Zero hardcoded accounts, demo servers, or persisted passwords.
-/// - Isolated `WKWebsiteDataStore.nonPersistent()` per connection; wiped completely on disconnect/sign-out.
-/// - Strict configured-server origin confinement across both native API requests and `WKWebView`.
-/// - Preserves server-enforced company permissions and active project/workspace/company context.
+/// - Zero hardcoded accounts, demo servers, or plaintext persisted tokens (tokens live only in iOS Keychain).
+/// - Persistent, per-server/tenant-isolated `WKWebsiteDataStore` (`forIdentifier:` on iOS 17+ with `.default()`
+///   fallback) so `web/app/`'s `IndexedDB` offline queue and Service Worker cache survive backgrounding,
+///   restarts, and airplane mode.
+/// - Explicit user trust confirmation + token auth required for plain-HTTP local/LAN servers
+///   (`http://192.168.x.x:3480`, `http://*.local:3480`), alongside `https://` and `https://bomcad.com/remote`
+///   E2EE paired relay.
+/// - Strict configured-server origin confinement across native API requests, `WKWebView`, and `window.bomcadNative`.
+/// - Books and Operations work standalone out of the box without requiring an open CAD project.
 @MainActor
 @Observable
 final class AppSession {
+    private static let appearanceDefaultsKey = "com.bomcad.mobile.appearance.v1"
+    private static let densityDefaultsKey = "com.bomcad.mobile.density.v1"
+
     // MARK: - Connection & Saved Non-Secret Profiles
 
     private let profileStore: ServerProfileStore
@@ -22,30 +30,33 @@ final class AppSession {
     private(set) var activeServer: ValidatedServerURL?
 
     private(set) var isConnecting = false
+    private(set) var isOfflineMode = false
     private(set) var connectionError: String?
     private(set) var requiresServerSignIn = false
 
-    // MARK: - Display Preferences (non-secret UI preferences)
+    // MARK: - 2×2 Display Preferences (`Comfortable | Dense` × `Light | Dark` + System)
 
-    var appearance: AppAppearanceMode = .system {
+    var appearance: AppAppearanceMode {
         didSet {
+            UserDefaults.standard.set(appearance.rawValue, forKey: Self.appearanceDefaultsKey)
             webController?.applyDisplay(appearance: appearance, density: density)
             focused3DController?.applyDisplay(appearance: appearance, density: density)
         }
     }
 
-    var density: AppDensityMode = .comfortable {
+    var density: AppDensityMode {
         didSet {
+            UserDefaults.standard.set(density.rawValue, forKey: Self.densityDefaultsKey)
             webController?.applyDisplay(appearance: appearance, density: density)
         }
     }
 
     // MARK: - Single-Hierarchy Navigation & Area Context
 
-    var destination: BomcadDestination = .engineering(EngineeringLocation(section: .parts))
+    var destination: BomcadDestination = .operations(.overview)
     var useWebFallbackForEngineering = false
 
-    // Preserved Engineering project context
+    // Preserved Engineering project context (optional; Books & Operations never require CAD)
     private(set) var engineeringManifest: EngineeringManifest?
     private(set) var isLoadingEngineering = false
     private(set) var engineeringError: BomcadAPIError?
@@ -57,15 +68,11 @@ final class AppSession {
     var materialsBuildQuantity: Int = 1
     private(set) var deepLinkNavigationNonce: Int = 0
 
-    // Engineering Agent Revision Requests (in-memory only; operator role is never forged silently)
-    private(set) var confirmedRevisionOperatorRole: RevisionOperatorRole?
-    private(set) var partRevisionQueue: EngineeringRevisionQueue?
-    private(set) var isLoadingRevisions = false
-    private(set) var isMutatingRevision = false
-    private(set) var revisionsError: BomcadAPIError?
-
-    // Preserved Operations workspace context
+    // Preserved Operations & `/api/v2/*` tenant context
     private(set) var health: ServerHealth?
+    private(set) var v2User: V2AuthMeResponse?
+    private(set) var v2Tenants: [V2TenantSummary] = []
+    var activeTenantSlug: String?
     var selectedOperationsRoute: OperationsRoute = .overview
     var selectedEntityFilter: String = ""
 
@@ -84,6 +91,7 @@ final class AppSession {
     private(set) var webController: BomcadWebViewController?
     private(set) var focused3DController: BomcadWebViewController?
 
+    private var activeBearerToken: String?
     private var exportVault: SessionExportVault?
     private(set) var exportedFiles: [ExportedFileItem] = []
     var activeToastMessage: String?
@@ -96,6 +104,13 @@ final class AppSession {
     init(profileStore: ServerProfileStore = ServerProfileStore()) {
         self.profileStore = profileStore
         self.savedProfiles = profileStore.loadProfiles()
+
+        let storedAppearance = UserDefaults.standard.string(forKey: Self.appearanceDefaultsKey)
+            .flatMap(AppAppearanceMode.init(rawValue:)) ?? .system
+        let storedDensity = UserDefaults.standard.string(forKey: Self.densityDefaultsKey)
+            .flatMap(AppDensityMode.init(rawValue:)) ?? .comfortable
+        self.appearance = storedAppearance
+        self.density = storedDensity
     }
 
     var isConnected: Bool {
@@ -113,7 +128,8 @@ final class AppSession {
             engineeringError: engineeringError,
             booksLoaded: booksProbeSucceeded,
             booksError: booksError,
-            requiresServerSignIn: requiresServerSignIn
+            requiresServerSignIn: requiresServerSignIn,
+            hasAuthorizedTenants: !v2Tenants.isEmpty || isOfflineMode
         )
     }
 
@@ -134,7 +150,16 @@ final class AppSession {
     }
 
     var canFilterOperationsCompanies: Bool {
-        AreaCapabilities.canSwitchOperationsCompany(companyCount: health?.companies.count ?? 0)
+        AreaCapabilities.canSwitchOperationsCompany(companyCount: effectiveCompanies.count)
+    }
+
+    var effectiveCompanies: [CompanySummary] {
+        if let activeTenant = v2Tenants.first(where: { $0.slug == activeTenantSlug }),
+           !activeTenant.companies.isEmpty
+        {
+            return activeTenant.companies
+        }
+        return health?.companies ?? []
     }
 
     var currentShareURL: URL? {
@@ -151,6 +176,11 @@ final class AppSession {
         return booksVaults.first(where: { $0.slug == slug })
     }
 
+    var lastConnectedProfile: ServerProfile? {
+        guard let id = profileStore.loadLastConnectedProfileID() else { return savedProfiles.first }
+        return savedProfiles.first(where: { $0.id == id }) ?? savedProfiles.first
+    }
+
     func contextTitle(for area: WorkArea) -> String {
         switch area {
         case .engineering:
@@ -159,6 +189,9 @@ final class AppSession {
             }
             return health?.displayWorkspaceName ?? area.fallbackSubtitle
         case .operations:
+            if let tenant = activeTenantSlug, !tenant.isEmpty {
+                return tenant
+            }
             return health?.displayWorkspaceName ?? area.fallbackSubtitle
         case .books:
             return selectedBooksVault?.displayName ?? (booksVaults.isEmpty ? "No company selected" : "Choose a company")
@@ -176,6 +209,9 @@ final class AppSession {
             }
             return "Project folder"
         case .operations:
+            if isOfflineMode {
+                return "Offline · Local queue active"
+            }
             if let health {
                 let status = health.isHealthy ? "Connected" : health.status
                 if !selectedEntityFilter.isEmpty {
@@ -197,77 +233,142 @@ final class AppSession {
 
     // MARK: - Connection Lifecycle
 
-    func connect(rawURL: String, label: String) async {
+    func connect(
+        rawURL: String,
+        label: String,
+        lanTrustConfirmed: Bool = false,
+        authToken: String? = nil
+    ) async {
         connectionError = nil
         let validated: ValidatedServerURL
         do {
             validated = try ServerURLPolicy.validate(rawURL)
+            try ServerURLPolicy.authorizeConnection(
+                to: validated,
+                lanTrustConfirmed: lanTrustConfirmed,
+                bearerToken: authToken
+            )
         } catch {
             connectionError = error.localizedDescription
             return
         }
 
+        let existing = savedProfiles.first(where: { $0.baseURLString == validated.baseURL.absoluteString })
         let profile = ServerProfile(
-            label: label,
+            id: existing?.id ?? UUID(),
+            label: label.isEmpty ? (existing?.label ?? "") : label,
             validatedURL: validated,
-            lastConnectedAt: Date()
+            lastConnectedAt: existing?.lastConnectedAt,
+            lanTrustConfirmed: validated.requiresExplicitLANTrust ? lanTrustConfirmed : true,
+            lastTenantSlug: existing?.lastTenantSlug
         )
-        await connect(profile: profile)
+        await connect(profile: profile, authTokenOverride: authToken, allowOfflineLaunch: false)
     }
 
-    func connect(profile: ServerProfile) async {
+    func connect(
+        profile: ServerProfile,
+        authTokenOverride: String? = nil,
+        allowOfflineLaunch: Bool = true
+    ) async {
         connectionError = nil
         isConnecting = true
         defer { isConnecting = false }
 
         let validated: ValidatedServerURL
+        let storedToken = KeychainTokenStore.load(forProfileID: profile.id)
+        let candidateToken = authTokenOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedToken = (candidateToken?.isEmpty == false) ? candidateToken : storedToken
+
         do {
             validated = try profile.validatedURL()
+            try ServerURLPolicy.authorizeConnection(
+                to: validated,
+                lanTrustConfirmed: profile.lanTrustConfirmed,
+                bearerToken: resolvedToken
+            )
         } catch {
             connectionError = error.localizedDescription
             return
         }
 
-        // Tear down any previous server's isolated web store, exports, and company/project state first.
+        // Tear down in-memory session pointers without destroying the persistent offline WKWebsiteDataStore.
         resetActiveSessionState()
 
-        let dataStore = WKWebsiteDataStore.nonPersistent()
+        // Use persistent per-server/tenant WKWebsiteDataStore so IndexedDB offline queues and
+        // Service Worker caches survive app restarts, backgrounding, and airplane mode.
+        let dataStore = BomcadWebViewController.makePersistentDataStore(
+            for: validated,
+            tenantSlug: profile.lastTenantSlug
+        )
         let vault = SessionExportVault()
-        let client = BomcadAPIClient(server: validated) { server in
-            await Self.readScopedCookies(from: dataStore, matching: server)
-        }
+        let tokenSnapshot = resolvedToken
+        let client = BomcadAPIClient(
+            server: validated,
+            cookieProvider: { server in
+                await Self.readScopedCookies(from: dataStore, matching: server)
+            },
+            tokenProvider: { _ in
+                tokenSnapshot
+            }
+        )
 
-        // Probe `/api/health` before activating.
-        // If a trusted HTTPS gateway responds 401/HTML login page, still allow connecting so the user
-        // can complete sign-in directly on their configured server inside the non-persistent web view.
         var initialHealth: ServerHealth?
         var signInNeeded = false
+        var launchedOffline = false
 
-        do {
-            initialHealth = try await client.fetchHealth()
-        } catch let apiError as BomcadAPIError {
-            if apiError.requiresSignIn {
-                signInNeeded = true
-            } else {
-                connectionError = apiError.localizedDescription
-                vault.clearAll()
-                return
+        // E2EE paired relay (`https://bomcad.com/remote`) serves static PWA assets directly inside WKWebView.
+        if !validated.isPairedRelay {
+            do {
+                initialHealth = try await client.fetchHealth()
+            } catch let apiError as BomcadAPIError {
+                if apiError.requiresSignIn {
+                    signInNeeded = true
+                } else if case .networkFailure = apiError,
+                          allowOfflineLaunch,
+                          profile.lastConnectedAt != nil
+                {
+                    launchedOffline = true
+                } else {
+                    connectionError = apiError.localizedDescription
+                    vault.clearAll()
+                    return
+                }
+            } catch {
+                if allowOfflineLaunch, profile.lastConnectedAt != nil {
+                    launchedOffline = true
+                } else {
+                    connectionError = error.localizedDescription
+                    vault.clearAll()
+                    return
+                }
             }
-        } catch {
-            connectionError = error.localizedDescription
-            vault.clearAll()
-            return
+        }
+
+        if let token = resolvedToken, !token.isEmpty {
+            KeychainTokenStore.save(token: token, forProfileID: profile.id)
+            // If connected to a v2 single-owner loopback server, exchange token for HttpOnly session cookie
+            // inside the persistent WKWebsiteDataStore so WKWebView requests authenticate seamlessly.
+            if !launchedOffline, initialHealth?.isV2 == true, initialHealth?.loopbackEnabled == true {
+                if let (_, cookies) = try? await client.exchangeV2LoopbackToken(token) {
+                    for cookie in cookies {
+                        await dataStore.httpCookieStore.setCookie(cookie)
+                    }
+                }
+            }
         }
 
         let updatedProfile = ServerProfile(
             id: profile.id,
             label: profile.label,
             validatedURL: validated,
-            lastConnectedAt: Date()
+            lastConnectedAt: launchedOffline ? profile.lastConnectedAt : Date(),
+            lanTrustConfirmed: profile.lanTrustConfirmed,
+            lastTenantSlug: profile.lastTenantSlug
         )
         if let updatedList = try? profileStore.upsert(updatedProfile) {
             savedProfiles = updatedList
         }
+        profileStore.setLastConnectedProfileID(updatedProfile.id)
 
         let controller = makeWebController(
             server: validated,
@@ -278,37 +379,68 @@ final class AppSession {
 
         self.activeProfile = updatedProfile
         self.activeServer = validated
+        self.activeBearerToken = resolvedToken
         self.webDataStore = dataStore
         self.exportVault = vault
         self.apiClient = client
         self.webController = controller
         self.health = initialHealth
         self.requiresServerSignIn = signInNeeded
+        self.isOfflineMode = launchedOffline
+        self.activeTenantSlug = updatedProfile.lastTenantSlug
 
-        if signInNeeded {
-            // Bring user straight to the server view to complete server-side authentication.
-            self.destination = .operations(.overview)
-        } else {
-            self.destination = .engineering(EngineeringLocation(section: .parts))
+        // Default to Operations so Books & Operations work directly without requiring an open CAD project.
+        self.destination = .operations(.overview)
+
+        if launchedOffline {
+            showToast("Opened in Offline Mode — queued changes will sync on reconnect.")
+        } else if !signInNeeded && !validated.isPairedRelay {
             await refreshAllContext()
         }
     }
 
     func deleteSavedProfile(_ profile: ServerProfile) {
+        KeychainTokenStore.delete(forProfileID: profile.id)
+        if let validated = try? profile.validatedURL() {
+            let tenant = profile.lastTenantSlug
+            Task {
+                await BomcadWebViewController.purgePersistentDataStore(for: validated, tenantSlug: tenant)
+            }
+        }
         savedProfiles = profileStore.remove(id: profile.id)
     }
 
-    /// Clears non-persistent cookies/storage, temporary exported files, and all in-memory
-    /// project/workspace/company context while returning to the Server Connection screen.
+    /// Leaves the active server while PRESERVING its persistent offline `WKWebsiteDataStore`
+    /// (so queued offline field visits, photo receipts, and warehouse scans are never lost).
     func disconnect() {
         resetActiveSessionState()
         connectionError = nil
     }
 
-    /// Wipes the active server's non-persistent web session and reloads cleanly without leaving the server.
-    func clearSessionAndReauthenticate() async {
+    /// Explicitly purges the active server's persistent offline cache, IndexedDB, cookies,
+    /// and Keychain token, then returns to the Server Connection screen.
+    func clearOfflineCacheAndDisconnect() async {
+        let serverToPurge = activeServer
+        let profileToPurge = activeProfile
+        let tenantToPurge = activeTenantSlug ?? profileToPurge?.lastTenantSlug
+
+        resetActiveSessionState()
+        connectionError = nil
+
+        if let profileID = profileToPurge?.id {
+            KeychainTokenStore.delete(forProfileID: profileID)
+        }
+        if let serverToPurge {
+            await BomcadWebViewController.purgePersistentDataStore(
+                for: serverToPurge,
+                tenantSlug: tenantToPurge
+            )
+        }
+    }
+
+    func retryReconnectFromOffline() async {
         guard let profile = activeProfile else { return }
-        await connect(profile: profile)
+        await connect(profile: profile, authTokenOverride: activeBearerToken, allowOfflineLaunch: true)
     }
 
     // MARK: - Context Refresh
@@ -316,6 +448,7 @@ final class AppSession {
     func refreshAllContext() async {
         await withTaskGroup(of: Void.self) { group in
             group.addTask { await self.refreshHealth() }
+            group.addTask { await self.refreshV2TenantsAndIdentity() }
             group.addTask { await self.refreshEngineering() }
             group.addTask { await self.refreshBooksVaults() }
         }
@@ -327,10 +460,10 @@ final class AppSession {
         do {
             let latest = try await apiClient.fetchHealth()
             health = latest
+            isOfflineMode = false
             requiresServerSignIn = false
-            // Reset entity filter if the server no longer lists it.
             if !selectedEntityFilter.isEmpty,
-               !latest.companies.contains(where: { $0.code == selectedEntityFilter })
+               !effectiveCompanies.contains(where: { $0.code == selectedEntityFilter })
             {
                 selectedEntityFilter = ""
                 webController?.selectEntityFilter("")
@@ -340,6 +473,52 @@ final class AppSession {
             if error.requiresSignIn {
                 requiresServerSignIn = true
                 reconcileActiveAreaWithCapabilities()
+            } else if case .networkFailure = error {
+                isOfflineMode = true
+            }
+        } catch {}
+    }
+
+    func refreshV2TenantsAndIdentity() async {
+        guard let apiClient else { return }
+        if let me = try? await apiClient.fetchV2AuthMe() {
+            v2User = me
+            requiresServerSignIn = false
+        }
+        do {
+            let list = try await apiClient.fetchV2Tenants()
+            v2Tenants = list.tenants
+            isOfflineMode = false
+            if let current = activeTenantSlug, list.tenants.contains(where: { $0.slug == current }) {
+                activeTenantSlug = current
+            } else {
+                activeTenantSlug = list.tenants.first?.slug
+            }
+
+            if let slug = activeTenantSlug, let profile = activeProfile, profile.lastTenantSlug != slug {
+                var updated = profile
+                updated.lastTenantSlug = slug
+                activeProfile = updated
+                if let listUpdated = try? profileStore.upsert(updated) {
+                    savedProfiles = listUpdated
+                }
+            }
+
+            // Populate Books vaults from v2 tenants if legacy `/api/books/vaults` didn't return entries.
+            if booksVaults.isEmpty && !list.tenants.isEmpty {
+                booksVaults = list.tenants.map(\.asBooksVaultEntry)
+                booksProbeSucceeded = true
+                booksError = nil
+                if selectedBooksVaultSlug == nil {
+                    selectedBooksVaultSlug = activeTenantSlug ?? booksVaults.first?.slug
+                }
+                if let slug = selectedBooksVaultSlug {
+                    webController?.selectBooksVault(slug)
+                }
+            }
+        } catch let error as BomcadAPIError {
+            if error.requiresSignIn {
+                requiresServerSignIn = true
             }
         } catch {}
     }
@@ -355,7 +534,6 @@ final class AppSession {
             engineeringError = nil
             requiresServerSignIn = false
 
-            // Keep previously selected part if still present; otherwise select the preferred root/model.
             if let current = selectedPartID, manifest.part(id: current) != nil {
                 selectedPartID = current
             } else {
@@ -401,96 +579,31 @@ final class AppSession {
                 webController?.selectBooksVault(slug)
             }
         } catch let error as BomcadAPIError {
-            booksError = error
-            if error.isPermissionDenied || error.isNotFound {
-                booksProbeSucceeded = false
-                booksVaults = []
-                selectedBooksVaultSlug = nil
-            }
-            if error.requiresSignIn {
-                requiresServerSignIn = true
+            // On v2 servers where `/api/books/vaults` returns 404, keep tenant-backed Books vaults alive.
+            if error.isNotFound && (health?.isV2 == true || !v2Tenants.isEmpty) {
+                if !v2Tenants.isEmpty {
+                    booksVaults = v2Tenants.map(\.asBooksVaultEntry)
+                    booksProbeSucceeded = true
+                    booksError = nil
+                    if selectedBooksVaultSlug == nil {
+                        selectedBooksVaultSlug = activeTenantSlug ?? booksVaults.first?.slug
+                    }
+                }
+            } else {
+                booksError = error
+                if error.isPermissionDenied || error.isNotFound {
+                    booksProbeSucceeded = false
+                    booksVaults = []
+                    selectedBooksVaultSlug = nil
+                }
+                if error.requiresSignIn {
+                    requiresServerSignIn = true
+                }
             }
         } catch {
             booksError = .networkFailure(error.localizedDescription)
         }
         reconcileActiveAreaWithCapabilities()
-    }
-
-    // MARK: - Engineering Revision Requests
-
-    /// Explicitly confirms or clears the in-session `X-Bomcad-Role` header for header-mode servers.
-    /// Never called automatically and never persisted across sessions.
-    func confirmRevisionOperatorRole(_ role: RevisionOperatorRole?) {
-        confirmedRevisionOperatorRole = role
-        revisionsError = nil
-    }
-
-    func loadRevisions(for partID: String) async {
-        guard let apiClient else { return }
-        isLoadingRevisions = true
-        revisionsError = nil
-        defer { isLoadingRevisions = false }
-
-        do {
-            let queue = try await apiClient.fetchEngineeringRevisions(
-                part: partID,
-                operatorRole: confirmedRevisionOperatorRole
-            )
-            partRevisionQueue = queue
-            revisionsError = nil
-            requiresServerSignIn = false
-        } catch let error as BomcadAPIError {
-            revisionsError = error
-            if error.requiresSignIn {
-                requiresServerSignIn = true
-            }
-        } catch {
-            revisionsError = .networkFailure(error.localizedDescription)
-        }
-    }
-
-    @discardableResult
-    func performRevisionAction(_ action: EngineeringRevisionActionRequest) async throws -> EngineeringRevisionMutation {
-        guard let apiClient else {
-            throw BomcadAPIError.networkFailure("Not connected to a Bomcad server.")
-        }
-        isMutatingRevision = true
-        revisionsError = nil
-        defer { isMutatingRevision = false }
-
-        do {
-            let mutation = try await apiClient.postEngineeringRevision(
-                action,
-                operatorRole: confirmedRevisionOperatorRole
-            )
-            partRevisionQueue = mutation.asQueue
-            revisionsError = nil
-            switch mutation.action.lowercased() {
-            case "request", "create":
-                showToast("Revision request submitted.")
-            case "correct", "update":
-                showToast("Revision request updated.")
-            case "approve":
-                showToast("Approval recorded in .bomcad/ only.")
-            case "reject":
-                showToast("Proposal rejected.")
-            case "withdraw":
-                showToast("Revision request withdrawn.")
-            default:
-                showToast("Revision queue updated.")
-            }
-            return mutation
-        } catch let error as BomcadAPIError {
-            revisionsError = error
-            if error.requiresSignIn {
-                requiresServerSignIn = true
-            }
-            throw error
-        } catch {
-            let wrapped = BomcadAPIError.networkFailure(error.localizedDescription)
-            revisionsError = wrapped
-            throw wrapped
-        }
     }
 
     func reconcileActiveAreaWithCapabilities() {
@@ -527,21 +640,23 @@ final class AppSession {
         booksVaults: [BooksVaultEntry] = [],
         booksProbeSucceeded: Bool = false,
         booksError: BomcadAPIError? = nil,
-        requiresServerSignIn: Bool = false
+        requiresServerSignIn: Bool = false,
+        v2Tenants: [V2TenantSummary] = []
     ) {
         self.health = health
+        self.v2Tenants = v2Tenants
         self.engineeringManifest = engineeringManifest
         self.engineeringError = engineeringError
-        self.booksVaults = booksVaults
-        self.booksProbeSucceeded = booksProbeSucceeded
+        self.booksVaults = booksVaults.isEmpty ? v2Tenants.map(\.asBooksVaultEntry) : booksVaults
+        self.booksProbeSucceeded = booksProbeSucceeded || !v2Tenants.isEmpty
         self.booksError = booksError
         self.requiresServerSignIn = requiresServerSignIn
         if let current = selectedBooksVaultSlug,
-           booksVaults.contains(where: { $0.slug == current })
+           self.booksVaults.contains(where: { $0.slug == current })
         {
             self.selectedBooksVaultSlug = current
         } else {
-            self.selectedBooksVaultSlug = booksVaults.first?.slug
+            self.selectedBooksVaultSlug = self.booksVaults.first?.slug
         }
         reconcileActiveAreaWithCapabilities()
     }
@@ -618,6 +733,9 @@ final class AppSession {
     func selectBooksCompany(slug: String) {
         guard booksVaults.contains(where: { $0.slug == slug }) else { return }
         selectedBooksVaultSlug = slug
+        if v2Tenants.contains(where: { $0.slug == slug }) {
+            activeTenantSlug = slug
+        }
         webController?.selectBooksVault(slug)
     }
 
@@ -651,7 +769,7 @@ final class AppSession {
         case .operations(let route):
             openOperations(route)
         case .books(let section):
-            // Preserves security invariant: URLs never silently override the active private company vault.
+            // URLs never silently override the active private company vault.
             openBooks(section)
         }
     }
@@ -727,7 +845,8 @@ final class AppSession {
         guard let apiClient else {
             throw BomcadAPIError.networkFailure("Not connected to a Bomcad server.")
         }
-        let record = try await apiClient.ingestReceipt(request)
+        let targetTenant = activeTenantSlug ?? (health?.isV2 == true ? request.vault : nil)
+        let record = try await apiClient.ingestReceipt(request, tenantSlug: targetTenant)
         showToast("Receipt \(record.receiptID) attached to Books.")
         if activeArea == .books {
             webController?.reload()
@@ -813,7 +932,6 @@ final class AppSession {
                 selectedPrintLayer = loc.layer
                 if let a = loc.fitA { selectedFitA = a }
                 if let b = loc.fitB { selectedFitB = b }
-                // Keep web fallback open if user explicitly navigated inside Engineering web views.
                 destination = .engineering(loc)
             case .operations(let route):
                 selectedOperationsRoute = route
@@ -863,6 +981,7 @@ final class AppSession {
         focused3DController = nil
         webDataStore = nil
         apiClient = nil
+        activeBearerToken = nil
 
         exportVault?.clearAll()
         exportVault = nil
@@ -870,8 +989,12 @@ final class AppSession {
 
         activeProfile = nil
         activeServer = nil
+        isOfflineMode = false
         requiresServerSignIn = false
         health = nil
+        v2User = nil
+        v2Tenants = []
+        activeTenantSlug = nil
 
         engineeringManifest = nil
         engineeringError = nil
@@ -883,12 +1006,6 @@ final class AppSession {
         materialsBuildQuantity = 1
         useWebFallbackForEngineering = false
 
-        confirmedRevisionOperatorRole = nil
-        partRevisionQueue = nil
-        isLoadingRevisions = false
-        isMutatingRevision = false
-        revisionsError = nil
-
         selectedOperationsRoute = .overview
         selectedEntityFilter = ""
 
@@ -898,7 +1015,7 @@ final class AppSession {
         selectedBooksSection = .review
         selectedBooksVaultSlug = nil
 
-        destination = .engineering(EngineeringLocation(section: .parts))
+        destination = .operations(.overview)
         isPresentingExportsSheet = false
         isPresentingReceiptSheet = false
         isPresentingConnectionSheet = false

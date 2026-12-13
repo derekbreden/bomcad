@@ -3,13 +3,45 @@ import Foundation
 private struct APIEnvelope<T: Decodable>: Decodable {
     let ok: Bool
     let data: T?
-    let error: String?
+}
+
+private struct V2StructuredError: Decodable {
+    let code: String?
+    let message: String?
 }
 
 private struct ErrorOnlyEnvelope: Decodable {
     let ok: Bool?
-    let error: String?
+    let errorString: String?
+    let errorObject: V2StructuredError?
     let message: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, error, message
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try? c.decodeIfPresent(Bool.self, forKey: .ok)
+        message = try? c.decodeIfPresent(String.self, forKey: .message)
+        if let str = try? c.decodeIfPresent(String.self, forKey: .error) {
+            errorString = str
+            errorObject = nil
+        } else if let obj = try? c.decodeIfPresent(V2StructuredError.self, forKey: .error) {
+            errorString = nil
+            errorObject = obj
+        } else {
+            errorString = nil
+            errorObject = nil
+        }
+    }
+
+    var resolvedMessage: String? {
+        if let m = errorObject?.message, !m.isEmpty { return m }
+        if let m = errorString, !m.isEmpty { return m }
+        if let m = message, !m.isEmpty { return m }
+        return nil
+    }
 }
 
 private final class OriginLockedRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
@@ -46,29 +78,31 @@ public struct DownloadedServerFile: Equatable, Sendable {
     }
 }
 
-/// Origin-confined, ephemeral HTTP client for a connected Bomcad server.
+/// Origin-confined HTTP client for a connected Bomcad `/api/v2/*` (and legacy `/api/*`) server.
 ///
 /// Security properties:
-/// - Uses `URLSessionConfiguration.ephemeral` (no persistent cache, no persistent cookies, no stored credentials).
 /// - Rejects any path or redirect escaping the configured server's origin.
-/// - Never silently forges privileged role/actor/company headers; relies on the server's
-///   authenticated session / gateway permissions and sends `X-Bomcad-Role` ONLY on
-///   `/api/engineering/revisions` when an operator explicitly confirms a header-mode role.
+/// - Sends `Authorization: Bearer <token>` and scoped cookies ONLY to exact same-origin requests.
+/// - Never sends legacy plaintext `X-Bomcad-Role`, `X-Bomcad-Actor`, or `X-Bomcad-Companies` headers.
 public final class BomcadAPIClient: Sendable {
     public typealias CookieProvider = @Sendable (ValidatedServerURL) async -> [HTTPCookie]
+    public typealias TokenProvider = @Sendable (ValidatedServerURL) async -> String?
 
     public let server: ValidatedServerURL
     private let session: URLSession
     private let redirectDelegate: OriginLockedRedirectDelegate
     private let cookieProvider: CookieProvider
+    private let tokenProvider: TokenProvider
 
     public init(
         server: ValidatedServerURL,
         protocolClasses: [AnyClass]? = nil,
-        cookieProvider: @escaping CookieProvider = { _ in [] }
+        cookieProvider: @escaping CookieProvider = { _ in [] },
+        tokenProvider: @escaping TokenProvider = { _ in nil }
     ) {
         self.server = server
         self.cookieProvider = cookieProvider
+        self.tokenProvider = tokenProvider
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
@@ -89,9 +123,53 @@ public final class BomcadAPIClient: Sendable {
         session.invalidateAndCancel()
     }
 
+    // MARK: - `/api/v2/*` Control Plane
+
+    /// Probes `/api/v2/health` first and falls back cleanly to legacy `/api/health` on 404.
     public func fetchHealth() async throws -> ServerHealth {
-        try await requestJSON(method: "GET", path: "/api/health")
+        do {
+            return try await fetchV2Health()
+        } catch let error as BomcadAPIError where error.isNotFound {
+            return try await requestJSON(method: "GET", path: "/api/health")
+        }
     }
+
+    public func fetchV2Health() async throws -> ServerHealth {
+        try await requestJSON(method: "GET", path: "/api/v2/health")
+    }
+
+    public func fetchV2AuthMe() async throws -> V2AuthMeResponse {
+        try await requestJSON(method: "GET", path: "/api/v2/auth/me")
+    }
+
+    /// Exchanges a local single-owner loopback token for an `HttpOnly` session cookie.
+    public func exchangeV2LoopbackToken(_ token: String) async throws -> (V2AuthSessionResponse, [HTTPCookie]) {
+        let body = try JSONSerialization.data(withJSONObject: ["token": token], options: [])
+        return try await requestJSONWithCookies(
+            method: "POST",
+            path: "/api/v2/auth/loopback-exchange",
+            body: body
+        )
+    }
+
+    public func fetchV2Tenants() async throws -> V2TenantListResponse {
+        try await requestJSON(method: "GET", path: "/api/v2/tenants")
+    }
+
+    public func ingestReceiptV2(
+        tenant: String,
+        payload: BooksReceiptIngestRequest
+    ) async throws -> BooksReceiptRecord {
+        let encoded = try JSONEncoder().encode(payload)
+        let safeTenant = tenant.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? tenant
+        return try await requestJSON(
+            method: "POST",
+            path: "/api/v2/tenants/\(safeTenant)/books/op/books.receipts.ingest",
+            body: encoded
+        )
+    }
+
+    // MARK: - Engineering & Books (v1/v2 Compatible)
 
     public func fetchEngineeringManifest() async throws -> EngineeringManifest {
         try await requestJSON(method: "GET", path: "/api/engineering")
@@ -131,37 +209,6 @@ public final class BomcadAPIClient: Sendable {
         )
     }
 
-    public func fetchEngineeringRevisions(
-        part: String? = nil,
-        operatorRole: RevisionOperatorRole? = nil
-    ) async throws -> EngineeringRevisionQueue {
-        var queryItems: [URLQueryItem] = []
-        if let trimmed = part?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-            queryItems.append(URLQueryItem(name: "part", value: trimmed))
-        }
-        let headers = operatorRole.map { ["X-Bomcad-Role": $0.rawValue] } ?? [:]
-        return try await requestJSON(
-            method: "GET",
-            path: "/api/engineering/revisions",
-            queryItems: queryItems,
-            extraHeaders: headers
-        )
-    }
-
-    public func postEngineeringRevision(
-        _ payload: EngineeringRevisionActionRequest,
-        operatorRole: RevisionOperatorRole? = nil
-    ) async throws -> EngineeringRevisionMutation {
-        let encoded = try JSONEncoder().encode(payload)
-        let headers = operatorRole.map { ["X-Bomcad-Role": $0.rawValue] } ?? [:]
-        return try await requestJSON(
-            method: "POST",
-            path: "/api/engineering/revisions",
-            body: encoded,
-            extraHeaders: headers
-        )
-    }
-
     public func downloadEngineeringModel(part: String) async throws -> DownloadedServerFile {
         guard let url = ServerURLPolicy.resolveEndpoint(
             path: "/api/engineering/model",
@@ -170,15 +217,21 @@ public final class BomcadAPIClient: Sendable {
         ) else {
             throw BomcadAPIError.invalidEndpoint("/api/engineering/model")
         }
-        let file = try await downloadSameOriginResource(url: url, fallbackFilename: "\(part).mesh")
-        return file
+        return try await downloadSameOriginResource(url: url, fallbackFilename: "\(part).mesh")
     }
 
     public func fetchBooksVaults() async throws -> BooksVaultList {
         try await requestJSON(method: "GET", path: "/api/books/vaults")
     }
 
-    public func ingestReceipt(_ payload: BooksReceiptIngestRequest) async throws -> BooksReceiptRecord {
+    public func ingestReceipt(_ payload: BooksReceiptIngestRequest, tenantSlug: String? = nil) async throws -> BooksReceiptRecord {
+        if let slug = tenantSlug?.trimmingCharacters(in: .whitespacesAndNewlines), !slug.isEmpty {
+            do {
+                return try await ingestReceiptV2(tenant: slug, payload: payload)
+            } catch let error as BomcadAPIError where error.isNotFound {
+                // Fall back to legacy single-vault route for v1 servers.
+            }
+        }
         let encoded = try JSONEncoder().encode(payload)
         return try await requestJSON(
             method: "POST",
@@ -197,7 +250,7 @@ public final class BomcadAPIClient: Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("*/*", forHTTPHeaderField: "Accept")
-        await applyScopedCookies(to: &request, targetURL: url)
+        await applyScopedCredentials(to: &request, targetURL: url)
 
         let (data, httpResponse) = try await perform(request)
         try checkBinaryStatus(httpResponse: httpResponse, data: data)
@@ -225,25 +278,37 @@ public final class BomcadAPIClient: Sendable {
         method: String,
         path: String,
         queryItems: [URLQueryItem] = [],
-        body: Data? = nil,
-        extraHeaders: [String: String] = [:]
+        body: Data? = nil
     ) async throws -> T {
+        let (decoded, _) = try await requestJSONWithCookies(
+            method: method,
+            path: path,
+            queryItems: queryItems,
+            body: body
+        ) as (T, [HTTPCookie])
+        return decoded
+    }
+
+    private func requestJSONWithCookies<T: Decodable>(
+        method: String,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        body: Data? = nil
+    ) async throws -> (T, [HTTPCookie]) {
         guard let url = ServerURLPolicy.resolveEndpoint(path: path, queryItems: queryItems, against: server) else {
             throw BomcadAPIError.invalidEndpoint(path)
         }
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        for (field, value) in extraHeaders {
-            request.setValue(value, forHTTPHeaderField: field)
-        }
         if let body {
             request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        await applyScopedCookies(to: &request, targetURL: url)
+        await applyScopedCredentials(to: &request, targetURL: url)
 
         let (data, httpResponse) = try await perform(request)
+        let responseCookies = Self.extractCookies(from: httpResponse, url: url)
 
         let contentType = (httpResponse.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         let status = httpResponse.statusCode
@@ -259,11 +324,11 @@ public final class BomcadAPIClient: Sendable {
             throw BomcadAPIError.unexpectedHTMLResponse(statusCode: status)
         }
 
-        // First check standard `{ ok: false, error: "..." }` envelope.
+        // Handle both v2 `{ ok: false, error: { code, message } }` and legacy `{ ok: false, error: "..." }`.
         if let errEnvelope = try? JSONDecoder().decode(ErrorOnlyEnvelope.self, from: data),
            errEnvelope.ok == false
         {
-            let msg = errEnvelope.error ?? errEnvelope.message ?? "Server error (\(status))."
+            let msg = errEnvelope.resolvedMessage ?? "Server error (\(status))."
             throw mapStatusError(status: status, message: msg)
         }
 
@@ -274,17 +339,16 @@ public final class BomcadAPIClient: Sendable {
 
         // Unwrap `{ ok: true, data: T }` first; fall back to direct `T` if unwrapped.
         let decoder = JSONDecoder()
-        if let envelope = try? decoder.decode(APIEnvelope<T>.self, from: data) {
-            if envelope.ok, let payload = envelope.data {
-                return payload
-            }
-            if !envelope.ok {
-                throw mapStatusError(status: status, message: envelope.error ?? "Request failed.")
-            }
+        if let envelope = try? decoder.decode(APIEnvelope<T>.self, from: data),
+           envelope.ok,
+           let payload = envelope.data
+        {
+            return (payload, responseCookies)
         }
 
         do {
-            return try decoder.decode(T.self, from: data)
+            let direct = try decoder.decode(T.self, from: data)
+            return (direct, responseCookies)
         } catch {
             throw BomcadAPIError.decodingFailed(error.localizedDescription)
         }
@@ -304,7 +368,6 @@ public final class BomcadAPIClient: Sendable {
         if let finalURL = http.url, !ServerURLPolicy.isSameOrigin(finalURL, as: server) {
             throw BomcadAPIError.crossOriginRedirectBlocked(finalURL.host ?? finalURL.absoluteString)
         }
-        // If our redirect delegate cancelled a cross-origin redirect, URLSession returns the 3xx directly.
         if (300...399).contains(http.statusCode),
            let loc = http.value(forHTTPHeaderField: "Location"),
            let target = URL(string: loc, relativeTo: request.url)?.absoluteURL,
@@ -315,8 +378,16 @@ public final class BomcadAPIClient: Sendable {
         return (data, http)
     }
 
-    private func applyScopedCookies(to request: inout URLRequest, targetURL: URL) async {
+    private func applyScopedCredentials(to request: inout URLRequest, targetURL: URL) async {
         guard ServerURLPolicy.isSameOrigin(targetURL, as: server) else { return }
+
+        if let rawToken = await tokenProvider(server)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawToken.isEmpty
+        {
+            request.setValue("Bearer \(rawToken)", forHTTPHeaderField: "Authorization")
+        }
+
         let cookies = await cookieProvider(server)
         let matching = cookies.filter { cookie in
             Self.cookieMatches(cookie, url: targetURL)
@@ -326,6 +397,16 @@ public final class BomcadAPIClient: Sendable {
         if let cookieHeader = headers["Cookie"], !cookieHeader.isEmpty {
             request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
+    }
+
+    private static func extractCookies(from response: HTTPURLResponse, url: URL) -> [HTTPCookie] {
+        var stringHeaders: [String: String] = [:]
+        for (key, value) in response.allHeaderFields {
+            if let k = key as? String, let v = value as? String {
+                stringHeaders[k] = v
+            }
+        }
+        return HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: url)
     }
 
     private static func cookieMatches(_ cookie: HTTPCookie, url: URL) -> Bool {
@@ -371,9 +452,10 @@ public final class BomcadAPIClient: Sendable {
     }
 
     private func extractErrorMessage(from data: Data) -> String? {
-        if let err = try? JSONDecoder().decode(ErrorOnlyEnvelope.self, from: data) {
-            if let m = err.error, !m.isEmpty { return m }
-            if let m = err.message, !m.isEmpty { return m }
+        if let err = try? JSONDecoder().decode(ErrorOnlyEnvelope.self, from: data),
+           let msg = err.resolvedMessage
+        {
+            return msg
         }
         if let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !text.isEmpty,
@@ -394,7 +476,6 @@ public final class BomcadAPIClient: Sendable {
 
     static func filenameFromContentDisposition(_ header: String?) -> String? {
         guard let header, !header.isEmpty else { return nil }
-        // Parse `filename="..."` or `filename=...`
         for segment in header.split(separator: ";") {
             let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.lowercased().hasPrefix("filename*=") {

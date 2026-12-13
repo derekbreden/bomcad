@@ -130,8 +130,37 @@ private struct TabStageHost<Overlay: View>: View {
             let keep = shown.map { keepsCamera(from: $0, to: view) } ?? false
             show(view, keepCamera: keep)
         }
-        .onChange(of: model?.selection?.pick) { _, pick in
-            tab.pick = pick
+        .onChange(of: model?.selection) { _, picked in
+            syncSelection(picked, box: currentBox)
+        }
+        .onChange(of: model?.camera) { _, camera in
+            let box = camera?.box.map {
+                BoundingBoxMm(min: [$0.min.x, $0.min.y, $0.min.z], max: [$0.max.x, $0.max.y, $0.max.z])
+            }
+            tab.stageBox = box
+            syncSelection(model?.selection, box: box)
+        }
+    }
+
+    private var currentBox: BoundingBoxMm? {
+        model?.camera?.box.map {
+            BoundingBoxMm(min: [$0.min.x, $0.min.y, $0.min.z], max: [$0.max.x, $0.max.y, $0.max.z])
+        }
+    }
+
+    private func syncSelection(_ picked: StagePick?, box: BoundingBoxMm?) {
+        tab.pick = picked?.pick
+        tab.selection = picked.map {
+            SelectionDetails(
+                solid: $0.solid,
+                part: $0.part,
+                faceIndex: $0.face,
+                mode: $0.mode,
+                pointMm: $0.point,
+                label: $0.label,
+                pick: $0.pick,
+                box: box
+            )
         }
     }
 
@@ -170,6 +199,8 @@ private struct TabStageHost<Overlay: View>: View {
         tab.stageState = nil
         tab.stagePicture = nil
         tab.pick = nil
+        tab.selection = nil
+        tab.stageBox = nil
     }
 
     private func show(_ view: ViewSpec, keepCamera: Bool) {

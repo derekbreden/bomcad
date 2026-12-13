@@ -6,7 +6,7 @@ import BomcadMobileCore
 
 @MainActor
 final class BomcadMobileiOSTests: XCTestCase {
-    func testInjectedChromeScriptLocksToConfiguredOriginAndHidesDuplicatedChrome() throws {
+    func testInjectedChromeScriptLocksOriginInstallsBomcadNativeAndSyncs2x2Display() throws {
         let server = try ServerURLPolicy.validate("https://bomcad.example.com")
         let script = WebChromeInjection.bootstrapScript(
             configuredOrigin: server.origin,
@@ -17,6 +17,14 @@ final class BomcadMobileiOSTests: XCTestCase {
 
         XCTAssertTrue(script.contains(#"const EXPECTED_ORIGIN = "https://bomcad.example.com";"#))
         XCTAssertTrue(script.contains("if (window.location.origin !== EXPECTED_ORIGIN)"))
+        XCTAssertTrue(script.contains(#"data-native-shell", "ios""#))
+        XCTAssertTrue(script.contains(#"const NATIVE_HANDLER = "bomcadNative";"#))
+        XCTAssertTrue(script.contains("getPlatformInfo"))
+        XCTAssertTrue(script.contains("scanBarcode"))
+        XCTAssertTrue(script.contains("captureReceiptPhoto"))
+        XCTAssertTrue(script.contains("bomcad:display-change"))
+        XCTAssertTrue(script.contains("bomcad.density"))
+        XCTAssertTrue(script.contains("bomcad.theme"))
         XCTAssertTrue(script.contains(".erp-shell > header.topbar { display: none !important; }"))
         XCTAssertTrue(script.contains("#sidebar, #nav-scrim { display: none !important; }"))
         XCTAssertTrue(script.contains("URL.createObjectURL"))
@@ -24,7 +32,7 @@ final class BomcadMobileiOSTests: XCTestCase {
     }
 
     func testFocused3DViewportScriptHidesNonViewerEngineeringPanels() throws {
-        let server = try ServerURLPolicy.validate("http://127.0.0.1:8080")
+        let server = try ServerURLPolicy.validate("http://192.168.1.42:3480")
         let script = WebChromeInjection.bootstrapScript(
             configuredOrigin: server.origin,
             appearance: .system,
@@ -32,6 +40,7 @@ final class BomcadMobileiOSTests: XCTestCase {
             focused3DViewport: true
         )
 
+        XCTAssertTrue(script.contains(#"const EXPECTED_ORIGIN = "http://192.168.1.42:3480";"#))
         XCTAssertTrue(script.contains(".eng-header, .eng-info, .eng-panel, .eng-related { display: none !important; }"))
         XCTAssertTrue(script.contains("bomcad-viewer"))
     }
@@ -51,7 +60,7 @@ final class BomcadMobileiOSTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: item.localURL.path))
     }
 
-    func testAppSessionStartsDisconnectedWithNoHardcodedServerOrDemoState() {
+    func testAppSessionStartsDisconnectedWithOperationsDefaultAndNoHardcodedState() {
         let suite = "com.bomcad.ios.tests.\(UUID().uuidString)"
         let store = ServerProfileStore(suiteName: suite)
         defer { store.clearAll() }
@@ -62,6 +71,32 @@ final class BomcadMobileiOSTests: XCTestCase {
         XCTAssertTrue(session.savedProfiles.isEmpty)
         XCTAssertNil(session.engineeringManifest)
         XCTAssertTrue(session.booksVaults.isEmpty)
+        XCTAssertEqual(session.activeArea, .operations)
+    }
+
+    func testAppSessionRejectsUntrustedLANConnectionWithoutTrustAndToken() async {
+        let suite = "com.bomcad.ios.tests.\(UUID().uuidString)"
+        let store = ServerProfileStore(suiteName: suite)
+        defer { store.clearAll() }
+
+        let session = AppSession(profileStore: store)
+        await session.connect(
+            rawURL: "http://192.168.1.42:3480",
+            label: "Workshop",
+            lanTrustConfirmed: false,
+            authToken: "bct_token"
+        )
+        XCTAssertFalse(session.isConnected)
+        XCTAssertNotNil(session.connectionError)
+
+        await session.connect(
+            rawURL: "http://192.168.1.42:3480",
+            label: "Workshop",
+            lanTrustConfirmed: true,
+            authToken: nil
+        )
+        XCTAssertFalse(session.isConnected)
+        XCTAssertNotNil(session.connectionError)
     }
 
     func testAppSessionDeepLinkUpdatesEngineeringContextWithoutSelectingPrivateVault() {
@@ -87,22 +122,28 @@ final class BomcadMobileiOSTests: XCTestCase {
         XCTAssertNil(session.selectedBooksVaultSlug)
     }
 
-    func testWebControllerUsesNonPersistentDataStore() throws {
-        let server = try ServerURLPolicy.validate("https://bomcad.example.com")
-        let nonPersistent = WKWebsiteDataStore.nonPersistent()
+    func testWebControllerUsesPersistentTenantScopedDataStore() throws {
+        let server = try ServerURLPolicy.validate("http://192.168.1.42:3480")
+        let persistentStore = BomcadWebViewController.makePersistentDataStore(
+            for: server,
+            tenantSlug: "green-lawn"
+        )
         let vault = SessionExportVault()
         defer { vault.clearAll() }
 
         let controller = BomcadWebViewController(
             server: server,
-            dataStore: nonPersistent,
+            dataStore: persistentStore,
             exportVault: vault,
             appearance: .system,
             density: .comfortable
         )
         defer { controller.tearDown() }
 
-        XCTAssertFalse(controller.webView.configuration.websiteDataStore.isPersistent)
+        XCTAssertTrue(
+            controller.webView.configuration.websiteDataStore.isPersistent,
+            "WKWebsiteDataStore must be persistent so IndexedDB offline queue and Service Worker caches survive restarts and airplane mode."
+        )
     }
 
     func testInjectedChromeScriptQueuesBooksVaultAndEntitySyncAcrossAsyncMounts() throws {
@@ -126,85 +167,81 @@ final class BomcadMobileiOSTests: XCTestCase {
 
     func testWebControllerQueuesBooksVaultAndEntityFilterBeforeInitialLoad() throws {
         let server = try ServerURLPolicy.validate("https://bomcad.example.com")
-        let nonPersistent = WKWebsiteDataStore.nonPersistent()
         let vault = SessionExportVault()
         defer { vault.clearAll() }
 
         let controller = BomcadWebViewController(
             server: server,
-            dataStore: nonPersistent,
+            tenantSlug: "pump-shop",
             exportVault: vault,
             appearance: .system,
             density: .comfortable
         )
         defer { controller.tearDown() }
 
+        XCTAssertTrue(controller.webView.configuration.websiteDataStore.isPersistent)
         controller.selectBooksVault("pump-shop")
         controller.selectEntityFilter("US01")
         XCTAssertEqual(controller.desiredBooksVaultSlug, "pump-shop")
         XCTAssertEqual(controller.desiredEntityFilter, "US01")
     }
 
-    func testAppSessionCapabilityGatesAreasAndEnforcesSingleCompanyChevronRules() {
+    func testAppSessionSupportsStandaloneBooksAndOperationsWithoutCADProject() {
         let suite = "com.bomcad.ios.tests.\(UUID().uuidString)"
         let store = ServerProfileStore(suiteName: suite)
         defer { store.clearAll() }
 
         let session = AppSession(profileStore: store)
-        XCTAssertNil(session.confirmedRevisionOperatorRole)
 
-        // 1. Headless CAD-only server hides Operations and Books (no area switcher chevron).
-        let manifest = EngineeringManifest(project: "Pump Mount", roots: ["PM-0001"], parts: [])
+        // 1. Pure v2 Books + Operations server with NO open CAD project (`/api/engineering` 404).
         session.applyCapabilitySnapshot(
-            health: ServerHealth(status: "ok", companies: [CompanySummary(code: "US01")], webERPAvailable: false),
-            engineeringManifest: manifest,
-            engineeringError: nil,
-            booksVaults: [],
-            booksProbeSucceeded: false,
-            booksError: nil
-        )
-        XCTAssertEqual(session.availableAreas, [.engineering])
-        XCTAssertFalse(session.canSwitchArea)
-        XCTAssertFalse(session.canFilterOperationsCompanies)
-        XCTAssertFalse(session.canSwitchBooksCompany)
-
-        // 2. Operations + Books server (Engineering 404) switches away from Engineering and enforces single-vault chevron rule.
-        session.applyCapabilitySnapshot(
-            health: ServerHealth(
-                status: "ok",
-                companies: [CompanySummary(code: "US01"), CompanySummary(code: "DE01")],
-                webERPAvailable: true
-            ),
+            health: ServerHealth(status: "ok", apiVersion: "v2", version: "2.0.0", storageBackend: "sqlite_wal"),
             engineeringManifest: nil,
             engineeringError: .notFound("No CAD project"),
-            booksVaults: [BooksVaultEntry(slug: "pump-shop")],
-            booksProbeSucceeded: true,
-            booksError: nil
+            booksVaults: [],
+            booksProbeSucceeded: false,
+            booksError: .notFound("v1 vaults not mounted"),
+            v2Tenants: [
+                V2TenantSummary(slug: "green-lawn", companies: [CompanySummary(code: "US01"), CompanySummary(code: "CA01")]),
+            ]
         )
         XCTAssertEqual(session.availableAreas, [.operations, .books])
         XCTAssertTrue(session.canSwitchArea)
         XCTAssertEqual(session.activeArea, .operations)
-        XCTAssertTrue(session.canFilterOperationsCompanies)
         XCTAssertFalse(session.canSwitchBooksCompany)
-        XCTAssertEqual(session.selectedBooksVaultSlug, "pump-shop")
+        XCTAssertEqual(session.selectedBooksVaultSlug, "green-lawn")
 
-        // 3. Multi-company Books enables company switcher chevron.
+        // 2. Multi-tenant Books enables company switcher chevron.
+        let manifest = EngineeringManifest(project: "Pump Mount", roots: ["PM-0001"], parts: [])
         session.applyCapabilitySnapshot(
-            health: ServerHealth(status: "ok", companies: [CompanySummary(code: "US01")], webERPAvailable: true),
+            health: ServerHealth(status: "ok", apiVersion: "v2", version: "2.0.0"),
             engineeringManifest: manifest,
             engineeringError: nil,
-            booksVaults: [BooksVaultEntry(slug: "pump-shop"), BooksVaultEntry(slug: "second-co")],
-            booksProbeSucceeded: true,
-            booksError: nil
+            v2Tenants: [
+                V2TenantSummary(slug: "pump-shop", companies: [CompanySummary(code: "US01")]),
+                V2TenantSummary(slug: "second-co", companies: [CompanySummary(code: "DE01")]),
+            ]
         )
         XCTAssertEqual(session.availableAreas, [.engineering, .operations, .books])
-        XCTAssertFalse(session.canFilterOperationsCompanies)
         XCTAssertTrue(session.canSwitchBooksCompany)
+    }
 
-        // 4. Operator role is never forged silently, updates only when confirmed, and wipes on disconnect.
-        session.confirmRevisionOperatorRole(.engineer)
-        XCTAssertEqual(session.confirmedRevisionOperatorRole, .engineer)
-        session.disconnect()
-        XCTAssertNil(session.confirmedRevisionOperatorRole)
+    func testNativePhotoEncodingProducesValidJPEGWithoutCorruption() throws {
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 48))
+        let image = renderer.image { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 48))
+        }
+
+        let (jpegData, width, height) = try NativePhotoCaptureCoordinator.encodeNormalizedJPEG(
+            image: image,
+            quality: 0.8,
+            maxDimension: 1024
+        )
+        XCTAssertEqual(width, 64)
+        XCTAssertEqual(height, 48)
+        XCTAssertGreaterThan(jpegData.count, 100)
+        let base64 = try NativeBridgeProtocol.encodeCleanBase64JPEG(jpegData)
+        XCTAssertEqual(Data(base64Encoded: base64), jpegData)
     }
 }

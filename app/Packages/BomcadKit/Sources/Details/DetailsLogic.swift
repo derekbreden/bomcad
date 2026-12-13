@@ -89,7 +89,14 @@ private let groupPrefix = "Group "
 /// solid groups in a section of their own after the model (as the engine sends them, or split
 /// out of the model's rows from an engine that sends them there), and the selection after the part's
 /// identity and model.
-func shownSections(_ sections: [PartDetails.Section], pick: String?) -> [DetailSection] {
+func shownSections(
+    _ sections: [PartDetails.Section],
+    pick: String?,
+    selection: SelectionDetails? = nil,
+    item: Item? = nil,
+    components: [AssemblyComponent] = [],
+    stageBox: BoundingBoxMm? = nil
+) -> [DetailSection] {
     var out: [DetailSection] = []
     for section in sections {
         let rows = section.rows.compactMap(DetailRow.init)
@@ -102,10 +109,19 @@ func shownSections(_ sections: [PartDetails.Section], pick: String?) -> [DetailS
     }
     let engineSelection = out.first { $0.title == "Selection" }
     out.removeAll { $0.title == "Selection" }
-    let selection = pick.flatMap { $0.isEmpty ? nil : DetailSection(title: "Selection", rows: [.copy(label: "Pick", $0)]) } ?? engineSelection
-    if let selection {
+    let resolvedPick = pick ?? selection?.pick
+    let selectionSection: DetailSection?
+    if let resolvedPick, !resolvedPick.isEmpty {
+        let props = SelectionProperties(
+            pick: resolvedPick, live: selection, item: item, components: components, stageBox: stageBox
+        )
+        selectionSection = DetailSection(title: "Selection", rows: props.rows)
+    } else {
+        selectionSection = engineSelection
+    }
+    if let selectionSection, !selectionSection.rows.isEmpty {
         let after = out.firstIndex { !["Identity", "Model", "Groups"].contains($0.title) } ?? out.count
-        out.insert(selection, at: after)
+        out.insert(selectionSection, at: after)
     }
     return out
 }
@@ -283,75 +299,285 @@ struct AssemblyComponent: Decodable, Hashable, Sendable {
     }
 }
 
-/// The exact pick text goes to the pasteboard. The inspector names the solid and describes
-/// the selected feature in millimetres, leaving out file names and coordinates.
-struct SelectionSummary: Equatable {
-    let solid: String?
-    let feature: String?
+/// Dual metric/imperial formatting for screenshot-legible CAD measurements.
+enum DualUnits {
+    static let mmPerInch = 25.4
 
-    init(_ pick: String) {
+    static func length(_ mm: Double, mmPlaces: Int = 2, inPlaces: Int = 3) -> String {
+        String(format: "%.\(mmPlaces)f mm (%.\(inPlaces)f in)", mm, mm / mmPerInch)
+    }
+
+    static func pointMm(_ p: [Double]) -> String {
+        String(format: "X %.3f, Y %.3f, Z %.3f mm", p[0], p[1], p[2])
+    }
+
+    static func pointIn(_ p: [Double]) -> String {
+        String(format: "X %.4f, Y %.4f, Z %.4f in", p[0] / mmPerInch, p[1] / mmPerInch, p[2] / mmPerInch)
+    }
+
+    static func sizeMm(_ s: [Double]) -> String {
+        String(format: "%.2f × %.2f × %.2f mm", s[0], s[1], s[2])
+    }
+
+    static func sizeIn(_ s: [Double]) -> String {
+        String(format: "%.3f × %.3f × %.3f in", s[0] / mmPerInch, s[1] / mmPerInch, s[2] / mmPerInch)
+    }
+
+    static func boundsMm(_ box: BoundingBoxMm) -> String? {
+        guard box.min.count == 3, box.max.count == 3 else { return nil }
+        return String(
+            format: "X [%.2f, %.2f] · Y [%.2f, %.2f] · Z [%.2f, %.2f] mm",
+            box.min[0], box.max[0], box.min[1], box.max[1], box.min[2], box.max[2]
+        )
+    }
+
+    /// Appends an inch conversion to `"A × B × C mm"` model size strings when not already present.
+    static func annotateSize(_ text: String) -> String {
+        guard !text.contains(" in"), text.hasSuffix(" mm") else { return text }
+        let body = text.dropLast(3)
+        let parts = body.components(separatedBy: " × ").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        guard parts.count == 3 else { return text }
+        return "\(text) (\(sizeIn(parts)))"
+    }
+}
+
+/// Structured, screenshot-legible properties of a 3D selection (solid, part ID, face/edge ID,
+/// world coordinates, bounding box, and dual mm/in measurements).
+struct SelectionProperties: Equatable {
+    let rawPick: String
+    let solid: String?
+    let solidCount: Int
+    let partID: String?
+    let featureLabel: String?
+    let measurement: String?
+    let worldPointMm: [Double]?
+    let boundingBox: BoundingBoxMm?
+    let matchedComponent: AssemblyComponent?
+
+    init(
+        pick: String,
+        live: SelectionDetails? = nil,
+        item: Item? = nil,
+        components: [AssemblyComponent] = [],
+        stageBox: BoundingBoxMm? = nil
+    ) {
+        rawPick = pick.trimmingCharacters(in: .whitespacesAndNewlines)
         let lines = pick.components(separatedBy: .newlines)
         let names = Set(lines.filter { $0.hasPrefix("solid: ") }.map { String($0.dropFirst(7)) })
-        solid = names.count == 1 ? names.first : nil
-        if names.count > 1 {
-            feature = "\(names.count) solids"
-            return
+        if let liveSolid = live?.solid, !liveSolid.isEmpty {
+            solid = liveSolid
+            solidCount = max(1, names.count)
+        } else {
+            solidCount = names.count
+            solid = names.count == 1 ? names.first : nil
         }
-        feature = lines.compactMap { line -> String? in
-            let items = line.components(separatedBy: " · ")
-            if line.hasPrefix("face: ") {
-                if items[0] == "face: plane" { return "Flat face" }
-                if items[0] == "face: curved" { return "Curved face" }
-                if items[0] == "face: cylinder", let radius = items.first(where: { $0.hasPrefix("r=") }) {
-                    return "Cylinder · radius \(radius.dropFirst(2)) mm"
+
+        let matched = solid.flatMap { AssemblyComponent.matching($0, in: components) }
+        matchedComponent = matched
+
+        if let p = live?.part, !p.isEmpty {
+            partID = p
+        } else if let compID = matched?.link.view.name, !compID.isEmpty {
+            partID = compID
+        } else if let item, item.kind != "file", !item.name.isEmpty {
+            partID = item.name
+        } else {
+            partID = nil
+        }
+
+        var feat: String?
+        var meas: String?
+        if solidCount > 1 {
+            feat = "\(solidCount) solids"
+        } else {
+            for line in lines {
+                let items = line.components(separatedBy: " · ")
+                if line.hasPrefix("face: ") {
+                    let facePrefix = live?.faceIndex.map { "Face #\($0) · " } ?? "Face · "
+                    if items[0] == "face: plane" {
+                        feat = "\(facePrefix)Flat plane"
+                    } else if items[0] == "face: curved" {
+                        feat = "\(facePrefix)Curved surface"
+                    } else if items[0] == "face: cylinder" {
+                        feat = "\(facePrefix)Cylinder"
+                        if let radius = items.first(where: { $0.hasPrefix("r=") }),
+                           let r = Double(radius.dropFirst(2))
+                        {
+                            meas = "R \(DualUnits.length(r, mmPlaces: 3, inPlaces: 4)) · ⌀\(DualUnits.length(r * 2, mmPlaces: 3, inPlaces: 4))"
+                        }
+                    } else {
+                        feat = live?.faceIndex.map { "Face #\($0)" } ?? "Face"
+                    }
+                    break
                 }
-                return "Face"
+                if line.hasPrefix("edge: ") {
+                    if items[0].hasPrefix("edge: circle ⌀") {
+                        feat = "Edge · Circle"
+                        if let d = Double(items[0].dropFirst(14)) {
+                            meas = "⌀\(DualUnits.length(d, mmPlaces: 3, inPlaces: 4))"
+                        }
+                    } else if let length = items.first(where: { $0.hasPrefix("len ") }),
+                              let len = Double(length.dropFirst(4))
+                    {
+                        if let arc = items.first(where: { $0.hasPrefix("arc r=") }),
+                           let r = Double(arc.dropFirst(6))
+                        {
+                            feat = "Edge · Arc"
+                            meas = "L \(DualUnits.length(len, mmPlaces: 3, inPlaces: 4)) · R \(DualUnits.length(r, mmPlaces: 3, inPlaces: 4))"
+                        } else {
+                            feat = "Edge · Straight"
+                            meas = DualUnits.length(len, mmPlaces: 3, inPlaces: 4)
+                        }
+                    } else {
+                        feat = "Edge"
+                    }
+                    break
+                }
             }
-            if line.hasPrefix("edge: ") {
-                if items[0].hasPrefix("edge: circle ⌀") {
-                    return "Circle · \(items[0].dropFirst(13)) mm"
+            if feat == nil {
+                if let idx = live?.faceIndex {
+                    feat = "Face #\(idx)"
+                } else if live?.mode == "edge" {
+                    feat = "Edge"
+                } else if solid != nil {
+                    feat = "Solid"
                 }
-                if let length = items.first(where: { $0.hasPrefix("len ") }) {
-                    let kind = items.contains(where: { $0.hasPrefix("arc ") }) ? "Arc" : "Edge"
-                    return "\(kind) · \(length.dropFirst(4)) mm"
-                }
-                return "Edge"
             }
-            return nil
-        }.first
+        }
+        featureLabel = feat
+        measurement = meas
+
+        if let pt = live?.pointMm, pt.count == 3 {
+            worldPointMm = pt
+        } else {
+            worldPointMm = Self.parsePoint(from: lines)
+        }
+
+        if let parsedBox = Self.parseBox(from: lines) {
+            boundingBox = parsedBox
+        } else {
+            boundingBox = live?.box ?? stageBox
+        }
     }
 
     var title: String {
         let name = solid.map { $0.replacingOccurrences(of: "_", with: " ") }
-        let labels = [name, feature].compactMap { $0 }
+        let labels = [name, featureLabel].compactMap { $0 }
         return labels.isEmpty ? "Selected geometry" : labels.joined(separator: " · ")
+    }
+
+    var rows: [DetailRow] {
+        var result: [DetailRow] = []
+        if let solid {
+            result.append(.code(label: "Solid", solid))
+        } else if solidCount > 1 {
+            result.append(.value(label: "Solids", "\(solidCount) selected"))
+        }
+        if let partID {
+            result.append(.code(label: "Part ID", partID))
+        }
+        if let featureLabel {
+            result.append(.value(label: "Feature", featureLabel))
+        }
+        if let measurement {
+            result.append(.value(label: "Measured", measurement))
+        }
+        if let pt = worldPointMm, pt.count == 3 {
+            result.append(.code(label: "World (mm)", DualUnits.pointMm(pt)))
+            result.append(.code(label: "World (in)", DualUnits.pointIn(pt)))
+        }
+        if let box = boundingBox, let size = box.size {
+            result.append(.value(label: "Box (mm)", DualUnits.sizeMm(size)))
+            result.append(.value(label: "Box (in)", DualUnits.sizeIn(size)))
+        }
+        if let component = matchedComponent {
+            var links = [component.link]
+            if let print = component.print {
+                let action = PartDetails.Link(title: "Print \(component.link.title)", view: print)
+                if component.link.view.view == "print" { links = [action] }
+                else { links.append(action) }
+            }
+            result.append(.links(label: "Selection", links, more: nil))
+        }
+        if result.isEmpty, !rawPick.isEmpty {
+            result.append(.value(label: "Feature", rawPick))
+        }
+        return result
+    }
+
+    private static func parsePoint(from lines: [String]) -> [Double]? {
+        for prefix in ["click: ", "face: "] {
+            if let line = lines.first(where: { $0.hasPrefix(prefix) }),
+               let pt = extractXYZ(String(line.dropFirst(prefix.count)))
+            {
+                return pt
+            }
+        }
+        for marker in ["thru ", "near ", "center ", "axis "] {
+            for line in lines {
+                if let range = line.range(of: marker),
+                   let pt = extractXYZ(String(line[range.upperBound...]))
+                {
+                    return pt
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parseBox(from lines: [String]) -> BoundingBoxMm? {
+        guard let line = lines.first(where: { $0.hasPrefix("box: ") }) else { return nil }
+        let body = String(line.dropFirst(5))
+        let halves = body.components(separatedBy: " to ")
+        guard halves.count == 2,
+              let a = extractXYZ(halves[0]),
+              let b = extractXYZ(halves[1])
+        else { return nil }
+        let lo = [min(a[0], b[0]), min(a[1], b[1]), min(a[2], b[2])]
+        let hi = [max(a[0], b[0]), max(a[1], b[1]), max(a[2], b[2])]
+        return BoundingBoxMm(min: lo, max: hi)
+    }
+
+    private static func extractXYZ(_ text: String) -> [Double]? {
+        let tokens = text.split(separator: " ")
+        var x: Double?
+        var y: Double?
+        var z: Double?
+        for tok in tokens {
+            if tok.hasPrefix("x="), x == nil { x = Double(tok.dropFirst(2)) }
+            else if tok.hasPrefix("y="), y == nil { y = Double(tok.dropFirst(2)) }
+            else if tok.hasPrefix("z="), z == nil { z = Double(tok.dropFirst(2)) }
+            if let x, let y, let z { return [x, y, z] }
+        }
+        return nil
     }
 }
 
 /// Catalog metadata remains available to tools through part.details. Only values with a
 /// specific home in the inspector become facts, navigation, or document actions.
-func inspectorSections(_ sections: [DetailSection], item: Item?, components: [AssemblyComponent] = []) -> [DetailSection] {
+func inspectorSections(
+    _ sections: [DetailSection],
+    item: Item?,
+    components: [AssemblyComponent] = [],
+    stageBox: BoundingBoxMm? = nil
+) -> [DetailSection] {
     var result = [DetailSection]()
     var files = [DetailRow]()
     var groups = [PartDetails.Link]()
+    var hasModelSection = false
     for section in sections {
         var rows = section.rows
         switch section.title {
         case "More":
             continue
         case "Selection":
-            for case .copy("Pick", let pick) in section.rows {
-                guard let solid = SelectionSummary(pick).solid,
-                      let component = AssemblyComponent.matching(solid, in: components) else { continue }
-                var links = [component.link]
-                if let print = component.print {
-                    let action = PartDetails.Link(title: "Print \(component.link.title)", view: print)
-                    if component.link.view.view == "print" { links = [action] }
-                    else { links.append(action) }
-                }
-                rows.append(.links(label: "Selection", links, more: nil))
+            rows.removeAll { row in
+                if case .copy("Pick", _) = row { return true }
+                return false
             }
-            result.insert(DetailSection(title: section.title, rows: rows), at: 0)
+            if !rows.isEmpty {
+                result.insert(DetailSection(title: section.title, rows: rows), at: 0)
+            }
             continue
         case "Identity" where item != nil:
             let useful = rows.filter { $0.label == "Maker number" }
@@ -397,9 +623,35 @@ func inspectorSections(_ sections: [DetailSection], item: Item?, components: [As
             rows.removeAll {
                 ["File", "Path", "Scene", "Title", "Found in", "Triangles", "Triangles from", "Also drawn by"].contains($0.label)
             }
+            if section.title == "Model" {
+                hasModelSection = true
+                rows = rows.map { row in
+                    if case .value("Size", let val) = row {
+                        return .value(label: "Size", DualUnits.annotateSize(val))
+                    }
+                    return row
+                }
+                if let stageBox, let bounds = DualUnits.boundsMm(stageBox) {
+                    if !rows.contains(where: { $0.label == "Size" }), let size = stageBox.size {
+                        rows.append(.value(label: "Size (mm)", DualUnits.sizeMm(size)))
+                        rows.append(.value(label: "Size (in)", DualUnits.sizeIn(size)))
+                    }
+                    rows.append(.code(label: "Bounds", bounds))
+                }
+            }
         default: break
         }
         if !rows.isEmpty { result.append(DetailSection(title: section.title, rows: rows)) }
+    }
+    if !hasModelSection, let stageBox, let size = stageBox.size {
+        var boxRows: [DetailRow] = [
+            .value(label: "Size (mm)", DualUnits.sizeMm(size)),
+            .value(label: "Size (in)", DualUnits.sizeIn(size)),
+        ]
+        if let bounds = DualUnits.boundsMm(stageBox) {
+            boxRows.append(.code(label: "Bounds", bounds))
+        }
+        result.append(DetailSection(title: "Model", rows: boxRows))
     }
     if !groups.isEmpty { result.append(DetailSection(title: "Groups", rows: [.links(label: "Groups", groups, more: nil)])) }
     if !files.isEmpty { result.append(DetailSection(title: "Files", rows: files)) }

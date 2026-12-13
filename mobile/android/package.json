@@ -1,0 +1,35 @@
+{
+  "name": "@bomcad/mobile-android",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Bomcad Android Capacitor v6 offline PWA shell with persistent IndexedDB/Service Worker storage, LAN trust policy, and unified window.bomcadNative bridge.",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.json && node --test tests/*.test.mjs",
+    "sync": "npm run build && cap sync android",
+    "cap:open": "cap open android",
+    "android:build-debug": "cd android && ./gradlew assembleDebug",
+    "android:run": "cap run android"
+  },
+  "dependencies": {
+    "@capacitor-mlkit/barcode-scanning": "^6.2.0",
+    "@capacitor/android": "^6.2.0",
+    "@capacitor/app": "^6.0.2",
+    "@capacitor/camera": "^6.1.0",
+    "@capacitor/core": "^6.2.0",
+    "@capacitor/haptics": "^6.0.2",
+    "@capacitor/network": "^6.0.3",
+    "@capacitor/preferences": "^6.0.3"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.0",
+    "typescript": "^5.8.3"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

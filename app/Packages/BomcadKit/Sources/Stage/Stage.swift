@@ -15,18 +15,21 @@ public struct StagePick: Decodable, Hashable, Sendable {
     public let solid: String
     /// The part the catalog says the solid is, when it knows.
     public let part: String?
+    /// The CAD face index on the solid when a face was picked.
+    public let face: Int?
     /// The world point clicked, in millimetres.
     public let point: [Double]
-    /// Pick text, as `crates/pick/GRAMMAR.md` writes it: what Copy Pick puts on the pasteboard.
+    /// Pick text, as `crates/pick/GRAMMAR.md` writes it.
     public let pick: String
     /// The solid's name and what was picked of it, such as `motor · plane`.
     public let label: String
     /// What the pick took: `part`, `face` or `edge`.
     public let mode: String?
 
-    public init(solid: String, part: String? = nil, point: [Double] = [], pick: String, label: String, mode: String?) {
+    public init(solid: String, part: String? = nil, face: Int? = nil, point: [Double] = [], pick: String, label: String, mode: String?) {
         self.solid = solid
         self.part = part
+        self.face = face
         self.point = point
         self.pick = pick
         self.label = label

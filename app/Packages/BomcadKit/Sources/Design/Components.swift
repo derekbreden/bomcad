@@ -213,7 +213,7 @@ public struct CopyButton: View {
     private let title: String
     @State private var copied = false
 
-    /// `title` names what is copied, such as "Copy Pick".
+    /// `title` names what is copied, such as "Copy Link".
     public init(_ title: String = "Copy", text: String) {
         self.title = title
         self.text = text

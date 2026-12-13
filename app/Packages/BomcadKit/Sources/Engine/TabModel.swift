@@ -1,6 +1,54 @@
 import Foundation
 import Observation
 
+/// Axis-aligned bounding box in millimetres (world frame, +Z up).
+public struct BoundingBoxMm: Hashable, Sendable {
+    public let min: [Double]
+    public let max: [Double]
+
+    public init(min: [Double], max: [Double]) {
+        self.min = min
+        self.max = max
+    }
+
+    public var size: [Double]? {
+        guard min.count == 3, max.count == 3 else { return nil }
+        return [abs(max[0] - min[0]), abs(max[1] - min[1]), abs(max[2] - min[2])]
+    }
+}
+
+/// Screenshot-legible geometry properties for the active 3D selection.
+public struct SelectionDetails: Hashable, Sendable {
+    public let solid: String
+    public let part: String?
+    public let faceIndex: Int?
+    public let mode: String?
+    public let pointMm: [Double]
+    public let label: String
+    public let pick: String
+    public let box: BoundingBoxMm?
+
+    public init(
+        solid: String,
+        part: String? = nil,
+        faceIndex: Int? = nil,
+        mode: String? = nil,
+        pointMm: [Double] = [],
+        label: String,
+        pick: String,
+        box: BoundingBoxMm? = nil
+    ) {
+        self.solid = solid
+        self.part = part
+        self.faceIndex = faceIndex
+        self.mode = mode
+        self.pointMm = pointMm
+        self.label = label
+        self.pick = pick
+        self.box = box
+    }
+}
+
 /// One tab: a project, the view it shows, and where it has been.
 ///
 /// Every area of the app is handed the tab it is shown in. An area reads `current`, asks the
@@ -41,7 +89,6 @@ public final class TabModel: Identifiable {
         guard view != current else { return }
         if !view.showsSameThing(as: current) {
             behind.append(viewAsItStands)
-            agentNote = nil
             ahead.removeAll()
         }
         current = view
@@ -78,14 +125,12 @@ public final class TabModel: Identifiable {
     public func goBack() {
         guard let view = behind.popLast() else { return }
         ahead.append(viewAsItStands)
-        agentNote = nil
         current = view
     }
 
     public func goForward() {
         guard let view = ahead.popLast() else { return }
         behind.append(viewAsItStands)
-        agentNote = nil
         current = view
     }
 
@@ -96,12 +141,14 @@ public final class TabModel: Identifiable {
 
     // MARK: The stage
 
-    /// The pick text of what is selected on the stage, for Copy Pick. The stage sets it; `nil`
-    /// when nothing is selected.
+    /// The pick text of what is selected on the stage, kept for view links and 3D→Fit/Print carry-over.
     public var pick: String?
 
-    /// Facts about the live print, fit or build that a link alone cannot convey.
-    public var agentNote: String?
+    /// Structured geometry properties of the active stage selection for the Properties Inspector.
+    public var selection: SelectionDetails?
+
+    /// Axis-aligned bounding box of the currently shown stage geometry, in millimetres.
+    public var stageBox: BoundingBoxMm?
 
     /// The current view as the stage stands now (camera, section, layer), for Copy Link and
     /// relaunch. The stage sets it while it is shown and clears it when it goes away.

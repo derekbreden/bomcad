@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { allowsRevisions, applicationAccess, pairedRequest } from "../src/application.js";
+import { applicationAccess, pairedRequest } from "../src/application.js";
+import { encodeBase64 } from "../src/e2ee-fetch.js";
 
 const active = () => true;
 const get = { method: "GET", path: "/api/overview?company=US01" };
 const post = {
-  method: "POST", path: "/api/books/op/books.bills.pay",
+  method: "POST",
+  path: "/api/books/op/books.bills.pay",
   request_id: "c1b8c81b-840c-4fa9-bc41-701d2c3ba153",
   body: { vault: "works", bill_id: "B-5", confirmed: true },
 };
@@ -23,10 +25,10 @@ function transport(reply) {
 }
 
 describe("Paired application requests", () => {
-  it("binds requests to the parent project and forwards only the transport fields", async () => {
+  it("binds legacy requests to the parent project and forwards only safe transport fields", async () => {
     const envelope = { status: 200, body: { ok: true, data: { amount: 4 } } };
     const tunnel = transport(() => envelope);
-    const extra = { project: "different", actor: "different", role: "admin", headers: { role: "admin" } };
+    const extra = { project: "different", actor: "different", role: "admin", headers: { "x-bomcad-role": "admin" } };
     const read = await pairedRequest(tunnel, "p1", { ...post, ...get, ...extra }, active);
     assert.deepEqual(read, envelope);
     await pairedRequest(tunnel, "p1", { ...post, ...extra }, active);
@@ -36,14 +38,75 @@ describe("Paired application requests", () => {
     ]);
   });
 
-  it("rejects unsupported methods, non-API paths, missing project and malformed writes before sending", async () => {
+  it("tunnels /api/v2/* requests cleanly without requiring a CAD project handle", async () => {
+    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0xff, 0x00]);
+    const tunnel = transport((name, params) => {
+      if (params.path.includes("/docs/quote")) {
+        return { status: 200, content_type: "application/pdf", body_base64: encodeBase64(pdfBytes) };
+      }
+      return { status: 200, body: { ok: true, data: { method: params.method, path: params.path } } };
+    });
+
+    const listRes = await pairedRequest(
+      tunnel,
+      null,
+      { method: "GET", path: "/api/v2/tenants/acme/finance/trial-balance?basis=accrual" },
+      active,
+      { standalone: true, tenant: "acme" },
+    );
+    assert.equal(listRes.status, 200);
+
+    const putRes = await pairedRequest(
+      tunnel,
+      null,
+      {
+        method: "PUT",
+        path: "/api/v2/tenants/acme/master/vendors/V-1",
+        request_id: "req-v2-update-001",
+        body: { display_name: "McMaster-Carr", expected_version: 2 },
+        headers: { "If-Match": '"2"', "X-Bomcad-Role": "admin" },
+      },
+      active,
+      { standalone: true, tenant: "acme" },
+    );
+    assert.equal(putRes.status, 200);
+
+    const pdfRes = await pairedRequest(
+      tunnel,
+      null,
+      {
+        method: "POST",
+        path: "/api/v2/tenants/acme/docs/quote",
+        request_id: "req-v2-pdf-001",
+        body: { quote_id: "Q-42" },
+      },
+      active,
+      { standalone: true, tenant: "acme" },
+    );
+    assert.equal(pdfRes.content_type, "application/pdf");
+    assert.equal(pdfRes.body_base64, encodeBase64(pdfBytes));
+
+    assert.equal(tunnel.calls[0].name, "api.v2.request");
+    assert.equal(tunnel.calls[0].params.project, undefined);
+    assert.equal(tunnel.calls[0].params.tenant, "acme");
+    assert.deepEqual(tunnel.calls[1].params.headers, { "if-match": '"2"' });
+  });
+
+  it("rejects unsupported methods, non-API paths, missing project on legacy project-bound calls, and malformed writes", async () => {
     const tunnel = transport(() => null);
     for (const request of [
-      { ...get, method: "PUT" }, { ...get, method: "DELETE" }, { ...get, method: "get" },
-      { ...get, path: "https://example.test/api/overview" }, { ...get, path: "/other" }, { ...get, path: "/api/" },
+      { ...get, method: "PUT" },
+      { ...get, method: "DELETE" },
+      { ...get, method: "get" },
+      { ...get, path: "https://example.test/api/overview" },
+      { ...get, path: "/other" },
+      { ...get, path: "/api/" },
+      { ...get, path: "/api/v2/tenants/../secret" },
       { ...get, path: [get.path] },
-      ...[undefined, null, 1, "bill", [], new Date()].map(body => ({ ...post, body })),
-      ...[undefined, "", 42, "bad", "x".repeat(129), "abc defgh", " abcdefgh", "abcd..efgh"].map(request_id => ({ ...post, request_id })),
+      ...[undefined, null, 1, "bill", [], new Date()].map((body) => ({ ...post, body })),
+      ...[undefined, "", 42, "bad", "x".repeat(129), "abc defgh", " abcdefgh", "abcd..efgh"].map(
+        (request_id) => ({ ...post, request_id }),
+      ),
     ]) {
       await assert.rejects(pairedRequest(tunnel, "p1", request, active), JSON.stringify(request));
     }
@@ -74,7 +137,7 @@ describe("Paired application requests", () => {
   });
 });
 
-describe("Live grants", () => {
+describe("Live grants & standalone host/tenant access", () => {
   it("ignores late grants even if a project is selected again", async () => {
     const pending = [];
     const changes = [];
@@ -84,13 +147,16 @@ describe("Live grants", () => {
       pending.push(reply);
       return reply.promise;
     });
-    const access = applicationAccess(tunnel, () => project, value => changes.push(value));
+    const access = applicationAccess(tunnel, () => project, (value) => changes.push(value));
     const first = access.refresh();
     project = "p2";
     const second = access.refresh();
     project = "p1";
     const last = access.refresh();
-    assert.deepEqual(tunnel.calls, ["p1", "p2", "p1"].map(project => ({ name: "app.access", params: { project } })));
+    assert.deepEqual(
+      tunnel.calls,
+      ["p1", "p2", "p1"].map((p) => ({ name: "app.access", params: { project: p } })),
+    );
     pending[2].resolve({ operations: "auditor" });
     await last;
     pending[1].resolve(grant);
@@ -101,7 +167,7 @@ describe("Live grants", () => {
     assert.deepEqual(changes.filter(Boolean), [access.scope]);
   });
 
-  it("reset, project changes and older hosts cannot restore access", async () => {
+  it("reset, project changes and older hosts cannot restore revoked access", async () => {
     let project = "p1";
     let response = grant;
     const tunnel = transport(() => response);
@@ -121,15 +187,45 @@ describe("Live grants", () => {
       await access.refresh();
       assert.equal(access.scope, null);
     }
-    project = null;
-    const count = tunnel.calls.length;
+  });
+
+  it("discovers standalone Operations, Books, and /api/v2 tenants even when NO CAD project is open", async () => {
+    const changes = [];
+    const tunnel = transport((name) => {
+      if (name === "app.access") throw new Error("No open CAD project");
+      if (name === "api.v2.request") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              tenants: [
+                { slug: "acme-mfg", name: "Acme Mfg", areas: ["engineering", "operations", "books"] },
+                { slug: "studio-books", name: "Studio Books", areas: ["books"] },
+              ],
+            },
+          },
+        };
+      }
+      return null;
+    });
+    const access = applicationAccess(tunnel, () => null, (value) => changes.push(value));
     await access.refresh();
-    assert.equal(tunnel.calls.length, count);
+
+    assert.ok(access.scope, "standalone v2 scope resolved with zero open CAD projects");
+    assert.equal(access.scope.v2, true);
+    assert.equal(access.scope.operations, "tenant");
+    assert.equal(access.scope.books, "tenant");
+    assert.deepEqual(
+      access.scope.tenants.map((t) => t.slug),
+      ["acme-mfg", "studio-books"],
+    );
+    assert.equal(access.scope.activeTenant, "acme-mfg");
   });
 });
 
 // A synchronous pair of message ports keeps request races deterministic without a browser.
-function workspace(t) {
+function workspace(t, { unifiedHtml = "" } = {}) {
   const frames = [];
   const host = {
     inert: false,
@@ -142,14 +238,21 @@ function workspace(t) {
     },
   };
   const globals = {
-    PAIRED_WORKSPACE_HTML: "<!doctype html>",
+    PAIRED_WORKSPACE_HTML: "<!doctype html><title>Legacy</title>",
+    PAIRED_WEB_APP_HTML: unifiedHtml,
     document: {
       createElement(name) {
         assert.equal(name, "iframe");
         const frame = {
-          setAttribute(key, value) { this[key] = value; },
-          addEventListener(key, callback) { this[key] = callback; },
-          remove() { this.isConnected = false; },
+          setAttribute(key, value) {
+            this[key] = value;
+          },
+          addEventListener(key, callback) {
+            this[key] = callback;
+          },
+          remove() {
+            this.isConnected = false;
+          },
           contentWindow: {
             postMessage(payload, _origin, [port]) {
               frame.payload = payload;
@@ -164,11 +267,13 @@ function workspace(t) {
       constructor() {
         this.port2 = {
           replies: [],
-          postMessage: data => this.port1.onmessage({ data }),
+          postMessage: (data) => this.port1.onmessage({ data }),
         };
         this.port1 = {
-          close: () => { this.port2.closed = true; },
-          postMessage: data => this.port2.replies.push(data),
+          close: () => {
+            this.port2.closed = true;
+          },
+          postMessage: (data) => this.port2.replies.push(data),
         };
       }
     },
@@ -176,20 +281,23 @@ function workspace(t) {
   for (const [name, value] of Object.entries(globals)) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, name);
     Object.defineProperty(globalThis, name, { value, configurable: true });
-    t.after(() => previous ? Object.defineProperty(globalThis, name, previous) : delete globalThis[name]);
+    t.after(() =>
+      previous ? Object.defineProperty(globalThis, name, previous) : delete globalThis[name],
+    );
   }
   return { host, frames };
 }
 
 describe("Paired workspace", () => {
-  it("never opens an area the Mac did not grant or reuses a grant for another project", async t => {
+  it("never opens an ungranted area, rejects legacy revisions area, and never reuses a grant for another project", async (t) => {
     const { host, frames } = workspace(t);
     let project = "p1";
-    const tunnel = transport(() => ({ operations: "auditor", books: "accountant" }));
+    const tunnel = transport(() => ({ operations: "engineer", books: "accountant" }));
     const access = applicationAccess(tunnel, () => project, () => {});
     await access.refresh();
     assert.ok(!access.scope.books);
     await access.open(host, "books", "One", "dark");
+    await access.open(host, "revisions", "One", "dark");
     await access.open(host, "other", "One", "dark");
     project = "p2";
     await access.open(host, "operations", "Two", "light");
@@ -197,38 +305,78 @@ describe("Paired workspace", () => {
     assert.equal(host.inert, false);
   });
 
-  it("isolates the frame and sends host denials back to the matching request", async t => {
+  it("isolates the frame and sends host denials back to the matching request", async (t) => {
     const { host, frames } = workspace(t);
-    const tunnel = transport(name => {
+    const tunnel = transport((name) => {
       if (name === "app.access") return grant;
-      throw new Error("The Mac did not allow this change.");
+      throw new Error("The host did not allow this change.");
     });
     const access = applicationAccess(tunnel, () => "p1", () => {});
     await access.refresh();
-    await access.open(host, "books", "Workshop", "dark", "PM-0001");
+    await access.open(host, "books", { projectName: "Workshop", theme: "dark" });
     const [frame] = frames;
     assert.equal(host.inert, true);
     assert.match(frame.sandbox, /allow-scripts/);
     assert.doesNotMatch(frame.sandbox, /allow-same-origin|allow-top-navigation|allow-popups/);
     assert.equal(frame.payload.area, "books");
     assert.equal(frame.payload.scope.vault, "works");
-    assert.equal(frame.payload.partId, "PM-0001");
     await frame.port.postMessage({ ...post, id: "msg1", project: "p2" });
-    assert.deepEqual(frame.port.replies, [{ id: "msg1", error: "The Mac did not allow this change." }]);
-    assert.deepEqual(tunnel.calls.filter(call => call.name === "app.request"), [
-      { name: "app.request", params: { project: "p1", ...post } },
-    ]);
+    assert.deepEqual(frame.port.replies, [{ id: "msg1", error: "The host did not allow this change." }]);
+    assert.deepEqual(
+      tunnel.calls.filter((call) => call.name === "app.request"),
+      [{ name: "app.request", params: { project: "p1", ...post } }],
+    );
     await frame.port.postMessage({ back: true });
     assert.equal(frame.isConnected, false);
     assert.equal(frame.port.closed, true);
     assert.equal(host.inert, false);
   });
 
-  it("revocation unmounts the frame, suppresses late results and blocks further operations", async t => {
+  it("opens unified web/app frame for standalone Books and Operations with zero open CAD projects", async (t) => {
+    const unifiedDoc = "<!doctype html><title>Unified Bomcad v2</title>";
+    const { host, frames } = workspace(t, { unifiedHtml: unifiedDoc });
+    const tunnel = transport((name, params) => {
+      if (name === "app.access") {
+        return {
+          v2: true,
+          operations: "tenant",
+          books: "tenant",
+          tenants: [
+            { slug: "acme", name: "Acme Corp", areas: ["engineering", "operations", "books"] },
+            { slug: "beta", name: "Beta LLC", areas: ["books"] },
+          ],
+        };
+      }
+      return { status: 200, body: { ok: true, data: { path: params.path, tenant: params.tenant } } };
+    });
+
+    const access = applicationAccess(tunnel, () => null, () => {});
+    await access.refresh();
+    access.open(host, "books", { hostName: "Studio Server", theme: "dark", tenant: "beta" });
+
+    assert.equal(frames.length, 1);
+    const [frame] = frames;
+    assert.equal(frame.srcdoc, unifiedDoc);
+    assert.equal(frame.payload.area, "books");
+    assert.equal(frame.payload.tenant, "beta");
+    assert.equal(frame.payload.hostName, "Studio Server");
+
+    await frame.port.postMessage({
+      id: "v2-1",
+      method: "GET",
+      path: "/api/v2/tenants/beta/finance/statements?basis=cash",
+    });
+    assert.equal(frame.port.replies[0].reply.status, 200);
+    assert.equal(frame.port.replies[0].reply.body.data.tenant, "beta");
+    assert.equal(tunnel.calls[1].name, "api.v2.request");
+    assert.equal(tunnel.calls[1].params.project, undefined);
+  });
+
+  it("revocation unmounts the frame, suppresses late results and blocks further operations", async (t) => {
     const { host, frames } = workspace(t);
     const pending = Promise.withResolvers();
     let scope = grant;
-    const tunnel = transport(name => name === "app.access" ? scope : pending.promise);
+    const tunnel = transport((name) => (name === "app.access" ? scope : pending.promise));
     const access = applicationAccess(tunnel, () => "p1", () => {});
     await access.refresh();
     await access.open(host, "operations", "Workshop", "light");
@@ -244,87 +392,9 @@ describe("Paired workspace", () => {
     await read;
     await frame.port.postMessage({ ...post, id: "late-write" });
     assert.equal(frame.port.replies.length, 0);
-    assert.deepEqual(tunnel.calls.filter(call => call.name === "app.request"), [
-      { name: "app.request", params: { project: "p1", ...get } },
-    ]);
-  });
-
-  it("authorizes engineering revisions strictly for full-scope engineers, forwards partId, and confines frame requests", async t => {
-    assert.equal(allowsRevisions({ operations: "engineer", companies: [], plants: [], revisions: true }), true);
-    assert.equal(allowsRevisions({ operations: "engineer", companies: ["US01"], plants: [], revisions: true }), true);
-    assert.equal(allowsRevisions({ operations: "engineer", companies: [], plants: [] }), true);
-    assert.equal(allowsRevisions({ operations: "engineer", companies: ["US01"], plants: [], revisions: false }), false);
-    assert.equal(allowsRevisions({ operations: "engineer", companies: ["US01"], plants: [] }), false);
-    assert.equal(allowsRevisions({ operations: "engineer", companies: [], plants: ["P1"], revisions: true }), false);
-    assert.equal(allowsRevisions({ operations: "buyer", companies: [], plants: [], revisions: true }), false);
-    assert.equal(allowsRevisions({ books: "accountant", vault: "works", companies: [], plants: [] }), false);
-
-    const { host, frames } = workspace(t);
-    let project = "p1";
-    let currentGrant = { operations: "buyer", companies: [], plants: [], revisions: false };
-    const tunnel = transport((name, params) => {
-      if (name === "app.access") return currentGrant;
-      return { status: 200, body: { ok: true, data: { path: params.path } } };
-    });
-    const access = applicationAccess(tunnel, () => project, () => {});
-
-    // Non-engineer grant cannot open revisions
-    await access.refresh();
-    assert.equal(access.scope.revisions, false);
-    access.open(host, "revisions", "Pump Mount", "light", "PM-0003");
-    assert.equal(frames.length, 0);
-
-    // Partial-company engineer grant cannot open revisions
-    currentGrant = { operations: "engineer", companies: ["US01"], plants: [], revisions: false };
-    await access.refresh();
-    assert.equal(access.scope.revisions, false);
-    access.open(host, "revisions", "Pump Mount", "light", "PM-0003");
-    assert.equal(frames.length, 0);
-
-    // Full-scope engineer grant opens revisions with partId and confines API calls to /api/engineering/revisions
-    currentGrant = { operations: "engineer", companies: [], plants: [], revisions: true };
-    await access.refresh();
-    assert.equal(access.scope.revisions, true);
-    access.open(host, "revisions", "Pump Mount", "dark", "PM-0003");
-    assert.equal(frames.length, 1);
-    const [frame] = frames;
-    assert.equal(frame.payload.area, "revisions");
-    assert.equal(frame.payload.projectName, "Pump Mount");
-    assert.equal(frame.payload.theme, "dark");
-    assert.equal(frame.payload.partId, "PM-0003");
-    assert.equal(frame.payload.scope.revisions, true);
-
-    await frame.port.postMessage({ method: "GET", path: "/api/engineering/revisions?part=PM-0003", id: "r1" });
-    await frame.port.postMessage({
-      method: "POST",
-      path: "/api/engineering/revisions",
-      request_id: "rev-req-0001",
-      body: { action: "request", part: "PM-0003", prompt: "Thicken bracket foot to 6 mm" },
-      id: "r2",
-    });
-    await frame.port.postMessage({ method: "GET", path: "/api/overview", id: "r3" });
-    assert.equal(frame.port.replies[0].reply.status, 200);
-    assert.equal(frame.port.replies[1].reply.status, 200);
-    assert.equal(frame.port.replies[2].error, "Unavailable on this connection.");
     assert.deepEqual(
-      tunnel.calls.filter(c => c.name === "app.request").map(c => ({ method: c.params.method, path: c.params.path })),
-      [
-        { method: "GET", path: "/api/engineering/revisions?part=PM-0003" },
-        { method: "POST", path: "/api/engineering/revisions" },
-      ],
+      tunnel.calls.filter((call) => call.name === "app.request"),
+      [{ name: "app.request", params: { project: "p1", ...get } }],
     );
-
-    // Switching projects before refresh refuses opening revisions under stale grant
-    await frame.port.postMessage({ back: true });
-    project = "p2";
-    access.open(host, "revisions", "Other Project", "dark", "PM-0003");
-    assert.equal(frames.length, 1);
-    assert.equal(host.inert, false);
-
-    // Reset clears grantedProject so reopening p1 fails until refreshed
-    project = "p1";
-    access.reset();
-    access.open(host, "revisions", "Pump Mount", "dark", "PM-0003");
-    assert.equal(frames.length, 1);
   });
 });

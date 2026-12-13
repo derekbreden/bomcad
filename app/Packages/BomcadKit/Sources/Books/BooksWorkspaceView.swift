@@ -1,3 +1,4 @@
+import AppKit
 import Design
 import Engine
 import SwiftUI
@@ -6,30 +7,60 @@ public struct BooksWorkspaceView: View {
     private let tab: TabModel
     private let showsSidebar: Bool
     private let onOpenPart3D: ((String, String) -> Void)?
+    private let onOpenDeepLink: (@MainActor (String) -> Void)?
     @Environment(\.requests) private var injected
+    @Environment(\.colorScheme) private var systemColorScheme
     @State private var model: BooksModel
 
     public init(
-        tab: TabModel, model: BooksModel? = nil, showsSidebar: Bool = false,
-        onOpenPart3D: ((String, String) -> Void)? = nil
+        tab: TabModel,
+        model: BooksModel? = nil,
+        showsSidebar: Bool = false,
+        onOpenPart3D: ((String, String) -> Void)? = nil,
+        onOpenDeepLink: (@MainActor (String) -> Void)? = nil
     ) {
         self.tab = tab
         self.showsSidebar = showsSidebar
         self.onOpenPart3D = onOpenPart3D
+        self.onOpenDeepLink = onOpenDeepLink
         _model = State(initialValue: model ?? BooksModel(projectRoot: tab.project.root, requests: .engine(tab.engine)))
+    }
+
+    private var effectiveColorScheme: ColorScheme {
+        model.appearance.colorScheme ?? systemColorScheme
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             if model.vaultPath == nil {
-                BooksOnboardingView(model: model)
+                BooksCompanySetupView(model: model)
             } else {
                 topBar
                 Divider()
                 banners
-                if model.vaultSummary?.value != nil, model.dashboard != nil {
-                    records
-                        .id(model.vaultPath)
+                if let summary = model.vaultSummary?.value {
+                    WebAppHostView(
+                        config: WebAppHostConfig(
+                            area: .books,
+                            route: model.section.route,
+                            dataDir: summary.vaultPath,
+                            tenantSlug: summary.meta.tenantSlug,
+                            linkedProjectRoot: model.linkedProjectRoot,
+                            dark: effectiveColorScheme == .dark,
+                            density: model.density
+                        ),
+                        requests: injected ?? model.requests,
+                        onNavigate: { model.syncRoute($0) },
+                        onOpenDeepLink: { url in onOpenDeepLink?(url) },
+                        onOpenPart: { part in
+                            if let root = model.linkedProjectRoot, let onOpenPart3D {
+                                onOpenPart3D(root, part)
+                            } else {
+                                tab.show(ViewSpec(view: "3d", name: part))
+                            }
+                        }
+                    )
+                    .id("\(summary.vaultPath)-\(model.reloadToken)")
                 } else if model.isRefreshing || model.vaultSummary == nil {
                     ProgressView("Opening books…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -37,9 +68,9 @@ public struct BooksWorkspaceView: View {
                     ContentUnavailableView {
                         Label("Books unavailable", systemImage: "books.vertical")
                     } description: {
-                        Text("Check the company folder and reporting date.")
+                        Text(model.errorBanner ?? "Check the selected company folder.")
                     } actions: {
-                        Button("Try Again") { reload() }
+                        Button("Try Again") { model.reloadWebApp() }
                         Button("Open Company…") { model.chooseCompany() }
                         Button("New Company…") { model.showingSetup = true }
                     }
@@ -47,134 +78,53 @@ public struct BooksWorkspaceView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .environment(\.booksMetrics, model.density.metrics)
         .preferredColorScheme(model.appearance.colorScheme)
         .task {
             model.requests = injected ?? .engine(tab.engine)
-            if let existing = model.vaultPath, !model.isRefreshing {
-                if model.vaultSummary?.value == nil {
-                    await model.openVault(path: existing)
-                } else {
-                    await model.refreshAll()
-                }
+            if let existing = model.vaultPath, !model.isRefreshing, model.vaultSummary?.value == nil {
+                await model.openVault(path: existing)
             }
         }
-        .onDisappear {
-            model.pendingSignOff = nil
-            model.presentedEvidence = nil
-        }
         .sheet(isPresented: $model.showingSetup) {
-            BooksOnboardingView(model: model)
-                .frame(width: 810, height: 550)
+            BooksCompanySetupView(model: model)
+                .frame(width: 560, height: 420)
                 .safeAreaInset(edge: .bottom, alignment: .trailing) {
                     Button("Cancel") { model.showingSetup = false }
                         .keyboardShortcut(.cancelAction)
                         .padding(16)
                 }
         }
-        .sheet(item: $model.presentedEvidence) { evidence in
-            BooksEvidenceSheet(item: evidence)
-        }
-        .sheet(item: $model.pendingSignOff) { request in
-            BooksSignOffSheet(
-                request: request, actorName: $model.ownerActor,
-                company: [model.companyName, model.companyDetail].compactMap { $0 }.joined(separator: " · "),
-                folder: model.folderLabel
-            ) { actor, note in
-                try await model.executePendingSignOff(requestID: request.id, actor: actor, note: note)
-            }
-        }
-    }
-
-    private var records: some View {
-        GeometryReader { pane in
-            ScrollView([.horizontal, .vertical]) {
-                Group {
-                    switch model.section {
-                    case .review: BooksReviewTab(model: model)
-                    case .moneyOut: BooksMoneyOutTab(model: model)
-                    case .moneyIn: BooksMoneyInTab(model: model)
-                    case .reconcile: BooksReconcileCloseTab(model: model)
-                    case .builds: BooksBuildsMarginTab(model: model, onOpenPart3D: inspectPart)
-                    }
-                }
-                .padding(model.density.metrics.pagePadding)
-                .frame(width: min(1240, max(640, pane.size.width)), alignment: .leading)
-            }
-            .id(model.section)
-        }
-    }
-
-    private var inspectPart: ((String) -> Void)? {
-        guard let project = model.linkedProjectRoot else { return nil }
-        if let onOpenPart3D {
-            return { part in onOpenPart3D(project, part) }
-        }
-        guard !model.isStandalone, project == FolderPath.standard(tab.project.root) else { return nil }
-        return { part in tab.show(ViewSpec(view: "3d", name: part)) }
-    }
-
-    private func reload() {
-        Task {
-            if model.vaultSummary?.value == nil, let path = model.vaultPath {
-                await model.openVault(path: path)
-            } else {
-                await model.refreshAll()
-            }
-        }
     }
 
     private var topBar: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) {
-                heading
-                Spacer(minLength: 8)
-                tools
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                heading
-                tools
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.horizontal, model.density.metrics.pagePadding)
-        .padding(.vertical, 12)
-    }
-
-    @ViewBuilder private var heading: some View {
-        if showsSidebar {
-            Text(model.section.title).font(.title2.weight(.semibold))
-        } else {
-            VStack(alignment: .leading, spacing: 3) {
-                Picker("Books section", selection: $model.section) {
-                    ForEach(BooksSection.allCases) { section in
-                        Label(section.title, systemImage: section.symbol).tag(section)
+        HStack(spacing: 12) {
+            if showsSidebar {
+                Text(model.section.title).font(.title3.weight(.semibold))
+            } else {
+                VStack(alignment: .leading, spacing: 3) {
+                    Picker("Books section", selection: $model.section) {
+                        ForEach(BooksSection.allCases) { section in
+                            Label(section.title, systemImage: section.symbol).tag(section)
+                        }
                     }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .fixedSize()
+                    Menu {
+                        CompanyActions(model: model)
+                    } label: {
+                        Text([model.companyName, model.companyDetail].compactMap { $0 }.joined(separator: " · "))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .help(model.folderLabel ?? model.companyName)
                 }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .fixedSize()
-                Menu {
-                    CompanyActions(model: model)
-                } label: {
-                    Text([model.companyName, model.companyDetail].compactMap { $0 }.joined(separator: " · "))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .menuStyle(.borderlessButton)
-                .help(model.folderLabel ?? model.companyName)
             }
-        }
-    }
-
-    private var tools: some View {
-        HStack(spacing: 8) {
-            if model.periodStatus == "closed" || model.periodStatus == "soft_closed" {
-                BooksStatusPill(model.periodStatus == "closed" ? "Month closed" : "Soft close", tone: .neutral)
-            }
-            ReportingDate(model: model)
-                .disabled(model.vaultSummary?.value == nil)
-            Button(action: reload) {
+            Spacer(minLength: 8)
+            Button {
+                model.reloadWebApp()
+            } label: {
                 if model.isRefreshing {
                     ProgressView().controlSize(.small)
                 } else {
@@ -199,6 +149,8 @@ public struct BooksWorkspaceView: View {
             .fixedSize()
             .help("Density and appearance")
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     @ViewBuilder private var banners: some View {
@@ -221,44 +173,79 @@ public struct BooksWorkspaceView: View {
     }
 }
 
-private struct ReportingDate: View {
-    let model: BooksModel
-    @State private var draft = ""
-    @FocusState private var editing: Bool
-
-    private func select(_ date: String) {
-        editing = false
-        draft = date
-        model.asOfDate = date
-        Task { await model.refreshAll() }
-    }
+/// Minimal native folder grant & company provisioning sheet required by the macOS App Sandbox.
+private struct BooksCompanySetupView: View {
+    @Bindable var model: BooksModel
+    @State private var legalName = ""
+    @State private var companyCode = "US01"
+    @State private var currency = "USD"
+    @State private var linkProject = true
+    @State private var creating = false
+    @State private var errorMessage: String?
 
     var body: some View {
-        HStack(spacing: 6) {
-            Menu("As of") {
-                Button("Today") { select(BooksModel.todayISO()) }
-                if !model.activityMonthEnds.isEmpty {
-                    Section("Months with activity") {
-                        ForEach(model.activityMonthEnds, id: \.self) { day in
-                            Button(day) { select(day) }
-                        }
-                    }
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Books").font(.title.weight(.semibold))
+                Text("Keep each company’s books in its own private folder outside Git repositories.")
+                    .foregroundStyle(.secondary)
+            }
+
+            Form {
+                TextField("Company legal name", text: $legalName, prompt: Text("Acme Hardware LLC"))
+                    .accessibilityIdentifier("books.onboarding.legalName")
+                TextField("Company code", text: $companyCode, prompt: Text("US01"))
+                    .accessibilityIdentifier("books.onboarding.companyCode")
+                TextField("Currency", text: $currency, prompt: Text("USD"))
+                if let linked = model.availableProjectRoot {
+                    Toggle("Link to \((linked as NSString).lastPathComponent)", isOn: $linkProject)
                 }
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("Choose a month from this company’s records")
-            TextField("YYYY-MM-DD", text: $draft)
-                .textFieldStyle(.roundedBorder)
-                .font(.callout.monospacedDigit())
-                .frame(width: 104)
-                .focused($editing)
-                .onChange(of: editing) { if !editing { draft = model.asOfDate } }
-                .onChange(of: model.asOfDate, initial: true) { draft = model.asOfDate }
-                .onSubmit { select(draft.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                .help("Enter a reporting date and press Return")
+            .formStyle(.grouped)
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+            }
+
+            HStack(spacing: 10) {
+                Button("Create Company Folder…") { createCompany() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Palette.enamel)
+                    .disabled(creating || legalName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("books.onboarding.createButton")
+                Button("Open Existing Company…") { model.chooseCompany() }
+                    .accessibilityIdentifier("books.onboarding.openExisting")
+            }
         }
-        .id(model.vaultPath)
+        .padding(28)
+        .frame(maxWidth: 580, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func createCompany() {
+        let suggested = legalName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-")
+        guard let url = BooksVaultRegistry.chooseNewVaultFolder(
+            suggestedName: suggested.isEmpty ? "My-Books-Company" : suggested
+        ) else { return }
+        creating = true
+        errorMessage = nil
+        Task {
+            defer { creating = false }
+            do {
+                try await model.createCompanyVault(
+                    at: url,
+                    companyCode: companyCode,
+                    legalName: legalName,
+                    currency: currency,
+                    linkCurrentProject: linkProject
+                )
+            } catch {
+                errorMessage = String(describing: error)
+            }
+        }
     }
 }
 
@@ -276,21 +263,17 @@ public struct BooksInspectorPane: View {
                 if let summary = model.vaultSummary?.value {
                     Text(summary.meta.legalName).font(.body.weight(.medium))
                     if let detail = model.companyDetail { Text(detail).foregroundStyle(.secondary) }
+                    LabeledContent("Tenant", value: summary.meta.tenantSlug)
                     if let folder = model.folderLabel {
                         Label(folder, systemImage: "folder").font(.callout).textSelection(.enabled)
                     }
                     if let project = model.linkedProjectRoot {
                         Label((project as NSString).abbreviatingWithTildeInPath, systemImage: "cube")
-                            .help("Linked project")
+                            .help("Linked Engineering project")
                     }
                     Divider()
                     LabeledContent("Records", value: summary.eventCount.formatted())
-                    LabeledContent("Attachments", value: summary.attachmentCount.formatted())
-                    if !summary.providerBoundaries.liveMoneyConnected {
-                        Label("No live bank connection", systemImage: "building.columns")
-                    }
-                    Text("Review and approve each posting before it changes this company’s books.")
-                        .font(.callout).foregroundStyle(.secondary)
+                    LabeledContent("Transport", value: "In-process /api/v2")
                 } else {
                     Text("Open a company to see its records and folder.").foregroundStyle(.secondary)
                 }

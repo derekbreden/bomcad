@@ -19,9 +19,8 @@ use std::{
 };
 
 mod agents;
-mod books;
-mod erp;
 mod remote;
+mod v2_bridge;
 
 #[cfg(target_os = "macos")]
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -52,9 +51,8 @@ pub struct BCEngine {
     stage: Arc<Stage>,
     gate: Arc<Gate>,
     agents: agents::Agents,
-    books: books::Books,
     remote: remote::Remote,
-    erp: erp::Erp,
+    v2: v2_bridge::V2Bridge,
 }
 
 pub struct BCView {
@@ -65,6 +63,7 @@ pub struct BCView {
     /// What plays the print or poses the fit this view shows, when it shows one.
     companion: Held,
     /// The `CAMetalLayer` this view retains, released when the view is freed.
+    #[cfg(target_os = "macos")]
     layer: *mut c_void,
 }
 
@@ -109,10 +108,9 @@ pub unsafe extern "C" fn bc_engine_new(options_json: *const c_char) -> *mut BCEn
                 let gate = Arc::new(Gate { open: RwLock::new(true), service: service.clone() });
                 let open_projects = Arc::new(bomcad_remote::OpenProjects::new());
                 let agents = agents::Agents::new(open_projects.clone());
-                let books = books::Books::new();
                 let remote = remote::Remote::new(&service, stage.clone(), gate.clone(), open_projects);
-                let erp = erp::Erp::new(cache_dir);
-                Box::into_raw(Box::new(BCEngine { stage, service, gate, agents, books, remote, erp }))
+                let v2 = v2_bridge::V2Bridge::new(cache_dir);
+                Box::into_raw(Box::new(BCEngine { stage, service, gate, agents, remote, v2 }))
             }
             Err(_) => std::ptr::null_mut(),
         }
@@ -142,13 +140,10 @@ pub unsafe extern "C" fn bc_call(engine: *mut BCEngine, request_json: *const c_c
         if let Some(reply) = engine.agents.answer(engine, request) {
             return reply_text(reply);
         }
-        if let Some(reply) = engine.remote.answer(request, &engine.erp) {
+        if let Some(reply) = engine.remote.answer(request) {
             return reply_text(reply);
         }
-        if let Some(reply) = engine.books.answer(request) {
-            return reply_text(reply);
-        }
-        if let Some(reply) = engine.erp.answer(request) {
+        if let Some(reply) = engine.v2.answer(request) {
             return reply_text(reply);
         }
         let reply = engine.service.call(request);
@@ -217,6 +212,7 @@ pub unsafe extern "C" fn bc_view_new(engine: *mut BCEngine, ca_metal_layer: *mut
             service: engine.service.clone(),
             shows: Arc::new(AtomicU64::new(0)),
             companion: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "macos")]
             layer: ca_metal_layer,
         }))
     })
@@ -232,6 +228,7 @@ pub unsafe extern "C" fn bc_view_free(view: *mut BCView) {
     if !view.is_null() {
         guarded((), || {
             let view = unsafe { Box::from_raw(view) };
+            #[cfg(target_os = "macos")]
             let layer = view.layer;
             // The surface made from the layer goes with the viewport, before the layer is let go.
             drop(view);

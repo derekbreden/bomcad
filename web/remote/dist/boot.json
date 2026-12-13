@@ -1,8 +1,24 @@
 {
-  "version": "52d8cf800e86",
+  "version": "7ba6d022443d",
   "files": {
     "css": "/app/remote.css",
     "js": "/app/remote.js",
     "worker": "/app/edges-worker.js"
+  },
+  "webApp": {
+    "bundled": true,
+    "entry": "/app/web-app/index.html",
+    "e2eeFrame": "/app/web-app/e2ee-frame.html",
+    "files": [
+      "/app/web-app/assets/index-CtjlNISu.js",
+      "/app/web-app/assets/index-Dt4YTm65.css",
+      "/app/web-app/assets/vendor-icons-CHuGhZHU.js",
+      "/app/web-app/assets/vendor-react-Cl-mlmu9.js",
+      "/app/web-app/assets/vendor-tanstack-BFk628yZ.js",
+      "/app/web-app/icon.svg",
+      "/app/web-app/index.html",
+      "/app/web-app/manifest.webmanifest",
+      "/app/web-app/sw.js"
+    ]
   }
 }

@@ -4,6 +4,7 @@ import Foundation
 /// Never stores passwords, auth tokens, cookies, or hardcoded default/demo accounts.
 public struct ServerProfileStore: Sendable {
     public static let storageKey = "com.bomcad.mobile.savedServerProfiles.v1"
+    public static let lastConnectedIDKey = "com.bomcad.mobile.lastConnectedProfileID.v1"
 
     private let suiteName: String?
 
@@ -16,6 +17,19 @@ public struct ServerProfileStore: Sendable {
             return custom
         }
         return .standard
+    }
+
+    public func loadLastConnectedProfileID() -> UUID? {
+        guard let raw = defaults().string(forKey: Self.lastConnectedIDKey) else { return nil }
+        return UUID(uuidString: raw)
+    }
+
+    public func setLastConnectedProfileID(_ id: UUID?) {
+        if let id {
+            defaults().set(id.uuidString, forKey: Self.lastConnectedIDKey)
+        } else {
+            defaults().removeObject(forKey: Self.lastConnectedIDKey)
+        }
     }
 
     /// Loads saved profiles, silently discarding any entry that fails `ServerURLPolicy` validation.
@@ -55,6 +69,7 @@ public struct ServerProfileStore: Sendable {
 
     public func clearAll() {
         defaults().removeObject(forKey: Self.storageKey)
+        defaults().removeObject(forKey: Self.lastConnectedIDKey)
     }
 
     private func persist(_ profiles: [ServerProfile]) {

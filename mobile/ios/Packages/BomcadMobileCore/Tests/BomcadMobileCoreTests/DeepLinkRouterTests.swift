@@ -45,6 +45,11 @@ struct DeepLinkRouterTests {
         #expect(DeepLinkRouter.parseHash("#books/unknown?vault=secret") == .books(.review))
 
         #expect(DeepLinkRouter.parseHash("#overview") == .operations(.overview))
+        #expect(DeepLinkRouter.parseHash("#proposals") == .operations(.copilots))
+        #expect(DeepLinkRouter.parseHash("#operations/warehouse") == .operations(.wmsPm))
+        #expect(DeepLinkRouter.parseHash("#operations/field") == .operations(.field))
+        #expect(DeepLinkRouter.parseHash("#books/invoices") == .books(.moneyIn))
+        #expect(DeepLinkRouter.parseHash("#books/receipts") == .books(.moneyOut))
         #expect(DeepLinkRouter.parseHash("#eto-ecm") == .operations(.etoEcm))
         #expect(DeepLinkRouter.parseHash("#sap-atp") == .operations(.sapAtp))
         #expect(DeepLinkRouter.parseHash("#wms-pm") == .operations(.wmsPm))

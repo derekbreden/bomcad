@@ -59,7 +59,7 @@ private func samplePlan() throws -> BuildPlan {
         """)
 }
 
-@Test func theAgentBriefNamesShortagesAndWhatToBuy() throws {
+@Test func theBuildSummaryNamesShortagesAndWhatToBuy() throws {
     let brief = try samplePlan().brief
     #expect(brief.contains("4 shortages across 6 planned parts and supplies"))
     #expect(brief.contains("To buy: $26.20 across 2 order lines."))

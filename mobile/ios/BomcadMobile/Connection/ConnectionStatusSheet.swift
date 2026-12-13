@@ -1,11 +1,13 @@
 import SwiftUI
 import BomcadMobileCore
 
-/// Active server connection sheet: health/workspace details, appearance & density controls,
-/// non-persistent session reset, and server switching.
+/// Active server connection sheet: health/workspace details, 2×2 appearance & density controls
+/// (`Comfortable | Dense × Light | Dark`), offline persistence status, and server switching.
 struct ConnectionStatusSheet: View {
     @Environment(AppSession.self) private var session
     @Environment(\.dismiss) private var dismiss
+
+    @State private var isConfirmingPurge = false
 
     var body: some View {
         @Bindable var bindableSession = session
@@ -20,71 +22,87 @@ struct ConnectionStatusSheet: View {
                                 .textSelection(.enabled)
                         }
                         LabeledContent("Transport") {
-                            if server.isLoopbackDevelopment {
+                            if server.isPairedRelay {
+                                StatusPill(text: "E2EE Paired Relay", color: BomcadTheme.accent, systemImage: "lock.shield.fill")
+                            } else if server.isLocalNetworkHTTP {
+                                StatusPill(text: "Trusted LAN (Token)", color: .orange, systemImage: "wifi.router")
+                            } else if server.isLoopbackDevelopment {
                                 StatusPill(text: "Local Loopback", color: .orange, systemImage: "laptopcomputer")
                             } else {
                                 StatusPill(text: "Trusted HTTPS", color: BomcadTheme.inRange, systemImage: "lock.fill")
                             }
                         }
+                        LabeledContent("Offline Storage") {
+                            let persistent = session.webDataStore?.isPersistent == true
+                            StatusPill(
+                                text: persistent ? "Persistent IndexedDB" : "Ephemeral",
+                                color: persistent ? BomcadTheme.inRange : .orange,
+                                systemImage: "internaldrive"
+                            )
+                        }
+                        if session.isOfflineMode {
+                            Label("Offline Mode active. Queued field visits, receipts, and scans remain stored locally until you reconnect.", systemImage: "wifi.slash")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                        if let tenant = session.activeTenantSlug, !tenant.isEmpty {
+                            LabeledContent("Tenant", value: tenant)
+                        }
                         if let health = session.health {
-                            LabeledContent("Workspace", value: health.displayWorkspaceName)
+                            if let apiVersion = health.apiVersion {
+                                LabeledContent("API", value: apiVersion.uppercased())
+                            }
                             if let version = health.version {
                                 LabeledContent("Server Version", value: version)
                             }
-                            if let mode = health.mode {
+                            if let storage = health.storageBackend {
+                                LabeledContent("Storage", value: storage)
+                            } else if let mode = health.mode {
                                 LabeledContent("Workspace Mode", value: mode)
                             }
-                            if let count = health.eventCount {
-                                LabeledContent("Events") {
-                                    Text(count.formatted())
-                                        .monospacedDigit()
-                                }
-                            }
-                            if !health.companies.isEmpty {
-                                LabeledContent("Companies", value: health.companies.map(\.code).joined(separator: ", "))
+                            if !session.effectiveCompanies.isEmpty {
+                                LabeledContent("Companies", value: session.effectiveCompanies.map(\.code).joined(separator: ", "))
                             }
                         } else if session.requiresServerSignIn {
-                            Label("Server authentication required. Sign in inside the workspace view to load native Engineering and Books data.", systemImage: "person.badge.key")
+                            Label("Server authentication required. Sign in inside the workspace view to sync tenant data.", systemImage: "person.badge.key")
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                         }
                     }
                 }
 
-                Section("Display") {
+                Section {
                     Picker("Appearance", selection: $bindableSession.appearance) {
                         ForEach(AppAppearanceMode.allCases) { mode in
                             Text(mode.title).tag(mode)
                         }
                     }
+                    .pickerStyle(.segmented)
 
-                    Picker("Web Row Spacing", selection: $bindableSession.density) {
+                    Picker("Density", selection: $bindableSession.density) {
                         ForEach(AppDensityMode.allCases) { mode in
                             Text(mode.title).tag(mode)
                         }
                     }
+                    .pickerStyle(.segmented)
+                } header: {
+                    Text("Display (2×2 Parity)")
+                } footer: {
+                    Text("Synchronized across native iOS chrome and `web/app` (`Comfortable | Dense` × `Light | Dark`).")
                 }
 
                 Section {
-                    Picker(
-                        "Operator Role Header",
-                        selection: Binding<RevisionOperatorRole?>(
-                            get: { session.confirmedRevisionOperatorRole },
-                            set: { session.confirmRevisionOperatorRole($0) }
-                        )
-                    ) {
-                        Text("Server / Gateway Default (None)").tag(RevisionOperatorRole?.none)
-                        ForEach(RevisionOperatorRole.allCases) { role in
-                            Text(role.title).tag(RevisionOperatorRole?.some(role))
+                    if session.isOfflineMode {
+                        Button {
+                            Task {
+                                await session.retryReconnectFromOffline()
+                                session.webController?.reload()
+                            }
+                        } label: {
+                            Label("Reconnect & Sync Now", systemImage: "arrow.triangle.2.circlepath")
                         }
                     }
-                } header: {
-                    Text("Revision Requests Role")
-                } footer: {
-                    Text("Sent only on /api/engineering/revisions when explicitly enabled for header-mode servers. Cleared automatically on disconnect.")
-                }
 
-                Section {
                     Button {
                         Task {
                             await session.refreshAllContext()
@@ -95,22 +113,19 @@ struct ConnectionStatusSheet: View {
                     }
 
                     Button {
-                        Task {
-                            dismiss()
-                            await session.clearSessionAndReauthenticate()
-                        }
-                    } label: {
-                        Label("Clear Session & Reload", systemImage: "arrow.counterclockwise.circle")
-                    }
-
-                    Button(role: .destructive) {
                         dismiss()
                         session.disconnect()
                     } label: {
-                        Label("Disconnect & Switch Server", systemImage: "rectangle.portrait.and.arrow.right")
+                        Label("Switch Server (Keep Offline Queue)", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
+
+                    Button(role: .destructive) {
+                        isConfirmingPurge = true
+                    } label: {
+                        Label("Clear Offline Cache & Sign Out", systemImage: "trash")
                     }
                 } footer: {
-                    Text("Disconnecting clears the non-persistent web session, in-memory company/project context, and temporary downloads.")
+                    Text("Switching servers preserves your persistent IndexedDB offline queue. Clearing offline cache permanently wipes local queued data, Service Worker cache, cookies, and saved Keychain token for this server.")
                 }
             }
             .navigationTitle("Server & Session")
@@ -119,6 +134,21 @@ struct ConnectionStatusSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .confirmationDialog(
+                "Clear Offline Cache & Sign Out?",
+                isPresented: $isConfirmingPurge,
+                titleVisibility: .visible
+            ) {
+                Button("Clear Offline Cache & Sign Out", role: .destructive) {
+                    Task {
+                        dismiss()
+                        await session.clearOfflineCacheAndDisconnect()
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Any unsynced offline field visits, photo receipts, or warehouse scans stored in this server's local IndexedDB will be permanently deleted.")
             }
         }
     }

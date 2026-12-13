@@ -4,12 +4,8 @@ import PartFit
 import PartPrint
 import SwiftUI
 
-extension EnvironmentValues {
-    @Entry public var requestPartRevision: (@MainActor @Sendable (String) -> Void)? = nil
-}
-
-/// The inspector: what is known about whatever the tab shows (a part, a fit, a check, a guide, a
-/// change), in sections that appear only when they have something.
+/// The always-on, screenshot-legible right-side Properties Inspector: shows solid name, part ID,
+/// face/edge ID, world coordinates, bounding box, dual in/mm measurements, and linked documents.
 public struct DetailsView: View {
     private let tab: TabModel
 
@@ -192,36 +188,28 @@ private struct DetailsContent: View {
     let tab: TabModel
     let details: ShownDetails
     let record: Bool
-    @Environment(\.requestPartRevision) private var requestPartRevision
     @Environment(FitWorkspace.self) private var fit: FitWorkspace?
 
     var body: some View {
         let pick = pickText(stage: tab.pick, view: tab.current)
-        let sections = shownSections(details.sections, pick: pick)
+        let sections = shownSections(
+            details.sections,
+            pick: pick,
+            selection: tab.selection,
+            item: details.picture,
+            components: details.components,
+            stageBox: tab.stageBox
+        )
         let hasReport = tab.current.view == "fit" && fit?.hasReport(for: tab) == true
-        let content = inspectorSections(sections, item: details.picture, components: details.components)
-            .compactMap { fitSection($0, view: tab.current, hasReport: hasReport) }
+        let content = inspectorSections(
+            sections, item: details.picture, components: details.components, stageBox: tab.stageBox
+        )
+        .compactMap { fitSection($0, view: tab.current, hasReport: hasReport) }
         ScrollView {
             VStack(alignment: .leading, spacing: record ? 22 : 15) {
                 if details.picture != nil || content.isEmpty { heading }
-                if let item = details.picture,
-                   record || tab.current.view == "3d" || tab.current.view == "print" || tab.current.view == "fit"
-                {
-                    let showOpen = record && !item.views.isEmpty
-                    let showRevisions = item.kind != "file" && requestPartRevision != nil
-                    if showOpen || showRevisions {
-                        HStack {
-                            if showOpen {
-                                Button("Open \(item.views.first == "print" ? "Print" : "Model")") { tab.show(item.defaultView) }
-                            }
-                            if item.kind != "file", let requestPartRevision {
-                                Button("Revision Requests…", systemImage: "text.bubble") {
-                                    requestPartRevision(item.name)
-                                }
-                                .accessibilityIdentifier("engineering.revisions")
-                            }
-                        }
-                    }
+                if let item = details.picture, record, !item.views.isEmpty {
+                    Button("Open \(item.views.first == "print" ? "Print" : "Model")") { tab.show(item.defaultView) }
                 }
                 if hasReport {
                     if details.picture != nil { Divider() }
@@ -342,28 +330,7 @@ private struct DetailSectionView: View {
                         if let more { Text(more).foregroundStyle(.secondary) }
                     }
                 case .copy(let label, let text):
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        if label == "Pick" {
-                            Text(SelectionSummary(text).title)
-                                .font(.callout)
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else {
-                            Text(label).foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 0)
-                        CopyButton("Copy \(label)", text: text)
-                            .buttonStyle(.borderless)
-                            .controlSize(.small)
-                            .fixedSize()
-                            .help(label == "Pick" ? "Copy the exact geometry and location for your agent" : "Copy \(label)")
-                    }
-                    if label != "Pick" {
-                        Text(text)
-                            .font(.callout.monospaced())
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    Fact(label: label, value: text, code: true)
                 }
             }
         }

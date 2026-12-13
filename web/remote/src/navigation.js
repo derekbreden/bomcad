@@ -1,5 +1,5 @@
-// Pure product hierarchy, capability gating, and selection-mode state machine
-// for the Bomcad Remote paired-device PWA. Kept DOM-free for direct unit testing.
+// Pure product hierarchy, capability gating, tenant normalization, and selection-mode
+// state machine for the Bomcad Remote paired-device PWA. Kept DOM-free for unit testing.
 
 export const AREA_LABELS = {
   engineering: "Engineering",
@@ -24,31 +24,79 @@ export const SELECTION_MODES = [
 const KNOWN_AREAS = ["engineering", "operations", "books"];
 
 /**
- * Returns the areas genuinely supported by the active paired connection.
- * Dedicated paired Mac tunnels currently expose Engineering endpoints only;
- * Operations and Books are never shown unless explicitly advertised.
+ * Returns the areas genuinely supported by the active paired connection and host grants.
+ * Works both with and without an open CAD project so Operations and Books tenants remain
+ * directly reachable over remote pairing.
  */
-export function supportedAreas(session = {}, projectMeta = null) {
-  const advertised =
-    session?.capabilities?.areas ||
-    session?.areas ||
-    projectMeta?.capabilities?.areas ||
-    projectMeta?.areas ||
-    null;
-
-  if (!Array.isArray(advertised) || advertised.length === 0) {
-    return ["engineering"];
-  }
-
-  const out = [];
-  for (const raw of advertised) {
+export function supportedAreas(session = {}, projectMeta = null, pairedScope = null) {
+  const out = ["engineering"];
+  const add = (raw) => {
     const id = String(raw || "").trim().toLowerCase();
     if (KNOWN_AREAS.includes(id) && !out.includes(id)) {
       out.push(id);
     }
+  };
+
+  const advertisedLists = [
+    session?.capabilities?.areas,
+    session?.areas,
+    projectMeta?.capabilities?.areas,
+    projectMeta?.areas,
+  ];
+  for (const list of advertisedLists) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) add(raw);
   }
-  if (!out.includes("engineering")) {
-    out.unshift("engineering");
+
+  if (pairedScope && typeof pairedScope === "object") {
+    if (pairedScope.operations) add("operations");
+    if (pairedScope.books) add("books");
+    if (Array.isArray(pairedScope.tenants)) {
+      for (const tenant of pairedScope.tenants) {
+        if (Array.isArray(tenant?.areas)) {
+          for (const a of tenant.areas) add(a);
+        }
+      }
+    }
+  }
+
+  return KNOWN_AREAS.filter((a) => out.includes(a));
+}
+
+/**
+ * Extracts normalized tenant entries (`{ slug, name, areas }`) advertised by the paired host.
+ */
+export function availableTenants(session = {}, projectMeta = null, pairedScope = null) {
+  const sources = [
+    pairedScope?.tenants,
+    projectMeta?.tenants,
+    session?.tenants,
+  ];
+  const seen = new Set();
+  const out = [];
+  for (const src of sources) {
+    if (!Array.isArray(src)) continue;
+    for (const item of src) {
+      if (typeof item === "string") {
+        const slug = item.trim();
+        if (!slug || seen.has(slug)) continue;
+        seen.add(slug);
+        out.push({ slug, name: slug, areas: [...KNOWN_AREAS] });
+        continue;
+      }
+      if (!item || typeof item !== "object") continue;
+      const slug = String(item.slug || item.id || "").trim();
+      if (!slug || seen.has(slug)) continue;
+      seen.add(slug);
+      const areas = Array.isArray(item.areas)
+        ? KNOWN_AREAS.filter((a) => item.areas.map((x) => String(x).toLowerCase()).includes(a))
+        : [...KNOWN_AREAS];
+      out.push({
+        slug,
+        name: String(item.display_name || item.name || slug),
+        areas: areas.length ? areas : [...KNOWN_AREAS],
+      });
+    }
   }
   return out;
 }
@@ -69,7 +117,7 @@ export function normalizeViewKind(viewName) {
 
 /**
  * Maps any view (including 3D / Print / Fit selection modes) to its top-level destination.
- * Mirrors Bomcad for Mac's Place.holding(...): 3D, Print, and Fit belong under Parts.
+ * Mirrors Bomcad's Place.holding(...): 3D, Print, and Fit belong under Parts.
  */
 export function destinationForView(viewName) {
   const kind = normalizeViewKind(viewName);
@@ -311,7 +359,7 @@ export function assessSelectionForMode({
         part: null,
         printableParts,
         declaredFits,
-        reason: `"${requestedName}" is no longer in this project. It may have been renamed or removed on your Mac.`,
+        reason: `"${requestedName}" is no longer in this project. It may have been renamed or removed on your host.`,
       };
     }
 
@@ -358,7 +406,7 @@ export function assessSelectionForMode({
       part: null,
       printableParts,
       declaredFits,
-      reason: `"${requestedName}" is no longer in this project. It may have been renamed or removed on your Mac.`,
+      reason: `"${requestedName}" is no longer in this project. It may have been renamed or removed on your host.`,
     };
   }
 

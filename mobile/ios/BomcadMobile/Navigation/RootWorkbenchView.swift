@@ -253,12 +253,12 @@ struct RootWorkbenchView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Menu {
-                        if session.canFilterOperationsCompanies, let companies = session.health?.companies {
+                        if session.canFilterOperationsCompanies {
                             Menu("Company Filter: \(session.selectedEntityFilter.isEmpty ? "All" : session.selectedEntityFilter)") {
                                 Button("All companies") {
                                     session.selectOperationsEntityFilter("")
                                 }
-                                ForEach(companies) { company in
+                                ForEach(session.effectiveCompanies) { company in
                                     Button(company.displayLabel) {
                                         session.selectOperationsEntityFilter(company.code)
                                     }
@@ -351,6 +351,22 @@ struct RootWorkbenchView: View {
     private func primaryWebStage(hash: String) -> some View {
         if let controller = session.webController {
             VStack(spacing: 0) {
+                if session.isOfflineMode {
+                    HStack(spacing: 8) {
+                        Label("Offline Mode · Local queue & cache active", systemImage: "wifi.slash")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Reconnect") {
+                            Task { await session.retryReconnectFromOffline() }
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.12))
+                    Divider()
+                }
                 if session.useWebFallbackForEngineering && session.activeArea == .engineering {
                     HStack {
                         Label("Viewing server web view", systemImage: "globe")
@@ -367,7 +383,11 @@ struct RootWorkbenchView: View {
                     .background(Color(.secondarySystemBackground))
                     Divider()
                 }
-                WebWorkbenchView(controller: controller, targetHash: hash)
+                WebWorkbenchView(
+                    controller: controller,
+                    targetHash: hash,
+                    preferOfflineCache: session.isOfflineMode
+                )
             }
         } else {
             ProgressView("Connecting to server…")
@@ -474,7 +494,7 @@ struct RootWorkbenchView: View {
     private var operationsCoreMenuHeader: String {
         let ws = session.contextTitle(for: .operations)
         if !session.canFilterOperationsCompanies,
-           let single = session.health?.companies.first
+           let single = session.effectiveCompanies.first
         {
             return "\(ws) · \(single.displayLabel)"
         }

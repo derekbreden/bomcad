@@ -1,10 +1,15 @@
 # The agent tools
 
 What an agent is offered over MCP, by `bomcad mcp` (stdio, any folder on the Mac) and by the
-Mac app's connection (loopback HTTP, only the folders the person has opened in the app). Every
-tool only reads; none changes a file or what the app shows. Every tool is also a command of the
-`bomcad` command line, asked through the same checks and code ([`listing`](src/lib.rs) is what
-the command line makes its commands from), so the two never answer differently.
+Mac app's connection (loopback HTTP, only the folders the person has opened in the app). All
+read tools are strictly read-only (`readOnlyHint: true`) and change nothing on disk. All
+`propose_*` write-staging tools (`readOnlyHint: false`, `destructiveHint: false`,
+`idempotentHint: true`) run deterministic Rust pre-flight verification and append **only** a
+`proposal.created` record into the tenant's Pending Review inbox (`proj_proposals`) — never
+directly posting journals, invoices, bills, POs, or inventory movements. Every CLI-visible tool
+is also a command of the `bomcad` command line, asked through the same checks and code
+([`listing`](src/lib.rs) is what the command line makes its commands from), so the two never
+answer differently.
 
 Each tool takes `project`, the project folder as an absolute path, opened when needed; the
 engine reads again whatever changed in it before each answer. `link` and `picture` take a `3d` view's `compare`, `was` and `wipe`
@@ -41,6 +46,25 @@ mm³, in the world frame with +Z up. Every reply that shows something carries th
 | `erp_copilot_invoice_match` | Live read-only XML / EDI / IDoc Supplier Invoice 3-Way Match Copilot validating XRechnung UBL 2.1, SAT CFDI 4.0, ANSI X12 `810`, or SAP IDoc `INVOIC02` payloads against workspace Purchase Orders and Goods Receipts in an isolated fork. |
 | `erp_copilot_sap_repair` | Live read-only SAP S/4HANA + Business One Dirty-Data Repair Copilot auditing workspace SAP extracts and synthesizing human-approval-gated repair proposals in an isolated fork. |
 | `erp_approval_queue` | Inspects all `pending_approval`, `approved`, `executed`, and `rejected` autonomous ERP copilot proposals replayed live from a workspace's `EventStore` with RBAC metadata and evidence. |
+| `books_summary` | Strictly read-only Books company summary: company profile, cash & credit-card balances, AR/AP aging summaries reconciled to GL, uncategorized bank statement lines, receipts inbox count, and open fiscal period status. Supports both `tenant_dir` and standalone `vault_path`. |
+| `books_statements` | Strictly read-only dual-basis (`cash` or `accrual`) Profit & Loss, full expanded Balance Sheet, Multi-Bank Cash Flow reconciled to GL, and Trial Balance for a date range. |
+| `books_dimension_pnl` | Strictly read-only Profit & Loss grouped by analytical dimension (`enterprise` e.g. `Corn-2026`, `job_id`, `property_id` e.g. `Oakridge HOA`, `cost_center`, `class`, `field_tract`, `crew_id`, or `wbs`) under Cash or Accrual basis. |
+| `books_stock` | Strictly read-only live FIFO stock positions, lot valuation, WIP balance, GL inventory reconciliation, and bar-stock remnants summary. |
+| `books_invoices` | Strictly read-only customer invoices and estimates/quotes (including Qty-Break quotes) with open/overdue balances and GL AR reconciliation. |
+| `books_bills` | Strictly read-only multi-line vendor bills and open/overdue Accounts Payable balances verified against GL `2100`. |
+| `books_bank_lines` | Strictly read-only imported bank and credit-card statement lines (matched & unmatched) with deterministic payee-rule categorization suggestions. |
+| `books_1099` | Strictly read-only 1099-NEC / 1099-MISC vendor threshold summary for a tax year, automatically excluding card / 1099-K payments and exempt corporate entities. |
+| `books_job_profitability` | Strictly read-only recurring service routes and job profitability P&L (revenue, crew labor, mileage, materials, and margin). |
+| `master_search` | Strictly read-only search across all 21 master entity kinds in a tenant's `TenantDb` (`MasterStore`: `company`, `plant`, `warehouse_bin`, `customer`, `vendor`, `item`, `service_item`, `bom`, `routing`, `work_center`, `sales_order`, `quote_estimate`, `work_order`, `purchase_order`, `purchase_requisition`, `planned_order`, `fixed_asset`, `loan`, `tax_profile`, `recurring_schedule`, `bank_connection`). |
+| `proposals_list` | Strictly read-only query of pending, verified, approved, rejected, and executed proposals from a tenant's `TenantDb` (`proj_proposals`) Pending Review inbox. |
+| `propose_bank_categorizations` | Write-staging (`proposal.created` only): validates active accounts, unmatched statement lines, and exact split totals, then stages batch bank categorizations into Pending Review and returns a clickable `deep_link`. |
+| `propose_vendor_bill` | Write-staging (`proposal.created` only): validates positive line totals, active GL accounts, open period, and duplicate bills (e.g. from agent OCR of a receipt/invoice PDF), then stages into Pending Review with a clickable `deep_link`. |
+| `propose_quote` | Write-staging (`proposal.created` only): validates standard or mutually exclusive CNC Qty-Break quotes (distinct tiers, non-negative rates, active revenue accounts), then stages into Pending Review with a clickable `deep_link`. |
+| `propose_batch_invoices` | Write-staging (`proposal.created` only): validates recurring-route customer/property invoices, positive rates, and duplicate property/visit billing guards, then stages into Pending Review with a clickable `deep_link`. |
+| `propose_po` | Write-staging (`proposal.created` only): validates 6-decimal-place unit costs and optional allocated landed-cost estimates, then stages a Purchase Order into Pending Review with a clickable `deep_link`. |
+| `propose_build` | Write-staging (`proposal.created` only): validates multi-component acyclic BOM builds, labor/overhead/outside-process/scrap costs, serial counts, and optional FIFO stock coverage, then stages into Pending Review with a clickable `deep_link`. |
+| `propose_journal` | Write-staging (`proposal.created` only): validates balanced double-entry journals (failing closed deterministically if `total_debits != total_credits`, targeting inventory control `1300..1390`, inactive accounts, or closed periods), then stages into Pending Review with a clickable `deep_link`. |
+| `propose_eco` | Write-staging (`proposal.created` only): validates revision progression, acyclic BOM redlines, and optional live 3D `bomcad-fit` clearance / `bomcad-compare` geometry diffs (failing closed on clash), then stages into Pending Review with a clickable `deep_link`. |
 
 A failed call is a tool error whose first line says what happened and whose second says what to
 do, with the nearest names when a name found nothing. An argument a tool does not take, or of

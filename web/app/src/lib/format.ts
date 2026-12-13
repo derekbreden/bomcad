@@ -1,0 +1,102 @@
+/**
+ * Canonical Bomcad v2 formatting & binary file utilities.
+ * - Exact string-preserving decimal currency formatting (tabular numerals).
+ * - Proper binary File -> base64 conversion via ArrayBuffer (NEVER file.text() on PDFs/images!).
+ * - Dual inch / millimetre dimension display helpers.
+ */
+
+export function parseDecimal(value: string | number | null | undefined): number {
+  if (value === null || value === undefined || value === "") return 0;
+  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
+  const cleaned = String(value).replace(/[$,\s]/g, "");
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : 0;
+}
+
+export function formatMoney(
+  value: string | number | null | undefined,
+  currency = "USD",
+  showSign = false,
+): string {
+  const num = parseDecimal(value);
+  const absFormatted = new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(Math.abs(num));
+  if (num < 0) return `-${absFormatted}`;
+  if (showSign && num > 0) return `+${absFormatted}`;
+  return absFormatted;
+}
+
+export function formatQty(value: string | number | null | undefined, decimals = 2): string {
+  const num = parseDecimal(value);
+  return new Intl.NumberFormat("en-US", {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  }).format(num);
+}
+
+export function formatDualLength(mm: number, mode: "dual" | "mm" | "in" = "dual"): string {
+  const inches = mm / 25.4;
+  if (mode === "mm") return `${mm.toFixed(2)} mm`;
+  if (mode === "in") return `${inches.toFixed(4)} in`;
+  return `${inches.toFixed(4)} in (${mm.toFixed(2)} mm)`;
+}
+
+export function formatPercent(value: number | string | null | undefined, decimals = 1): string {
+  return `${parseDecimal(value).toFixed(decimals)}%`;
+}
+
+export function todayIsoDate(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function yearStartIsoDate(): string {
+  return `${new Date().getFullYear()}-01-01`;
+}
+
+/**
+ * Safely encodes ANY binary File (PDF, PNG, JPEG, OFX, CSV) to standard Base64 using
+ * ArrayBuffer + Uint8Array chunking. NEVER calls file.text() on binary payloads!
+ */
+export async function fileToBase64(file: File): Promise<string> {
+  const buffer = await file.arrayBuffer();
+  return arrayBufferToBase64(buffer);
+}
+
+export function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+export function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function slugifyTenant(input: string): string {
+  return input
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+}

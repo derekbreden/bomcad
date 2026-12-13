@@ -40,13 +40,6 @@ final class TabSlot {
         case ready(TabModel)
     }
 
-    struct RevisionTarget: Identifiable {
-        let id: String
-    }
-
-    var revisionTarget: RevisionTarget?
-    func requestRevision(_ part: String) { revisionTarget = RevisionTarget(id: part) }
-
     var books: BooksModel?
     var operations: ErpWorkbenchModel?
     var showsSidebar = true
@@ -157,7 +150,7 @@ private struct FolderSource: View {
         let root = tab.project.root
         let isSample = app.sessions[FolderPath.standard(root)]?.isSample == true
         let workspace = operations != nil
-        let name = operations?.overview.value?.workspaceName ?? tab.project.name
+        let name = operations?.workspaceName ?? tab.project.name
         let view = workspace ? ViewSpec(view: "erp") : nil
         SidebarSource(
             title: workspace ? "Workspace" : "Project folder", name: name, systemImage: "folder",
@@ -214,10 +207,6 @@ struct ContentPane: View {
             TabContent(tab: tab, slot: slot)
                 .environment(slot.materials)
                 .environment(slot.fit)
-                .environment(\.requestPartRevision, slot.requestRevision)
-                .sheet(item: Binding(get: { slot.revisionTarget }, set: { slot.revisionTarget = $0 })) { target in
-                    RevisionRequestsPanel(tab: tab, part: target.id)
-                }
         }
     }
 }
@@ -235,15 +224,21 @@ struct TabContent: View {
         case "fit": PartFitView(tab: tab)
         case "books":
             if let books = slot.books {
-                BooksWorkspaceView(tab: tab, model: books, showsSidebar: slot.showsSidebar) { root, part in
-                    AppModel.shared.route(ViewSpec(view: "3d", name: part, options: ["in": .string(root)]))
-                }
+                BooksWorkspaceView(
+                    tab: tab, model: books, showsSidebar: slot.showsSidebar,
+                    onOpenPart3D: { root, part in
+                        AppModel.shared.route(ViewSpec(view: "3d", name: part, options: ["in": .string(root)]))
+                    },
+                    onOpenDeepLink: { AppModel.shared.open(link: $0) }
+                )
             }
         case "erp":
             if let operations = slot.operations {
-                ErpWorkbenchView(tab: tab, model: operations, showsSidebar: slot.showsSidebar) {
-                    AppModel.shared.chooseFolder(then: ViewSpec(view: "erp"))
-                }
+                ErpWorkbenchView(
+                    tab: tab, model: operations, showsSidebar: slot.showsSidebar,
+                    openWorkspace: { AppModel.shared.chooseFolder(then: ViewSpec(view: "erp")) },
+                    onOpenDeepLink: { AppModel.shared.open(link: $0) }
+                )
             }
         default: PlaceView(tab: tab)
         }
@@ -265,7 +260,6 @@ struct InspectorPane: View {
             } else {
                 DetailsView(tab: tab)
                     .environment(slot.fit)
-                    .environment(\.requestPartRevision, slot.requestRevision)
             }
         } else {
             Color.clear

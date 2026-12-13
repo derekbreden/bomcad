@@ -660,3 +660,625 @@ pub(crate) fn erp_tools() -> Vec<Tool> {
         .annotations(reads),
     ]
 }
+
+fn decimal_input(description: &str) -> Value {
+    json!({ "type": ["number", "string"], "minLength": 1, "description": description })
+}
+
+fn dimensions_map(description: &str) -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": { "type": "string" },
+        "description": description
+    })
+}
+
+fn books_location_properties() -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "tenant_dir",
+            text("Absolute path to a Bomcad tenant directory containing workspace.sqlite and/or books_vaults/<company>/. Pass either tenant_dir, vault_path, or workspace. Example: \"/path/to/tenants/acme\"."),
+        ),
+        (
+            "vault_path",
+            text("Absolute path to a standalone Books company directory containing vault.json and server.sqlite. Example: \"/path/to/acme-books\"."),
+        ),
+        (
+            "workspace",
+            text("Alias for tenant_dir or vault_path (absolute path to a tenant folder or standalone Books company directory)."),
+        ),
+        (
+            "company",
+            text("Optional company code (e.g. \"US01\"). Selects the matching company vault under books_vaults/<company>/ or filters TenantDb rows."),
+        ),
+    ]
+}
+
+fn proposal_common_properties() -> Vec<(&'static str, Value)> {
+    let mut props = books_location_properties();
+    props.push((
+        "proposal_id",
+        text("Optional deterministic proposal ID for idempotent retries (auto-generated from payload fingerprint when omitted)."),
+    ));
+    props.push((
+        "proposed_by",
+        text("Optional external agent or operator identifier recorded as proposal provenance (default \"external_agent\")."),
+    ));
+    props.push((
+        "title",
+        text("Optional concise human-facing title displayed in Bomcad's Pending Review inbox."),
+    ));
+    props.push((
+        "summary",
+        text("Optional one-sentence review summary shown alongside deterministic verification checks."),
+    ));
+    props
+}
+
+/// Strictly read-only Books, Master Data (21 entities), and Proposal Inbox MCP tools.
+pub(crate) fn books_tools() -> Vec<Tool> {
+    let reads = Annotations::reads();
+
+    let mut summary_props = books_location_properties();
+    summary_props.push(("as_of", text("Optional as-of date in ISO YYYY-MM-DD format (default today UTC).")));
+
+    let mut statements_props = books_location_properties();
+    statements_props.push(("from", text("Optional period start date in ISO YYYY-MM-DD format (default Jan 1 of `to` year).")));
+    statements_props.push(("to", text("Optional period end date in ISO YYYY-MM-DD format (default today UTC).")));
+    statements_props.push(("basis", json!({ "enum": ["accrual", "cash"], "description": "Accounting basis for statements: \"accrual\" (default) or IRS \"cash\"." })));
+
+    let mut dim_pnl_props = books_location_properties();
+    dim_pnl_props.push(("dimension_key", text("Analytical dimension key to group P&L columns by (e.g. \"enterprise\", \"job_id\", \"property_id\", \"cost_center\", \"class\", \"field_tract\", \"crew_id\", \"wbs\").")));
+    dim_pnl_props.push(("from", text("Optional period start date in ISO YYYY-MM-DD format (default Jan 1 of `to` year).")));
+    dim_pnl_props.push(("to", text("Optional period end date in ISO YYYY-MM-DD format (default today UTC).")));
+    dim_pnl_props.push(("basis", json!({ "enum": ["accrual", "cash"], "description": "Accounting basis: \"accrual\" (default) or \"cash\"." })));
+
+    let mut stock_props = books_location_properties();
+    stock_props.push(("as_of", text("Optional cutoff date in ISO YYYY-MM-DD format (default live current balances).")));
+    stock_props.push(("part_id", text("Optional part ID substring filter (e.g. \"6061-BAR\" or \"PM-0001\").")));
+
+    let mut invoices_props = books_location_properties();
+    invoices_props.push(("as_of", text("Optional aging cutoff date in ISO YYYY-MM-DD format (default live).")));
+    invoices_props.push(("status", json!({ "enum": ["open", "partial", "overdue", "paid"], "description": "Optional invoice status filter." })));
+    invoices_props.push(("customer_id", text("Optional customer ID or name substring filter.")));
+    invoices_props.push(("include_estimates", json!({ "type": "boolean", "description": "Include open customer estimates/quotes alongside invoices (default true)." })));
+
+    let mut bills_props = books_location_properties();
+    bills_props.push(("as_of", text("Optional AP aging cutoff date in ISO YYYY-MM-DD format (default live).")));
+    bills_props.push(("status", json!({ "enum": ["open", "partial", "overdue", "paid"], "description": "Optional bill status filter." })));
+    bills_props.push(("vendor_id", text("Optional vendor ID or name substring filter.")));
+
+    let mut bank_lines_props = books_location_properties();
+    bank_lines_props.push(("account_code", text("Optional bank or credit-card GL account code (e.g. \"1100\" or \"2050\"). Omit to scan all reconcilable cash/card accounts.")));
+    bank_lines_props.push(("status", json!({ "enum": ["matched", "unmatched", "pending", "removed"], "description": "Optional statement line match status filter." })));
+    bank_lines_props.push(("include_suggestions", json!({ "type": "boolean", "description": "Include deterministic payee-rule categorization suggestions for unmatched lines (default true)." })));
+
+    let mut f1099_props = books_location_properties();
+    f1099_props.push(("tax_year", json!({ "type": "integer", "minimum": 1990, "maximum": 2100, "description": "Calendar tax year for 1099-NEC / 1099-MISC thresholds (default current year)." })));
+
+    let mut job_prof_props = books_location_properties();
+    job_prof_props.push(("from", text("Optional start date in ISO YYYY-MM-DD format (default first day of `to` month).")));
+    job_prof_props.push(("to", text("Optional end date in ISO YYYY-MM-DD format (default today UTC).")));
+    job_prof_props.push(("crew_hourly_rate", decimal_input("Optional crew labor rate per hour override for profitability calculation.")));
+    job_prof_props.push(("mileage_rate", decimal_input("Optional vehicle mileage rate override for profitability calculation.")));
+
+    let mut master_props = books_location_properties();
+    master_props.push((
+        "kind",
+        json!({
+            "enum": [
+                "all", "company", "plant", "warehouse_bin", "customer", "vendor", "item",
+                "service_item", "bom", "routing", "work_center", "sales_order", "quote_estimate",
+                "work_order", "purchase_order", "purchase_requisition", "planned_order",
+                "fixed_asset", "loan", "tax_profile", "recurring_schedule", "bank_connection"
+            ],
+            "description": "Master entity kind to search (any of the 21 MasterStore entity kinds, or \"all\" to search across all 21 kinds)."
+        }),
+    ));
+    master_props.push(("search", text("Optional case-insensitive substring query against indexed master search text.")));
+    master_props.push(("code", text("Optional exact entity code filter (e.g. SKU, customer code, work center code).")));
+    master_props.push(("status", text("Optional exact status filter (e.g. \"active\", \"draft\", \"archived\").")));
+    master_props.push(("parent_id", text("Optional parent entity ID filter.")));
+    master_props.push(("include_archived", json!({ "type": "boolean", "description": "Include archived records (default false)." })));
+    master_props.push(("limit", json!({ "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum records to return (default 50, max 500)." })));
+    master_props.push(("offset", json!({ "type": "integer", "minimum": 0, "description": "Pagination offset (default 0)." })));
+
+    let mut proposals_props = books_location_properties();
+    proposals_props.push(("area", json!({ "enum": ["engineering", "operations", "books"], "description": "Optional workspace area filter." })));
+    proposals_props.push(("status", json!({ "enum": ["draft", "verified", "pending_approval", "approved", "rejected", "executed"], "description": "Optional proposal lifecycle status filter." })));
+    proposals_props.push(("kind", text("Optional exact proposal kind filter (e.g. \"books.vendor_bill\", \"books.manual_journal\", \"operations.purchase_order\").")));
+    proposals_props.push(("limit", json!({ "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum proposals to return (default 100)." })));
+
+    vec![
+        Tool::new(
+            "books_summary",
+            "Read a Books company's executive summary: company profile, cash & credit-card balances, AR/AP aging \
+             summaries verified against GL, uncategorized bank statement lines, receipts inbox count, and open \
+             fiscal period status. Works with either a tenant directory (`tenant_dir`) or a standalone Books vault \
+             (`vault_path`). Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"company\": \"US01\"}.",
+            object(summary_props, &[]),
+        )
+        .title("Books company summary")
+        .annotations(reads),
+        Tool::new(
+            "books_statements",
+            "Compute real dual-basis (`basis`: \"accrual\" or IRS \"cash\") Profit & Loss, full expanded Balance \
+             Sheet, Multi-Bank Cash Flow reconciled to GL, and Trial Balance for a date range. \
+             Example: {\"vault_path\": \"/path/to/acme-books\", \"from\": \"2026-01-01\", \"to\": \"2026-06-30\", \"basis\": \"cash\"}.",
+            object(statements_props, &[]),
+        )
+        .title("Dual-basis financial statements")
+        .annotations(reads),
+        Tool::new(
+            "books_dimension_pnl",
+            "Compute Profit & Loss grouped by an analytical dimension (enterprise such as \"Corn-2026\", job_id, \
+             property_id such as \"Oakridge HOA\", cost_center, class, field_tract, crew_id, or wbs) under Accrual \
+             or Cash basis, reconciling column sums to the total Income Statement. \
+             Example: {\"vault_path\": \"/path/to/farm-books\", \"dimension_key\": \"enterprise\", \"from\": \"2026-01-01\", \"to\": \"2026-12-31\"}.",
+            object(dim_pnl_props, &["dimension_key"]),
+        )
+        .title("Dimension Profit & Loss")
+        .annotations(reads),
+        Tool::new(
+            "books_stock",
+            "Read live FIFO inventory positions, lot valuation, WIP balance, GL inventory reconciliation, and \
+             bar-stock remnants summary from a Books vault. \
+             Example: {\"vault_path\": \"/path/to/cnc-shop-books\", \"part_id\": \"6061\"}.",
+            object(stock_props, &[]),
+        )
+        .title("Live FIFO stock and remnants")
+        .annotations(reads),
+        Tool::new(
+            "books_invoices",
+            "List customer invoices and estimates/quotes (including Qty-Break quotes) with status, customer, \
+             open/overdue balances, and GL AR reconciliation. \
+             Example: {\"vault_path\": \"/path/to/acme-books\", \"status\": \"open\"}.",
+            object(invoices_props, &[]),
+        )
+        .title("List invoices and quotes")
+        .annotations(reads),
+        Tool::new(
+            "books_bills",
+            "List multi-line vendor bills and open/overdue Accounts Payable balances verified against GL 2100. \
+             Example: {\"vault_path\": \"/path/to/acme-books\", \"status\": \"open\"}.",
+            object(bills_props, &[]),
+        )
+        .title("List vendor bills and AP")
+        .annotations(reads),
+        Tool::new(
+            "books_bank_lines",
+            "List imported bank and credit-card statement lines (matched, unmatched, pending) across one or all \
+             reconcilable accounts, together with deterministic payee-rule categorization suggestions. \
+             Example: {\"vault_path\": \"/path/to/acme-books\", \"account_code\": \"1100\", \"status\": \"unmatched\"}.",
+            object(bank_lines_props, &[]),
+        )
+        .title("List bank statement lines")
+        .annotations(reads),
+        Tool::new(
+            "books_1099",
+            "Compute IRS 1099-NEC and 1099-MISC vendor threshold summaries for a tax year, automatically excluding \
+             card / third-party network (1099-K) payments and corporate-exempt vendors. \
+             Example: {\"vault_path\": \"/path/to/acme-books\", \"tax_year\": 2026}.",
+            object(f1099_props, &[]),
+        )
+        .title("1099-NEC / 1099-MISC summary")
+        .annotations(reads),
+        Tool::new(
+            "books_job_profitability",
+            "Compute recurring service route and job profitability P&L (revenue, crew labor, mileage, materials, \
+             and margin) alongside active recurring service schedules. \
+             Example: {\"vault_path\": \"/path/to/lawn-books\", \"from\": \"2026-05-01\", \"to\": \"2026-05-31\"}.",
+            object(job_prof_props, &[]),
+        )
+        .title("Service routes and job profitability")
+        .annotations(reads),
+        Tool::new(
+            "master_search",
+            "Search any or all 21 master entity types in a tenant's TenantDb (`MasterStore`: company, plant, \
+             warehouse_bin, customer, vendor, item, service_item, bom, routing, work_center, sales_order, \
+             quote_estimate, work_order, purchase_order, purchase_requisition, planned_order, fixed_asset, loan, \
+             tax_profile, recurring_schedule, bank_connection) by kind, company, code, status, and substring search. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"kind\": \"vendor\", \"search\": \"steel\"}.",
+            object(master_props, &[]),
+        )
+        .title("Search 21 master entities")
+        .annotations(reads),
+        Tool::new(
+            "proposals_list",
+            "Read pending, verified, approved, rejected, and executed proposals from a tenant's TenantDb \
+             (`proj_proposals`) Pending Review inbox, with deterministic verification status and clickable deep links. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"status\": \"pending_approval\"}.",
+            object(proposals_props, &[]),
+        )
+        .title("List Pending Review proposals")
+        .annotations(reads),
+    ]
+}
+
+/// Deterministic write-staging MCP tools (`propose_*`): pre-flight verified in Rust, appending
+/// ONLY `proposal.created` into `TenantDb` (`proj_proposals`) for 1-click human approval.
+pub(crate) fn propose_tools() -> Vec<Tool> {
+    let stages = Annotations::stages();
+
+    // 1. propose_bank_categorizations
+    let mut bank_cat_props = proposal_common_properties();
+    bank_cat_props.push(("account_code", text("Bank or credit-card GL account code whose statement lines are being categorized (e.g. \"1100\" or \"2050\").")));
+    bank_cat_props.push((
+        "items",
+        json!({
+            "type": "array",
+            "minItems": 1,
+            "description": "Non-empty batch of bank-line categorizations (each with either `offset_account` OR multi-line `splits`).",
+            "items": {
+                "type": "object",
+                "required": ["line_id"],
+                "properties": {
+                    "line_id": text("Imported bank statement line ID."),
+                    "expected_amount": decimal_input("Optional statement line amount for split-sum verification when no Books vault is attached."),
+                    "offset_account": text("Target expense/revenue/transfer GL account code for a single-line categorization."),
+                    "memo": text("Optional line memo."),
+                    "dimensions": dimensions_map("Optional analytical dimension tags (e.g. {\"enterprise\": \"Corn-2026\"})."),
+                    "splits": {
+                        "type": "array",
+                        "minItems": 2,
+                        "description": "Multi-account split lines whose amounts must sum exactly to the statement line amount.",
+                        "items": {
+                            "type": "object",
+                            "required": ["account", "amount"],
+                            "properties": {
+                                "account": text("Active GL account code for this split line."),
+                                "amount": decimal_input("Positive split amount."),
+                                "memo": text("Optional split memo."),
+                                "dimensions": dimensions_map("Optional analytical dimension tags for this split.")
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+    ));
+
+    // 2. propose_vendor_bill
+    let mut bill_props = proposal_common_properties();
+    bill_props.push(("bill_id", text("Supplier invoice/bill number (e.g. \"INV-88412\").")));
+    bill_props.push(("vendor_id", text("Vendor identifier.")));
+    bill_props.push(("vendor_name", text("Optional vendor display name.")));
+    bill_props.push(("date", text("Bill date in ISO YYYY-MM-DD format.")));
+    bill_props.push(("due_date", text("Optional due date in ISO YYYY-MM-DD format (must be >= date).")));
+    bill_props.push(("currency", text("Optional 3-letter ISO currency code (default \"USD\").")));
+    bill_props.push(("receipt_id", text("Optional PO goods receipt ID linked to this bill.")));
+    bill_props.push(("source_document", text("Optional receipt/invoice filename or reference inspected by the agent.")));
+    bill_props.push(("notes", text("Optional bill notes.")));
+    bill_props.push((
+        "lines",
+        json!({
+            "type": "array",
+            "minItems": 1,
+            "description": "Non-empty list of vendor bill expense/asset lines (each amount > 0 with an active GL account).",
+            "items": {
+                "type": "object",
+                "required": ["account", "amount"],
+                "properties": {
+                    "account": text("Active GL expense/asset/clearing account code (cannot be 2100 AP control)."),
+                    "description": text("Optional line description."),
+                    "amount": decimal_input("Positive line total."),
+                    "quantity": decimal_input("Optional line quantity (verified against amount when unit_price is also given)."),
+                    "unit_price": decimal_input("Optional unit price."),
+                    "dimensions": dimensions_map("Optional analytical dimension tags (e.g. {\"job_id\": \"JOB-42\"}).")
+                }
+            }
+        }),
+    ));
+
+    // 3. propose_quote
+    let mut quote_props = proposal_common_properties();
+    quote_props.push(("estimate_id", text("Quote / estimate identifier (e.g. \"QT-2026-042\").")));
+    quote_props.push(("customer_id", text("Customer identifier.")));
+    quote_props.push(("customer_name", text("Optional customer display name.")));
+    quote_props.push(("date", text("Quote date in ISO YYYY-MM-DD format.")));
+    quote_props.push(("valid_until", text("Optional expiration date in ISO YYYY-MM-DD format (>= date).")));
+    quote_props.push(("mode", json!({ "enum": ["standard", "quantity_breaks", "qty_breaks"], "description": "Pricing mode: \"standard\" (sum lines) or \"quantity_breaks\" (mutually exclusive CNC quantity-break tiers, never summed)." })));
+    quote_props.push(("part_id", text("Optional primary quoted part ID.")));
+    quote_props.push(("currency", text("Optional 3-letter ISO currency code (default \"USD\").")));
+    quote_props.push(("notes", text("Optional quote notes or lead-time assumptions.")));
+    quote_props.push((
+        "lines",
+        json!({
+            "type": "array",
+            "minItems": 1,
+            "description": "Quote lines (or mutually exclusive tiers when mode is quantity_breaks; qty > 0, unit_price >= 0).",
+            "items": {
+                "type": "object",
+                "required": ["quantity", "unit_price"],
+                "properties": {
+                    "description": text("Optional line or tier description."),
+                    "part_id": text("Optional part ID."),
+                    "quantity": decimal_input("Positive quantity (> 0)."),
+                    "unit": text("Optional unit of measure (default \"ea\")."),
+                    "unit_price": decimal_input("Non-negative unit price (>= 0)."),
+                    "setup_fee": decimal_input("Optional non-negative one-time setup/NRE fee for this line or tier."),
+                    "revenue_account": text("Optional active revenue GL account code (e.g. \"4000\" or \"4300\").")
+                }
+            }
+        }),
+    ));
+
+    // 4. propose_batch_invoices
+    let mut batch_inv_props = proposal_common_properties();
+    batch_inv_props.push(("billing_date", text("Invoice billing date in ISO YYYY-MM-DD format.")));
+    batch_inv_props.push(("due_date", text("Optional due date in ISO YYYY-MM-DD format (>= billing_date).")));
+    batch_inv_props.push(("period_from", text("Optional service period start date (YYYY-MM-DD).")));
+    batch_inv_props.push(("period_to", text("Optional service period end date (YYYY-MM-DD, >= period_from).")));
+    batch_inv_props.push(("route_id", text("Optional recurring service route identifier.")));
+    batch_inv_props.push((
+        "invoices",
+        json!({
+            "type": "array",
+            "minItems": 1,
+            "description": "Non-empty list of customer/property service invoices to stage for batch billing.",
+            "items": {
+                "type": "object",
+                "required": ["customer_id", "service_description", "unit_price"],
+                "properties": {
+                    "customer_id": text("Customer identifier."),
+                    "customer_name": text("Optional customer display name."),
+                    "property_id": text("Optional service property / site identifier (e.g. \"Oakridge HOA\")."),
+                    "route_id": text("Optional route identifier override."),
+                    "service_description": text("Description of completed recurring service."),
+                    "quantity": decimal_input("Optional visit/service quantity (default 1, must be > 0)."),
+                    "unit_price": decimal_input("Positive unit service rate (> 0)."),
+                    "revenue_account": text("Optional active revenue GL account code (default \"4300\")."),
+                    "visit_ids": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "description": "Optional completed route visit IDs covered by this invoice (deduplicated across batch)."
+                    },
+                    "dimensions": dimensions_map("Optional analytical dimension tags (e.g. {\"property_id\": \"Oakridge HOA\"}).")
+                }
+            }
+        }),
+    ));
+
+    // 5. propose_po
+    let mut po_props = proposal_common_properties();
+    po_props.push(("po_id", text("Purchase Order identifier (e.g. \"PO-2026-0108\").")));
+    po_props.push(("vendor_id", text("Supplier / vendor identifier.")));
+    po_props.push(("vendor_name", text("Optional vendor display name.")));
+    po_props.push(("plant", text("Optional receiving plant code (e.g. \"US-01\").")));
+    po_props.push(("date", text("PO issue date in ISO YYYY-MM-DD format.")));
+    po_props.push(("expected_delivery", text("Optional expected delivery date (YYYY-MM-DD, >= date).")));
+    po_props.push(("currency", text("Optional 3-letter ISO currency code (default \"USD\").")));
+    po_props.push(("notes", text("Optional purchasing notes.")));
+    po_props.push((
+        "landed_cost_estimate",
+        json!({
+            "type": "object",
+            "description": "Optional estimated freight/duty/handling landed costs allocated across PO lines.",
+            "properties": {
+                "freight": decimal_input("Non-negative estimated freight cost."),
+                "duty": decimal_input("Non-negative estimated customs/duty cost."),
+                "handling": decimal_input("Non-negative estimated handling/brokerage cost."),
+                "allocation_method": { "enum": ["value", "quantity"], "description": "How landed cost allocates across lines (default \"value\")." }
+            }
+        }),
+    ));
+    po_props.push((
+        "lines",
+        json!({
+            "type": "array",
+            "minItems": 1,
+            "description": "Non-empty PO line items with exact 6-decimal-place unit costs.",
+            "items": {
+                "type": "object",
+                "required": ["part_id", "quantity", "unit_cost_6dp"],
+                "properties": {
+                    "part_id": text("Part / material identifier."),
+                    "description": text("Optional line description."),
+                    "quantity": decimal_input("Positive order quantity (> 0)."),
+                    "unit": text("Optional unit of measure (default \"ea\")."),
+                    "unit_cost_6dp": decimal_input("Positive exact unit cost rounded to 6 decimal places (e.g. \"1.333333\")."),
+                    "target_storage_location": text("Optional receiving storage location (e.g. \"RAW\")."),
+                    "wbs": text("Optional ETO WBS / project Q-stock element.")
+                }
+            }
+        }),
+    ));
+
+    // 6. propose_build
+    let mut build_props = proposal_common_properties();
+    build_props.push(("work_order_id", text("Work order identifier (e.g. \"WO-2026-009\").")));
+    build_props.push(("finished_part", text("Finished assembly or manufactured part ID.")));
+    build_props.push(("revision", text("Optional part revision (default \"A\").")));
+    build_props.push(("plant", text("Optional manufacturing plant code.")));
+    build_props.push(("date", text("Build date in ISO YYYY-MM-DD format.")));
+    build_props.push(("units", decimal_input("Positive number of finished units to build (> 0).")));
+    build_props.push(("labor_cost", decimal_input("Optional direct labor absorption cost (>= 0).")));
+    build_props.push(("overhead_cost", decimal_input("Optional manufacturing overhead cost (>= 0).")));
+    build_props.push(("outside_process_cost", decimal_input("Optional outside processing/subcontract cost (>= 0).")));
+    build_props.push(("scrap_qty", decimal_input("Optional expected or actual scrap quantity (>= 0).")));
+    build_props.push((
+        "serials",
+        json!({
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "description": "Optional finished-unit serial numbers (when supplied, count must equal `units` with no duplicates)."
+        }),
+    ));
+    build_props.push(("require_stock_available", json!({ "type": "boolean", "description": "When true and a Books vault is present, fail closed if live FIFO stock cannot cover all components (default false)." })));
+    build_props.push(("notes", text("Optional shop-floor build notes.")));
+    build_props.push((
+        "components",
+        json!({
+            "type": "array",
+            "minItems": 1,
+            "description": "Non-empty BOM components consumed by this build.",
+            "items": {
+                "type": "object",
+                "required": ["part_id", "qty_per_unit"],
+                "properties": {
+                    "part_id": text("Component part ID (cannot equal finished_part)."),
+                    "qty_per_unit": decimal_input("Positive component quantity required per finished unit (> 0)."),
+                    "unit": text("Optional unit of measure (default \"ea\")."),
+                    "lot_id": text("Optional component FIFO lot identifier."),
+                    "scrap_pct": decimal_input("Optional component scrap percentage in [0, 100).")
+                }
+            }
+        }),
+    ));
+
+    // 7. propose_journal
+    let mut journal_props = proposal_common_properties();
+    journal_props.push(("entry_id", text("Journal entry identifier (e.g. \"JE-ADJ-2026-01\").")));
+    journal_props.push(("date", text("Posting date in ISO YYYY-MM-DD format.")));
+    journal_props.push(("reference", text("Optional document reference.")));
+    journal_props.push(("memo", text("Optional entry-level memo.")));
+    journal_props.push(("currency", text("Optional 3-letter ISO currency code (default \"USD\").")));
+    journal_props.push(("period_13_adjustment", json!({ "type": "boolean", "description": "Set true for a December Year-End Period 13 CPA adjustment (default false)." })));
+    journal_props.push((
+        "lines",
+        json!({
+            "type": "array",
+            "minItems": 2,
+            "description": "Balanced double-entry lines (at least 2 lines; fails closed deterministically if total_debits != total_credits).",
+            "items": {
+                "type": "object",
+                "required": ["account"],
+                "properties": {
+                    "account": text("Active GL account code (direct manual postings to 1300..1390 inventory control accounts are prohibited)."),
+                    "debit": decimal_input("Positive debit amount (specify either debit OR credit per line)."),
+                    "credit": decimal_input("Positive credit amount (specify either debit OR credit per line)."),
+                    "memo": text("Optional line memo."),
+                    "dimensions": dimensions_map("Optional analytical dimension tags (e.g. {\"enterprise\": \"Corn-2026\"})."),
+                    "cost_center": text("Optional cost center code."),
+                    "wbs": text("Optional WBS element.")
+                }
+            }
+        }),
+    ));
+
+    // 8. propose_eco
+    let mut eco_props = proposal_common_properties();
+    eco_props.push(("eco_id", text("Engineering Change Order identifier (e.g. \"ECO-2026-014\").")));
+    eco_props.push(("part_id", text("Affected part or assembly ID.")));
+    eco_props.push(("from_revision", text("Current released revision (e.g. \"A\").")));
+    eco_props.push(("to_revision", text("Proposed target revision (must differ from from_revision, e.g. \"B\").")));
+    eco_props.push(("effective_date", text("Optional effective date in ISO YYYY-MM-DD format.")));
+    eco_props.push(("plant", text("Optional manufacturing plant code.")));
+    eco_props.push(("reason", text("Engineering justification for the change order.")));
+    eco_props.push((
+        "bom_changes",
+        json!({
+            "type": "array",
+            "description": "Optional BOM redline changes validated for acyclic integrity.",
+            "items": {
+                "type": "object",
+                "required": ["action", "component_part_id"],
+                "properties": {
+                    "action": { "enum": ["add", "remove", "replace", "update_qty"], "description": "BOM mutation type." },
+                    "component_part_id": text("Target component part ID."),
+                    "replacement_part_id": text("Required for action \"replace\": replacement component part ID."),
+                    "old_qty": decimal_input("Optional previous component quantity."),
+                    "new_qty": decimal_input("Required positive quantity for \"add\" or \"update_qty\".")
+                }
+            }
+        }),
+    ));
+    eco_props.push(("cad_project", text("Optional absolute path to a Bomcad CAD project folder for live 3D bomcad-fit / bomcad-compare verification.")));
+    eco_props.push(("cad_model", text("Optional part ID or model file in cad_project for 3D fit or compare.")));
+    eco_props.push(("fit_id", text("Optional [[fit]] ID in cad_project to verify via real bomcad-fit (fails closed on clash).")));
+    eco_props.push(("fit_a", text("Optional moving solid name in cad_model (pair with fit_b) for real bomcad-fit check.")));
+    eco_props.push(("fit_b", text("Optional fixed solid name in cad_model (pair with fit_a) for real bomcad-fit check.")));
+    eco_props.push(("run_compare", json!({ "type": "boolean", "description": "When true with cad_project, capture real 3D bomcad-compare geometry diff evidence (default false)." })));
+
+    vec![
+        Tool::new(
+            "propose_bank_categorizations",
+            "Stage a deterministically verified batch of bank/credit-card statement categorizations (single-line or \
+             exact-sum splits) into the tenant's Pending Review inbox (`proposal.created`). Validates active GL \
+             accounts, unmatched statement lines, and exact split totals — NEVER posts directly to the ledger. \
+             Returns the verified ProposalRecord and clickable deep_link for 1-click human approval. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"account_code\": \"1100\", \"items\": [{\"line_id\": \"STL-1\", \"offset_account\": \"6320\", \"memo\": \"Shop supplies\"}]}.",
+            object(bank_cat_props, &["account_code", "items"]),
+        )
+        .title("Propose bank categorizations")
+        .annotations(stages),
+        Tool::new(
+            "propose_vendor_bill",
+            "Stage a deterministically verified multi-line vendor bill or OCR-extracted supplier receipt into the \
+             tenant's Pending Review inbox (`proposal.created`). Validates positive line totals, active GL accounts, \
+             open fiscal period, and duplicate bills — NEVER posts directly to AP or the GL. Returns the verified \
+             ProposalRecord and clickable deep_link for 1-click human approval. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"bill_id\": \"INV-88412\", \"vendor_id\": \"V-METALS\", \"date\": \"2026-04-18\", \"lines\": [{\"account\": \"6320\", \"description\": \"End mills\", \"amount\": 245.50}]}.",
+            object(bill_props, &["bill_id", "vendor_id", "date", "lines"]),
+        )
+        .title("Propose vendor bill")
+        .annotations(stages),
+        Tool::new(
+            "propose_quote",
+            "Stage a deterministically verified standard or mutually exclusive CNC Qty-Break customer quote into the \
+             tenant's Pending Review inbox (`proposal.created`). Validates distinct quantity breaks, non-negative \
+             rates, and active revenue accounts (keeping Qty-Break tiers strictly separate, never summed) — NEVER \
+             posts directly. Returns the verified ProposalRecord and clickable deep_link. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"estimate_id\": \"QT-2026-042\", \"customer_id\": \"CUST-1\", \"date\": \"2026-04-18\", \"mode\": \"quantity_breaks\", \"lines\": [{\"quantity\": 10, \"unit_price\": 45.00, \"setup_fee\": 150.00}, {\"quantity\": 100, \"unit_price\": 28.50, \"setup_fee\": 150.00}]}.",
+            object(quote_props, &["estimate_id", "customer_id", "date", "lines"]),
+        )
+        .title("Propose customer quote")
+        .annotations(stages),
+        Tool::new(
+            "propose_batch_invoices",
+            "Stage a deterministically verified recurring-route batch invoicing run into the tenant's Pending Review \
+             inbox (`proposal.created`). Validates customer/property lines, positive rates, open fiscal period, and \
+             duplicate property/visit billing guards — NEVER posts directly to AR or the GL. Returns the verified \
+             ProposalRecord and clickable deep_link. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/lawn\", \"billing_date\": \"2026-05-31\", \"invoices\": [{\"customer_id\": \"C-OAK\", \"property_id\": \"Oakridge HOA\", \"service_description\": \"May turf care\", \"quantity\": 4, \"unit_price\": 225.00}]}.",
+            object(batch_inv_props, &["billing_date", "invoices"]),
+        )
+        .title("Propose batch route invoices")
+        .annotations(stages),
+        Tool::new(
+            "propose_po",
+            "Stage a deterministically verified Purchase Order with exact 6-decimal-place unit costs and optional \
+             allocated landed-cost estimate into the tenant's Pending Review inbox (`proposal.created`). NEVER \
+             directly creates or receives a PO. Returns the verified ProposalRecord and clickable deep_link. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"po_id\": \"PO-2026-0108\", \"vendor_id\": \"V-METALS\", \"date\": \"2026-04-18\", \"lines\": [{\"part_id\": \"6061-BAR-12FT\", \"quantity\": 144, \"unit\": \"in\", \"unit_cost_6dp\": \"1.333333\"}]}.",
+            object(po_props, &["po_id", "vendor_id", "date", "lines"]),
+        )
+        .title("Propose purchase order")
+        .annotations(stages),
+        Tool::new(
+            "propose_build",
+            "Stage a deterministically verified multi-component BOM build (with direct labor, overhead, outside \
+             processing, scrap, and optional serial validation + live FIFO stock coverage check) into the tenant's \
+             Pending Review inbox (`proposal.created`). NEVER directly posts inventory issues or WIP/FG movements. \
+             Returns the verified ProposalRecord and clickable deep_link. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"work_order_id\": \"WO-2026-009\", \"finished_part\": \"PM-0001\", \"date\": \"2026-04-18\", \"units\": 5, \"components\": [{\"part_id\": \"PM-0003\", \"qty_per_unit\": 1}]}.",
+            object(build_props, &["work_order_id", "finished_part", "date", "units", "components"]),
+        )
+        .title("Propose BOM build")
+        .annotations(stages),
+        Tool::new(
+            "propose_journal",
+            "Stage a deterministically verified manual or Period-13 adjusting General Journal entry into the tenant's \
+             Pending Review inbox (`proposal.created`). FAILS CLOSED deterministically if total_debits != total_credits, \
+             if any account is inactive, if an inventory control account (1300..1390) is targeted directly, or if the \
+             fiscal period is closed — NEVER posts directly to the GL. Returns the verified ProposalRecord and \
+             clickable deep_link. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"entry_id\": \"JE-ADJ-01\", \"date\": \"2026-04-30\", \"lines\": [{\"account\": \"6520\", \"debit\": 500.00}, {\"account\": \"1590\", \"credit\": 500.00}]}.",
+            object(journal_props, &["entry_id", "date", "lines"]),
+        )
+        .title("Propose manual journal entry")
+        .annotations(stages),
+        Tool::new(
+            "propose_eco",
+            "Stage a deterministically verified Engineering Change Order (part revision progression, acyclic BOM \
+             redlines, and optional live 3D bomcad-fit clearance + bomcad-compare geometry diff verification) into \
+             the tenant's Pending Review inbox (`proposal.created`). Fails closed if 3D bomcad-fit detects a clash \
+             — NEVER directly mutates released revisions or BOMs. Returns the verified ProposalRecord and clickable \
+             deep_link. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"eco_id\": \"ECO-2026-014\", \"part_id\": \"PM-0003\", \"from_revision\": \"A\", \"to_revision\": \"B\", \"reason\": \"Increase wall thickness 1 mm\"}.",
+            object(eco_props, &["eco_id", "part_id", "from_revision", "to_revision", "reason"]),
+        )
+        .title("Propose Engineering Change Order")
+        .annotations(stages),
+    ]
+}

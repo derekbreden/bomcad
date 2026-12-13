@@ -18,15 +18,18 @@ struct WebWorkbenchView: View {
     let controller: BomcadWebViewController
     let targetHash: String
     let emptyErrorTitle: String
+    let preferOfflineCache: Bool
 
     init(
         controller: BomcadWebViewController,
         targetHash: String,
-        emptyErrorTitle: String = "Could Not Load Server View"
+        emptyErrorTitle: String = "Could Not Load Server View",
+        preferOfflineCache: Bool = false
     ) {
         self.controller = controller
         self.targetHash = targetHash
         self.emptyErrorTitle = emptyErrorTitle
+        self.preferOfflineCache = preferOfflineCache
     }
 
     var body: some View {
@@ -72,7 +75,7 @@ struct WebWorkbenchView: View {
                         Text(error)
                     } actions: {
                         Button("Try Again") {
-                            controller.load(hash: targetHash, forceReload: true)
+                            controller.load(hash: targetHash, forceReload: true, preferOfflineCache: preferOfflineCache)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(BomcadTheme.accent)
@@ -85,10 +88,10 @@ struct WebWorkbenchView: View {
             }
         }
         .onAppear {
-            controller.load(hash: targetHash)
+            controller.load(hash: targetHash, preferOfflineCache: preferOfflineCache)
         }
         .onChange(of: targetHash) { _, newHash in
-            controller.load(hash: newHash)
+            controller.load(hash: newHash, preferOfflineCache: preferOfflineCache)
         }
     }
 }

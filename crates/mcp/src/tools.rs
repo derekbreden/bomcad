@@ -142,9 +142,15 @@ pub struct Annotations {
 }
 
 impl Annotations {
-    /// A tool that only reads the project on this Mac.
+    /// A tool that only reads the project or workspace on this Mac.
     pub fn reads() -> Annotations {
         Annotations { read_only: Some(true), destructive: Some(false), idempotent: Some(true), open_world: Some(false) }
+    }
+
+    /// A tool that deterministically validates and stages a proposal for human review without
+    /// directly mutating posted ledgers, inventory, or CAD files.
+    pub fn stages() -> Annotations {
+        Annotations { read_only: Some(false), destructive: Some(false), idempotent: Some(true), open_world: Some(false) }
     }
 
     pub(crate) fn to_json(self) -> Option<Value> {
@@ -189,5 +195,32 @@ impl ToolResult {
 
     pub fn is_error(&self) -> bool {
         matches!(self, ToolResult::Error { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annotations_serialize_read_and_stage_hints() {
+        assert_eq!(
+            Annotations::reads().to_json(),
+            Some(json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }))
+        );
+        assert_eq!(
+            Annotations::stages().to_json(),
+            Some(json!({
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }))
+        );
     }
 }

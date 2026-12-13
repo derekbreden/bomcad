@@ -205,11 +205,9 @@ struct MaterialsPage: View {
                 workspace.inventory = false
             }
             workspace.state = .loaded(plan)
-            tab.agentNote = plan.brief
         } catch {
             guard !Task.isCancelled, workspace.request == token, tab.current == view else { return }
             workspace.state = .failed(EngineError(error))
-            tab.agentNote = nil
         }
     }
 

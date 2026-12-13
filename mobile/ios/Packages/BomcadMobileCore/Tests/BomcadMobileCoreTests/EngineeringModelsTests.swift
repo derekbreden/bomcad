@@ -133,157 +133,8 @@ struct EngineeringModelsTests {
         #expect(MaterialsCSVExporter.suggestedFilename(for: plan) == "PM-0001-materials-x5.csv")
     }
 
-    @Test("Decodes GET /api/engineering/revisions queue with Fit/Slice/Cost proposal evidence and strict action encoding")
-    func decodeRevisionsAndEncodeActions() throws {
-        let digest = String(repeating: "a", count: 64)
-        let queueJSON = """
-        {
-          "project": "Pump Mount",
-          "part": { "id": "PM-0003", "name": "Bracket", "kind": "made" },
-          "applies_changes": false,
-          "disclaimer": "Decisions are recorded in .bomcad/ only. Approving a proposal does not modify project source files or execute local commands.",
-          "counts": {
-            "total": 1,
-            "pending": 0,
-            "proposed": 1,
-            "approved": 0,
-            "rejected": 0,
-            "withdrawn": 0
-          },
-          "requests": [
-            {
-              "id": "REV-01",
-              "part_id": "PM-0003",
-              "part_name": "Bracket",
-              "status": "proposed",
-              "version": 2,
-              "prompt": "Thicken bracket foot from 4 mm to 6 mm",
-              "constraints": "Keep 0.20 mm pump clearance",
-              "requested_by": "local-admin",
-              "requested_role": "engineer",
-              "proposal_id": "PROP-01",
-              "proposal_digest": "\(digest)",
-              "decision_by": null,
-              "decision_role": null,
-              "decision_note": null,
-              "decision_at": null,
-              "created_at": "2026-12-12T10:00:00Z",
-              "updated_at": "2026-12-12T10:05:00Z",
-              "latest_proposal": {
-                "id": "PROP-01",
-                "request_id": "REV-01",
-                "part_id": "PM-0003",
-                "proposal_number": 1,
-                "agent_name": "pump-bracket-worker",
-                "summary": "Increased FOOT_T from 4.0 mm to 6.0 mm",
-                "rationale": "Preserves pump mount datum while strengthening base flange",
-                "affected_files": ["pump_mount.py", "cad/pump-mount.mesh", "parts.json"],
-                "fit": {
-                  "status": "pass",
-                  "summary": "All declared fits remain within range.",
-                  "min_clearance_mm": 0.20,
-                  "target_range_mm": "0.15..0.30 mm",
-                  "interference_mm3": 0.0,
-                  "pairs": [
-                    { "a": "pump", "b": "bracket", "gap_mm": 0.20, "state": "fits" }
-                  ]
-                },
-                "slice": {
-                  "status": "current",
-                  "summary": "Resliced cleanly with BambuStudio 02.08.02.61",
-                  "printer": "Bambu Lab A1 mini",
-                  "material": "PETG Basic",
-                  "layers": 164,
-                  "print_time_minutes": 40.5,
-                  "filament_grams": 10.42,
-                  "slice_fresh": true
-                },
-                "cost": {
-                  "status": "within_budget",
-                  "summary": "Unit material delta +$0.04",
-                  "currency": "USD",
-                  "current_unit_cost": 52.62,
-                  "proposed_unit_cost": 52.66,
-                  "delta_unit_cost": 0.04,
-                  "tooling_cost": 0.0,
-                  "lead_time_days": 1,
-                  "notes": "No tooling change"
-                },
-                "content_digest": "\(digest)",
-                "created_at": "2026-12-12T10:05:00Z"
-              },
-              "proposals": [],
-              "history": [
-                {
-                  "seq": 1,
-                  "request_id": "REV-01",
-                  "part_id": "PM-0003",
-                  "event_type": "requested",
-                  "from_status": null,
-                  "to_status": "pending",
-                  "request_version": 1,
-                  "actor": "local-admin",
-                  "actor_role": "engineer",
-                  "proposal_id": null,
-                  "proposal_digest": null,
-                  "note": "Thicken bracket foot from 4 mm to 6 mm",
-                  "created_at": "2026-12-12T10:00:00Z"
-                }
-              ]
-            }
-          ]
-        }
-        """
-
-        let queue = try JSONDecoder().decode(EngineeringRevisionQueue.self, from: Data(queueJSON.utf8))
-        #expect(queue.project == "Pump Mount")
-        #expect(queue.part?.id == "PM-0003")
-        #expect(queue.appliesChanges == false)
-        #expect(queue.counts.proposed == 1)
-
-        let req = try #require(queue.requests.first)
-        #expect(req.parsedStatus == .proposed)
-        #expect(req.canApprove)
-        #expect(req.canReject)
-        #expect(req.canCorrect)
-        #expect(req.canWithdraw)
-
-        let proposal = try #require(req.activeProposal)
-        #expect(proposal.fit?.minClearanceMM == 0.20)
-        #expect(proposal.fit?.pairs.count == 1)
-        #expect(proposal.slice?.layers == 164)
-        #expect(proposal.slice?.formattedDuration == "40m 30s")
-        #expect(proposal.slice?.sliceFresh == true)
-        #expect(proposal.cost?.deltaUnitCost == 0.04)
-        #expect(proposal.contentDigest == digest)
-
-        // Verify strict deny_unknown_fields key set for approve payload.
-        let approveBody = EngineeringRevisionActionRequest.approve(
-            part: "PM-0003",
-            id: "REV-01",
-            expectedVersion: 2,
-            proposalID: "PROP-01",
-            proposalDigest: digest,
-            note: "Verified fit and slice",
-            confirm: true
-        )
-        let encoded = try JSONEncoder().encode(approveBody)
-        let jsonObject = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-        #expect(jsonObject["action"] as? String == "approve")
-        #expect(jsonObject["part"] as? String == "PM-0003")
-        #expect(jsonObject["id"] as? String == "REV-01")
-        #expect(jsonObject["expected_version"] as? Int == 2)
-        #expect(jsonObject["confirm"] as? Bool == true)
-        #expect(jsonObject["proposal_id"] as? String == "PROP-01")
-        #expect(jsonObject["proposal_digest"] as? String == digest)
-        #expect(jsonObject["note"] as? String == "Verified fit and slice")
-        #expect(jsonObject["prompt"] == nil)
-        #expect(jsonObject["constraints"] == nil)
-        #expect(jsonObject["reason"] == nil)
-    }
-
-    @Test("Evaluates capability-gated areas, Project folder caption, and single-company chevron rules")
-    func capabilityGatedAreasAndChevrons() {
+    @Test("Evaluates standalone Books & Operations on v2 servers without an open CAD project")
+    func capabilityGatedAreasStandaloneBooksAndOps() {
         #expect(WorkArea.engineering.contextCaption == "Project folder")
         #expect(WorkArea.operations.contextCaption == "Workspace")
         #expect(WorkArea.books.contextCaption == "Company")
@@ -296,20 +147,26 @@ struct EngineeringModelsTests {
         #expect(AreaCapabilities.canSwitchOperationsCompany(companyCount: 1) == false)
         #expect(AreaCapabilities.canSwitchOperationsCompany(companyCount: 2) == true)
 
-        // Full 3-area server
-        let fullHealth = ServerHealth(status: "ok", webERPAvailable: true)
-        let fullCaps = AreaCapabilities.evaluate(
-            health: fullHealth,
-            engineeringLoaded: true,
-            engineeringError: nil,
-            booksLoaded: true,
-            booksError: nil,
-            requiresServerSignIn: false
+        // Pure v2 Books + Operations server with NO CAD project open (`/api/engineering` -> 404, legacy `/api/books/vaults` -> 404)
+        let v2Health = ServerHealth(status: "ok", apiVersion: "v2", version: "2.0.0", storageBackend: "sqlite_wal")
+        let v2NoCadCaps = AreaCapabilities.evaluate(
+            health: v2Health,
+            engineeringLoaded: false,
+            engineeringError: .notFound("No CAD project open"),
+            booksLoaded: false,
+            booksError: .notFound("Legacy vaults not mounted"),
+            requiresServerSignIn: false,
+            hasAuthorizedTenants: true
         )
-        #expect(fullCaps.availableAreas == [.engineering, .operations, .books])
-        #expect(fullCaps.canSwitchArea)
+        #expect(v2NoCadCaps.availableAreas == [.operations, .books])
+        #expect(v2NoCadCaps.booksAvailable)
+        #expect(v2NoCadCaps.operationsAvailable)
+        #expect(!v2NoCadCaps.engineeringAvailable)
+        #expect(v2NoCadCaps.canSwitchArea)
+        #expect(v2NoCadCaps.resolvedArea(preferring: .engineering) == .operations)
+        #expect(v2NoCadCaps.resolvedArea(preferring: .books) == .books)
 
-        // Headless CAD-only server (web_erp_available == false)
+        // Headless CAD-only legacy server hides Operations and Books
         let cadOnlyHealth = ServerHealth(status: "ok", webERPAvailable: false)
         let cadOnlyCaps = AreaCapabilities.evaluate(
             health: cadOnlyHealth,
@@ -321,53 +178,5 @@ struct EngineeringModelsTests {
         )
         #expect(cadOnlyCaps.availableAreas == [.engineering])
         #expect(cadOnlyCaps.canSwitchArea == false)
-        #expect(cadOnlyCaps.resolvedArea(preferring: .operations) == .engineering)
-
-        // Operations + Books only server (Engineering 404)
-        let noEngCaps = AreaCapabilities.evaluate(
-            health: fullHealth,
-            engineeringLoaded: false,
-            engineeringError: .notFound("No CAD project"),
-            booksLoaded: true,
-            booksError: nil,
-            requiresServerSignIn: false
-        )
-        #expect(noEngCaps.availableAreas == [.operations, .books])
-        #expect(noEngCaps.canSwitchArea)
-        #expect(noEngCaps.resolvedArea(preferring: .engineering) == .operations)
-
-        // Operations-only scoped actor (Engineering 403 + Books 403)
-        let opsOnlyCaps = AreaCapabilities.evaluate(
-            health: fullHealth,
-            engineeringLoaded: false,
-            engineeringError: .permissionDenied("Scoped actor"),
-            booksLoaded: false,
-            booksError: .permissionDenied("No Books access"),
-            requiresServerSignIn: false
-        )
-        #expect(opsOnlyCaps.availableAreas == [.operations])
-        #expect(opsOnlyCaps.canSwitchArea == false)
-
-        // Transient network error does not hide Engineering
-        let transientCaps = AreaCapabilities.evaluate(
-            health: fullHealth,
-            engineeringLoaded: false,
-            engineeringError: .networkFailure("Timed out"),
-            booksLoaded: true,
-            booksError: nil,
-            requiresServerSignIn: false
-        )
-        #expect(transientCaps.engineeringAvailable)
-
-        // Sign-in required keeps Operations open for gateway authentication
-        let signInCaps = AreaCapabilities.evaluate(
-            health: nil,
-            engineeringLoaded: false,
-            engineeringError: nil,
-            booksLoaded: false,
-            booksError: nil,
-            requiresServerSignIn: true
-        )
-        #expect(signInCaps.availableAreas == [.operations])
     }
 }

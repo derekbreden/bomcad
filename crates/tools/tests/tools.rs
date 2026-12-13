@@ -122,7 +122,12 @@ fn every_tool_is_described_read_only_and_closed() {
             "project", "parts", "part", "bom", "link", "picture", "measure", "compare", "fit", "print", "checks",
             "pick", "reference", "view_3d", "open_model_file", "viewer_bytes",
             "erp_overview", "erp_configure", "erp_what_if", "erp_atp", "erp_pick_spare", "erp_reconcile_hsm",
-            "erp_copilot_shortage", "erp_copilot_invoice_match", "erp_copilot_sap_repair", "erp_approval_queue"
+            "erp_copilot_shortage", "erp_copilot_invoice_match", "erp_copilot_sap_repair", "erp_approval_queue",
+            "books_summary", "books_statements", "books_dimension_pnl", "books_stock", "books_invoices",
+            "books_bills", "books_bank_lines", "books_1099", "books_job_profitability",
+            "master_search", "proposals_list",
+            "propose_bank_categorizations", "propose_vendor_bill", "propose_quote", "propose_batch_invoices",
+            "propose_po", "propose_build", "propose_journal", "propose_eco"
         ]
     );
     let documented = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("TOOLS.md")).unwrap();
@@ -131,7 +136,19 @@ fn every_tool_is_described_read_only_and_closed() {
         assert!(documented.contains(&format!("`{name}`")), "TOOLS.md leaves out {name}");
         assert!(tool["title"].is_string(), "{name}");
         assert!(tool["description"].as_str().unwrap().contains("Example"), "{name} has no example");
-        assert_eq!(tool["annotations"], json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}));
+        if name.starts_with("propose_") {
+            assert_eq!(
+                tool["annotations"],
+                json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}),
+                "propose_* tool {name} must advertise non-destructive idempotent write-staging annotations"
+            );
+        } else {
+            assert_eq!(
+                tool["annotations"],
+                json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}),
+                "read tool {name} must advertise strictly read-only annotations"
+            );
+        }
         let schema = &tool["inputSchema"];
         assert_eq!(schema["additionalProperties"], false, "{name}");
         for (key, property) in schema["properties"].as_object().unwrap() {
@@ -143,8 +160,12 @@ fn every_tool_is_described_read_only_and_closed() {
     serve_lines(&kit.server, format!("{handshake}\n").as_bytes(), &mut output, Vec::new()).unwrap();
     let instructions: Value = serde_json::from_slice(&output).unwrap();
     let text = instructions["result"]["instructions"].as_str().unwrap();
-    for needed in ["link", "never opens", "pick", "millimetres", "bomcad.toml", "parts.json", "reference"] {
+    for needed in ["link", "never opens", "pick", "millimetres", "bomcad.toml", "parts.json", "reference", "Pending Review", "propose_"] {
         assert!(text.contains(needed), "the instructions leave out {needed}");
+    }
+    let lower = text.to_ascii_lowercase();
+    for forbidden in ["ask your agent", "copy pick", "revisions.sqlite"] {
+        assert!(!lower.contains(forbidden), "instructions must not contain stale phrase {forbidden:?}");
     }
 }
 
@@ -971,14 +992,14 @@ fn erp_mcp_operator_tools_run_live_engines_end_to_end() {
     assert_eq!(ov["all_stock_reconciled"], true);
     assert!(ov["total_events"].as_u64().unwrap() >= 2);
 
-    // 4. `erp_what_if`
+    // 4. `erp_what_if` (exceeds live StockLedger 10 on-hand minus SO-1's 3 and safety stock 1)
     let wif = kit.ok(
         "erp_what_if",
         json!({
             "workspace": ws_str,
             "scenario_name": "MCP Rush",
             "rush_part_id": "VT-MCR-600",
-            "rush_qty": 6,
+            "rush_qty": 8,
             "rush_due_date": "2026-06-12",
             "lead_time_delta_days": 10
         }),
@@ -1371,4 +1392,894 @@ fn erp_copilot_mcp_tools_shortage_invoice_sap_and_approval_queue() {
         events_before, events_after,
         "MCP copilot tools must remain strictly read-only on the workspace EventStore"
     );
+}
+
+/// Helper seeding a realistic Books vault at `vault_dir` using the live `bomcad_books::dispatch_json`
+/// engine (opening cash, bank statement + payee rule, PO + 6-dp bar stock receipt, vendor bill,
+/// customer invoice + Qty-Break estimate, dimension-tagged journal, 1099 ACH vs excluded card
+/// payments, and recurring service route + visit).
+fn seed_rich_books_vault(vault_dir: &Path, company_code: &str) {
+    let vp = vault_dir.display().to_string();
+    let call_books = |op: &str, mut params: Value| -> Value {
+        params["vault_path"] = json!(vp);
+        bomcad_books::dispatch_json(op, params)
+            .unwrap_or_else(|e| panic!("books seed {op} failed: {e}"))
+    };
+
+    call_books(
+        "books.vault.create",
+        json!({
+            "company_code": company_code,
+            "legal_name": "Prairie CNC & Service LLC",
+            "currency": "USD",
+            "fiscal_year_start_month": 1,
+            "country_iso2": "US"
+        }),
+    );
+
+    // 1. Opening checking cash ($25,000 balanced against Opening Equity 3000)
+    call_books(
+        "books.opening.record",
+        json!({
+            "entry_id": "OPEN-2026-01",
+            "date": "2026-01-01",
+            "memo": "Opening balance",
+            "confirmed": true,
+            "lines": [
+                { "account": "1100", "amount": "25000.00" },
+                { "account": "3000", "amount": "25000.00" }
+            ]
+        }),
+    );
+
+    // 2. PO + Goods Receipt for 6061 aluminum bar stock (144 in @ $1.333333/in = $192.00)
+    call_books(
+        "books.po.create",
+        json!({
+            "po_id": "PO-BAR-01",
+            "date": "2026-04-02",
+            "vendor_id": "V-METALS",
+            "vendor_name": "Midwest Metals",
+            "part_id": "6061-BAR-12FT",
+            "description": "6061-T6 Round Bar 12ft",
+            "quantity": "144",
+            "unit_price": "1.333333",
+            "unit": "in",
+            "confirmed": true
+        }),
+    );
+    call_books(
+        "books.po.receive",
+        json!({
+            "receipt_id": "GR-BAR-01",
+            "po_id": "PO-BAR-01",
+            "date": "2026-04-05",
+            "quantity": "144",
+            "lot_id": "LOT-BAR-REM-01",
+            "confirmed": true
+        }),
+    );
+
+    // 3. Multi-line vendor bill (open AP)
+    call_books(
+        "books.bills.record",
+        json!({
+            "bill_id": "BILL-TOOLS-101",
+            "date": "2026-04-10",
+            "due_date": "2026-05-10",
+            "vendor_id": "V-CARBIDE",
+            "vendor_name": "Carbide Supply Co",
+            "description": "End mills and coolant",
+            "confirmed": true,
+            "lines": [
+                { "account": "6320", "description": "Carbide end mills", "amount": "320.00" },
+                { "account": "6330", "description": "Freight", "amount": "30.00" }
+            ]
+        }),
+    );
+
+    // 4. Customer estimate (Qty Breaks) + Customer Invoice (open AR)
+    call_books(
+        "books.estimates.create",
+        json!({
+            "estimate_id": "EST-CNC-01",
+            "date": "2026-04-12",
+            "valid_until": "2026-05-12",
+            "customer_id": "CUST-AERO",
+            "customer_name": "Aero Dynamics",
+            "mode": "qty_breaks",
+            "confirmed": true,
+            "lines": [
+                { "description": "Bracket Qty 10", "quantity": "10", "unit_price": "45.00" },
+                { "description": "Bracket Qty 100", "quantity": "100", "unit_price": "28.00" }
+            ]
+        }),
+    );
+    call_books(
+        "books.invoices.create",
+        json!({
+            "invoice_id": "INV-2026-01",
+            "date": "2026-04-14",
+            "due_date": "2026-05-14",
+            "customer_id": "CUST-AERO",
+            "customer_name": "Aero Dynamics",
+            "confirmed": true,
+            "lines": [
+                { "description": "Machined bracket lot", "quantity": "10", "unit_price": "150.00" }
+            ]
+        }),
+    );
+
+    // 5. Dimension-tagged manual journals (Enterprise: Corn-2026 & Property: Oakridge HOA)
+    call_books(
+        "books.journal.post",
+        json!({
+            "entry_id": "JE-CORN-REV",
+            "date": "2026-04-15",
+            "reference": "GRAIN-01",
+            "memo": "Corn cash sale",
+            "confirmed": true,
+            "lines": [
+                { "account": "1100", "debit": "4500.00", "memo": "Cash received" },
+                { "account": "4000", "credit": "4500.00", "memo": "Corn revenue", "dimensions": { "enterprise": "Corn-2026" } }
+            ]
+        }),
+    );
+    call_books(
+        "books.journal.post",
+        json!({
+            "entry_id": "JE-CORN-EXP",
+            "date": "2026-04-16",
+            "reference": "SEED-01",
+            "memo": "Corn diesel expense",
+            "confirmed": true,
+            "lines": [
+                { "account": "6400", "debit": "1200.00", "memo": "Field fuel", "dimensions": { "enterprise": "Corn-2026" } },
+                { "account": "1100", "credit": "1200.00", "memo": "Fuel paid" }
+            ]
+        }),
+    );
+
+    // 6. Bank statement import + payee rule for unmatched line suggestions
+    call_books(
+        "books.statements.rules.upsert",
+        json!({
+            "rule_id": "RULE-GRAINGER",
+            "pattern": "GRAINGER",
+            "match_kind": "contains",
+            "target_account": "6320",
+            "memo_template": "Shop supplies from Grainger",
+            "confirmed": true
+        }),
+    );
+    call_books(
+        "books.statements.import",
+        json!({
+            "account_code": "1100",
+            "format": "json_lines",
+            "source_label": "checking-apr.csv",
+            "confirmed": true,
+            "lines": [
+                { "date": "2026-04-18", "description": "GRAINGER SHOP SUPPLY", "amount": "-185.00", "external_id": "EXT-G-01" },
+                { "date": "2026-04-19", "description": "COOP FUEL AND HARDWARE", "amount": "-100.00", "external_id": "EXT-C-02" }
+            ]
+        }),
+    );
+
+    // 7. 1099-NEC vendor profile + ACH payment ($900 reportable) + CreditCard payment ($750 excluded 1099-K!)
+    call_books(
+        "books.vendors.tax_profile.upsert",
+        json!({
+            "vendor_id": "V-CONTRACTOR",
+            "legal_name": "Casey Welding LLC",
+            "tin_or_ein": "42-1234567",
+            "entity_type": "sole_prop",
+            "track_1099": true,
+            "form_1099_type": "nec",
+            "w9_on_file": true,
+            "confirmed": true
+        }),
+    );
+    call_books(
+        "books.1099.payment.record",
+        json!({
+            "payment_id": "PAY-1099-ACH",
+            "vendor_id": "V-CONTRACTOR",
+            "date": "2026-04-20",
+            "amount": "900.00",
+            "payment_channel": "ach",
+            "expense_account": "6360",
+            "memo": "Welding fabrication ACH",
+            "confirmed": true
+        }),
+    );
+    call_books(
+        "books.1099.payment.record",
+        json!({
+            "payment_id": "PAY-1099-CARD",
+            "vendor_id": "V-CONTRACTOR",
+            "date": "2026-04-21",
+            "amount": "750.00",
+            "payment_channel": "credit_card",
+            "expense_account": "6360",
+            "paid_from_account": "2050",
+            "memo": "Emergency weld paid by card (1099-K excluded)",
+            "confirmed": true
+        }),
+    );
+
+    // 8. Recurring service route + completed visit for job profitability
+    call_books(
+        "books.service.customers.upsert",
+        json!({
+            "customer_id": "CUST-HOA",
+            "name": "Oakridge HOA",
+            "properties": [
+                { "property_id": "PROP-OAK-1", "label": "Oakridge Commons", "street": "100 Oak Rd" }
+            ],
+            "confirmed": true
+        }),
+    );
+    call_books(
+        "books.service.routes.upsert",
+        json!({
+            "route_id": "RT-OAK-WK",
+            "name": "Oakridge Weekly Turf",
+            "customer_id": "CUST-HOA",
+            "property_id": "PROP-OAK-1",
+            "cadence": "weekly",
+            "day_of_week": 2,
+            "start_date": "2026-04-01",
+            "price": "225.00",
+            "confirmed": true
+        }),
+    );
+    call_books(
+        "books.service.visits.record",
+        json!({
+            "visit_id": "VIS-OAK-01",
+            "route_id": "RT-OAK-WK",
+            "visit_date": "2026-04-22",
+            "status": "completed",
+            "crew_id": "CREW-1",
+            "duration_minutes": 90,
+            "mileage": "14.5",
+            "confirmed": true
+        }),
+    );
+}
+
+#[test]
+fn books_master_and_proposal_read_tools_work_end_to_end() {
+    use bomcad_erp_core::{CompanyCode, Currency, EventEnvelope, EventStore, PlantId, VendorId};
+    use bomcad_master::{
+        BusinessProfile, CompanyRecord, MasterStore, VendorRecord, WorkCenterRecord,
+    };
+    use bomcad_platform_db::TenantDb;
+    use rust_decimal::Decimal;
+
+    let kit = kit();
+    let dir = tempfile::tempdir().unwrap();
+
+    // Layout: `<tenant_dir>/workspace.sqlite` + `<tenant_dir>/books_vaults/us01/`
+    let tenant_dir = dir.path().join("tenant_acme");
+    std::fs::create_dir_all(&tenant_dir).unwrap();
+    let books_vault_dir = tenant_dir.join("books_vaults").join("us01");
+    seed_rich_books_vault(&books_vault_dir, "US01");
+
+    let db = TenantDb::open(tenant_dir.join("workspace.sqlite")).unwrap();
+    db.set_tenant_metadata(Some("tenant_acme"), Some("cnc_job_shop"))
+        .unwrap();
+    db.with_writer_tx(|tx| {
+        MasterStore::init_schema(tx)?;
+        MasterStore::seed_coa_for_profile(tx, "US01", BusinessProfile::CncJobShop)?;
+        let co: CompanyRecord = serde_json::from_value(json!({
+            "company_code": "US01",
+            "legal_name": "Prairie CNC & Service LLC",
+            "business_profile": "cnc_job_shop",
+            "base_currency": "USD"
+        }))
+        .unwrap();
+        MasterStore::create(tx, &co)?;
+        let vend: VendorRecord = serde_json::from_value(json!({
+            "id": "V-METALS",
+            "company": "US01",
+            "code": "METALS",
+            "name": "Midwest Stainless & Aluminum",
+            "currency": "USD",
+            "track_1099": false
+        }))
+        .unwrap();
+        MasterStore::create(tx, &vend)?;
+        let wc = WorkCenterRecord {
+            id: "WC-HAAS-01".to_string(),
+            company: CompanyCode::new("US01"),
+            plant_id: PlantId::new("US-01"),
+            code: "HAAS-VF2".to_string(),
+            name: "Haas VF-2 3-Axis Mill".to_string(),
+            daily_capacity_minutes: 480,
+            shifts_per_day: 1,
+            labor_rate_per_hr: Decimal::from(45),
+            machine_overhead_rate_per_hr: Decimal::from(65),
+            alternate_wc_id: None,
+            equipment_ids: vec![],
+        };
+        MasterStore::create(tx, &wc)?;
+        let _ = VendorId::new("V-METALS");
+        Ok(())
+    })
+    .unwrap();
+
+    let tenant_str = tenant_dir.display().to_string();
+    let vault_str = books_vault_dir.display().to_string();
+
+    // 1. `books_summary` works via BOTH `tenant_dir` AND standalone `vault_path`!
+    let sum_tenant = kit.ok(
+        "books_summary",
+        json!({ "tenant_dir": tenant_str, "company": "US01", "as_of": "2026-04-30" }),
+    );
+    assert_eq!(sum_tenant["source_mode"], "tenant_books_vault");
+    assert_eq!(sum_tenant["company_profile"]["company_code"], "US01");
+    assert_eq!(sum_tenant["ar_summary"]["open_invoice_count"], 1);
+    assert_eq!(sum_tenant["ap_summary"]["open_bill_count"], 1);
+    assert_eq!(sum_tenant["uncategorized_bank_lines_count"], 2);
+    assert_eq!(sum_tenant["open_period_status"]["trial_balance_balanced"], true);
+    assert!(sum_tenant["deep_link"]["web_route"].as_str().unwrap().starts_with("/books/US01/"));
+    assert!(sum_tenant["deep_link"]["bomcad_uri"].as_str().unwrap().starts_with("bomcad://books/US01/"));
+
+    let sum_standalone = kit.ok(
+        "books_summary",
+        json!({ "vault_path": vault_str, "as_of": "2026-04-30" }),
+    );
+    assert_eq!(sum_standalone["source_mode"], "standalone_books_vault");
+    assert_eq!(sum_standalone["cash_balance"]["checking_balance"], sum_tenant["cash_balance"]["checking_balance"]);
+
+    // 2. `books_statements` — real dual-basis (accrual vs cash)!
+    let stmt_accrual = kit.ok(
+        "books_statements",
+        json!({ "tenant_dir": tenant_str, "from": "2026-04-01", "to": "2026-04-30", "basis": "accrual" }),
+    );
+    assert_eq!(stmt_accrual["basis"], "accrual");
+    assert_eq!(
+        stmt_accrual["ledger_imbalance"]
+            .as_str()
+            .unwrap()
+            .parse::<Decimal>()
+            .unwrap(),
+        Decimal::ZERO
+    );
+    assert_eq!(stmt_accrual["cash_flow"]["reconciles_to_gl"], true);
+
+    let stmt_cash = kit.ok(
+        "books_statements",
+        json!({ "vault_path": vault_str, "from": "2026-04-01", "to": "2026-04-30", "basis": "cash" }),
+    );
+    assert_eq!(stmt_cash["basis"], "cash");
+    // Unpaid invoice INV-2026-01 ($1500) is in Accrual revenue ($6000) but excluded from Cash revenue ($4500)!
+    assert_eq!(stmt_accrual["income_statement"]["total_revenue"], "6000.00");
+    assert_eq!(stmt_cash["income_statement"]["total_revenue"], "4500.00");
+
+    // 3. `books_dimension_pnl` — Corn-2026 enterprise P&L
+    let dim = kit.ok(
+        "books_dimension_pnl",
+        json!({ "tenant_dir": tenant_str, "dimension_key": "enterprise", "from": "2026-04-01", "to": "2026-04-30" }),
+    );
+    let corn_col = dim["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["dimension_value"] == "Corn-2026")
+        .expect("Corn-2026 dimension column");
+    assert_eq!(corn_col["total_revenue"], "4500.00");
+    assert_eq!(corn_col["net_income"], "3300.00");
+
+    // 4. `books_stock` — live FIFO stock & bar-stock remnants reconciled to GL
+    let stock = kit.ok("books_stock", json!({ "tenant_dir": tenant_str }));
+    assert_eq!(stock["reconciles_to_gl"], true);
+    assert!(stock["position_count"].as_u64().unwrap() >= 1);
+    assert!(stock["bar_stock_remnants_count"].as_u64().unwrap() >= 1);
+    assert_eq!(stock["bar_stock_remnants"][0]["part_id"], "6061-BAR-12FT");
+
+    // 5. `books_invoices` — customer invoices + Qty-Break estimate (open as of Apr 30, overdue as of Jun 1)
+    let invs = kit.ok(
+        "books_invoices",
+        json!({ "tenant_dir": tenant_str, "as_of": "2026-04-30", "status": "open" }),
+    );
+    assert_eq!(invs["invoice_count"], 1);
+    assert_eq!(invs["invoices"][0]["invoice_id"], "INV-2026-01");
+    assert_eq!(invs["estimate_count"], 1);
+    assert_eq!(invs["estimates"][0]["estimate_id"], "EST-CNC-01");
+    let invs_overdue = kit.ok(
+        "books_invoices",
+        json!({ "tenant_dir": tenant_str, "as_of": "2026-06-01", "status": "overdue", "include_estimates": false }),
+    );
+    assert_eq!(invs_overdue["invoice_count"], 1);
+    assert_eq!(invs_overdue["invoices"][0]["status"], "overdue");
+
+    // 6. `books_bills` — multi-line vendor bills & open AP
+    let bills = kit.ok(
+        "books_bills",
+        json!({ "tenant_dir": tenant_str, "as_of": "2026-04-30", "status": "open" }),
+    );
+    assert_eq!(bills["bill_count"], 1);
+    assert_eq!(bills["bills"][0]["bill_id"], "BILL-TOOLS-101");
+    assert_eq!(bills["reconciles_to_gl"], true);
+
+    // 7. `books_bank_lines` — imported lines + payee auto-categorization suggestions
+    let bank = kit.ok("books_bank_lines", json!({ "tenant_dir": tenant_str, "account_code": "1100" }));
+    assert_eq!(bank["line_count"], 2);
+    assert_eq!(bank["unmatched_count"], 2);
+    assert_eq!(bank["suggestions_count"], 1);
+    assert_eq!(bank["suggestions"][0]["suggested_account"], "6320");
+
+    // 8. `books_1099` — ACH reportable ($900), CreditCard excluded ($750)
+    let f1099 = kit.ok("books_1099", json!({ "tenant_dir": tenant_str, "tax_year": 2026 }));
+    let v_line = f1099["nec_vendors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["vendor_id"] == "V-CONTRACTOR")
+        .expect("1099-NEC vendor line");
+    assert_eq!(v_line["reportable_amount"], "900.00");
+    assert_eq!(v_line["excluded_card_or_pse_amount"], "750.00");
+    assert_eq!(v_line["reportable"], true);
+    assert_eq!(f1099["total_1099_nec"], "900.00");
+    assert_eq!(f1099["excluded_card_1099k_total"], "750.00");
+
+    // 9. `books_job_profitability` — recurring route & visit profitability
+    let prof = kit.ok(
+        "books_job_profitability",
+        json!({ "tenant_dir": tenant_str, "from": "2026-04-01", "to": "2026-04-30" }),
+    );
+    assert_eq!(prof["recurring_routes_count"], 1);
+    assert_eq!(prof["recurring_routes"][0]["route_id"], "RT-OAK-WK");
+
+    // 10. `master_search` — queries specific kind & all 21 kinds
+    let vendors = kit.ok(
+        "master_search",
+        json!({ "tenant_dir": tenant_str, "kind": "vendor", "search": "stainless" }),
+    );
+    assert_eq!(vendors["supported_kinds_count"], 21);
+    assert_eq!(vendors["total"], 1);
+    assert_eq!(vendors["items"][0]["id"], "V-METALS");
+
+    let all_master = kit.ok("master_search", json!({ "tenant_dir": tenant_str, "kind": "all" }));
+    assert_eq!(all_master["total"], 3);
+    assert_eq!(all_master["counts_by_kind"]["work_center"], 1);
+
+    // 11. `proposals_list` — reads proj_proposals cleanly
+    db.append(&[EventEnvelope::new(
+        "US01",
+        None,
+        "external_agent",
+        "test",
+        "proposal",
+        "PROP-READ-1",
+        "proposal.created",
+        json!({
+            "id": "PROP-READ-1",
+            "area": "books",
+            "kind": "books.manual_journal",
+            "status": "pending_approval",
+            "title": "Seeded proposal",
+            "verification_passed": true
+        }),
+    )])
+    .unwrap();
+    let props = kit.ok(
+        "proposals_list",
+        json!({ "tenant_dir": tenant_str, "status": "pending_approval" }),
+    );
+    assert_eq!(props["total"], 1);
+    assert_eq!(props["proposals"][0]["proposal_id"], "PROP-READ-1");
+    assert_eq!(props["proposals"][0]["verification_passed"], true);
+
+    // Strictly read-only check on standalone Books vault without workspace.sqlite:
+    let standalone_only = dir.path().join("standalone_only");
+    seed_rich_books_vault(&standalone_only, "ST01");
+    let st_master = kit.ok(
+        "master_search",
+        json!({ "vault_path": standalone_only.display().to_string() }),
+    );
+    assert_eq!(st_master["total"], 0);
+    assert!(
+        !standalone_only.join("workspace.sqlite").exists(),
+        "read-only master_search must never create workspace.sqlite on disk"
+    );
+    let _ = Currency::USD;
+}
+
+#[test]
+fn all_eight_propose_tools_validate_fail_closed_and_stage_into_tenant_db() {
+    use bomcad_erp_core::{CompanyCode, EventFilter, EventStore};
+    use bomcad_platform_db::TenantDb;
+
+    let kit = kit();
+    let dir = tempfile::tempdir().unwrap();
+    let tenant_dir = dir.path().join("tenant_stage");
+    std::fs::create_dir_all(&tenant_dir).unwrap();
+    let books_vault_dir = tenant_dir.join("books_vaults").join("us01");
+    seed_rich_books_vault(&books_vault_dir, "US01");
+
+    let db_path = tenant_dir.join("workspace.sqlite");
+    let db = TenantDb::open(&db_path).unwrap();
+    db.set_tenant_metadata(Some("tenant_stage"), Some("cnc_job_shop"))
+        .unwrap();
+
+    let tenant_str = tenant_dir.display().to_string();
+
+    // Snapshot live Books vault event count BEFORE running ANY propose_* tool.
+    let books_before = bomcad_books::BooksWorkspace::open(&books_vault_dir)
+        .unwrap()
+        .store()
+        .query(&EventFilter::default())
+        .unwrap()
+        .len();
+
+    // Discover the two imported unmatched bank statement line IDs dynamically.
+    let bank = kit.ok("books_bank_lines", json!({ "tenant_dir": tenant_str, "account_code": "1100" }));
+    let bank_lines = bank["lines"].as_array().unwrap();
+    let grainger_line_id = bank_lines
+        .iter()
+        .find(|l| l["description"].as_str().unwrap().contains("GRAINGER"))
+        .unwrap()["line_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let coop_line_id = bank_lines
+        .iter()
+        .find(|l| l["description"].as_str().unwrap().contains("COOP"))
+        .unwrap()["line_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // ---- 1. propose_bank_categorizations (fail-closed bad split sum, then valid batch + split) ----
+    let bad_split = kit.refused(
+        "propose_bank_categorizations",
+        json!({
+            "tenant_dir": tenant_str,
+            "account_code": "1100",
+            "items": [{
+                "line_id": coop_line_id,
+                "splits": [
+                    { "account": "6400", "amount": 50.00 },
+                    { "account": "6320", "amount": 40.00 }
+                ]
+            }]
+        }),
+    );
+    assert!(bad_split.contains("BK-SPLIT-SUM-422"), "{bad_split}");
+    assert_eq!(db.query_proposals(&CompanyCode::new("US01"), None).unwrap().len(), 0);
+
+    let p_bank = kit.ok(
+        "propose_bank_categorizations",
+        json!({
+            "tenant_dir": tenant_str,
+            "account_code": "1100",
+            "items": [
+                { "line_id": grainger_line_id, "offset_account": "6320", "memo": "Shop supplies" },
+                {
+                    "line_id": coop_line_id,
+                    "splits": [
+                        { "account": "6400", "amount": 60.00, "dimensions": { "enterprise": "Corn-2026" } },
+                        { "account": "6320", "amount": 40.00 }
+                    ]
+                }
+            ]
+        }),
+    );
+    assert_eq!(p_bank["staged"], true);
+    assert_eq!(p_bank["mutated_ledger"], false);
+    assert_eq!(p_bank["proposal"]["status"], "pending_approval");
+    assert_eq!(p_bank["proposal"]["source"], "external_agent");
+    assert_eq!(p_bank["proposal"]["verification"]["passed"], true);
+    assert!(p_bank["deep_link"]["web_route"].as_str().unwrap().starts_with("/books/US01/proposals/PROP-BANK-"));
+    assert!(p_bank["deep_link"]["bomcad_uri"].as_str().unwrap().starts_with("bomcad://books/US01/proposals/PROP-BANK-"));
+
+    // ---- 2. propose_vendor_bill (fail-closed 2100 self-offset & duplicate, then valid multi-line bill) ----
+    let bad_bill = kit.refused(
+        "propose_vendor_bill",
+        json!({
+            "tenant_dir": tenant_str,
+            "bill_id": "BILL-BAD-1",
+            "vendor_id": "V-METALS",
+            "date": "2026-04-20",
+            "lines": [{ "account": "2100", "amount": 100.00 }]
+        }),
+    );
+    assert!(bad_bill.contains("AP-ACCT-400"), "{bad_bill}");
+
+    let p_bill = kit.ok(
+        "propose_vendor_bill",
+        json!({
+            "tenant_dir": tenant_str,
+            "bill_id": "BILL-OCR-9001",
+            "vendor_id": "V-METALS",
+            "vendor_name": "Midwest Metals",
+            "date": "2026-04-20",
+            "due_date": "2026-05-20",
+            "source_document": "receipt-midwest-9001.pdf",
+            "lines": [
+                { "account": "6320", "description": "Coolant concentrate", "amount": 180.00, "quantity": 3, "unit_price": 60.00 },
+                { "account": "6330", "description": "Hazmat freight", "amount": 45.00 }
+            ]
+        }),
+    );
+    assert_eq!(p_bill["proposal"]["payload"]["grand_total"], "225.00");
+    assert!(p_bill["deep_link"]["bomcad_uri"].as_str().unwrap().contains("PROP-BILL-"));
+
+    // ---- 3. propose_quote (fail-closed duplicate break qty, then valid CNC Qty-Break quote) ----
+    let bad_quote = kit.refused(
+        "propose_quote",
+        json!({
+            "tenant_dir": tenant_str,
+            "estimate_id": "QT-BAD",
+            "customer_id": "CUST-AERO",
+            "date": "2026-04-21",
+            "mode": "quantity_breaks",
+            "lines": [
+                { "quantity": 10, "unit_price": 45.00 },
+                { "quantity": 10, "unit_price": 40.00 }
+            ]
+        }),
+    );
+    assert!(bad_quote.contains("QT-BRK-DUP-422"), "{bad_quote}");
+
+    let p_quote = kit.ok(
+        "propose_quote",
+        json!({
+            "tenant_dir": tenant_str,
+            "estimate_id": "QT-CNC-2026-042",
+            "customer_id": "CUST-AERO",
+            "customer_name": "Aero Dynamics",
+            "date": "2026-04-21",
+            "valid_until": "2026-05-21",
+            "mode": "quantity_breaks",
+            "part_id": "PM-0003",
+            "lines": [
+                { "description": "Proto run", "quantity": 10, "unit_price": 45.00, "setup_fee": 150.00 },
+                { "description": "Pilot run", "quantity": 50, "unit_price": 32.00, "setup_fee": 150.00 },
+                { "description": "Production run", "quantity": 250, "unit_price": 21.50, "setup_fee": 150.00 }
+            ]
+        }),
+    );
+    assert_eq!(p_quote["proposal"]["payload"]["option_totals"].as_array().unwrap().len(), 3);
+    assert!(p_quote["proposal"]["payload"]["standard_subtotal"].is_null());
+
+    // ---- 4. propose_batch_invoices (fail-closed duplicate visit_id, then valid HOA batch) ----
+    let bad_batch = kit.refused(
+        "propose_batch_invoices",
+        json!({
+            "tenant_dir": tenant_str,
+            "billing_date": "2026-04-30",
+            "invoices": [
+                { "customer_id": "C1", "property_id": "P1", "service_description": "Mow", "unit_price": 100, "visit_ids": ["V-1"] },
+                { "customer_id": "C2", "property_id": "P2", "service_description": "Mow", "unit_price": 100, "visit_ids": ["V-1"] }
+            ]
+        }),
+    );
+    assert!(bad_batch.contains("AR-VISIT-DUP-409"), "{bad_batch}");
+
+    let p_batch = kit.ok(
+        "propose_batch_invoices",
+        json!({
+            "tenant_dir": tenant_str,
+            "billing_date": "2026-04-30",
+            "due_date": "2026-05-15",
+            "route_id": "RT-OAK-WK",
+            "invoices": [
+                { "customer_id": "CUST-HOA", "property_id": "Oakridge HOA", "service_description": "April weekly turf", "quantity": 4, "unit_price": 225.00, "visit_ids": ["VIS-1", "VIS-2"] },
+                { "customer_id": "CUST-MAPLE", "property_id": "Maple Court", "service_description": "April bi-weekly turf", "quantity": 2, "unit_price": 175.00, "visit_ids": ["VIS-3"] }
+            ]
+        }),
+    );
+    assert_eq!(p_batch["proposal"]["payload"]["batch_total"], "1250.00");
+
+    // ---- 5. propose_po (fail-closed negative freight, then valid 6-dp unit cost + landed cost) ----
+    let bad_po = kit.refused(
+        "propose_po",
+        json!({
+            "tenant_dir": tenant_str,
+            "po_id": "PO-BAD",
+            "vendor_id": "V-METALS",
+            "date": "2026-04-22",
+            "landed_cost_estimate": { "freight": -10 },
+            "lines": [{ "part_id": "6061-BAR-12FT", "quantity": 144, "unit_cost_6dp": "1.333333" }]
+        }),
+    );
+    assert!(bad_po.contains("PO-LC-422"), "{bad_po}");
+
+    let p_po = kit.ok(
+        "propose_po",
+        json!({
+            "tenant_dir": tenant_str,
+            "po_id": "PO-2026-0108",
+            "vendor_id": "V-METALS",
+            "vendor_name": "Midwest Metals",
+            "plant": "US-01",
+            "date": "2026-04-22",
+            "expected_delivery": "2026-04-29",
+            "landed_cost_estimate": { "freight": 36.00, "duty": 0, "handling": 12.00, "allocation_method": "value" },
+            "lines": [{ "part_id": "6061-BAR-12FT", "quantity": 144, "unit": "in", "unit_cost_6dp": "1.333333" }]
+        }),
+    );
+    assert_eq!(p_po["proposal"]["area"], "operations");
+    assert_eq!(p_po["proposal"]["payload"]["merchandise_subtotal"], "192.00");
+    assert_eq!(p_po["proposal"]["payload"]["grand_total"], "240.00");
+    assert_eq!(p_po["proposal"]["payload"]["lines"][0]["effective_landed_unit_cost_6dp"], "1.666667");
+
+    // ---- 6. propose_build (fail-closed self-cycle & stock shortage, then valid multi-component build) ----
+    let bad_cycle = kit.refused(
+        "propose_build",
+        json!({
+            "tenant_dir": tenant_str,
+            "work_order_id": "WO-BAD",
+            "finished_part": "PM-0001",
+            "date": "2026-04-22",
+            "units": 2,
+            "components": [{ "part_id": "PM-0001", "qty_per_unit": 1 }]
+        }),
+    );
+    assert!(bad_cycle.contains("WO-BOM-CYCLE-422"), "{bad_cycle}");
+
+    let bad_shortage = kit.refused(
+        "propose_build",
+        json!({
+            "tenant_dir": tenant_str,
+            "work_order_id": "WO-SHORT",
+            "finished_part": "PM-0001",
+            "date": "2026-04-22",
+            "units": 20,
+            "require_stock_available": true,
+            "components": [{ "part_id": "6061-BAR-12FT", "qty_per_unit": 10 }]
+        }),
+    );
+    assert!(bad_shortage.contains("WO-STK-409"), "{bad_shortage}");
+
+    let p_build = kit.ok(
+        "propose_build",
+        json!({
+            "tenant_dir": tenant_str,
+            "work_order_id": "WO-2026-009",
+            "finished_part": "PM-0001",
+            "revision": "B",
+            "plant": "US-01",
+            "date": "2026-04-22",
+            "units": 2,
+            "labor_cost": 180.00,
+            "overhead_cost": 95.00,
+            "scrap_qty": 0.5,
+            "serials": ["SN-PM-001", "SN-PM-002"],
+            "require_stock_available": true,
+            "components": [{ "part_id": "6061-BAR-12FT", "qty_per_unit": 12, "unit": "in", "scrap_pct": 5 }]
+        }),
+    );
+    assert_eq!(p_build["proposal"]["area"], "operations");
+    assert_eq!(p_build["proposal"]["verification"]["passed"], true);
+
+    // ---- 7. propose_journal (MUST FAIL CLOSED ON UNBALANCED JOURNAL + 1300 INVENTORY CONTROL!) ----
+    let count_before_unbalanced = db.query_proposals(&CompanyCode::new("US01"), None).unwrap().len();
+    let unbalanced = kit.refused(
+        "propose_journal",
+        json!({
+            "tenant_dir": tenant_str,
+            "entry_id": "JE-UNBAL-1",
+            "date": "2026-04-30",
+            "lines": [
+                { "account": "6520", "debit": 500.00 },
+                { "account": "1590", "credit": 450.00 }
+            ]
+        }),
+    );
+    assert!(unbalanced.contains("GL-BAL-001"), "{unbalanced}");
+    assert_eq!(
+        db.query_proposals(&CompanyCode::new("US01"), None).unwrap().len(),
+        count_before_unbalanced,
+        "unbalanced journal MUST append ZERO proposals to TenantDb"
+    );
+
+    let inv_ctrl = kit.refused(
+        "propose_journal",
+        json!({
+            "tenant_dir": tenant_str,
+            "entry_id": "JE-INV-BLOCK",
+            "date": "2026-04-30",
+            "lines": [
+                { "account": "1300", "debit": 100.00 },
+                { "account": "1100", "credit": 100.00 }
+            ]
+        }),
+    );
+    assert!(inv_ctrl.contains("GL-INV-403"), "{inv_ctrl}");
+
+    let jrn_args = json!({
+        "tenant_dir": tenant_str,
+        "entry_id": "JE-DEPR-2026-04",
+        "date": "2026-04-30",
+        "memo": "Monthly CNC depreciation",
+        "lines": [
+            { "account": "6520", "debit": 500.00, "dimensions": { "cost_center": "CNC-SHOP" } },
+            { "account": "1590", "credit": 500.00 }
+        ]
+    });
+    let p_jrn = kit.ok("propose_journal", jrn_args.clone());
+    assert_eq!(p_jrn["staged"], true);
+    assert_eq!(p_jrn["idempotent_replay"], false);
+    assert_eq!(p_jrn["proposal"]["verification"]["passed"], true);
+
+    // Calling propose_journal a second time with identical args is 100% idempotent!
+    let p_jrn_replay = kit.ok("propose_journal", jrn_args);
+    assert_eq!(p_jrn_replay["idempotent_replay"], true);
+    assert_eq!(p_jrn_replay["proposal_id"], p_jrn["proposal_id"]);
+
+    // ---- 8. propose_eco (fail-closed real 3D clash on bracket, then passing real 3D fit on pump-mount!) ----
+    let clash_eco = kit.refused(
+        "propose_eco",
+        json!({
+            "tenant_dir": tenant_str,
+            "eco_id": "ECO-CLASH-01",
+            "part_id": "BRK-01",
+            "from_revision": "A",
+            "to_revision": "B",
+            "reason": "Test clash detection",
+            "cad_project": bracket(),
+            "fit_a": "base_plate",
+            "fit_b": "limit_switch"
+        }),
+    );
+    assert!(clash_eco.contains("ECO-FIT-409"), "{clash_eco}");
+
+    let p_eco = kit.ok(
+        "propose_eco",
+        json!({
+            "tenant_dir": tenant_str,
+            "eco_id": "ECO-2026-014",
+            "part_id": "PM-0003",
+            "from_revision": "A",
+            "to_revision": "B",
+            "reason": "Reinforce pump mount bracket ribs",
+            "bom_changes": [
+                { "action": "replace", "component_part_id": "PM-0005", "replacement_part_id": "PM-0005-SS" }
+            ],
+            "cad_project": pump_mount(),
+            "fit_id": "pump-on-bracket"
+        }),
+    );
+    assert_eq!(p_eco["proposal"]["area"], "engineering");
+    assert_eq!(p_eco["proposal"]["verification"]["evidence"]["cad_fit"]["state"], "fits");
+    assert!(p_eco["proposal"]["verification"]["evidence"]["cad_3d_link"].as_str().unwrap().starts_with("https://bomcad.com/open#fit/"));
+
+    // ---- CRITICAL SECURITY & PERSISTENCE INVARIANTS ----
+    // 1. ZERO mutations to Books posted ledger (server.sqlite)!
+    let books_after = bomcad_books::BooksWorkspace::open(&books_vault_dir)
+        .unwrap()
+        .store()
+        .query(&EventFilter::default())
+        .unwrap()
+        .len();
+    assert_eq!(
+        books_before, books_after,
+        "propose_* tools must NEVER directly post to Books server.sqlite!"
+    );
+
+    // 2. All 8 distinct proposals persisted into TenantDb `proj_proposals` with verification_passed=true!
+    let rows = db.query_proposals(&CompanyCode::new("US01"), Some("pending_approval")).unwrap();
+    assert_eq!(rows.len(), 8, "expected all 8 staged proposals in proj_proposals");
+    assert!(rows.iter().all(|r| r.verification_passed), "every staged proposal must have verification_passed=true");
+
+    // 3. Readable via MCP `proposals_list` across all 3 areas (books=5, operations=2, engineering=1)
+    let inbox = kit.ok(
+        "proposals_list",
+        json!({ "tenant_dir": tenant_str, "status": "pending_approval" }),
+    );
+    assert_eq!(inbox["total"], 8);
+    assert_eq!(inbox["counts_by_area"]["books"], 5);
+    assert_eq!(inbox["counts_by_area"]["operations"], 2);
+    assert_eq!(inbox["counts_by_area"]["engineering"], 1);
+
+    // 4. TenantDb projection rebuild preserves exact parity across all 8 proposals!
+    db.rebuild_projections().unwrap();
+    let rebuilt_rows = db.query_proposals(&CompanyCode::new("US01"), Some("pending_approval")).unwrap();
+    assert_eq!(rebuilt_rows, rows);
 }

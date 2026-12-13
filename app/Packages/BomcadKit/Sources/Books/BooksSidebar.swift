@@ -49,7 +49,7 @@ public struct BooksSidebar: View {
                         .accessibilityIdentifier("books.tab.\(section.rawValue)")
                     }
                 }
-                .disabled(model.dashboard == nil)
+                .disabled(model.vaultSummary?.value == nil)
                 .padding(.horizontal, 10)
                 .padding(.bottom, 10)
             }

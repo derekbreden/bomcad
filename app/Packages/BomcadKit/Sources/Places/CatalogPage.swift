@@ -210,12 +210,11 @@ private struct PartTile: View {
     }
 }
 
-/// The problems a project reported on opening, in one line: how many, a disclosure with each
-/// file and message (and Reveal in Finder), and a question for the agent to fix them.
+/// The problems a project reported on opening, in one line: how many, and a disclosure with each
+/// file and message (with Reveal in Finder).
 struct ProblemsList: View {
     let tab: TabModel
     @State private var expanded = false
-    @State private var brief: AgentBrief?
 
     private var problems: [ProjectInfo.Problem] { tab.project.problems }
 
@@ -241,21 +240,10 @@ struct ProblemsList: View {
             }
             .padding(.top, Spacing.s)
         } label: {
-            HStack(spacing: Spacing.m) {
-                Label(problems.count == 1 ? "1 problem opening the project" : "\(problems.count) problems opening the project", systemImage: "exclamationmark.triangle.fill")
-                    .font(.headline)
-                    .symbolRenderingMode(.multicolor)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: Spacing.m)
-                Button(problems.count == 1 ? "Ask your agent to fix it…" : "Ask your agent to fix them…") {
-                    brief = AgentBrief(project: tab.project, view: ViewSpec(view: "parts"), title: nil, pick: nil, note: nil, problems: problems)
-                }
-                .controlSize(.small)
-                .help("Prepare a question with these problems to paste into your agent")
-                .popover(isPresented: Binding(get: { brief != nil }, set: { if !$0 { brief = nil } }), arrowEdge: .bottom) {
-                    if let brief { AgentComposer(brief: brief, engine: tab.engine) }
-                }
-            }
+            Label(problems.count == 1 ? "1 problem opening the project" : "\(problems.count) problems opening the project", systemImage: "exclamationmark.triangle.fill")
+                .font(.headline)
+                .symbolRenderingMode(.multicolor)
+                .accessibilityAddTraits(.isHeader)
         }
     }
 

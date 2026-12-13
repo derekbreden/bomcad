@@ -108,19 +108,19 @@ struct AreaSidebarView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                if session.canFilterOperationsCompanies, let companies = session.health?.companies {
+                if session.canFilterOperationsCompanies {
                     Picker("Company filter", selection: Binding(
                         get: { session.selectedEntityFilter },
                         set: { session.selectOperationsEntityFilter($0) }
                     )) {
                         Text("All companies").tag("")
-                        ForEach(companies) { company in
+                        ForEach(session.effectiveCompanies) { company in
                             Text(company.displayLabel).tag(company.code)
                         }
                     }
                     .pickerStyle(.menu)
                     .font(.caption)
-                } else if let singleCompany = session.health?.companies.first {
+                } else if let singleCompany = session.effectiveCompanies.first {
                     Text(singleCompany.displayLabel)
                         .font(.caption)
                         .foregroundStyle(.secondary)

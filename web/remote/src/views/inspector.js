@@ -111,51 +111,17 @@ export function createInspector(ctx) {
     renderDetailsTab();
   }
 
-  function resolvedRevisionPart() {
-    if (typeof ctx.getRevisionPart === "function") return ctx.getRevisionPart();
-    const name = detailsData?.item?.name || currentView?.name;
-    if (!name || detailsData?.item?.kind === "file") return null;
-    return { name };
-  }
-
-  function renderRevisionAction() {
-    const part = resolvedRevisionPart();
-    if (!part?.name || !ctx.canOpenRevisions?.()) return null;
-    return h(
-      "div",
-      { class: "bc-insp-actions" },
-      h(
-        "button",
-        {
-          class: "bc-btn bc-btn--sm bc-btn--full bc-revisions-btn",
-          type: "button",
-          dataset: { action: "open-revisions", part: part.name },
-          onClick: () => ctx.openRevisions?.(part.name),
-        },
-        icon("changes", 14),
-        "Revision Requests…",
-      ),
-    );
-  }
-
   function renderDetailsTab() {
-    const revAction = renderRevisionAction();
-    if (revAction) bodyEl.appendChild(revAction);
-
     if (!detailsData) {
-      if (!revAction) {
-        bodyEl.appendChild(
-          h("div", { class: "bc-muted-empty bc-pad" }, "Select a part, model, fit, or check to inspect its details."),
-        );
-      }
+      bodyEl.appendChild(
+        h("div", { class: "bc-muted-empty bc-pad" }, "Select a part, model, fit, or check to inspect its details."),
+      );
       return;
     }
 
     const sections = Array.isArray(detailsData.sections) ? detailsData.sections : [];
     if (!sections.length) {
-      if (!revAction) {
-        bodyEl.appendChild(h("div", { class: "bc-muted-empty bc-pad" }, "No additional details."));
-      }
+      bodyEl.appendChild(h("div", { class: "bc-muted-empty bc-pad" }, "No additional details."));
       return;
     }
 

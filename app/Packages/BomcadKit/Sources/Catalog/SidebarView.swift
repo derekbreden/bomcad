@@ -77,7 +77,6 @@ private struct CatalogSidebar: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider().padding(.horizontal, 16)
             VStack(spacing: 11) {
-                AgentBriefButton(tab: tab, model: model)
                 AgentsStatusButton(engine: tab.engine)
                 RemoteStatusButton(engine: tab.engine)
             }

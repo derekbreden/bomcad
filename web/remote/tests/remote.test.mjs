@@ -947,13 +947,14 @@ describe("Paired PWA mounted shell behavior (app.js)", () => {
     }
   });
 
-  it("hides project chevrons for <=1 project and gates Revision Requests… with partId handoff", async () => {
+  it("hides project chevrons for <=1 project, omits agent/pick/revision relics, and allows standalone Operations & Books switching without an open CAD project", async () => {
     const { MockNode, mockDocument, mockWindow, walk } = createMockDom();
     const prevDoc = globalThis.document;
     const prevWin = globalThis.window;
     const prevNode = globalThis.Node;
     const prevRaf = globalThis.requestAnimationFrame;
     const prevHtml = globalThis.PAIRED_WORKSPACE_HTML;
+    const prevWebAppHtml = globalThis.PAIRED_WEB_APP_HTML;
     const prevChannel = globalThis.MessageChannel;
 
     const iframes = [];
@@ -986,6 +987,7 @@ describe("Paired PWA mounted shell behavior (app.js)", () => {
     globalThis.Node = MockNode;
     globalThis.requestAnimationFrame = (fn) => fn();
     globalThis.PAIRED_WORKSPACE_HTML = "<!doctype html>";
+    globalThis.PAIRED_WEB_APP_HTML = "<!doctype html><title>Unified</title>";
     globalThis.MessageChannel = class {
       constructor() {
         this.port2 = {
@@ -999,7 +1001,21 @@ describe("Paired PWA mounted shell behavior (app.js)", () => {
       }
     };
 
-    let currentAccess = { operations: "buyer", companies: [], plants: [], revisions: false };
+    let currentProjects = [
+      { project: "p1", name: "Pump Mount", counts: { parts: 3, fits: 1 }, standing: { checks: 1, fail: 0 } },
+    ];
+    let currentAccess = {
+      v2: true,
+      operations: "engineer",
+      books: "accountant",
+      vault: "works",
+      companies: [],
+      plants: [],
+      tenants: [
+        { slug: "acme", name: "Acme Mfg", areas: ["engineering", "operations", "books"] },
+        { slug: "consulting", name: "Consulting LLC", areas: ["books"] },
+      ],
+    };
     let eventHandler = null;
     const parts = [
       { name: "PM-0001", title: "Pump Mount", kind: "assembly", views: ["3d", "print", "fit"], marks: { print: true, assembly: true } },
@@ -1011,10 +1027,8 @@ describe("Paired PWA mounted shell behavior (app.js)", () => {
       async call(method, params) {
         if (method === "projects.list") {
           return {
-            host_name: "Studio Mac",
-            projects: [
-              { project: "p1", name: "Pump Mount", counts: { parts: 3, fits: 1 }, standing: { checks: 1, fail: 0 } },
-            ],
+            host_name: "Studio Host",
+            projects: currentProjects,
           };
         }
         if (method === "app.access") return currentAccess;
@@ -1040,7 +1054,7 @@ describe("Paired PWA mounted shell behavior (app.js)", () => {
     const root = new MockNode(1, "div");
     let unmount;
     try {
-      unmount = mount(root, fakeTunnel, { hostName: "Studio Mac" });
+      unmount = mount(root, fakeTunnel, { hostName: "Studio Host" });
       await unmount.ready;
       await new Promise((r) => setTimeout(r, 10));
 
@@ -1074,57 +1088,52 @@ describe("Paired PWA mounted shell behavior (app.js)", () => {
       assert.equal(sidebarSelect.disabled, false);
       assert.equal(mobileSelect.disabled, false);
 
-      // Returning to 1 project suppresses both chevrons again
-      eventHandler?.({
-        event: "projects.changed",
-        projects: [{ project: "p1", name: "Pump Mount", counts: { parts: 3 }, standing: { checks: 1, fail: 0 } }],
-      });
-      assert.equal(sidebarCaret.classList.contains("hidden"), true);
-      assert.equal(mobileCaret.classList.contains("hidden"), true);
-      assert.equal(sidebarSelect.disabled, true);
-
-      // 2. Non-engineer grant hides "Revision Requests…" on selected part
+      // 2. Selecting a part shows ZERO agent / Copy Pick / Revision Requests UI relics
       const bracketCard = walk(root, (n) => n.classList?.contains("bc-part-card") && n.textContent.includes("Pump Bracket"))[0];
       bracketCard.click();
       await new Promise((r) => setTimeout(r, 10));
       assert.equal(walk(root, (n) => n.dataset?.action === "open-revisions").length, 0);
+      assert.ok(!root.textContent.includes("Revision Requests"));
+      assert.ok(!root.textContent.includes("Copy Pick"));
+      assert.ok(!root.textContent.toLowerCase().includes("ask your agent"));
 
-      // 3. Engineer full-scope grant surfaces "Revision Requests…" across 3D, Print, and Fit
-      currentAccess = { operations: "engineer", companies: [], plants: [], revisions: true };
-      eventHandler?.({ event: "app.changed", project: "p1" });
-      await new Promise((r) => setTimeout(r, 10));
+      // 3. Closing ALL CAD projects STILL exposes direct Engineering | Operations | Books switching & tenant picker!
+      currentProjects = [];
+      eventHandler?.({ event: "projects.changed", projects: [] });
+      await new Promise((r) => setTimeout(r, 15));
 
-      const revBtn3d = walk(root, (n) => n.dataset?.action === "open-revisions")[0];
-      assert.ok(revBtn3d, "Revision Requests button appears in 3D when authorized");
-      assert.equal(revBtn3d.textContent, "Revision Requests…");
-      assert.equal(revBtn3d.dataset.part, "PM-0003");
+      const areaSwitchBtns = walk(root, (n) => Boolean(n.dataset?.areaSwitch));
+      assert.deepEqual(
+        areaSwitchBtns.map((b) => b.dataset.areaSwitch),
+        ["engineering", "operations", "books"],
+      );
 
-      // Switch to Print -> button stays visible for PM-0003
-      const selBar = walk(root, (n) => n.classList?.contains("bc-selection-bar"))[0];
-      walk(selBar, (n) => n.getAttribute?.("role") === "tab")[1].click();
-      await new Promise((r) => setTimeout(r, 10));
-      assert.equal(walk(root, (n) => n.dataset?.action === "open-revisions")[0]?.dataset?.part, "PM-0003");
+      // Empty Engineering screen exposes direct Open Operations & Open Books buttons with zero CAD projects open
+      const emptyBooksBtn = walk(root, (n) => n.dataset?.emptyArea === "books")[0];
+      const emptyOpsBtn = walk(root, (n) => n.dataset?.emptyArea === "operations")[0];
+      assert.ok(emptyOpsBtn, "Open Operations button is directly available with zero CAD projects");
+      assert.ok(emptyBooksBtn, "Open Books button is directly available with zero CAD projects");
 
-      // Switch to Fit -> button stays visible for PM-0003
-      walk(selBar, (n) => n.getAttribute?.("role") === "tab")[2].click();
-      await new Promise((r) => setTimeout(r, 10));
-      const revBtnFit = walk(root, (n) => n.dataset?.action === "open-revisions")[0];
-      assert.equal(revBtnFit?.dataset?.part, "PM-0003");
+      // Switch tenant to Consulting LLC and open Books directly without any open CAD project
+      const tenantSelect = walk(root, (n) => n.dataset?.role === "empty-tenant-select")[0];
+      assert.ok(tenantSelect, "Tenant switcher appears when host advertises multiple tenants");
+      tenantSelect.value = "consulting";
+      tenantSelect.dispatch("change");
 
-      // Clicking opens isolated revisions iframe with partId = "PM-0003"
-      revBtnFit.click();
+      emptyBooksBtn.click();
       assert.equal(iframes.length, 1);
-      assert.equal(iframes[0].payload.area, "revisions");
-      assert.equal(iframes[0].payload.projectName, "Pump Mount");
-      assert.equal(iframes[0].payload.partId, "PM-0003");
+      assert.equal(iframes[0].payload.area, "books");
+      assert.equal(iframes[0].payload.tenant, "consulting");
+      assert.equal(iframes[0].srcdoc, "<!doctype html><title>Unified</title>");
       await iframes[0].port.postMessage({ back: true });
       assert.equal(iframes[0].port.closed, true);
 
-      // Revoking grant hides the button immediately
-      currentAccess = {};
-      eventHandler?.({ event: "app.changed", project: "p1" });
-      await new Promise((r) => setTimeout(r, 10));
-      assert.equal(walk(root, (n) => n.dataset?.action === "open-revisions").length, 0);
+      // Direct Operations switch from sidebar pill also works with zero CAD projects
+      const opsPill = walk(root, (n) => n.dataset?.areaSwitch === "operations")[0];
+      opsPill.click();
+      assert.equal(iframes.length, 2);
+      assert.equal(iframes[1].payload.area, "operations");
+      await iframes[1].port.postMessage({ back: true });
     } finally {
       unmount?.();
       MockNode.prototype.appendChild = origAppendChild;
@@ -1134,6 +1143,8 @@ describe("Paired PWA mounted shell behavior (app.js)", () => {
       globalThis.requestAnimationFrame = prevRaf;
       if (prevHtml === undefined) delete globalThis.PAIRED_WORKSPACE_HTML;
       else globalThis.PAIRED_WORKSPACE_HTML = prevHtml;
+      if (prevWebAppHtml === undefined) delete globalThis.PAIRED_WEB_APP_HTML;
+      else globalThis.PAIRED_WEB_APP_HTML = prevWebAppHtml;
       if (prevChannel === undefined) delete globalThis.MessageChannel;
       else globalThis.MessageChannel = prevChannel;
     }
@@ -1160,13 +1171,13 @@ describe("Production bundle artifacts (dist/) & CSS coherence", () => {
 
     const jsText = fs.readFileSync(path.join(distDir, "remote.js"), "utf8");
     assert.match(jsText, /export\s*\{[^}]*\bmount\b[^}]*\}/, "dist/remote.js exports mount()");
+    assert.match(jsText, /export\s*\{[^}]*\bcreateE2eeFetch\b[^}]*\}/, "dist/remote.js exports createE2eeFetch()");
     assert.ok(jsText.includes('title="Frame everything (F)">Frame</button>'), "dist/remote.js embeds viewer Frame button");
     assert.ok(!jsText.includes('title="Frame everything (F)">Fit</button>'), "dist/remote.js no longer embeds stale viewer Fit button");
-    assert.ok(jsText.includes(".rev-shell") && jsText.includes(".rev-ev-card"), "dist/remote.js bundles revisions.css");
-    assert.ok(
-      jsText.includes("/api/engineering/revisions") && jsText.includes("Confirm human approval"),
-      "dist/remote.js bundles revisions.js",
-    );
+    assert.ok(!jsText.includes("Revision Requests"), "dist/remote.js contains zero Revision Requests UI relics");
+    assert.ok(!jsText.includes("Copy Pick"), "dist/remote.js contains zero Copy Pick UI relics");
+    assert.ok(!jsText.toLowerCase().includes("ask your agent"), "dist/remote.js contains zero Ask your agent UI relics");
+    assert.equal(typeof boot.webApp?.bundled, "boolean", "boot.json declares unified webApp bundling state");
   });
 
   it("defines balanced CSS with light/dark color-scheme, touch targets, tablet & phone rules, and reduced motion", () => {

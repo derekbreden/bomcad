@@ -166,14 +166,9 @@ private func report(_ extra: String) throws -> FitReport {
     let resolved = try JSONDecoder().decode(FitResolution.self, from: data)
     var result = try report(#""state": "fits", "least": {"mm": 0.201, "on_a": [0,0,0], "on_b": [0,0,0]}"#)
     #expect(resolved.matches(result))
-    #expect(FitWords.agentNote(result) == "PM-0004 against PM-0003, seated · Minimum gap 0.20 mm · Target 0.15 to 0.35 mm · Fits")
-    result.meant = []
-    #expect(FitWords.agentNote(result) == "PM-0004 against PM-0003, seated · Minimum gap 0.20 mm")
     #expect(FitWords.measurement(result) == "Minimum gap")
     result.least?.mm = -0.02
     #expect(FitWords.measurement(result) == "Overlap")
     result.b = ["PM-0006"]
     #expect(!resolved.matches(result))
-    result.status = "measuring"
-    #expect(FitWords.agentNote(result) == nil)
 }

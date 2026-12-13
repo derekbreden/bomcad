@@ -97,13 +97,8 @@ struct FitOverlay: View {
             }
             await follow()
         }
-        .onChange(of: report) { _, report in
-            guard measurement.matches(tabID: tab.id, view: tab.current) else { return }
-            tab.agentNote = report.flatMap(FitWords.agentNote)
-        }
         .onDisappear {
             if workspace?.active === measurement { workspace?.active = nil }
-            if let note = report.flatMap(FitWords.agentNote), tab.agentNote == note { tab.agentNote = nil }
         }
     }
 

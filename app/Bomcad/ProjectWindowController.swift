@@ -480,15 +480,6 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    /// Edit › Copy with nothing else to copy: the pick, when something is selected.
-    @objc func copy(_ sender: Any?) { copyPick(sender) }
-
-    @objc func copyPick(_ sender: Any?) {
-        guard let pick = tab?.pick else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(pick, forType: .string)
-    }
-
     @objc func copyPicture(_ sender: Any?) {
         Task {
             guard let png = await picture() else {
@@ -577,7 +568,6 @@ extension ProjectWindowController: NSMenuItemValidation {
             guard let place = item.representedObject as? String, let tab else { return false }
             item.state = (Place.view(of: place) == tab.current.view || (place == "build" && tab.current.view == "cost")) ? .on : .off
             return !session.isBooks && tab.project.places.contains(place)
-        case #selector(copy(_:)), #selector(copyPick(_:)): return tab?.pick != nil
         case #selector(compareWithPrevious(_:)): return tab.map { PreviousVersions.of($0).held() } ?? false
         case #selector(copyLink(_:)), #selector(openQuickly(_:)):
             return tab != nil && slot.area == .engineering

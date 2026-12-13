@@ -7,13 +7,14 @@
 Every window follows a three-level hierarchy in the sidebar: **Area** (`Engineering`, `Operations`,
 or `Books`), **Scope** (`Project folder`, `Workspace`, or `Company`), and the destinations for that
 area. Engineering and Operations share the open project folder in the same window; Books runs in a
-separate window with its own company vault and folder grant.
+separate window with its own private company folder grant.
 
 Open a folder to browse its files. An Engineering project can provide a parts catalog, bill of
 materials, checks, changes, and guides. The window title identifies the item in the active tab; a
-tab on Print or Fit adds the view to the name ("Bracket · Print"). A model keeps **3D** (`⌘1`),
-**Print** (`⌘2`), and **Fit** (`⌘3`) together in the toolbar on the same selected part. The
-inspector shows the part number, dimensions, relationships, revision requests, and linked documents.
+tab on Print or Fit adds the view to the name ("Bracket · Print"). A model keeps native Metal **3D**
+(`⌘1`), **Print** (`⌘2`), and **Fit** (`⌘3`) together in the toolbar on the same selected part. The
+always-on right-side Properties Inspector shows the solid name, part ID, face/edge ID, world
+coordinates, bounding box, dual `in`/`mm` measurements, relationships, and linked documents.
 
 An empty folder offers Show in Finder and Open Another Folder. Add a model to the folder
 and its thumbnail and counts appear in the open window. A folder with only guides opens
@@ -27,8 +28,8 @@ on the guide shelf.
 - Use ⌘[ and ⌘] for Back and Forward. Tabs support dragging, merging and restoring on launch.
 - Open Quickly (⇧⌘O) searches the project by name or ID.
 - Share offers Copy Link (⇧⌘C), Copy Picture, Save Picture and Reveal in Finder.
-  A [link](../crates/link/LINKS.md) opens a tab or brings a matching tab forward, with keyboard
-  focus on what the tab shows.
+  A [link](../crates/link/LINKS.md) (`bomcad://`) opens a tab or brings a matching tab forward,
+  with keyboard focus on what the tab shows.
 - The sidebar (⌃⌘S) and Details (⌥⌘I) can each be hidden.
 
 ## Sidebar
@@ -43,10 +44,11 @@ Each available destination has a name, a symbol and a count when available, orde
 **Materials**, **Checks**, **Changes**, **Guides**:
 
 - **Parts** opens the catalog with category filters. Problems found opening the project fold into
-  one line above it, with their files behind a disclosure and a question for the agent to fix them. Select a part to see its model, print or
-  catalog record. The compact browser groups parts by category or folder. Search matches
-  names, IDs, aliases and filenames. Switch to tiles beside the search field or in View.
-  A printer marks parts or assemblies with print previews. A red dot flags a failed check.
+  one line above it, with each file, message, and Reveal in Finder behind a disclosure. Select a
+  part to see its model, print or catalog record. The compact browser groups parts by category or
+  folder. Search matches names, IDs, aliases and filenames. Switch to tiles beside the search field
+  or in View. A printer marks parts or assemblies with print previews. A red dot flags a failed
+  check.
 - **Materials** opens the selected assembly’s bill of materials. Choose a product and quantity
   to see what to make and buy, what it costs, the work, what stock covers and what to order.
 - **Checks** groups results by status, with failures first, each in a plain sentence. Run Again
@@ -54,11 +56,9 @@ Each available destination has a name, a symbol and a count when available, orde
   when the plate is out of date.
 - **Changes** lists changes on disk and recorded versions. Review a pair with the wipe,
   side by side or by flipping the images.
-- **Guides** shows document covers, shelved under each folder's name, and opens PDFs with search, zoom, print and links to parts.
-  A page strip appears for multi-page guides.
-- **Ask your agent…** prepares an editable question with the selection, a local view link
-  and the current measurement, print or build when available. Copy it to share in chat.
-  **Agent connection** opens the connection controls.
+- **Guides** shows document covers, shelved under each folder's name, and opens PDFs with search,
+  zoom, print and links to parts. A page strip appears for multi-page guides.
+- **Agent connection** and **Remote access** controls sit at the bottom of the Engineering sidebar.
 
 ### Operations
 
@@ -67,18 +67,20 @@ Operations shares the open project folder as a **Workspace** and organizes twelv
 changes`), **Production** (`Planning`, `Inventory`, `Shop floor`, `Warehouse`), **Commercial**
 (`Sales & availability`, `Field service`), and **Finance** (`Journal`, `Compliance`).
 
-Native summary screens pair with the signed Operations bundle (`app/Operations`, loaded over the
-in-process `bomcad-operations://` scheme without opening a local port). Role selection, density,
-and appearance stay in the native window; PDF previews and exports use native sheets; every
-persistent write requires a separate native confirmation alert. Bare CAD projects open read-only
-for Operations mutations.
+All twelve destinations render inside the thin native `WebAppHostView` mounting the unified
+`web/app/dist` bundle over the in-process `bomcad-operations://` and `bomcad-app://` WebKit
+schemes — forwarding `/api/v2/*` requests (including base64 PDFs and `.zip` exports) directly to
+`bomcad_server::v2::v2_nested_router` via `crates/ffi/src/v2_bridge.rs` with zero open TCP ports.
+Appearance (`light`/`dark`), density (`comfortable`/`dense`), PDF previews, file saves, and
+`bomcad://` deep links back to native Metal 3D stay integrated with the Mac window.
 
 ### Books
 
-Books opens in a dedicated window scoped to a private per-company vault (**Company** menu to open,
-switch recent companies, create a new company, or restore a backup). Its five destinations are
-**Review**, **Money out**, **Money in**, **Banking**, and **Builds & close**. Parts referenced in
-builds link back to the corresponding Engineering project.
+Books opens in a dedicated window scoped to a private per-company folder (**Company** menu to open,
+switch recent companies, or create a new company). Its five sidebar destinations are **Review**,
+**Money out**, **Money in**, **Banking**, and **Builds & close**, rendered by the same unified
+`web/app` host over the in-process `/api/v2/*` bridge. Parts referenced in builds link directly
+back to the corresponding Engineering project in native 3D.
 
 ## The stage
 
@@ -95,8 +97,9 @@ Click a face, edge or corner of the view cube for a standard direction.
 - Choose Part, Face or Edge to control selection. Section, X-ray, Edges and Rulers use
   text and symbols when space permits. Compact controls retain tooltips and VoiceOver labels.
 - **Hover** outlines what a click would pick. **Click** selects it in the selection colour and
-  shows it in Details. A capsule appears above the controls: the name, **Copy Pick** (⌥⌘C,
-  and ⌘C when nothing else takes Copy), Isolate, Hide, Frame. Escape clears.
+  updates the right-side Properties Inspector with the solid name, part ID, face/edge ID, world
+  coordinates, and dual `in`/`mm` measurements. A capsule appears above the controls: the name,
+  Isolate, Hide, Frame. Escape clears.
 - **Section** puts a plane through the model with a handle to drag along its normal; X, Y, Z
   and Flip sit beside it. Cut faces are capped.
 - **Find** (⌘F) lists the model's solids as you type; Return frames and selects.
@@ -104,8 +107,9 @@ Click a face, edge or corner of the view cube for a standard direction.
   corner says "Updated just now", with **Compare** when the engine keeps the version before.
 - **Compare** (View › Compare with Previous Version, ⌥⌘P) shows the earlier version and the
   current one from the same camera: **Wipe** (a divider to drag, earlier on the left),
-  **Difference** (where the current surface stands outside the earlier one in blue, inside in orange, the earlier surface that stood out faint orange; re-meshing alone tints nothing) and **Flip** (hold, or
-  ⌥⌘B, to see the earlier version in place); **Done** goes back. Details says what changed.
+  **Difference** (where the current surface stands outside the earlier one in blue, inside in orange,
+  the earlier surface that stood out faint orange; re-meshing alone tints nothing) and **Flip**
+  (hold, or ⌥⌘B, to see the earlier version in place); **Done** goes back. Details says what changed.
 
 ### Print
 
@@ -151,21 +155,19 @@ the stock covers, what limits it and the total to buy, and copies the order list
 Estimated balances and unknown quantities have separate labels; unknown is never shown as 0.
 The plan leaves the project's files unchanged.
 
-## Details and Revision Requests
+## Properties Inspector
 
-The inspector leads with the part kind, ID and description. A selection adds a copyable pick.
-Components have individual links and quantities. A catalog record links back to the assemblies
-that use it, including for parts without geometry. Open a document by its title or reveal
-the file in Finder. Related parts link directly to their models or catalog records.
+The right-side Properties Inspector leads with the part kind, ID, and description. Any 3D
+selection pins a screenshot-legible **Selection** section at the top displaying the solid name,
+part ID, face or edge ID, feature measurement in both `mm` and `in`, world coordinates in `mm`
+and `in`, and bounding box dimensions in `mm` and `in`. Components have individual links and
+quantities. A catalog record links back to the assemblies that use it, including for parts without
+geometry. Open a document by its title or reveal the file in Finder. Related parts link directly
+to their models or catalog records.
 
-For any catalog part or assembly in **3D**, **Print**, **Fit**, or its catalog record, Details
-offers **Revision Requests…**. Opening the sheet asks for explicit consent to act as **Engineer**
-on the project without changing the Operations role picker, then loads the shared `#revisions`
-queue scoped to that part. Operators queue revision prompts and constraints for a local agent,
-inspect structured **Fit**, **Slice**, and **Cost** proposal evidence with its verified SHA-256
-digest, and approve, reject, correct, or withdraw proposals with a native confirmation sheet. All
-requests and decisions are stored exclusively in `<project>/.bomcad/revisions.sqlite`
-(`applies_changes: false`); project CAD, print, and catalog files remain untouched.
+External agents interact through the local MCP connection, clickable `bomcad://` deep links, and
+Bomcad's unified **Pending Review** proposal inbox in Operations — never in-app prompt composers or
+copy-paste crutches.
 
 ## Colour and type
 
@@ -202,8 +204,7 @@ one-time link or QR code; paired devices can be revoked individually or all at o
 Read-only 3D, Print, Fit, and catalog browsing is separate from application access. Choosing
 **Access…** on a connected device grants scoped, per-connection access to an open project's
 **Operations** (role plus project, single company, or single plant boundary) and/or **Books**
-(Auditor or Accountant role on one company vault), and enables part-scoped **Revision Requests**
-when Operations is granted project-wide as Engineer. Access ends automatically when revoked or when
+(Auditor or Accountant role on one company vault). Access ends automatically when revoked or when
 the connection closes.
 
 ## Code layout
@@ -212,7 +213,7 @@ the connection closes.
 app/
   project.yml            XcodeGen: the app target and the Quick Look extensions
   Bomcad/                windows, tabs, menus, links, settings, welcome
-  Operations/            staged WebKit host for Operations pages and Revision Requests
+  Operations/            staged unified web/app WebKit host and /api/v2 bridge for Operations & Books
   Packages/BomcadKit/    one Swift package, one target per area
     CBomcad Engine Design Stage StepImport Catalog Part3D PartPrint PartFit Details Places Books Agents Remote
 ```

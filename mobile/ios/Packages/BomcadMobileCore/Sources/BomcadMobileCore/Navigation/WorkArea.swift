@@ -1,10 +1,12 @@
 import Foundation
 
-/// Top-left area hierarchy shared identically across Bomcad Mac, Web, and iOS/iPadOS.
+/// Top-left area hierarchy shared identically across Bomcad Mac, Web (`web/app`), iOS/iPadOS, and Android.
 /// Underneath each area sits its active context:
 /// - Engineering -> Project folder
 /// - Operations  -> Workspace
 /// - Books       -> Company
+///
+/// Invariant: Books and Operations work standalone out of the box without requiring an open CAD project.
 public enum WorkArea: String, CaseIterable, Identifiable, Sendable, Codable {
     case engineering
     case operations
@@ -46,8 +48,7 @@ public enum WorkArea: String, CaseIterable, Identifiable, Sendable, Codable {
 }
 
 /// Capability-gated 3-Area availability and single-vs-multi scope switching rules
-/// derived from `/api/health` (`web_erp_available`, `companies`), `/api/engineering`,
-/// and `/api/books/vaults` probe responses.
+/// derived from `/api/v2/health`, `/api/v2/tenants`, `/api/engineering`, and `/api/books/vaults`.
 public struct AreaCapabilities: Equatable, Sendable {
     public let engineeringAvailable: Bool
     public let operationsAvailable: Bool
@@ -69,7 +70,8 @@ public struct AreaCapabilities: Equatable, Sendable {
         engineeringError: BomcadAPIError?,
         booksLoaded: Bool,
         booksError: BomcadAPIError?,
-        requiresServerSignIn: Bool
+        requiresServerSignIn: Bool,
+        hasAuthorizedTenants: Bool = false
     ) -> AreaCapabilities {
         if requiresServerSignIn {
             return AreaCapabilities(
@@ -79,14 +81,23 @@ public struct AreaCapabilities: Equatable, Sendable {
             )
         }
 
-        let webERP = health?.webERPAvailable ?? true
+        let isV2 = health?.isV2 == true || hasAuthorizedTenants
+        let webERP = isV2 || (health?.webERPAvailable ?? true)
         let engUnavailable = !engineeringLoaded && Self.isCapabilityDenial(engineeringError)
-        let booksUnavailable = !webERP || (!booksLoaded && Self.isCapabilityDenial(booksError))
+
+        // On Bomcad v2 servers, Books works directly for every tenant without needing an open CAD project
+        // or legacy `/api/books/vaults` probe unless explicitly forbidden (403).
+        let booksDenied: Bool
+        if isV2 {
+            booksDenied = booksError?.isPermissionDenied == true
+        } else {
+            booksDenied = !webERP || (!booksLoaded && Self.isCapabilityDenial(booksError))
+        }
 
         return AreaCapabilities(
             engineeringAvailable: !engUnavailable,
             operationsAvailable: webERP,
-            booksAvailable: !booksUnavailable
+            booksAvailable: !booksDenied
         )
     }
 
@@ -104,7 +115,7 @@ public struct AreaCapabilities: Equatable, Sendable {
 
     public var visibleAreas: [WorkArea] {
         let areas = availableAreas
-        return areas.isEmpty ? [.engineering] : areas
+        return areas.isEmpty ? [.operations] : areas
     }
 
     public var canSwitchArea: Bool {
@@ -115,10 +126,10 @@ public struct AreaCapabilities: Equatable, Sendable {
         if isAvailable(requested) {
             return requested
         }
-        return visibleAreas.first ?? .engineering
+        return visibleAreas.first ?? .operations
     }
 
-    /// Render a Books company switcher chevron ONLY when more than one vault exists.
+    /// Render a Books company switcher chevron ONLY when more than one vault/company exists.
     public static func canSwitchBooksCompany(vaultCount: Int) -> Bool {
         vaultCount > 1
     }

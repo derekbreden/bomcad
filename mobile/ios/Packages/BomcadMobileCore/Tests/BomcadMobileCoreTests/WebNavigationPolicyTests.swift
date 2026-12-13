@@ -2,25 +2,31 @@ import Foundation
 import Testing
 @testable import BomcadMobileCore
 
-@Suite("WebNavigationPolicy & WebBridgeProtocol")
+@Suite("WebNavigationPolicy, WebBridgeProtocol & NativeBridgeProtocol")
 struct WebNavigationPolicyTests {
-    @Test("Allows configured server pages, turns export endpoints into downloads, blocks external origins")
+    @Test("Allows configured server pages, turns v1/v2 export endpoints into downloads, blocks external origins")
     func navigationConfinement() throws {
         let server = try ServerURLPolicy.validate("https://bomcad.example.com")
 
         let home = URL(string: "https://bomcad.example.com/#overview")!
         #expect(WebNavigationPolicy.decideNavigation(url: home, isMainFrame: true, configuredServer: server) == .allow)
 
+        let v2Backup = URL(string: "https://bomcad.example.com/api/v2/tenants/shop/backup")!
+        #expect(
+            WebNavigationPolicy.decideNavigation(url: v2Backup, isMainFrame: true, configuredServer: server)
+                == .download(v2Backup)
+        )
+
+        let v2AccountantZip = URL(string: "https://bomcad.example.com/api/v2/tenants/shop/exports/accountant/download?from=2026-01-01")!
+        #expect(
+            WebNavigationPolicy.decideNavigation(url: v2AccountantZip, isMainFrame: true, configuredServer: server)
+                == .download(v2AccountantZip)
+        )
+
         let backup = URL(string: "https://bomcad.example.com/api/books/vault/download?vault=shop")!
         #expect(
             WebNavigationPolicy.decideNavigation(url: backup, isMainFrame: true, configuredServer: server)
                 == .download(backup)
-        )
-
-        let pdf = URL(string: "https://bomcad.example.com/api/docs/pdf/traveler")!
-        #expect(
-            WebNavigationPolicy.decideNavigation(url: pdf, isMainFrame: true, configuredServer: server)
-                == .download(pdf)
         )
 
         let external = URL(string: "https://attacker.example.net/phish")!
@@ -96,5 +102,85 @@ struct WebNavigationPolicyTests {
                 )
             )
         )
+    }
+
+    @Test("NativeBridgeProtocol enforces origin, parses scanBarcode/captureReceiptPhoto, and validates clean JPEG base64")
+    func nativeBridgeContractAndJPEGIntegrity() throws {
+        let server = try ServerURLPolicy.validate("http://192.168.1.42:3480")
+
+        // Rejects cross-origin or subframe native bridge calls.
+        #expect(throws: NativeBridgeError.untrustedFrameOrOrigin) {
+            try NativeBridgeProtocol.parse(
+                body: ["id": "bn-1", "action": "scanBarcode"],
+                isMainFrame: true,
+                senderScheme: "http",
+                senderHost: "192.168.1.99",
+                senderPort: 3480,
+                configuredServer: server
+            )
+        }
+
+        // Parses scanBarcode with warehouse formats.
+        let scanReq = try NativeBridgeProtocol.parse(
+            body: [
+                "id": "bn-2",
+                "action": "scanBarcode",
+                "options": [
+                    "prompt": "Scan CNC traveler",
+                    "formats": ["code128", "qr", "datamatrix"],
+                ],
+            ],
+            isMainFrame: true,
+            senderScheme: "http",
+            senderHost: "192.168.1.42",
+            senderPort: 3480,
+            configuredServer: server
+        )
+        #expect(
+            scanReq == .scanBarcode(
+                requestID: "bn-2",
+                prompt: "Scan CNC traveler",
+                formats: [.code128, .qr, .datamatrix]
+            )
+        )
+
+        // Parses captureReceiptPhoto and clamps quality / maxDimension safely.
+        let photoReq = try NativeBridgeProtocol.parse(
+            body: [
+                "id": "bn-3",
+                "action": "captureReceiptPhoto",
+                "options": [
+                    "source": "camera",
+                    "quality": 2.5,
+                    "maxDimension": 99999,
+                ],
+            ],
+            isMainFrame: true,
+            senderScheme: "http",
+            senderHost: "192.168.1.42",
+            senderPort: 3480,
+            configuredServer: server
+        )
+        #expect(
+            photoReq == .captureReceiptPhoto(
+                requestID: "bn-3",
+                source: .camera,
+                quality: 1.0,
+                maxDimension: 4096
+            )
+        )
+
+        // Clean JPEG binary encoding preserves exact bytes with no newlines or data: prefix.
+        let validJPEG = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9])
+        let encoded = try NativeBridgeProtocol.encodeCleanBase64JPEG(validJPEG)
+        #expect(!encoded.contains("\n"))
+        #expect(!encoded.contains("\r"))
+        #expect(!encoded.hasPrefix("data:"))
+        #expect(Data(base64Encoded: encoded) == validJPEG)
+
+        // Rejects corrupted/non-JPEG payloads.
+        #expect(throws: NativeBridgeError.invalidJPEGData) {
+            try NativeBridgeProtocol.encodeCleanBase64JPEG(Data("not a jpeg".utf8))
+        }
     }
 }

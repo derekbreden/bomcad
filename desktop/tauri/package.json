@@ -1,0 +1,23 @@
+{
+  "name": "@bomcad/desktop-tauri",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "description": "Cross-platform Tauri v2 desktop shell (Windows, Linux, macOS) hosting the unified Bomcad v2 web application over a local loopback Rust server.",
+  "license": "MIT",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:web": "npm --prefix ../../web/app run build",
+    "tauri": "tauri",
+    "check:config": "node -e \"const fs=require('node:fs'); JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json','utf8')); JSON.parse(fs.readFileSync('src-tauri/capabilities/default.json','utf8')); console.log('Tauri v2 JSON config valid');\""
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.5.0",
+    "@tauri-apps/plugin-deep-link": "^2.2.0",
+    "@tauri-apps/plugin-dialog": "^2.2.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}

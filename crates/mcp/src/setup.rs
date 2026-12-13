@@ -113,15 +113,15 @@ pub fn setup_lines(port: u16, token: &str, command: &str) -> Vec<SetupLine> {
             let (plugin_text, plugin_note) = match app {
                 AgentApp::ClaudeCode => (
                     Some("claude plugin marketplace add derekbreden/bomcad\nclaude plugin install bomcad@bomcad-local"),
-                    Some("Adds the bomcad-3d skill, and bomcad's tools keep answering while this app is closed. Claude Code shows pictures and links in place of 3D tabs. Needs the bomcad command installed; start a new Claude Code session afterwards."),
+                    Some("Adds the bomcad-3d, bomcad-books, and bomcad-ops skills, and bomcad's tools keep answering while this app is closed. Claude Code shows pictures and links in place of 3D tabs. Needs the bomcad command installed; start a new Claude Code session afterwards."),
                 ),
                 AgentApp::Codex => (
                     Some("codex plugin marketplace add derekbreden/bomcad\ncodex plugin add bomcad@bomcad-local"),
-                    Some("Adds 3D file tabs (.mesh, .glb, .stl), the Bomcad 3D thread panel, and the bomcad-3d skill. Needs the bomcad command installed; start a new Codex session afterwards."),
+                    Some("Adds 3D file tabs (.mesh, .glb, .stl), the Bomcad 3D thread panel, and the bomcad-3d, bomcad-books, and bomcad-ops skills. Needs the bomcad command installed; start a new Codex session afterwards."),
                 ),
                 AgentApp::Antigravity => (
                     Some("agy plugin install ./plugin"),
-                    Some("Run from the bomcad checkout. Adds 3D file tabs (.mesh, .glb, .stl), the Bomcad 3D side panel, and the bomcad-3d skill. Needs the bomcad command installed."),
+                    Some("Run from the bomcad checkout. Adds 3D file tabs (.mesh, .glb, .stl), the Bomcad 3D side panel, and the bomcad-3d, bomcad-books, and bomcad-ops skills. Needs the bomcad command installed."),
                 ),
                 _ => (None, None),
             };

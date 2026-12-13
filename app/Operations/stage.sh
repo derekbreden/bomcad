@@ -1,15 +1,25 @@
 #!/bin/sh
-# Copy the signed content and its imports without bringing the browser shell or another rail.
+# Stage the unified web/app bundle (when built) plus the native macOS WebKit bridge
+# (mount.js) for Operations and Books, with a clean fallback when web/app/dist is not yet built.
 set -eu
 app="$1"
 out="$2"
-web="$app/../web"
-mkdir -p "$out/lib" "$out/views" "$out/viewer"
-cp "$app/Operations/index.html" "$app/Operations/mount.js" "$web/erp/styles.css" "$web/erp/revisions.css" "$out/"
-for file in api format ui; do
-    cp "$web/erp/lib/$file.js" "$out/lib/"
-done
-for file in revisions overview copilots mrp ledger finance compliance eto_ecm sap_atp field mes wms_pm; do
-    cp "$web/erp/views/$file.js" "$out/views/"
-done
-cp -R "$web/viewer/vendor" "$web/viewer/"*.js "$out/viewer/"
+web_app_dist="$app/../web/app/dist"
+
+rm -rf "$out"
+mkdir -p "$out"
+
+cp "$app/Operations/mount.js" "$out/mount.js"
+
+if [ -f "$web_app_dist/index.html" ]; then
+    cp -R "$web_app_dist/." "$out/"
+    if ! grep -q 'mount.js' "$out/index.html"; then
+        awk 'BEGIN{done=0} !done && /<head[^>]*>/{sub(/<head[^>]*>/, "&\n  <script src=\"/mount.js\"></script>"); done=1} {print}' \
+            "$out/index.html" > "$out/index.html.tmp"
+        mv "$out/index.html.tmp" "$out/index.html"
+    fi
+    printf "web-app\n" > "$out/.bundle-mode"
+else
+    cp "$app/Operations/index.html" "$out/index.html"
+    printf "fallback\n" > "$out/.bundle-mode"
+fi

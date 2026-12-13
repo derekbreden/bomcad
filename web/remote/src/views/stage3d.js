@@ -8,7 +8,7 @@ import {
   sniffSceneFilename,
   summarizePick,
 } from "../api.js";
-import { h, clear, icon, copyText } from "../dom.js";
+import { h, clear, icon } from "../dom.js";
 
 const CAMERA_PRESETS = [
   { id: "iso", label: "Iso", angles: "-45,35.264" },
@@ -212,20 +212,6 @@ export function createStage3D(ctx) {
     },
     icon("chevronDown", 14),
   );
-  const btnCopyPick = h(
-    "button",
-    {
-      class: "bc-btn bc-btn--primary bc-btn--sm",
-      type: "button",
-      onClick: async () => {
-        if (!currentPick?.text) return;
-        const ok = await copyText(currentPick.text);
-        ctx.toast(ok ? "Copied pick to clipboard" : "Could not copy pick", ok ? "good" : "warn");
-      },
-    },
-    icon("copy", 14),
-    "Copy Pick",
-  );
   const btnOpenMac = h(
     "button",
     {
@@ -269,7 +255,7 @@ export function createStage3D(ctx) {
         pickSummaryEl,
         btnTogglePickCode,
       ),
-      h("div", { class: "bc-pickbar-actions" }, btnCopyPick, btnOpenMac, btnClearPick),
+      h("div", { class: "bc-pickbar-actions" }, btnOpenMac, btnClearPick),
     ),
     pickCodeEl,
   );
