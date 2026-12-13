@@ -18,6 +18,7 @@ pub mod audit;
 pub mod b1;
 pub mod error;
 pub mod federate;
+pub mod hana;
 pub mod ltmc;
 pub mod s4;
 mod serde_helpers;

@@ -2485,7 +2485,12 @@ pub fn export_to_sap_s4_csv(
             projected_any = true;
             if matches!(
                 pos.key.bucket,
-                StockBucket::InTransit | StockBucket::ProjectQStock(_)
+                StockBucket::InTransit
+                    | StockBucket::ProjectQStock(_)
+                    | StockBucket::AtSubcontractor { .. }
+                    | StockBucket::SalesOrderEStock { .. }
+                    | StockBucket::VendorConsignmentKStock { .. }
+                    | StockBucket::CustomerReturns
             ) {
                 continue;
             }
@@ -2525,7 +2530,10 @@ pub fn export_to_sap_s4_csv(
                 StockBucket::Blocked => e.2 = e.2.saturating_add(conv_qty),
                 StockBucket::InTransit
                 | StockBucket::ProjectQStock(_)
-                | StockBucket::AtSubcontractor { .. } => {}
+                | StockBucket::AtSubcontractor { .. }
+                | StockBucket::SalesOrderEStock { .. }
+                | StockBucket::VendorConsignmentKStock { .. }
+                | StockBucket::CustomerReturns => {}
             }
         }
     }

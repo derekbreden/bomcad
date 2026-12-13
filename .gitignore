@@ -10,7 +10,8 @@ result.json
 .bomcad-cache/
 **/.bomcad/books-vaults/
 **/.bomcad/books-exports/
-**/.bomcad/revisions.sqlite*
+**/__pycache__/
+*.pyc
 app/build/
 app/DerivedData/
 app/*.xcodeproj/

@@ -5,6 +5,7 @@ pub mod auth_routes;
 pub mod cad_routes;
 pub mod docs_routes;
 pub mod finance_routes;
+pub mod hana_routes;
 pub mod health;
 pub mod integrations_routes;
 pub mod master_routes;
@@ -272,6 +273,7 @@ pub fn v2_nested_router(state: Arc<V2State>) -> Router {
         .merge(analyzers_routes::router())
         .merge(integrations_routes::router())
         .merge(migrations_routes::router())
+        .merge(hana_routes::router())
         // Wave 2 Authenticated Live CQRS SAP S/4HANA OData v4 Bridge
         .with_state(state.clone())
         .nest(

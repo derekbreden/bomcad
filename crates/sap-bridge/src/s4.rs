@@ -537,12 +537,15 @@ pub fn is_sap_issue_bwart(bwart: &str) -> bool {
             | "302"
             | "312"
             | "502"
+            | "541"
+            | "543"
             | "551"
             | "555"
             | "562"
             | "601"
             | "641"
             | "647"
+            | "651"
             | "702"
     )
 }
@@ -577,8 +580,8 @@ pub struct AcdocaRow {
     /// Posting Date.
     #[serde(rename = "BUDAT", with = "sap_date")]
     pub budat: NaiveDate,
-    /// Trading Partner / Partner Company Code.
-    #[serde(rename = "VBUND", default)]
+    /// Trading Partner / Partner Company Code (`VBUND` in R/3, `RASSC` in S/4HANA `ACDOCA`).
+    #[serde(rename = "VBUND", alias = "RASSC", default)]
     pub vbund: String,
     /// Work Breakdown Structure Element (`WBS`).
     #[serde(rename = "PS_POSID", default)]

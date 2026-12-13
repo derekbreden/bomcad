@@ -9,6 +9,7 @@ mod mcp;
 mod migrate;
 mod places;
 mod project;
+mod sandbox;
 mod say;
 mod tools;
 
@@ -174,6 +175,8 @@ enum Action {
     Erp(erp::ErpArgs),
     /// Import QuickBooks (.IIF/CSV/QBO JSON) or SAP LTMC extracts into a tenant vault with automatic tie-out.
     Migrate(migrate::MigrateArgs),
+    /// Import and inspect SAP HANA SQL full-copy production sandboxes.
+    Sandbox(sandbox::SandboxArgs),
     /// The resident daemon's state, if one is running.
     Status,
     /// Stop the resident daemon.
@@ -461,6 +464,15 @@ fn run() -> Result<i32> {
                 started,
             );
         }
+        Action::Sandbox(sandbox_args) => {
+            return sandbox::run_sandbox(
+                sandbox_args,
+                &cwd,
+                args.root.as_deref(),
+                args.json,
+                started,
+            );
+        }
         other => other,
     };
     let start = match &args.root {
@@ -500,7 +512,9 @@ fn run() -> Result<i32> {
         config: args.config,
     };
     let query = match command {
-        Action::Migrate(_) => unreachable!("handled before --root canonicalize"),
+        Action::Migrate(_) | Action::Sandbox(_) => {
+            unreachable!("handled before --root canonicalize")
+        }
         Action::Daemon => {
             daemon::serve(&socket, args.cache_mb, args.idle_minutes)?;
             return Ok(0);

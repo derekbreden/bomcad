@@ -463,13 +463,22 @@ pub async fn get_ledger_stock(
         {
             continue;
         }
-        let val = pos.total_value();
+        let val = if pos.key.bucket.is_vendor_consignment_k() {
+            Decimal::ZERO
+        } else {
+            pos.total_value()
+        };
         total_value += val;
         match &pos.key.bucket {
             StockBucket::Unrestricted => unrestricted_value += val,
             StockBucket::ProjectQStock(_) => project_q_value += val,
             StockBucket::AtSubcontractor { .. } => subcontractor_value += val,
-            _ => {}
+            StockBucket::Quarantine
+            | StockBucket::InTransit
+            | StockBucket::Blocked
+            | StockBucket::SalesOrderEStock { .. }
+            | StockBucket::VendorConsignmentKStock { .. }
+            | StockBucket::CustomerReturns => {}
         }
         positions.push(json!({
             "company": pos.key.company.as_str(),

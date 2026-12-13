@@ -9,6 +9,7 @@ pub mod engine;
 pub mod fast_engine;
 pub mod md07;
 pub mod model;
+pub mod sap_extensions;
 pub mod what_if;
 
 pub use aps::{

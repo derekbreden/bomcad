@@ -9,6 +9,7 @@ pub mod landed;
 pub mod landed_cost;
 pub mod match3;
 pub mod po;
+pub mod sap_extensions;
 pub mod sourcing;
 
 pub use homesodamachine::{reconcile_homesodamachine, HsmReconciliationReport};

@@ -200,6 +200,60 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
     expect(JSON.parse(calls[11].body!)).toEqual({ proposal_ids: ["PROP-1", "PROP-2"] });
   });
 
+  it("calls all 16 canonical /api/v2/tenants/{tenant}/hana/* sandbox endpoints", async () => {
+    const calls: Array<{ method: string; path: string; search: string; body?: string }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      calls.push({
+        method: init?.method ?? "GET",
+        path: url.pathname,
+        search: url.search,
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const t = "brenner-kessler-bkq";
+    await bomcadApi.hanaImport(t, { source_kind: "bkq_fixture", mandt: "100", mask_pii: true, commit: true });
+    await bomcadApi.getHanaCoverage(t);
+    await bomcadApi.getHanaLineage(t, "material", "BK-HSG-400");
+    await bomcadApi.searchHanaExtensions(t, "2B201");
+    await bomcadApi.getHanaSalesOrders(t);
+    await bomcadApi.simulateHanaCreditRelease(t, "0000501422", { release: true });
+    await bomcadApi.getHanaSpecialStock(t);
+    await bomcadApi.getHanaMrpPlan(t, { plant: "2010", as_of: "2026-06-15" });
+    await bomcadApi.getHanaProcureOrders(t);
+    await bomcadApi.getHanaFinanceLedgers(t, { company: "2000", ledger: "2L", as_of: "2026-06-15" });
+    await bomcadApi.getHanaFinanceGrIr(t, { company: "2000" });
+    await bomcadApi.getHanaFinanceControlling(t, { company: "2000" });
+    await bomcadApi.getHanaEngineeringPlm(t);
+    await bomcadApi.validateHanaPlantOrder(t, { material: "BK-SEAL-VITON-70", plant: "2010", order_type: "PO" });
+    await bomcadApi.getHanaCompareSource(t);
+    await bomcadApi.resetHanaSnapshot(t);
+
+    expect(calls.map((c) => `${c.method} ${c.path}${c.search}`)).toEqual([
+      `POST /api/v2/tenants/${t}/hana/import`,
+      `GET /api/v2/tenants/${t}/hana/coverage`,
+      `GET /api/v2/tenants/${t}/hana/lineage/material/BK-HSG-400`,
+      `GET /api/v2/tenants/${t}/hana/search-extensions?q=2B201`,
+      `GET /api/v2/tenants/${t}/hana/sales/orders`,
+      `POST /api/v2/tenants/${t}/hana/sales/orders/0000501422/simulate-release`,
+      `GET /api/v2/tenants/${t}/hana/mrp/special-stock`,
+      `GET /api/v2/tenants/${t}/hana/mrp/plan?plant=2010&as_of=2026-06-15`,
+      `GET /api/v2/tenants/${t}/hana/procure/orders`,
+      `GET /api/v2/tenants/${t}/hana/finance/ledgers?company=2000&ledger=2L&as_of=2026-06-15`,
+      `GET /api/v2/tenants/${t}/hana/finance/gr-ir?company=2000`,
+      `GET /api/v2/tenants/${t}/hana/finance/controlling?company=2000`,
+      `GET /api/v2/tenants/${t}/hana/engineering/plm`,
+      `POST /api/v2/tenants/${t}/hana/engineering/validate-order`,
+      `GET /api/v2/tenants/${t}/hana/compare-source`,
+      `POST /api/v2/tenants/${t}/hana/reset-snapshot`,
+    ]);
+  });
+
   it("encodes arbitrary binary PDF bytes cleanly via ArrayBuffer without UTF-8 corruption", () => {
     const raw = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a, 0xff, 0x00, 0xfe]);
     const b64 = arrayBufferToBase64(raw.buffer);

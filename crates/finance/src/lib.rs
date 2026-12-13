@@ -20,6 +20,7 @@ pub mod costing;
 pub mod fx;
 pub mod gl;
 pub mod payroll;
+pub mod sap_hana;
 pub mod statements;
 pub mod subledger;
 

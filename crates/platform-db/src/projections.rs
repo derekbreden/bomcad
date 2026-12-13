@@ -17,7 +17,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use bomcad_erp_core::{
-    CompanyCode, ErpResult, EventEnvelope, EventId, JournalEntry, PlantId, UpcasterRegistry,
+    CompanyCode, Currency, ErpResult, EventEnvelope, EventId, JournalEntry, PlantId,
+    UpcasterRegistry,
 };
 
 // ============================================================================
@@ -208,9 +209,13 @@ pub fn stock_position_key_hash(
     sha256_hex(composite.as_bytes())
 }
 
-pub(crate) fn decimal_to_cents(amount: Decimal) -> i64 {
+pub(crate) fn decimal_to_minor_units(amount: Decimal, currency: &str) -> i64 {
+    let dp = Currency::new(currency)
+        .map(|c| c.minor_units())
+        .unwrap_or(2);
+    let factor = 10_i64.checked_pow(dp).unwrap_or(100);
     amount
-        .checked_mul(Decimal::from(100))
+        .checked_mul(Decimal::from(factor))
         .map(|d| d.round_dp(0))
         .and_then(|d| d.to_i64())
         .unwrap_or(0)
@@ -525,15 +530,18 @@ pub(crate) fn extract_gl_projection(ev: &EventEnvelope, seq: u64) -> Option<GlPr
         let balance_deltas = je
             .lines
             .iter()
-            .map(|line| GlBalanceDelta {
-                company: ev.company.as_str().to_string(),
-                account_code: line.account.as_str().to_string(),
-                period: period.clone(),
-                currency: line.currency.as_str().to_string(),
-                debit_cents: decimal_to_cents(line.debit),
-                credit_cents: decimal_to_cents(line.credit),
-                functional_debit: line.functional_debit,
-                functional_credit: line.functional_credit,
+            .map(|line| {
+                let currency = line.currency.as_str();
+                GlBalanceDelta {
+                    company: ev.company.as_str().to_string(),
+                    account_code: line.account.as_str().to_string(),
+                    period: period.clone(),
+                    currency: currency.to_string(),
+                    debit_cents: decimal_to_minor_units(line.debit, currency),
+                    credit_cents: decimal_to_minor_units(line.credit, currency),
+                    functional_debit: line.functional_debit,
+                    functional_credit: line.functional_credit,
+                }
             })
             .collect();
 
@@ -583,13 +591,15 @@ pub(crate) fn extract_gl_projection(ev: &EventEnvelope, seq: u64) -> Option<GlPr
             let credit = get_decimal(line, &["credit"]).unwrap_or(Decimal::ZERO);
             let fn_debit = get_decimal(line, &["functional_debit"]).unwrap_or(debit);
             let fn_credit = get_decimal(line, &["functional_credit"]).unwrap_or(credit);
+            let debit_cents = decimal_to_minor_units(debit, &currency);
+            let credit_cents = decimal_to_minor_units(credit, &currency);
             balance_deltas.push(GlBalanceDelta {
                 company: ev.company.as_str().to_string(),
                 account_code: account.to_string(),
                 period: period.clone(),
                 currency,
-                debit_cents: decimal_to_cents(debit),
-                credit_cents: decimal_to_cents(credit),
+                debit_cents,
+                credit_cents,
                 functional_debit: fn_debit,
                 functional_credit: fn_credit,
             });
@@ -2884,4 +2894,29 @@ pub(crate) fn read_proposals(
         out.push(r?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal_to_minor_units_respects_iso_currency_precision() {
+        assert_eq!(
+            decimal_to_minor_units(Decimal::new(12_345, 2), "USD"),
+            12_345
+        );
+        // Zero-decimal JPY must NEVER multiply by 100.
+        assert_eq!(decimal_to_minor_units(Decimal::from(617_000), "JPY"), 617_000);
+        // Three-decimal KWD / BHD scales by 1000.
+        assert_eq!(
+            decimal_to_minor_units(Decimal::new(12_345, 3), "KWD"),
+            12_345
+        );
+        // Unknown currency falls back to 2 dp.
+        assert_eq!(
+            decimal_to_minor_units(Decimal::new(500, 2), "???"),
+            500
+        );
+    }
 }

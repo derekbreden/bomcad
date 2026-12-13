@@ -155,6 +155,9 @@ pub enum StockBucketKind {
     Blocked,
     InTransit,
     AtSubcontractor,
+    SalesOrderEStock,
+    VendorConsignmentKStock,
+    CustomerReturns,
 }
 
 impl StockBucketKind {
@@ -166,6 +169,9 @@ impl StockBucketKind {
             Self::Blocked => "blocked",
             Self::InTransit => "in_transit",
             Self::AtSubcontractor => "at_subcontractor",
+            Self::SalesOrderEStock => "sales_order_e_stock",
+            Self::VendorConsignmentKStock => "vendor_consignment_k_stock",
+            Self::CustomerReturns => "customer_returns",
         }
     }
 
@@ -793,7 +799,19 @@ mod tests {
         assert!(StockBucketKind::Unrestricted.is_available_for_mrp());
         assert!(!StockBucketKind::AtSubcontractor.is_available_for_mrp());
         assert!(!StockBucketKind::Quarantine.is_available_for_mrp());
+        assert!(!StockBucketKind::SalesOrderEStock.is_available_for_mrp());
+        assert!(!StockBucketKind::VendorConsignmentKStock.is_available_for_mrp());
+        assert!(!StockBucketKind::CustomerReturns.is_available_for_mrp());
         assert_eq!(StockBucketKind::AtSubcontractor.as_str(), "at_subcontractor");
+        assert_eq!(
+            StockBucketKind::SalesOrderEStock.as_str(),
+            "sales_order_e_stock"
+        );
+        assert_eq!(
+            StockBucketKind::VendorConsignmentKStock.as_str(),
+            "vendor_consignment_k_stock"
+        );
+        assert_eq!(StockBucketKind::CustomerReturns.as_str(), "customer_returns");
 
         // Verify JournalPoster is object-safe and posts cleanly using canonical account constants.
         let poster: &dyn JournalPoster = &MockPoster;

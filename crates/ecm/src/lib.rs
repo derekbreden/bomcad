@@ -16,6 +16,7 @@
 pub mod blast_radius;
 pub mod eco;
 pub mod revisions;
+pub mod sap_plm;
 
 pub use blast_radius::{
     AffectedPoLine, AffectedStockItem, AffectedWorkOrder, BlastRadiusInput, BlastRadiusOptions,

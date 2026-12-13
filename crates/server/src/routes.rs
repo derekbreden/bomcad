@@ -1202,7 +1202,10 @@ async fn api_ledger_stock(
                 StockBucket::Quarantine => quarantine_qty += pos.on_hand,
                 StockBucket::InTransit => in_transit_qty += pos.on_hand,
                 StockBucket::Blocked => blocked_qty += pos.on_hand,
-                StockBucket::AtSubcontractor { .. } => {}
+                StockBucket::AtSubcontractor { .. }
+                | StockBucket::SalesOrderEStock { .. }
+                | StockBucket::VendorConsignmentKStock { .. }
+                | StockBucket::CustomerReturns => {}
             }
         }
 
@@ -1239,6 +1242,9 @@ async fn api_ledger_stock(
                     in_transit: Decimal::ZERO,
                     blocked: Decimal::ZERO,
                     at_subcontractor: Decimal::ZERO,
+                    sales_order_e_stock: Decimal::ZERO,
+                    vendor_consignment_k_stock: Decimal::ZERO,
+                    customer_returns: Decimal::ZERO,
                     total_on_hand: Decimal::ZERO,
                     fifo_layer_value: Decimal::ZERO,
                     total_value: Decimal::ZERO,
@@ -1247,7 +1253,11 @@ async fn api_ledger_stock(
                     if summary.base_unit.is_none() {
                         summary.base_unit = Some(pos.base_unit);
                     }
-                    let val = pos.total_value();
+                    let val = if pos.key.bucket.is_vendor_consignment_k() {
+                        Decimal::ZERO
+                    } else {
+                        pos.total_value()
+                    };
                     summary.reserved += pos.reserved;
                     summary.available += pos.available();
                     summary.total_on_hand += pos.on_hand;
@@ -1270,6 +1280,13 @@ async fn api_ledger_stock(
                         StockBucket::InTransit => summary.in_transit += pos.on_hand,
                         StockBucket::Blocked => summary.blocked += pos.on_hand,
                         StockBucket::AtSubcontractor { .. } => summary.at_subcontractor += pos.on_hand,
+                        StockBucket::SalesOrderEStock { .. } => {
+                            summary.sales_order_e_stock += pos.on_hand;
+                        }
+                        StockBucket::VendorConsignmentKStock { .. } => {
+                            summary.vendor_consignment_k_stock += pos.on_hand;
+                        }
+                        StockBucket::CustomerReturns => summary.customer_returns += pos.on_hand,
                     }
                 }
                 summaries.push(summary);
@@ -1290,6 +1307,9 @@ async fn api_ledger_stock(
             let mut scoped_stock_value = Decimal::ZERO;
             let mut scoped_fifo_value = Decimal::ZERO;
             for pos in &positions {
+                if pos.key.bucket.is_vendor_consignment_k() {
+                    continue;
+                }
                 let val = pos.total_value();
                 scoped_stock_value += val;
                 if matches!(pos.valuation_method, ValuationMethod::Fifo) {

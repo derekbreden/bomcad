@@ -471,4 +471,42 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.getByRole("heading", { name: /^Pending Review$/i })).toBeInTheDocument();
     expect(screen.getByTestId("inspector-record-id")).toHaveTextContent("PROP-TAURI-77");
   });
+
+  it("switches to BKQ HANA Sandbox, renders SAP Source Lineage & ZZ_* in Inspector, and surfaces honest 422 MARC.MMSTA=04 toast", async () => {
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
+    renderApp();
+
+    // Switch Scope selector to Brenner-Kessler Industrial (BKQ HANA Sandbox)
+    const scopeSelect = screen.getByLabelText(/Company scope selector/i);
+    fireEvent.change(scopeSelect, { target: { value: "brenner-kessler-bkq" } });
+    expect(screen.getByTestId("sidebar-hana-mandt")).toHaveTextContent("BKQ · MANDT 100");
+    expect(screen.getByTestId("sidebar-pii-masked")).toHaveTextContent("PII MASKED");
+
+    // Claudia dual-ledger 0L vs 2L
+    expect(screen.getByTestId("hana-dual-ledger-tb")).toHaveTextContent("€48,000.00");
+    fireEvent.click(screen.getByTestId("ledger-2l-btn"));
+    expect(screen.getByTestId("hana-tb-row-6450")).toHaveTextContent("€48,000.00");
+    expect(screen.getByTestId("hana-tb-row-1550")).toHaveTextContent("€0.00");
+
+    // Click account 6450 -> verify SAP Source Lineage & Custom ZZ_* Extensions in Inspector
+    fireEvent.click(screen.getByTestId("hana-tb-row-6450"));
+    const sapLineage = screen.getByTestId("inspector-sap-lineage");
+    expect(sapLineage).toHaveTextContent("SAP Source Lineage & Custom ZZ_* Extensions");
+    expect(sapLineage).toHaveTextContent("ACDOCA / FINSC_LEDGER / SKA1");
+    expect(sapLineage).toHaveTextContent("MANDT 100");
+    expect(screen.getByTestId("inspector-zz-extensions")).toHaveTextContent("ACTUATORS");
+
+    // Switch to Engineering -> Parts & 3D -> test fail-closed Plant 2010 MARC.MMSTA=04 block
+    fireEvent.click(screen.getByRole("tab", { name: /Engineering/i }));
+    fireEvent.click(screen.getByTestId("validate-plant-2010-order-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("mmsta-fail-closed-banner")).toHaveTextContent("MARC.MMSTA = 04");
+      expect(screen.getByTestId("toast-error")).toHaveTextContent("422 MARC.MMSTA=04");
+    });
+
+    // Zero AI crutches anywhere in DOM
+    expect(document.body.textContent).not.toMatch(/Ask your agent/i);
+    expect(document.body.textContent).not.toMatch(/Copy Pick/i);
+    expect(document.body.textContent).not.toMatch(/Revision requests/i);
+  });
 });

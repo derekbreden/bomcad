@@ -11,7 +11,7 @@ use bomcad_erp_core::{
 };
 
 use crate::fx::period_average_fx_rate;
-use crate::gl::{resolve_functional_currency, FinanceEngine};
+use crate::gl::{resolve_functional_currency, sap_alpha_strip, ChartOfAccounts, FinanceEngine};
 use crate::statements::{
     build_income_statement_from_accounts, is_inventory_account, BalanceSheet, IncomeStatement,
 };
@@ -243,6 +243,66 @@ pub fn combine_balance_sheets(
     })
 }
 
+/// Eliminated unrealized intercompany profit remaining in ending group inventory
+/// (IFRS 10 / ASC 810: reduces consolidated Inventory via `1395` and reduces consolidated Net Income
+/// cleanly with `balance_difference == 0.00`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrealizedIcProfitElimination {
+    pub seller: CompanyCode,
+    pub buyer: CompanyCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<PartId>,
+    /// Unsold quantity remaining in buyer ending inventory (when known).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub unsold_qty: Option<Decimal>,
+    /// Seller intercompany unit margin in seller functional currency (when known).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub unit_ic_margin_local: Option<Decimal>,
+    /// Seller functional currency for `unrealized_profit_local`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_currency: Option<Currency>,
+    /// Unrealized intercompany profit in seller functional currency (when known).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub unrealized_profit_local: Option<Decimal>,
+    /// FX rate used to translate seller currency into group reporting currency.
+    #[serde(with = "rust_decimal::serde::str")]
+    pub fx_rate: Decimal,
+    /// Eliminated unrealized profit in group reporting currency (e.g., `$11,718.00`).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub eliminated_amount: Decimal,
+    pub reporting_currency: Currency,
+}
+
+/// Explicit unsold intercompany ending-inventory position (e.g., from SAP `MARD`/`MBEW` +
+/// intercompany billing) used to eliminate unrealized intercompany profit in consolidation:
+/// `unsold_qty × (transfer_unit_price - seller_unit_cost) × fx_rate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrealizedIcInventoryPosition {
+    pub seller: CompanyCode,
+    pub buyer: CompanyCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<PartId>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub unsold_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub transfer_unit_price: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub seller_unit_cost: Decimal,
+    pub seller_currency: Currency,
+}
+
 /// Full multi-entity group consolidation package.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsolidationReport {
@@ -251,9 +311,238 @@ pub struct ConsolidationReport {
     pub to: NaiveDate,
     pub entities: Vec<EntityTranslationSummary>,
     pub eliminations: Vec<IntercompanyElimination>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unrealized_ic_profit_eliminations: Vec<UnrealizedIcProfitElimination>,
     pub unmatched_intercompany: Vec<UnmatchedIntercompany>,
     pub income_statement: ConsolidatedIncomeStatement,
     pub balance_sheet: ConsolidatedBalanceSheet,
+}
+
+impl ConsolidationReport {
+    /// Total unrealized intercompany profit eliminated from ending inventory in group currency.
+    pub fn total_unrealized_ic_profit_eliminated(&self) -> Decimal {
+        self.unrealized_ic_profit_eliminations
+            .iter()
+            .map(|e| e.eliminated_amount)
+            .sum()
+    }
+
+    /// Applies explicit [`UnrealizedIcInventoryPosition`] eliminations (`Dr 5000 COGS` /
+    /// `Cr 1395 Intercompany Inventory Profit Elimination`) for any `(seller, buyer, part_id)` not
+    /// already deferred by FIFO STO tracking, keeping `balance_difference == 0.00`.
+    pub fn apply_unrealized_ic_profit_eliminations(
+        &mut self,
+        positions: &[UnrealizedIcInventoryPosition],
+        fx_table: &FxTable,
+        as_of: NaiveDate,
+        coa: &ChartOfAccounts,
+    ) -> ErpResult<Vec<UnrealizedIcProfitElimination>> {
+        let mut applied = Vec::new();
+        let mut added_pnl_delta = Decimal::ZERO;
+        let mut cons_pnl = self.income_statement.statement.account_balances.clone();
+
+        for pos in positions {
+            if pos.unsold_qty <= Decimal::ZERO {
+                continue;
+            }
+            let unit_margin = pos.transfer_unit_price - pos.seller_unit_cost;
+            let profit_local = (pos.unsold_qty * unit_margin).round_dp_with_strategy(
+                pos.seller_currency.minor_units(),
+                RoundingStrategy::MidpointNearestEven,
+            );
+            if profit_local.is_zero() {
+                continue;
+            }
+            let fx_rate = fx_table.rate(pos.seller_currency, self.reporting_currency, as_of)?;
+            let elim_rep = translate_amount(profit_local, fx_rate, self.reporting_currency);
+            if elim_rep.is_zero() {
+                continue;
+            }
+
+            // If FIFO STO tracking already eliminated unrealized profit for this exact
+            // (seller, buyer, part_id), enrich its unit/qty metadata without double-eliminating.
+            if let Some(existing) = self
+                .unrealized_ic_profit_eliminations
+                .iter_mut()
+                .find(|e| {
+                    e.seller == pos.seller
+                        && e.buyer == pos.buyer
+                        && e.part_id == pos.part_id
+                })
+            {
+                existing.unsold_qty = Some(pos.unsold_qty);
+                existing.unit_ic_margin_local = Some(unit_margin);
+                existing.local_currency = Some(pos.seller_currency);
+                existing.unrealized_profit_local = Some(profit_local);
+                existing.fx_rate = fx_rate;
+                applied.push(existing.clone());
+                continue;
+            }
+
+            *self
+                .balance_sheet
+                .assets
+                .entry(AccountCode::from(
+                    accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM,
+                ))
+                .or_insert(Decimal::ZERO) -= elim_rep;
+            *cons_pnl
+                .entry(AccountCode::from(accounts::COGS))
+                .or_insert(Decimal::ZERO) += elim_rep;
+            added_pnl_delta += elim_rep;
+
+            let record = UnrealizedIcProfitElimination {
+                seller: pos.seller.clone(),
+                buyer: pos.buyer.clone(),
+                part_id: pos.part_id.clone(),
+                unsold_qty: Some(pos.unsold_qty),
+                unit_ic_margin_local: Some(unit_margin),
+                local_currency: Some(pos.seller_currency),
+                unrealized_profit_local: Some(profit_local),
+                fx_rate,
+                eliminated_amount: elim_rep,
+                reporting_currency: self.reporting_currency,
+            };
+            self.unrealized_ic_profit_eliminations.push(record.clone());
+            applied.push(record);
+        }
+
+        if !added_pnl_delta.is_zero() {
+            self.balance_sheet.assets.retain(|_, v| !v.is_zero());
+            cons_pnl.retain(|_, v| !v.is_zero());
+            let rebuilt_is = build_income_statement_from_accounts(
+                CompanyCode::new("CONSOLIDATED"),
+                self.from,
+                self.to,
+                self.reporting_currency,
+                coa,
+                cons_pnl,
+            );
+            let total_assets: Decimal = self.balance_sheet.assets.values().copied().sum();
+            let total_liabilities: Decimal =
+                self.balance_sheet.liabilities.values().copied().sum();
+            let posted_equity: Decimal =
+                self.balance_sheet.equity_accounts.values().copied().sum();
+            let current_period_net_income = rebuilt_is.net_income;
+            let total_equity =
+                posted_equity + self.balance_sheet.prior_unclosed_net_income + current_period_net_income;
+            let balance_difference = total_assets - (total_liabilities + total_equity);
+            if !balance_difference.is_zero() {
+                return Err(ErpError::Validation(format!(
+                    "consolidated balance sheet out of balance after unrealized IC profit elimination by {balance_difference} {}",
+                    self.reporting_currency
+                )));
+            }
+            self.income_statement.statement = rebuilt_is;
+            self.balance_sheet.total_assets = total_assets;
+            self.balance_sheet.total_liabilities = total_liabilities;
+            self.balance_sheet.current_period_net_income = current_period_net_income;
+            self.balance_sheet.total_equity = total_equity;
+            self.balance_sheet.balance_difference = balance_difference;
+            self.balance_sheet.is_balanced = true;
+        }
+
+        Ok(applied)
+    }
+}
+
+/// Resolves SAP `RASSC` trading partner & zero-padded canonical IC/inventory/COGS/CTA codes on
+/// in-memory journal entries prior to consolidation so both 4-digit industrial and 10-digit SAP
+/// `ACDOCA` journals flow through identical elimination & FIFO rules.
+fn normalize_sap_entry_for_consolidation(
+    entry: &mut bomcad_erp_core::JournalEntry,
+    group_set: &BTreeSet<CompanyCode>,
+) {
+    let resolve_partner = |raw: &str| -> CompanyCode {
+        let trimmed = raw.trim();
+        let exact = CompanyCode::new(trimmed);
+        if group_set.contains(&exact) {
+            return exact;
+        }
+        let stripped = sap_alpha_strip(trimmed);
+        for member in group_set {
+            if sap_alpha_strip(member.as_str()) == stripped {
+                return member.clone();
+            }
+        }
+        exact
+    };
+
+    for line in &mut entry.lines {
+        if line.partner_company.is_none()
+            && let Some(rassc) = line.dimensions.as_ref().and_then(|d| {
+                d.custom
+                    .get("RASSC")
+                    .or_else(|| d.custom.get("rassc"))
+                    .or_else(|| d.custom.get("VBUND"))
+                    .or_else(|| d.custom.get("vbund"))
+            })
+            && !rassc.trim().is_empty()
+        {
+            line.partner_company = Some(resolve_partner(rassc));
+        } else if let Some(existing) = &line.partner_company {
+            let resolved = resolve_partner(existing.as_str());
+            if &resolved != existing {
+                line.partner_company = Some(resolved);
+            }
+        }
+
+        let stripped = sap_alpha_strip(line.account.as_str());
+        if stripped != line.account.as_str()
+            && matches!(
+                stripped,
+                accounts::INTERCOMPANY_RECEIVABLE
+                    | accounts::INTERCOMPANY_PAYABLE
+                    | accounts::INTERCOMPANY_REVENUE
+                    | accounts::INTERCOMPANY_COGS
+                    | accounts::INTERCOMPANY_SELLER_COGS
+                    | accounts::COGS
+                    | accounts::PURCHASE_PRICE_VARIANCE
+                    | accounts::MFG_USAGE_VARIANCE
+                    | accounts::SCRAP_CYCLE_VARIANCE
+                    | accounts::INVENTORY_RAW
+                    | accounts::INVENTORY_WIP
+                    | accounts::INVENTORY_FG
+                    | accounts::INVENTORY_Q_STOCK
+                    | accounts::INVENTORY_QUARANTINE
+                    | accounts::INTERCOMPANY_IN_TRANSIT
+                    | accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM
+                    | accounts::CTA_FX_TRANSLATION
+            )
+        {
+            line.account = AccountCode::from(stripped);
+        }
+    }
+}
+
+fn line_ksl_or_translate_credit_minus_debit(
+    line: &bomcad_erp_core::JournalLine,
+    hist_rate: Decimal,
+    reporting_currency: Currency,
+) -> Decimal {
+    if line.group_currency() == Some(reporting_currency)
+        && (line.group_debit().is_some() || line.group_credit().is_some())
+    {
+        return line.group_credit().unwrap_or(Decimal::ZERO)
+            - line.group_debit().unwrap_or(Decimal::ZERO);
+    }
+    let amt = line.functional_credit - line.functional_debit;
+    translate_amount(amt, hist_rate, reporting_currency)
+}
+
+fn line_ksl_or_translate_debit_minus_credit(
+    line: &bomcad_erp_core::JournalLine,
+    hist_rate: Decimal,
+    reporting_currency: Currency,
+) -> Decimal {
+    if line.group_currency() == Some(reporting_currency)
+        && (line.group_debit().is_some() || line.group_credit().is_some())
+    {
+        return line.group_debit().unwrap_or(Decimal::ZERO)
+            - line.group_credit().unwrap_or(Decimal::ZERO);
+    }
+    let amt = line.functional_debit - line.functional_credit;
+    translate_amount(amt, hist_rate, reporting_currency)
 }
 
 fn translate_amount(amount: Decimal, rate: Decimal, reporting_currency: Currency) -> Decimal {
@@ -2169,13 +2458,14 @@ fn pair_separate_sto_revenue_and_cogs(
 }
 
 impl FinanceEngine {
-    /// Consolidates multiple legal entities into `reporting_currency` for `[from, to]`:
+    /// Consolidates multiple legal entities into `reporting_currency` for `[from, to]` on leading
+    /// ledger `"0L"`:
     ///
     /// - Translates each entity's P&L at period average FX rate (with intra-group P&L pairs
-    ///   translated at transaction-date spot FX so matched same-day IC invoices eliminate cleanly
-    ///   with zero phantom Intercompany COGS) and Balance Sheet assets & liabilities at closing
-    ///   FX rate (with historical rate for posted equity), computing exact CTA (`3200`) so every
-    ///   entity and the consolidated Balance Sheet balance to `0.00`.
+    ///   translated at exact `KSL` or transaction-date spot FX so matched same-day IC invoices
+    ///   eliminate cleanly with zero phantom Intercompany COGS) and Balance Sheet assets &
+    ///   liabilities at closing FX rate (with historical rate for posted equity), computing exact
+    ///   CTA (`3200`) so every entity and the consolidated Balance Sheet balance to `0.00`.
     /// - Automatically eliminates matched intercompany AR/AP (`1250`/`2300`), Intercompany
     ///   Revenue/COGS (`4050`/`5050`), and multi-hop / cross-period STO inventory markup (`1395`).
     /// - Flags every unmatched intercompany residual with exact entity pairs.
@@ -2187,6 +2477,60 @@ impl FinanceEngine {
         fx_table: &FxTable,
         from: NaiveDate,
         to: NaiveDate,
+    ) -> ErpResult<ConsolidationReport> {
+        self.consolidate_group_for_ledger(
+            store,
+            companies,
+            reporting_currency,
+            fx_table,
+            from,
+            to,
+            "0L",
+        )
+    }
+
+    /// Consolidates multiple legal entities strictly for `ledger` (`RLDNR`, e.g., `"0L"` IFRS or
+    /// `"2L"` US GAAP) and additionally eliminates any explicit unsold intercompany ending
+    /// inventory positions via [`ConsolidationReport::apply_unrealized_ic_profit_eliminations`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn consolidate_group_for_ledger_with_ic_inventory(
+        &self,
+        store: &dyn EventStore,
+        companies: &[CompanyCode],
+        reporting_currency: Currency,
+        fx_table: &FxTable,
+        from: NaiveDate,
+        to: NaiveDate,
+        ledger: &str,
+        positions: &[UnrealizedIcInventoryPosition],
+    ) -> ErpResult<ConsolidationReport> {
+        let mut report = self.consolidate_group_for_ledger(
+            store,
+            companies,
+            reporting_currency,
+            fx_table,
+            from,
+            to,
+            ledger,
+        )?;
+        if !positions.is_empty() {
+            report.apply_unrealized_ic_profit_eliminations(positions, fx_table, to, &self.coa)?;
+        }
+        Ok(report)
+    }
+
+    /// Consolidates multiple legal entities into `reporting_currency` for `[from, to]` strictly
+    /// within SAP ledger `ledger` (`RLDNR`, e.g., `"0L"` IFRS or `"2L"` US GAAP).
+    #[allow(clippy::too_many_arguments)]
+    pub fn consolidate_group_for_ledger(
+        &self,
+        store: &dyn EventStore,
+        companies: &[CompanyCode],
+        reporting_currency: Currency,
+        fx_table: &FxTable,
+        from: NaiveDate,
+        to: NaiveDate,
+        ledger: &str,
     ) -> ErpResult<ConsolidationReport> {
         if companies.is_empty() {
             return Err(ErpError::Validation(
@@ -2314,6 +2658,8 @@ impl FinanceEngine {
             Decimal,
         > = BTreeMap::new();
         let mut opening_rate_by_company: BTreeMap<CompanyCode, Decimal> = BTreeMap::new();
+        let mut closing_rate_by_company: BTreeMap<CompanyCode, Decimal> = BTreeMap::new();
+        let mut func_ccy_by_company: BTreeMap<CompanyCode, Currency> = BTreeMap::new();
         let mut rev_standalone_parts_by_pair: BTreeMap<(CompanyCode, CompanyCode), BTreeSet<PartId>> =
             BTreeMap::new();
         let mut prior_rev_standalone_parts_by_pair: BTreeMap<
@@ -2326,12 +2672,20 @@ impl FinanceEngine {
         let mut fifo_tracker = FifoFlowTracker::default();
 
         for company in companies {
-            let entries = self.load_journal_entries(store, company)?;
-            let entries_to: Vec<_> = entries
+            let entries = self.load_journal_entries_for_ledger(store, company, ledger)?;
+            let mut entries_to: Vec<_> = entries
                 .into_iter()
                 .filter(|e| e.posting_date <= to)
                 .collect();
-            let func_ccy = resolve_functional_currency(company, &entries_to)?;
+            for e in &mut entries_to {
+                normalize_sap_entry_for_consolidation(e, &group_set);
+            }
+            let func_ccy = if entries_to.is_empty() {
+                let all = self.load_journal_entries(store, company)?;
+                resolve_functional_currency(company, &all)?
+            } else {
+                resolve_functional_currency(company, &entries_to)?
+            };
 
             let closing_rate = fx_table.rate(func_ccy, reporting_currency, to)?;
             let average_rate = period_average_fx_rate(fx_table, func_ccy, reporting_currency, from, to)?;
@@ -2340,9 +2694,11 @@ impl FinanceEngine {
                 .and_then(|d| fx_table.rate(func_ccy, reporting_currency, d).ok())
                 .unwrap_or(average_rate);
             opening_rate_by_company.insert(company.clone(), opening_rate);
+            closing_rate_by_company.insert(company.clone(), closing_rate);
+            func_ccy_by_company.insert(company.clone(), func_ccy);
 
-            let local_is = self.income_statement(store, company, from, to)?;
-            let local_bs = self.balance_sheet(store, company, to)?;
+            let local_is = self.income_statement_for_ledger(store, company, from, to, ledger)?;
+            let local_bs = self.balance_sheet_for_ledger(store, company, to, ledger)?;
 
             // Gather local partner-sliced BS IC balances and tx-spot translated P&L IC balances.
             let mut local_ic_ar: BTreeMap<Option<CompanyCode>, Decimal> = BTreeMap::new();
@@ -2523,7 +2879,11 @@ impl FinanceEngine {
                     } else if code == accounts::INTERCOMPANY_REVENUE {
                         let amt = line.functional_credit - line.functional_debit;
                         if in_period {
-                            let rep_amt = translate_amount(amt, hist_rate, reporting_currency);
+                            let rep_amt = line_ksl_or_translate_credit_minus_debit(
+                                line,
+                                hist_rate,
+                                reporting_currency,
+                            );
                             if sto_partners_in_entry.contains(&line.partner_company) {
                                 let eff_part = match entry_sto_part_mode.get(&line.partner_company) {
                                     Some((true, fallback)) => {
@@ -2619,7 +2979,11 @@ impl FinanceEngine {
                     } else if code == accounts::INTERCOMPANY_COGS {
                         let amt = line.functional_debit - line.functional_credit;
                         if in_period {
-                            let rep_amt = translate_amount(amt, hist_rate, reporting_currency);
+                            let rep_amt = line_ksl_or_translate_debit_minus_credit(
+                                line,
+                                hist_rate,
+                                reporting_currency,
+                            );
                             if is_cross_period_rev_entry
                                 && let Some(seller) = &line.partner_company
                                 && group_set.contains(seller)
@@ -2650,7 +3014,11 @@ impl FinanceEngine {
                         let amt = line.functional_debit - line.functional_credit;
                         let is_same_je_sto = rev_partners_in_entry.contains(&line.partner_company);
                         if in_period {
-                            let rep_amt = translate_amount(amt, hist_rate, reporting_currency);
+                            let rep_amt = line_ksl_or_translate_debit_minus_credit(
+                                line,
+                                hist_rate,
+                                reporting_currency,
+                            );
                             if is_same_je_sto {
                                 let eff_part = match entry_sto_part_mode.get(&line.partner_company) {
                                     Some((true, fallback)) => {
@@ -2750,7 +3118,11 @@ impl FinanceEngine {
                         let amt = line.functional_debit - line.functional_credit;
                         if in_period {
                             local_ic_ppv_in_period += amt;
-                            let rep_amt = translate_amount(amt, hist_rate, reporting_currency);
+                            let rep_amt = line_ksl_or_translate_debit_minus_credit(
+                                line,
+                                hist_rate,
+                                reporting_currency,
+                            );
                             if is_cross_period_rev_entry {
                                 *entity_rev_ic_sto_ppv_rep
                                     .entry((seller.clone(), line.part_id.clone()))
@@ -2924,7 +3296,7 @@ impl FinanceEngine {
             // 1. Translate Assets at closing rate (handling 1250 per partner slice even if net is 0).
             let mut entity_assets_rep = Decimal::ZERO;
             for (acct, bal) in &local_bs.assets {
-                if acct.as_str() == accounts::INTERCOMPANY_RECEIVABLE {
+                if sap_alpha_strip(acct.as_str()) == accounts::INTERCOMPANY_RECEIVABLE {
                     continue;
                 }
                 let rep_bal = translate_amount(*bal, closing_rate, reporting_currency);
@@ -2955,7 +3327,7 @@ impl FinanceEngine {
             // 2. Translate Liabilities at closing rate (handling 2300 per partner slice even if net is 0).
             let mut entity_liab_rep = Decimal::ZERO;
             for (acct, bal) in &local_bs.liabilities {
-                if acct.as_str() == accounts::INTERCOMPANY_PAYABLE {
+                if sap_alpha_strip(acct.as_str()) == accounts::INTERCOMPANY_PAYABLE {
                     continue;
                 }
                 let rep_bal = translate_amount(*bal, closing_rate, reporting_currency);
@@ -2986,15 +3358,16 @@ impl FinanceEngine {
             }
 
             // 3. Translate external P&L for [from, to] at period average rate, and intra-group
-            //    4050/5050/5055 at transaction-date spot rate (with any average-vs-spot difference
-            //    absorbed cleanly into entity CTA 3200).
+            //    4050/5050/5055 at exact KSL or transaction-date spot rate (with any average-vs-spot
+            //    difference absorbed cleanly into entity CTA 3200).
             let mut entity_rev_rep = Decimal::ZERO;
             let mut entity_exp_rep = Decimal::ZERO;
             for (acct, bal) in &local_is.account_balances {
-                if acct.as_str() == accounts::INTERCOMPANY_REVENUE
-                    || acct.as_str() == accounts::INTERCOMPANY_COGS
-                    || acct.as_str() == accounts::INTERCOMPANY_SELLER_COGS
-                    || acct.as_str() == accounts::PURCHASE_PRICE_VARIANCE
+                let stripped = sap_alpha_strip(acct.as_str());
+                if stripped == accounts::INTERCOMPANY_REVENUE
+                    || stripped == accounts::INTERCOMPANY_COGS
+                    || stripped == accounts::INTERCOMPANY_SELLER_COGS
+                    || stripped == accounts::PURCHASE_PRICE_VARIANCE
                 {
                     continue;
                 }
@@ -3009,11 +3382,12 @@ impl FinanceEngine {
                 }
             }
             {
-                let local_total_ppv = local_is
+                let local_total_ppv: Decimal = local_is
                     .account_balances
-                    .get(&AccountCode::from(accounts::PURCHASE_PRICE_VARIANCE))
-                    .copied()
-                    .unwrap_or(Decimal::ZERO);
+                    .iter()
+                    .filter(|(k, _)| sap_alpha_strip(k.as_str()) == accounts::PURCHASE_PRICE_VARIANCE)
+                    .map(|(_, v)| *v)
+                    .sum();
                 let local_ext_ppv = local_total_ppv - local_ic_ppv_in_period;
                 let rep_ext_ppv = translate_amount(local_ext_ppv, average_rate, reporting_currency);
                 let mut ic_ppv_sum = Decimal::ZERO;
@@ -3368,6 +3742,7 @@ impl FinanceEngine {
 
         // 5. Intercompany Eliminations & Unmatched Residual Detection.
         let mut eliminations = Vec::new();
+        let mut unrealized_ic_profit_eliminations = Vec::new();
         let mut unmatched = Vec::new();
         let mut arap_eliminated = Decimal::ZERO;
         let mut ic_rev_eliminated = Decimal::ZERO;
@@ -3804,6 +4179,23 @@ impl FinanceEngine {
                         accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM,
                     ))
                     .or_insert(Decimal::ZERO) -= unrealized_at_closing;
+                let fx_rate = opening_rate_by_company
+                    .get(seller)
+                    .copied()
+                    .unwrap_or(Decimal::ONE);
+                let local_ccy = func_ccy_by_company.get(seller).copied();
+                unrealized_ic_profit_eliminations.push(UnrealizedIcProfitElimination {
+                    seller: seller.clone(),
+                    buyer: buyer.clone(),
+                    part_id: opt_part.clone(),
+                    unsold_qty: None,
+                    unit_ic_margin_local: None,
+                    local_currency: local_ccy,
+                    unrealized_profit_local: None,
+                    fx_rate,
+                    eliminated_amount: unrealized_at_closing,
+                    reporting_currency,
+                });
             }
         }
 
@@ -3953,6 +4345,35 @@ impl FinanceEngine {
                                 accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM,
                             ))
                             .or_insert(Decimal::ZERO) -= unrealized_profit;
+                        let fx_rate = closing_rate_by_company
+                            .get(seller)
+                            .copied()
+                            .unwrap_or(Decimal::ONE);
+                        let local_ccy = func_ccy_by_company.get(seller).copied();
+                        let local_amt = if fx_rate > Decimal::ZERO
+                            && let Some(ccy) = local_ccy
+                        {
+                            Some(
+                                (unrealized_profit / fx_rate).round_dp_with_strategy(
+                                    ccy.minor_units(),
+                                    RoundingStrategy::MidpointNearestEven,
+                                ),
+                            )
+                        } else {
+                            None
+                        };
+                        unrealized_ic_profit_eliminations.push(UnrealizedIcProfitElimination {
+                            seller: seller.clone(),
+                            buyer: buyer.clone(),
+                            part_id: opt_part.clone(),
+                            unsold_qty: None,
+                            unit_ic_margin_local: None,
+                            local_currency: local_ccy,
+                            unrealized_profit_local: local_amt,
+                            fx_rate,
+                            eliminated_amount: unrealized_profit,
+                            reporting_currency,
+                        });
                     }
                 }
 
@@ -4054,6 +4475,7 @@ impl FinanceEngine {
             to,
             entities: entity_summaries,
             eliminations,
+            unrealized_ic_profit_eliminations,
             unmatched_intercompany: unmatched,
             income_statement: ConsolidatedIncomeStatement {
                 reporting_currency,
@@ -4083,7 +4505,8 @@ impl FinanceEngine {
     }
 
     /// Generates a combined multi-entity Balance Sheet (e.g. `Voss Farm` + `Voss Land`) as of
-    /// `as_of` in `reporting_currency`, automatically eliminating matched `1250`/`2300` balances.
+    /// `as_of` in `reporting_currency` on leading ledger `"0L"`, automatically eliminating matched
+    /// `1250`/`2300` balances.
     pub fn combine_entities_balance_sheet(
         &self,
         store: &dyn EventStore,
@@ -4092,6 +4515,26 @@ impl FinanceEngine {
         reporting_currency: Currency,
         fx: &FxTable,
     ) -> ErpResult<CombinedBalanceSheet> {
+        self.combine_entities_balance_sheet_for_ledger(
+            store,
+            companies,
+            as_of,
+            reporting_currency,
+            fx,
+            "0L",
+        )
+    }
+
+    /// Generates a combined multi-entity Balance Sheet strictly for `ledger` (`RLDNR`).
+    pub fn combine_entities_balance_sheet_for_ledger(
+        &self,
+        store: &dyn EventStore,
+        companies: &[CompanyCode],
+        as_of: NaiveDate,
+        reporting_currency: Currency,
+        fx: &FxTable,
+        ledger: &str,
+    ) -> ErpResult<CombinedBalanceSheet> {
         if companies.is_empty() {
             return Err(ErpError::Validation(
                 "combine_entities_balance_sheet requires at least one company".into(),
@@ -4099,7 +4542,7 @@ impl FinanceEngine {
         }
         let mut sheets = Vec::with_capacity(companies.len());
         for co in companies {
-            sheets.push(self.balance_sheet(store, co, as_of)?);
+            sheets.push(self.balance_sheet_for_ledger(store, co, as_of, ledger)?);
         }
         combine_balance_sheets(&sheets, as_of, reporting_currency, fx)
     }

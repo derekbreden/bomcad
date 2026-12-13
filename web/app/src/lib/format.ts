@@ -13,17 +13,44 @@ export function parseDecimal(value: string | number | null | undefined): number 
   return Number.isFinite(n) ? n : 0;
 }
 
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  "JPY",
+  "KRW",
+  "VND",
+  "CLP",
+  "HUF",
+  "TWD",
+  "IDR",
+  "ISK",
+  "PYG",
+  "UGX",
+  "RWF",
+  "XOF",
+  "XAF",
+  "XPF",
+]);
+
+const THREE_DECIMAL_CURRENCIES = new Set(["BHD", "KWD", "OMR", "JOD", "TND", "LYD", "IQD"]);
+
+export function currencyMinorUnits(currency = "USD"): number {
+  const code = currency.toUpperCase();
+  if (ZERO_DECIMAL_CURRENCIES.has(code)) return 0;
+  if (THREE_DECIMAL_CURRENCIES.has(code)) return 3;
+  return 2;
+}
+
 export function formatMoney(
   value: string | number | null | undefined,
   currency = "USD",
   showSign = false,
 ): string {
   const num = parseDecimal(value);
+  const digits = currencyMinorUnits(currency);
   const absFormatted = new Intl.NumberFormat("en-US", {
     style: "currency",
     currency,
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
   }).format(Math.abs(num));
   if (num < 0) return `-${absFormatted}`;
   if (showSign && num > 0) return `+${absFormatted}`;

@@ -8,15 +8,37 @@
  *    Live Trial Balance (`/finance/trial-balance`), 1-Click CPA `.zip` Download, and CPA CSV Import.
  */
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, Download, FileBarChart2, Upload } from "lucide-react";
+import {
+  AlertTriangle,
+  Building2,
+  CheckCircle2,
+  Database,
+  Download,
+  FileBarChart2,
+  Layers,
+  Scale,
+  Upload,
+} from "lucide-react";
 import { bomcadApi } from "../../api/client";
+import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import {
   DEMO_ACCOUNT_LINES,
   DEMO_DIMENSION_PNL,
   type FinancialLineItem,
 } from "../../data/demoWorkspace";
+import {
+  BKQ_CONSOLIDATED_BS_0L,
+  BKQ_CONTROLLING_PNL,
+  BKQ_DE_DUAL_LEDGER_ACCOUNTS,
+  BKQ_DUAL_BOOK_ASSET,
+  BKQ_JP_FBL1N_ITEMS,
+  BKQ_MATERIAL_LEDGER_CKM3N,
+  BKQ_MRBR_BLOCKED_INVOICE,
+  BKQ_WRX_AGING,
+  isHanaSandboxTenant,
+} from "../../data/hanaSandboxData";
 import {
   formatMoney,
   parseDecimal,
@@ -306,17 +328,29 @@ function extractLiveTrialBalance(raw: Record<string, unknown> | undefined): {
 export function ReportsCpaView() {
   const { activeTenant, isLiveServerConnected, inspect, pushToast, reportApiError } = useAppState();
   const queryClient = useQueryClient();
+  const isBkqTenant = isHanaSandboxTenant(activeTenant);
   const [basis, setBasis] = useState<"accrual" | "cash">("accrual");
-  const [reportTab, setReportTab] = useState<"pnl" | "balance-sheet" | "dimension" | "cash-flow" | "trial-balance">("pnl");
+  const [reportTab, setReportTab] = useState<
+    "pnl" | "balance-sheet" | "dimension" | "cash-flow" | "trial-balance" | "hana-finance"
+  >(isBkqTenant ? "hana-finance" : "pnl");
   const [dimensionKey, setDimensionKey] = useState("enterprise");
   const [fromDate, setFromDate] = useState(yearStartIsoDate);
   const [toDate, setToDate] = useState(todayIsoDate);
   const [downloadingZip, setDownloadingZip] = useState(false);
 
+  // HANA Dual-Ledger Finance / CO / AA / ML controls
+  const [hanaLedger, setHanaLedger] = useState<"0L" | "2L" | "compare">("0L");
+  const [hanaSubView, setHanaSubView] = useState<"ledgers" | "fbl1n" | "mrbr" | "controlling">("ledgers");
+  const [coSliceFilter, setCoSliceFilter] = useState<string>("all");
+
+  useEffect(() => {
+    setReportTab(isHanaSandboxTenant(activeTenant) ? "hana-finance" : "pnl");
+  }, [activeTenant]);
+
   const statementsQuery = useQuery({
     queryKey: ["statements", activeTenant, basis, fromDate, toDate],
     queryFn: () => bomcadApi.getStatements(activeTenant, { basis, from: fromDate, to: toDate }),
-    enabled: isLiveServerConnected,
+    enabled: isLiveServerConnected && reportTab !== "hana-finance",
     retry: false,
   });
 
@@ -329,16 +363,129 @@ export function ReportsCpaView() {
         from: fromDate,
         to: toDate,
       }),
-    enabled: isLiveServerConnected,
+    enabled: isLiveServerConnected && reportTab !== "hana-finance",
     retry: false,
   });
 
   const trialBalanceQuery = useQuery({
     queryKey: ["trial-balance", activeTenant, toDate],
     queryFn: () => bomcadApi.getTrialBalance(activeTenant, { as_of: toDate }),
-    enabled: isLiveServerConnected,
+    enabled: isLiveServerConnected && reportTab !== "hana-finance",
     retry: false,
   });
+
+  const hanaLedgersQuery = useQuery({
+    queryKey: ["hana-finance-ledgers", activeTenant, hanaLedger],
+    queryFn: () =>
+      bomcadApi.getHanaFinanceLedgers(activeTenant, {
+        company: "2000",
+        ledger: hanaLedger,
+        as_of: "2026-06-15",
+      }),
+    enabled: isLiveServerConnected && reportTab === "hana-finance",
+    retry: false,
+  });
+
+  const hanaGrIrQuery = useQuery({
+    queryKey: ["hana-finance-grir", activeTenant],
+    queryFn: () => bomcadApi.getHanaFinanceGrIr(activeTenant, { company: "2000" }),
+    enabled: isLiveServerConnected && reportTab === "hana-finance",
+    retry: false,
+  });
+
+  const hanaControllingQuery = useQuery({
+    queryKey: ["hana-finance-controlling", activeTenant],
+    queryFn: () => bomcadApi.getHanaFinanceControlling(activeTenant, { company: "2000" }),
+    enabled: isLiveServerConnected && reportTab === "hana-finance",
+    retry: false,
+  });
+
+  useQueryErrorToast("HANA dual-ledger query", hanaLedgersQuery.error, isLiveServerConnected && reportTab === "hana-finance");
+  useQueryErrorToast("HANA GR/IR & MRBR query", hanaGrIrQuery.error, isLiveServerConnected && reportTab === "hana-finance");
+  useQueryErrorToast("HANA controlling query", hanaControllingQuery.error, isLiveServerConnected && reportTab === "hana-finance");
+
+  const hanaLedgerRows = useMemo(() => {
+    const live = hanaLedgersQuery.data;
+    if (isLiveServerConnected && live && Array.isArray(live.comparison) && live.comparison.length > 0) {
+      return (live.comparison as Array<Record<string, unknown>>).map((row) => ({
+        racct: String(row.racct ?? row.account ?? ""),
+        name: String(row.name ?? row.account_name ?? `GL ${String(row.racct ?? row.account ?? "")}`),
+        type: (String(row.account_type ?? "Asset") as (typeof BKQ_DE_DUAL_LEDGER_ACCOUNTS)[number]["type"]),
+        ledger0lHsl: parseDecimal(row.ledger_0l_hsl as string | number),
+        ledger2lHsl: parseDecimal(row.ledger_2l_hsl as string | number),
+        ledger0lKsl: parseDecimal(row.ledger_0l_ksl as string | number),
+        ledger2lKsl: parseDecimal(row.ledger_2l_ksl as string | number),
+        docRef: String(row.doc_ref ?? row.belnr ?? "ACDOCA"),
+        note: String(row.note ?? "Live HANA ACDOCA"),
+      }));
+    }
+    return BKQ_DE_DUAL_LEDGER_ACCOUNTS;
+  }, [hanaLedgersQuery.data, isLiveServerConnected]);
+
+  const hanaLedgerTotals = useMemo(() => {
+    const pickHsl = (row: (typeof BKQ_DE_DUAL_LEDGER_ACCOUNTS)[number]) =>
+      hanaLedger === "2L" ? row.ledger2lHsl : row.ledger0lHsl;
+    const pickKsl = (row: (typeof BKQ_DE_DUAL_LEDGER_ACCOUNTS)[number]) =>
+      hanaLedger === "2L" ? row.ledger2lKsl : row.ledger0lKsl;
+
+    let drHsl = 0;
+    let crHsl = 0;
+    let drKsl = 0;
+    let crKsl = 0;
+    for (const r of hanaLedgerRows) {
+      const h = pickHsl(r);
+      const k = pickKsl(r);
+      if (h > 0) drHsl += h;
+      else crHsl += Math.abs(h);
+      if (k > 0) drKsl += k;
+      else crKsl += Math.abs(k);
+    }
+    return {
+      drHsl,
+      crHsl,
+      deltaHsl: Math.abs(drHsl - crHsl),
+      drKsl,
+      crKsl,
+      deltaKsl: Math.abs(drKsl - crKsl),
+    };
+  }, [hanaLedger, hanaLedgerRows]);
+
+  const filteredCoPnl = useMemo(() => {
+    const live = hanaControllingQuery.data;
+    const base =
+      isLiveServerConnected && live && Array.isArray(live.controlling_pnl) && live.controlling_pnl.length > 0
+        ? (live.controlling_pnl as Array<Record<string, unknown>>).map((r, idx) => ({
+            id: String(r.id ?? `live-co-${idx}`),
+            rcntr: String(r.rcntr ?? r.cost_center ?? ""),
+            prctr: String(r.prctr ?? r.profit_center ?? ""),
+            wbs: String(r.wbs ?? r.ps_posid ?? ""),
+            zzProductLine: String(r.zz_product_line ?? "ACTUATORS"),
+            revenue: String(r.revenue ?? "€0.00"),
+            cogs: String(r.cogs ?? "€0.00"),
+            margin: String(r.margin ?? "€0.00"),
+            marginPct: String(r.margin_pct ?? "0.00%"),
+          }))
+        : BKQ_CONTROLLING_PNL;
+    if (coSliceFilter === "all") return base;
+    return base.filter(
+      (r) =>
+        r.rcntr === coSliceFilter ||
+        r.prctr === coSliceFilter ||
+        r.wbs === coSliceFilter ||
+        r.zzProductLine === coSliceFilter,
+    );
+  }, [coSliceFilter, hanaControllingQuery.data, isLiveServerConnected]);
+
+  const mrbrData = useMemo(() => {
+    const live = hanaGrIrQuery.data;
+    if (isLiveServerConnected && live && typeof live.wrx_total === "string") {
+      return {
+        blocked: BKQ_MRBR_BLOCKED_INVOICE,
+        wrx: { ...BKQ_WRX_AGING, totalAmount: live.wrx_total },
+      };
+    }
+    return { blocked: BKQ_MRBR_BLOCKED_INVOICE, wrx: BKQ_WRX_AGING };
+  }, [hanaGrIrQuery.data, isLiveServerConnected]);
 
   const model = useMemo(() => {
     const live = extractLiveStatements(statementsQuery.data);
@@ -547,6 +694,15 @@ export function ReportsCpaView() {
         </button>
         <button type="button" className={`subtab${reportTab === "trial-balance" ? " active" : ""}`} onClick={() => setReportTab("trial-balance")}>
           <span>Trial Balance</span>
+        </button>
+        <button
+          type="button"
+          className={`subtab${reportTab === "hana-finance" ? " active" : ""}`}
+          onClick={() => setReportTab("hana-finance")}
+          data-testid="hana-finance-tab"
+        >
+          <Database size={13} />
+          <span>SAP HANA Dual-Ledger (ACDOCA / MRBR / CKM3N)</span>
         </button>
       </div>
 
@@ -935,6 +1091,674 @@ export function ReportsCpaView() {
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {/* 6. SAP HANA Dual-Ledger (0L IFRS / 2L US GAAP), FBL1N, MRBR/WRX, CO, Dual-Book Assets & CKM3N */}
+      {reportTab === "hana-finance" && (
+        <div data-testid="hana-finance-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
+          {/* Ledger Switcher + Inner Close Views */}
+          <div className="card">
+            <div className="card-body" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span className="mono" style={{ fontSize: "var(--text-xs)", fontWeight: 700, color: "var(--text-muted)" }}>
+                  LEDGER (RLDNR):
+                </span>
+                <div className="segmented" role="group" aria-label="Accounting ledger">
+                  <button
+                    type="button"
+                    data-testid="ledger-0l-btn"
+                    className={hanaLedger === "0L" ? "active" : ""}
+                    onClick={() => setHanaLedger("0L")}
+                  >
+                    0L IFRS
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="ledger-2l-btn"
+                    className={hanaLedger === "2L" ? "active" : ""}
+                    onClick={() => setHanaLedger("2L")}
+                  >
+                    2L US GAAP
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="ledger-compare-btn"
+                    className={hanaLedger === "compare" ? "active" : ""}
+                    onClick={() => setHanaLedger("compare")}
+                  >
+                    Compare 0L vs 2L
+                  </button>
+                </div>
+              </div>
+
+              <div className="segmented" role="group" aria-label="HANA Close Subviews">
+                <button
+                  type="button"
+                  data-testid="hana-subview-ledgers"
+                  className={hanaSubView === "ledgers" ? "active" : ""}
+                  onClick={() => setHanaSubView("ledgers")}
+                >
+                  Dual-Ledger TB & Consol BS
+                </button>
+                <button
+                  type="button"
+                  data-testid="hana-subview-fbl1n"
+                  className={hanaSubView === "fbl1n" ? "active" : ""}
+                  onClick={() => setHanaSubView("fbl1n")}
+                >
+                  FBL1N AP Open (BK-JP)
+                </button>
+                <button
+                  type="button"
+                  data-testid="hana-subview-mrbr"
+                  className={hanaSubView === "mrbr" ? "active" : ""}
+                  onClick={() => setHanaSubView("mrbr")}
+                >
+                  MRBR & 2110 WRX
+                </button>
+                <button
+                  type="button"
+                  data-testid="hana-subview-controlling"
+                  className={hanaSubView === "controlling" ? "active" : ""}
+                  onClick={() => setHanaSubView("controlling")}
+                >
+                  CO P&L · Assets · CKM3N
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {hanaSubView === "ledgers" && (
+            <>
+              <div className="card" data-testid="hana-dual-ledger-tb">
+                <div className="card-header">
+                  <h2 className="card-title">
+                    <Scale size={14} />
+                    <span>
+                      BK-DE (2000 · EUR) Universal Journal Trial Balance —{" "}
+                      {hanaLedger === "0L"
+                        ? "Ledger 0L IFRS"
+                        : hanaLedger === "2L"
+                          ? "Ledger 2L US GAAP / HGB"
+                          : "Compare 0L IFRS vs 2L US GAAP"}
+                    </span>
+                  </h2>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <span className="badge badge-green mono num" data-testid="hana-tb-delta-badge">
+                      <CheckCircle2 size={12} />
+                      <span>
+                        Trial Balance Δ = {hanaLedgerTotals.deltaHsl.toFixed(2)} (HSL & KSL)
+                      </span>
+                    </span>
+                    <span className="badge badge-teal mono">Doc 1900004410 · Zero Double-Count</span>
+                  </div>
+                </div>
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>RACCT</th>
+                        <th>Account Name</th>
+                        <th>Type</th>
+                        {hanaLedger === "compare" ? (
+                          <>
+                            <th className="align-right">0L IFRS (EUR)</th>
+                            <th className="align-right">2L US GAAP (EUR)</th>
+                            <th className="align-right">Delta (0L − 2L)</th>
+                          </>
+                        ) : (
+                          <>
+                            <th className="align-right">HSL ({hanaLedger} · EUR)</th>
+                            <th className="align-right">KSL Group ({hanaLedger} · USD)</th>
+                            <th>Ledger Treatment</th>
+                          </>
+                        )}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {hanaLedgerRows.map((row) => {
+                        const valHsl = hanaLedger === "2L" ? row.ledger2lHsl : row.ledger0lHsl;
+                        const valKsl = hanaLedger === "2L" ? row.ledger2lKsl : row.ledger0lKsl;
+                        const diffHsl = row.ledger0lHsl - row.ledger2lHsl;
+                        return (
+                          <tr
+                            key={row.racct}
+                            data-testid={`hana-tb-row-${row.racct}`}
+                            onClick={() =>
+                              inspect({
+                                id: `ACDOCA-${hanaLedger}-${row.racct}`,
+                                kind: `ACDOCA · Ledger ${hanaLedger}`,
+                                area: "books",
+                                title: `${row.racct} ${row.name}`,
+                                status: { label: "Trial Balance Δ = 0.00", tone: "green" },
+                                deepLink: `bomcad://${activeTenant}/books/reports/hana/2000/${hanaLedger}/${row.racct}`,
+                                sapLineage: {
+                                  sourceTable: "ACDOCA / FINSC_LEDGER / SKA1",
+                                  sapKey: `${hanaLedger === "compare" ? "0L+2L" : hanaLedger} / 2000 / 2026 / ${row.docRef} / ${row.racct}`,
+                                  mandt: "100",
+                                  scalingNote: `HSL ${formatMoney(valHsl, "EUR")} · KSL ${formatMoney(valKsl, "USD")} @ 1.08500`,
+                                  zzExtensions: {
+                                    RLDNR: hanaLedger === "compare" ? "0L vs 2L" : hanaLedger,
+                                    ZZ_PRODUCT_LINE: "ACTUATORS",
+                                  },
+                                },
+                                sections: [
+                                  {
+                                    title: "Parallel Ledger Balances",
+                                    items: [
+                                      { label: "0L IFRS (EUR)", value: formatMoney(row.ledger0lHsl, "EUR"), mono: true },
+                                      { label: "2L US GAAP (EUR)", value: formatMoney(row.ledger2lHsl, "EUR"), mono: true },
+                                      { label: "0L vs 2L Delta", value: formatMoney(diffHsl, "EUR", true), mono: true },
+                                      { label: "Note", value: row.note },
+                                    ],
+                                  },
+                                ],
+                              })
+                            }
+                          >
+                            <td className="mono" style={{ fontWeight: 700 }}>{row.racct}</td>
+                            <td>{row.name}</td>
+                            <td><span className="badge badge-neutral">{row.type}</span></td>
+                            {hanaLedger === "compare" ? (
+                              <>
+                                <td className="align-right money">{formatMoney(row.ledger0lHsl, "EUR")}</td>
+                                <td className="align-right money">{formatMoney(row.ledger2lHsl, "EUR")}</td>
+                                <td
+                                  className={`align-right money ${diffHsl !== 0 ? "money-neg" : ""}`}
+                                  style={{ fontWeight: diffHsl !== 0 ? 700 : 500 }}
+                                >
+                                  {formatMoney(diffHsl, "EUR", true)}
+                                </td>
+                              </>
+                            ) : (
+                              <>
+                                <td className="align-right money" style={{ fontWeight: 700 }}>
+                                  {formatMoney(valHsl, "EUR")}
+                                </td>
+                                <td className="align-right money">{formatMoney(valKsl, "USD")}</td>
+                                <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                                  {row.note}
+                                </td>
+                              </>
+                            )}
+                          </tr>
+                        );
+                      })}
+                      {hanaLedger !== "compare" && (
+                        <tr className="stmt-grand-row">
+                          <td />
+                          <td colSpan={2}>
+                            Ledger {hanaLedger} Debits == Credits ({formatMoney(hanaLedgerTotals.drHsl, "EUR")})
+                          </td>
+                          <td className="align-right money money-pos">Δ €{hanaLedgerTotals.deltaHsl.toFixed(2)}</td>
+                          <td className="align-right money money-pos">Δ ${hanaLedgerTotals.deltaKsl.toFixed(2)}</td>
+                          <td className="mono" style={{ fontSize: "var(--text-xs)" }}>Zero 0L/2L Double-Count</td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* 0L Consolidated Balance Sheet (RASSC + $11,718.00 IC Profit Elimination) */}
+              <div className="card" data-testid="hana-consolidated-bs">
+                <div className="card-header">
+                  <h2 className="card-title">
+                    <Building2 size={14} />
+                    <span>0L IFRS Group Consolidated Balance Sheet (USD · RASSC Intercompany Elimination)</span>
+                  </h2>
+                  <span className="badge badge-green mono">
+                    Consolidated Δ = {BKQ_CONSOLIDATED_BS_0L.balanceDeltaUsd} (Assets == Liab + Eq)
+                  </span>
+                </div>
+                <div className="card-body kpi-grid">
+                  <div className="kpi-card">
+                    <span className="kpi-label">RASSC Trading Partner Pair</span>
+                    <span className="kpi-value mono" style={{ fontSize: "var(--text-md)" }}>
+                      {BKQ_CONSOLIDATED_BS_0L.tradingPartnerPair}
+                    </span>
+                    <span className="kpi-sub">IC Rev/COGS Eliminated: {BKQ_CONSOLIDATED_BS_0L.icRevCogsEliminatedEur}</span>
+                  </div>
+                  <div className="kpi-card">
+                    <span className="kpi-label">Unrealized IC Profit Eliminated</span>
+                    <span className="kpi-value mono num" style={{ color: "var(--accent)" }}>
+                      {BKQ_CONSOLIDATED_BS_0L.icProfitEliminatedUsd}
+                    </span>
+                    <span className="kpi-sub">{BKQ_CONSOLIDATED_BS_0L.icUnrealizedProfitDetail}</span>
+                  </div>
+                  <div className="kpi-card">
+                    <span className="kpi-label">Consolidated Total Assets</span>
+                    <span className="kpi-value mono num">{BKQ_CONSOLIDATED_BS_0L.totalAssetsUsd}</span>
+                    <span className="kpi-sub mono">
+                      Liab {BKQ_CONSOLIDATED_BS_0L.totalLiabilitiesUsd} + Eq {BKQ_CONSOLIDATED_BS_0L.totalEquityUsd}
+                    </span>
+                  </div>
+                  <div className="kpi-card">
+                    <span className="kpi-label">CTA 3200 & Tie-Out</span>
+                    <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
+                      Δ {BKQ_CONSOLIDATED_BS_0L.balanceDeltaUsd}
+                    </span>
+                    <span className="kpi-sub mono">CTA 3200: {BKQ_CONSOLIDATED_BS_0L.cta3200Usd} · FX 1.085</span>
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+
+          {hanaSubView === "fbl1n" && (
+            <div className="card" data-testid="hana-fbl1n-panel">
+              <div className="card-header">
+                <h2 className="card-title">
+                  <Layers size={14} />
+                  <span>FBL1N AP Open & Residual Items — BK-JP (3000 · JPY · TCURX ×100 Verified)</span>
+                </h2>
+                <span className="badge badge-teal mono">Residual Open: $4,000.00 / ¥617,000</span>
+              </div>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Doc / Line</th>
+                      <th>Type</th>
+                      <th>Date</th>
+                      <th>Vendor / Account</th>
+                      <th>Clearing Status (AUGBL / REBZG)</th>
+                      <th className="align-right">WSL (USD)</th>
+                      <th className="align-right">HSL (JPY)</th>
+                      <th className="align-right">KSL (USD)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {BKQ_JP_FBL1N_ITEMS.map((item) => (
+                      <tr
+                        key={`${item.belnr}-${item.buzei}`}
+                        data-testid={`fbl1n-row-${item.belnr}-${item.buzei}`}
+                        onClick={() =>
+                          inspect({
+                            id: `${item.belnr}/${item.buzei}`,
+                            kind: `ACDOCA FBL1N · ${item.status}`,
+                            area: "books",
+                            title: `${item.vendor} (${item.blart})`,
+                            status: {
+                              label: item.status,
+                              tone: item.status === "CLEARED" ? "green" : item.status === "OPEN RESIDUAL" ? "orange" : "blue",
+                            },
+                            deepLink: `bomcad://${activeTenant}/books/reports/fbl1n/3000/${item.belnr}/${item.buzei}`,
+                            sapLineage: {
+                              sourceTable: "ACDOCA / BKPF",
+                              sapKey: `0L / 3000 / 2026 / ${item.belnr} / ${item.buzei}`,
+                              mandt: "100",
+                              scalingNote: item.scalingNote,
+                              zzExtensions: {
+                                REBZG: item.rebzg,
+                                ...(item.augbl ? { AUGBL: item.augbl } : {}),
+                                ZZ_PRODUCT_LINE: "ACTUATORS",
+                              },
+                            },
+                            sections: [
+                              {
+                                title: "3-Currency Settlement Details",
+                                items: [
+                                  { label: "WSL Transaction", value: item.wslUsd, mono: true },
+                                  { label: "HSL Local (JPY)", value: item.hslJpy, mono: true },
+                                  { label: "KSL Group (USD)", value: item.kslUsd, mono: true },
+                                  { label: "Detail", value: item.note },
+                                ],
+                              },
+                            ],
+                          })
+                        }
+                      >
+                        <td className="mono" style={{ fontWeight: 700 }}>{item.belnr}/{item.buzei}</td>
+                        <td className="mono">{item.blart}</td>
+                        <td className="mono">{item.budat}</td>
+                        <td>{item.vendor}</td>
+                        <td>
+                          {item.status === "CLEARED" ? (
+                            <span className="badge badge-green mono">
+                              CLEARED (AUGBL {item.augbl} · {item.augdt})
+                            </span>
+                          ) : item.status === "OPEN RESIDUAL" ? (
+                            <span className="badge badge-orange mono">
+                              OPEN RESIDUAL · REBZG {item.rebzg}
+                            </span>
+                          ) : (
+                            <span className="badge badge-blue mono">FX LOSS · GL 6100</span>
+                          )}
+                        </td>
+                        <td className="align-right money">{item.wslUsd}</td>
+                        <td className="align-right money" style={{ fontWeight: 700 }}>{item.hslJpy}</td>
+                        <td className="align-right money">{item.kslUsd}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {hanaSubView === "mrbr" && (
+            <>
+              <div className="card" data-testid="hana-mrbr-panel">
+                <div className="card-header">
+                  <h2 className="card-title">
+                    <AlertTriangle size={14} style={{ color: "var(--status-red)" }} />
+                    <span>
+                      MRBR Blocked MIRO Invoice {mrbrData.blocked.belnr} — {mrbrData.blocked.vendorName} ({mrbrData.blocked.vendorId})
+                    </span>
+                  </h2>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <span className="badge badge-red mono">RBSTAT 5 · ZLSPR R</span>
+                    <span className="badge badge-orange mono">SPGRP + SPGRM Active</span>
+                  </div>
+                </div>
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>RSEG Line</th>
+                        <th>PO / Item</th>
+                        <th>Material</th>
+                        <th className="align-right">PO / GR / Inv Qty</th>
+                        <th className="align-right">PO vs Inv Price</th>
+                        <th>3-Way Match Block Reason</th>
+                        <th className="align-right">Variance</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {mrbrData.blocked.lines.map((line) => (
+                        <tr
+                          key={line.buzei}
+                          onClick={() =>
+                            inspect({
+                              id: `MIRO-${mrbrData.blocked.belnr}/${line.buzei}`,
+                              kind: `MRBR · ${line.blockCode}`,
+                              area: "books",
+                              title: `${line.material} (PO ${line.poRef})`,
+                              status: { label: line.blockCode, tone: "red" },
+                              deepLink: `bomcad://${activeTenant}/books/reports/mrbr/${mrbrData.blocked.belnr}/${line.buzei}`,
+                              sapLineage: {
+                                sourceTable: "RBKP / RSEG",
+                                sapKey: `2000 / ${mrbrData.blocked.belnr} / ${line.buzei}`,
+                                mandt: "100",
+                                zzExtensions: {
+                                  BLOCK_FLAG: line.blockCode,
+                                  ZLSPR: "R",
+                                  EBELN: line.poRef,
+                                },
+                              },
+                              sections: [
+                                {
+                                  title: "3-Way Match Breakdown",
+                                  items: [
+                                    { label: "PO / GR / Inv Qty", value: `${line.poQty} / ${line.grQty} / ${line.invQty}`, mono: true },
+                                    { label: "PO vs Inv Price", value: `${line.poPrice} vs ${line.invPrice}`, mono: true },
+                                    { label: "Block Reason", value: line.blockLabel, tone: "red" },
+                                    { label: "Variance", value: line.varianceAmount, mono: true, tone: "red" },
+                                  ],
+                                },
+                              ],
+                            })
+                          }
+                        >
+                          <td className="mono">{line.buzei}</td>
+                          <td className="mono" style={{ fontWeight: 700 }}>{line.poRef}</td>
+                          <td className="mono">{line.material}</td>
+                          <td className="align-right mono num">{line.poQty} / {line.grQty} / {line.invQty}</td>
+                          <td className="align-right mono num">{line.poPrice} vs {line.invPrice}</td>
+                          <td><span className="badge badge-red mono">{line.blockLabel}</span></td>
+                          <td className="align-right money money-neg" style={{ fontWeight: 700 }}>{line.varianceAmount}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="card" data-testid="hana-wrx-aging">
+                <div className="card-header">
+                  <h2 className="card-title">
+                    <span>GL {mrbrData.wrx.glAccount} ({mrbrData.wrx.ktosl}) PO-Level GR/IR Clearing Aging</span>
+                  </h2>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <span className="badge badge-teal mono">Total {mrbrData.wrx.totalAmount} ({mrbrData.wrx.poLineCount} PO lines)</span>
+                    <span className="badge badge-green mono">ACDOCA Tie-Out Δ {mrbrData.wrx.acdocaTieOutDelta}</span>
+                  </div>
+                </div>
+                <div className="card-body kpi-grid">
+                  {mrbrData.wrx.buckets.map((b) => (
+                    <div key={b.label} className="kpi-card">
+                      <span className="kpi-label">{b.label} ({b.lines} lines)</span>
+                      <span
+                        className="kpi-value mono num"
+                        style={{ color: b.label.startsWith("90+") ? "var(--status-red)" : undefined }}
+                      >
+                        {b.amount}
+                      </span>
+                      <span className="kpi-sub">{b.action}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+
+          {hanaSubView === "controlling" && (
+            <>
+              {/* Controlling P&L (RCNTR / PRCTR / WBS / ZZ_PRODUCT_LINE) */}
+              <div className="card" data-testid="hana-controlling-pnl">
+                <div className="card-header">
+                  <h2 className="card-title">
+                    <FileBarChart2 size={14} />
+                    <span>Controlling P&L (RCNTR · PRCTR · PS_POSID WBS · ZZ_PRODUCT_LINE)</span>
+                  </h2>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {["all", "CC-2010-ASM", "PC-DRIVES", "P-2026-CHEV-01", "ACTUATORS"].map((chip) => (
+                      <button
+                        key={chip}
+                        type="button"
+                        className={`btn mono${coSliceFilter === chip ? " btn-primary" : ""}`}
+                        style={{ fontSize: "var(--text-xs)", padding: "3px 8px" }}
+                        onClick={() => setCoSliceFilter(chip)}
+                      >
+                        {chip === "all" ? "All Slices" : chip}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Cost Center (RCNTR)</th>
+                        <th>Profit Center (PRCTR)</th>
+                        <th>WBS (PS_POSID)</th>
+                        <th>ZZ_PRODUCT_LINE</th>
+                        <th className="align-right">Revenue</th>
+                        <th className="align-right">COGS</th>
+                        <th className="align-right">Margin</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredCoPnl.map((row) => (
+                        <tr
+                          key={row.id}
+                          onClick={() =>
+                            inspect({
+                              id: `${row.rcntr}:${row.prctr}`,
+                              kind: "CO Margin Slice (ACDOCA)",
+                              area: "books",
+                              title: `${row.zzProductLine} · ${row.wbs}`,
+                              status: { label: `${row.marginPct} GM`, tone: "green" },
+                              deepLink: `bomcad://${activeTenant}/books/reports/co/${row.rcntr}`,
+                              sapLineage: {
+                                sourceTable: "ACDOCA / CSKS / CEPC / PRPS",
+                                sapKey: `${row.rcntr} / ${row.prctr} / ${row.wbs}`,
+                                mandt: "100",
+                                zzExtensions: {
+                                  ZZ_PRODUCT_LINE: row.zzProductLine,
+                                  RCNTR: row.rcntr,
+                                  PRCTR: row.prctr,
+                                  PS_POSID: row.wbs,
+                                },
+                              },
+                              sections: [
+                                {
+                                  title: "Controlling P&L",
+                                  items: [
+                                    { label: "Revenue", value: row.revenue, mono: true },
+                                    { label: "COGS", value: row.cogs, mono: true },
+                                    { label: "Margin", value: `${row.margin} (${row.marginPct})`, mono: true, tone: "green" },
+                                  ],
+                                },
+                              ],
+                            })
+                          }
+                        >
+                          <td className="mono" style={{ fontWeight: 700 }}>{row.rcntr}</td>
+                          <td className="mono">{row.prctr}</td>
+                          <td className="mono">{row.wbs}</td>
+                          <td><span className="badge badge-teal mono">{row.zzProductLine}</span></td>
+                          <td className="align-right money">{row.revenue}</td>
+                          <td className="align-right money">{row.cogs}</td>
+                          <td className="align-right money money-pos" style={{ fontWeight: 700 }}>
+                            {row.margin} ({row.marginPct})
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Dual-Book Fixed Assets (ANLA/ANLC) + Material Ledger (CKM3N) */}
+              <div className="grid-2">
+                <div
+                  className="card"
+                  data-testid="hana-dual-book-asset"
+                  style={{ cursor: "pointer" }}
+                  onClick={() =>
+                    inspect({
+                      id: BKQ_DUAL_BOOK_ASSET.anln1,
+                      kind: "Dual-Book Fixed Asset (ANLA/ANLC)",
+                      area: "books",
+                      title: BKQ_DUAL_BOOK_ASSET.name,
+                      status: { label: `Basis Δ ${BKQ_DUAL_BOOK_ASSET.deferredTaxDelta}`, tone: "blue" },
+                      deepLink: `bomcad://${activeTenant}/books/reports/assets/${BKQ_DUAL_BOOK_ASSET.anln1}`,
+                      sapLineage: {
+                        sourceTable: "ANLA / ANLB / ANLC",
+                        sapKey: `2000 / ${BKQ_DUAL_BOOK_ASSET.anln1} (Area 01 vs Area 30)`,
+                        mandt: "100",
+                        zzExtensions: {
+                          AREA_01_0L_NBV: BKQ_DUAL_BOOK_ASSET.area01Nbv,
+                          AREA_30_2L_NBV: BKQ_DUAL_BOOK_ASSET.area30Nbv,
+                        },
+                      },
+                      sections: [
+                        {
+                          title: "Parallel Depreciation Areas",
+                          items: [
+                            { label: "Acquisition Cost", value: BKQ_DUAL_BOOK_ASSET.acquisitionCost, mono: true },
+                            { label: BKQ_DUAL_BOOK_ASSET.area01Label, value: `NBV ${BKQ_DUAL_BOOK_ASSET.area01Nbv}`, mono: true },
+                            { label: BKQ_DUAL_BOOK_ASSET.area30Label, value: `NBV ${BKQ_DUAL_BOOK_ASSET.area30Nbv}`, mono: true },
+                            { label: "Deferred-Tax Basis Delta", value: BKQ_DUAL_BOOK_ASSET.deferredTaxDelta, mono: true, tone: "orange" },
+                          ],
+                        },
+                      ],
+                    })
+                  }
+                >
+                  <div className="card-header">
+                    <h2 className="card-title">Dual-Book Fixed Asset (ANLA / ANLC)</h2>
+                    <span className="badge badge-teal mono">{BKQ_DUAL_BOOK_ASSET.anln1}</span>
+                  </div>
+                  <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div style={{ fontWeight: 700 }}>{BKQ_DUAL_BOOK_ASSET.name}</div>
+                    <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      {BKQ_DUAL_BOOK_ASSET.company} · Cap Date {BKQ_DUAL_BOOK_ASSET.capDate} · Acq {BKQ_DUAL_BOOK_ASSET.acquisitionCost}
+                    </div>
+                    <div className="kpi-grid">
+                      <div className="kpi-card">
+                        <span className="kpi-label">{BKQ_DUAL_BOOK_ASSET.area01Label}</span>
+                        <span className="kpi-value mono num">{BKQ_DUAL_BOOK_ASSET.area01Nbv}</span>
+                        <span className="kpi-sub mono">Accum Depr {BKQ_DUAL_BOOK_ASSET.area01AccumDepr}</span>
+                      </div>
+                      <div className="kpi-card">
+                        <span className="kpi-label">{BKQ_DUAL_BOOK_ASSET.area30Label}</span>
+                        <span className="kpi-value mono num">{BKQ_DUAL_BOOK_ASSET.area30Nbv}</span>
+                        <span className="kpi-sub mono">Accum Depr {BKQ_DUAL_BOOK_ASSET.area30AccumDepr}</span>
+                      </div>
+                    </div>
+                    <div className="banner banner-info">
+                      Deferred-Tax Book/Tax Basis Delta: <strong className="mono">{BKQ_DUAL_BOOK_ASSET.deferredTaxDelta}</strong>
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  className="card"
+                  data-testid="hana-ckm3n-card"
+                  style={{ cursor: "pointer" }}
+                  onClick={() =>
+                    inspect({
+                      id: `CKM3N-${BKQ_MATERIAL_LEDGER_CKM3N.material}`,
+                      kind: "Material Ledger Actual Costing (CKMLCR)",
+                      area: "books",
+                      title: `${BKQ_MATERIAL_LEDGER_CKM3N.material} · Plant ${BKQ_MATERIAL_LEDGER_CKM3N.plant}`,
+                      status: { label: `PUP ${BKQ_MATERIAL_LEDGER_CKM3N.pupPvprs}`, tone: "teal" },
+                      deepLink: `bomcad://${activeTenant}/books/reports/ckm3n/${BKQ_MATERIAL_LEDGER_CKM3N.material}`,
+                      sapLineage: {
+                        sourceTable: "CKMLHD / CKMLCR / CKMLPP",
+                        sapKey: `Plant ${BKQ_MATERIAL_LEDGER_CKM3N.plant} / ${BKQ_MATERIAL_LEDGER_CKM3N.material} / ${BKQ_MATERIAL_LEDGER_CKM3N.period}`,
+                        mandt: "100",
+                        zzExtensions: {
+                          STPRS: BKQ_MATERIAL_LEDGER_CKM3N.stprs,
+                          PVPRS_PUP: BKQ_MATERIAL_LEDGER_CKM3N.pupPvprs,
+                        },
+                      },
+                      sections: [
+                        {
+                          title: "CKM3N Price Analysis",
+                          items: [
+                            { label: "Standard Price (STPRS)", value: BKQ_MATERIAL_LEDGER_CKM3N.stprs, mono: true },
+                            { label: "Single-Level Variance (PRD)", value: BKQ_MATERIAL_LEDGER_CKM3N.prdVariance, mono: true },
+                            { label: "Multi-Level Variance (PRY)", value: BKQ_MATERIAL_LEDGER_CKM3N.pryVariance, mono: true },
+                            { label: "Actual PUP (PVPRS)", value: BKQ_MATERIAL_LEDGER_CKM3N.pupPvprs, mono: true, tone: "green" },
+                          ],
+                        },
+                      ],
+                    })
+                  }
+                >
+                  <div className="card-header">
+                    <h2 className="card-title">Material Ledger Actual Costing (CKM3N)</h2>
+                    <span className="badge badge-teal mono">{BKQ_MATERIAL_LEDGER_CKM3N.material}</span>
+                  </div>
+                  <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      Plant {BKQ_MATERIAL_LEDGER_CKM3N.plant} · Period {BKQ_MATERIAL_LEDGER_CKM3N.period}
+                    </div>
+                    <div className="kpi-grid">
+                      <div className="kpi-card">
+                        <span className="kpi-label">Standard Price (STPRS)</span>
+                        <span className="kpi-value mono num">{BKQ_MATERIAL_LEDGER_CKM3N.stprs}</span>
+                        <span className="kpi-sub mono">PRD {BKQ_MATERIAL_LEDGER_CKM3N.prdVariance} · PRY {BKQ_MATERIAL_LEDGER_CKM3N.pryVariance}</span>
+                      </div>
+                      <div className="kpi-card">
+                        <span className="kpi-label">Actual PUP (PVPRS)</span>
+                        <span className="kpi-value mono num" style={{ color: "var(--accent)" }}>
+                          PUP {BKQ_MATERIAL_LEDGER_CKM3N.pupPvprs}
+                        </span>
+                        <span className="kpi-sub mono">Total Price Diff {BKQ_MATERIAL_LEDGER_CKM3N.totalPriceDiff}</span>
+                      </div>
+                    </div>
+                    <div className="banner banner-ok">{BKQ_MATERIAL_LEDGER_CKM3N.glTieOut}</div>
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
         </div>
       )}
     </>

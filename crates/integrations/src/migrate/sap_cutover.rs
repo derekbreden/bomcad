@@ -352,7 +352,7 @@ impl SapCutoverImporter {
                 for (bucket, qty) in [
                     ("unrestricted", row.labst),
                     ("quality_inspection", row.insme),
-                    ("quarantine", row.speme),
+                    ("blocked", row.speme),
                 ] {
                     if qty > Decimal::ZERO {
                         let value = (qty * unit_cost).round_dp(2);
@@ -1070,7 +1070,7 @@ mod tests {
         assert_eq!(dry.staged_counts.items, 2);
         assert_eq!(dry.staged_counts.boms, 1);
         assert_eq!(dry.staged_counts.routings, 1);
-        assert_eq!(dry.staged_counts.stock_positions, 5); // 3 unrestricted + 1 QI + 1 quarantine
+        assert_eq!(dry.staged_counts.stock_positions, 5); // 3 unrestricted + 1 QI + 1 blocked
         assert_eq!(dry.total_stock_qty, Decimal::from(21)); // 3 + 10 + 2 + 5 + 1
         // 3 * 4200 + 18 * 1240 = 12600 + 22320 = 34920.00
         assert_eq!(dry.total_stock_value, Decimal::from_str("34920.00").unwrap());
@@ -1113,11 +1113,19 @@ mod tests {
         })
         .expect("verify MasterStore");
 
-        // Verify live stock projection in TenantDb reflects both plants.
+        // Verify live stock projection in TenantDb reflects both plants (and SPEME -> "blocked").
         let positions = db
             .query_stock_positions(&CompanyCode::new("US01"), None, None)
             .expect("stock positions");
         assert_eq!(positions.len(), 5);
+        assert!(
+            positions.iter().any(|p| p.bucket == "blocked"),
+            "expected MARD.SPEME to map to 'blocked' bucket, got: {positions:?}"
+        );
+        assert!(
+            !positions.iter().any(|p| p.bucket == "quarantine"),
+            "MARD.SPEME must not map to 'quarantine': {positions:?}"
+        );
 
         // 3. Re-committing is idempotent (0 duplicate stock events appended).
         let rerun = SapCutoverImporter::import_tables(&tables, &BTreeMap::new(), &db, &opts)

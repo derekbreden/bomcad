@@ -1,15 +1,32 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
-import { Activity, AlertTriangle, ArrowRightLeft, Play, Wrench } from "lucide-react";
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRightLeft,
+  Ban,
+  Database,
+  PackageCheck,
+  Play,
+  Wrench,
+} from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { bomcadApi } from "../../api/client";
+import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import {
   DEMO_CM25_GANTT,
   DEMO_MD04_ROWS,
   type DemoCm25WorkCenter,
   type DemoMd04Row,
 } from "../../data/demoWorkspace";
+import {
+  BKQ_MRP_EXPLOSION_ROWS,
+  BKQ_PROCURE_ORDERS,
+  isHanaSandboxTenant,
+  type HanaMrpExplosionRow,
+  type HanaProcureOrderRow,
+} from "../../data/hanaSandboxData";
 import { parseDecimal } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 
@@ -148,7 +165,11 @@ function extractLiveGantt(raw: Record<string, unknown> | undefined): DemoCm25Wor
 export function PlanningApsView() {
   const { activeTenant, isLiveServerConnected, inspect, pushToast, reportApiError } = useAppState();
   const queryClient = useQueryClient();
-  const [subtab, setSubtab] = useState<"md04" | "md07" | "cm25" | "whatif">("cm25");
+  const isBkqTenant = isHanaSandboxTenant(activeTenant);
+
+  const [subtab, setSubtab] = useState<"cm25" | "md04" | "md07" | "whatif" | "hana-mrp">(
+    isBkqTenant ? "hana-mrp" : "cm25",
+  );
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [convertedOrders, setConvertedOrders] = useState<Set<string>>(new Set());
 
@@ -163,19 +184,40 @@ export function PlanningApsView() {
   } | null>(null);
   const [simRunning, setSimRunning] = useState(false);
 
+  useEffect(() => {
+    setSubtab(isHanaSandboxTenant(activeTenant) ? "hana-mrp" : "cm25");
+  }, [activeTenant]);
+
   const md04Query = useQuery({
     queryKey: ["mrp-md04", activeTenant],
     queryFn: () => bomcadApi.getMd04(activeTenant),
-    enabled: isLiveServerConnected,
+    enabled: isLiveServerConnected && subtab !== "hana-mrp",
     retry: false,
   });
 
   const md07Query = useQuery({
     queryKey: ["mrp-md07", activeTenant],
     queryFn: () => bomcadApi.getMd07(activeTenant),
-    enabled: isLiveServerConnected,
+    enabled: isLiveServerConnected && subtab !== "hana-mrp",
     retry: false,
   });
+
+  const hanaMrpQuery = useQuery({
+    queryKey: ["hana-mrp-plan", activeTenant],
+    queryFn: () => bomcadApi.getHanaMrpPlan(activeTenant, { plant: "2010", as_of: "2026-06-15" }),
+    enabled: isLiveServerConnected && subtab === "hana-mrp",
+    retry: false,
+  });
+
+  const hanaProcureQuery = useQuery({
+    queryKey: ["hana-procure-orders", activeTenant],
+    queryFn: () => bomcadApi.getHanaProcureOrders(activeTenant),
+    enabled: isLiveServerConnected && subtab === "hana-mrp",
+    retry: false,
+  });
+
+  useQueryErrorToast("HANA MRP explosion query", hanaMrpQuery.error, isLiveServerConnected && subtab === "hana-mrp");
+  useQueryErrorToast("HANA procurement orders query", hanaProcureQuery.error, isLiveServerConnected && subtab === "hana-mrp");
 
   const md04Rows = useMemo<DemoMd04Row[]>(() => {
     const live = extractLiveMd04Rows(md04Query.data);
@@ -195,6 +237,59 @@ export function PlanningApsView() {
     if (live) return live;
     return isLiveServerConnected ? [] : DEMO_CM25_GANTT;
   }, [md04Query.data, md07Query.data, isLiveServerConnected]);
+
+  const hanaMrpRows = useMemo<HanaMrpExplosionRow[]>(() => {
+    const live = hanaMrpQuery.data;
+    if (isLiveServerConnected && live && Array.isArray(live.explosions) && live.explosions.length > 0) {
+      return (live.explosions as Array<Record<string, unknown>>).map((r, idx) => ({
+        id: String(r.id ?? `live-mrp-${idx}`),
+        demandDate: String(r.demand_date ?? "2026-06-22"),
+        plant: String(r.plant ?? "2010"),
+        parentMaterial: String(r.parent_material ?? "BK-ACT-4000"),
+        component: String(r.component ?? ""),
+        ruleTag: String(r.rule_tag ?? "HANA MRP"),
+        reqQty: Number(r.req_qty ?? 0),
+        unit: String(r.unit ?? "EA"),
+        plannedOrderOrPr: String(r.planned_order ?? r.pr ?? "PR"),
+        vendorOrSource: String(r.vendor ?? r.source ?? ""),
+        sapTable: String(r.sap_table ?? "STPO"),
+        sapKey: String(r.sap_key ?? ""),
+        note: String(r.note ?? ""),
+      }));
+    }
+    return BKQ_MRP_EXPLOSION_ROWS;
+  }, [hanaMrpQuery.data, isLiveServerConnected]);
+
+  const hanaProcureOrders = useMemo<HanaProcureOrderRow[]>(() => {
+    const live = hanaProcureQuery.data;
+    if (isLiveServerConnected && live && Array.isArray(live.orders) && live.orders.length > 0) {
+      return (live.orders as Array<Record<string, unknown>>).map((o) => ({
+        ebeln: String(o.ebeln ?? ""),
+        plant: String(o.plant ?? "3010"),
+        company: String(o.company ?? "3000 BK-JP"),
+        currency: (String(o.currency ?? "JPY") as "JPY" | "EUR" | "USD"),
+        vendorId: String(o.vendor_id ?? ""),
+        vendorName: String(o.vendor_name ?? ""),
+        material: String(o.material ?? ""),
+        pstyp: String(o.pstyp ?? "Standard"),
+        orderedQty: Number(o.ordered_qty ?? 0),
+        unitPrice: String(o.unit_price ?? ""),
+        poTotal: String(o.po_total ?? ""),
+        netReceivedQty: Number(o.net_received_qty ?? o.received_qty ?? 0),
+        openGrQty: Number(o.open_gr_qty ?? o.open_qty ?? 0),
+        invoicedQty: Number(o.invoiced_qty ?? 0),
+        grIrImbalanceQty: Number(o.gr_ir_imbalance_qty ?? 0),
+        grIrImbalanceValue: String(o.gr_ir_imbalance_value ?? "¥0"),
+        eordBlocked: Boolean(o.eord_blocked),
+        eordNote: String(o.eord_note ?? ""),
+        fixedAlternativeVendor: o.fixed_alternative_vendor ? String(o.fixed_alternative_vendor) : undefined,
+        ekbeTimeline: Array.isArray(o.ekbe_timeline) ? (o.ekbe_timeline as string[]) : [],
+        subcontractSummary: o.subcontract_summary ? String(o.subcontract_summary) : undefined,
+        scalingNote: String(o.scaling_note ?? "TCURX JPY ×100"),
+      }));
+    }
+    return BKQ_PROCURE_ORDERS;
+  }, [hanaProcureQuery.data, isLiveServerConnected]);
 
   const handleConvertPlannedOrder = async (row: DemoMd04Row) => {
     if (isLiveServerConnected) {
@@ -351,7 +446,7 @@ export function PlanningApsView() {
         <div>
           <h1 className="view-title">Planning (MD04 / MD07 / CM25 APS)</h1>
           <p className="view-subtitle">
-            Live multi-plant MRP II pegging, controller exceptions, finite-capacity Gantt with persistent PM breakdowns, and forked What-If.
+            Live multi-plant MRP II pegging, HANA date-effective BOMs (AENR), ALPGR/EWAHR splits, EQUK/EQUP quotas, EKBE/EORD & finite-capacity Gantt.
           </p>
         </div>
       </div>
@@ -372,6 +467,15 @@ export function PlanningApsView() {
         <button type="button" className={`subtab${subtab === "whatif" ? " active" : ""}`} onClick={() => setSubtab("whatif")}>
           <Play size={13} />
           <span>Forked What-If Simulator</span>
+        </button>
+        <button
+          type="button"
+          className={`subtab${subtab === "hana-mrp" ? " active" : ""}`}
+          onClick={() => setSubtab("hana-mrp")}
+          data-testid="hana-mrp-tab"
+        >
+          <Database size={13} />
+          <span>HANA MD04 & EKBE / EORD</span>
         </button>
       </div>
 
@@ -564,6 +668,258 @@ export function PlanningApsView() {
                 <div className="banner banner-info">{whatIfResult.recommendation}</div>
               </>
             )}
+          </div>
+        </div>
+      )}
+
+      {subtab === "hana-mrp" && (
+        <div data-testid="hana-mrp-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
+          {/* KPI Strip for BK-ACT-4000 Explosion */}
+          <div className="kpi-grid">
+            <div className="kpi-card">
+              <span className="kpi-label">Phantom Planned Orders</span>
+              <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
+                0 Phantom Orders
+              </span>
+              <span className="kpi-sub">BK-PHANTOM-HARNESS (SOBSL 50) blown through</span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">ALPGR G1 Encoder Split</span>
+              <span className="kpi-value mono num">14 + 6 = 20 EA</span>
+              <span className="kpi-sub">70% Heidenhain / 30% Renishaw (never 40!)</span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">EQUK / EQUP Quota Split</span>
+              <span className="kpi-value mono num">60 / 40 (12 + 8)</span>
+              <span className="kpi-sub">VEND-DE-FOUNDRY 12 · VEND-CZ-CAST 8</span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">AENR 5000000412 Cutover</span>
+              <span className="kpi-value mono num" style={{ fontSize: "var(--text-md)" }}>
+                June OLD → July CERAMIC
+              </span>
+              <span className="kpi-sub">DATUV 2026-07-01 preserved per demand date</span>
+            </div>
+          </div>
+
+          {/* HANA MD04 Multi-Level Date-Effective Explosion Table */}
+          <div className="card">
+            <div className="card-header">
+              <h2 className="card-title">
+                <Activity size={14} />
+                <span>HANA MD04 Explosion — BK-ACT-4000 (Plant 2010 · Demands 2026-06-22 & 2026-07-15)</span>
+              </h2>
+              <span className="badge badge-teal mono">As Of 2026-06-15 · MANDT 100</span>
+            </div>
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Demand Date</th>
+                    <th>Component</th>
+                    <th>Parent / Level</th>
+                    <th>SAP MRP Rule</th>
+                    <th className="align-right">Net Req</th>
+                    <th>PR / Source Allocation</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {hanaMrpRows.map((row) => (
+                    <tr
+                      key={row.id}
+                      className={selectedId === row.id ? "selected" : undefined}
+                      onClick={() => {
+                        setSelectedId(row.id);
+                        inspect({
+                          id: `${row.component}@${row.demandDate}`,
+                          kind: "HANA MD04 Explosion",
+                          area: "operations",
+                          title: `${row.component} (${row.reqQty} ${row.unit})`,
+                          status: { label: row.ruleTag, tone: "teal" },
+                          deepLink: `bomcad://${activeTenant}/operations/planning/hana/${row.id}`,
+                          sapLineage: {
+                            sourceTable: row.sapTable,
+                            sapKey: row.sapKey,
+                            mandt: "100",
+                            zzExtensions: {
+                              DEMAND_DATE: row.demandDate,
+                              RULE: row.ruleTag,
+                            },
+                          },
+                          sections: [
+                            {
+                              title: "Explosion Provenance",
+                              items: [
+                                { label: "Parent", value: row.parentMaterial, mono: true },
+                                { label: "Component", value: row.component, mono: true },
+                                { label: "Requirement Qty", value: `${row.reqQty} ${row.unit}`, mono: true },
+                                { label: "Allocation", value: `${row.plannedOrderOrPr} · ${row.vendorOrSource}` },
+                                { label: "Rule Detail", value: row.note },
+                              ],
+                            },
+                          ],
+                        });
+                      }}
+                    >
+                      <td className="mono">{row.demandDate}</td>
+                      <td className="mono" style={{ fontWeight: 700 }}>{row.component}</td>
+                      <td className="mono" style={{ fontSize: "var(--text-xs)" }}>{row.parentMaterial}</td>
+                      <td>
+                        <span
+                          className={`badge ${
+                            row.ruleTag.includes("CERAMIC") || row.ruleTag.includes("5000000412")
+                              ? "badge-blue"
+                              : row.ruleTag.includes("ALPGR")
+                                ? "badge-teal"
+                                : row.ruleTag.includes("Quota")
+                                  ? "badge-amber"
+                                  : "badge-green"
+                          }`}
+                        >
+                          {row.ruleTag}
+                        </span>
+                      </td>
+                      <td className="align-right mono num" style={{ fontWeight: 700 }}>
+                        {row.reqQty} {row.unit}
+                      </td>
+                      <td>
+                        <div className="mono" style={{ fontWeight: 600 }}>{row.vendorOrSource}</div>
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                          {row.plannedOrderOrPr}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* EKBE PO Execution History, EORD Blocked Vendor & 541/543 Subcontract Panel */}
+          <div className="card" data-testid="hana-procure-panel">
+            <div className="card-header">
+              <h2 className="card-title">
+                <PackageCheck size={14} />
+                <span>Procurement Execution (EKBE History · EORD Source List · 541/543 Subcontracting)</span>
+              </h2>
+              <span className="badge badge-red mono">PO 4500088104: +10 EA (¥125,000) Over-Billed</span>
+            </div>
+            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {hanaProcureOrders.map((po) => (
+                <div
+                  key={po.ebeln}
+                  data-testid={`hana-po-${po.ebeln}`}
+                  onClick={() =>
+                    inspect({
+                      id: `PO-${po.ebeln}`,
+                      kind: `SAP MM · ${po.pstyp}`,
+                      area: "operations",
+                      title: `${po.material} (${po.vendorId})`,
+                      status: {
+                        label: po.eordBlocked
+                          ? "EORD BLOCKED · GR/IR Imbalance"
+                          : "Subcontract Reconciled (0.00 GL 1315)",
+                        tone: po.eordBlocked ? "red" : "green",
+                      },
+                      deepLink: `bomcad://${activeTenant}/operations/planning/po/${po.ebeln}`,
+                      sapLineage: {
+                        sourceTable: "EKKO / EKPO / EKBE / EORD",
+                        sapKey: `${po.company} / Plant ${po.plant} / PO ${po.ebeln}`,
+                        mandt: "100",
+                        scalingNote: po.scalingNote,
+                        zzExtensions: {
+                          VENDOR: po.vendorId,
+                          ...(po.eordBlocked ? { EORD_NOTKZ: "X (BLOCKED)" } : {}),
+                          ...(po.fixedAlternativeVendor ? { EORD_FIXED_ALT: po.fixedAlternativeVendor } : {}),
+                        },
+                      },
+                      sections: [
+                        {
+                          title: "EKBE Execution & Reconciliation",
+                          items: [
+                            { label: "Ordered / Net Recv / Open GR", value: `${po.orderedQty} / ${po.netReceivedQty} / ${po.openGrQty} EA`, mono: true },
+                            { label: "Invoiced Qty", value: `${po.invoicedQty} EA`, mono: true },
+                            {
+                              label: "GR/IR Imbalance",
+                              value: `${po.grIrImbalanceQty > 0 ? `+${po.grIrImbalanceQty} EA` : "0 EA"} (${po.grIrImbalanceValue})`,
+                              mono: true,
+                              tone: po.grIrImbalanceQty > 0 ? "red" : "green",
+                            },
+                            { label: "EORD Status", value: po.eordNote },
+                          ],
+                        },
+                      ],
+                    })
+                  }
+                  style={{
+                    padding: 12,
+                    borderRadius: "var(--radius-md)",
+                    border: `1px solid ${po.eordBlocked ? "rgba(229, 72, 77, 0.45)" : "var(--border-hairline)"}`,
+                    background: "var(--bg-panel)",
+                    cursor: "pointer",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <strong className="mono" style={{ fontSize: "var(--text-md)" }}>PO {po.ebeln}</strong>
+                      <span className="badge badge-teal mono">{po.material}</span>
+                      <span className="badge badge-neutral mono">{po.pstyp}</span>
+                      <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                        {po.vendorId} ({po.vendorName}) · {po.company}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {po.grIrImbalanceQty > 0 && (
+                        <span className="badge badge-red mono num">
+                          GR/IR Imbalance: +{po.grIrImbalanceQty} EA ({po.grIrImbalanceValue})
+                        </span>
+                      )}
+                      {po.eordBlocked && (
+                        <span className="badge badge-red" data-testid={`eord-blocked-${po.ebeln}`}>
+                          <Ban size={11} />
+                          <span>EORD BLOCKED ({po.vendorId})</span>
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="kpi-grid">
+                    <div className="kpi-card">
+                      <span className="kpi-label">Ordered / Unit Price</span>
+                      <span className="kpi-value mono num" style={{ fontSize: "var(--text-md)" }}>
+                        {po.orderedQty} EA @ {po.unitPrice}
+                      </span>
+                      <span className="kpi-sub mono">Total {po.poTotal} ({po.scalingNote})</span>
+                    </div>
+                    <div className="kpi-card">
+                      <span className="kpi-label">Net Received / Open GR</span>
+                      <span className="kpi-value mono num" style={{ fontSize: "var(--text-md)" }}>
+                        {po.netReceivedQty} Recv · {po.openGrQty} Open GR
+                      </span>
+                      <span className="kpi-sub mono">Invoiced: {po.invoicedQty} EA</span>
+                    </div>
+                    <div className="kpi-card">
+                      <span className="kpi-label">Source List / Subcon Status</span>
+                      <span className="kpi-value" style={{ fontSize: "var(--text-sm)", color: po.eordBlocked ? "var(--status-red)" : "var(--status-green)" }}>
+                        {po.eordBlocked ? `Routed → ${po.fixedAlternativeVendor}` : "GL 1315 Reconciled (0.00 Δ)"}
+                      </span>
+                      <span className="kpi-sub">{po.subcontractSummary ?? po.eordNote}</span>
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {po.ekbeTimeline.map((step) => (
+                      <span key={step} className="badge badge-neutral mono">
+                        {step}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       )}

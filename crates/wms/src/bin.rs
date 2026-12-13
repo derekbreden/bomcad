@@ -52,10 +52,14 @@ impl WarehouseZone {
     pub fn required_for_bucket(bucket: &StockBucket) -> Option<Self> {
         match bucket {
             StockBucket::ProjectQStock(_) => Some(Self::ProjectQZone),
-            StockBucket::Quarantine | StockBucket::Blocked => Some(Self::QuarantineZone),
+            StockBucket::Quarantine | StockBucket::Blocked | StockBucket::CustomerReturns => {
+                Some(Self::QuarantineZone)
+            }
             StockBucket::Unrestricted
             | StockBucket::InTransit
-            | StockBucket::AtSubcontractor { .. } => None,
+            | StockBucket::AtSubcontractor { .. }
+            | StockBucket::SalesOrderEStock { .. }
+            | StockBucket::VendorConsignmentKStock { .. } => None,
         }
     }
 }

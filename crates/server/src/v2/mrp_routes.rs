@@ -411,7 +411,10 @@ fn hydrate_live_tenant_mrp(
             StockBucket::Quarantine
             | StockBucket::InTransit
             | StockBucket::Blocked
-            | StockBucket::AtSubcontractor { .. } => {}
+            | StockBucket::AtSubcontractor { .. }
+            | StockBucket::SalesOrderEStock { .. }
+            | StockBucket::VendorConsignmentKStock { .. }
+            | StockBucket::CustomerReturns => {}
         }
     }
 

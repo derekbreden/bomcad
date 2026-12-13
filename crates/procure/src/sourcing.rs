@@ -379,6 +379,92 @@ pub fn best_source_for(
     Ok(ranked.remove(0))
 }
 
+/// Evaluates eligible sources for `(part_id, plant, qty)` while enforcing SAP `EORD` source-list
+/// rules: strictly excludes any vendor with `NOTKZ='X'` (`is_blocked == true`) and prioritizes
+/// an active non-blocked fixed vendor (`FESKZ='X'`, `is_fixed == true`) ahead of cost ranking.
+#[allow(clippy::too_many_arguments)]
+pub fn rank_sources_for_with_eord(
+    vendors: &[Vendor],
+    pirs: &[PurchasingInfoRecord],
+    eord_rules: &[crate::sap_extensions::SourceListRule],
+    part_id: &PartId,
+    plant: &PlantId,
+    qty: Decimal,
+    currency_opt: Option<Currency>,
+    fx_table: Option<&FxTable>,
+    as_of: NaiveDate,
+) -> ErpResult<Vec<SourceOption>> {
+    use crate::sap_extensions::{SourceListCheckOutcome, check_source_list_vendor};
+
+    let filtered_vendors: Vec<Vendor> = vendors
+        .iter()
+        .filter(|v| {
+            !check_source_list_vendor(eord_rules, part_id, plant, &v.id, as_of).is_blocked()
+        })
+        .cloned()
+        .collect();
+
+    if filtered_vendors.is_empty() && !vendors.is_empty() {
+        return Err(ErpError::Validation(format!(
+            "all candidate vendors for part '{}' in plant '{}' are blocked by EORD.NOTKZ='X'",
+            part_id, plant
+        )));
+    }
+
+    let mut ranked = rank_sources_for(
+        &filtered_vendors,
+        pirs,
+        part_id,
+        qty,
+        currency_opt,
+        fx_table,
+        as_of,
+    )?;
+
+    // Promote active non-blocked EORD fixed vendor (`FESKZ='X'`) to the top while preserving
+    // cost/lead/rank ordering among non-fixed sources.
+    ranked.sort_by(|a, b| {
+        let a_fixed = matches!(
+            check_source_list_vendor(eord_rules, part_id, plant, &a.vendor_id, as_of),
+            SourceListCheckOutcome::Allowed { is_fixed: true }
+        );
+        let b_fixed = matches!(
+            check_source_list_vendor(eord_rules, part_id, plant, &b.vendor_id, as_of),
+            SourceListCheckOutcome::Allowed { is_fixed: true }
+        );
+        b_fixed.cmp(&a_fixed)
+    });
+
+    Ok(ranked)
+}
+
+/// Finds the optimal non-blocked vendor source respecting SAP `EORD` (`NOTKZ='X'` / `FESKZ='X'`).
+#[allow(clippy::too_many_arguments)]
+pub fn best_source_for_with_eord(
+    vendors: &[Vendor],
+    pirs: &[PurchasingInfoRecord],
+    eord_rules: &[crate::sap_extensions::SourceListRule],
+    part_id: &PartId,
+    plant: &PlantId,
+    qty: Decimal,
+    currency_opt: Option<Currency>,
+    fx_table: Option<&FxTable>,
+    as_of: NaiveDate,
+) -> ErpResult<SourceOption> {
+    let mut ranked = rank_sources_for_with_eord(
+        vendors,
+        pirs,
+        eord_rules,
+        part_id,
+        plant,
+        qty,
+        currency_opt,
+        fx_table,
+        as_of,
+    )?;
+    Ok(ranked.remove(0))
+}
+
 /// Event-sourced repository for Vendor Master and Purchasing Info Records.
 #[derive(Debug, Clone, Default)]
 pub struct SourcingCatalog {

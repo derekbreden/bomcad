@@ -25,6 +25,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { useAppState } from "../state/AppStateContext";
+import { isHanaSandboxTenant } from "../data/hanaSandboxData";
 import {
   BUSINESS_PROFILE_META,
   DESTINATIONS,
@@ -153,6 +154,16 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
           </span>
           <span>{profileMeta ? profileMeta.short : profileKey}</span>
         </div>
+        {isHanaSandboxTenant(activeTenant) && (
+          <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 2 }}>
+            <span className="badge badge-teal mono" data-testid="sidebar-hana-mandt">
+              BKQ · MANDT 100
+            </span>
+            <span className="badge badge-green" data-testid="sidebar-pii-masked">
+              PII MASKED
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Level 3: Clean Area Destinations */}

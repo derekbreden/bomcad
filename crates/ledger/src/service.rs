@@ -486,7 +486,9 @@ impl LedgerService {
 
         let fx_rate = resolve_fx_rate(policy, tx_ccy, func_ccy, movement.posting_date, movement.fx_rate)?;
         let stock_event_id = stock_event_id_override.unwrap_or_else(EventId::now);
-        let journal_event_id = if movement.movement_type.is_financial() {
+        let journal_event_id = if movement.movement_type.is_financial()
+            && !movement.bucket.is_vendor_consignment_k()
+        {
             Some(journal_event_id_override.unwrap_or_else(EventId::now))
         } else {
             None
@@ -1687,14 +1689,98 @@ impl LedgerService {
     ) -> ErpResult<BuiltMovement> {
         if matches!(
             m.bucket,
-            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+            StockBucket::InTransit
+                | StockBucket::AtSubcontractor { .. }
+                | StockBucket::CustomerReturns
         ) {
             return Err(ErpError::Validation(format!(
                 "GoodsReceiptPo cannot receive directly into {:?} bucket",
                 m.bucket
             )));
         }
+        if let StockBucket::SalesOrderEStock { sales_order_id } = &m.bucket
+            && sales_order_id.trim().is_empty()
+        {
+            return Err(ErpError::Validation(
+                "GoodsReceiptPo into SalesOrderEStock requires a non-empty sales_order_id".into(),
+            ));
+        }
         validate_q_stock_wbs(&m.bucket, m.wbs_id.as_ref())?;
+
+        if let StockBucket::VendorConsignmentKStock { vendor_id } = &m.bucket {
+            if vendor_id.trim().is_empty() {
+                return Err(ErpError::Validation(
+                    "GoodsReceiptPo into VendorConsignmentKStock requires a non-empty vendor_id"
+                        .into(),
+                ));
+            }
+            if m.unit_cost.is_some_and(|c| !c.is_zero()) {
+                return Err(ErpError::Validation(
+                    "GoodsReceiptPo into VendorConsignmentKStock must be zero-cost ($0.00 GL value until 411 K withdrawal)"
+                        .into(),
+                ));
+            }
+            let dest_key = StockKey::new(
+                m.company.clone(),
+                m.plant.clone(),
+                m.storage_location.clone(),
+                m.part_id.clone(),
+                m.bucket.clone(),
+                m.lot_id.clone(),
+                m.serial_no.clone(),
+            );
+            ensure_serial_not_on_hand(ledger, &dest_key)?;
+            let dest_class = ledger
+                .position(&dest_key)
+                .filter(|p| p.on_hand > Decimal::ZERO)
+                .map(|p| p.inventory_class)
+                .unwrap_or(part_cfg.inventory_class);
+            let layer_id = layer_id_for_receipt(part_cfg.valuation_method, &dest_key, stock_event_id);
+            let layer_delta = LayerDelta {
+                stock_key: dest_key.clone(),
+                layer_id,
+                received_at: occurred_at,
+                source_event_id: stock_event_id,
+                unit_cost: Decimal::ZERO,
+                qty_delta: base_qty.value,
+                value_delta: Decimal::ZERO,
+                currency: func_ccy,
+                base_unit: part_cfg.base_unit,
+                inventory_class: dest_class,
+                valuation_method: part_cfg.valuation_method,
+            };
+            let payload = StockEventPayload {
+                movement_type: MovementType::GoodsReceiptPo,
+                sap_code: "101-K".to_string(),
+                part_id: m.part_id.clone(),
+                posting_date: m.posting_date,
+                reference: m.reference.clone(),
+                base_unit: part_cfg.base_unit,
+                base_qty: base_qty.value,
+                tx_qty: m.qty,
+                currency: func_ccy,
+                valuation_method: part_cfg.valuation_method,
+                inventory_class: dest_class,
+                total_value: Decimal::ZERO,
+                variance_account: None,
+                variance_amount: None,
+                source_key: None,
+                dest_key: Some(dest_key),
+                lot_id: m.lot_id.clone(),
+                serial_no: m.serial_no.clone(),
+                order_id: m.order_id.clone(),
+                wbs_id: None,
+                partner_company: m.partner_company.clone(),
+                wip_delta: Decimal::ZERO,
+                layer_deltas: vec![layer_delta],
+                reservation_deltas: vec![],
+                journal_event_id: None,
+                paired_event_id: None,
+                reason: m.reason.clone(),
+            };
+            return Ok((payload, None, None));
+        }
+
         let unit_cost = m.unit_cost.ok_or_else(|| {
             ErpError::Validation("GoodsReceiptPo requires unit_cost".into())
         })?;
@@ -2012,12 +2098,23 @@ impl LedgerService {
     ) -> ErpResult<BuiltMovement> {
         if matches!(
             m.bucket,
-            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+            StockBucket::InTransit
+                | StockBucket::AtSubcontractor { .. }
+                | StockBucket::VendorConsignmentKStock { .. }
+                | StockBucket::CustomerReturns
         ) {
             return Err(ErpError::Validation(format!(
                 "GoodsReceiptFromOrder cannot receive directly into {:?} bucket",
                 m.bucket
             )));
+        }
+        if let StockBucket::SalesOrderEStock { sales_order_id } = &m.bucket
+            && sales_order_id.trim().is_empty()
+        {
+            return Err(ErpError::Validation(
+                "GoodsReceiptFromOrder into SalesOrderEStock requires a non-empty sales_order_id"
+                    .into(),
+            ));
         }
         validate_q_stock_wbs(&m.bucket, m.wbs_id.as_ref())?;
 
@@ -2175,13 +2272,21 @@ impl LedgerService {
         let dest_bucket = m.dest_bucket.clone().unwrap_or_else(|| m.bucket.clone());
         if matches!(
             m.bucket,
-            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+            StockBucket::InTransit
+                | StockBucket::AtSubcontractor { .. }
+                | StockBucket::SalesOrderEStock { .. }
+                | StockBucket::VendorConsignmentKStock { .. }
+                | StockBucket::CustomerReturns
         ) || matches!(
             dest_bucket,
-            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+            StockBucket::InTransit
+                | StockBucket::AtSubcontractor { .. }
+                | StockBucket::SalesOrderEStock { .. }
+                | StockBucket::VendorConsignmentKStock { .. }
+                | StockBucket::CustomerReturns
         ) {
             return Err(ErpError::Validation(
-                "StorageTransfer cannot move to/from InTransit or AtSubcontractor; use StoShip/StoReceive or TransferToSubcontractor/ReceiveFromSubcontractor".into(),
+                "StorageTransfer cannot move to/from special stock buckets (InTransit, AtSubcontractor, SalesOrderEStock, VendorConsignmentKStock, CustomerReturns)".into(),
             ));
         }
 
@@ -2259,11 +2364,16 @@ impl LedgerService {
         let dest_bucket = m.dest_bucket.clone().unwrap_or_else(|| m.bucket.clone());
         if matches!(
             dest_bucket,
-            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+            StockBucket::InTransit
+                | StockBucket::AtSubcontractor { .. }
+                | StockBucket::SalesOrderEStock { .. }
+                | StockBucket::VendorConsignmentKStock { .. }
+                | StockBucket::CustomerReturns
         ) {
-            return Err(ErpError::Validation(
-                "PlantTransfer (301) cannot target InTransit or AtSubcontractor".into(),
-            ));
+            return Err(ErpError::Validation(format!(
+                "PlantTransfer (301) cannot target {:?} bucket",
+                dest_bucket
+            )));
         }
 
         let dest_loc = m
@@ -2388,12 +2498,16 @@ impl LedgerService {
         let dest_bucket = m.dest_bucket.clone().unwrap_or(StockBucket::Unrestricted);
         if matches!(
             dest_bucket,
-            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+            StockBucket::InTransit
+                | StockBucket::AtSubcontractor { .. }
+                | StockBucket::SalesOrderEStock { .. }
+                | StockBucket::VendorConsignmentKStock { .. }
+                | StockBucket::CustomerReturns
         ) {
-            return Err(ErpError::Validation(
-                "StoReceive (101-STO) destination bucket cannot be InTransit or AtSubcontractor"
-                    .into(),
-            ));
+            return Err(ErpError::Validation(format!(
+                "StoReceive (101-STO) destination bucket cannot be {:?}",
+                dest_bucket
+            )));
         }
 
         let in_transit_key = StockKey::new(
@@ -2550,11 +2664,16 @@ impl LedgerService {
         let dest_bucket = m.dest_bucket.clone().unwrap_or(StockBucket::Unrestricted);
         if matches!(
             dest_bucket,
-            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+            StockBucket::InTransit
+                | StockBucket::AtSubcontractor { .. }
+                | StockBucket::SalesOrderEStock { .. }
+                | StockBucket::VendorConsignmentKStock { .. }
+                | StockBucket::CustomerReturns
         ) {
-            return Err(ErpError::Validation(
-                "StoReceive destination bucket cannot be InTransit or AtSubcontractor".into(),
-            ));
+            return Err(ErpError::Validation(format!(
+                "StoReceive destination bucket cannot be {:?}",
+                dest_bucket
+            )));
         }
         validate_q_stock_wbs(&dest_bucket, m.wbs_id.as_ref())?;
 
@@ -3042,10 +3161,14 @@ impl LedgerService {
         journal_event_id: Option<EventId>,
         actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
-        if matches!(m.bucket, StockBucket::InTransit) {
-            return Err(ErpError::Validation(
-                "cannot scrap InTransit stock directly".into(),
-            ));
+        if matches!(
+            m.bucket,
+            StockBucket::InTransit | StockBucket::VendorConsignmentKStock { .. }
+        ) {
+            return Err(ErpError::Validation(format!(
+                "cannot scrap {:?} stock directly",
+                m.bucket
+            )));
         }
 
         let source_key = StockKey::new(
@@ -3171,7 +3294,11 @@ impl LedgerService {
     ) -> ErpResult<BuiltMovement> {
         if matches!(
             m.bucket,
-            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+            StockBucket::InTransit
+                | StockBucket::AtSubcontractor { .. }
+                | StockBucket::SalesOrderEStock { .. }
+                | StockBucket::VendorConsignmentKStock { .. }
+                | StockBucket::CustomerReturns
         ) {
             return Err(ErpError::Validation(format!(
                 "cannot post cycle-count adjustment directly to {:?} bucket",
@@ -3440,7 +3567,12 @@ impl LedgerService {
     ) -> ErpResult<BuiltMovement> {
         if matches!(
             m.bucket,
-            StockBucket::Quarantine | StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+            StockBucket::Quarantine
+                | StockBucket::InTransit
+                | StockBucket::AtSubcontractor { .. }
+                | StockBucket::SalesOrderEStock { .. }
+                | StockBucket::VendorConsignmentKStock { .. }
+                | StockBucket::CustomerReturns
         ) {
             return Err(ErpError::Validation(format!(
                 "MoveToQuarantine (322) invalid source bucket {:?}",
@@ -3508,7 +3640,12 @@ impl LedgerService {
         let dest_bucket = m.dest_bucket.clone().unwrap_or(StockBucket::Unrestricted);
         if matches!(
             dest_bucket,
-            StockBucket::Quarantine | StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+            StockBucket::Quarantine
+                | StockBucket::InTransit
+                | StockBucket::AtSubcontractor { .. }
+                | StockBucket::SalesOrderEStock { .. }
+                | StockBucket::VendorConsignmentKStock { .. }
+                | StockBucket::CustomerReturns
         ) {
             return Err(ErpError::Validation(format!(
                 "ReleaseFromQuarantine (321) invalid destination bucket {:?}",
@@ -4010,7 +4147,11 @@ impl LedgerService {
         let dest_bucket = m.dest_bucket.clone().unwrap_or(StockBucket::Unrestricted);
         if matches!(
             dest_bucket,
-            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+            StockBucket::InTransit
+                | StockBucket::AtSubcontractor { .. }
+                | StockBucket::SalesOrderEStock { .. }
+                | StockBucket::VendorConsignmentKStock { .. }
+                | StockBucket::CustomerReturns
         ) {
             return Err(ErpError::Validation(format!(
                 "ReceiveFromSubcontractor (101-SUB) invalid destination bucket {dest_bucket:?}"
@@ -4403,7 +4544,11 @@ impl LedgerService {
     ) -> ErpResult<BuiltMovement> {
         if matches!(
             m.bucket,
-            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+            StockBucket::InTransit
+                | StockBucket::AtSubcontractor { .. }
+                | StockBucket::SalesOrderEStock { .. }
+                | StockBucket::VendorConsignmentKStock { .. }
+                | StockBucket::CustomerReturns
         ) {
             return Err(ErpError::Validation(format!(
                 "LandedCostCapitalization cannot target {:?} bucket",
@@ -5723,4 +5868,145 @@ fn checked_add_dec(a: Decimal, b: Decimal, ctx: &str) -> ErpResult<Decimal> {
 fn checked_sub_dec(a: Decimal, b: Decimal, ctx: &str) -> ErpResult<Decimal> {
     a.checked_sub(b)
         .ok_or_else(|| ErpError::Validation(format!("{ctx}: numeric overflow ({a} - {b})")))
+}
+
+#[cfg(test)]
+mod special_stock_tests {
+    use super::*;
+    use bomcad_erp_core::{InMemoryEventStore, Unit};
+
+    #[test]
+    fn sap_special_stock_buckets_serde_isolation_and_zero_cost_consignment() {
+        let e_bucket = StockBucket::SalesOrderEStock {
+            sales_order_id: "0000501887".to_string(),
+        };
+        let k_bucket = StockBucket::VendorConsignmentKStock {
+            vendor_id: "0000100042".to_string(),
+        };
+        let ret_bucket = StockBucket::CustomerReturns;
+
+        for b in [&e_bucket, &k_bucket, &ret_bucket] {
+            assert!(!b.is_general_available());
+            assert!(!b.can_issue_or_deliver());
+            assert!(!b.can_reserve());
+            let encoded = serde_json::to_string(b).unwrap();
+            let decoded: StockBucket = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(&decoded, b);
+        }
+        assert_eq!(e_bucket.to_string(), "sales_order_e:0000501887");
+        assert_eq!(k_bucket.to_string(), "vendor_consignment_k:0000100042");
+        assert_eq!(ret_bucket.to_string(), "customer_returns");
+
+        // Standard-cost part receives 100 EA into VendorConsignmentKStock at $0.00 GL value:
+        // must succeed with zero journal entry, zero GL balance, zero available, and reconciled=true!
+        let store = InMemoryEventStore::new();
+        let actor = Actor::system_admin("test-admin");
+        let company = CompanyCode::from("2000");
+        let plant = PlantId::from("2010");
+        let part = PartId::from("BK-SEAL-CONS");
+        let date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let policy = LedgerPolicy::new(Currency::EUR).with_part(PartValuationConfig::new(
+            part.clone(),
+            Unit::Ea,
+            ValuationMethod::StandardCost {
+                standard_unit_cost: Decimal::from(25),
+            },
+            InventoryClass::Raw,
+            Currency::EUR,
+        ));
+
+        let mut cons_req = MovementRequest::goods_receipt_po(
+            company.clone(),
+            plant.clone(),
+            "0001",
+            part.clone(),
+            Qty::each(100),
+            Decimal::ZERO,
+            date,
+            "PO-CONS-101K",
+        );
+        cons_req.bucket = k_bucket.clone();
+        let cons_res = LedgerService::post_movement(&store, &actor, &policy, cons_req).unwrap();
+        assert!(cons_res.journal_entry.is_none());
+        assert_eq!(cons_res.total_value.amount, Decimal::ZERO);
+
+        // Non-zero unit cost into VendorConsignmentKStock MUST be rejected.
+        let mut bad_cons = MovementRequest::goods_receipt_po(
+            company.clone(),
+            plant.clone(),
+            "0001",
+            part.clone(),
+            Qty::each(10),
+            Decimal::from(25),
+            date,
+            "PO-CONS-BAD",
+        );
+        bad_cons.bucket = k_bucket.clone();
+        assert!(LedgerService::post_movement(&store, &actor, &policy, bad_cons).is_err());
+
+        // Normal unrestricted receipt of 10 EA at EUR 25 + MTO E-stock receipt of 5 EA at EUR 25.
+        LedgerService::post_movement(
+            &store,
+            &actor,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                company.clone(),
+                plant.clone(),
+                "0001",
+                part.clone(),
+                Qty::each(10),
+                Decimal::from(25),
+                date,
+                "PO-OWN-101",
+            ),
+        )
+        .unwrap();
+
+        let mut e_req = MovementRequest::goods_receipt_po(
+            company.clone(),
+            plant.clone(),
+            "0001",
+            part.clone(),
+            Qty::each(5),
+            Decimal::from(25),
+            date,
+            "PO-MTO-101E",
+        );
+        e_req.bucket = e_bucket.clone();
+        LedgerService::post_movement(&store, &actor, &policy, e_req).unwrap();
+
+        // StorageTransfer from consignment K-stock or E-stock MUST be rejected.
+        let mut bad_xfer = MovementRequest::storage_transfer(
+            company.clone(),
+            plant.clone(),
+            "0001",
+            "0002",
+            part.clone(),
+            Qty::each(5),
+            date,
+            "XFER-BAD",
+        );
+        bad_xfer.bucket = k_bucket;
+        assert!(LedgerService::post_movement(&store, &actor, &policy, bad_xfer).is_err());
+
+        let ledger = StockLedger::project(&store, &company).unwrap();
+        let summary = ledger.part_summary(&part);
+        assert_eq!(summary.unrestricted, Decimal::from(10));
+        assert_eq!(summary.available, Decimal::from(10));
+        assert_eq!(summary.sales_order_e_stock, Decimal::from(5));
+        assert_eq!(summary.vendor_consignment_k_stock, Decimal::from(100));
+        assert_eq!(summary.customer_returns, Decimal::ZERO);
+        // Owned inventory value = (10 + 5) * 25 = 375 EUR; consignment 100 EA = 0 EUR!
+        assert_eq!(summary.total_value, Decimal::from(375));
+        assert_eq!(
+            ledger.weighted_average_cost(&plant, &part),
+            Some(Decimal::from(25))
+        );
+
+        let recon = ledger.reconcile();
+        assert!(recon.is_reconciled, "reconcile failed: {recon:?}");
+        assert_eq!(recon.subledger_stock_value, Decimal::from(375));
+        assert_eq!(recon.gl_inventory_total, Decimal::from(375));
+        assert_eq!(recon.difference, Decimal::ZERO);
+    }
 }

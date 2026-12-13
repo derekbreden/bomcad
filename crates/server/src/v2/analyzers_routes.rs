@@ -564,7 +564,10 @@ pub async fn post_analyze_shortage(
             StockBucket::Quarantine
             | StockBucket::Blocked
             | StockBucket::InTransit
-            | StockBucket::AtSubcontractor { .. } => {}
+            | StockBucket::AtSubcontractor { .. }
+            | StockBucket::SalesOrderEStock { .. }
+            | StockBucket::VendorConsignmentKStock { .. }
+            | StockBucket::CustomerReturns => {}
         }
     }
 

@@ -277,6 +277,24 @@ export interface InspectorSection {
   items: InspectorProperty[];
 }
 
+export interface SapSourceLineage {
+  sourceTable: string;
+  sapKey: string;
+  mandt?: string;
+  scalingNote?: string;
+  zzExtensions?: Record<string, string>;
+  rawColumnCount?: number;
+}
+
+export interface HanaSandboxDelta {
+  id: string;
+  entity: string;
+  recordId: string;
+  action: string;
+  detail: string;
+  timestamp: string;
+}
+
 export interface InspectedRecord {
   id: string;
   kind: string;
@@ -291,6 +309,7 @@ export interface InspectedRecord {
   version?: number;
   updatedAt?: string;
   sections: InspectorSection[];
+  sapLineage?: SapSourceLineage;
 }
 
 export interface TenantSummary {

@@ -1066,6 +1066,12 @@ pub fn overlay_live_stock_on_materials_for_build(
                 // Out at outside vendor (anodize/heat-treat/subcontract): excluded from on-hand available
                 acc.in_transit += pos.on_hand;
             }
+            StockBucket::SalesOrderEStock { .. }
+            | StockBucket::VendorConsignmentKStock { .. }
+            | StockBucket::CustomerReturns => {
+                // Dedicated MTO sales-order E-stock, vendor consignment K-stock, and customer
+                // returns are STRICTLY EXCLUDED from general Engineering `live_available`!
+            }
         }
     }
 

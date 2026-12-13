@@ -1090,7 +1090,9 @@ impl ScanSession {
         }
         if matches!(
             input.bucket,
-            StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+            StockBucket::InTransit
+                | StockBucket::AtSubcontractor { .. }
+                | StockBucket::VendorConsignmentKStock { .. }
         ) {
             return Err(WmsError::Validation(format!(
                 "cannot put away {:?} stock into physical bin",
@@ -2883,7 +2885,11 @@ impl WmsProjection {
 
         for pos in ledger.positions() {
             if pos.key.plant == self.plant
-                && !matches!(pos.key.bucket, StockBucket::AtSubcontractor { .. })
+                && !matches!(
+                    pos.key.bucket,
+                    StockBucket::AtSubcontractor { .. }
+                        | StockBucket::VendorConsignmentKStock { .. }
+                )
             {
                 let k = (
                     pos.key.part_id.clone(),
@@ -2992,32 +2998,35 @@ impl WmsProjection {
 
 fn validate_zone_bucket_isolation(bin: &BinLocation, bucket: &StockBucket) -> WmsResult<()> {
     match bucket {
-        StockBucket::InTransit | StockBucket::AtSubcontractor { .. } => Err(WmsError::Validation(
-            format!("cannot store {:?} stock in a physical bin", bucket),
-        )),
+        StockBucket::InTransit
+        | StockBucket::AtSubcontractor { .. }
+        | StockBucket::VendorConsignmentKStock { .. } => Err(WmsError::Validation(format!(
+            "cannot store {:?} stock in a physical bin",
+            bucket
+        ))),
         StockBucket::ProjectQStock(_) if bin.zone != WarehouseZone::ProjectQZone => {
             Err(WmsError::Validation(format!(
                 "Project Q-stock must be stored in ProjectQZone, bin '{}' is {}",
                 bin.bin_id, bin.zone
             )))
         }
-        StockBucket::Quarantine | StockBucket::Blocked
+        StockBucket::Quarantine | StockBucket::Blocked | StockBucket::CustomerReturns
             if bin.zone != WarehouseZone::QuarantineZone =>
         {
             Err(WmsError::Validation(format!(
-                "Quarantine/Blocked stock must be stored in QuarantineZone, bin '{}' is {}",
+                "Quarantine/Blocked/CustomerReturns stock must be stored in QuarantineZone, bin '{}' is {}",
                 bin.bin_id, bin.zone
             )))
         }
-        StockBucket::Unrestricted
+        StockBucket::Unrestricted | StockBucket::SalesOrderEStock { .. }
             if matches!(
                 bin.zone,
                 WarehouseZone::ProjectQZone | WarehouseZone::QuarantineZone
             ) =>
         {
             Err(WmsError::Validation(format!(
-                "Unrestricted stock cannot be placed into isolated zone {}",
-                bin.zone
+                "{:?} stock cannot be placed into isolated zone {}",
+                bucket, bin.zone
             )))
         }
         _ => Ok(()),

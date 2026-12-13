@@ -51,6 +51,17 @@ export const DEMO_TENANTS: TenantSummary[] = [
     wal_mode: true,
     reader_pool_size: 8,
   },
+  {
+    slug: "brenner-kessler-bkq",
+    legal_name: "Brenner-Kessler Industrial (BKQ HANA Sandbox)",
+    business_profile: "enterprise_mfg",
+    schema_version: 2,
+    last_seq: 8640,
+    event_count: 8640,
+    companies: ["1000", "2000", "3000"],
+    wal_mode: true,
+    reader_pool_size: 8,
+  },
 ];
 
 // ============================================================================

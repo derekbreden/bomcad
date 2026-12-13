@@ -81,6 +81,12 @@ pub struct PartStockSummary {
     pub blocked: Decimal,
     #[serde(default, with = "rust_decimal::serde::str")]
     pub at_subcontractor: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub sales_order_e_stock: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub vendor_consignment_k_stock: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub customer_returns: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_on_hand: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
@@ -479,6 +485,9 @@ impl StockLedger {
             in_transit: Decimal::ZERO,
             blocked: Decimal::ZERO,
             at_subcontractor: Decimal::ZERO,
+            sales_order_e_stock: Decimal::ZERO,
+            vendor_consignment_k_stock: Decimal::ZERO,
+            customer_returns: Decimal::ZERO,
             total_on_hand: Decimal::ZERO,
             fifo_layer_value: Decimal::ZERO,
             total_value: Decimal::ZERO,
@@ -501,7 +510,11 @@ impl StockLedger {
             summary.base_unit = Some(pos.base_unit);
             summary.total_on_hand += pos.on_hand;
 
-            let val = pos.total_value();
+            let val = if pos.key.bucket.is_vendor_consignment_k() {
+                Decimal::ZERO
+            } else {
+                pos.total_value()
+            };
             summary.total_value += val;
             if matches!(pos.valuation_method, ValuationMethod::Fifo) {
                 summary.fifo_layer_value += val;
@@ -525,22 +538,32 @@ impl StockLedger {
                 StockBucket::InTransit => summary.in_transit += pos.on_hand,
                 StockBucket::Blocked => summary.blocked += pos.on_hand,
                 StockBucket::AtSubcontractor { .. } => summary.at_subcontractor += pos.on_hand,
+                StockBucket::SalesOrderEStock { .. } => {
+                    summary.sales_order_e_stock += pos.on_hand;
+                }
+                StockBucket::VendorConsignmentKStock { .. } => {
+                    summary.vendor_consignment_k_stock += pos.on_hand;
+                }
+                StockBucket::CustomerReturns => summary.customer_returns += pos.on_hand,
             }
         }
 
         // General available stock is strictly unrestricted minus unrestricted reservations;
-        // project-dedicated Q-stock (1330), quarantine, in-transit, blocked, and subcontractor
-        // stock are isolated and must NEVER leak into general available stock.
+        // project-dedicated Q-stock (1330), quarantine, in-transit, blocked, subcontractor,
+        // sales-order E-stock, vendor consignment K-stock, and customer returns are isolated
+        // and must NEVER leak into general available stock.
         summary.available = (summary.unrestricted - summary.reserved).max(Decimal::ZERO);
 
         summary
     }
 
-    /// Weighted average unit cost for a part across a plant (all buckets with `on_hand > 0`).
+    /// Weighted average unit cost for a part across a plant (owned buckets with `on_hand > 0`,
+    /// excluding vendor-owned consignment `K` stock).
     pub fn weighted_average_cost(&self, plant: &PlantId, part_id: &PartId) -> Option<Decimal> {
         let s = self.summary_filtered(part_id, Some(plant), None);
-        if s.total_on_hand > Decimal::ZERO {
-            Some(s.total_value / s.total_on_hand)
+        let owned_on_hand = s.total_on_hand - s.vendor_consignment_k_stock;
+        if owned_on_hand > Decimal::ZERO {
+            Some(s.total_value / owned_on_hand)
         } else {
             None
         }
@@ -589,18 +612,50 @@ impl StockLedger {
             .collect()
     }
 
-    /// Sum of open FIFO layer inventory values across all FIFO-valued positions.
+    pub fn sales_order_e_stock_positions(&self) -> Vec<&StockPosition> {
+        self.positions
+            .values()
+            .filter(|p| {
+                !p.on_hand.is_zero() && matches!(p.key.bucket, StockBucket::SalesOrderEStock { .. })
+            })
+            .collect()
+    }
+
+    pub fn vendor_consignment_k_positions(&self) -> Vec<&StockPosition> {
+        self.positions
+            .values()
+            .filter(|p| {
+                !p.on_hand.is_zero()
+                    && matches!(p.key.bucket, StockBucket::VendorConsignmentKStock { .. })
+            })
+            .collect()
+    }
+
+    pub fn customer_returns_positions(&self) -> Vec<&StockPosition> {
+        self.positions
+            .values()
+            .filter(|p| !p.on_hand.is_zero() && matches!(p.key.bucket, StockBucket::CustomerReturns))
+            .collect()
+    }
+
+    /// Sum of open FIFO layer inventory values across all owned FIFO-valued positions
+    /// (excluding vendor-owned consignment `K` stock).
     pub fn total_fifo_layer_value(&self) -> Decimal {
         self.positions
             .values()
-            .filter(|p| matches!(p.valuation_method, ValuationMethod::Fifo))
+            .filter(|p| {
+                !p.key.bucket.is_vendor_consignment_k()
+                    && matches!(p.valuation_method, ValuationMethod::Fifo)
+            })
             .fold(Decimal::ZERO, |acc, p| acc + p.total_value())
     }
 
-    /// Total subledger value of all physical, in-transit, subcontractor, and tracked bar-remnant stock.
+    /// Total subledger value of all owned physical, in-transit, subcontractor, and tracked
+    /// bar-remnant stock (excluding vendor-owned consignment `K` stock).
     pub fn total_stock_value(&self) -> Decimal {
         self.positions
             .values()
+            .filter(|p| !p.key.bucket.is_vendor_consignment_k())
             .fold(self.remnant_raw_value, |acc, p| acc + p.total_value())
     }
 
@@ -695,6 +750,11 @@ impl StockLedger {
                 .or_insert(Decimal::ZERO) += self.remnant_raw_value;
         }
         for pos in self.positions.values() {
+            if pos.key.bucket.is_vendor_consignment_k() {
+                // Vendor consignment (SAP MKOL special stock K) is vendor-owned at $0.00 GL value
+                // and excluded from GL inventory tie-out until 411 K withdrawal transfers ownership.
+                continue;
+            }
             for layer in &pos.layers {
                 let val = layer.remaining_value;
                 subledger_stock_value += val;

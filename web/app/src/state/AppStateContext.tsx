@@ -5,6 +5,7 @@ import {
   type BomcadArea,
   type DensityMode,
   type DestinationId,
+  type HanaSandboxDelta,
   type InspectedRecord,
   type TenantSummary,
   type ThemeMode,
@@ -69,6 +70,10 @@ interface AppStateContextValue {
   pushToast: (toast: Omit<ToastItem, "id">) => void;
   reportApiError: (actionLabel: string, err: unknown) => void;
   dismissToast: (id: string) => void;
+  hanaSandboxDeltas: HanaSandboxDelta[];
+  hanaCreditReleasedOrders: string[];
+  simulateHanaOrderReleasePreview: (orderId: string, detail?: string) => void;
+  resetHanaSandboxPreview: () => void;
 }
 
 const AppStateContext = createContext<AppStateContextValue | null>(null);
@@ -175,6 +180,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const [authUser, setAuthUser] = useState<{ email: string; display_name: string } | null>(null);
   const [inspected, setInspected] = useState<InspectedRecord | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [hanaSandboxDeltas, setHanaSandboxDeltas] = useState<HanaSandboxDelta[]>([]);
+  const [hanaCreditReleasedOrders, setHanaCreditReleasedOrders] = useState<string[]>([]);
 
   const area = useMemo<BomcadArea>(() => {
     const found = DESTINATIONS.find((d) => d.id === destination);
@@ -270,6 +277,33 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     },
     [pushToast],
   );
+
+  const simulateHanaOrderReleasePreview = useCallback((orderId: string, detail?: string) => {
+    setHanaCreditReleasedOrders((prev) => (prev.includes(orderId) ? prev : [...prev, orderId]));
+    setHanaSandboxDeltas((prev) => {
+      if (prev.some((d) => d.recordId === orderId && d.action === "simulate_credit_release")) {
+        return prev;
+      }
+      return [
+        ...prev,
+        {
+          id: `delta-credit-${orderId}`,
+          entity: "SalesOrder",
+          recordId: orderId,
+          action: "simulate_credit_release",
+          detail:
+            detail ??
+            `Simulated UKM Credit Hold release on SO ${orderId} (isolated in sandbox; 0 writes to HANA BKQ)`,
+          timestamp: "2026-06-15 10:42",
+        },
+      ];
+    });
+  }, []);
+
+  const resetHanaSandboxPreview = useCallback(() => {
+    setHanaSandboxDeltas([]);
+    setHanaCreditReleasedOrders([]);
+  }, []);
 
   const handleDeepLink = useCallback(
     (rawUrl: string) => {
@@ -502,6 +536,10 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       pushToast,
       reportApiError,
       dismissToast,
+      hanaSandboxDeltas,
+      hanaCreditReleasedOrders,
+      simulateHanaOrderReleasePreview,
+      resetHanaSandboxPreview,
     }),
     [
       area,
@@ -532,6 +570,10 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       pushToast,
       reportApiError,
       dismissToast,
+      hanaSandboxDeltas,
+      hanaCreditReleasedOrders,
+      simulateHanaOrderReleasePreview,
+      resetHanaSandboxPreview,
     ],
   );
 

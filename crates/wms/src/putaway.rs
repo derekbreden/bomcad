@@ -274,7 +274,9 @@ pub fn suggest_putaway_bin(
     }
     if matches!(
         request.bucket,
-        StockBucket::InTransit | StockBucket::AtSubcontractor { .. }
+        StockBucket::InTransit
+            | StockBucket::AtSubcontractor { .. }
+            | StockBucket::VendorConsignmentKStock { .. }
     ) {
         return Err(WmsError::Validation(format!(
             "cannot put away {:?} directly into storage bins",
@@ -538,10 +540,11 @@ fn score_bin(
     };
 
     let mut zone_affinity = match &request.bucket {
-        StockBucket::ProjectQStock(_) | StockBucket::Quarantine | StockBucket::Blocked => {
-            policy.zone_match_bonus
-        }
-        StockBucket::Unrestricted => {
+        StockBucket::ProjectQStock(_)
+        | StockBucket::Quarantine
+        | StockBucket::Blocked
+        | StockBucket::CustomerReturns => policy.zone_match_bonus,
+        StockBucket::Unrestricted | StockBucket::SalesOrderEStock { .. } => {
             if request.requires_cold_or_dry_box {
                 policy.zone_match_bonus
             } else {
@@ -557,7 +560,9 @@ fn score_bin(
                 }
             }
         }
-        StockBucket::InTransit | StockBucket::AtSubcontractor { .. } => 0,
+        StockBucket::InTransit
+        | StockBucket::AtSubcontractor { .. }
+        | StockBucket::VendorConsignmentKStock { .. } => 0,
     };
 
     if request.preferred_zone == Some(bin.zone) {

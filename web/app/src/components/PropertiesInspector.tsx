@@ -10,7 +10,7 @@
  */
 
 import { useState } from "react";
-import { Check, Copy, Link as LinkIcon, SlidersHorizontal, X } from "lucide-react";
+import { Check, Copy, Database, Link as LinkIcon, SlidersHorizontal, X } from "lucide-react";
 import { useAppState } from "../state/AppStateContext";
 import type { StatusTone } from "../types/domain";
 
@@ -121,33 +121,109 @@ export function PropertiesInspector() {
 
       <div className="inspector-body">
         {inspected ? (
-          inspected.sections.map((section) => (
-            <section className="inspector-section" key={section.title}>
-              <div className="inspector-section-title">{section.title}</div>
-              {section.items.map((prop) => (
-                <div className="inspector-kv" key={`${section.title}-${prop.label}`}>
-                  <span className="inspector-k">{prop.label}</span>
-                  <span
-                    className={[
-                      "inspector-v",
-                      prop.mono ? "mono num" : "num",
-                    ].join(" ")}
-                    style={
-                      prop.tone === "red"
-                        ? { color: "var(--status-red)", fontWeight: 650 }
-                        : prop.tone === "green"
-                          ? { color: "var(--status-green)", fontWeight: 650 }
-                          : prop.tone === "orange"
-                            ? { color: "var(--status-orange)", fontWeight: 650 }
-                            : undefined
-                    }
-                  >
-                    {prop.value}
+          <>
+            {inspected.sapLineage && (
+              <section
+                className="inspector-sap-lineage"
+                aria-label="SAP Source Lineage and Custom ZZ Extensions"
+                data-testid="inspector-sap-lineage"
+              >
+                <div className="inspector-sap-lineage-title">
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                    <Database size={12} />
+                    <span>SAP Source Lineage & Custom ZZ_* Extensions</span>
+                  </span>
+                  {inspected.sapLineage.mandt && (
+                    <span className="badge badge-teal mono">MANDT {inspected.sapLineage.mandt}</span>
+                  )}
+                </div>
+                <div className="inspector-kv">
+                  <span className="inspector-k">Source Table</span>
+                  <span className="inspector-v mono num" style={{ fontWeight: 700 }}>
+                    {inspected.sapLineage.sourceTable}
                   </span>
                 </div>
-              ))}
-            </section>
-          ))
+                <div className="inspector-kv">
+                  <span className="inspector-k">SAP Key</span>
+                  <span className="inspector-v mono num">{inspected.sapLineage.sapKey}</span>
+                </div>
+                {inspected.sapLineage.mandt && (
+                  <div className="inspector-kv">
+                    <span className="inspector-k">Client (MANDT)</span>
+                    <span className="inspector-v mono num">{inspected.sapLineage.mandt}</span>
+                  </div>
+                )}
+                {inspected.sapLineage.scalingNote && (
+                  <div className="inspector-kv">
+                    <span className="inspector-k">Scaling / FX Note</span>
+                    <span
+                      className="inspector-v mono num"
+                      style={{ color: "var(--accent)", fontWeight: 650 }}
+                    >
+                      {inspected.sapLineage.scalingNote}
+                    </span>
+                  </div>
+                )}
+                {inspected.sapLineage.rawColumnCount !== undefined && (
+                  <div className="inspector-kv">
+                    <span className="inspector-k">Raw Columns</span>
+                    <span className="inspector-v mono num">
+                      {inspected.sapLineage.rawColumnCount} preserved
+                    </span>
+                  </div>
+                )}
+                {inspected.sapLineage.zzExtensions &&
+                  Object.keys(inspected.sapLineage.zzExtensions).length > 0 && (
+                    <div className="inspector-zz-block" data-testid="inspector-zz-extensions">
+                      <div
+                        style={{
+                          fontSize: "var(--text-xs)",
+                          fontWeight: 650,
+                          color: "var(--text-muted)",
+                          textTransform: "uppercase",
+                          letterSpacing: "0.04em",
+                        }}
+                      >
+                        Custom ZZ_* Appends
+                      </div>
+                      {Object.entries(inspected.sapLineage.zzExtensions).map(([key, val]) => (
+                        <div className="inspector-zz-row" key={key}>
+                          <span className="inspector-zz-key">{key}</span>
+                          <span className="inspector-zz-val">{val}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+              </section>
+            )}
+            {inspected.sections.map((section) => (
+              <section className="inspector-section" key={section.title}>
+                <div className="inspector-section-title">{section.title}</div>
+                {section.items.map((prop) => (
+                  <div className="inspector-kv" key={`${section.title}-${prop.label}`}>
+                    <span className="inspector-k">{prop.label}</span>
+                    <span
+                      className={[
+                        "inspector-v",
+                        prop.mono ? "mono num" : "num",
+                      ].join(" ")}
+                      style={
+                        prop.tone === "red"
+                          ? { color: "var(--status-red)", fontWeight: 650 }
+                          : prop.tone === "green"
+                            ? { color: "var(--status-green)", fontWeight: 650 }
+                            : prop.tone === "orange"
+                              ? { color: "var(--status-orange)", fontWeight: 650 }
+                              : undefined
+                      }
+                    >
+                      {prop.value}
+                    </span>
+                  </div>
+                ))}
+              </section>
+            ))}
+          </>
         ) : (
           <section className="inspector-section">
             <div className="inspector-section-title">Active Workspace Context</div>

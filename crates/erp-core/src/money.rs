@@ -43,10 +43,24 @@ impl Currency {
     /// Standard ISO-4217 minor-unit decimal places.
     pub fn minor_units(&self) -> u32 {
         match &self.0 {
-            b"JPY" | b"KRW" | b"VND" | b"CLP" => 0,
-            b"BHD" | b"KWD" | b"OMR" | b"JOD" => 3,
+            b"JPY" | b"KRW" | b"VND" | b"CLP" | b"HUF" | b"TWD" | b"IDR" | b"ISK" | b"PYG"
+            | b"UGX" | b"RWF" | b"XOF" | b"XAF" | b"XPF" => 0,
+            b"BHD" | b"KWD" | b"OMR" | b"JOD" | b"TND" | b"LYD" | b"IQD" => 3,
             _ => 2,
         }
+    }
+}
+
+/// SAP `TCURX` currency decimal scaling factor for converting internal 2-decimal `CURR`
+/// amounts into real currency units:
+/// - `currdec <= 2`: `10^(2 - currdec)` (e.g. `0 -> 100` for `JPY`, `1 -> 10`, `2 -> 1`)
+/// - `currdec > 2`: `10^-(currdec - 2)` (e.g. `3 -> 0.1` for `KWD`/`BHD`, `4 -> 0.01`)
+pub fn tcurx_scale_factor(currdec: u8) -> Decimal {
+    match currdec {
+        0 => Decimal::from(100),
+        1 => Decimal::from(10),
+        2 => Decimal::ONE,
+        d => Decimal::new(1, u32::from(d - 2).min(28)),
     }
 }
 
@@ -547,6 +561,44 @@ mod tests {
             UnitCost::new(Decimal::MAX, Currency::USD)
                 .try_extended_money(Decimal::from(2))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn currency_minor_units_and_tcurx_scale_factor() {
+        for zero_dp in [
+            "JPY", "KRW", "VND", "CLP", "HUF", "TWD", "IDR", "ISK", "PYG", "UGX", "RWF", "XOF",
+            "XAF", "XPF",
+        ] {
+            let c = Currency::new(zero_dp).unwrap();
+            assert_eq!(c.minor_units(), 0, "expected 0 minor units for {zero_dp}");
+        }
+        for three_dp in ["BHD", "KWD", "OMR", "JOD", "TND", "LYD", "IQD"] {
+            let c = Currency::new(three_dp).unwrap();
+            assert_eq!(c.minor_units(), 3, "expected 3 minor units for {three_dp}");
+        }
+        for two_dp in ["USD", "EUR", "GBP", "CHF", "MXN", "CAD", "CNY"] {
+            let c = Currency::new(two_dp).unwrap();
+            assert_eq!(c.minor_units(), 2, "expected 2 minor units for {two_dp}");
+        }
+
+        assert_eq!(tcurx_scale_factor(0), Decimal::from(100));
+        assert_eq!(tcurx_scale_factor(1), Decimal::from(10));
+        assert_eq!(tcurx_scale_factor(2), Decimal::ONE);
+        assert_eq!(tcurx_scale_factor(3), Decimal::new(1, 1));
+        assert_eq!(tcurx_scale_factor(4), Decimal::new(1, 2));
+
+        // Raw SAP HANA JPY amount stored with 2 implied decimals (6170.00 -> 617,000 JPY).
+        let raw_jpy = Decimal::new(617_000, 2);
+        assert_eq!(
+            (raw_jpy * tcurx_scale_factor(0)).normalize(),
+            Decimal::from(617_000)
+        );
+        // Raw SAP HANA KWD amount stored with 2 implied decimals (12.34 -> 1.234 KWD).
+        let raw_kwd = Decimal::new(1_234, 2);
+        assert_eq!(
+            (raw_kwd * tcurx_scale_factor(3)).normalize(),
+            Decimal::new(1_234, 3)
         );
     }
 }

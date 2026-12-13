@@ -629,7 +629,10 @@ pub fn hydrate_volttrack_v2_mrp(
                 StockBucket::Quarantine
                 | StockBucket::InTransit
                 | StockBucket::Blocked
-                | StockBucket::AtSubcontractor { .. } => {}
+                | StockBucket::AtSubcontractor { .. }
+                | StockBucket::SalesOrderEStock { .. }
+                | StockBucket::VendorConsignmentKStock { .. }
+                | StockBucket::CustomerReturns => {}
             }
         }
     }

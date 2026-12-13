@@ -10,7 +10,9 @@ use bomcad_erp_core::{
     WbsId,
 };
 
-use crate::gl::{resolve_functional_currency, FinanceEngine, NormalBalance};
+use crate::gl::{
+    resolve_functional_currency, sap_alpha_strip, ChartOfAccounts, FinanceEngine, NormalBalance,
+};
 
 /// Single account row in a Trial Balance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,11 +51,15 @@ pub struct TrialBalance {
 
 impl TrialBalance {
     pub fn account_debit_minus_credit(&self, code: &str) -> Decimal {
+        if let Some(line) = self.lines.iter().find(|l| l.account.as_str() == code) {
+            return line.total_debit - line.total_credit;
+        }
+        let target = sap_alpha_strip(code);
         self.lines
             .iter()
-            .find(|l| l.account.as_str() == code)
+            .filter(|l| sap_alpha_strip(l.account.as_str()) == target)
             .map(|l| l.total_debit - l.total_credit)
-            .unwrap_or(Decimal::ZERO)
+            .sum()
     }
 }
 
@@ -156,24 +162,39 @@ pub struct BalanceSheet {
 
 impl BalanceSheet {
     pub fn asset(&self, code: &str) -> Decimal {
+        if let Some(v) = self.assets.get(&AccountCode::from(code)) {
+            return *v;
+        }
+        let target = sap_alpha_strip(code);
         self.assets
-            .get(&AccountCode::from(code))
-            .copied()
-            .unwrap_or(Decimal::ZERO)
+            .iter()
+            .filter(|(k, _)| sap_alpha_strip(k.as_str()) == target)
+            .map(|(_, v)| *v)
+            .sum()
     }
 
     pub fn liability(&self, code: &str) -> Decimal {
+        if let Some(v) = self.liabilities.get(&AccountCode::from(code)) {
+            return *v;
+        }
+        let target = sap_alpha_strip(code);
         self.liabilities
-            .get(&AccountCode::from(code))
-            .copied()
-            .unwrap_or(Decimal::ZERO)
+            .iter()
+            .filter(|(k, _)| sap_alpha_strip(k.as_str()) == target)
+            .map(|(_, v)| *v)
+            .sum()
     }
 
     pub fn equity(&self, code: &str) -> Decimal {
+        if let Some(v) = self.equity_accounts.get(&AccountCode::from(code)) {
+            return *v;
+        }
+        let target = sap_alpha_strip(code);
         self.equity_accounts
-            .get(&AccountCode::from(code))
-            .copied()
-            .unwrap_or(Decimal::ZERO)
+            .iter()
+            .filter(|(k, _)| sap_alpha_strip(k.as_str()) == target)
+            .map(|(_, v)| *v)
+            .sum()
     }
 
     fn empty(company: CompanyCode, as_of: NaiveDate, functional_currency: Currency) -> Self {
@@ -270,14 +291,14 @@ pub struct WbsProjectMargin {
 
 pub(crate) fn is_receivable_account(code: &str) -> bool {
     matches!(
-        code,
+        sap_alpha_strip(code),
         accounts::ACCOUNTS_RECEIVABLE | accounts::INTERCOMPANY_RECEIVABLE
     )
 }
 
 pub(crate) fn is_inventory_account(code: &str) -> bool {
     matches!(
-        code,
+        sap_alpha_strip(code),
         accounts::INVENTORY_RAW
             | accounts::INVENTORY_WIP
             | accounts::INVENTORY_FG
@@ -290,9 +311,38 @@ pub(crate) fn is_inventory_account(code: &str) -> bool {
 
 pub(crate) fn is_payable_account(code: &str) -> bool {
     matches!(
-        code,
+        sap_alpha_strip(code),
         accounts::ACCOUNTS_PAYABLE | accounts::GR_IR_CLEARING | accounts::INTERCOMPANY_PAYABLE
     )
+}
+
+fn fsv_matches(coa: &ChartOfAccounts, code: &AccountCode, targets: &[&str]) -> bool {
+    coa.fsv_node(code)
+        .is_some_and(|n| targets.iter().any(|t| n.trim().eq_ignore_ascii_case(t)))
+}
+
+fn is_cash_account_with_coa(coa: &ChartOfAccounts, code: &AccountCode) -> bool {
+    sap_alpha_strip(code.as_str()) == accounts::CASH || fsv_matches(coa, code, &["cash"])
+}
+
+fn is_receivable_account_with_coa(coa: &ChartOfAccounts, code: &AccountCode) -> bool {
+    is_receivable_account(code.as_str())
+        || fsv_matches(coa, code, &["ar", "receivable", "ic_ar"])
+}
+
+fn is_inventory_account_with_coa(coa: &ChartOfAccounts, code: &AccountCode) -> bool {
+    is_inventory_account(code.as_str())
+        || fsv_matches(coa, code, &["inventory", "ic_inv_elim"])
+}
+
+fn is_tax_receivable_with_coa(coa: &ChartOfAccounts, code: &AccountCode) -> bool {
+    sap_alpha_strip(code.as_str()) == accounts::INPUT_VAT_RECEIVABLE
+        || fsv_matches(coa, code, &["vat_in", "input_vat"])
+}
+
+fn is_payable_account_with_coa(coa: &ChartOfAccounts, code: &AccountCode) -> bool {
+    is_payable_account(code.as_str())
+        || fsv_matches(coa, code, &["ap", "payable", "gr_ir", "wrx", "ic_ap"])
 }
 
 pub fn build_income_statement_from_accounts(
@@ -300,7 +350,7 @@ pub fn build_income_statement_from_accounts(
     from: NaiveDate,
     to: NaiveDate,
     functional_currency: Currency,
-    coa: &crate::gl::ChartOfAccounts,
+    coa: &ChartOfAccounts,
     account_balances: BTreeMap<AccountCode, Decimal>,
 ) -> IncomeStatement {
     let mut product_revenue = Decimal::ZERO;
@@ -325,15 +375,29 @@ pub fn build_income_statement_from_accounts(
     let mut fx_unrealized_expense = Decimal::ZERO;
 
     for (code, bal) in &account_balances {
+        let stripped = sap_alpha_strip(code.as_str());
+        let fsv = coa.fsv_node(code).map(|s| s.trim().to_ascii_lowercase());
+        let is_ic = coa.get(code).is_some_and(|d| d.is_intercompany);
         match coa.classify(code) {
-            AccountType::Revenue => match code.as_str() {
+            AccountType::Revenue => match stripped {
                 accounts::PRODUCT_REVENUE => product_revenue += *bal,
                 accounts::ETO_PROJECT_REVENUE => eto_project_revenue += *bal,
                 accounts::SPARE_PARTS_REVENUE => spare_parts_revenue += *bal,
                 accounts::INTERCOMPANY_REVENUE => intercompany_revenue += *bal,
-                _ => other_revenue += *bal,
+                _ => match fsv.as_deref() {
+                    Some("product_revenue" | "sales" | "revenue_product") => {
+                        product_revenue += *bal;
+                    }
+                    Some("eto_revenue" | "project_revenue") => eto_project_revenue += *bal,
+                    Some("spare_parts_revenue") => spare_parts_revenue += *bal,
+                    Some("intercompany_revenue" | "ic_rev" | "ic_revenue") => {
+                        intercompany_revenue += *bal;
+                    }
+                    _ if is_ic => intercompany_revenue += *bal,
+                    _ => other_revenue += *bal,
+                },
             },
-            AccountType::Expense => match code.as_str() {
+            AccountType::Expense => match stripped {
                 accounts::COGS | accounts::SUBCONTRACT_COGS => cogs += *bal,
                 accounts::INTERCOMPANY_COGS | accounts::INTERCOMPANY_SELLER_COGS => {
                     intercompany_cogs += *bal
@@ -346,7 +410,20 @@ pub fn build_income_statement_from_accounts(
                 accounts::PAYROLL_EXPENSE => payroll_expense += *bal,
                 accounts::FX_REALIZED_GAIN_LOSS => fx_realized_expense += *bal,
                 accounts::FX_UNREALIZED_GAIN_LOSS => fx_unrealized_expense += *bal,
-                _ => other_opex += *bal,
+                _ => match fsv.as_deref() {
+                    Some("cogs" | "cost_of_sales" | "subcontract_cogs") => cogs += *bal,
+                    Some("intercompany_cogs" | "ic_cogs") => intercompany_cogs += *bal,
+                    Some("ppv" | "purchase_price_variance") => purchase_price_variance += *bal,
+                    Some("mfg_usage_variance") => mfg_usage_variance += *bal,
+                    Some("scrap_variance") => scrap_cycle_variance += *bal,
+                    Some("direct_labor") => direct_labor_applied += *bal,
+                    Some("machine_overhead") => machine_overhead_applied += *bal,
+                    Some("payroll" | "salaries") => payroll_expense += *bal,
+                    Some("fx_realized") => fx_realized_expense += *bal,
+                    Some("fx_unrealized") => fx_unrealized_expense += *bal,
+                    _ if is_ic => intercompany_cogs += *bal,
+                    _ => other_opex += *bal,
+                },
             },
             _ => {}
         }
@@ -414,19 +491,38 @@ pub fn build_income_statement_from_accounts(
 }
 
 impl FinanceEngine {
-    /// Generates the entity Trial Balance as of `as_of`, verifying `total_debits == total_credits`.
+    /// Generates the entity Trial Balance for leading ledger `"0L"` as of `as_of`, verifying
+    /// `total_debits == total_credits`. Parallel ledgers (e.g., `"2L"` US GAAP) are excluded so
+    /// `"0L"` IFRS balances are never double-counted.
     pub fn trial_balance(
         &self,
         store: &dyn EventStore,
         company: &CompanyCode,
         as_of: NaiveDate,
     ) -> ErpResult<TrialBalance> {
-        let entries = self.load_journal_entries(store, company)?;
+        self.trial_balance_for_ledger(store, company, as_of, "0L")
+    }
+
+    /// Generates the entity Trial Balance strictly for `ledger` (`RLDNR`, e.g. `"0L"` or `"2L"`)
+    /// as of `as_of`, verifying `total_debits == total_credits`.
+    pub fn trial_balance_for_ledger(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        as_of: NaiveDate,
+        ledger: &str,
+    ) -> ErpResult<TrialBalance> {
+        let entries = self.load_journal_entries_for_ledger(store, company, ledger)?;
         let filtered: Vec<_> = entries
             .into_iter()
             .filter(|e| e.posting_date <= as_of)
             .collect();
-        let functional_currency = resolve_functional_currency(company, &filtered)?;
+        let functional_currency = if filtered.is_empty() {
+            let all = self.load_journal_entries(store, company)?;
+            resolve_functional_currency(company, &all)?
+        } else {
+            resolve_functional_currency(company, &filtered)?
+        };
 
         let mut sums: BTreeMap<AccountCode, (Decimal, Decimal)> = BTreeMap::new();
         for entry in &filtered {
@@ -470,7 +566,7 @@ impl FinanceEngine {
 
         if total_debits != total_credits || total_net_debits != total_net_credits {
             return Err(ErpError::UnbalancedJournal {
-                entry_id: format!("trial-balance-{company}-{as_of}"),
+                entry_id: format!("trial-balance-{company}-{ledger}-{as_of}"),
                 debits: total_debits.to_string(),
                 credits: total_credits.to_string(),
                 currency: functional_currency.to_string(),
@@ -490,7 +586,7 @@ impl FinanceEngine {
         })
     }
 
-    /// Generates the period Income Statement (P&L) for `[from, to]`.
+    /// Generates the period Income Statement (P&L) for `[from, to]` on leading ledger `"0L"`.
     pub fn income_statement(
         &self,
         store: &dyn EventStore,
@@ -498,13 +594,30 @@ impl FinanceEngine {
         from: NaiveDate,
         to: NaiveDate,
     ) -> ErpResult<IncomeStatement> {
+        self.income_statement_for_ledger(store, company, from, to, "0L")
+    }
+
+    /// Generates the period Income Statement (P&L) for `[from, to]` strictly for `ledger` (`RLDNR`).
+    pub fn income_statement_for_ledger(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        from: NaiveDate,
+        to: NaiveDate,
+        ledger: &str,
+    ) -> ErpResult<IncomeStatement> {
         if to < from {
             return Err(ErpError::Validation(format!(
                 "income statement end date {to} precedes start date {from}"
             )));
         }
-        let entries = self.load_journal_entries(store, company)?;
-        let functional_currency = resolve_functional_currency(company, &entries)?;
+        let entries = self.load_journal_entries_for_ledger(store, company, ledger)?;
+        let functional_currency = if entries.is_empty() {
+            let all = self.load_journal_entries(store, company)?;
+            resolve_functional_currency(company, &all)?
+        } else {
+            resolve_functional_currency(company, &entries)?
+        };
 
         let mut account_balances: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
         for entry in &entries {
@@ -540,7 +653,7 @@ impl FinanceEngine {
         ))
     }
 
-    /// Generates the Balance Sheet as of `as_of`, asserting
+    /// Generates the Balance Sheet for leading ledger `"0L"` as of `as_of`, asserting
     /// `total_assets == total_liabilities + total_equity` (including unclosed current-period Net Income).
     pub fn balance_sheet(
         &self,
@@ -548,7 +661,19 @@ impl FinanceEngine {
         company: &CompanyCode,
         as_of: NaiveDate,
     ) -> ErpResult<BalanceSheet> {
-        let tb = self.trial_balance(store, company, as_of)?;
+        self.balance_sheet_for_ledger(store, company, as_of, "0L")
+    }
+
+    /// Generates the Balance Sheet strictly for `ledger` (`RLDNR`) as of `as_of`, asserting
+    /// `total_assets == total_liabilities + total_equity`.
+    pub fn balance_sheet_for_ledger(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        as_of: NaiveDate,
+        ledger: &str,
+    ) -> ErpResult<BalanceSheet> {
+        let tb = self.trial_balance_for_ledger(store, company, as_of, ledger)?;
         let mut assets = BTreeMap::new();
         let mut liabilities = BTreeMap::new();
         let mut equity_accounts = BTreeMap::new();
@@ -596,7 +721,7 @@ impl FinanceEngine {
 
         if total_assets != total_liabilities + total_equity {
             return Err(ErpError::Validation(format!(
-                "balance sheet out of balance for '{company}' on {as_of}: assets ({total_assets}) != liabilities ({total_liabilities}) + equity ({total_equity})"
+                "balance sheet out of balance for '{company}' ({ledger}) on {as_of}: assets ({total_assets}) != liabilities ({total_liabilities}) + equity ({total_equity})"
             )));
         }
 
@@ -615,8 +740,8 @@ impl FinanceEngine {
         })
     }
 
-    /// Generates an indirect-method Cash Flow Statement for `[from, to]`, reconciling Ending Cash
-    /// to the GL Cash (`1100`) balance as of `to`.
+    /// Generates an indirect-method Cash Flow Statement for `[from, to]` on leading ledger `"0L"`,
+    /// reconciling Ending Cash to the GL Cash (`1100`) balance as of `to`.
     pub fn cash_flow_statement(
         &self,
         store: &dyn EventStore,
@@ -624,54 +749,68 @@ impl FinanceEngine {
         from: NaiveDate,
         to: NaiveDate,
     ) -> ErpResult<CashFlowStatement> {
+        self.cash_flow_statement_for_ledger(store, company, from, to, "0L")
+    }
+
+    /// Generates an indirect-method Cash Flow Statement for `[from, to]` strictly for `ledger`.
+    pub fn cash_flow_statement_for_ledger(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        from: NaiveDate,
+        to: NaiveDate,
+        ledger: &str,
+    ) -> ErpResult<CashFlowStatement> {
         if to < from {
             return Err(ErpError::Validation(format!(
                 "cash flow statement end date {to} precedes start date {from}"
             )));
         }
 
-        let end_bs = self.balance_sheet(store, company, to)?;
+        let end_bs = self.balance_sheet_for_ledger(store, company, to, ledger)?;
         let beg_bs = match from.pred_opt() {
-            Some(prev_day) => self.balance_sheet(store, company, prev_day)?,
+            Some(prev_day) => self.balance_sheet_for_ledger(store, company, prev_day, ledger)?,
             None => BalanceSheet::empty(company.clone(), from, end_bs.functional_currency),
         };
-        let is = self.income_statement(store, company, from, to)?;
+        let is = self.income_statement_for_ledger(store, company, from, to, ledger)?;
 
-        let sum_assets_matching = |bs: &BalanceSheet, pred: fn(&str) -> bool| -> Decimal {
+        let coa = &self.coa;
+        let sum_assets_matching = |bs: &BalanceSheet, pred: &dyn Fn(&AccountCode) -> bool| -> Decimal {
             bs.assets
                 .iter()
-                .filter(|(k, _)| pred(k.as_str()))
+                .filter(|(k, _)| pred(k))
                 .map(|(_, v)| *v)
                 .sum()
         };
-        let sum_liab_matching = |bs: &BalanceSheet, pred: fn(&str) -> bool| -> Decimal {
+        let sum_liab_matching = |bs: &BalanceSheet, pred: &dyn Fn(&AccountCode) -> bool| -> Decimal {
             bs.liabilities
                 .iter()
-                .filter(|(k, _)| pred(k.as_str()))
+                .filter(|(k, _)| pred(k))
                 .map(|(_, v)| *v)
                 .sum()
         };
 
-        let is_tax_rec = |c: &str| c == accounts::INPUT_VAT_RECEIVABLE;
-        let is_other_asset = |c: &str| {
-            c != accounts::CASH
-                && !is_receivable_account(c)
-                && !is_inventory_account(c)
-                && c != accounts::INPUT_VAT_RECEIVABLE
+        let is_cash = |c: &AccountCode| is_cash_account_with_coa(coa, c);
+        let is_rec = |c: &AccountCode| is_receivable_account_with_coa(coa, c);
+        let is_inv = |c: &AccountCode| is_inventory_account_with_coa(coa, c);
+        let is_tax_rec = |c: &AccountCode| is_tax_receivable_with_coa(coa, c);
+        let is_other_asset = |c: &AccountCode| {
+            !is_cash(c) && !is_rec(c) && !is_inv(c) && !is_tax_rec(c)
         };
-        let is_other_liab = |c: &str| !is_payable_account(c);
+        let is_pay = |c: &AccountCode| is_payable_account_with_coa(coa, c);
+        let is_other_liab = |c: &AccountCode| !is_pay(c);
 
         // Increase in asset = cash outflow (-); increase in liability = cash inflow (+).
-        let change_in_receivables = -(sum_assets_matching(&end_bs, is_receivable_account)
-            - sum_assets_matching(&beg_bs, is_receivable_account));
-        let change_in_inventory = -(sum_assets_matching(&end_bs, is_inventory_account)
-            - sum_assets_matching(&beg_bs, is_inventory_account));
-        let change_in_tax_receivable =
-            -(sum_assets_matching(&end_bs, is_tax_rec) - sum_assets_matching(&beg_bs, is_tax_rec));
-        let change_in_payables = sum_liab_matching(&end_bs, is_payable_account)
-            - sum_liab_matching(&beg_bs, is_payable_account);
-        let change_in_tax_and_other_liabilities = sum_liab_matching(&end_bs, is_other_liab)
-            - sum_liab_matching(&beg_bs, is_other_liab);
+        let change_in_receivables =
+            -(sum_assets_matching(&end_bs, &is_rec) - sum_assets_matching(&beg_bs, &is_rec));
+        let change_in_inventory =
+            -(sum_assets_matching(&end_bs, &is_inv) - sum_assets_matching(&beg_bs, &is_inv));
+        let change_in_tax_receivable = -(sum_assets_matching(&end_bs, &is_tax_rec)
+            - sum_assets_matching(&beg_bs, &is_tax_rec));
+        let change_in_payables =
+            sum_liab_matching(&end_bs, &is_pay) - sum_liab_matching(&beg_bs, &is_pay);
+        let change_in_tax_and_other_liabilities = sum_liab_matching(&end_bs, &is_other_liab)
+            - sum_liab_matching(&beg_bs, &is_other_liab);
 
         let operating_cash_flow = is.net_income
             + change_in_receivables
@@ -680,8 +819,8 @@ impl FinanceEngine {
             + change_in_payables
             + change_in_tax_and_other_liabilities;
 
-        let change_in_other_assets = -(sum_assets_matching(&end_bs, is_other_asset)
-            - sum_assets_matching(&beg_bs, is_other_asset));
+        let change_in_other_assets = -(sum_assets_matching(&end_bs, &is_other_asset)
+            - sum_assets_matching(&beg_bs, &is_other_asset));
         let investing_cash_flow = change_in_other_assets;
 
         let beg_posted_eq: Decimal = beg_bs.equity_accounts.values().copied().sum();
@@ -689,14 +828,14 @@ impl FinanceEngine {
         let change_in_equity = end_posted_eq - beg_posted_eq;
         let financing_cash_flow = change_in_equity;
 
-        let beginning_cash = beg_bs.asset(accounts::CASH);
-        let gl_ending_cash = end_bs.asset(accounts::CASH);
+        let beginning_cash = sum_assets_matching(&beg_bs, &is_cash);
+        let gl_ending_cash = sum_assets_matching(&end_bs, &is_cash);
         let net_change_in_cash = operating_cash_flow + investing_cash_flow + financing_cash_flow;
         let ending_cash = beginning_cash + net_change_in_cash;
 
         if ending_cash != gl_ending_cash {
             return Err(ErpError::Validation(format!(
-                "cash flow statement ending cash ({ending_cash}) does not reconcile to GL Cash 1100 ({gl_ending_cash})"
+                "cash flow statement ending cash ({ending_cash}) does not reconcile to GL Cash ({gl_ending_cash})"
             )));
         }
 
@@ -725,15 +864,32 @@ impl FinanceEngine {
     }
 
     /// Computes actual project revenue, Q-stock (`1330`), WIP (`1310`), COGS/direct expenses,
-    /// gross margin, and margin % for a specific WBS element.
+    /// gross margin, and margin % for a specific WBS element on leading ledger `"0L"`.
     pub fn wbs_project_margin(
         &self,
         store: &dyn EventStore,
         company: &CompanyCode,
         wbs_id: &WbsId,
     ) -> ErpResult<WbsProjectMargin> {
-        let entries = self.load_journal_entries(store, company)?;
-        let functional_currency = resolve_functional_currency(company, &entries)?;
+        self.wbs_project_margin_for_ledger(store, company, wbs_id, "0L")
+    }
+
+    /// Computes actual project revenue, Q-stock (`1330`), WIP (`1310`), COGS/direct expenses,
+    /// gross margin, and margin % for a specific WBS element strictly for `ledger`.
+    pub fn wbs_project_margin_for_ledger(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        wbs_id: &WbsId,
+        ledger: &str,
+    ) -> ErpResult<WbsProjectMargin> {
+        let entries = self.load_journal_entries_for_ledger(store, company, ledger)?;
+        let functional_currency = if entries.is_empty() {
+            let all = self.load_journal_entries(store, company)?;
+            resolve_functional_currency(company, &all)?
+        } else {
+            resolve_functional_currency(company, &entries)?
+        };
 
         let mut actual_revenue = Decimal::ZERO;
         let mut cogs = Decimal::ZERO;
@@ -748,14 +904,23 @@ impl FinanceEngine {
                     continue;
                 }
                 journal_line_count += 1;
+                let stripped = sap_alpha_strip(line.account.as_str());
                 match self.coa.classify(&line.account) {
                     AccountType::Revenue => {
                         actual_revenue += line.functional_credit - line.functional_debit;
                     }
-                    AccountType::Expense => match line.account.as_str() {
+                    AccountType::Expense => match stripped {
                         accounts::COGS
                         | accounts::INTERCOMPANY_COGS
                         | accounts::INTERCOMPANY_SELLER_COGS => {
+                            cogs += line.functional_debit - line.functional_credit;
+                        }
+                        _ if fsv_matches(
+                            &self.coa,
+                            &line.account,
+                            &["cogs", "cost_of_sales", "ic_cogs"],
+                        ) =>
+                        {
                             cogs += line.functional_debit - line.functional_credit;
                         }
                         _ => {
@@ -763,7 +928,7 @@ impl FinanceEngine {
                                 line.functional_debit - line.functional_credit;
                         }
                     },
-                    AccountType::Asset | AccountType::ContraAsset => match line.account.as_str() {
+                    AccountType::Asset | AccountType::ContraAsset => match stripped {
                         accounts::INVENTORY_Q_STOCK => {
                             q_stock_balance += line.functional_debit - line.functional_credit;
                         }

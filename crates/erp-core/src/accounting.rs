@@ -123,7 +123,8 @@ pub mod accounts {
 }
 
 /// Analytical reporting dimensions for journal postings (class, farm enterprise/field tract,
-/// service job/property/crew, tax line hint, and extensible custom key/value tags).
+/// service job/property/crew, tax line hint, SAP Universal Journal `ACDOCA` fields, and
+/// extensible custom key/value tags).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DimensionTags {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,6 +141,53 @@ pub struct DimensionTags {
     pub crew_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tax_line_hint: Option<String>,
+    /// SAP Universal Journal Ledger (`RLDNR`, e.g. `"0L"` IFRS, `"2L"` US GAAP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<String>,
+    /// SAP Profit Center (`PRCTR`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profit_center: Option<String>,
+    /// SAP Reporting Segment (`SEGMENT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<String>,
+    /// SAP Accounting Document Type (`BLART`, e.g. `"KR"`, `"KZ"`, `"SA"`, `"RE"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_type: Option<String>,
+    /// SAP Transaction/Event Key (`KTOSL`, e.g. `"WRX"`, `"BSX"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_key: Option<String>,
+    /// SAP Clearing Document Number (`AUGBL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearing_doc: Option<String>,
+    /// SAP Clearing Date (`AUGDT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearing_date: Option<NaiveDate>,
+    /// SAP Residual Item Invoice Reference (`REBZG`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_ref: Option<String>,
+    /// SAP Purchasing Document Number (`EBELN`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub po_number: Option<String>,
+    /// SAP Purchasing Document Item (`EBELP`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub po_line: Option<String>,
+    /// SAP Group Currency (`RKCUR`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_currency: Option<Currency>,
+    /// SAP Group Currency Debit (`KSL` debit).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub group_debit: Option<Decimal>,
+    /// SAP Group Currency Credit (`KSL` credit).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub group_credit: Option<Decimal>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub custom: BTreeMap<String, String>,
 }
@@ -157,6 +205,19 @@ impl DimensionTags {
             && self.property_id.is_none()
             && self.crew_id.is_none()
             && self.tax_line_hint.is_none()
+            && self.ledger.is_none()
+            && self.profit_center.is_none()
+            && self.segment.is_none()
+            && self.doc_type.is_none()
+            && self.tx_key.is_none()
+            && self.clearing_doc.is_none()
+            && self.clearing_date.is_none()
+            && self.residual_ref.is_none()
+            && self.po_number.is_none()
+            && self.po_line.is_none()
+            && self.group_currency.is_none()
+            && self.group_debit.is_none()
+            && self.group_credit.is_none()
             && self.custom.is_empty()
     }
 
@@ -192,6 +253,77 @@ impl DimensionTags {
 
     pub fn with_tax_line_hint(mut self, tax_line_hint: impl Into<String>) -> Self {
         self.tax_line_hint = Some(tax_line_hint.into());
+        self
+    }
+
+    pub fn with_ledger(mut self, ledger: impl Into<String>) -> Self {
+        self.ledger = Some(ledger.into());
+        self
+    }
+
+    pub fn with_profit_center(mut self, profit_center: impl Into<String>) -> Self {
+        self.profit_center = Some(profit_center.into());
+        self
+    }
+
+    pub fn with_segment(mut self, segment: impl Into<String>) -> Self {
+        self.segment = Some(segment.into());
+        self
+    }
+
+    pub fn with_doc_type(mut self, doc_type: impl Into<String>) -> Self {
+        self.doc_type = Some(doc_type.into());
+        self
+    }
+
+    pub fn with_tx_key(mut self, tx_key: impl Into<String>) -> Self {
+        self.tx_key = Some(tx_key.into());
+        self
+    }
+
+    pub fn with_clearing_doc(mut self, clearing_doc: impl Into<String>) -> Self {
+        self.clearing_doc = Some(clearing_doc.into());
+        self
+    }
+
+    pub fn with_clearing_date(mut self, clearing_date: NaiveDate) -> Self {
+        self.clearing_date = Some(clearing_date);
+        self
+    }
+
+    pub fn with_residual_ref(mut self, residual_ref: impl Into<String>) -> Self {
+        self.residual_ref = Some(residual_ref.into());
+        self
+    }
+
+    pub fn with_po_number(mut self, po_number: impl Into<String>) -> Self {
+        self.po_number = Some(po_number.into());
+        self
+    }
+
+    pub fn with_po_line(mut self, po_line: impl Into<String>) -> Self {
+        self.po_line = Some(po_line.into());
+        self
+    }
+
+    pub fn with_po_ref(mut self, po_number: impl Into<String>, po_line: Option<String>) -> Self {
+        self.po_number = Some(po_number.into());
+        self.po_line = po_line;
+        self
+    }
+
+    pub fn with_group_currency(mut self, group_currency: Currency) -> Self {
+        self.group_currency = Some(group_currency);
+        self
+    }
+
+    pub fn with_group_debit(mut self, group_debit: Decimal) -> Self {
+        self.group_debit = Some(group_debit);
+        self
+    }
+
+    pub fn with_group_credit(mut self, group_credit: Decimal) -> Self {
+        self.group_credit = Some(group_credit);
         self
     }
 
@@ -336,6 +468,72 @@ impl JournalLine {
         self.dimensions = Some(dims);
         self
     }
+
+    pub fn ledger(&self) -> Option<&str> {
+        self.dimensions.as_ref().and_then(|d| d.ledger.as_deref())
+    }
+
+    pub fn profit_center(&self) -> Option<&str> {
+        self.dimensions
+            .as_ref()
+            .and_then(|d| d.profit_center.as_deref())
+    }
+
+    pub fn segment(&self) -> Option<&str> {
+        self.dimensions.as_ref().and_then(|d| d.segment.as_deref())
+    }
+
+    pub fn doc_type(&self) -> Option<&str> {
+        self.dimensions.as_ref().and_then(|d| d.doc_type.as_deref())
+    }
+
+    pub fn tx_key(&self) -> Option<&str> {
+        self.dimensions.as_ref().and_then(|d| d.tx_key.as_deref())
+    }
+
+    pub fn clearing_doc(&self) -> Option<&str> {
+        self.dimensions
+            .as_ref()
+            .and_then(|d| d.clearing_doc.as_deref())
+    }
+
+    pub fn clearing_date(&self) -> Option<NaiveDate> {
+        self.dimensions.as_ref().and_then(|d| d.clearing_date)
+    }
+
+    pub fn residual_ref(&self) -> Option<&str> {
+        self.dimensions
+            .as_ref()
+            .and_then(|d| d.residual_ref.as_deref())
+    }
+
+    pub fn po_number(&self) -> Option<&str> {
+        self.dimensions
+            .as_ref()
+            .and_then(|d| d.po_number.as_deref())
+    }
+
+    pub fn po_line(&self) -> Option<&str> {
+        self.dimensions.as_ref().and_then(|d| d.po_line.as_deref())
+    }
+
+    pub fn po_ref(&self) -> Option<(&str, Option<&str>)> {
+        let dims = self.dimensions.as_ref()?;
+        let po_num = dims.po_number.as_deref()?;
+        Some((po_num, dims.po_line.as_deref()))
+    }
+
+    pub fn group_currency(&self) -> Option<Currency> {
+        self.dimensions.as_ref().and_then(|d| d.group_currency)
+    }
+
+    pub fn group_debit(&self) -> Option<Decimal> {
+        self.dimensions.as_ref().and_then(|d| d.group_debit)
+    }
+
+    pub fn group_credit(&self) -> Option<Decimal> {
+        self.dimensions.as_ref().and_then(|d| d.group_credit)
+    }
 }
 
 /// Canonical Universal Journal Entry (`ACDOCA` equivalent).
@@ -356,6 +554,25 @@ pub struct JournalEntry {
 }
 
 impl JournalEntry {
+    /// Returns the SAP Universal Journal ledger code (`RLDNR`, e.g. `"0L"` or `"2L"`),
+    /// defaulting to `"0L"` (leading ledger) when untagged.
+    pub fn ledger(&self) -> &str {
+        self.lines
+            .iter()
+            .find_map(|l| l.dimensions.as_ref().and_then(|d| d.ledger.as_deref()))
+            .unwrap_or("0L")
+    }
+
+    /// Stamps `RLDNR` ledger code onto every line's [`DimensionTags`].
+    pub fn with_ledger(mut self, rldnr: impl Into<String>) -> Self {
+        let rldnr = rldnr.into();
+        for line in &mut self.lines {
+            let dims = line.dimensions.get_or_insert_with(DimensionTags::default);
+            dims.ledger = Some(rldnr.clone());
+        }
+        self
+    }
+
     pub fn validate_balanced(&self) -> ErpResult<()> {
         if self.lines.is_empty() {
             return Err(ErpError::Validation(format!(
@@ -448,7 +665,10 @@ impl JournalEntry {
                 partner_company: l.partner_company.clone(),
                 part_id: l.part_id.clone(),
                 lot_id: l.lot_id.clone(),
-                dimensions: l.dimensions.clone(),
+                dimensions: l.dimensions.clone().map(|mut d| {
+                    std::mem::swap(&mut d.group_debit, &mut d.group_credit);
+                    d
+                }),
                 memo: format!("REVERSAL: {}", l.memo),
             })
             .collect();
@@ -636,4 +856,106 @@ pub trait CompliancePack: Send + Sync {
 pub trait EInvoiceTransport: Send + Sync {
     fn name(&self) -> &str;
     fn submit(&self, artifact: ComplianceArtifact) -> ErpResult<ComplianceArtifact>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sap_universal_journal_dimension_tags_and_accessors() {
+        let clear_date = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+        let dims = DimensionTags::new()
+            .with_ledger("2L")
+            .with_profit_center("PC-PUMPS")
+            .with_segment("SEG-IND")
+            .with_doc_type("KR")
+            .with_tx_key("WRX")
+            .with_clearing_doc("5100000123")
+            .with_clearing_date(clear_date)
+            .with_residual_ref("5100000099")
+            .with_po_ref("4500088104", Some("00010".to_string()))
+            .with_group_currency(Currency::USD)
+            .with_group_debit(Decimal::new(108_500, 2))
+            .with_group_credit(Decimal::ZERO);
+
+        assert!(!dims.is_empty());
+        let encoded = serde_json::to_string(&dims).unwrap();
+        let decoded: DimensionTags = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, dims);
+
+        let date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let dr = JournalLine::debit(
+            accounts::GR_IR_CLEARING,
+            Decimal::new(100_000, 2),
+            Currency::EUR,
+            "WRX clearing",
+        )
+        .with_dimensions(dims);
+        let cr = JournalLine::credit(
+            accounts::ACCOUNTS_PAYABLE,
+            Decimal::new(100_000, 2),
+            Currency::EUR,
+            "Vendor invoice",
+        )
+        .with_dimensions(
+            DimensionTags::new()
+                .with_group_currency(Currency::USD)
+                .with_group_debit(Decimal::ZERO)
+                .with_group_credit(Decimal::new(108_500, 2)),
+        );
+
+        assert_eq!(dr.profit_center(), Some("PC-PUMPS"));
+        assert_eq!(dr.segment(), Some("SEG-IND"));
+        assert_eq!(dr.doc_type(), Some("KR"));
+        assert_eq!(dr.tx_key(), Some("WRX"));
+        assert_eq!(dr.clearing_doc(), Some("5100000123"));
+        assert_eq!(dr.clearing_date(), Some(clear_date));
+        assert_eq!(dr.residual_ref(), Some("5100000099"));
+        assert_eq!(dr.po_ref(), Some(("4500088104", Some("00010"))));
+        assert_eq!(dr.group_currency(), Some(Currency::USD));
+        assert_eq!(dr.group_debit(), Some(Decimal::new(108_500, 2)));
+        assert_eq!(dr.group_credit(), Some(Decimal::ZERO));
+
+        let untagged = JournalEntry {
+            id: "JE-SAP-0".into(),
+            company: CompanyCode::from("2000"),
+            posting_date: date,
+            document_date: date,
+            period: FiscalPeriod::from_date(date),
+            reference: "DOC-0".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines: vec![
+                JournalLine::debit(accounts::CASH, Decimal::from(10), Currency::USD, "Dr"),
+                JournalLine::credit(accounts::PRODUCT_REVENUE, Decimal::from(10), Currency::USD, "Cr"),
+            ],
+            posted_by: "sap".into(),
+        };
+        assert_eq!(untagged.ledger(), "0L");
+
+        let tagged = untagged.with_ledger("2L");
+        assert_eq!(tagged.ledger(), "2L");
+        assert_eq!(tagged.lines[0].ledger(), Some("2L"));
+        assert_eq!(tagged.lines[1].ledger(), Some("2L"));
+
+        let je = JournalEntry {
+            id: "JE-SAP-1".into(),
+            company: CompanyCode::from("2000"),
+            posting_date: date,
+            document_date: date,
+            period: FiscalPeriod::from_date(date),
+            reference: "DOC-1".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines: vec![dr, cr],
+            posted_by: "sap".into(),
+        };
+        assert_eq!(je.ledger(), "2L");
+        let rev = je.reversal("JE-SAP-1-REV", date, "sap");
+        assert_eq!(rev.lines[0].group_debit(), Some(Decimal::ZERO));
+        assert_eq!(rev.lines[0].group_credit(), Some(Decimal::new(108_500, 2)));
+        assert_eq!(rev.lines[1].group_debit(), Some(Decimal::new(108_500, 2)));
+        assert_eq!(rev.lines[1].group_credit(), Some(Decimal::ZERO));
+    }
 }

@@ -62,10 +62,221 @@ impl AccountDef {
     }
 }
 
-/// Industrial Chart of Accounts covering all canonical `bomcad_erp_core::accounts` codes.
+/// Strips SAP `ALPHA` leading zeros from purely numeric strings (e.g., `"0000113100"` -> `"113100"`),
+/// preserving `"0"` for all-zero strings and leaving alphanumeric codes untouched.
+pub fn sap_alpha_strip(code: &str) -> &str {
+    let trimmed = code.trim();
+    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let stripped = trimmed.trim_start_matches('0');
+        if stripped.is_empty() {
+            "0"
+        } else {
+            stripped
+        }
+    } else {
+        trimmed
+    }
+}
+
+/// Pads purely numeric SAP codes with leading zeros up to `width` (e.g., `10` for `RACCT`/`SAKNR`),
+/// leaving alphanumeric codes and strings already at least `width` bytes long untouched.
+pub fn sap_alpha_pad(code: &str, width: usize) -> String {
+    let trimmed = code.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() < width
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+    {
+        format!("{:0>width$}", trimmed, width = width)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Returns the effective SAP ledger (`RLDNR`) for a [`JournalEntry`], normalizing empty strings
+/// to leading ledger `"0L"`.
+pub fn effective_ledger(entry: &JournalEntry) -> &str {
+    let raw = entry.ledger().trim();
+    if raw.is_empty() {
+        "0L"
+    } else {
+        raw
+    }
+}
+
+/// SAP `SKA1`/`SKAT` G/L Account Master input record for [`ChartOfAccounts::register_sap_ska1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SapSka1Account {
+    /// Chart of Accounts (`KTOPL`, e.g., `"YCOA"`, `"INT"`).
+    #[serde(default)]
+    pub ktopl: String,
+    /// G/L Account Number (`SAKNR`, e.g., `"0000113100"`, `"0000001550"`, or `"1550"`).
+    pub saknr: String,
+    /// Account Group (`KTOKS`, e.g., `"ASST"`, `"LIAB"`, `"EQTY"`, `"REV"`, `"EXP"`, `"FIN"`, `"MAT"`).
+    #[serde(default)]
+    pub ktoks: String,
+    /// Balance Sheet Account indicator (`XBILK`: `"X"` = Balance Sheet).
+    #[serde(default)]
+    pub xbilk: String,
+    /// P&L Statement Account Type (`GVTYP`: non-empty e.g., `"X"` or `"01"` = P&L).
+    #[serde(default)]
+    pub gvtyp: String,
+    /// Account description (`SKAT.TXT20` / `SKAT.TXT50`).
+    #[serde(default)]
+    pub description: String,
+    /// Optional Financial Statement Version / reporting bucket tag (e.g., `"cash"`, `"ar"`,
+    /// `"inventory"`, `"ap"`, `"gr_ir"`, `"revenue"`, `"cogs"`, `"opex"`, `"fx_realized"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fsv_node: Option<String>,
+    /// Optional explicit [`AccountType`] override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_type: Option<AccountType>,
+    /// Marks this G/L account as an intercompany reconciliation/trading-partner account.
+    #[serde(default)]
+    pub is_intercompany: bool,
+}
+
+impl SapSka1Account {
+    /// Infers [`AccountType`] from explicit override, FSV node, `KTOKS`, `XBILK`/`GVTYP`,
+    /// and first non-zero digit fallback.
+    pub fn resolve_account_type(&self) -> AccountType {
+        if let Some(explicit) = self.account_type {
+            return explicit;
+        }
+        if let Some(node) = self.fsv_node.as_deref() {
+            let n = node.trim().to_ascii_lowercase();
+            match n.as_str() {
+                "contra_asset" | "accum_depr" | "accumulated_depreciation" | "ic_inv_elim" => {
+                    return AccountType::ContraAsset;
+                }
+                "clearing" | "gr_ir" | "wrx" => return AccountType::Clearing,
+                "asset" | "cash" | "ar" | "receivable" | "inventory" | "fixed_asset" | "ic_ar"
+                | "prepaid" | "vat_in" => return AccountType::Asset,
+                "liability" | "ap" | "payable" | "tax_payable" | "ic_ap" | "deferred_revenue"
+                | "loan" => return AccountType::Liability,
+                "equity" | "cta" | "retained_earnings" | "common_stock" => {
+                    return AccountType::Equity;
+                }
+                "revenue" | "product_revenue" | "eto_revenue" | "spare_parts_revenue"
+                | "ic_rev" | "ic_revenue" | "intercompany_revenue" | "sales" => {
+                    return AccountType::Revenue;
+                }
+                "expense" | "cogs" | "cost_of_sales" | "subcontract_cogs" | "ic_cogs"
+                | "intercompany_cogs" | "opex" | "rd" | "rd_expense" | "payroll" | "ppv"
+                | "mfg_usage_variance" | "scrap_variance" | "fx_realized" | "fx_unrealized"
+                | "depreciation" => return AccountType::Expense,
+                _ => {}
+            }
+        }
+
+        let ktoks = self.ktoks.trim().to_ascii_uppercase();
+        if !ktoks.is_empty() {
+            match ktoks.as_str() {
+                "CONT" | "ACDP" | "CONTRA" => return AccountType::ContraAsset,
+                "CLR" | "CLRG" | "GRIR" | "WRX" | "CLEARING" => return AccountType::Clearing,
+                "ASST" | "ASSET" | "ASSETS" | "ANL" | "ANLA" | "FIN" | "BANK" | "LIQU"
+                | "MAT" | "INV" | "DEBI" | "AR" | "CAST" | "RAST" | "FA" | "FIXA" => {
+                    return AccountType::Asset;
+                }
+                "LIAB" | "LIABILITY" | "LIABILITIES" | "KRED" | "AP" | "TAX" | "VEND" | "DEBT"
+                | "PROV" => return AccountType::Liability,
+                "EQTY" | "EQU" | "EQUI" | "EQUITY" | "CAP" | "CAPI" | "RESERVE" => {
+                    return AccountType::Equity;
+                }
+                "REV" | "REVN" | "REVENUE" | "ERL" | "ERLO" | "SALE" | "SALES" | "INC" => {
+                    return AccountType::Revenue;
+                }
+                "EXP" | "EXPN" | "EXPENSE" | "AUF" | "AUFW" | "COST" | "COGS" | "OPEX" => {
+                    return AccountType::Expense;
+                }
+                _ => {}
+            }
+        }
+
+        let is_bs = self.xbilk.trim().eq_ignore_ascii_case("X")
+            || self.xbilk.trim() == "1"
+            || self.xbilk.trim().eq_ignore_ascii_case("TRUE");
+        let is_pl = !self.gvtyp.trim().is_empty()
+            && !self.gvtyp.trim().eq_ignore_ascii_case("N")
+            && !self.gvtyp.trim().eq_ignore_ascii_case("FALSE")
+            && self.gvtyp.trim() != "0";
+        let stripped = sap_alpha_strip(&self.saknr);
+        let first_nz = stripped.trim_start_matches('0').chars().next();
+        let desc = self.description.to_ascii_lowercase();
+
+        if is_bs && !is_pl {
+            if stripped == accounts::ACCUMULATED_DEPRECIATION
+                || stripped == accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM
+                || (desc.contains("accum") && desc.contains("depr"))
+            {
+                return AccountType::ContraAsset;
+            }
+            if stripped == accounts::GR_IR_CLEARING
+                || desc.contains("gr/ir")
+                || desc.contains("wrx")
+            {
+                return AccountType::Clearing;
+            }
+            return match first_nz {
+                Some('1') => AccountType::Asset,
+                Some('2') => AccountType::Liability,
+                Some('3') => AccountType::Equity,
+                _ => {
+                    if desc.contains("equity")
+                        || desc.contains("capital")
+                        || desc.contains("retained")
+                    {
+                        AccountType::Equity
+                    } else if desc.contains("payable")
+                        || desc.contains("liability")
+                        || desc.contains("accrual")
+                    {
+                        AccountType::Liability
+                    } else {
+                        AccountType::Asset
+                    }
+                }
+            };
+        }
+
+        if is_pl && !is_bs {
+            return match first_nz {
+                Some('4') => AccountType::Revenue,
+                Some('5') | Some('6') | Some('7') | Some('8') | Some('9') => AccountType::Expense,
+                _ => {
+                    if desc.contains("revenue") || desc.contains("sales") {
+                        AccountType::Revenue
+                    } else {
+                        AccountType::Expense
+                    }
+                }
+            };
+        }
+
+        classify_by_first_nonzero_digit(&self.saknr)
+    }
+}
+
+fn classify_by_first_nonzero_digit(code: &str) -> AccountType {
+    match code.trim().trim_start_matches('0').chars().next() {
+        Some('1') => AccountType::Asset,
+        Some('2') => AccountType::Liability,
+        Some('3') => AccountType::Equity,
+        Some('4') => AccountType::Revenue,
+        _ => AccountType::Expense,
+    }
+}
+
+/// Industrial Chart of Accounts covering all canonical `bomcad_erp_core::accounts` codes
+/// plus dynamic SAP `SKA1`/`SKAT` accounts with `ALPHA` leading-zero normalization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChartOfAccounts {
     accounts: BTreeMap<AccountCode, AccountDef>,
+    /// Optional Financial Statement Version / reporting bucket tags keyed by canonical account code.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    fsv_nodes: BTreeMap<AccountCode, String>,
+    /// Transient `ALPHA`-stripped lookup index (`"113100"` -> canonical registered `AccountCode`).
+    #[serde(skip)]
+    alpha_index: BTreeMap<String, AccountCode>,
 }
 
 impl Default for ChartOfAccounts {
@@ -75,12 +286,19 @@ impl Default for ChartOfAccounts {
 }
 
 impl ChartOfAccounts {
+    /// Returns an empty Chart of Accounts with no registered codes.
+    pub fn empty() -> Self {
+        Self {
+            accounts: BTreeMap::new(),
+            fsv_nodes: BTreeMap::new(),
+            alpha_index: BTreeMap::new(),
+        }
+    }
+
     /// Returns the canonical industrial Chart of Accounts covering every code in
     /// `bomcad_erp_core::accounts`.
     pub fn standard() -> Self {
-        let mut coa = Self {
-            accounts: BTreeMap::new(),
-        };
+        let mut coa = Self::empty();
 
         // Assets (1xxx)
         coa.register(AccountDef::new(accounts::CASH, "Cash and Cash Equivalents", AccountType::Asset));
@@ -300,15 +518,113 @@ impl ChartOfAccounts {
     }
 
     pub fn register(&mut self, def: AccountDef) {
+        let stripped = sap_alpha_strip(def.code.as_str()).to_string();
+        if !stripped.is_empty() {
+            self.alpha_index.insert(stripped, def.code.clone());
+        }
         self.accounts.insert(def.code.clone(), def);
     }
 
+    /// Registers a Financial Statement Version / reporting bucket tag for `code` (e.g., `"cash"`,
+    /// `"cogs"`, `"gr_ir"`, `"ic_rev"`).
+    pub fn set_fsv_node(&mut self, code: impl Into<AccountCode>, node: impl Into<String>) {
+        let code = code.into();
+        let node = node.into();
+        if !node.trim().is_empty() {
+            self.fsv_nodes.insert(code, node);
+        }
+    }
+
+    /// Resolves the Financial Statement Version / reporting bucket tag for `code` (checking exact
+    /// code and `ALPHA`-normalized equivalents).
+    pub fn fsv_node(&self, code: &AccountCode) -> Option<&str> {
+        if let Some(node) = self.fsv_nodes.get(code) {
+            return Some(node.as_str());
+        }
+        if let Some(canon) = self.resolve_canonical_code(code) {
+            return self.fsv_nodes.get(canon).map(|s| s.as_str());
+        }
+        None
+    }
+
+    /// Registers SAP `SKA1`/`SKAT` accounts using `KTOKS`/`XBILK`/`GVTYP` classification,
+    /// preserving exact `SAKNR` codes and supporting `ALPHA` leading-zero-stripped lookups.
+    pub fn register_sap_ska1(&mut self, rows: &[SapSka1Account]) {
+        for row in rows {
+            let trimmed = row.saknr.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let account_type = row.resolve_account_type();
+            let stripped = sap_alpha_strip(trimmed);
+            let name = if row.description.trim().is_empty() {
+                format!("Account {stripped}")
+            } else {
+                row.description.trim().to_string()
+            };
+            let mut def = AccountDef::new(trimmed, name, account_type);
+            if row.is_intercompany
+                || matches!(
+                    stripped,
+                    accounts::INTERCOMPANY_RECEIVABLE
+                        | accounts::INTERCOMPANY_PAYABLE
+                        | accounts::INTERCOMPANY_REVENUE
+                        | accounts::INTERCOMPANY_COGS
+                        | accounts::INTERCOMPANY_SELLER_COGS
+                        | accounts::INTERCOMPANY_IN_TRANSIT
+                        | accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM
+                )
+            {
+                def = def.intercompany();
+            }
+            let code = def.code.clone();
+            self.register(def);
+            if let Some(node) = row.fsv_node.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                self.fsv_nodes.insert(code, node.to_string());
+            }
+        }
+    }
+
+    fn resolve_canonical_code(&self, code: &AccountCode) -> Option<&AccountCode> {
+        if let Some((k, _)) = self.accounts.get_key_value(code) {
+            return Some(k);
+        }
+        let stripped = sap_alpha_strip(code.as_str());
+        if let Some(canon) = self.alpha_index.get(stripped)
+            && self.accounts.contains_key(canon)
+        {
+            return Some(canon);
+        }
+        let stripped_code = AccountCode::from(stripped);
+        if let Some((k, _)) = self.accounts.get_key_value(&stripped_code) {
+            return Some(k);
+        }
+        let padded10 = AccountCode::new(sap_alpha_pad(stripped, 10));
+        if let Some((k, _)) = self.accounts.get_key_value(&padded10) {
+            return Some(k);
+        }
+        // Handle deserialized ChartOfAccounts (where transient alpha_index is empty) with
+        // non-10-digit zero-padded keys.
+        if self.alpha_index.is_empty() {
+            for k in self.accounts.keys() {
+                if sap_alpha_strip(k.as_str()) == stripped {
+                    return Some(k);
+                }
+            }
+        }
+        None
+    }
+
     pub fn get(&self, code: &AccountCode) -> Option<&AccountDef> {
-        self.accounts.get(code)
+        if let Some(def) = self.accounts.get(code) {
+            return Some(def);
+        }
+        self.resolve_canonical_code(code)
+            .and_then(|k| self.accounts.get(k))
     }
 
     pub fn contains(&self, code: &AccountCode) -> bool {
-        self.accounts.contains_key(code)
+        self.accounts.contains_key(code) || self.resolve_canonical_code(code).is_some()
     }
 
     pub fn all(&self) -> impl Iterator<Item = &AccountDef> {
@@ -323,23 +639,17 @@ impl ChartOfAccounts {
         self.accounts.is_empty()
     }
 
-    /// Resolves account type from registered COA, falling back to industrial numbering prefix.
+    /// Resolves account type from registered COA (checking exact code and `ALPHA`
+    /// leading-zero-stripped equivalents), falling back to the first non-zero digit prefix.
     pub fn classify(&self, code: &AccountCode) -> AccountType {
-        if let Some(def) = self.accounts.get(code) {
+        if let Some(def) = self.get(code) {
             return def.account_type;
         }
-        match code.as_str().chars().next() {
-            Some('1') => AccountType::Asset,
-            Some('2') => AccountType::Liability,
-            Some('3') => AccountType::Equity,
-            Some('4') => AccountType::Revenue,
-            _ => AccountType::Expense,
-        }
+        classify_by_first_nonzero_digit(code.as_str())
     }
 
     pub fn name_or_code(&self, code: &AccountCode) -> String {
-        self.accounts
-            .get(code)
+        self.get(code)
             .map(|d| d.name.clone())
             .unwrap_or_else(|| format!("Account {}", code.as_str()))
     }
@@ -356,9 +666,10 @@ pub const INVENTORY_CONTROL_ACCOUNTS: &[&str] = &[
 ];
 
 /// Returns `true` when `code` is an inventory control account (`1300`, `1310`, `1320`, `1330`,
-/// `1340`, or `1390`) that may only be posted by `LedgerService` stock movements.
+/// `1340`, or `1390`) — including `ALPHA` zero-padded forms — that may only be posted by
+/// `LedgerService` stock movements.
 pub fn is_inventory_control_account(code: &AccountCode) -> bool {
-    INVENTORY_CONTROL_ACCOUNTS.contains(&code.as_str())
+    INVENTORY_CONTROL_ACCOUNTS.contains(&sap_alpha_strip(code.as_str()))
 }
 
 /// Result of posting or reversing a Universal Journal entry.
@@ -401,11 +712,32 @@ struct PeriodCloseCheckpointState {
     pub account_balances: BTreeMap<String, String>,
 }
 
+/// Fiscal-year variant controlling the maximum special adjustment period accepted on December postings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FiscalYearVariant {
+    /// Standard calendar year: 12 regular periods + 1 year-end adjustment period (`1..=13`).
+    #[default]
+    Standard13,
+    /// SAP `K4` calendar-year variant: 12 regular periods + 4 special audit periods (`13..=16`).
+    SapK4,
+}
+
+impl FiscalYearVariant {
+    pub fn max_special_period(self) -> u8 {
+        match self {
+            Self::Standard13 => 13,
+            Self::SapK4 => 16,
+        }
+    }
+}
+
 /// Universal Journal FI/CO Engine operating over any [`EventStore`].
 #[derive(Debug, Clone)]
 pub struct FinanceEngine {
     pub writer_id: String,
     pub coa: ChartOfAccounts,
+    fiscal_year_variant: FiscalYearVariant,
 }
 
 impl Default for FinanceEngine {
@@ -419,6 +751,7 @@ impl FinanceEngine {
         Self {
             writer_id: writer_id.into(),
             coa: ChartOfAccounts::standard(),
+            fiscal_year_variant: FiscalYearVariant::Standard13,
         }
     }
 
@@ -426,7 +759,66 @@ impl FinanceEngine {
         Self {
             writer_id: writer_id.into(),
             coa,
+            fiscal_year_variant: FiscalYearVariant::Standard13,
         }
+    }
+
+    /// Constructs a [`FinanceEngine`] seeded with [`ChartOfAccounts::standard`] overlaid with
+    /// caller-provided master COA [`AccountDef`] records.
+    pub fn from_master_coa(
+        writer_id: impl Into<String>,
+        accounts: impl IntoIterator<Item = AccountDef>,
+    ) -> Self {
+        let mut coa = ChartOfAccounts::standard();
+        for def in accounts {
+            coa.register(def);
+        }
+        Self::with_coa(writer_id, coa)
+    }
+
+    /// Registers SAP `SKA1`/`SKAT` accounts into this engine's Chart of Accounts.
+    pub fn register_sap_accounts(&mut self, rows: &[SapSka1Account]) -> &mut Self {
+        self.coa.register_sap_ska1(rows);
+        self
+    }
+
+    /// Builder variant of [`FinanceEngine::register_sap_accounts`].
+    pub fn with_sap_accounts(mut self, rows: &[SapSka1Account]) -> Self {
+        self.coa.register_sap_ska1(rows);
+        self
+    }
+
+    /// Configures the fiscal-year variant (e.g., [`FiscalYearVariant::SapK4`] for special audit
+    /// periods `13..=16`).
+    pub fn with_fiscal_year_variant(mut self, variant: FiscalYearVariant) -> Self {
+        self.fiscal_year_variant = variant;
+        self
+    }
+
+    /// Enables SAP `K4` special audit periods `13..=16` for December audit postings and close checks.
+    pub fn enable_sap_k4_special_periods(self) -> Self {
+        self.with_fiscal_year_variant(FiscalYearVariant::SapK4)
+    }
+
+    pub fn fiscal_year_variant(&self) -> FiscalYearVariant {
+        self.fiscal_year_variant
+    }
+
+    pub fn max_special_period(&self) -> u8 {
+        self.fiscal_year_variant.max_special_period()
+    }
+
+    /// Constructs a validated [`FiscalPeriod`] honoring this engine's [`FiscalYearVariant`]
+    /// (`1..=13` for `Standard13`, `1..=16` for `SapK4`).
+    pub fn make_fiscal_period(&self, year: i32, period: u8) -> ErpResult<FiscalPeriod> {
+        let max_p = self.max_special_period();
+        if !(1..=max_p).contains(&period) {
+            return Err(ErpError::Validation(format!(
+                "fiscal period must be 1..={max_p} for {:?}, got {period}",
+                self.fiscal_year_variant
+            )));
+        }
+        Ok(FiscalPeriod { year, period })
     }
 
     pub fn coa(&self) -> &ChartOfAccounts {
@@ -509,7 +901,7 @@ impl FinanceEngine {
             "period.opened",
             payload,
         )
-        .with_occurred_at(period_end_utc(period)?);
+        .with_occurred_at(period_end_utc_with_max(period, self.max_special_period())?);
         store.append(&[ev])?;
         Ok(PeriodStatus::Open)
     }
@@ -547,7 +939,7 @@ impl FinanceEngine {
             "period.soft_closed",
             payload,
         )
-        .with_occurred_at(period_end_utc(period)?);
+        .with_occurred_at(period_end_utc_with_max(period, self.max_special_period())?);
         store.append(&[ev])?;
         Ok(PeriodStatus::SoftClosed)
     }
@@ -570,7 +962,7 @@ impl FinanceEngine {
             });
         }
 
-        let cutoff_date = period_end_date(period)?;
+        let cutoff_date = period_end_date_with_max(period, self.max_special_period())?;
         let tb = self.trial_balance(store, company, cutoff_date)?;
         if tb.total_debits != tb.total_credits {
             return Err(ErpError::UnbalancedJournal {
@@ -597,7 +989,7 @@ impl FinanceEngine {
             "period.closed",
             close_payload,
         )
-        .with_occurred_at(period_end_utc(period)?);
+        .with_occurred_at(period_end_utc_with_max(period, self.max_special_period())?);
 
         let appended = store.append(&[close_ev])?;
         let persisted_close = appended.into_iter().next().ok_or_else(|| {
@@ -681,7 +1073,7 @@ impl FinanceEngine {
             "period.reopened",
             payload,
         )
-        .with_occurred_at(period_end_utc(period)?);
+        .with_occurred_at(period_end_utc_with_max(period, self.max_special_period())?);
         let event_id = ev.id;
         store.append(&[ev])?;
 
@@ -1018,7 +1410,7 @@ impl FinanceEngine {
                 }
             }
         }
-        if orig_entry.period.period == 13
+        if (13..=self.max_special_period()).contains(&orig_entry.period.period)
             && date.year() == orig_entry.period.year
             && date.month() == 12
         {
@@ -1082,10 +1474,10 @@ impl FinanceEngine {
     }
 
     /// Validates period writability for an entry with declared `entry_period` and `posting_date`:
-    /// - Period 13 adjustments (validated as December dates) check `YYYY-13` writability even when
-    ///   regular December period `YYYY-12` is already closed.
-    /// - Regular Period 12 postings also verify that year-end adjustment period `YYYY-13` is still
-    ///   writable so closing `YYYY-13` locks the year-end checkpoint against retroactive December entries.
+    /// - Special adjustment periods (`13`, or `13..=16` under SAP `K4`, validated as December dates)
+    ///   check `YYYY-PP` writability even when regular December period `YYYY-12` is already closed.
+    /// - Regular Period 12 postings also verify that configured year-end special periods are still
+    ///   writable so closing them locks the year-end checkpoint against retroactive December entries.
     pub fn validate_entry_period_writable(
         &self,
         store: &dyn EventStore,
@@ -1094,9 +1486,16 @@ impl FinanceEngine {
         entry_period: FiscalPeriod,
         posting_date: NaiveDate,
     ) -> ErpResult<()> {
+        let max_p = self.max_special_period();
+        if !(1..=max_p).contains(&entry_period.period) {
+            return Err(ErpError::Validation(format!(
+                "fiscal period must be 1..={max_p}, got {}",
+                entry_period.period
+            )));
+        }
         self.validate_period_writable(store, actor, company, entry_period)?;
         let date_period = FiscalPeriod::from_date(posting_date);
-        if entry_period.period == 13
+        if (13..=max_p).contains(&entry_period.period)
             && entry_period.year == date_period.year
             && date_period.period == 12
         {
@@ -1106,8 +1505,13 @@ impl FinanceEngine {
             self.validate_period_writable(store, actor, company, date_period)?;
         }
         if entry_period.period == 12 {
-            let p13 = FiscalPeriod::new(entry_period.year, 13)?;
-            self.validate_period_writable(store, actor, company, p13)?;
+            for sp in 13..=max_p {
+                let special = FiscalPeriod {
+                    year: entry_period.year,
+                    period: sp,
+                };
+                self.validate_period_writable(store, actor, company, special)?;
+            }
         }
         Ok(())
     }
@@ -1130,16 +1534,17 @@ impl FinanceEngine {
             )));
         }
 
-        // Enforce that entry.period matches posting_date (allowing period 13 only for December).
+        // Enforce that entry.period matches posting_date (allowing special periods 13..=max_p for December).
+        let max_p = self.max_special_period();
         let date_period = FiscalPeriod::from_date(entry.posting_date);
         let period_matches = entry.period == date_period
-            || (entry.period.period == 13
+            || ((13..=max_p).contains(&entry.period.period)
                 && entry.period.year == date_period.year
                 && date_period.period == 12);
         if !period_matches {
             return Err(ErpError::Validation(format!(
-                "journal entry '{}' period ({}) does not match posting_date {} (expected {} or {:04}-13 for December adjustments)",
-                entry.id, entry.period, entry.posting_date, date_period, date_period.year
+                "journal entry '{}' period ({}) does not match posting_date {} (expected {} or {:04}-13..={:02} for December adjustments)",
+                entry.id, entry.period, entry.posting_date, date_period, date_period.year, max_p
             )));
         }
 
@@ -1254,6 +1659,26 @@ impl FinanceEngine {
         Ok(entries)
     }
 
+    /// Loads all posted and reversed [`JournalEntry`] documents for `(company, ledger)` in
+    /// chronological order (`effective_ledger(entry) == ledger`).
+    /// Legacy untagged entries automatically belong to leading ledger `"0L"`.
+    pub fn load_journal_entries_for_ledger(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        ledger: &str,
+    ) -> ErpResult<Vec<JournalEntry>> {
+        let target = {
+            let trimmed = ledger.trim();
+            if trimmed.is_empty() { "0L" } else { trimmed }
+        };
+        let entries = self.load_journal_entries(store, company)?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| effective_ledger(e) == target)
+            .collect())
+    }
+
     /// Returns the set of original journal entry IDs that have been reversed via canonical
     /// `journal.reversed` events on or before `as_of`.
     pub(crate) fn reversed_entry_ids_as_of(
@@ -1317,11 +1742,17 @@ pub(crate) fn date_to_utc(date: NaiveDate) -> DateTime<Utc> {
         .and_utc()
 }
 
-/// Computes the calendar last day of a [`FiscalPeriod`], validating year and period bounds.
+/// Computes the calendar last day of a [`FiscalPeriod`], validating year and period bounds (`1..=13`).
 pub fn period_end_date(period: FiscalPeriod) -> ErpResult<NaiveDate> {
-    if !(1..=13).contains(&period.period) {
+    period_end_date_with_max(period, 13)
+}
+
+/// Computes the calendar last day of a [`FiscalPeriod`] allowing special periods up to `max_period`
+/// (e.g., `16` for SAP `K4` special audit periods `13..=16`, which all map to December 31).
+pub fn period_end_date_with_max(period: FiscalPeriod, max_period: u8) -> ErpResult<NaiveDate> {
+    if !(1..=max_period).contains(&period.period) {
         return Err(ErpError::Validation(format!(
-            "fiscal period must be 1..=13, got {}",
+            "fiscal period must be 1..={max_period}, got {}",
             period.period
         )));
     }
@@ -1344,8 +1775,11 @@ pub fn period_end_date(period: FiscalPeriod) -> ErpResult<NaiveDate> {
         })
 }
 
-pub(crate) fn period_end_utc(period: FiscalPeriod) -> ErpResult<DateTime<Utc>> {
-    Ok(period_end_date(period)?
+pub(crate) fn period_end_utc_with_max(
+    period: FiscalPeriod,
+    max_period: u8,
+) -> ErpResult<DateTime<Utc>> {
+    Ok(period_end_date_with_max(period, max_period)?
         .and_hms_opt(23, 59, 59)
         .expect("23:59:59 is always valid")
         .and_utc())

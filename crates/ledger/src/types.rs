@@ -26,6 +26,13 @@ pub enum StockBucket {
     Blocked,
     /// Stock physically held at an outside processor / subcontractor (`1315`).
     AtSubcontractor { vendor_id: String },
+    /// Sales-order-dedicated make-to-order stock (`MSKA` special stock `E`).
+    SalesOrderEStock { sales_order_id: String },
+    /// Vendor-owned consignment stock on premise (`MKOL` special stock `K` — zero GL valuation
+    /// until `411 K` withdrawal).
+    VendorConsignmentKStock { vendor_id: String },
+    /// Customer returns stock (`MARD.RETME` / `BWART 651` — blocked from ATP).
+    CustomerReturns,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -35,6 +42,8 @@ struct StockBucketWire {
     wbs_id: Option<WbsId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vendor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sales_order_id: Option<String>,
 }
 
 impl Serialize for StockBucket {
@@ -44,31 +53,55 @@ impl Serialize for StockBucket {
                 kind: "unrestricted".to_string(),
                 wbs_id: None,
                 vendor_id: None,
+                sales_order_id: None,
             },
             Self::ProjectQStock(wbs) => StockBucketWire {
                 kind: "project_q_stock".to_string(),
                 wbs_id: Some(wbs.clone()),
                 vendor_id: None,
+                sales_order_id: None,
             },
             Self::Quarantine => StockBucketWire {
                 kind: "quarantine".to_string(),
                 wbs_id: None,
                 vendor_id: None,
+                sales_order_id: None,
             },
             Self::InTransit => StockBucketWire {
                 kind: "in_transit".to_string(),
                 wbs_id: None,
                 vendor_id: None,
+                sales_order_id: None,
             },
             Self::Blocked => StockBucketWire {
                 kind: "blocked".to_string(),
                 wbs_id: None,
                 vendor_id: None,
+                sales_order_id: None,
             },
             Self::AtSubcontractor { vendor_id } => StockBucketWire {
                 kind: "at_subcontractor".to_string(),
                 wbs_id: None,
                 vendor_id: Some(vendor_id.clone()),
+                sales_order_id: None,
+            },
+            Self::SalesOrderEStock { sales_order_id } => StockBucketWire {
+                kind: "sales_order_e_stock".to_string(),
+                wbs_id: None,
+                vendor_id: None,
+                sales_order_id: Some(sales_order_id.clone()),
+            },
+            Self::VendorConsignmentKStock { vendor_id } => StockBucketWire {
+                kind: "vendor_consignment_k_stock".to_string(),
+                wbs_id: None,
+                vendor_id: Some(vendor_id.clone()),
+                sales_order_id: None,
+            },
+            Self::CustomerReturns => StockBucketWire {
+                kind: "customer_returns".to_string(),
+                wbs_id: None,
+                vendor_id: None,
+                sales_order_id: None,
             },
         };
         wire.serialize(serializer)
@@ -95,6 +128,19 @@ impl<'de> Deserialize<'de> for StockBucket {
                     .ok_or_else(|| serde::de::Error::missing_field("vendor_id"))?;
                 Ok(Self::AtSubcontractor { vendor_id })
             }
+            "sales_order_e_stock" => {
+                let sales_order_id = wire
+                    .sales_order_id
+                    .ok_or_else(|| serde::de::Error::missing_field("sales_order_id"))?;
+                Ok(Self::SalesOrderEStock { sales_order_id })
+            }
+            "vendor_consignment_k_stock" => {
+                let vendor_id = wire
+                    .vendor_id
+                    .ok_or_else(|| serde::de::Error::missing_field("vendor_id"))?;
+                Ok(Self::VendorConsignmentKStock { vendor_id })
+            }
+            "customer_returns" => Ok(Self::CustomerReturns),
             other => Err(serde::de::Error::unknown_variant(
                 other,
                 &[
@@ -104,6 +150,9 @@ impl<'de> Deserialize<'de> for StockBucket {
                     "in_transit",
                     "blocked",
                     "at_subcontractor",
+                    "sales_order_e_stock",
+                    "vendor_consignment_k_stock",
+                    "customer_returns",
                 ],
             )),
         }
@@ -117,6 +166,18 @@ impl StockBucket {
 
     pub fn is_at_subcontractor(&self) -> bool {
         matches!(self, Self::AtSubcontractor { .. })
+    }
+
+    pub fn is_sales_order_e(&self) -> bool {
+        matches!(self, Self::SalesOrderEStock { .. })
+    }
+
+    pub fn is_vendor_consignment_k(&self) -> bool {
+        matches!(self, Self::VendorConsignmentKStock { .. })
+    }
+
+    pub fn is_customer_returns(&self) -> bool {
+        matches!(self, Self::CustomerReturns)
     }
 
     pub fn wbs_id(&self) -> Option<&WbsId> {
@@ -133,8 +194,23 @@ impl StockBucket {
         }
     }
 
+    pub fn sales_order_id(&self) -> Option<&str> {
+        match self {
+            Self::SalesOrderEStock { sales_order_id } => Some(sales_order_id.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn consignment_vendor_id(&self) -> Option<&str> {
+        match self {
+            Self::VendorConsignmentKStock { vendor_id } => Some(vendor_id.as_str()),
+            _ => None,
+        }
+    }
+
     /// Returns `true` only for general plant-available unrestricted stock (never Q-stock,
-    /// quarantine, in-transit, blocked, or stock held at a subcontractor).
+    /// quarantine, in-transit, blocked, subcontractor, sales-order E-stock, vendor consignment
+    /// K-stock, or customer returns).
     pub fn is_general_available(&self) -> bool {
         matches!(self, Self::Unrestricted)
     }
@@ -151,12 +227,17 @@ impl StockBucket {
     pub fn inventory_account(&self, class: InventoryClass) -> AccountCode {
         match self {
             Self::ProjectQStock(_) => AccountCode::from(accounts::INVENTORY_Q_STOCK),
-            Self::Quarantine => AccountCode::from(accounts::INVENTORY_QUARANTINE),
+            Self::Quarantine | Self::CustomerReturns => {
+                AccountCode::from(accounts::INVENTORY_QUARANTINE)
+            }
             Self::InTransit => AccountCode::from(accounts::INTERCOMPANY_IN_TRANSIT),
             Self::AtSubcontractor { .. } => {
                 AccountCode::from(accounts::INVENTORY_AT_SUBCONTRACTOR)
             }
-            Self::Unrestricted | Self::Blocked => class.inventory_account(),
+            Self::Unrestricted
+            | Self::Blocked
+            | Self::SalesOrderEStock { .. }
+            | Self::VendorConsignmentKStock { .. } => class.inventory_account(),
         }
     }
 }
@@ -170,6 +251,13 @@ impl fmt::Display for StockBucket {
             Self::InTransit => f.write_str("in_transit"),
             Self::Blocked => f.write_str("blocked"),
             Self::AtSubcontractor { vendor_id } => write!(f, "at_subcontractor:{vendor_id}"),
+            Self::SalesOrderEStock { sales_order_id } => {
+                write!(f, "sales_order_e:{sales_order_id}")
+            }
+            Self::VendorConsignmentKStock { vendor_id } => {
+                write!(f, "vendor_consignment_k:{vendor_id}")
+            }
+            Self::CustomerReturns => f.write_str("customer_returns"),
         }
     }
 }

@@ -8,6 +8,10 @@ rust-version.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = []
+postgres = ["dep:tokio-postgres"]
+
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true
@@ -16,11 +20,25 @@ rust_decimal.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 csv.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+tokio-postgres = { workspace = true, optional = true }
 bomcad-erp-core.workspace = true
+bomcad-platform-db.workspace = true
+bomcad-master.workspace = true
 bomcad-scene.workspace = true
 bomcad-ledger.workspace = true
 bomcad-finance.workspace = true
 bomcad-procure.workspace = true
+bomcad-sales.workspace = true
+bomcad-mrp.workspace = true
+bomcad-ops.workspace = true
+bomcad-ecm.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+wiremock.workspace = true
+tokio.workspace = true

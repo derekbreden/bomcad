@@ -514,6 +514,61 @@ export interface OverviewResponse {
   [key: string]: unknown;
 }
 
+export interface HanaImportRequest {
+  source_kind: "bkq_fixture" | "sqlite" | "csv_tables" | "http_sql";
+  mandt?: string;
+  mask_pii?: boolean;
+  as_of_date?: string;
+  commit?: boolean;
+  source_path?: string;
+  tables?: Record<string, string>;
+}
+
+export interface HanaCoverageResponse {
+  tables_discovered?: number;
+  tables_imported?: number;
+  columns_mapped_first_class?: number;
+  columns_preserved_as_extensions?: number;
+  tables_unmapped?: Array<Record<string, unknown>>;
+  custom_tables?: Array<Record<string, unknown>>;
+  pii_masked?: boolean;
+  mandt?: string;
+  checksums?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface HanaLineageResponse {
+  sap_table?: string;
+  sap_key?: string;
+  mandt?: string;
+  scaling_note?: string;
+  raw_columns?: Record<string, unknown>;
+  zz_extensions?: Record<string, string>;
+  [key: string]: unknown;
+}
+
+export interface HanaExtensionSearchResponse {
+  query?: string;
+  matches?: Array<Record<string, unknown>>;
+  custom_table_matches?: Array<Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+export interface HanaCompareSourceResponse {
+  variance?: string | number;
+  checksums?: Array<Record<string, unknown>> | Record<string, unknown>;
+  local_delta_count?: number;
+  local_deltas?: Array<Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+export interface HanaValidatePlantOrderRequest {
+  material: string;
+  plant: string;
+  order_type?: "PO" | "WO";
+  qty?: string;
+}
+
 export const bomcadApi = {
   // Health & Auth
   health: async (): Promise<{ status: string; version?: string }> => {
@@ -876,6 +931,85 @@ export const bomcadApi = {
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/migrations/sap`,
       { method: "POST", body: payload },
+    ),
+
+  // Production HANA SQL Full-Copy Sandbox (`/api/v2/tenants/{tenant}/hana/*`)
+  hanaImport: (tenant: string, payload: HanaImportRequest) =>
+    apiRequest<Record<string, unknown>>(`/tenants/${encodeURIComponent(tenant)}/hana/import`, {
+      method: "POST",
+      body: payload,
+    }),
+  getHanaCoverage: (tenant: string) =>
+    apiRequest<HanaCoverageResponse>(`/tenants/${encodeURIComponent(tenant)}/hana/coverage`),
+  getHanaLineage: (tenant: string, entity: string, id: string) =>
+    apiRequest<HanaLineageResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/hana/lineage/${encodeURIComponent(entity)}/${encodeURIComponent(id)}`,
+    ),
+  searchHanaExtensions: (tenant: string, q: string) =>
+    apiRequest<HanaExtensionSearchResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/hana/search-extensions`,
+      { query: { q } },
+    ),
+  getHanaSalesOrders: (tenant: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/hana/sales/orders`,
+    ),
+  simulateHanaCreditRelease: (
+    tenant: string,
+    id: string,
+    payload: { release?: boolean; note?: string } = { release: true },
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/hana/sales/orders/${encodeURIComponent(id)}/simulate-release`,
+      { method: "POST", body: payload },
+    ),
+  getHanaSpecialStock: (tenant: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/hana/mrp/special-stock`,
+    ),
+  getHanaMrpPlan: (tenant: string, query?: { plant?: string; as_of?: string }) =>
+    apiRequest<Record<string, unknown>>(`/tenants/${encodeURIComponent(tenant)}/hana/mrp/plan`, {
+      query,
+    }),
+  getHanaProcureOrders: (tenant: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/hana/procure/orders`,
+    ),
+  getHanaFinanceLedgers: (
+    tenant: string,
+    query?: { company?: string; ledger?: "0L" | "2L" | "compare"; as_of?: string },
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/hana/finance/ledgers`,
+      { query },
+    ),
+  getHanaFinanceGrIr: (tenant: string, query?: { company?: string }) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/hana/finance/gr-ir`,
+      { query },
+    ),
+  getHanaFinanceControlling: (tenant: string, query?: { company?: string }) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/hana/finance/controlling`,
+      { query },
+    ),
+  getHanaEngineeringPlm: (tenant: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/hana/engineering/plm`,
+    ),
+  validateHanaPlantOrder: (tenant: string, payload: HanaValidatePlantOrderRequest) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/hana/engineering/validate-order`,
+      { method: "POST", body: payload },
+    ),
+  getHanaCompareSource: (tenant: string) =>
+    apiRequest<HanaCompareSourceResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/hana/compare-source`,
+    ),
+  resetHanaSnapshot: (tenant: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/hana/reset-snapshot`,
+      { method: "POST" },
     ),
 
   // Offline Queue Flush Sender
