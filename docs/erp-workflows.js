@@ -175,13 +175,6 @@ menu.innerHTML = flowButtons(workflows, current);
 
 function showRecord() {
   const stage = workflows[current].stages[positions[current]];
-  if (transaction && document.getElementById("sample-search")) {
-    const url = new URL(location.href);
-    if (!stage.sap.split(" · ").includes(url.searchParams.get("sap"))) {
-      url.searchParams.set("sap", stage.sap.split(" ")[0]);
-      history.replaceState(history.state, "", url);
-    }
-  }
   const { status, title, text, caption, columns, rows, total } = stage;
   detail.classList.toggle("wf-blocked", Boolean(stage.blocked));
   detail.innerHTML = `
@@ -213,6 +206,12 @@ function listen(group, choose) {
     group.querySelector('[aria-pressed="true"]').setAttribute("aria-pressed", "false");
     button.setAttribute("aria-pressed", "true");
     choose(Array.from(group.children).indexOf(button));
+    if (document.getElementById("sample-search")) {
+      const url = new URL(location.href);
+      url.searchParams.set("sap", workflows[current].stages[positions[current]].sap.split(" ")[0]);
+      url.hash = root.id;
+      history.replaceState(history.state, "", url);
+    }
   });
 }
 

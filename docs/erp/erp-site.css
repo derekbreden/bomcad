@@ -48,3 +48,7 @@
 @media (max-width: 55rem) {
   .erp-page header.site .erp-header-right { flex-wrap: wrap; justify-content: center; gap: 0.35rem 1rem; }
 }
+@media (max-width: 30rem) {
+  .erp-page .proof-card-top > div { min-width: 0; }
+  .erp-page .proof-card .tcode { max-width: calc(100% - 0.4rem); white-space: normal; overflow-wrap: anywhere; }
+}
