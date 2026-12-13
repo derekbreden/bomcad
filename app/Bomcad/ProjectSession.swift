@@ -177,7 +177,7 @@ final class ProjectSession {
     /// Tries to open the project again after it failed.
     func retry() {
         guard case .failed = state else { return }
-        if lease == nil, !isSample {
+        if lease == nil, !isSample, !AppModel.isBooksWorkspace(root.path(percentEncoded: false)) {
             lease = app?.lease(for: root.path(percentEncoded: false))
             if lease == nil {
                 fail(AppModel.unavailable(root))

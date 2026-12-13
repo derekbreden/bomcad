@@ -198,11 +198,19 @@ final class AppModel {
         }
     }
 
-    /// Opens a blank private Books workspace straight to the Books view (zero terminal required).
-    func openBooksWorkspace() {
-        let dir = URL.applicationSupportDirectory
+    /// Only the standalone window belongs to the app. A company folder still needs its own grant.
+    private static var booksWorkspace: URL {
+        URL.applicationSupportDirectory
             .appending(path: "Bomcad", directoryHint: .isDirectory)
             .appending(path: "BooksWorkspace", directoryHint: .isDirectory)
+    }
+
+    static func isBooksWorkspace(_ root: String) -> Bool {
+        FolderPath.standard(root) == FolderPath.standard(booksWorkspace.path(percentEncoded: false))
+    }
+
+    func openBooksWorkspace() {
+        let dir = Self.booksWorkspace
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path(percentEncoded: false))
@@ -241,8 +249,12 @@ final class AppModel {
     private func open(root: URL, lease: FolderLease?, view: ViewSpec?, isSample: Bool = false, show: Bool = true) -> ProjectSession {
         let key = FolderPath.standard(root.path(percentEncoded: false))
         if let session = sessions[key] {
-            if case .failed = session.state, let lease {
-                session.reopen(lease: lease)
+            if case .failed = session.state {
+                if let lease {
+                    session.reopen(lease: lease)
+                } else if Self.isBooksWorkspace(key) {
+                    session.retry()
+                }
             } else {
                 lease?.end()
             }
@@ -438,6 +450,11 @@ final class AppModel {
                 continue
             }
             let folder = URL(fileURLWithPath: root, isDirectory: true)
+            if Self.isBooksWorkspace(root) {
+                let session = open(root: Self.booksWorkspace, lease: nil, view: nil, show: false)
+                session.restore(group)
+                continue
+            }
             guard let grant = bookmarks.grant(covering: root), let url = resolve(grant) else {
                 let session = ProjectSession(root: folder, lease: nil, isSample: false, app: self)
                 sessions[root] = session
