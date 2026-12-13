@@ -60,6 +60,7 @@ enum MainMenu {
         let menu = NSMenu(title: "File")
         menu.addItem(item("New Tab", #selector(NSResponder.newWindowForTab(_:)), "t"))
         menu.addItem(item("Open Folder…", #selector(AppDelegate.openFolder(_:)), "o"))
+        menu.addItem(item("Open Operations…", #selector(AppDelegate.openOperations(_:)), symbol: WindowArea.operations.symbol))
         menu.addItem(item("Open Books", #selector(AppDelegate.openBooks(_:)), "b", [.command, .shift], symbol: "books.vertical"))
         let recent = item("Open Recent", nil)
         let recentMenu = NSMenu(title: "Open Recent")
@@ -115,6 +116,13 @@ enum MainMenu {
 
     private static func goMenu() -> NSMenu {
         let menu = NSMenu(title: "Go")
+        for (index, area) in WindowArea.allCases.enumerated() {
+            menu.addItem(
+                item(
+                    area.rawValue, #selector(ProjectWindowController.goToArea(_:)), "\(index + 1)", [.command, .control],
+                    symbol: area.symbol, object: area.rawValue))
+        }
+        menu.addItem(.separator())
         for (index, place) in Place.all.enumerated() {
             menu.addItem(
                 item(

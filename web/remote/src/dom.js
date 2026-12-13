@@ -89,6 +89,8 @@ const ICONS = {
   close: "M6 6l12 12M18 6L6 18",
   chevronDown: "M6 9l6 6 6-6",
   chevronRight: "M9 6l6 6-6 6",
+  arrowLeft: "M15 6l-6 6 6 6",
+  folder: "M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7Z",
   download: "M12 4v11m0 0l-4-4m4 4l4-4M4 17v2a1 1 0 001 1h14a1 1 0 001-1v-2",
   share: "M12 15V4m0 0l-4 4m4-4l4 4M5 12v7a1 1 0 001 1h12a1 1 0 001-1v-7",
   warning: "M12 9v4m0 4h.01M10.3 3.9L2.5 17.5A1.8 1.8 0 004.1 20h15.8a1.8 1.8 0 001.6-2.5L13.7 3.9a1.8 1.8 0 00-3.4 0Z",
@@ -148,17 +150,31 @@ export async function copyText(text) {
 export function createToaster(container) {
   const wrap = h("div", { class: "bc-toasts", "aria-live": "polite", role: "status" });
   container.appendChild(wrap);
-  return function showToast(message, tone = "default", durationMs = 2400) {
+  const timers = new Set();
+  function showToast(message, tone = "default", durationMs = 2400) {
     const pill = h("div", { class: `bc-toast bc-toast--${tone}` }, message);
     wrap.appendChild(pill);
     requestAnimationFrame(() => pill.classList.add("is-visible"));
     const timer = setTimeout(() => {
+      timers.delete(timer);
       pill.classList.remove("is-visible");
-      setTimeout(() => pill.remove(), 220);
+      const rm = setTimeout(() => {
+        timers.delete(rm);
+        pill.remove();
+      }, 220);
+      timers.add(rm);
     }, durationMs);
+    timers.add(timer);
     pill.addEventListener("click", () => {
       clearTimeout(timer);
+      timers.delete(timer);
       pill.remove();
     });
+  }
+  showToast.clear = () => {
+    for (const t of timers) clearTimeout(t);
+    timers.clear();
+    clear(wrap);
   };
+  return showToast;
 }

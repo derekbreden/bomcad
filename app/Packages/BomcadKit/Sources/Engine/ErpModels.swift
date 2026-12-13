@@ -1394,6 +1394,11 @@ public enum ErpRbacRole: String, CaseIterable, Identifiable, Hashable, Sendable 
     case accountant
     case planner
     case engineer
+    case sales
+    case quality
+    case warehouse
+    case shopFloor = "shop_floor"
+    case auditor
     case admin
     case agent
 
@@ -1405,6 +1410,11 @@ public enum ErpRbacRole: String, CaseIterable, Identifiable, Hashable, Sendable 
         case .accountant: "Accountant"
         case .planner: "Planner"
         case .engineer: "Engineer"
+        case .sales: "Sales"
+        case .quality: "Quality"
+        case .warehouse: "Warehouse"
+        case .shopFloor: "Shop floor"
+        case .auditor: "Auditor"
         case .admin: "Admin"
         case .agent: "Agent"
         }
@@ -1525,8 +1535,8 @@ public struct ErpJournalReport: Decodable, Hashable, Sendable {
         public let functionalCurrency: String
         public let totalDebit: String?
         public let totalCredit: String?
-        public let totalFunctionalDebit: String
-        public let totalFunctionalCredit: String
+        public let totalFunctionalDebit: String?
+        public let totalFunctionalCredit: String?
         public let isBalanced: Bool
         public let lineCount: Int
         public let lines: [Line]
@@ -1908,7 +1918,7 @@ public struct ErpPart360: Decodable, Hashable, Sendable {
     public struct Cs03Bom: Decodable, Hashable, Sendable {
         public let parentPartId: String
         public let componentCount: Int
-        public let rolledUpMaterialCost: String
+        public let rolledUpMaterialCost: String?
         public let components: [BomComponent]
 
         enum CodingKeys: String, CodingKey {

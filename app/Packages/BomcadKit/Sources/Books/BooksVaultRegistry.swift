@@ -113,21 +113,30 @@ public final class BooksVaultRegistry {
         defaults.set(map, forKey: Self.projectMapKey)
     }
 
+    public func grantAccess(to url: URL) {
+        let path = FolderPath.standard(url.path(percentEncoded: false))
+        if activeLeases[path] == nil, url.startAccessingSecurityScopedResource() {
+            activeLeases[path] = url
+        }
+    }
+
     public func record(vaultURL: URL, companyName: String, companyCode: String, currency: String) {
         let std = FolderPath.standard(vaultURL.path(percentEncoded: false))
-        let bookmark = try? vaultURL.bookmarkData(
+        let previous = recentVaults()
+        let granted = activeLeases[std] ?? vaultURL
+        let bookmark = try? granted.bookmarkData(
             options: [.withSecurityScope],
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         )
-        var list = recentVaults().filter { $0.path != std }
+        var list = previous.filter { $0.path != std }
         list.insert(
             SavedVault(
                 path: std,
                 companyName: companyName,
                 companyCode: companyCode,
                 currency: currency,
-                bookmark: bookmark,
+                bookmark: bookmark ?? previous.first(where: { $0.path == std })?.bookmark,
                 lastOpened: Date()
             ),
             at: 0
@@ -136,9 +145,7 @@ public final class BooksVaultRegistry {
         if let data = try? JSONEncoder().encode(list) {
             defaults.set(data, forKey: Self.recentKey)
         }
-        if activeLeases[std] == nil, vaultURL.startAccessingSecurityScopedResource() {
-            activeLeases[std] = vaultURL
-        }
+        grantAccess(to: vaultURL)
     }
 
     /// Resolves any saved security-scoped bookmark for `path` so the sandboxed app keeps read-write access.
@@ -166,25 +173,25 @@ public final class BooksVaultRegistry {
 
     public static func chooseNewVaultFolder(suggestedName: String = "My-Books-Vault") -> URL? {
         let panel = NSSavePanel()
-        panel.title = "Create Private Books Vault"
-        panel.prompt = "Create Vault"
+        panel.title = "Create Company Folder"
+        panel.prompt = "Create Folder"
         panel.nameFieldStringValue = suggestedName
         panel.canCreateDirectories = true
         panel.directoryURL = defaultPrivateVaultsRoot()
-        panel.message = "Choose a private folder outside public Git repos for your company SQLite vault."
+        panel.message = "Choose a private folder for this company’s books."
         guard panel.runModal() == .OK else { return nil }
         return panel.url
     }
 
     public static func chooseExistingVaultFolder() -> URL? {
         let panel = NSOpenPanel()
-        panel.title = "Open Private Books Vault"
-        panel.prompt = "Open Vault"
+        panel.title = "Open Company"
+        panel.prompt = "Open Company"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.directoryURL = defaultPrivateVaultsRoot()
-        panel.message = "Select an existing private Books vault folder containing vault.json and server.sqlite."
+        panel.message = "Choose the folder that holds this company’s books."
         guard panel.runModal() == .OK else { return nil }
         return panel.url
     }

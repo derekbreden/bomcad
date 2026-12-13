@@ -56,28 +56,6 @@ public enum ErpAppearance: String, CaseIterable, Identifiable, Hashable, Sendabl
     }
 }
 
-/// Sub-tab selector inside the `Ledger & MRP` workspace.
-public enum ErpLedgerSubTab: String, CaseIterable, Identifiable, Hashable, Sendable {
-    case stockMrp
-    case journalOb52
-
-    public var id: String { rawValue }
-
-    public var title: String {
-        switch self {
-        case .stockMrp: "Stock & MD04"
-        case .journalOb52: "Universal Journal (ACDOCA) & OB52"
-        }
-    }
-
-    public var systemImage: String {
-        switch self {
-        case .stockMrp: "tray.2"
-        case .journalOb52: "book.pages"
-        }
-    }
-}
-
 /// Real ergonomic layout & typography metrics computed deterministically from `ErpDensity`.
 public struct ErpMetrics: Hashable, Sendable {
     public let density: ErpDensity
@@ -313,43 +291,100 @@ private struct ErpTheme {
 
 // MARK: - ERP Sections & Model
 
-/// The five live Horizon 4 Enterprise ERP workspaces inside the native Mac workbench.
+/// The destinations available for a folder in Operations.
 public enum ErpSection: String, CaseIterable, Identifiable, Sendable {
     case overview
-    case configurator
-    case ledgerMrp
-    case auditCompliance
     case copilotsDocs
+    case configurator
+    case engineeringChanges
+    case planning
+    case inventory
+    case shopFloor
+    case warehouse
+    case salesAvailability
+    case fieldService
+    case journal
+    case auditCompliance
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .overview: "Overview & Entities"
-        case .configurator: "3D Variant CPQ"
-        case .ledgerMrp: "Ledger & MRP (MD04)"
-        case .auditCompliance: "7-Country Audit & Tax"
-        case .copilotsDocs: "Copilots & Printable Docs"
-        }
-    }
-
-    public var shortTitle: String {
-        switch self {
         case .overview: "Overview"
-        case .configurator: "3D CPQ"
-        case .ledgerMrp: "Ledger & MRP"
-        case .auditCompliance: "Audit & Tax"
-        case .copilotsDocs: "Copilots & Docs"
+        case .copilotsDocs: "Approvals"
+        case .configurator: "Configurator"
+        case .engineeringChanges: "Engineering changes"
+        case .planning: "Planning"
+        case .inventory: "Inventory"
+        case .shopFloor: "Shop floor"
+        case .warehouse: "Warehouse"
+        case .salesAvailability: "Sales & availability"
+        case .fieldService: "Field service"
+        case .journal: "Journal"
+        case .auditCompliance: "Compliance"
         }
     }
 
     public var systemImage: String {
         switch self {
-        case .overview: "building.2"
+        case .overview: "square.grid.2x2"
+        case .copilotsDocs: "checklist"
         case .configurator: "cube.transparent"
-        case .ledgerMrp: "chart.bar.doc.horizontal"
+        case .engineeringChanges: "arrow.triangle.branch"
+        case .planning: "calendar"
+        case .inventory: "shippingbox"
+        case .shopFloor: "gearshape.2"
+        case .warehouse: "building.2"
+        case .salesAvailability: "cart"
+        case .fieldService: "wrench.and.screwdriver"
+        case .journal: "book.pages"
         case .auditCompliance: "checkmark.shield"
-        case .copilotsDocs: "sparkles"
+        }
+    }
+
+    var route: String {
+        switch self {
+        case .overview: "overview"
+        case .copilotsDocs: "copilots"
+        case .configurator: "configurator"
+        case .engineeringChanges: "eto-ecm"
+        case .planning: "mrp"
+        case .inventory: "ledger"
+        case .shopFloor: "mes"
+        case .warehouse: "wms-pm"
+        case .salesAvailability: "sap-atp"
+        case .fieldService: "field"
+        case .journal: "finance"
+        case .auditCompliance: "compliance"
+        }
+    }
+
+    var isSharedPage: Bool {
+        switch self {
+        case .engineeringChanges, .shopFloor, .warehouse, .salesAvailability, .fieldService: true
+        default: false
+        }
+    }
+
+    var modes: (summary: String, details: String)? {
+        switch self {
+        case .overview: ("Summary", "Event history")
+        case .copilotsDocs: ("Queue & PDFs", "Proposals")
+        case .planning: ("Plan", "What-if")
+        case .inventory: ("Stock", "Orders & receipts")
+        case .journal: ("Entries", "Statements & posting")
+        case .auditCompliance: ("Audit", "Validate & preview")
+        default: nil
+        }
+    }
+
+    var groupHeading: String? {
+        switch self {
+        case .configurator: "Product"
+        case .planning: "Production"
+        case .salesAvailability: "Commercial"
+        case .journal: "Finance"
+        default: nil
         }
     }
 }
@@ -376,7 +411,22 @@ public final class ErpWorkbenchModel {
     @ObservationIgnored private let userDefaults: UserDefaults
 
     public var section: ErpSection = .overview
-    public var ledgerSubTab: ErpLedgerSubTab = .stockMrp
+    private var expandedSections: Set<ErpSection> = []
+    var needsLedgerIndex: Bool
+    var historyCompany = ""
+
+    var showsSharedPage: Bool {
+        get { section.isSharedPage || expandedSections.contains(section) }
+        set {
+            if newValue, section.modes != nil { expandedSections.insert(section) }
+            else { expandedSections.remove(section) }
+        }
+    }
+
+    var pageRole: ErpRbacRole {
+        get { selectedRbacRole == .admin ? .auditor : selectedRbacRole }
+        set { selectedRbacRole = newValue }
+    }
 
     /// Zero-compromise 2-mode density persisted in `UserDefaults` (`bomcad.erp.density`).
     public var density: ErpDensity {
@@ -444,6 +494,13 @@ public final class ErpWorkbenchModel {
         initialAppearance: ErpAppearance? = nil
     ) {
         self.workspacePath = workspacePath
+        let root = URL(fileURLWithPath: workspacePath, isDirectory: true)
+        func exists(_ path: String) -> Bool {
+            FileManager.default.fileExists(atPath: root.appending(path: path).path)
+        }
+        self.needsLedgerIndex = exists("ledger/events") && !exists("server.sqlite")
+            && !exists("hardware/ledger/materials.json")
+            && (!exists(".bomcad/ledger.sqlite") || !exists("ledger/checkpoints"))
         self.requests = requests
         self.userDefaults = userDefaults
         self.density = initialDensity
@@ -565,19 +622,18 @@ public final class ErpWorkbenchModel {
             await loadOverview(refresh: refresh)
         case .configurator:
             await loadFamiliesIfNeeded(force: refresh)
-        case .ledgerMrp:
-            switch ledgerSubTab {
-            case .stockMrp:
-                async let l: Void = loadLedger(refresh: refresh)
-                async let m: Void = loadMrp()
-                _ = await (l, m)
-            case .journalOb52:
-                await loadJournal(refresh: refresh)
-            }
+        case .planning:
+            await loadMrp()
+        case .inventory:
+            await loadLedger(refresh: refresh)
+        case .journal:
+            await loadJournal(refresh: refresh)
         case .auditCompliance:
             await loadAudit()
         case .copilotsDocs:
             await loadCopilots(refresh: refresh)
+        case .engineeringChanges, .shopFloor, .warehouse, .salesAvailability, .fieldService:
+            break
         }
     }
 
@@ -927,17 +983,97 @@ public final class ErpWorkbenchModel {
     }
 }
 
-// MARK: - Enterprise ERP Workbench View
+// MARK: - Operations
 
-/// First-class native macOS Horizon 4 Enterprise ERP workbench view.
+public struct OperationsSidebar: View {
+    private let model: ErpWorkbenchModel
+
+    public init(model: ErpWorkbenchModel) {
+        self.model = model
+    }
+
+    public var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 1) {
+                ForEach(ErpSection.allCases) { section in
+                    if let heading = section.groupHeading {
+                        Text(heading)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 10)
+                            .padding(.top, 12)
+                            .padding(.bottom, 3)
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    SidebarDestination(title: section.title, systemImage: section.systemImage, selected: section == model.section) {
+                        model.section = section
+                    }
+                    .accessibilityIdentifier("operations.\(section.rawValue)")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 10)
+        }
+    }
+}
+
+public struct OperationsInspector: View {
+    private let model: ErpWorkbenchModel
+
+    public init(model: ErpWorkbenchModel) {
+        self.model = model
+    }
+
+    public var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Workspace").font(.headline)
+                Text((model.workspacePath as NSString).abbreviatingWithTildeInPath)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                if let summary = model.overview.value {
+                    Divider()
+                    LabeledContent("Source", value: summary.modeDisplayName)
+                    LabeledContent("Fiscal year", value: String(summary.fiscalYear))
+                    LabeledContent("Events", value: summary.eventCount.formatted())
+                    if !summary.companies.isEmpty {
+                        Divider()
+                        Text("Companies").font(.headline)
+                        ForEach(summary.companies) { company in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(company.legalName)
+                                Text("\(company.code) · \(company.functionalCurrency)")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+        }
+    }
+}
+
 public struct ErpWorkbenchView: View {
     private let tab: TabModel
+    private let showsSidebar: Bool
+    private let openWorkspace: (() -> Void)?
+    @State private var privateCompany = false
+    @State private var pageRevision = 0
     @State private var model: ErpWorkbenchModel
     @Environment(\.requests) private var environmentRequests
     @Environment(\.colorScheme) private var systemColorScheme
 
-    public init(tab: TabModel, model: ErpWorkbenchModel? = nil) {
+    public init(
+        tab: TabModel, model: ErpWorkbenchModel? = nil, showsSidebar: Bool = false,
+        openWorkspace: (() -> Void)? = nil
+    ) {
         self.tab = tab
+        self.showsSidebar = showsSidebar
+        self.openWorkspace = openWorkspace
         _model = State(
             initialValue: model ?? ErpWorkbenchModel(
                 workspacePath: tab.project.root,
@@ -956,19 +1092,43 @@ public struct ErpWorkbenchView: View {
         VStack(spacing: 0) {
             headerBar(theme: theme, metrics: metrics)
             Divider()
-            sectionBody
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(theme.canvasBackground)
+            GeometryReader { pane in
+                if model.needsLedgerIndex {
+                    ContentUnavailableView {
+                        Label("Open ledger", systemImage: "book.closed")
+                    } description: {
+                        Text("Bomcad needs to create an index and a checkpoints folder for the ledger in \(model.workspacePath). Your recorded events stay intact.")
+                    } actions: {
+                        Button("Create Index & Open") {
+                            model.needsLedgerIndex = false
+                        }
+                        if let openWorkspace { Button("Open Another Workspace…", action: openWorkspace) }
+                    }
+                } else if model.showsSharedPage {
+                    OperationsPage(model: model, dark: theme.isDark)
+                        .id("\(model.section.route)-\(model.pageRole.rawValue)-\(model.historyCompany)-\(pageRevision)")
+                } else {
+                    ScrollView(.horizontal) {
+                        sectionBody
+                            .frame(width: max(pane.size.width, minimumPageWidth), height: pane.size.height)
+                    }
+                    .id(model.section)
+                }
+            }
+            .background(theme.canvasBackground)
         }
         .background(theme.canvasBackground)
         .environment(\.erpMetrics, metrics)
         .preferredColorScheme(model.appearance.colorScheme)
-        .task(id: "\(tab.id.uuidString)-\(model.section.rawValue)-\(model.ledgerSubTab.rawValue)") {
+        .task(id: "\(model.section.route)-\(model.showsSharedPage)-\(model.needsLedgerIndex)") {
             model.requests = environmentRequests ?? .engine(tab.engine)
-            await model.loadCurrentSection()
+            await loadSection()
         }
-        .onProjectChanged(tab) {
-            await model.loadCurrentSection(refresh: true)
+        .onProjectChanged(tab) { await loadSection(refresh: true) }
+        .alert("Open this company in Books", isPresented: $privateCompany) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("A private company folder cannot be opened as an Operations workspace.")
         }
         .sheet(
             isPresented: Binding(
@@ -988,6 +1148,8 @@ public struct ErpWorkbenchView: View {
         ) {
             if let notice = model.browserLaunchNotice {
                 BrowserLaunchSheet(url: notice.url, command: notice.command) {
+                    await launchBrowser(port: notice.url.port ?? ErpBrowserLauncher.defaultPort)
+                } dismiss: {
                     model.browserLaunchNotice = nil
                 }
                 .preferredColorScheme(model.appearance.colorScheme)
@@ -995,107 +1157,191 @@ public struct ErpWorkbenchView: View {
         }
     }
 
+    private func loadSection(refresh: Bool = false) async {
+        guard !model.needsLedgerIndex else { return }
+        if model.section != .overview, refresh || model.overview.value == nil {
+            await model.loadOverview(refresh: refresh)
+        }
+        guard !Task.isCancelled else { return }
+        if model.showsSharedPage {
+            if model.section == .overview { await model.loadOverview(refresh: refresh) }
+        } else {
+            await model.loadCurrentSection(refresh: refresh)
+        }
+    }
+
+    private func launchBrowser(port: Int = ErpBrowserLauncher.defaultPort) async {
+        switch await ErpBrowserLauncher.openWorkbench(workspace: model.workspacePath, port: port, section: model.section) {
+        case .opened:
+            model.browserLaunchNotice = nil
+        case .needsManualLaunch(let url, let command):
+            model.browserLaunchNotice = (url, command)
+        case .privateCompany:
+            model.browserLaunchNotice = nil
+            privateCompany = true
+        }
+    }
+
+    /// Scroll wide tables within the content column when the inspector is open.
+    private var minimumPageWidth: CGFloat {
+        switch model.section {
+        case .overview: model.overview.value?.companies.isEmpty == false ? 980 : 0
+        case .configurator: 1080
+        case .planning: model.mrp.value?.hasMrpData == true ? 840 : 0
+        case .inventory: model.ledger.value?.companies.isEmpty == false ? 900 : 0
+        case .journal: 1140
+        case .auditCompliance, .copilotsDocs: 1100
+        case .engineeringChanges, .shopFloor, .warehouse, .salesAvailability, .fieldService: 0
+        }
+    }
+
     private func headerBar(theme: ErpTheme, metrics: ErpMetrics) -> some View {
-        @Bindable var model = model
-        let isDense = model.density == .dense
-
-        return HStack(spacing: isDense ? 10 : 14) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text("Enterprise ERP")
-                        .font(.system(size: isDense ? 15 : 16.5, weight: .semibold))
-                        .foregroundStyle(theme.primaryText)
-                    if let ov = model.overview.value {
-                        BadgePill(ov.modeDisplayName, tint: Palette.marine)
-                    }
+        VStack(alignment: .leading, spacing: 9) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    heading
+                    Spacer(minLength: 8)
+                    tools
                 }
-                Text(model.overview.value?.workspaceName ?? tab.project.name)
-                    .font(.system(size: isDense ? 11 : 12))
-                    .foregroundStyle(theme.secondaryText)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 8) {
+                    heading
+                    tools
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .fixedSize(horizontal: true, vertical: false)
-
-            Spacer(minLength: 6)
-
-            Picker("ERP Section", selection: $model.section) {
-                ForEach(ErpSection.allCases) { sec in
-                    Label(sec.shortTitle, systemImage: sec.systemImage).tag(sec)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: 560)
-
-            Spacer(minLength: 6)
-
-            HStack(spacing: 8) {
-                // 2-Mode Density Toggle: Comfortable | Dense
-                ToolbarSegmentedControl(
-                    options: ErpDensity.allCases,
-                    selection: $model.density,
-                    label: { $0.label },
-                    tooltip: {
-                        $0 == .comfortable
-                            ? "Comfortable density — calm spacious rows & breathing room"
-                            : "Dense power mode — compact tabular rows with zebra striping"
-                    }
-                )
-
-                // 3-Way Appearance Toggle: ☀ Light | ☾ Dark | ◐ System
-                ToolbarSegmentedControl(
-                    options: ErpAppearance.allCases,
-                    selection: $model.appearance,
-                    label: { $0.symbol },
-                    tooltip: { $0.label },
-                    isCompactSymbol: true
-                )
-
-                Button {
-                    Task { await model.loadCurrentSection(refresh: true) }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .frame(width: 26, height: 24)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Refresh live ERP state from the engine")
-
-                Button {
-                    Task {
-                        let outcome = await ErpBrowserLauncher.openWorkbench(workspace: tab.project.root)
-                        if case .needsManualLaunch(let url, let cmd) = outcome {
-                            model.browserLaunchNotice = (url, cmd)
+            if !model.needsLedgerIndex {
+                if model.section.modes != nil {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            modePicker
+                            Spacer(minLength: 0)
+                            pageOptions
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            modePicker
+                            pageOptions
                         }
                     }
-                } label: {
-                    Image(systemName: "globe")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .frame(width: 26, height: 24)
+                } else if model.showsSharedPage {
+                    pageOptions
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Start or connect to bomcad serve and open the browser ERP workbench")
             }
         }
         .padding(.horizontal, metrics.pagePadding)
-        .padding(.vertical, isDense ? 8 : 11)
+        .padding(.vertical, 12)
         .background(theme.toolbarBackground)
+    }
+
+    @ViewBuilder private var modePicker: some View {
+        if let modes = model.section.modes {
+            Picker("View", selection: $model.showsSharedPage) {
+                Text(modes.summary).tag(false)
+                Text(modes.details).tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+        }
+    }
+
+    @ViewBuilder private var pageOptions: some View {
+        if model.showsSharedPage {
+            if model.section == .overview {
+                Picker("Event history", selection: $model.historyCompany) {
+                    Text("All companies").tag("")
+                    ForEach(model.overview.value?.companies ?? []) { company in
+                        Text(company.code).tag(company.code)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+            } else if model.section != .engineeringChanges && model.section != .auditCompliance {
+                Picker("Role", selection: $model.pageRole) {
+                    ForEach(ErpRbacRole.allCases.filter { $0 != .admin }) { role in
+                        Text(role.displayName).tag(role)
+                    }
+                }
+                .fixedSize()
+                .help("Choose the role used for this workspace. Each change needs confirmation.")
+            }
+        }
+    }
+
+    @ViewBuilder private var heading: some View {
+        if showsSidebar {
+            Text(model.section.title).font(.title2.weight(.semibold)).fixedSize()
+        } else {
+            VStack(alignment: .leading, spacing: 3) {
+                Picker("Operations section", selection: $model.section) {
+                    ForEach(ErpSection.allCases) { section in
+                        Label(section.title, systemImage: section.systemImage).tag(section)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .fixedSize()
+                Text(model.overview.value?.workspaceName ?? tab.project.name)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(model.workspacePath)
+            }
+        }
+    }
+
+    private var tools: some View {
+        HStack(spacing: 10) {
+            Button("Open in Browser", systemImage: "globe") {
+                Task { await launchBrowser() }
+            }
+            .help("Open this Operations workspace in your browser")
+            .disabled(model.needsLedgerIndex)
+            Button("Refresh", systemImage: "arrow.clockwise") {
+                if model.showsSharedPage { pageRevision += 1 }
+                Task { await loadSection(refresh: true) }
+            }
+            .labelStyle(.iconOnly)
+            .help("Refresh this workspace")
+            .disabled(model.needsLedgerIndex)
+            Menu {
+                Picker("Density", selection: $model.density) {
+                    ForEach(ErpDensity.allCases) { density in Text(density.label).tag(density) }
+                }
+                Picker("Theme", selection: $model.appearance) {
+                    ForEach(ErpAppearance.allCases) { appearance in Text(appearance.label).tag(appearance) }
+                }
+            } label: {
+                Label("Display", systemImage: "slider.horizontal.3")
+            }
+            .labelStyle(.iconOnly)
+            .fixedSize()
+            .help("Density and theme")
+        }
+        .fixedSize()
     }
 
     @ViewBuilder private var sectionBody: some View {
         switch model.section {
         case .overview:
-            OverviewSectionView(model: model)
+            OverviewSectionView(model: model, openWorkspace: openWorkspace)
         case .configurator:
             ConfiguratorSectionView(tab: tab, model: model)
-        case .ledgerMrp:
-            LedgerMrpSectionView(model: model)
+        case .inventory:
+            LedgerMrpSectionView(model: model, planning: false)
+        case .planning:
+            LedgerMrpSectionView(model: model, planning: true)
+        case .journal:
+            ScrollView {
+                UniversalJournalSectionView(model: model)
+                    .padding(model.metrics.pagePadding)
+            }
         case .auditCompliance:
             AuditComplianceSectionView(model: model)
         case .copilotsDocs:
             CopilotsDocsSectionView(model: model)
+        case .engineeringChanges, .shopFloor, .warehouse, .salesAvailability, .fieldService:
+            EmptyView()
         }
     }
 }
@@ -1104,6 +1350,7 @@ public struct ErpWorkbenchView: View {
 
 private struct OverviewSectionView: View {
     let model: ErpWorkbenchModel
+    let openWorkspace: (() -> Void)?
     @Environment(\.erpMetrics) private var metrics
     @Environment(\.colorScheme) private var colorScheme
 
@@ -1111,10 +1358,20 @@ private struct OverviewSectionView: View {
         let theme = ErpTheme(scheme: colorScheme)
         switch model.overview {
         case .loading:
-            Waiting("Replaying live ERP events & ledgers…")
+            Waiting("Reading the workspace…")
         case .failed(let error):
-            FailureState("Couldn't load Enterprise ERP overview", error: error) {
+            FailureState("Couldn't open the workspace", error: error) {
                 Task { await model.loadOverview(refresh: true) }
+            }
+        case .loaded(let ov) where ov.mode == "project_cad" && ov.eventCount == 0 && ov.companies.isEmpty
+            && ov.mrp == nil && ov.sap == nil && ov.compliance.total == 0 && ov.phase2 == nil && ov.homesodamachine == nil:
+            ContentUnavailableView {
+                Label("No operations records", systemImage: "building.2")
+            } description: {
+                Text("“\(ov.workspaceName)” is a project folder. Open a workspace to see inventory, planning and journal entries.")
+            } actions: {
+                if let openWorkspace { Button("Open Workspace…", action: openWorkspace).buttonStyle(.borderedProminent) }
+                Button("Open Configurator") { model.section = .configurator }
             }
         case .loaded(let ov):
             ScrollView {
@@ -1319,9 +1576,9 @@ private struct OverviewSectionView: View {
     }
 
     private func entitiesCard(_ ov: ErpOverview, theme: ErpTheme) -> some View {
-        ErpCard(title: "Multi-Entity Ledgers & Subledger-to-GL Proof", systemImage: "building.columns") {
+        ErpCard(title: "Company ledgers and reconciliation", systemImage: "building.columns") {
             if ov.companies.isEmpty {
-                Text("No operational ledger events posted in this folder yet. Open an Enterprise Workspace, a Tier 1 Git ledger project, or switch to 3D Variant CPQ to configure live variants.")
+                Text("No ledger entries have been posted in this workspace.")
                     .font(metrics.bodyFont)
                     .foregroundStyle(theme.secondaryText)
             } else {
@@ -2019,73 +2276,19 @@ private struct LedgerMrpSectionView: View {
     @Environment(\.erpMetrics) private var metrics
     @Environment(\.colorScheme) private var colorScheme
 
+    let planning: Bool
+
     var body: some View {
-        @Bindable var model = model
         let theme = ErpTheme(scheme: colorScheme)
-
-        VStack(spacing: 0) {
-            // Sleek sub-tab bar: Stock & MD04 | Universal Journal (ACDOCA) & OB52
-            HStack(spacing: Spacing.m) {
-                ForEach(ErpLedgerSubTab.allCases) { sub in
-                    let isActive = model.ledgerSubTab == sub
-                    Button {
-                        model.ledgerSubTab = sub
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: sub.systemImage)
-                                .font(.system(size: metrics.density == .dense ? 11.5 : 12.5, weight: .semibold))
-                            Text(sub.title)
-                                .font(.system(size: metrics.density == .dense ? 11.5 : 12.5, weight: isActive ? .semibold : .medium))
-                        }
-                        .foregroundStyle(isActive ? theme.accent : theme.secondaryText)
-                        .padding(.horizontal, metrics.density == .dense ? 10 : 14)
-                        .padding(.vertical, metrics.density == .dense ? 5 : 7)
-                        .background(
-                            isActive ? theme.accent.opacity(theme.isDark ? 0.18 : 0.12) : Color.clear,
-                            in: .rect(cornerRadius: 7)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7)
-                                .strokeBorder(isActive ? theme.accent.opacity(0.45) : Color.clear, lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Spacer()
-
-                if model.ledgerSubTab == .stockMrp {
-                    Label("Click any Part ID to open Material Master 360° (MM03 · CS15 · MD04)", systemImage: "cube.transparent")
-                        .font(metrics.captionFont)
-                        .foregroundStyle(theme.secondaryText)
-                } else if let j = model.journal.value {
-                    BadgePill(
-                        j.summary.allBalanced
-                            ? "ACDOCA Balanced · Δ \(j.summary.difference ?? "0.00")"
-                            : "Unbalanced (\(j.summary.unbalancedEntries))",
-                        tint: j.summary.allBalanced ? Palette.pass : Palette.fail
-                    )
+        ScrollView {
+            Group {
+                if planning {
+                    mrpSection(theme: theme)
+                } else {
+                    ledgerSection(theme: theme)
                 }
             }
-            .padding(.horizontal, metrics.pagePadding)
-            .padding(.vertical, metrics.density == .dense ? 6 : 9)
-            .background(theme.toolbarBackground.opacity(0.85))
-
-            Divider()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
-                    switch model.ledgerSubTab {
-                    case .stockMrp:
-                        ledgerSection(theme: theme)
-                        mrpSection(theme: theme)
-                    case .journalOb52:
-                        UniversalJournalSectionView(model: model)
-                    }
-                }
-                .padding(metrics.pagePadding)
-                .padding(.bottom, metrics.density == .dense ? 12 : 24)
-            }
+            .padding(metrics.pagePadding)
         }
     }
 
@@ -2101,7 +2304,7 @@ private struct LedgerMrpSectionView: View {
                 Task { await model.loadLedger(refresh: true) }
             }
         case .loaded(let report):
-            ErpCard(title: "Live MATDOC Stock Ledger & 0.00 GL Reconciliation", systemImage: "tray.2") {
+            ErpCard(title: "Stock ledger and reconciliation", systemImage: "tray.2") {
                 if report.companies.isEmpty {
                     Text("No stock movements posted in this workspace.")
                         .font(metrics.bodyFont)
@@ -2232,7 +2435,7 @@ private struct LedgerMrpSectionView: View {
         case .loaded(let report):
             ErpCard(title: "Time-Phased MRP (MD04) & Finite-Capacity APS", systemImage: "calendar.badge.clock") {
                 if !report.hasMrpData {
-                    Text("No MRP demand/supply snapshot (`mrp_input`) present in this workspace.")
+                    Text("This workspace has no supply and demand plan.")
                         .font(metrics.bodyFont)
                         .foregroundStyle(theme.secondaryText)
                 } else {
@@ -2776,7 +2979,7 @@ private struct UniversalJournalSectionView: View {
                                             .lineLimit(1)
                                             .frame(width: 118, alignment: .leading)
 
-                                        Text(fmtGroupedMoney(entry.totalFunctionalDebit, currency: entry.functionalCurrency))
+                                        Text(entry.totalFunctionalDebit.map { fmtGroupedMoney($0, currency: entry.functionalCurrency) } ?? "MIXED")
                                             .font(metrics.monoSemiboldFont)
                                             .numberRole()
                                             .foregroundStyle(theme.primaryText)
@@ -4074,7 +4277,7 @@ private struct Part360InspectorSheet: View {
             KpiCard(
                 title: "BOM · Where-Used",
                 value: "\(part.bom.componentCount) Comp · \(part.whereUsed.count) Parents",
-                subtitle: "Rolled mat \(fmtGroupedMoney(part.bom.rolledUpMaterialCost, currency: part.materialMaster.currency))",
+                subtitle: part.bom.rolledUpMaterialCost.map { "Rolled mat \(fmtGroupedMoney($0, currency: part.materialMaster.currency))" } ?? "Rolled mat Unavailable",
                 tint: Palette.marine
             )
             KpiCard(
@@ -4673,52 +4876,6 @@ private func formatCompactJson(_ value: JSONValue) -> String {
 
 // MARK: - Reusable Calibrated Native macOS Components
 
-private struct ToolbarSegmentedControl<Option: Identifiable & Hashable>: View {
-    let options: [Option]
-    @Binding var selection: Option
-    let label: (Option) -> String
-    let tooltip: (Option) -> String
-    var isCompactSymbol: Bool = false
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        let theme = ErpTheme(scheme: colorScheme)
-        HStack(spacing: 1) {
-            ForEach(options) { opt in
-                let active = selection == opt
-                Button {
-                    selection = opt
-                } label: {
-                    Text(label(opt))
-                        .font(.system(size: isCompactSymbol ? 12.5 : 11.5, weight: active ? .semibold : .medium))
-                        .foregroundStyle(active ? (theme.isDark ? Color.white : theme.accent) : theme.secondaryText)
-                        .padding(.horizontal, isCompactSymbol ? 8 : 9)
-                        .padding(.vertical, 4)
-                        .background(
-                            active
-                                ? (theme.isDark ? theme.prominentAccentFill : Color.white)
-                                : Color.clear,
-                            in: .rect(cornerRadius: 5.5)
-                        )
-                        .shadow(color: active && !theme.isDark ? Color.black.opacity(0.08) : .clear, radius: 1, y: 0.5)
-                }
-                .buttonStyle(.plain)
-                .help(tooltip(opt))
-            }
-        }
-        .padding(2)
-        .background(
-            theme.isDark ? Color.white.opacity(0.07) : Color.black.opacity(0.06),
-            in: .rect(cornerRadius: 7.5)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 7.5)
-                .strokeBorder(theme.cardBorder, lineWidth: 0.75)
-        )
-    }
-}
-
 private enum ErpButtonTone {
     case accent
     case pass
@@ -5086,13 +5243,16 @@ private struct FlowWrapLayout: Layout {
 private struct BrowserLaunchSheet: View {
     let url: URL
     let command: String
+    let retry: () async -> Void
     let dismiss: () -> Void
+    @State private var checking = false
+    @State private var tried = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.m) {
-            Label("Open Browser ERP Workbench", systemImage: "globe")
+            Label("Open Operations in Browser", systemImage: "globe")
                 .font(.title3.weight(.semibold))
-            Text("Start the local BOMCAD server in Terminal to open this workspace in your browser, or open the URL directly if it is already running.")
+            Text("Run this command in Terminal, then try again to open this workspace in your browser.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             Text(command)
@@ -5101,13 +5261,23 @@ private struct BrowserLaunchSheet: View {
                 .padding(Spacing.s)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(.quinary, in: .rect(cornerRadius: 6))
+            if tried && !checking {
+                Text("This workspace isn’t available at \(url.absoluteString) yet.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
             HStack {
                 CopyButton("Copy Command", text: command)
                 Spacer()
-                Button("Open \(url.absoluteString)") {
-                    NSWorkspace.shared.open(url)
-                    dismiss()
+                Button(checking ? "Checking…" : "Try Again") {
+                    checking = true
+                    Task {
+                        await retry()
+                        checking = false
+                        tried = true
+                    }
                 }
+                .disabled(checking)
                 .buttonStyle(ErpActionButtonStyle(tone: .accent, prominent: true))
                 Button("Close", action: dismiss)
                     .buttonStyle(ErpActionButtonStyle(tone: .neutral, prominent: false))

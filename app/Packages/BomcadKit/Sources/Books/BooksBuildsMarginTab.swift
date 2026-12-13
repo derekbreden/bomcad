@@ -1,6 +1,7 @@
 import Design
 import Engine
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Stock, Serialized Builds & Isolated Next-Design Cost Comparison:
 /// Shows actual part, lot, as-built revision, serials, build cost, customer sale & realized margin,
@@ -37,6 +38,7 @@ struct BooksBuildsMarginTab: View {
             buildFormCard
             buildsAndMarginTable
             stockPositionsTable
+            closeBackupRestoreCard
             nextDesignQuoteCard
         }
         .onAppear {
@@ -62,7 +64,7 @@ struct BooksBuildsMarginTab: View {
     }
 
     private var buildFormCard: some View {
-        BooksCard("Record Serialized Build (261 Issue → 101-WO Finished Goods)", subtitle: "Consumes actual lot stock and records as-built revision & serial numbers in StockLedger.") {
+        BooksCard("Record a build", subtitle: "Use stock from a lot and record the finished revision and serial numbers.") {
             VStack(alignment: .leading, spacing: 10) {
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                     GridRow {
@@ -124,7 +126,7 @@ struct BooksBuildsMarginTab: View {
     }
 
     private var buildsAndMarginTable: some View {
-        BooksCard("As-Built Records, Customer Sales & Realized Margin", subtitle: "Actual part, lot, as-built revision, serials, unit cost, and linked sale margin from posted records.") {
+        BooksCard("Builds, sales and margin", subtitle: "Actual part, lot, as-built revision, serials, unit cost, and linked sale margin from posted records.") {
             if model.buildMargins.isEmpty {
                 Text("No builds recorded yet.")
                     .font(.callout)
@@ -181,7 +183,7 @@ struct BooksBuildsMarginTab: View {
     }
 
     private var stockPositionsTable: some View {
-        BooksCard("Live Stock Ledger Positions", subtitle: model.stockGlTieOut.map { "GL Inventory Tie-Out: \(BooksDecimal.formatMoney($0, currency: model.currency))" }) {
+        BooksCard("Stock on hand", subtitle: model.stockGlTieOut.map { "GL Inventory Tie-Out: \(BooksDecimal.formatMoney($0, currency: model.currency))" }) {
             if model.stockRows.isEmpty {
                 Text("No inventory on hand.")
                     .font(.callout)
@@ -221,8 +223,113 @@ struct BooksBuildsMarginTab: View {
         }
     }
 
+    private var closeBackupRestoreCard: some View {
+        let parts = model.asOfPeriodParts
+        let periodLabel = parts.map { String(format: "%04d-%02d", $0.year, $0.month) } ?? model.asOfDate
+
+        return BooksCard("Month end", subtitle: "Close the month, export records or restore a backup in a new folder.") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Button("Close Month (\(periodLabel))") {
+                        guard let parts else {
+                            model.errorBanner = "Enter a valid YYYY-MM-DD As-Of date first."
+                            return
+                        }
+                        model.requestSignOff(
+                            BooksSignOffRequest(
+                                title: "Close Accounting Month \(periodLabel)",
+                                summary: "Verify Trial Balance and completed bank/card reconciliations, then seal period \(periodLabel) in this private vault.",
+                                confirmLabel: "Sign Off & Close Month"
+                            )
+                        ) { actor, _ in
+                            let reply = try await model.performSignedOp(
+                                "books.period.close",
+                                arguments: [
+                                    "year": .number(Double(parts.year)),
+                                    "month": .number(Double(parts.month)),
+                                    "require_bank_reconciliation": .bool(true),
+                                ],
+                                actor: actor,
+                                successMessage: "Closed period \(periodLabel)."
+                            )
+                            model.lastCloseReport = reply
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Palette.enamel)
+                    .disabled(parts == nil || model.periodStatus == "closed")
+
+                    Button("Accountant package…") {
+                        if let dir = BooksVaultRegistry.chooseNewVaultFolder(suggestedName: "Accountant-Package-\(periodLabel)") {
+                            Task {
+                                do { try await model.exportAccountantPackage(to: dir) }
+                                catch is CancellationError {}
+                                catch { model.errorBanner = EngineError(error).description }
+                            }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("Back up…") {
+                        if let dest = BooksVaultRegistry.chooseSaveFile(
+                            title: "Export Verified Vault Backup",
+                            defaultName: "books-vault-\(periodLabel).tar.gz",
+                            contentType: UTType(filenameExtension: "gz") ?? .gzip
+                        ) {
+                            Task {
+                                do { try await model.exportVaultBackup(to: dest) }
+                                catch is CancellationError {}
+                                catch { model.errorBanner = EngineError(error).description }
+                            }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("Restore…") {
+                        guard let archive = BooksVaultRegistry.chooseBackupArchiveToRestore(),
+                              let dest = BooksVaultRegistry.chooseNewVaultFolder(suggestedName: "Restored-Books-\(periodLabel)")
+                        else { return }
+                        Task {
+                            do { try await model.restoreVaultBackup(archiveURL: archive, to: dest) }
+                            catch is CancellationError {}
+                            catch { model.errorBanner = EngineError(error).description }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                if let exp = model.lastExportReport {
+                    HStack(spacing: 8) {
+                        BooksStatusPill("Backup Exported", tone: .pass)
+                        Text("\(exp.manifest.eventCount) events · SHA-256 \(exp.archiveSha256.prefix(16))…")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Reveal in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: exp.archivePath)])
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                if let rst = model.lastRestoreReport {
+                    HStack(spacing: 8) {
+                        BooksStatusPill(
+                            rst.trialBalanceBalanced ? "Restored & Verified" : "Restore Imbalance",
+                            tone: rst.trialBalanceBalanced ? .pass : .danger
+                        )
+                        Text("\(rst.verifiedFileCount) files · \(rst.verifiedEventCount) events · TB \(BooksDecimal.formatMoney(rst.trialBalanceDebits, currency: model.currency))")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
     private var nextDesignQuoteCard: some View {
-        BooksCard("Isolated Next-Design Cost Comparison (What-If Quote)", subtitle: "Compares a candidate revision quote against actual posted build costs without touching closed or current books.") {
+        BooksCard("Compare the next revision", subtitle: "Compares a candidate revision quote against actual posted build costs without touching closed or current books.") {
             VStack(alignment: .leading, spacing: 12) {
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                     GridRow {

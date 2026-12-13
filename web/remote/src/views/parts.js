@@ -7,6 +7,7 @@ import {
   cleanParams,
   normalizeParts,
 } from "../api.js";
+import { findPartByName, partSupportsMode } from "../navigation.js";
 import { h, clear, icon } from "../dom.js";
 
 const KIND_LABELS = {
@@ -25,6 +26,7 @@ export function createPartsView(ctx) {
   let activeSection = "all";
   let catalog = { sections: [], all: [], total: 0 };
   let currentProject = null;
+  let selectedPartName = null;
   const thumbSlots = new Map(); // partName -> { img, placeholder, loaded }
 
   const searchInput = h("input", {
@@ -39,6 +41,7 @@ export function createPartsView(ctx) {
   });
 
   const filterBar = h("div", { class: "bc-pill-strip", role: "tablist", "aria-label": "Filter sections" });
+  const selectionBanner = h("div", { class: "bc-selected-strip hidden" });
   const countEl = h("span", { class: "bc-ws-count bc-num" });
   const header = h(
     "div",
@@ -49,6 +52,7 @@ export function createPartsView(ctx) {
       h("h1", { class: "bc-ws-title" }, "Parts"),
       countEl,
     ),
+    selectionBanner,
     h(
       "div",
       { class: "bc-search-wrap" },
@@ -135,9 +139,49 @@ export function createPartsView(ctx) {
     );
   }
 
+  function renderSelectionBanner() {
+    clear(selectionBanner);
+    const part = selectedPartName ? findPartByName(catalog, selectedPartName) : null;
+    if (!part) {
+      selectionBanner.classList.add("hidden");
+      return;
+    }
+    const modes = [
+      { id: "3d", label: "3D", supported: partSupportsMode(part, "3d") },
+      { id: "print", label: "Print", supported: partSupportsMode(part, "print") },
+      { id: "fit", label: "Fit", supported: partSupportsMode(part, "fit") },
+    ];
+    selectionBanner.append(
+      h(
+        "div",
+        { class: "bc-selected-strip-info" },
+        h("span", { class: "bc-selected-strip-kicker" }, "Selected"),
+        h("strong", { class: "bc-selected-strip-name" }, part.title),
+      ),
+      h(
+        "div",
+        { class: "bc-seg bc-seg--inline", role: "group", "aria-label": `Inspect ${part.title}` },
+        ...modes.map((m) =>
+          h(
+            "button",
+            {
+              class: `bc-seg-btn ${!m.supported ? "is-muted" : ""}`,
+              type: "button",
+              title: m.supported ? `Open ${part.title} in ${m.label}` : `Open ${m.label} for ${part.title}`,
+              onClick: () => ctx.navigate({ view: m.id, name: part.name }, { part }),
+            },
+            m.label,
+          ),
+        ),
+      ),
+    );
+    selectionBanner.classList.remove("hidden");
+  }
+
   function renderCatalog() {
     clear(body);
     thumbSlots.clear();
+    renderSelectionBanner();
 
     const visibleSections = catalog.sections
       .filter((sec) => activeSection === "all" || sec.title === activeSection)
@@ -219,14 +263,17 @@ export function createPartsView(ctx) {
         );
 
         const kindText = KIND_LABELS[item.kind] || item.kind;
+        const isSelected = Boolean(selectedPartName && item.name === selectedPartName);
         const card = h(
           "button",
           {
-            class: "bc-part-card",
+            class: `bc-part-card ${isSelected ? "is-selected" : ""}`,
             type: "button",
+            "aria-current": isSelected ? "true" : null,
             onClick: () => {
               const targetView = defaultViewForPart(item);
-              ctx.navigate(targetView, { part: item });
+              const isCatalogOnly = targetView.view === "parts";
+              ctx.navigate(targetView, { part: item, openDetails: isCatalogOnly });
             },
           },
           thumbFrame,
@@ -270,8 +317,9 @@ export function createPartsView(ctx) {
     }
   }
 
-  async function load(project, { partsData = null } = {}) {
+  async function load(project, { partsData = null, selectedPart = undefined } = {}) {
     currentProject = project;
+    if (selectedPart !== undefined) selectedPartName = selectedPart;
     if (!project) {
       catalog = { sections: [], all: [], total: 0 };
       renderFilterPills();
@@ -317,9 +365,16 @@ export function createPartsView(ctx) {
     io?.disconnect();
   }
 
+  function setSelectedPart(name) {
+    selectedPartName = name || null;
+    if (catalog.total > 0) renderCatalog();
+    else renderSelectionBanner();
+  }
+
   return {
     el: root,
     load,
+    setSelectedPart,
     onThumbReady,
     destroy,
   };

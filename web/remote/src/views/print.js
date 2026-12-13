@@ -1,5 +1,6 @@
-// Print Workspace: summary KPI strip, Slice Freshness verdict banner,
-// Metal-rendered toolpath PNG with interactive debounced Layer Scrubber & Color Mode selector.
+// Print Mode Workspace: summary KPI strip, Slice Freshness verdict banner,
+// Metal-rendered toolpath PNG with interactive debounced Layer Scrubber & Color Mode selector,
+// and honest absent-print / invalid-selection handling without silently changing selection.
 
 import {
   buildRenderUrl,
@@ -23,62 +24,54 @@ export function createPrintView(ctx) {
 
   let currentProject = null;
   let currentPartName = null;
+  let currentPart = null;
   let currentComponent = null;
   let currentSummary = null;
   let currentLayer = 1;
   let currentColor = "type";
   let printChoices = [];
+  let lastPrintableParts = [];
   let renderSeq = 0;
+  let loadSeq = 0;
   let scrubTimer = null;
 
-  const partSelect = h("select", {
-    class: "bc-select",
-    "aria-label": "Choose printable part",
+  const componentSelect = h("select", {
+    class: "bc-select hidden",
+    "aria-label": "Choose printable component",
     onChange: () => {
-      const val = partSelect.value;
-      if (!val) return;
-      if (val.startsWith("comp:")) {
-        currentComponent = val.slice(5);
-        ctx.navigate({ view: "print", name: currentPartName, component: currentComponent });
-      } else {
-        currentComponent = null;
-        ctx.navigate({ view: "print", name: val });
-      }
+      const val = componentSelect.value;
+      if (!val || !currentPartName) return;
+      currentComponent = val;
+      ctx.onPrintStateChanged?.({
+        partName: currentPartName,
+        component: currentComponent,
+        color: currentColor,
+      });
+      ctx.navigate({ view: "print", name: currentPartName, component: currentComponent });
     },
   });
-
-  const btnOpen3D = h(
-    "button",
-    {
-      class: "bc-btn bc-btn--sm",
-      type: "button",
-      onClick: () => {
-        if (currentPartName) ctx.navigate({ view: "3d", name: currentComponent || currentPartName });
-      },
-    },
-    icon("cube", 14),
-    "3D Model",
-  );
 
   const btnOpenMac = h(
     "button",
     {
       class: "bc-btn bc-btn--sm",
       type: "button",
-      onClick: () => ctx.openOnMac(buildPrintViewObj()),
+      onClick: () => ctx.openOnMac(getView()),
     },
     icon("mac", 14),
     "Open on Mac",
   );
 
+  const headerSub = h("span", { class: "bc-ws-count" });
+
   const header = h(
     "div",
-    { class: "bc-ws-header" },
+    { class: "bc-ws-header bc-ws-header--compact" },
     h(
       "div",
       { class: "bc-ws-title-row" },
-      h("h1", { class: "bc-ws-title" }, "Print"),
-      h("div", { class: "bc-ws-actions" }, partSelect, btnOpen3D, btnOpenMac),
+      h("div", { class: "bc-ws-title-stack" }, h("h1", { class: "bc-ws-title" }, "Print"), headerSub),
+      h("div", { class: "bc-ws-actions" }, componentSelect, btnOpenMac),
     ),
   );
 
@@ -91,7 +84,8 @@ export function createPrintView(ctx) {
   let layerSliderEl = null;
 
   function buildPrintViewObj() {
-    const view = { view: "print", name: currentPartName };
+    const view = { view: "print" };
+    if (currentPartName) view.name = currentPartName;
     if (currentComponent) view.component = currentComponent;
     if (currentSummary && currentSummary.layers > 0) {
       view.layer = Math.max(1, Math.min(currentSummary.layers, currentLayer));
@@ -102,8 +96,12 @@ export function createPrintView(ctx) {
     return view;
   }
 
+  function getView() {
+    return buildPrintViewObj();
+  }
+
   async function refreshRender({ force = false } = {}) {
-    if (!currentProject || !currentPartName || !renderImgEl) return;
+    if (!currentProject || !currentPartName || !renderImgEl || !currentSummary) return;
     const seq = ++renderSeq;
     renderSpinnerEl?.classList.remove("hidden");
     try {
@@ -139,53 +137,121 @@ export function createPrintView(ctx) {
     }, 140);
   }
 
-  function populatePartSelector(printableParts) {
-    clear(partSelect);
+  function populateComponentSelector() {
+    clear(componentSelect);
     if (printChoices.length > 1) {
       for (const c of printChoices) {
-        const value = `comp:${c.id}`;
-        partSelect.appendChild(
+        const id = c.id || c.name;
+        componentSelect.appendChild(
           h(
             "option",
-            { value, selected: (currentComponent || currentPartName) === c.id },
-            c.name || c.id,
+            { value: id, selected: (currentComponent || currentPartName) === id },
+            c.name || id,
           ),
         );
       }
-      partSelect.classList.remove("hidden");
-      return;
-    }
-    if (printableParts.length > 0) {
-      for (const p of printableParts) {
-        partSelect.appendChild(
-          h("option", { value: p.name, selected: p.name === currentPartName }, p.title),
-        );
-      }
-      partSelect.classList.remove("hidden");
+      componentSelect.classList.remove("hidden");
     } else {
-      partSelect.classList.add("hidden");
+      componentSelect.classList.add("hidden");
     }
+  }
+
+  function renderPrintableSuggestions(printableParts, heading = "Printable parts in this project") {
+    const others = (printableParts || []).filter((p) => p.name !== currentPartName);
+    if (!others.length) return null;
+    return h(
+      "div",
+      { class: "bc-alt-choices" },
+      h("div", { class: "bc-alt-choices-label" }, heading),
+      h(
+        "div",
+        { class: "bc-alt-choices-list" },
+        ...others.slice(0, 12).map((p) =>
+          h(
+            "button",
+            {
+              class: "bc-chip-btn",
+              type: "button",
+              onClick: () => ctx.navigate({ view: "print", name: p.name }, { part: p }),
+            },
+            icon("layers", 12),
+            p.title,
+          ),
+        ),
+      ),
+    );
+  }
+
+  function renderAbsentState({ title, body, tone = "default", show3D = false, retry = null }) {
+    clear(content);
+    btnOpenMac.disabled = !currentPartName || tone === "error";
+    headerSub.textContent = currentPart?.title || currentPartName || "";
+
+    const actions = h(
+      "div",
+      { class: "bc-empty-actions" },
+      show3D && currentPartName
+        ? h(
+            "button",
+            {
+              class: "bc-btn bc-btn--primary",
+              type: "button",
+              onClick: () => ctx.navigate({ view: "3d", name: currentPartName }, { part: currentPart }),
+            },
+            icon("cube", 14),
+            "Back to 3D",
+          )
+        : null,
+      retry
+        ? h(
+            "button",
+            { class: "bc-btn", type: "button", onClick: retry },
+            icon("refresh", 14),
+            "Retry",
+          )
+        : null,
+      h(
+        "button",
+        {
+          class: show3D ? "bc-btn" : "bc-btn bc-btn--primary",
+          type: "button",
+          onClick: () => ctx.navigate({ view: "parts" }),
+        },
+        "Browse Parts",
+      ),
+    );
+
+    content.appendChild(
+      h(
+        "div",
+        { class: `bc-empty-state ${tone === "error" ? "is-error" : ""}` },
+        icon("layers", 28, "bc-empty-icon"),
+        h("h2", null, title),
+        h("p", null, body),
+        actions,
+        renderPrintableSuggestions(lastPrintableParts),
+      ),
+    );
   }
 
   function renderWorkspace() {
     clear(content);
     const s = currentSummary;
     if (!s) {
-      content.appendChild(
-        h(
-          "div",
-          { class: "bc-empty-state" },
-          icon("layers", 28, "bc-empty-icon"),
-          h("h2", null, "No sliced print available"),
-          h(
-            "p",
-            null,
-            "Slice a part in your slicer and save the .gcode.3mf or .gcode in your project folder to inspect toolpaths and layer previews here.",
-          ),
-        ),
-      );
+      renderAbsentState({
+        title: currentPartName ? `No sliced print for ${currentPart?.title || currentPartName}` : "No part selected",
+        body: currentPartName
+          ? "Slice this part on your Mac and save its .gcode.3mf or .gcode in the project folder to inspect layers and toolpaths here."
+          : "Choose a part from Parts to inspect its sliced print preview.",
+        show3D: Boolean(currentPart?.views?.includes("3d")),
+      });
       return;
     }
+
+    btnOpenMac.disabled = false;
+    headerSub.textContent = currentComponent
+      ? `${currentPart?.title || currentPartName} · ${currentComponent}`
+      : currentPart?.title || currentPartName || "";
 
     // Slice freshness banner
     const tone = s.freshness === "current" ? "good" : s.freshness === "stale" ? "warn" : "muted";
@@ -195,37 +261,47 @@ export function createPrintView(ctx) {
       h(
         "div",
         { class: "bc-banner-head" },
-        h("span", { class: `bc-status-badge bc-status-badge--${tone}` }, s.freshness === "current" ? "Current" : s.freshness === "stale" ? "Out of date" : "Unverified"),
+        h(
+          "span",
+          { class: `bc-status-badge bc-status-badge--${tone}` },
+          s.freshness === "current" ? "Current" : s.freshness === "stale" ? "Out of date" : "Unverified",
+        ),
         h("strong", null, s.verdict),
       ),
-      s.why || s.said
-        ? h("p", { class: "bc-banner-copy" }, s.why || s.said)
-        : null,
+      s.why || s.said ? h("p", { class: "bc-banner-copy" }, s.why || s.said) : null,
       s.next ? h("p", { class: "bc-banner-hint" }, s.next) : null,
     );
 
     // KPI strip
-    const printerLabel = [
-      s.printer,
-      s.nozzle ? `${s.nozzle} mm nozzle` : null,
-      s.slicer,
-    ]
+    const printerLabel = [s.printer, s.nozzle ? `${s.nozzle} mm nozzle` : null, s.slicer]
       .filter(Boolean)
       .join(" · ");
 
     const kpis = h(
       "div",
       { class: "bc-kpi-grid" },
-      kpiCard("Layers", s.layers ? s.layers.toLocaleString("en-US") : "—", s.plates > 1 ? `Plate ${s.plate} of ${s.plates}` : `Plate ${s.plate}`),
-      kpiCard("Print Time", s.seconds !== null ? formatDuration(s.seconds) : "Recorded", s.isRecording ? "Layer recording" : "Estimated total"),
-      kpiCard("Filament", s.grams !== null ? formatGrams(s.grams) : "—", s.materials.length ? s.materials.join(", ") : "Material"),
+      kpiCard(
+        "Layers",
+        s.layers ? s.layers.toLocaleString("en-US") : "—",
+        s.plates > 1 ? `Plate ${s.plate} of ${s.plates}` : `Plate ${s.plate}`,
+      ),
+      kpiCard(
+        "Print Time",
+        s.seconds !== null ? formatDuration(s.seconds) : "Recorded",
+        s.isRecording ? "Layer recording" : "Estimated total",
+      ),
+      kpiCard(
+        "Filament",
+        s.grams !== null ? formatGrams(s.grams) : "—",
+        s.materials.length ? s.materials.join(", ") : "Material",
+      ),
       kpiCard("Printer", s.printer || s.slicer || "—", printerLabel || "Slicer profile"),
     );
 
     // Metal-rendered preview card
     renderImgEl = h("img", {
       class: "bc-render-img",
-      alt: `Print toolpath preview for ${currentPartName}`,
+      alt: `Print toolpath preview for ${currentPart?.title || currentPartName}`,
     });
     renderSpinnerEl = h(
       "div",
@@ -234,7 +310,11 @@ export function createPrintView(ctx) {
       h("span", null, "Rendering plate…"),
     );
 
-    const colorSeg = h("div", { class: "bc-seg bc-seg--inline", role: "radiogroup", "aria-label": "Toolpath color mode" });
+    const colorSeg = h("div", {
+      class: "bc-seg bc-seg--inline",
+      role: "radiogroup",
+      "aria-label": "Toolpath color mode",
+    });
     for (const mode of COLOR_MODES) {
       const disabled = s.isRecording && (mode.id === "speed" || mode.id === "filament");
       colorSeg.appendChild(
@@ -243,11 +323,17 @@ export function createPrintView(ctx) {
           {
             class: `bc-seg-btn ${currentColor === mode.id ? "is-active" : ""}`,
             type: "button",
+            role: "radio",
             disabled,
-            "aria-pressed": String(currentColor === mode.id),
+            "aria-checked": String(currentColor === mode.id),
             onClick: () => {
               if (disabled || currentColor === mode.id) return;
               currentColor = mode.id;
+              ctx.onPrintStateChanged?.({
+                partName: currentPartName,
+                component: currentComponent,
+                color: currentColor,
+              });
               renderWorkspace();
               refreshRender();
             },
@@ -299,6 +385,7 @@ export function createPrintView(ctx) {
                   class: "bc-btn bc-btn--sm",
                   type: "button",
                   title: "Previous layer",
+                  "aria-label": "Previous layer",
                   onClick: () => {
                     currentLayer = Math.max(1, currentLayer - 1);
                     layerSliderEl.value = String(currentLayer);
@@ -314,6 +401,7 @@ export function createPrintView(ctx) {
                   class: "bc-btn bc-btn--sm",
                   type: "button",
                   title: "Next layer",
+                  "aria-label": "Next layer",
                   onClick: () => {
                     currentLayer = Math.min(s.layers, currentLayer + 1);
                     layerSliderEl.value = String(currentLayer);
@@ -339,7 +427,6 @@ export function createPrintView(ctx) {
       scrubber,
     );
 
-    // Optional feature breakdown table
     const featuresCard =
       s.features.length > 0
         ? h(
@@ -355,7 +442,13 @@ export function createPrintView(ctx) {
                 h(
                   "thead",
                   null,
-                  h("tr", null, h("th", null, "Feature"), h("th", { class: "is-num" }, "Time"), h("th", { class: "is-num" }, "Filament")),
+                  h(
+                    "tr",
+                    null,
+                    h("th", null, "Feature"),
+                    h("th", { class: "is-num" }, "Time"),
+                    h("th", { class: "is-num" }, "Filament"),
+                  ),
                 ),
                 h(
                   "tbody",
@@ -388,70 +481,140 @@ export function createPrintView(ctx) {
     );
   }
 
-  async function load(project, view = {}, { printableParts = [], force = false } = {}) {
+  async function load(project, view = {}, { printableParts = [], force = false, assessment = null, part = null } = {}) {
+    const seq = ++loadSeq;
     currentProject = project;
     printChoices = [];
+    lastPrintableParts = Array.isArray(printableParts) ? printableParts : [];
+    currentPart = part || assessment?.part || null;
+    currentPartName = view.name || assessment?.targetName || null;
     currentComponent = view.component || null;
     currentColor = normalizePrintColor(view.color || "type");
+    currentSummary = null;
 
-    let targetName = view.name || null;
-    if (!targetName && printableParts.length > 0) {
-      targetName = printableParts[0].name;
-    }
-    currentPartName = targetName;
+    populateComponentSelector();
 
-    if (!project || !targetName) {
-      currentSummary = null;
-      populatePartSelector(printableParts);
-      renderWorkspace();
+    if (!project || assessment?.status === "no-selection" || !currentPartName) {
+      renderAbsentState({
+        title: "No part selected",
+        body: "Choose a part from Parts to inspect its print preview.",
+      });
       return;
     }
 
+    if (assessment?.status === "invalid-selection") {
+      renderAbsentState({
+        title: "Selection not found",
+        body: assessment.reason || `"${currentPartName}" is not available in this project.`,
+        tone: "error",
+      });
+      return;
+    }
+
+    if (assessment?.status === "absent-print") {
+      renderAbsentState({
+        title: `No sliced print for ${currentPart?.title || currentPartName}`,
+        body:
+          assessment.reason ||
+          "This part does not have a sliced .gcode.3mf or .gcode file in the paired Mac project yet.",
+        show3D: Boolean(currentPart?.views?.includes("3d")),
+      });
+      return;
+    }
+
+    headerSub.textContent = currentPart?.title || currentPartName;
     clear(content);
     content.appendChild(
-      h("div", { class: "bc-loading-row" }, h("div", { class: "bc-spinner" }), `Reading print summary for ${targetName}…`),
+      h(
+        "div",
+        { class: "bc-loading-row" },
+        h("div", { class: "bc-spinner" }),
+        `Reading print summary for ${currentPart?.title || currentPartName}…`,
+      ),
     );
 
     try {
-      // Resolve view first to discover printable sub-components if targeting an assembly
-      const [resolved, summaryRaw] = await Promise.all([
-        ctx.tunnel
-          .call("view.resolve", { project, view: cleanParams({ view: "print", name: targetName, component: currentComponent }) })
-          .catch(() => null),
-        ctx.tunnel.call(
+      // If probing an assembly without a direct print mark, resolve printable components first.
+      if (assessment?.isAssemblyProbe) {
+        const resolved = await ctx.tunnel
+          .call("view.resolve", { project, view: cleanParams({ view: "print", name: currentPartName }) })
+          .catch(() => null);
+        if (seq !== loadSeq) return;
+        const resolvedPrints = Array.isArray(resolved?.prints) ? resolved.prints : [];
+        const resolvedComp = resolved?.printPart || resolvedPrints[0]?.id || null;
+        if (!resolvedComp) {
+          renderAbsentState({
+            title: `No sliced print for ${currentPart?.title || currentPartName}`,
+            body: "None of this assembly's components have a sliced .gcode.3mf or .gcode file in the paired project yet.",
+            show3D: Boolean(currentPart?.views?.includes("3d")),
+          });
+          return;
+        }
+        printChoices = resolvedPrints;
+        currentComponent = resolvedComp;
+        const summaryRaw = await ctx.tunnel.call(
           "print.summary",
-          cleanParams({ project, name: targetName, component: currentComponent, plate: view.plate }),
-        ),
-      ]);
+          cleanParams({ project, name: currentPartName, component: currentComponent, plate: view.plate }),
+        );
+        if (seq !== loadSeq) return;
+        currentSummary = normalizePrintSummary(summaryRaw);
+      } else {
+        const [resolved, summaryRaw] = await Promise.all([
+          ctx.tunnel
+            .call(
+              "view.resolve",
+              { project, view: cleanParams({ view: "print", name: currentPartName, component: currentComponent }) },
+            )
+            .catch(() => null),
+          ctx.tunnel.call(
+            "print.summary",
+            cleanParams({ project, name: currentPartName, component: currentComponent, plate: view.plate }),
+          ),
+        ]);
+        if (seq !== loadSeq) return;
 
-      if (Array.isArray(resolved?.prints)) {
-        printChoices = resolved.prints;
-      }
-      if (!currentComponent && resolved?.printPart && resolved.printPart !== targetName) {
-        currentComponent = resolved.printPart;
+        if (Array.isArray(resolved?.prints)) {
+          printChoices = resolved.prints;
+        }
+        if (!currentComponent && resolved?.printPart && resolved.printPart !== currentPartName) {
+          currentComponent = resolved.printPart;
+        }
+        currentSummary = normalizePrintSummary(summaryRaw);
       }
 
-      currentSummary = normalizePrintSummary(summaryRaw);
+      if (!currentSummary) {
+        renderAbsentState({
+          title: `No sliced print for ${currentPart?.title || currentPartName}`,
+          body: "No sliced plate metadata was returned for this selection.",
+          show3D: Boolean(currentPart?.views?.includes("3d")),
+        });
+        return;
+      }
+
       currentLayer = view.layer
-        ? Math.max(1, Math.min(currentSummary?.layers || 1, Number(view.layer)))
-        : currentSummary?.layers || 1;
+        ? Math.max(1, Math.min(currentSummary.layers || 1, Number(view.layer)))
+        : currentSummary.layers || 1;
 
-      populatePartSelector(printableParts);
+      ctx.onPrintStateChanged?.({
+        partName: currentPartName,
+        component: currentComponent,
+        color: currentColor,
+      });
+
+      populateComponentSelector();
       renderWorkspace();
       refreshRender({ force });
     } catch (err) {
+      if (seq !== loadSeq) return;
       currentSummary = null;
-      populatePartSelector(printableParts);
-      clear(content);
-      content.appendChild(
-        h(
-          "div",
-          { class: "bc-empty-state is-error" },
-          icon("layers", 28, "bc-empty-icon"),
-          h("h2", null, "Could not load print"),
-          h("p", null, String(err?.message || err)),
-        ),
-      );
+      populateComponentSelector();
+      renderAbsentState({
+        title: `No sliced print for ${currentPart?.title || currentPartName}`,
+        body: String(err?.message || "Could not load print summary from your Mac."),
+        tone: "default",
+        show3D: Boolean(currentPart?.views?.includes("3d")),
+        retry: () => load(project, view, { printableParts: lastPrintableParts, force: true, assessment, part: currentPart }),
+      });
     }
   }
 
@@ -459,5 +622,5 @@ export function createPrintView(ctx) {
     if (scrubTimer) clearTimeout(scrubTimer);
   }
 
-  return { el: root, load, destroy };
+  return { el: root, load, getView, destroy };
 }

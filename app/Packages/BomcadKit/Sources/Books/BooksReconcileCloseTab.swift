@@ -2,9 +2,7 @@ import AppKit
 import Design
 import Engine
 import SwiftUI
-import UniformTypeIdentifiers
 
-/// Reconcile, Financial Statements, Month Close, Accountant Export & Portable Vault Backup/Restore.
 struct BooksReconcileCloseTab: View {
     @Bindable var model: BooksModel
     @Environment(\.booksMetrics) private var metrics
@@ -18,10 +16,8 @@ struct BooksReconcileCloseTab: View {
         VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
             reconcileHeaderCard
             statementLinesCard
-            financialStatementsCard
-            closeBackupRestoreCard
         }
-        .onChange(of: model.reconciliation) { _, rec in
+        .onChange(of: model.reconciliation, initial: true) { _, rec in
             if let rec {
                 if statementOpening.isEmpty { statementOpening = rec.statementOpening }
                 if statementClosing.isEmpty { statementClosing = rec.statementClosing }
@@ -38,7 +34,7 @@ struct BooksReconcileCloseTab: View {
                 ? .warning
                 : (rec!.isReconciled || (BooksDecimal.isZero(diff) && rec!.unmatchedCount == 0) ? .pass : .warning))
 
-        return BooksCard("Bank & Card Statement Reconciliation", subtitle: "Import CSV, OFX, QFX, or JSON statements twice safely (idempotent deduplication). Missing fees keep the difference visible until signed off.") {
+        return BooksCard("Bank and card statements", subtitle: "Import CSV, OFX, QFX or JSON. Duplicate lines are skipped.") {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
                     Picker("Account", selection: $model.selectedReconcileAccount) {
@@ -196,7 +192,7 @@ struct BooksReconcileCloseTab: View {
     }
 
     private var statementLinesCard: some View {
-        BooksCard("Imported Statement Lines", subtitle: "Match to existing ledger postings (no duplicates) or post & match missing bank fees directly.") {
+        BooksCard("Statement lines", subtitle: "Match to existing ledger postings (no duplicates) or post & match missing bank fees directly.") {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Text("Missing-item category:").font(.caption).foregroundStyle(.secondary)
@@ -295,176 +291,6 @@ struct BooksReconcileCloseTab: View {
                             .padding(.vertical, metrics.rowVerticalPadding)
                             Divider()
                         }
-                    }
-                }
-            }
-        }
-    }
-
-    private var financialStatementsCard: some View {
-        let tb = model.financialStatements?.value(for: "trial_balance")
-        let isBalanced = tb?.value(for: "is_balanced")?.bool
-        let debits = tb?.value(for: "total_debits")?.decimalString
-        let credits = tb?.value(for: "total_credits")?.decimalString
-        let pnl = model.financialStatements?.value(for: "income_statement")
-        let cashSummary = model.financialStatements?.value(for: "cash_basis_summary")
-        let bs = model.financialStatements?.value(for: "balance_sheet")
-        let cf = model.financialStatements?.value(for: "cash_flow")
-
-        let bankReceipts = cashSummary?.value(for: "cash_receipts_revenue")?.decimalString
-        let bankDisbursements = cashSummary?.value(for: "cash_disbursements_expense")?.decimalString
-        let netCashMovement = cashSummary?.value(for: "net_cash_income")?.decimalString
-        let accrualRevenue = pnl?.value(for: "total_revenue")?.decimalString
-        let accrualGrossProfit = pnl?.value(for: "gross_margin")?.decimalString
-        let accrualNetIncome = pnl?.value(for: "net_income")?.decimalString
-
-        return BooksCard("Financial Statements & Bank Activity", subtitle: "Accrual statements derived live from posted journals; Bank Activity summarizes operating bank inflows minus outflows (excluding opening funding & internal transfers).") {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    Picker("View", selection: $model.basis) {
-                        ForEach(BooksAccountingBasis.allCases) { b in
-                            Text(b.label).tag(b)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 220)
-                    .onChange(of: model.basis) {
-                        Task { await model.refreshAll() }
-                    }
-                    Spacer()
-                    if let cfOk = cf?.value(for: "reconciles_to_gl")?.bool {
-                        BooksStatusPill(cfOk ? "Cash Flow Tied" : "Cash Flow Unbalanced", tone: cfOk ? .pass : .danger)
-                    }
-                    if let isBalanced {
-                        BooksStatusPill(isBalanced ? "Trial Balance Balanced" : "Trial Balance Unbalanced", tone: isBalanced ? .pass : .danger)
-                    } else {
-                        BooksStatusPill("Not Loaded", tone: .neutral)
-                    }
-                }
-
-                if model.basis == .cash {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 10)], spacing: 10) {
-                        BooksKpiTile(label: "Bank Receipts", value: BooksDecimal.formatMoney(bankReceipts, currency: model.currency), detail: "Operating inflows")
-                        BooksKpiTile(label: "Bank Disbursements", value: BooksDecimal.formatMoney(bankDisbursements, currency: model.currency), detail: "Operating outflows")
-                        BooksKpiTile(label: "Net Cash Movement", value: BooksDecimal.formatMoney(netCashMovement, currency: model.currency), detail: "Receipts − disbursements")
-                        BooksKpiTile(label: "Accrual Net Income", value: BooksDecimal.formatMoney(accrualNetIncome, currency: model.currency), detail: "Distinguished from bank activity")
-                        BooksKpiTile(label: "TB Debits", value: BooksDecimal.formatMoney(debits, currency: model.currency))
-                        BooksKpiTile(label: "Total Assets", value: BooksDecimal.formatMoney(bs?.value(for: "total_assets")?.decimalString, currency: model.currency))
-                    }
-                    Text("Bank Activity tracks operating bank cash movement (excluding opening equity funding and bank-to-bank transfers) — it is not cash-basis taxable profit. Differences from Accrual Net Income reflect inventory still held on hand, unpaid payables/receivables, and sales tax collected.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 10)], spacing: 10) {
-                        BooksKpiTile(label: "TB Debits", value: BooksDecimal.formatMoney(debits, currency: model.currency))
-                        BooksKpiTile(label: "TB Credits", value: BooksDecimal.formatMoney(credits, currency: model.currency))
-                        BooksKpiTile(label: "Total Assets", value: BooksDecimal.formatMoney(bs?.value(for: "total_assets")?.decimalString, currency: model.currency))
-                        BooksKpiTile(label: "Revenue (Accrual)", value: BooksDecimal.formatMoney(accrualRevenue, currency: model.currency))
-                        BooksKpiTile(label: "Gross Profit", value: BooksDecimal.formatMoney(accrualGrossProfit, currency: model.currency))
-                        BooksKpiTile(label: "Accrual Net Income", value: BooksDecimal.formatMoney(accrualNetIncome, currency: model.currency))
-                    }
-                }
-            }
-        }
-    }
-
-    private var closeBackupRestoreCard: some View {
-        let parts = model.asOfPeriodParts
-        let periodLabel = parts.map { String(format: "%04d-%02d", $0.year, $0.month) } ?? model.asOfDate
-
-        return BooksCard("Month Close, Accountant Package & Portable Vault Backup/Restore", subtitle: "Seals the period, exports SHA-256 verified .tar.gz vault backups, and restores cleanly into a fresh folder.") {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    Button("Close Month (\(periodLabel))") {
-                        guard let parts else {
-                            model.errorBanner = "Enter a valid YYYY-MM-DD As-Of date first."
-                            return
-                        }
-                        model.requestSignOff(
-                            BooksSignOffRequest(
-                                title: "Close Accounting Month \(periodLabel)",
-                                summary: "Verify Trial Balance and completed bank/card reconciliations, then seal period \(periodLabel) in this private vault.",
-                                confirmLabel: "Sign Off & Close Month"
-                            )
-                        ) { actor, _ in
-                            let reply = try await model.performSignedOp(
-                                "books.period.close",
-                                arguments: [
-                                    "year": .number(Double(parts.year)),
-                                    "month": .number(Double(parts.month)),
-                                    "require_bank_reconciliation": .bool(true),
-                                ],
-                                actor: actor,
-                                successMessage: "Closed period \(periodLabel)."
-                            )
-                            model.lastCloseReport = reply
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Palette.enamel)
-                    .disabled(parts == nil || model.periodStatus == "closed")
-
-                    Button("Export Accountant Package…") {
-                        if let dir = BooksVaultRegistry.chooseNewVaultFolder(suggestedName: "Accountant-Package-\(periodLabel)") {
-                            Task {
-                                do { try await model.exportAccountantPackage(to: dir) }
-                                catch { model.errorBanner = EngineError(error).description }
-                            }
-                        }
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button("Export Vault Backup (.tar.gz)…") {
-                        if let dest = BooksVaultRegistry.chooseSaveFile(
-                            title: "Export Verified Vault Backup",
-                            defaultName: "books-vault-\(periodLabel).tar.gz",
-                            contentType: UTType(filenameExtension: "gz") ?? .gzip
-                        ) {
-                            Task {
-                                do { try await model.exportVaultBackup(to: dest) }
-                                catch { model.errorBanner = EngineError(error).description }
-                            }
-                        }
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button("Restore Backup to Clean Folder…") {
-                        guard let archive = BooksVaultRegistry.chooseBackupArchiveToRestore(),
-                              let dest = BooksVaultRegistry.chooseNewVaultFolder(suggestedName: "Restored-Books-\(periodLabel)")
-                        else { return }
-                        Task {
-                            do { try await model.restoreVaultBackup(archiveURL: archive, to: dest) }
-                            catch { model.errorBanner = EngineError(error).description }
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                }
-
-                if let exp = model.lastExportReport {
-                    HStack(spacing: 8) {
-                        BooksStatusPill("Backup Exported", tone: .pass)
-                        Text("\(exp.manifest.eventCount) events · SHA-256 \(exp.archiveSha256.prefix(16))…")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Reveal in Finder") {
-                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: exp.archivePath)])
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-
-                if let rst = model.lastRestoreReport {
-                    HStack(spacing: 8) {
-                        BooksStatusPill(
-                            rst.trialBalanceBalanced ? "Restored & Verified" : "Restore Imbalance",
-                            tone: rst.trialBalanceBalanced ? .pass : .danger
-                        )
-                        Text("\(rst.verifiedFileCount) files · \(rst.verifiedEventCount) events · TB \(BooksDecimal.formatMoney(rst.trialBalanceDebits, currency: model.currency))")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
                     }
                 }
             }

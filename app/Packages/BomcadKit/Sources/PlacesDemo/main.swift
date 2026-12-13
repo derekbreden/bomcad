@@ -104,7 +104,7 @@ private enum ErpProofRunner {
             backing: .buffered,
             defer: false
         )
-        window.title = "Bomcad — Enterprise ERP"
+        window.title = "Bomcad — Operations"
         window.appearance = app.appearance
         window.isReleasedWhenClosed = false
         window.backgroundColor = .windowBackgroundColor
@@ -132,7 +132,7 @@ private enum ErpProofRunner {
                 model.density = requestedDensity
                 model.appearance = requestedAppearance
                 print("[PROOF] config: density=\(model.density.rawValue) appearance=\(model.appearance.rawValue) size=\(Int(args.size.width))x\(Int(args.size.height))")
-                window.title = "Bomcad — Enterprise ERP (\(project.name))"
+                window.title = "Bomcad — Operations (\(project.name))"
                 window.contentView = NSHostingView(
                     rootView: ErpWorkbenchView(tab: tab, model: model)
                         .frame(width: args.size.width, height: args.size.height)
@@ -155,7 +155,8 @@ private enum ErpProofRunner {
                 print("[PROOF] captured \(overviewPath)")
 
                 // 2. Ledger & MRP (MD04)
-                model.section = .ledgerMrp
+                model.section = .inventory
+                await model.loadMrp()
                 await waitUntil(timeout: 30) {
                     if case .loading = model.ledger { return false }
                     if case .loading = model.mrp { return false }
@@ -173,6 +174,11 @@ private enum ErpProofRunner {
                 let ledgerMrpPath = "\(args.outDir)/\(args.prefix)-ledger-mrp.png"
                 try capture(window, to: ledgerMrpPath)
                 print("[PROOF] captured \(ledgerMrpPath)")
+
+                model.section = .planning
+                try await settleUI(window)
+                let planningPath = "\(args.outDir)/\(args.prefix)-planning.png"
+                try capture(window, to: planningPath)
 
                 // 3. 3D Variant CPQ
                 model.section = .configurator

@@ -1,4 +1,5 @@
 import AppKit
+import Books
 import Engine
 import os
 import StepImport
@@ -39,12 +40,10 @@ final class AppModel {
     var hasProjectWindows: Bool { sessions.values.contains { !$0.windows.isEmpty } }
     var isOpeningSomething: Bool { pendingOpens > 0 }
 
-    /// The project of the frontmost project window.
-    var frontmostSession: ProjectSession? {
-        for window in NSApp.orderedWindows {
-            if let controller = window.windowController as? ProjectWindowController { return controller.session }
-        }
-        return nil
+    /// The last active tab backed by a user folder, including when Books is in front.
+    var frontmostProject: ProjectWindowController? {
+        NSApp.orderedWindows.lazy.compactMap { $0.windowController as? ProjectWindowController }
+            .first { !$0.session.isBooks }
     }
 
     // MARK: Opening folders
@@ -65,7 +64,7 @@ final class AppModel {
         pendingOpens += 1
         panel.begin { [self] response in
             pendingOpens -= 1
-            guard response == .OK, let url = panel.url else { return }
+            guard response == .OK, let url = panel.url, !openAsBooks(url) else { return }
             remember(folder: url)
             let key = FolderPath.standard(url.path(percentEncoded: false))
             if key == FolderPath.standard(root) {
@@ -75,7 +74,7 @@ final class AppModel {
             let tabs = session.windows.map(\.savedTab)
             let windows = session.windows
             let moved = open(root: url, lease: FolderLease(url: url), view: nil, show: false)
-            for tab in tabs { moved.openTab(tab.view, history: tab.history) }
+            for tab in tabs { moved.openTab(tab.view, saved: tab) }
             for controller in windows { controller.window?.close() }
         }
     }
@@ -87,7 +86,9 @@ final class AppModel {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.prompt = "Open"
-        panel.message = message ?? "Choose a project folder. Bomcad reads only the folders you open."
+        panel.message = message ?? (view?.view == "erp"
+            ? "Choose the workspace folder for Operations."
+            : "Choose a project folder. Bomcad reads only the folders you open.")
         if let suggested { panel.directoryURL = URL(fileURLWithPath: suggested, isDirectory: true) }
         pendingOpens += 1
         panel.begin { [self] response in
@@ -99,6 +100,7 @@ final class AppModel {
 
     /// Opens a folder the person just chose, remembering it so it can be opened again.
     func grantAndOpen(folder url: URL, view: ViewSpec? = nil) {
+        guard !openAsBooks(url) else { return }
         remember(folder: url)
         open(root: url, lease: FolderLease(url: url), view: view)
     }
@@ -144,9 +146,14 @@ final class AppModel {
             }
             return
         }
+        let lease = FolderLease(url: url)
+        if openAsBooks(url) {
+            lease.end()
+            return
+        }
         bookmarks.touch(path: url.path(percentEncoded: false))
         saveBookmarks()
-        open(root: url, lease: FolderLease(url: url), view: view)
+        open(root: url, lease: lease, view: view)
     }
 
     /// Opens a folder inside a granted folder, reading it through that grant.
@@ -160,9 +167,15 @@ final class AppModel {
             chooseFolder(suggested: root, then: view)
             return
         }
+        let folder = URL(fileURLWithPath: root, isDirectory: true)
+        let lease = FolderLease(url: url)
+        if openAsBooks(folder) {
+            lease.end()
+            return
+        }
         bookmarks.touch(path: grant)
         saveBookmarks()
-        open(root: URL(fileURLWithPath: root, isDirectory: true), lease: FolderLease(url: url), view: view)
+        open(root: folder, lease: lease, view: view)
     }
 
     /// Copies the sample to a folder the person names, script and README included, and opens the
@@ -209,16 +222,50 @@ final class AppModel {
         FolderPath.standard(root) == FolderPath.standard(booksWorkspace.path(percentEncoded: false))
     }
 
-    func openBooksWorkspace() {
+    /// A company picked in a folder panel needs its own grant and never becomes a CAD project.
+    private func openAsBooks(_ url: URL) -> Bool {
+        let path = FolderPath.standard(url.path(percentEncoded: false))
+        if Self.isBooksWorkspace(path) {
+            openBooksWorkspace()
+            return true
+        }
+        guard FolderPath.isCompanyFolder(url) else { return false }
+        BooksVaultRegistry.shared.grantAccess(to: url)
+        openBooksWorkspace(companyPath: path)
+        return true
+    }
+
+    private func booksSession() -> ProjectSession? {
         let dir = Self.booksWorkspace
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path(percentEncoded: false))
         } catch {
             presentFailure("Couldn't prepare the Books workspace", error)
+            return nil
+        }
+        return open(root: dir, lease: nil, view: nil, show: false)
+    }
+
+    /// A linked company opens beside any company already in use. Reopening Books
+    /// without a project brings its selected tab forward.
+    func openBooksWorkspace(linkedProjectRoot: String? = nil, companyPath: String? = nil) {
+        guard let session = booksSession() else { return }
+        let path = companyPath ?? linkedProjectRoot.flatMap { BooksVaultRegistry.shared.linkedVaultPath(forProjectRoot: $0) }
+        let selected = session.frontmostWindow?.windowController as? ProjectWindowController
+        let existing: ProjectWindowController?
+        if let path {
+            existing = selected?.companyPath == path ? selected : session.windows.first { $0.companyPath == path }
+        } else {
+            existing = selected ?? session.windows.first
+        }
+        if let existing {
+            existing.focusBooks(from: linkedProjectRoot)
             return
         }
-        open(root: dir, lease: nil, view: ViewSpec(view: "books"))
+        let books = ViewSpec(view: "books")
+        let saved = SavedWindows.Tab(view: books, history: .init(), companyPath: path, linkedProjectRoot: linkedProjectRoot)
+        session.openTab(books, saved: saved)
     }
 
     /// Opens the sample project the engine carries.
@@ -304,7 +351,11 @@ final class AppModel {
                     resolvingBookmarkData: grant.bookmark, options: [.withSecurityScope, .withoutUI, .withoutMounting], relativeTo: nil,
                     bookmarkDataIsStale: &stale)
             else { return false }
-            return FolderPath.isThere(url.path(percentEncoded: false))
+            let path = url.path(percentEncoded: false)
+            guard !Self.isBooksWorkspace(path), FolderPath.isThere(path) else { return false }
+            let lease = FolderLease(url: url)
+            defer { lease.end() }
+            return !FolderPath.isCompanyFolder(url)
         }
     }
 
@@ -345,9 +396,13 @@ final class AppModel {
 
     /// Sends a link's view to the project it names (`LINKS.md`, "Which project").
     func route(_ view: ViewSpec) {
-        let openProjects = sessions.values.map { OpenProjectRef(root: $0.root.path(percentEncoded: false), id: $0.info?.id) }
+        if view.view == "books" {
+            openBooksWorkspace(linkedProjectRoot: view.options["in"]?.string)
+            return
+        }
+        let openProjects = sessions.values.filter { !$0.isBooks }.map { OpenProjectRef(root: $0.root.path(percentEncoded: false), id: $0.info?.id) }
         let destination = LinkRouting.destination(
-            for: view, open: openProjects, grants: bookmarks, frontmost: frontmostSession?.root.path(percentEncoded: false))
+            for: view, open: openProjects, grants: bookmarks, frontmost: frontmostProject?.session.root.path(percentEncoded: false))
         let tabView = LinkRouting.viewInProject(view)
         // A link is the person asking to see it: the app comes forward with the link's tab key.
         NSApp.activate()
@@ -432,7 +487,22 @@ final class AppModel {
         guard !ephemeral, let data = try? Data(contentsOf: savedStateURL),
             let saved = try? JSONDecoder().decode(SavedWindows.self, from: data)
         else { return }
-        for group in saved.groups where !group.tabs.isEmpty {
+        for var group in saved.groups where !group.tabs.isEmpty {
+            if Self.isBooksWorkspace(group.root) {
+                booksSession()?.restore(group)
+                continue
+            }
+            // Previous versions could put Books in a project tab and its history.
+            // Restore the project at its last view and open its linked company separately.
+            let recoverCompany = group.tabs.contains { $0.view?.view == "books" }
+            for index in group.tabs.indices {
+                group.tabs[index].history.back.removeAll { $0.view == "books" }
+                group.tabs[index].history.forward.removeAll { $0.view == "books" }
+                if group.tabs[index].view?.view == "books" {
+                    group.tabs[index].view = group.tabs[index].history.back.popLast()
+                }
+            }
+            defer { if recoverCompany { openBooksWorkspace(linkedProjectRoot: group.root) } }
             if group.isSample {
                 pendingOpens += 1
                 Task {
@@ -450,11 +520,6 @@ final class AppModel {
                 continue
             }
             let folder = URL(fileURLWithPath: root, isDirectory: true)
-            if Self.isBooksWorkspace(root) {
-                let session = open(root: Self.booksWorkspace, lease: nil, view: nil, show: false)
-                session.restore(group)
-                continue
-            }
             guard let grant = bookmarks.grant(covering: root), let url = resolve(grant) else {
                 let session = ProjectSession(root: folder, lease: nil, isSample: false, app: self)
                 sessions[root] = session
@@ -462,7 +527,12 @@ final class AppModel {
                 session.restore(group)
                 continue
             }
-            let session = open(root: folder, lease: FolderLease(url: url), view: nil, show: false)
+            let lease = FolderLease(url: url)
+            if openAsBooks(folder) {
+                lease.end()
+                continue
+            }
+            let session = open(root: folder, lease: lease, view: nil, show: false)
             session.restore(group)
         }
     }
@@ -511,6 +581,9 @@ struct SavedWindows: Codable {
     struct Tab: Codable {
         var view: ViewSpec?
         var history: TabModel.History
+        var companyPath: String?
+        var linkedProjectRoot: String?
+        var section: String?
     }
 }
 

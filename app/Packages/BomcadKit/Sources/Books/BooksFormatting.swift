@@ -83,18 +83,18 @@ public enum BooksSection: String, CaseIterable, Identifiable, Hashable, Sendable
     case review
     case moneyOut
     case moneyIn
-    case builds
     case reconcile
+    case builds
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
         case .review: "Review"
-        case .moneyOut: "Money Out"
-        case .moneyIn: "Money In"
-        case .builds: "Stock & Builds"
-        case .reconcile: "Reconcile & Close"
+        case .moneyOut: "Money out"
+        case .moneyIn: "Money in"
+        case .builds: "Builds & close"
+        case .reconcile: "Banking"
         }
     }
 
@@ -104,7 +104,7 @@ public enum BooksSection: String, CaseIterable, Identifiable, Hashable, Sendable
         case .moneyOut: "arrow.up.right.circle"
         case .moneyIn: "arrow.down.left.circle"
         case .builds: "shippingbox"
-        case .reconcile: "checkmark.shield"
+        case .reconcile: "building.columns"
         }
     }
 }

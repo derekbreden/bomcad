@@ -1,3 +1,4 @@
+import { buildFrame } from "./build-frame.mjs";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -46,6 +47,7 @@ await esbuild.build({
   minify: true,
   format: "esm",
   target: ["es2022"],
+  define: { PAIRED_WORKSPACE_HTML: JSON.stringify(await buildFrame(esbuild, here)) },
   outfile: jsOut,
   logLevel: "info",
 });

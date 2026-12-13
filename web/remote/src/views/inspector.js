@@ -111,17 +111,51 @@ export function createInspector(ctx) {
     renderDetailsTab();
   }
 
+  function resolvedRevisionPart() {
+    if (typeof ctx.getRevisionPart === "function") return ctx.getRevisionPart();
+    const name = detailsData?.item?.name || currentView?.name;
+    if (!name || detailsData?.item?.kind === "file") return null;
+    return { name };
+  }
+
+  function renderRevisionAction() {
+    const part = resolvedRevisionPart();
+    if (!part?.name || !ctx.canOpenRevisions?.()) return null;
+    return h(
+      "div",
+      { class: "bc-insp-actions" },
+      h(
+        "button",
+        {
+          class: "bc-btn bc-btn--sm bc-btn--full bc-revisions-btn",
+          type: "button",
+          dataset: { action: "open-revisions", part: part.name },
+          onClick: () => ctx.openRevisions?.(part.name),
+        },
+        icon("changes", 14),
+        "Revision Requests…",
+      ),
+    );
+  }
+
   function renderDetailsTab() {
+    const revAction = renderRevisionAction();
+    if (revAction) bodyEl.appendChild(revAction);
+
     if (!detailsData) {
-      bodyEl.appendChild(
-        h("div", { class: "bc-muted-empty bc-pad" }, "Select a part, model, fit, or check to inspect its details."),
-      );
+      if (!revAction) {
+        bodyEl.appendChild(
+          h("div", { class: "bc-muted-empty bc-pad" }, "Select a part, model, fit, or check to inspect its details."),
+        );
+      }
       return;
     }
 
     const sections = Array.isArray(detailsData.sections) ? detailsData.sections : [];
     if (!sections.length) {
-      bodyEl.appendChild(h("div", { class: "bc-muted-empty bc-pad" }, "No additional details."));
+      if (!revAction) {
+        bodyEl.appendChild(h("div", { class: "bc-muted-empty bc-pad" }, "No additional details."));
+      }
       return;
     }
 
@@ -369,6 +403,10 @@ export function createInspector(ctx) {
         }
       }
       detailsData = null;
+      versionsData = null;
+      titleEl.textContent = "Details";
+      subtitleEl.textContent = "";
+      renderTabs();
       renderBody();
     }
   }
@@ -379,5 +417,9 @@ export function createInspector(ctx) {
     if (activeTab === "solids") renderBody();
   }
 
-  return { el: root, load, setSolids };
+  function refresh() {
+    if (activeTab === "details") renderBody();
+  }
+
+  return { el: root, load, setSolids, refresh };
 }

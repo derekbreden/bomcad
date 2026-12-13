@@ -1,22 +1,25 @@
-import AppKit
 import Design
 import Engine
 import SwiftUI
 
-/// Top-level native Mac Books workspace mounted in a tab (`view == "books"`).
-/// Connects strictly to the shared Rust Books operations via `books.*` FFI requests.
 public struct BooksWorkspaceView: View {
     private let tab: TabModel
+    private let showsSidebar: Bool
+    private let onOpenPart3D: ((String, String) -> Void)?
     @Environment(\.requests) private var injected
     @State private var model: BooksModel
 
-    public init(tab: TabModel, model: BooksModel? = nil) {
+    public init(
+        tab: TabModel, model: BooksModel? = nil, showsSidebar: Bool = false,
+        onOpenPart3D: ((String, String) -> Void)? = nil
+    ) {
         self.tab = tab
+        self.showsSidebar = showsSidebar
+        self.onOpenPart3D = onOpenPart3D
         _model = State(initialValue: model ?? BooksModel(projectRoot: tab.project.root, requests: .engine(tab.engine)))
     }
 
     public var body: some View {
-        let metrics = model.density.metrics
         VStack(spacing: 0) {
             if model.vaultPath == nil {
                 BooksOnboardingView(model: model)
@@ -24,303 +27,273 @@ public struct BooksWorkspaceView: View {
                 topBar
                 Divider()
                 banners
-                if model.dashboard == nil, model.errorBanner != nil {
-                    ContentUnavailableView("Books unavailable", systemImage: "calendar.badge.exclamationmark",
-                                           description: Text("Check the company and reporting date, then reload."))
+                if model.vaultSummary?.value != nil, model.dashboard != nil {
+                    records
+                        .id(model.vaultPath)
+                } else if model.isRefreshing || model.vaultSummary == nil {
+                    ProgressView("Opening books…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    GeometryReader { pane in
-                        ScrollView([.horizontal, .vertical]) {
-                            Group {
-                                switch model.section {
-                                case .review:
-                                    BooksReviewTab(model: model)
-                                case .moneyOut:
-                                    BooksMoneyOutTab(model: model)
-                                case .moneyIn:
-                                    BooksMoneyInTab(model: model)
-                                case .builds:
-                                    BooksBuildsMarginTab(model: model) { partId in
-                                        tab.show(ViewSpec(view: "3d", name: partId))
-                                    }
-                                case .reconcile:
-                                    BooksReconcileCloseTab(model: model)
-                                }
-                            }
-                            .padding(metrics.pagePadding)
-                            .frame(width: min(1240, max(640, pane.size.width)), alignment: .leading)
-                        }
+                    ContentUnavailableView {
+                        Label("Books unavailable", systemImage: "books.vertical")
+                    } description: {
+                        Text("Check the company folder and reporting date.")
+                    } actions: {
+                        Button("Try Again") { reload() }
+                        Button("Open Company…") { model.chooseCompany() }
+                        Button("New Company…") { model.showingSetup = true }
                     }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .environment(\.booksMetrics, metrics)
+        .environment(\.booksMetrics, model.density.metrics)
         .preferredColorScheme(model.appearance.colorScheme)
         .task {
             model.requests = injected ?? .engine(tab.engine)
-            if let existing = model.vaultPath {
-                await model.openVault(path: existing)
+            if let existing = model.vaultPath, !model.isRefreshing {
+                if model.vaultSummary?.value == nil {
+                    await model.openVault(path: existing)
+                } else {
+                    await model.refreshAll()
+                }
             }
+        }
+        .onDisappear {
+            model.pendingSignOff = nil
+            model.presentedEvidence = nil
+        }
+        .sheet(isPresented: $model.showingSetup) {
+            BooksOnboardingView(model: model)
+                .frame(width: 810, height: 550)
+                .safeAreaInset(edge: .bottom, alignment: .trailing) {
+                    Button("Cancel") { model.showingSetup = false }
+                        .keyboardShortcut(.cancelAction)
+                        .padding(16)
+                }
         }
         .sheet(item: $model.presentedEvidence) { evidence in
             BooksEvidenceSheet(item: evidence)
         }
-        .sheet(item: $model.pendingSignOff) { req in
-            BooksSignOffSheet(request: req, actorName: $model.ownerActor) { actor, note in
-                try await model.executePendingSignOff(actor: actor, note: note)
+        .sheet(item: $model.pendingSignOff) { request in
+            BooksSignOffSheet(
+                request: request, actorName: $model.ownerActor,
+                company: [model.companyName, model.companyDetail].compactMap { $0 }.joined(separator: " · "),
+                folder: model.folderLabel
+            ) { actor, note in
+                try await model.executePendingSignOff(requestID: request.id, actor: actor, note: note)
             }
         }
     }
 
-    private func selectPeriod(_ day: String) {
-        model.asOfDate = day
-        Task { await model.refreshAll() }
+    private var records: some View {
+        GeometryReader { pane in
+            ScrollView([.horizontal, .vertical]) {
+                Group {
+                    switch model.section {
+                    case .review: BooksReviewTab(model: model)
+                    case .moneyOut: BooksMoneyOutTab(model: model)
+                    case .moneyIn: BooksMoneyInTab(model: model)
+                    case .reconcile: BooksReconcileCloseTab(model: model)
+                    case .builds: BooksBuildsMarginTab(model: model, onOpenPart3D: inspectPart)
+                    }
+                }
+                .padding(model.density.metrics.pagePadding)
+                .frame(width: min(1240, max(640, pane.size.width)), alignment: .leading)
+            }
+            .id(model.section)
+        }
+    }
+
+    private var inspectPart: ((String) -> Void)? {
+        guard let project = model.linkedProjectRoot else { return nil }
+        if let onOpenPart3D {
+            return { part in onOpenPart3D(project, part) }
+        }
+        guard !model.isStandalone, project == FolderPath.standard(tab.project.root) else { return nil }
+        return { part in tab.show(ViewSpec(view: "3d", name: part)) }
+    }
+
+    private func reload() {
+        Task {
+            if model.vaultSummary?.value == nil, let path = model.vaultPath {
+                await model.openVault(path: path)
+            } else {
+                await model.refreshAll()
+            }
+        }
     }
 
     private var topBar: some View {
-        VStack(spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    companyHeading
-                    Spacer(minLength: 12)
-                    periodControls
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    companyHeading
-                    periodControls
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                heading
+                Spacer(minLength: 8)
+                tools
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) {
-                    sectionButtons
-                    Spacer(minLength: 8)
-                    displayPickers
-                }
-                HStack(spacing: 6) {
-                    sectionButtons
-                    Spacer(minLength: 8)
-                    displayMenu
-                }
-                HStack {
-                    Picker("Section", selection: $model.section) {
-                        ForEach(BooksSection.allCases) { section in
-                            Label(section.title, systemImage: section.symbol).tag(section)
-                        }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                    Spacer()
-                    displayMenu
-                }
+            VStack(alignment: .leading, spacing: 8) {
+                heading
+                tools
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.background.secondary)
+        .padding(.horizontal, model.density.metrics.pagePadding)
+        .padding(.vertical, 12)
     }
 
-    private var companyHeading: some View {
-        let companyName = model.vaultSummary?.value?.meta.legalName ?? "Private Company Books"
-        let companyCode = model.vaultSummary?.value?.meta.companyCode ?? ""
-        return VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 8) {
-                Text(companyName)
-                    .font(.headline)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .layoutPriority(1)
-                if !companyCode.isEmpty {
-                    Text(companyCode)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
-                }
-                BooksStatusPill("Private SQLite", tone: .pass)
-                if model.periodStatus == "closed" {
-                    BooksStatusPill("Month Closed", tone: .pass)
-                }
-            }
-            if let summary = model.vaultSummary?.value {
-                Text("\(summary.eventCount) events · \(summary.attachmentCount) attachments · \(summary.meta.currency) · Sign-off: \(model.ownerActor)")
-                    .font(.caption)
-                    .numberRole()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-        }
-    }
-
-    private var periodControls: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Menu("As of") {
-                    Button("Today") { selectPeriod(BooksModel.todayISO()) }
-                    if !model.activityMonthEnds.isEmpty {
-                        Section("Months with activity") {
-                            ForEach(model.activityMonthEnds, id: \.self) { day in
-                                Button(day) { selectPeriod(day) }
-                            }
-                        }
+    @ViewBuilder private var heading: some View {
+        if showsSidebar {
+            Text(model.section.title).font(.title2.weight(.semibold))
+        } else {
+            VStack(alignment: .leading, spacing: 3) {
+                Picker("Books section", selection: $model.section) {
+                    ForEach(BooksSection.allCases) { section in
+                        Label(section.title, systemImage: section.symbol).tag(section)
                     }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .fixedSize()
+                Menu {
+                    CompanyActions(model: model)
+                } label: {
+                    Text([model.companyName, model.companyDetail].compactMap { $0 }.joined(separator: " · "))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("Choose a month from this company’s records")
-                TextField("YYYY-MM-DD", text: $model.asOfDate)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.callout.monospacedDigit())
-                    .frame(width: 104)
-                    .onSubmit { Task { await model.refreshAll() } }
+                .help(model.folderLabel ?? model.companyName)
             }
+        }
+    }
 
-            Button {
-                Task { await model.refreshAll() }
-            } label: {
+    private var tools: some View {
+        HStack(spacing: 8) {
+            if model.periodStatus == "closed" || model.periodStatus == "soft_closed" {
+                BooksStatusPill(model.periodStatus == "closed" ? "Month closed" : "Soft close", tone: .neutral)
+            }
+            ReportingDate(model: model)
+                .disabled(model.vaultSummary?.value == nil)
+            Button(action: reload) {
                 if model.isRefreshing {
                     ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: "arrow.clockwise")
                 }
             }
-            .buttonStyle(.bordered)
-            .help("Reload live SQLite ledger")
+            .disabled(model.isRefreshing)
+            .help("Reload company records")
+            .accessibilityLabel("Reload company records")
 
             Menu {
-                if let path = model.vaultPath {
-                    Button("Reveal Vault in Finder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-                    }
+                Picker("Density", selection: $model.density) {
+                    ForEach(BooksDensity.allCases) { density in Text(density.label).tag(density) }
                 }
-                Button("Switch or Create Vault…") {
-                    model.detachVault()
+                Picker("Appearance", selection: $model.appearance) {
+                    ForEach(BooksAppearance.allCases) { appearance in Text(appearance.label).tag(appearance) }
                 }
             } label: {
-                Image(systemName: "ellipsis.circle")
+                Label("Display", systemImage: "slider.horizontal.3")
             }
-            .menuStyle(.borderlessButton)
-            .frame(width: 24)
+            .labelStyle(.iconOnly)
+            .fixedSize()
+            .help("Density and appearance")
         }
-    }
-
-    private var sectionButtons: some View {
-        HStack(spacing: 6) {
-            ForEach(BooksSection.allCases) { section in
-                let selected = model.section == section
-                Button {
-                    model.section = section
-                } label: {
-                    Label(section.title, systemImage: section.symbol)
-                        .font(.callout.weight(selected ? .semibold : .regular))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(selected ? Palette.marine.opacity(0.16) : .clear, in: RoundedRectangle(cornerRadius: 7))
-                        .foregroundStyle(selected ? Palette.marine : Color.primary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("books.tab.\(section.rawValue)")
-            }
-        }
-    }
-
-    private var displayPickers: some View {
-        HStack(spacing: 6) {
-            Picker("Density", selection: $model.density) {
-                ForEach(BooksDensity.allCases) { d in
-                    Text(d.label).tag(d)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 168)
-
-            Picker("Theme", selection: $model.appearance) {
-                ForEach(BooksAppearance.allCases) { a in
-                    Text(a.label).tag(a)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 156)
-        }
-    }
-
-    private var displayMenu: some View {
-        Menu {
-            Picker("Density", selection: $model.density) {
-                ForEach(BooksDensity.allCases) { density in Text(density.label).tag(density) }
-            }
-            Picker("Theme", selection: $model.appearance) {
-                ForEach(BooksAppearance.allCases) { appearance in Text(appearance.label).tag(appearance) }
-            }
-        } label: {
-            Label("Display", systemImage: "slider.horizontal.3")
-        }
-        .labelStyle(.iconOnly)
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .help("Density and theme")
     }
 
     @ViewBuilder private var banners: some View {
-        if let err = model.errorBanner {
+        if let message = model.errorBanner ?? model.statusBanner {
+            let failed = model.errorBanner != nil
+            let color = failed ? Palette.fail : Palette.pass
             HStack(spacing: 8) {
-                Image(systemName: "xmark.octagon.fill").foregroundStyle(Palette.fail)
-                Text(err).font(.callout).foregroundStyle(Palette.fail).textSelection(.enabled)
+                Image(systemName: failed ? "xmark.octagon.fill" : "checkmark.circle.fill").foregroundStyle(color)
+                Text(message).font(.callout).textSelection(.enabled)
                 Spacer()
-                Button("Dismiss") { model.errorBanner = nil }.buttonStyle(.borderless)
+                Button("Dismiss") {
+                    if failed { model.errorBanner = nil } else { model.statusBanner = nil }
+                }
+                .buttonStyle(.borderless)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            .background(Palette.fail.opacity(0.12))
-        } else if let ok = model.statusBanner {
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.pass)
-                Text(ok).font(.callout)
-                Spacer()
-                Button("Dismiss") { model.statusBanner = nil }.buttonStyle(.borderless)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 7)
-            .background(Palette.pass.opacity(0.10))
+            .background(color.opacity(0.10))
         }
     }
 }
 
-/// Lightweight inspector shown if the user toggles the right-hand Details pane while in Books.
-public struct BooksInspectorPane: View {
-    private let tab: TabModel
+private struct ReportingDate: View {
+    let model: BooksModel
+    @State private var draft = ""
+    @FocusState private var editing: Bool
 
-    public init(tab: TabModel) {
-        self.tab = tab
+    private func select(_ date: String) {
+        editing = false
+        draft = date
+        model.asOfDate = date
+        Task { await model.refreshAll() }
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Menu("As of") {
+                Button("Today") { select(BooksModel.todayISO()) }
+                if !model.activityMonthEnds.isEmpty {
+                    Section("Months with activity") {
+                        ForEach(model.activityMonthEnds, id: \.self) { day in
+                            Button(day) { select(day) }
+                        }
+                    }
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Choose a month from this company’s records")
+            TextField("YYYY-MM-DD", text: $draft)
+                .textFieldStyle(.roundedBorder)
+                .font(.callout.monospacedDigit())
+                .frame(width: 104)
+                .focused($editing)
+                .onChange(of: editing) { if !editing { draft = model.asOfDate } }
+                .onChange(of: model.asOfDate, initial: true) { draft = model.asOfDate }
+                .onSubmit { select(draft.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                .help("Enter a reporting date and press Return")
+        }
+        .id(model.vaultPath)
+    }
+}
+
+public struct BooksInspectorPane: View {
+    private let model: BooksModel
+
+    public init(model: BooksModel) {
+        self.model = model
     }
 
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Bomcad Books")
-                    .font(.headline)
-                Text("Private small-business accounting runs on the same double-entry ledger (`bomcad-finance`) and FIFO/lot/serial inventory engine (`bomcad-ledger`) as Enterprise ERP.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Privacy & Boundaries").font(.subheadline.weight(.semibold))
-                    Label("Per-company private SQLite vault (0700/0600)", systemImage: "lock.shield")
-                        .font(.caption)
-                    Label("Never stored inside public Git CAD repos", systemImage: "folder.badge.person.crop")
-                        .font(.caption)
-                    Label("Every ledger mutation requires explicit sign-off", systemImage: "checkmark.seal")
-                        .font(.caption)
-                    Label("Evidence & PDFs open only when you choose", systemImage: "doc.text.magnifyingglass")
-                        .font(.caption)
+                Text("Company details").font(.headline)
+                if let summary = model.vaultSummary?.value {
+                    Text(summary.meta.legalName).font(.body.weight(.medium))
+                    if let detail = model.companyDetail { Text(detail).foregroundStyle(.secondary) }
+                    if let folder = model.folderLabel {
+                        Label(folder, systemImage: "folder").font(.callout).textSelection(.enabled)
+                    }
+                    if let project = model.linkedProjectRoot {
+                        Label((project as NSString).abbreviatingWithTildeInPath, systemImage: "cube")
+                            .help("Linked project")
+                    }
+                    Divider()
+                    LabeledContent("Records", value: summary.eventCount.formatted())
+                    LabeledContent("Attachments", value: summary.attachmentCount.formatted())
+                    if !summary.providerBoundaries.liveMoneyConnected {
+                        Label("No live bank connection", systemImage: "building.columns")
+                    }
+                    Text("Review and approve each posting before it changes this company’s books.")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Text("Open a company to see its records and folder.").foregroundStyle(.secondary)
                 }
-                .foregroundStyle(.secondary)
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)

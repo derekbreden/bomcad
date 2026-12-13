@@ -2,7 +2,7 @@ import Design
 import Engine
 import SwiftUI
 
-/// Money In workflow: Shipments (601 COGS), Customer Invoices (illustrative or bounded US tax + PDF),
+/// Money In workflow: Shipments (601 COGS), Customer invoices (illustrative or bounded US tax + PDF),
 /// Test-Mode Payment Links, Customer Collections, and Processor Payouts (fees & net deposit).
 struct BooksMoneyInTab: View {
     @Bindable var model: BooksModel
@@ -87,9 +87,9 @@ struct BooksMoneyInTab: View {
     }
 
     private var shipAndInvoiceCard: some View {
-        BooksCard("1. Ship Finished Units & Invoice Customer", subtitle: "601 delivery posts exact FIFO COGS; invoice books AR (1200), Revenue (4000), and explicit Tax Payable (2200).") {
+        BooksCard("Ship and invoice", subtitle: "Record the shipment, then bill the customer for the units and applicable tax.") {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Record Shipment (601 Delivery)").font(.subheadline.weight(.semibold))
+                Text("Record shipment").font(.subheadline.weight(.semibold))
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                     GridRow {
                         TextField("Shipment ID", text: $shipId, prompt: Text("SHIP-001")).textFieldStyle(.roundedBorder)
@@ -179,6 +179,7 @@ struct BooksMoneyInTab: View {
                                 } else {
                                     model.errorBanner = q.exemptOrUnsupportedReason ?? "Unsupported jurisdiction: \(q.jurisdiction)"
                                 }
+                            } catch is CancellationError {
                             } catch {
                                 model.errorBanner = EngineError(error).description
                             }
@@ -236,7 +237,7 @@ struct BooksMoneyInTab: View {
     }
 
     private var collectAndPayoutCard: some View {
-        BooksCard("2. Collect Payment & Settle Payout", subtitle: "Collect directly to Checking (1100) or via Processor Clearing (1150), then settle payout net of fees.") {
+        BooksCard("Record a payment", subtitle: "Use checking for a direct deposit or record a processor payout after fees.") {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Record Customer Collection").font(.subheadline.weight(.semibold))
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
@@ -331,7 +332,7 @@ struct BooksMoneyInTab: View {
     }
 
     private var customerInvoicesTable: some View {
-        BooksCard("Customer Invoices", subtitle: model.invoicesGlTieOut.map { "GL 1200 AR Tie-Out: \(BooksDecimal.formatMoney($0, currency: model.currency))" }) {
+        BooksCard("Customer invoices", subtitle: model.invoicesGlTieOut.map { "GL 1200 AR Tie-Out: \(BooksDecimal.formatMoney($0, currency: model.currency))" }) {
             if model.invoices.isEmpty {
                 Text("No customer invoices recorded yet.")
                     .font(.callout)

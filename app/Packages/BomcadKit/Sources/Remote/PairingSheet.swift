@@ -253,6 +253,12 @@ public struct PairingSheet: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
 
+                Text("Operations and Books are off. To share either, choose Access next to this device in Remote settings.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+
                 HStack(spacing: Spacing.xs) {
                     Image(systemName: "key.fill")
                         .font(.caption)

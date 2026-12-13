@@ -28,6 +28,8 @@ public struct BooksSignOffRequest: Identifiable, Sendable {
 public struct BooksSignOffSheet: View {
     public let request: BooksSignOffRequest
     @Binding public var actorName: String
+    let company: String
+    let folder: String?
     public let onConfirm: (_ actor: String, _ note: String) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -39,9 +41,12 @@ public struct BooksSignOffSheet: View {
     public init(
         request: BooksSignOffRequest,
         actorName: Binding<String>,
+        company: String, folder: String?,
         onConfirm: @escaping (_ actor: String, _ note: String) async throws -> Void
     ) {
         self.request = request
+        self.company = company
+        self.folder = folder
         self._actorName = actorName
         self.onConfirm = onConfirm
     }
@@ -54,9 +59,13 @@ public struct BooksSignOffSheet: View {
                     .foregroundStyle(request.isDestructive ? Palette.warning : Palette.marine)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(request.title).font(.headline)
-                    Text("Owner sign-off required before posting to the private SQLite ledger.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(company).font(.callout.weight(.medium))
+                    if let folder {
+                        Text(folder)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
 
@@ -82,9 +91,9 @@ public struct BooksSignOffSheet: View {
             }
 
             Form {
-                TextField("Signed off by", text: $actorName)
+                TextField("Approver", text: $actorName)
                 TextField("Audit note (optional)", text: $note)
-                Toggle("I reviewed these figures and approve posting this entry.", isOn: $acknowledged)
+                Toggle("I reviewed these details and approve this action.", isOn: $acknowledged)
             }
             .formStyle(.grouped)
             .scrollDisabled(true)

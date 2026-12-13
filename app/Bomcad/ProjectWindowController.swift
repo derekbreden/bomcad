@@ -1,4 +1,5 @@
 import AppKit
+import Books
 import Engine
 import Part3D
 import Places
@@ -10,7 +11,6 @@ import UniformTypeIdentifiers
 extension NSToolbarItem.Identifier {
     static let navigation = Self("navigation")
     static let mode = Self("mode")
-    static let browserWorkbench = Self("browserWorkbench")
     static let share = Self("share")
 }
 
@@ -18,10 +18,11 @@ extension NSToolbarItem.Identifier {
 final class ProjectWindowController: NSWindowController, NSWindowDelegate {
     let session: ProjectSession
     let slot = TabSlot()
-    private var pendingView: ViewSpec?
-    private var pendingHistory: TabModel.History
+    private var pending: SavedWindows.Tab
     private let split = ProjectSplitViewController()
     private var inspectorVisibility: NSKeyValueObservation?
+    private var sidebarVisibility: NSKeyValueObservation?
+    private var share: NSMenuToolbarItem?
     private var navigation: NSToolbarItemGroup?
     private var modeGroup: NSToolbarItemGroup?
     private var modes: [String] = []
@@ -32,12 +33,12 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
     private var watching: Task<Void, Never>?
     private var resolving: Task<Void, Never>?
 
-    init(session: ProjectSession, view: ViewSpec?, history: TabModel.History) {
+    init(session: ProjectSession, saved: SavedWindows.Tab) {
         self.session = session
         // A view of a model with no model named (left by an older version) opens the project's
         // first view instead, so no tab is titled by its mode alone.
-        pendingView = view.flatMap { ["3d", "print", "fit"].contains($0.view) && $0.name == nil ? nil : $0 }
-        pendingHistory = history
+        pending = saved
+        if let view = saved.view, stageModes.contains(view.view), view.name == nil { pending.view = nil }
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -51,6 +52,8 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         super.init(window: window)
         window.delegate = self
         slot.folderName = session.folderName
+        slot.initialArea = .area(for: pending.view)
+        slot.switchArea = { [weak self] area in self?.chooseArea(area) }
         slot.retry = { [weak session] in session?.retry() }
         slot.chooseFolder = { [weak session] in
             guard let session else { return }
@@ -70,10 +73,24 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
     var tab: TabModel? { slot.tab }
 
     /// What the tab shows, or will show once the project is open.
-    var currentView: ViewSpec { tab?.current ?? pendingView ?? ViewSpec(view: "parts") }
+    var currentView: ViewSpec { tab?.current ?? pending.view ?? ViewSpec(view: "parts") }
 
     var savedTab: SavedWindows.Tab {
-        SavedWindows.Tab(view: tab?.viewAsItStands ?? pendingView, history: tab?.history ?? pendingHistory)
+        guard let tab else { return pending }
+        return SavedWindows.Tab(
+            view: tab.viewAsItStands, history: tab.history, companyPath: companyPath,
+            linkedProjectRoot: pending.linkedProjectRoot, section: slot.books?.section.rawValue ?? slot.operations?.section.rawValue)
+    }
+
+    var companyPath: String? {
+        if let books = slot.books { return books.vaultPath }
+        return pending.companyPath
+    }
+
+    func focusBooks(from projectRoot: String?) {
+        pending.linkedProjectRoot = projectRoot
+        slot.books?.setAvailableProjectRoot(projectRoot)
+        window?.makeKeyAndOrderFront(nil)
     }
 
     /// The content column's view: where the stage is.
@@ -117,6 +134,10 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
 
         split.splitViewItems = [sidebar, content, inspector]
         split.splitView.autosaveName = "ProjectWindowSplit"
+        sidebarVisibility = sidebar.observe(\.isCollapsed, options: [.initial, .new]) { [weak slot] _, change in
+            guard let collapsed = change.newValue else { return }
+            Task { @MainActor in slot?.showsSidebar = !collapsed }
+        }
         inspectorVisibility = inspector.observe(\.isCollapsed, options: [.initial, .new]) { [weak slot] _, change in
             guard let collapsed = change.newValue else { return }
             Task { @MainActor in slot?.fit.inspectorVisible = !collapsed }
@@ -141,14 +162,16 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         case .opening:
             slot.phase = .waiting("Opening “\(session.folderName)”…")
         case .failed(let error):
-            if let tab {
-                pendingView = tab.current
-                pendingHistory = tab.history
+            if tab != nil {
+                pending = savedTab
+                slot.initialArea = slot.area
             }
-            slot.phase = .failed(error)
+            slot.phase = .failed(session.isBooks
+                ? EngineError(code: "unavailable", message: "Bomcad couldn’t open the Books window. Try again or reopen the app.")
+                : error)
         case .open(let info):
             if let tab, tab.project == info { break }
-            if let view = pendingView {
+            if let view = pending.view {
                 makeTab(info, view)
             } else {
                 slot.phase = .waiting("Looking for the project's parts…")
@@ -163,18 +186,36 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
 
     private func makeTab(_ info: ProjectInfo, _ view: ViewSpec) {
         let tab = TabModel(engine: session.engine, project: info, view: view)
-        tab.restore(pendingHistory)
+        tab.restore(pending.history)
+        if session.isBooks {
+            let books = BooksModel(
+                projectRoot: info.root, requests: .engine(tab.engine), isStandalone: true,
+                linkedProjectRoot: pending.linkedProjectRoot, initialVaultPath: pending.companyPath)
+            if let section = pending.section.flatMap(BooksSection.init(rawValue:)) { books.section = section }
+            slot.books = books
+        } else {
+            let operations = ErpWorkbenchModel(workspacePath: info.root, requests: .engine(tab.engine))
+            if let section = pending.section.flatMap(ErpSection.init(rawValue:)) { operations.section = section }
+            slot.operations = operations
+        }
         tab.onOpenTab = { [weak self] view in
-            guard let self else { return }
-            session.openTab(view, beside: window)
+            guard let self, !session.isBooks else { return }
+            if view.view == "books" {
+                chooseArea(.books)
+            } else {
+                session.openTab(view, beside: window)
+            }
         }
         tab.onCopyLink = { [weak self] view in self?.copyLink(of: view) }
-        pendingView = nil
+        pending.view = nil
         slot.phase = .ready(tab)
         watching?.cancel()
-        watching = Task { [weak self] in
+        watching = Task { [weak self, slot] in
             var previous: ViewSpec?
-            for await current in Observations({ tab.current }) {
+            for await (current, _) in Observations({
+                (tab.current, [slot.books?.vaultPath, slot.books?.vaultSummary?.value?.meta.legalName,
+                               slot.books?.section.rawValue, slot.operations?.section.rawValue])
+            }) {
                 if previous?.showsSameThing(as: current) != true {
                     self?.resolved = nil
                     self?.readableTitle = nil
@@ -183,9 +224,41 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
                     self?.resolveTitle()
                     self?.reportRemoteView()
                     previous = current
+                } else if current.view == "books" || current.view == "erp" {
+                    self?.resolveTitle()
                 }
                 AppModel.shared.stateDidChange()
             }
+        }
+    }
+
+    /// Engineering and Operations share a folder. Books keeps a separate window and grant.
+    func chooseArea(_ area: WindowArea) {
+        guard area != slot.area else { return }
+        let app: AppModel = .shared
+        if area == .books {
+            app.openBooksWorkspace(linkedProjectRoot: session.root.path(percentEncoded: false))
+        } else if session.isBooks {
+            if let project = app.frontmostProject {
+                project.window?.makeKeyAndOrderFront(nil)
+                project.chooseArea(area)
+            } else {
+                app.chooseFolder(then: area == .operations ? ViewSpec(view: "erp") : nil)
+            }
+        } else if let tab {
+            if area == .operations {
+                if tab.history.forward.last?.view == "erp" { tab.goForward() }
+                else { tab.show(ViewSpec(view: "erp")) }
+            } else if let last = tab.history.back.last, WindowArea.area(for: last) == .engineering {
+                tab.goBack()
+            } else {
+                Task {
+                    let first = await session.firstView()
+                    if tab.current.view == "erp" { tab.show(first) }
+                }
+            }
+        } else {
+            app.chooseFolder(then: area == .operations ? ViewSpec(view: "erp") : nil)
         }
     }
 
@@ -194,7 +267,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         if let tab {
             tab.show(view)
         } else {
-            pendingView = view
+            pending.view = view
         }
     }
 
@@ -204,14 +277,14 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         let view = tab.current
         if view.view == "books" {
             self.resolved = nil
-            readableTitle = "Books"
+            readableTitle = (slot.books?.vaultSummary?.value?.meta.legalName).map { "Books · \($0)" } ?? "Books"
             self.modes = []
             updateChrome()
             return
         }
         if view.view == "erp" {
             self.resolved = nil
-            readableTitle = "Enterprise ERP"
+            readableTitle = "Operations · \(tab.project.name)"
             self.modes = []
             updateChrome()
             return
@@ -247,6 +320,8 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
     /// Title, subtitle, back and forward, and the mode picker, for what the tab shows now.
     private func updateChrome() {
         guard let window else { return }
+        share?.isHidden = slot.area != .engineering
+        navigation?.isHidden = session.isBooks
         guard let tab else {
             setTitle(session.folderName)
             window.subtitle = ""
@@ -320,7 +395,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func reportRemoteView() {
-        guard let tab, window?.isKeyWindow == true || window == NSApp.mainWindow else { return }
+        guard slot.area == .engineering, let tab, window?.isKeyWindow == true || window == NSApp.mainWindow else { return }
         let view = tab.viewAsItStands
         let title = readableTitle ?? resolved?.title ?? ViewTitles.placeholder(for: view)
         RemoteModel.shared(for: session.engine).reportActiveView(
@@ -334,7 +409,9 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
 
     /// ⌘T and the tab bar's +: a new tab on what this tab shows.
     @IBAction override func newWindowForTab(_ sender: Any?) {
-        session.openTab(tab?.viewAsItStands ?? pendingView, beside: window)
+        var copy = savedTab
+        copy.history = .init()
+        session.openTab(copy.view, saved: copy, beside: window)
     }
 
     @objc func closeTabGroup(_ sender: Any?) {
@@ -359,9 +436,14 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         show(mode: stageModes[sender.tag])
     }
 
+    @objc func goToArea(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String, let area = WindowArea(rawValue: name) else { return }
+        chooseArea(area)
+    }
+
     /// Go › a place: the menu item's represented object is the place.
     @objc func goToPlace(_ sender: NSMenuItem) {
-        guard let place = sender.representedObject as? String, let tab else { return }
+        guard !session.isBooks, let place = sender.representedObject as? String, let tab else { return }
         tab.show(ViewSpec(view: Place.view(of: place)))
     }
 
@@ -379,7 +461,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
 
     /// Writes a view as a link, with the project it is in, and puts it on the pasteboard.
     func copyLink(of view: ViewSpec) {
-        guard let tab, let info = session.info else { return }
+        guard slot.area == .engineering, let tab, let info = session.info else { return }
         var view = view
         if view == tab.current { view = tab.viewAsItStands }
         view.options["in"] = .string(session.root.path(percentEncoded: false))
@@ -453,6 +535,10 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func revealInFinder(_ sender: Any?) {
+        if session.isBooks {
+            if let path = companyPath { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
+            return
+        }
         let root = session.root
         guard let tab else {
             NSWorkspace.shared.activateFileViewerSelecting([root])
@@ -468,32 +554,6 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    @objc func revealProject(_ sender: Any?) {
-        NSWorkspace.shared.activateFileViewerSelecting([session.root])
-    }
-
-    @objc func openBrowserWorkbench(_ sender: Any?) {
-        let workspace = session.root.path(percentEncoded: false)
-        Task {
-            let outcome = await ErpBrowserLauncher.openWorkbench(workspace: workspace)
-            if case .needsManualLaunch(let url, let command) = outcome {
-                let alert = NSAlert()
-                alert.messageText = "Open Browser ERP Workbench"
-                alert.informativeText = "Start the local BOMCAD server in Terminal:\n\n\(command)\n\nOr open \(url.absoluteString) directly if it is already running."
-                alert.addButton(withTitle: "Copy Command & Open URL")
-                alert.addButton(withTitle: "Copy Command")
-                alert.addButton(withTitle: "Cancel")
-                let choice = alert.runModal()
-                if choice == .alertFirstButtonReturn || choice == .alertSecondButtonReturn {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(command, forType: .string)
-                }
-                if choice == .alertFirstButtonReturn {
-                    NSWorkspace.shared.open(url)
-                }
-            }
-        }
-    }
 }
 
 // MARK: - Menus
@@ -508,14 +568,21 @@ extension ProjectWindowController: NSMenuItemValidation {
             let mode = stageModes[item.tag]
             item.state = tab.current.view == mode ? .on : .off
             return stageModes.contains(tab.current.view) && (modes.contains(mode) || tab.current.view == mode)
+        case #selector(goToArea(_:)):
+            item.state = (item.representedObject as? String) == slot.area.rawValue ? .on : .off
+            return true
+        case #selector(revealInFinder(_:)):
+            return !session.isBooks || companyPath != nil
         case #selector(goToPlace(_:)):
             guard let place = item.representedObject as? String, let tab else { return false }
-            item.state = Place.view(of: place) == tab.current.view ? .on : .off
-            return place == "books" || place == "erp" || tab.project.places.contains(place)
+            item.state = (Place.view(of: place) == tab.current.view || (place == "build" && tab.current.view == "cost")) ? .on : .off
+            return !session.isBooks && tab.project.places.contains(place)
         case #selector(copy(_:)), #selector(copyPick(_:)): return tab?.pick != nil
         case #selector(compareWithPrevious(_:)): return tab.map { PreviousVersions.of($0).held() } ?? false
-        case #selector(copyLink(_:)), #selector(copyPicture(_:)), #selector(savePicture(_:)), #selector(openQuickly(_:)):
-            return tab != nil
+        case #selector(copyLink(_:)), #selector(openQuickly(_:)):
+            return tab != nil && slot.area == .engineering
+        case #selector(copyPicture(_:)), #selector(savePicture(_:)):
+            return tab != nil && !session.isBooks
         case #selector(toggleDetails(_:)):
             let collapsed = split.splitViewItems.last?.isCollapsed ?? true
             item.title = collapsed ? "Show Details" : "Hide Details"
@@ -531,7 +598,7 @@ extension ProjectWindowController: NSToolbarDelegate {
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
             .flexibleSpace, .toggleSidebar, .sidebarTrackingSeparator, .navigation, .mode, .flexibleSpace,
-            .browserWorkbench, .share,
+            .share,
             .inspectorTrackingSeparator, .flexibleSpace, .toggleInspector,
         ]
     }
@@ -578,15 +645,6 @@ extension ProjectWindowController: NSToolbarDelegate {
             setModes(shown, selected: tab?.current.view)
             updateChrome()
             return group
-        case .browserWorkbench:
-            let item = NSToolbarItem(itemIdentifier: identifier)
-            item.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Open Browser Workbench")
-            item.label = "Browser Workbench"
-            item.paletteLabel = "Open Browser Workbench"
-            item.toolTip = "Launch or open bomcad serve ERP workbench in your browser"
-            item.target = self
-            item.action = #selector(openBrowserWorkbench(_:))
-            return item
         case .share:
             let item = NSMenuToolbarItem(itemIdentifier: identifier)
             item.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: "Share")
@@ -601,6 +659,8 @@ extension ProjectWindowController: NSToolbarDelegate {
             menu.addItem(.separator())
             menu.addItem(withTitle: "Reveal in Finder", action: #selector(revealInFinder(_:)), keyEquivalent: "")
             item.menu = menu
+            item.isHidden = slot.area != .engineering
+            share = item
             return item
         default:
             return nil
@@ -610,9 +670,9 @@ extension ProjectWindowController: NSToolbarDelegate {
 
 /// The places of a project and the names people see for views.
 enum Place {
-    /// Places in the order the Go menu shows them, as `project.open` names them. A `cost` view
-    /// opens Materials, so it is not a place of its own.
-    static let all = ["parts", "checks", "changes", "guides", "build", "books", "erp"]
+    /// Places in the order the sidebar and Go menu show them, as `project.open` names them.
+    /// A `cost` view opens Materials, so it is not a place of its own.
+    static let all = ["parts", "build", "checks", "changes", "guides"]
 
     /// The link view that shows a place.
     static func view(of place: String) -> String {
@@ -635,7 +695,7 @@ enum Place {
         case "guide", "guides": "Guides"
         case "cost", "build": "Materials"
         case "books": "Books"
-        case "erp": "Enterprise ERP"
+        case "erp": "Operations"
         default: viewOrPlace.capitalized
         }
     }
@@ -647,8 +707,6 @@ enum Place {
         case "changes": "clock.arrow.circlepath"
         case "guides": "book"
         case "build": "list.bullet.rectangle"
-        case "books": "books.vertical"
-        case "erp": "building.2"
         default: "circle"
         }
     }

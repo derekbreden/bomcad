@@ -2,7 +2,7 @@ import Design
 import Engine
 import SwiftUI
 
-/// Money Out workflow: Purchase Orders, Goods Receipts (lots & FIFO), Vendor Bills & Credits,
+/// Money Out workflow: Purchase Orders, Goods Receipts (lots & FIFO), Vendor bills & Credits,
 /// Bill Payments (Bank or Card), and Internal Transfers (Checking -> Card / Savings).
 struct BooksMoneyOutTab: View {
     @Bindable var model: BooksModel
@@ -93,7 +93,7 @@ struct BooksMoneyOutTab: View {
     }
 
     private var purchaseAndReceiveCard: some View {
-        BooksCard("1. Order & Receive Inventory", subtitle: "Creates a PO and posts a 101 StockLedger lot receipt (DR 1300 Inventory, CR 2110 Receipt Clearing).") {
+        BooksCard("Buy stock", subtitle: "Create a purchase order, then record the lot you received.") {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Purchase Order").font(.subheadline.weight(.semibold))
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
@@ -194,7 +194,7 @@ struct BooksMoneyOutTab: View {
     }
 
     private var billAndPayCard: some View {
-        BooksCard("2. Record Vendor Bill & Pay", subtitle: "Matches receipt clearing (2110) or posts direct expense, then pays from Bank or Card.") {
+        BooksCard("Bills and payments", subtitle: "Match a receipt or record an expense, then pay from a bank account or card.") {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Vendor Bill").font(.subheadline.weight(.semibold))
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
@@ -302,7 +302,7 @@ struct BooksMoneyOutTab: View {
     }
 
     private var transferCard: some View {
-        BooksCard("3. Bank & Credit Card Transfer", subtitle: "Moves money between Checking, Savings, or Credit Card without touching P&L income or expense.") {
+        BooksCard("Transfers", subtitle: "Move funds between checking, savings and credit cards.") {
             HStack(spacing: 8) {
                 TextField("Transfer ID", text: $xferId, prompt: Text("XFER-001")).textFieldStyle(.roundedBorder).frame(width: 110)
                 TextField("Date", text: $xferDate, prompt: Text("YYYY-MM-DD")).textFieldStyle(.roundedBorder).frame(width: 108)
@@ -343,7 +343,7 @@ struct BooksMoneyOutTab: View {
     }
 
     private var vendorBillsTable: some View {
-        BooksCard("Vendor Bills", subtitle: model.billsGlTieOut.map { "GL 2100 AP Tie-Out: \(BooksDecimal.formatMoney($0, currency: model.currency))" }) {
+        BooksCard("Vendor bills", subtitle: model.billsGlTieOut.map { "GL 2100 AP Tie-Out: \(BooksDecimal.formatMoney($0, currency: model.currency))" }) {
             if model.bills.isEmpty {
                 Text("No vendor bills recorded yet.")
                     .font(.callout)

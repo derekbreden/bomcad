@@ -91,7 +91,11 @@ struct AgentsPane: View {
 /// Settings › Remote, hosting the Remote area's view.
 struct RemotePane: View {
     var body: some View {
-        RemoteSettingsView(engine: AppModel.shared.engine)
+        let projects = AppModel.shared.sessions.values
+            .filter { !$0.isBooks }
+            .compactMap(\.info)
+            .sorted { $0.root.localizedStandardCompare($1.root) == .orderedAscending }
+        RemoteSettingsView(engine: AppModel.shared.engine, projects: projects)
             .frame(width: 480)
             .frame(minHeight: 420)
     }

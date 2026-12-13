@@ -3,8 +3,6 @@ import Design
 import Engine
 import SwiftUI
 
-/// Blank-workspace onboarding screen: create a new blank private SQLite vault, open an existing vault,
-/// or restore a verified `.tar.gz` vault backup — zero terminal required.
 struct BooksOnboardingView: View {
     @Bindable var model: BooksModel
     @Environment(\.booksMetrics) private var metrics
@@ -36,55 +34,45 @@ struct BooksOnboardingView: View {
 
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .top, spacing: metrics.sectionSpacing) {
-                        createBlankCard.frame(minWidth: 380, maxWidth: .infinity)
-                        openAndRestoreColumn.frame(width: 340)
+                        openAndRestoreColumn.frame(width: 290)
+                        createBlankCard.frame(minWidth: 430, maxWidth: .infinity)
                     }
                     VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
-                        createBlankCard
                         openAndRestoreColumn
+                        createBlankCard
                     }
                 }
             }
             .padding(metrics.pagePadding)
             .frame(maxWidth: 1080, alignment: .leading)
+            .disabled(busy)
         }
     }
 
     private var header: some View {
-        HStack(alignment: .top, spacing: 14) {
-            Image(systemName: "books.vertical.fill")
-                .font(.system(size: 32))
-                .foregroundStyle(Palette.marine)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Bomcad Books")
-                    .font(.largeTitle.weight(.semibold))
-                Text("Run your hardware business on the same double-entry accounting and stock ledger engine as enterprise operations — stored in an isolated private SQLite vault outside public Git repositories.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer()
-            BooksStatusPill("Private SQLite · No Live Bank", tone: .warning)
+        VStack(alignment: .leading, spacing: 5) {
+            Text("Choose a company").font(.title2.weight(.semibold))
+            Text("Each company keeps its own records and attachments in a separate folder.")
+                .foregroundStyle(.secondary)
         }
     }
 
     private var createBlankCard: some View {
-        BooksCard("Create Blank Private Company Vault", subtitle: "Starts completely empty with zero hardcoded transactions. You sign off every posting.") {
+        BooksCard("New company", subtitle: "Start with empty books. Each posting needs approval.") {
             VStack(alignment: .leading, spacing: 12) {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
                     GridRow {
-                        Text("Company name").foregroundStyle(.secondary).frame(width: 120, alignment: .trailing)
+                        Text("Company name").foregroundStyle(.secondary).frame(width: 100, alignment: .trailing)
                         TextField("e.g. Harbor Pump Workshop LLC", text: $legalName)
                             .textFieldStyle(.roundedBorder)
                             .accessibilityIdentifier("books.onboarding.legalName")
                     }
                     GridRow {
-                        Text("Company code").foregroundStyle(.secondary).frame(width: 120, alignment: .trailing)
+                        Text("Company code").foregroundStyle(.secondary).frame(width: 100, alignment: .trailing)
                         HStack(spacing: 10) {
                             TextField("e.g. CO-01", text: $companyCode)
                                 .textFieldStyle(.roundedBorder)
-                                .frame(width: 120)
+                                .frame(width: 96)
                                 .accessibilityIdentifier("books.onboarding.companyCode")
                             Text("Currency").foregroundStyle(.secondary)
                             Picker("", selection: $currency) {
@@ -99,17 +87,17 @@ struct BooksOnboardingView: View {
                         }
                     }
                     GridRow {
-                        Text("Signed off by").foregroundStyle(.secondary).frame(width: 120, alignment: .trailing)
+                        Text("Approver").foregroundStyle(.secondary).frame(width: 100, alignment: .trailing)
                         TextField("Owner name", text: $model.ownerActor)
                             .textFieldStyle(.roundedBorder)
                             .accessibilityIdentifier("books.onboarding.ownerActor")
                     }
                     GridRow {
-                        Text("Vault location").foregroundStyle(.secondary).frame(width: 120, alignment: .trailing)
+                        Text("Folder").foregroundStyle(.secondary).frame(width: 100, alignment: .trailing)
                         VStack(alignment: .leading, spacing: 6) {
                             Picker("", selection: $useAppPrivateContainer) {
-                                Text("App Private Container (Recommended)").tag(true)
-                                Text("Choose Custom Private Folder…").tag(false)
+                                Text("Keep in Bomcad").tag(true)
+                                Text("Choose a folder").tag(false)
                             }
                             .pickerStyle(.radioGroup)
                             .labelsHidden()
@@ -128,7 +116,7 @@ struct BooksOnboardingView: View {
                                     }
                                 }
                             } else {
-                                Text("Stored privately in Application Support (0700), never inside a public Git CAD repo.")
+                                Text("Bomcad keeps these books in Application Support.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -138,7 +126,7 @@ struct BooksOnboardingView: View {
                             {
                                 HStack(spacing: 6) {
                                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Palette.warning)
-                                    Text("Warning: this folder is inside a Git checkout. Choose a private directory outside Git.")
+                                    Text("This folder is in a Git repository. Choose a private folder outside it.")
                                         .font(.caption)
                                         .foregroundStyle(Palette.warning)
                                 }
@@ -147,8 +135,11 @@ struct BooksOnboardingView: View {
                     }
                 }
 
-                Toggle("Link this private vault to the currently open Bomcad workspace", isOn: $linkCurrentProject)
-                    .font(.callout)
+                if let project = model.availableProjectRoot {
+                    Toggle("Link to project “\((project as NSString).lastPathComponent)”", isOn: $linkCurrentProject)
+                        .font(.callout)
+                        .help(project)
+                }
 
                 HStack {
                     Spacer()
@@ -158,7 +149,7 @@ struct BooksOnboardingView: View {
                         if busy {
                             ProgressView().controlSize(.small)
                         } else {
-                            Label("Create Blank Private Company", systemImage: "plus.circle.fill")
+                            Label("Create Company", systemImage: "plus.circle.fill")
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -172,14 +163,12 @@ struct BooksOnboardingView: View {
 
     private var openAndRestoreColumn: some View {
         VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
-            BooksCard("Open or Restore Vault") {
+            BooksCard("Existing company") {
                 VStack(alignment: .leading, spacing: 10) {
                     Button {
-                        if let url = BooksVaultRegistry.chooseExistingVaultFolder() {
-                            Task { await model.openVault(at: url) }
-                        }
+                        model.chooseCompany()
                     } label: {
-                        Label("Open Existing Private Vault…", systemImage: "folder")
+                        Label("Open Company…", systemImage: "folder")
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .buttonStyle(.bordered)
@@ -188,20 +177,20 @@ struct BooksOnboardingView: View {
                     Button {
                         restoreFromBackup()
                     } label: {
-                        Label("Restore Vault Backup (.tar.gz)…", systemImage: "arrow.counterclockwise.circle")
+                        Label("Restore Backup…", systemImage: "arrow.counterclockwise.circle")
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .buttonStyle(.bordered)
                     .accessibilityIdentifier("books.onboarding.restoreBackup")
 
-                    Text("Restoring verifies every SHA-256 checksum inside the backup manifest and validates the Trial Balance before opening.")
+                    Text("Bomcad checks the backup and trial balance before opening the restored copy.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
 
             if !model.recentVaults.isEmpty {
-                BooksCard("Recent Private Vaults") {
+                BooksCard("Recent companies") {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(model.recentVaults) { vault in
                             Button {
@@ -223,6 +212,7 @@ struct BooksOnboardingView: View {
                                 .contentShape(.rect)
                             }
                             .buttonStyle(.plain)
+                            .help(vault.path)
                         }
                     }
                 }
@@ -266,8 +256,7 @@ struct BooksOnboardingView: View {
 
     private func restoreFromBackup() {
         guard let archive = BooksVaultRegistry.chooseBackupArchiveToRestore() else { return }
-        let dest = BooksVaultRegistry.chooseNewVaultFolder(suggestedName: "Restored-Vault-\(UUID().uuidString.prefix(6))")
-            ?? BooksVaultRegistry.defaultPrivateVaultsRoot().appending(path: "restored-\(UUID().uuidString.prefix(8))", directoryHint: .isDirectory)
+        guard let dest = BooksVaultRegistry.chooseNewVaultFolder(suggestedName: "Restored-Books-\(UUID().uuidString.prefix(6))") else { return }
         busy = true
         localError = nil
         Task {

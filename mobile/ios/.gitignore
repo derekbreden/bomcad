@@ -1,0 +1,6 @@
+.DS_Store
+build/
+DerivedData/
+*.xcodeproj/
+Packages/BomcadMobileCore/.build/
+Packages/BomcadMobileCore/.swiftpm/

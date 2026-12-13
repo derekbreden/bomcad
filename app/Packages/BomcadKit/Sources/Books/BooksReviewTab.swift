@@ -53,6 +53,7 @@ struct BooksReviewTab: View {
                 }
             }
 
+            financialStatementsCard
             chartOfAccountsCard
         }
         .onAppear {
@@ -122,7 +123,7 @@ struct BooksReviewTab: View {
     }
 
     private var reviewAlertsCard: some View {
-        BooksCard("Items Needing Owner Attention", subtitle: "Live checks computed from your private ledger") {
+        BooksCard("Needs attention") {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(model.reviewAlerts.enumerated()), id: \.offset) { _, alert in
                     HStack(alignment: .top, spacing: 8) {
@@ -141,7 +142,7 @@ struct BooksReviewTab: View {
 
     private var openingAndAccountsColumn: some View {
         VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
-            BooksCard("Opening Balances & Owner Equity", subtitle: "Idempotent balance-sheet opening entry (DR 1100 Checking / CR 3000 Opening Equity). Never touches P&L.") {
+            BooksCard("Opening balance", subtitle: "Record the owner’s initial deposit in checking.") {
                 VStack(alignment: .leading, spacing: 8) {
                     Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                         GridRow {
@@ -191,7 +192,7 @@ struct BooksReviewTab: View {
                 }
             }
 
-            BooksCard("Add Custom Account or Category", subtitle: "Extends the standard chart of accounts in this private vault.") {
+            BooksCard("Add an account", subtitle: "Create a new account or expense category.") {
                 VStack(alignment: .leading, spacing: 8) {
                     Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                         GridRow {
@@ -254,7 +255,7 @@ struct BooksReviewTab: View {
 
     private var receiptsAndBoundariesColumn: some View {
         VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
-            BooksCard("Receipt Inbox & Local OCR", subtitle: "Stores private attachments by SHA-256 (deduplicated) with owner-reviewed posting and evidence viewing.") {
+            BooksCard("Receipts", subtitle: "Review receipt details before posting an expense.") {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Button {
@@ -365,7 +366,7 @@ struct BooksReviewTab: View {
             }
 
             if let boundaries = model.vaultSummary?.value?.providerBoundaries {
-                BooksCard("External Provider Boundaries (Honest Local Coverage)") {
+                BooksCard("Connections and imports") {
                     VStack(alignment: .leading, spacing: 6) {
                         boundaryRow("Ledger & SQLite", boundaries.localLedgerSqlite, tone: .pass)
                         boundaryRow("Statements", boundaries.statementImport, tone: .pass)
@@ -393,12 +394,80 @@ struct BooksReviewTab: View {
         }
     }
 
+    private var financialStatementsCard: some View {
+        let tb = model.financialStatements?.value(for: "trial_balance")
+        let isBalanced = tb?.value(for: "is_balanced")?.bool
+        let debits = tb?.value(for: "total_debits")?.decimalString
+        let credits = tb?.value(for: "total_credits")?.decimalString
+        let pnl = model.financialStatements?.value(for: "income_statement")
+        let cashSummary = model.financialStatements?.value(for: "cash_basis_summary")
+        let bs = model.financialStatements?.value(for: "balance_sheet")
+        let cf = model.financialStatements?.value(for: "cash_flow")
+
+        let bankReceipts = cashSummary?.value(for: "cash_receipts_revenue")?.decimalString
+        let bankDisbursements = cashSummary?.value(for: "cash_disbursements_expense")?.decimalString
+        let netCashMovement = cashSummary?.value(for: "net_cash_income")?.decimalString
+        let accrualRevenue = pnl?.value(for: "total_revenue")?.decimalString
+        let accrualGrossProfit = pnl?.value(for: "gross_margin")?.decimalString
+        let accrualNetIncome = pnl?.value(for: "net_income")?.decimalString
+
+        return BooksCard("Financial statements", subtitle: "Compare accrual figures with bank activity for this month.") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Picker("View", selection: $model.basis) {
+                        ForEach(BooksAccountingBasis.allCases) { b in
+                            Text(b.label).tag(b)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 220)
+                    .onChange(of: model.basis) {
+                        Task { await model.refreshAll() }
+                    }
+                    Spacer()
+                    if let cfOk = cf?.value(for: "reconciles_to_gl")?.bool {
+                        BooksStatusPill(cfOk ? "Cash Flow Tied" : "Cash Flow Unbalanced", tone: cfOk ? .pass : .danger)
+                    }
+                    if let isBalanced {
+                        BooksStatusPill(isBalanced ? "Trial Balance Balanced" : "Trial Balance Unbalanced", tone: isBalanced ? .pass : .danger)
+                    } else {
+                        BooksStatusPill("Not Loaded", tone: .neutral)
+                    }
+                }
+
+                if model.basis == .cash {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 10)], spacing: 10) {
+                        BooksKpiTile(label: "Bank Receipts", value: BooksDecimal.formatMoney(bankReceipts, currency: model.currency), detail: "Operating inflows")
+                        BooksKpiTile(label: "Bank Disbursements", value: BooksDecimal.formatMoney(bankDisbursements, currency: model.currency), detail: "Operating outflows")
+                        BooksKpiTile(label: "Net Cash Movement", value: BooksDecimal.formatMoney(netCashMovement, currency: model.currency), detail: "Receipts − disbursements")
+                        BooksKpiTile(label: "Accrual Net Income", value: BooksDecimal.formatMoney(accrualNetIncome, currency: model.currency), detail: "Distinguished from bank activity")
+                        BooksKpiTile(label: "TB Debits", value: BooksDecimal.formatMoney(debits, currency: model.currency))
+                        BooksKpiTile(label: "Total Assets", value: BooksDecimal.formatMoney(bs?.value(for: "total_assets")?.decimalString, currency: model.currency))
+                    }
+                    Text("Bank Activity tracks operating bank cash movement (excluding opening equity funding and bank-to-bank transfers) — it is not cash-basis taxable profit. Differences from Accrual Net Income reflect inventory still held on hand, unpaid payables/receivables, and sales tax collected.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 10)], spacing: 10) {
+                        BooksKpiTile(label: "TB Debits", value: BooksDecimal.formatMoney(debits, currency: model.currency))
+                        BooksKpiTile(label: "TB Credits", value: BooksDecimal.formatMoney(credits, currency: model.currency))
+                        BooksKpiTile(label: "Total Assets", value: BooksDecimal.formatMoney(bs?.value(for: "total_assets")?.decimalString, currency: model.currency))
+                        BooksKpiTile(label: "Revenue (Accrual)", value: BooksDecimal.formatMoney(accrualRevenue, currency: model.currency))
+                        BooksKpiTile(label: "Gross Profit", value: BooksDecimal.formatMoney(accrualGrossProfit, currency: model.currency))
+                        BooksKpiTile(label: "Accrual Net Income", value: BooksDecimal.formatMoney(accrualNetIncome, currency: model.currency))
+                    }
+                }
+            }
+        }
+    }
+
     private var chartOfAccountsCard: some View {
         let nonZeroOrKey = model.accounts.filter {
             !$0.isSystem || !BooksDecimal.isZero($0.balance)
                 || ["1100", "1150", "1200", "1300", "1320", "2050", "2100", "2110", "2200", "3000", "4000", "5000", "6200", "6210"].contains($0.code)
         }
-        return BooksCard("Live Account Balances & Custom Categories", subtitle: "\(model.accounts.count) total accounts in this private vault") {
+        return BooksCard("Account balances", subtitle: "\(model.accounts.count) total accounts in this private vault") {
             if nonZeroOrKey.isEmpty {
                 Text("No accounts loaded yet.").font(.callout).foregroundStyle(.secondary)
             } else {

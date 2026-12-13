@@ -29,8 +29,10 @@ final class ProjectSession {
 
     var engine: Engine { AppModel.shared.engine }
 
+    var isBooks: Bool { AppModel.isBooksWorkspace(root.path(percentEncoded: false)) }
+
     /// The folder's name, shown before the engine has answered.
-    var folderName: String { root.lastPathComponent }
+    var folderName: String { isBooks ? "Books" : root.lastPathComponent }
 
     var info: ProjectInfo? {
         if case .open(let info) = state { info } else { nil }
@@ -45,8 +47,8 @@ final class ProjectSession {
             do {
                 let info: ProjectInfo = try await engine.call("project.open", ["root": root.path(percentEncoded: false)])
                 state = .open(info)
-                if !isSample { app?.note(projectID: info.id, root: root.path(percentEncoded: false)) }
-                startWatching()
+                if !isSample, !isBooks { app?.note(projectID: info.id, root: root.path(percentEncoded: false)) }
+                if !isBooks { startWatching() }
             } catch let error as EngineError {
                 state = .failed(error)
             } catch {
@@ -112,9 +114,15 @@ final class ProjectSession {
     /// Brings the project forward. A view from a link goes to the tab that already shows the same
     /// thing, or a new tab; any other view opens in a new tab.
     func show(_ view: ViewSpec?, fromLink: Bool = false) {
+        if view?.view == "books" {
+            app?.openBooksWorkspace(linkedProjectRoot: isBooks ? nil : root.path(percentEncoded: false))
+            return
+        }
+        guard !isBooks else { return }
         guard let view else {
-            if let window = windows.first?.window {
+            if let window = frontmostWindow ?? windows.first?.window {
                 window.makeKeyAndOrderFront(nil)
+                (window.windowController as? ProjectWindowController)?.chooseArea(.engineering)
             } else {
                 openTab(nil)
             }
@@ -134,10 +142,15 @@ final class ProjectSession {
     /// Opens a tab on `view` beside `neighbour`, or in the project's frontmost window, or in a
     /// new window when the project has none.
     @discardableResult
-    func openTab(_ view: ViewSpec?, history: TabModel.History = .init(), beside neighbour: NSWindow? = nil, frame: NSRect? = nil)
+    func openTab(_ view: ViewSpec?, saved: SavedWindows.Tab? = nil, beside neighbour: NSWindow? = nil, frame: NSRect? = nil)
         -> ProjectWindowController
     {
-        let controller = ProjectWindowController(session: self, view: view, history: history)
+        var state = saved ?? SavedWindows.Tab(view: view, history: .init())
+        if isBooks {
+            state.view = ViewSpec(view: "books")
+            state.history = .init()
+        }
+        let controller = ProjectWindowController(session: self, saved: state)
         let anchor = neighbour ?? frontmostWindow
         windows.append(controller)
         guard let window = controller.window else { return controller }
@@ -154,7 +167,7 @@ final class ProjectSession {
         return controller
     }
 
-    private var frontmostWindow: NSWindow? {
+    var frontmostWindow: NSWindow? {
         NSApp.orderedWindows.first { window in windows.contains { $0.window == window } }
     }
 
@@ -162,7 +175,7 @@ final class ProjectSession {
     func restore(_ group: SavedWindows.Group) {
         var controllers: [ProjectWindowController] = []
         for tab in group.tabs {
-            let controller = openTab(tab.view, history: tab.history, beside: controllers.last?.window, frame: NSRectFromString(group.frame))
+            let controller = openTab(tab.view, saved: tab, beside: controllers.last?.window, frame: NSRectFromString(group.frame))
             controllers.append(controller)
         }
         if controllers.indices.contains(group.selected) { controllers[group.selected].window?.makeKeyAndOrderFront(nil) }

@@ -33,6 +33,7 @@ public struct RemoteDevice: Decodable, Sendable, Identifiable, Hashable {
     public let prefix: String
     public let label: String
     public let status: Status
+    let connectionID: String?
     public let platform: String?
     public let browser: String?
     public let createdAt: Double
@@ -45,6 +46,7 @@ public struct RemoteDevice: Decodable, Sendable, Identifiable, Hashable {
         prefix: String,
         label: String,
         status: Status,
+        connectionID: String? = nil,
         platform: String? = nil,
         browser: String? = nil,
         createdAt: Double,
@@ -56,6 +58,7 @@ public struct RemoteDevice: Decodable, Sendable, Identifiable, Hashable {
         self.prefix = prefix
         self.label = label
         self.status = status
+        self.connectionID = connectionID
         self.platform = platform
         self.browser = browser
         self.createdAt = createdAt
@@ -66,6 +69,7 @@ public struct RemoteDevice: Decodable, Sendable, Identifiable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case id, prefix, label, status, platform, browser, requests
+        case connectionID = "connection_id"
         case createdAt = "created_at"
         case lastSeen = "last_seen"
         case expiresAt = "expires_at"
@@ -77,6 +81,7 @@ public struct RemoteDevice: Decodable, Sendable, Identifiable, Hashable {
         prefix = try container.decodeIfPresent(String.self, forKey: .prefix) ?? ""
         label = try container.decodeIfPresent(String.self, forKey: .label) ?? "Device"
         status = try container.decodeIfPresent(Status.self, forKey: .status) ?? .paired
+        connectionID = try container.decodeIfPresent(String.self, forKey: .connectionID)
         platform = try container.decodeIfPresent(String.self, forKey: .platform)
         browser = try container.decodeIfPresent(String.self, forKey: .browser)
         createdAt = try container.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
@@ -116,6 +121,7 @@ public struct RemoteDevice: Decodable, Sendable, Identifiable, Hashable {
             prefix: prefix,
             label: newLabel,
             status: status,
+            connectionID: connectionID,
             platform: platform,
             browser: browser,
             createdAt: createdAt,
@@ -138,6 +144,7 @@ public struct RemoteStatus: Decodable, Sendable, Hashable {
     public let localRelayPort: Int?
     public let connectedCount: Int
     public let devices: [RemoteDevice]
+    let applications: [ApplicationAccess]
     public let since: Double?
     public let requests: Int
 
@@ -165,12 +172,13 @@ public struct RemoteStatus: Decodable, Sendable, Hashable {
         self.localRelayPort = localRelayPort
         self.connectedCount = connectedCount ?? devices.filter { $0.status == .connected }.count
         self.devices = devices
+        applications = []
         self.since = since
         self.requests = requests
     }
 
     enum CodingKeys: String, CodingKey {
-        case on, state, error, devices, since, requests
+        case on, state, error, devices, applications, since, requests
         case hostId = "host_id"
         case hostName = "host_name"
         case relayUrl = "relay_url"
@@ -190,6 +198,7 @@ public struct RemoteStatus: Decodable, Sendable, Hashable {
         webUrl = try container.decodeIfPresent(String.self, forKey: .webUrl) ?? RemoteModel.defaultWebURL
         localRelayPort = try container.decodeIfPresent(Int.self, forKey: .localRelayPort)
         devices = try container.decodeIfPresent([RemoteDevice].self, forKey: .devices) ?? []
+        applications = try container.decodeIfPresent([ApplicationAccess].self, forKey: .applications) ?? []
         connectedCount = try container.decodeIfPresent(Int.self, forKey: .connectedCount) ?? devices.filter { $0.status == .connected }.count
         since = try container.decodeIfPresent(Double.self, forKey: .since)
         requests = try container.decodeIfPresent(Int.self, forKey: .requests) ?? 0
@@ -282,6 +291,7 @@ public struct RemoteActivity: Decodable, Sendable, Identifiable, Hashable {
         default: action.capitalized
         }
         if let detail, !detail.isEmpty {
+            if action == "access" { return detail }
             return action == "viewed" ? "\(verb) \(detail)" : "\(verb) · \(detail)"
         }
         return verb
@@ -405,6 +415,7 @@ public final class RemoteModel {
     public private(set) var localRelayPort: Int?
     public private(set) var connectedCount = 0
     public private(set) var devices: [RemoteDevice] = []
+    private(set) var applications: [ApplicationAccess] = []
     public private(set) var recentActivity: [RemoteActivity] = []
     public private(set) var since: Double?
     public private(set) var requestCount = 0
@@ -427,6 +438,7 @@ public final class RemoteModel {
     @ObservationIgnored private let engine: Engine?
     @ObservationIgnored private let storage: RemoteStorage
     @ObservationIgnored private let isPreview: Bool
+    @ObservationIgnored private var statusRevision = 0
     @ObservationIgnored private let sleepAssertion = SleepAssertion()
     @ObservationIgnored private var listening: Task<Void, Never>?
     @ObservationIgnored private var settling: Task<Void, Never>?
@@ -464,6 +476,7 @@ public final class RemoteModel {
             prefix: "bcr_d_8f3a",
             label: "Workshop iPad",
             status: preset == .connected || preset == .paired ? .connected : .paired,
+            connectionID: preset == .connected || preset == .paired ? "preview-session" : nil,
             platform: "iPadOS",
             browser: "Safari",
             createdAt: t - 86_400 * 3,
@@ -652,6 +665,7 @@ public final class RemoteModel {
             failure = nil
             if !on {
                 connectedCount = 0
+                applications = []
                 devices = devices.map { device in
                     device.status == .connected
                         ? RemoteDevice(
@@ -741,8 +755,10 @@ public final class RemoteModel {
     /// Pulls the latest `remote.status` snapshot from the engine.
     public func refresh() async {
         guard !isPreview, settling == nil, let engine else { return }
+        let revision = statusRevision
         let args: [String: Any] = ["data_dir": storage.dataDirectory.path]
-        guard let status = try? await engine.call("remote.status", args, as: RemoteStatus.self) else { return }
+        guard let status = try? await engine.call("remote.status", args, as: RemoteStatus.self),
+            statusRevision == revision else { return }
         applyStatus(status)
     }
 
@@ -835,6 +851,7 @@ public final class RemoteModel {
             endPairingSession()
         }
         devices.removeAll { $0.id == id }
+        applications.removeAll { $0.deviceID == id }
         connectedCount = devices.filter { $0.status == .connected }.count
 
         guard !isPreview, let engine else { return }
@@ -848,12 +865,51 @@ public final class RemoteModel {
     public func revokeAllDevices() async {
         endPairingSession()
         devices.removeAll()
+        applications.removeAll()
         connectedCount = 0
 
         guard !isPreview, let engine else { return }
         let args: [String: Any] = ["data_dir": storage.dataDirectory.path]
         if let reply = try? await engine.call("remote.device.revoke_all", args, as: JSONValue.self) {
             applyStatusIfPresent(reply)
+        }
+    }
+
+    // MARK: Access for this connection
+
+    func isConnected(_ device: RemoteDevice) -> Bool {
+        guard wantsOn, isOn, !isBusy, device.status == .connected, let id = device.connectionID,
+            !id.isEmpty else { return false }
+        return devices.contains { $0.status == .connected && $0.id == device.id && $0.connectionID == id }
+    }
+
+    func applicationOptions(project: String) async throws -> ApplicationOptions {
+        guard !project.isEmpty, let engine else {
+            throw EngineError(code: "unavailable", message: "Choose an open project on this Mac.")
+        }
+        return try await engine.call("remote.application.vaults", ["project": project])
+    }
+
+    func changeAccess(_ access: ApplicationAccess, for device: RemoteDevice, grant: Bool) async throws {
+        let expired = EngineError(code: "expired", message: "This connection ended. Open Access again for the connected device.")
+        guard isConnected(device), let args = access.arguments(for: device, grant: grant), let engine else { throw expired }
+        let current = applications.first { $0.deviceID == device.id && $0.project == access.project }
+        guard grant ? current == nil : current == access else {
+            throw EngineError(code: "changed", message: "Access changed. Review the current permissions and try again.")
+        }
+        let revision = statusRevision
+        let operation = grant ? "remote.application.grant" : "remote.application.revoke"
+        let status: RemoteStatus = try await engine.call(operation, args)
+        guard isConnected(device) else { throw expired }
+        if statusRevision == revision {
+            applyStatus(status)
+        } else {
+            await refresh()
+        }
+        guard isConnected(device) else { throw expired }
+        let result = applications.first { $0.deviceID == device.id && $0.project == access.project }
+        guard grant ? result == access : result == nil else {
+            throw EngineError(code: "changed", message: "Couldn’t confirm this change. Review the current permissions before continuing.")
         }
     }
 
@@ -909,6 +965,7 @@ public final class RemoteModel {
     }
 
     func applyStatus(_ status: RemoteStatus) {
+        statusRevision += 1
         let becameOn = !isOn && status.on
         isOn = status.on
         connectionState = status.state
@@ -917,6 +974,9 @@ public final class RemoteModel {
         if !status.hostName.isEmpty { hostName = status.hostName }
         localRelayPort = status.localRelayPort
         devices = status.devices
+        applications = status.on ? status.applications.filter { grant in
+            devices.contains { $0.id == grant.deviceID && $0.status == .connected && $0.connectionID == grant.connectionID }
+        } : []
         connectedCount = status.connectedCount
         since = status.since
         requestCount = status.requests
@@ -933,6 +993,7 @@ public final class RemoteModel {
             pairingSession = .paired(device)
         }
         devices.removeAll { $0.id == pairId || $0.id == device.id }
+        applications.removeAll { $0.deviceID == device.id }
         devices.insert(device, at: 0)
         connectedCount = devices.filter { $0.status == .connected }.count
     }
@@ -1016,6 +1077,7 @@ public final class RemoteModel {
         failure = nil
         localRelayPort = nil
         connectedCount = 0
+        applications.removeAll()
         updateSleepAssertion()
     }
 
@@ -1057,7 +1119,7 @@ public final class RemoteModel {
         return trimmed
     }
 
-    private static func describe(_ error: Error) -> String {
+    static func describe(_ error: Error) -> String {
         if let error = error as? EngineError { return error.description }
         return error.localizedDescription
     }

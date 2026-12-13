@@ -1,8 +1,13 @@
+import AppKit
 import Design
 import Engine
 import SwiftUI
 
-private func money(_ value: Double) -> String { value.formatted(.currency(code: "USD")) }
+/// An amount in the plan's currency, or a plain number when the project states none.
+func money(_ value: Double, _ currency: String?) -> String {
+    guard let currency else { return value.formatted(.number.precision(.fractionLength(2))) }
+    return value.formatted(.currency(code: currency))
+}
 private func units(_ value: Double, _ unit: String) -> String {
     let label = unit == "pieces" && value == 1 ? "piece" : unit
     return value.formatted(.number.precision(.fractionLength(0...4))) + (label == "ea" ? "" : " " + label)
@@ -17,19 +22,26 @@ struct BuildPlan: Decodable, Sendable {
     struct Row: Decodable, Sendable, Identifiable {
         let id, name, unit, kind: String
         let quantity: Double
-        let usd: Double?
+        let cost, unitCost: Double?
         let printable, assembly: Bool
         let view: ViewSpec?
         let usedIn: [String]
         var group: String {
-            if assembly { return "Assemblies" }
             switch kind {
             case "made": return "Make"
             case "bought": return "Buy"
             case "tool": return "Tools"
-            default: return "Other"
+            case "assembly": return "Assemblies"
+            default: return assembly ? "Assemblies" : "Other"
             }
         }
+    }
+
+    /// What to buy of one part: whole packs from its first priced seller.
+    struct Order: Decodable, Sendable {
+        let packs, pack, quantity: Double
+        let cost, leadDays: Double?
+        let from, number, url: String?
     }
 
     struct Resource: Decodable, Sendable, Identifiable {
@@ -37,16 +49,34 @@ struct BuildPlan: Decodable, Sendable {
         let available, needed, shortage: Double?
         let incoming: Double
         let estimated: Bool
+        let location, counted: String?
+        let order: Order?
+    }
+
+    struct ToBuy: Decodable, Sendable {
+        let cost: Double?
+        let unpriced, lines, sellers: Int
+    }
+
+    struct Buildable: Decodable, Sendable {
+        struct Limit: Decodable, Sendable, Identifiable {
+            let id, name: String
+        }
+        let quantity: Int
+        let limitedBy: [Limit]
+        let unknown: Int
     }
 
     let id, name: String
-    let costRoot: String?
+    let costRoot, currency: String?
     let quantity, missing, unpriced, unpricedLines: Int
     let partial: Bool
-    let usd, minutes, hourlyRate: Double?
+    let cost, minutes, hourlyRate: Double?
     let rows: [Row]
     let assemblies: [Assembly]
     let stock: [Resource]
+    let toBuy: ToBuy?
+    let buildable: Buildable?
     let view: ViewSpec
 
     var groups: [(String, [Row])] {
@@ -57,12 +87,60 @@ struct BuildPlan: Decodable, Sendable {
     }
     var planned: [Resource] { stock.filter { $0.needed != nil } }
     var shortages: [Resource] { planned.filter { ($0.shortage ?? 0) > 0 } }
+    var orders: [Resource] { stock.filter { $0.order != nil } }
+    func money(_ value: Double) -> String { Places.money(value, currency) }
+
+    /// One line of an order: the part, the seller's number, the packs, what they hold, the cost
+    /// and the seller's page.
+    func orderLine(_ row: Resource) -> String {
+        guard let order = row.order else { return "" }
+        var parts = [row.name]
+        if let number = order.number { parts.append(number) }
+        parts.append(Self.packs(order, unit: row.unit))
+        if order.pack != 1 { parts.append(units(order.quantity, row.unit)) }
+        parts.append(order.cost.map(money) ?? "Price unknown")
+        if let url = order.url { parts.append(url) }
+        return parts.joined(separator: " · ")
+    }
+
+    static func packs(_ order: Order, unit: String) -> String {
+        if order.pack == 1 { return units(order.packs, unit) }
+        let count = order.packs.formatted(.number.precision(.fractionLength(0...4)))
+        return "\(count) \(order.packs == 1 ? "pack" : "packs") of \(units(order.pack, unit))"
+    }
+
+    /// The secondary line under a stock row that should be bought.
+    func buyLine(_ row: Resource) -> String? {
+        guard let order = row.order else { return nil }
+        var parts = ["Buy " + Self.packs(order, unit: row.unit)]
+        if let cost = order.cost { parts.append(money(cost)) }
+        if let from = order.from { parts.append(from) }
+        if let days = order.leadDays { parts.append(days == 1 ? "1 day" : "\(days.formatted()) days") }
+        return parts.joined(separator: " · ")
+    }
+
+    /// The order lines as plain text, grouped by seller.
+    var orderList: String {
+        let bySeller = Dictionary(grouping: orders) { $0.order?.from ?? "No seller recorded" }
+        return bySeller.keys.sorted().map { seller in
+            ([seller] + bySeller[seller, default: []].map { "  " + orderLine($0) }).joined(separator: "\n")
+        }.joined(separator: "\n\n") + "\n"
+    }
+
     var brief: String {
         var lines = ["\(quantity) × \(name) (\(id))"]
-        if let usd { lines.append("Priced materials: \(money(usd)). \(unpriced) components have no direct price.") }
+        if let cost { lines.append("Priced materials: \(money(cost)). \(unpriced) components have no direct price.") }
         if let minutes { lines.append("Labor: \(units(minutes, "min"))") }
         if !planned.isEmpty {
-            lines.append("\(shortages.count) potential shortages across \(planned.count) planned supplies. Some balances are estimates.")
+            let names = shortages.prefix(5).map(\.name).joined(separator: ", ")
+            lines.append("\(shortages.count) shortages across \(planned.count) planned parts and supplies\(names.isEmpty ? "" : ": " + names).")
+        }
+        if let toBuy, toBuy.lines > 0 {
+            let total = toBuy.cost.map(money) ?? "an unknown amount"
+            lines.append("To buy: \(total) across \(toBuy.lines) order lines\(toBuy.unpriced > 0 ? ", \(toBuy.unpriced) without a price" : "").")
+        }
+        if let buildable {
+            lines.append("Stock on hand covers \(buildable.quantity == 1 ? "1 build" : "\(buildable.quantity) builds").")
         }
         if partial || missing > 0 { lines.append("The parts list is incomplete.") }
         lines.append("Use Bomcad’s bom tool with plan set to true for this assembly and quantity.")
@@ -77,7 +155,8 @@ public final class MaterialsWorkspace {
     var shortagesOnly = false
     var query = ""
     var request = UUID()
-    public init() {}
+    /// `stock` opens on the Stock tab.
+    public init(stock: Bool = false) { inventory = stock }
 }
 
 struct MaterialsPage: View {
@@ -120,7 +199,7 @@ struct MaterialsPage: View {
         do {
             let plan: BuildPlan = try await requests.current.call("build.plan", params)
             guard !Task.isCancelled, workspace.request == token, tab.current == view else { return }
-            if workspace.state.value?.id != plan.id {
+            if let shown = workspace.state.value, shown.id != plan.id {
                 workspace.query = ""
                 workspace.shortagesOnly = false
                 workspace.inventory = false
@@ -196,7 +275,7 @@ struct MaterialsPage: View {
                 ForEach(groups, id: \.0) { title, rows in
                     Section {
                         ForEach(rows) { row in
-                            MaterialRow(tab: tab, row: row, priced: plan.usd != nil)
+                            MaterialRow(tab: tab, row: row, currency: plan.cost == nil ? nil : .some(plan.currency))
                             Divider()
                         }
                     } header: {
@@ -204,7 +283,7 @@ struct MaterialsPage: View {
                             Text("\(title) · \(rows.count)").fontWeight(.semibold)
                             Spacer()
                             Text("Needed").frame(width: 70, alignment: .trailing)
-                            if plan.usd != nil { Text("Cost").frame(width: 84, alignment: .trailing).padding(.trailing, 18) }
+                            if plan.cost != nil { Text("Cost").frame(width: 84, alignment: .trailing).padding(.trailing, 18) }
                         }
                         .font(.callout).foregroundStyle(.secondary)
                         .padding(.vertical, 9).background(.background)
@@ -227,10 +306,10 @@ struct MaterialsPage: View {
                     Toggle("Shortages only", isOn: $workspace.shortagesOnly).toggleStyle(.checkbox)
                 }
             }
-            Text(plan.planned.isEmpty ? "This assembly has no stock allowances. Available quantities cover the whole project." : "Available excludes reservations and incoming orders. Needed uses this build’s stock allowances.")
+            Text(plan.planned.isEmpty ? "This assembly has no stock allowances. Available quantities cover the whole project." : plan.buildable == nil ? "Available excludes reservations and incoming orders. Needed uses this build’s stock allowances." : "Available leaves out what is reserved or still on order. Needed is what this build takes once finished parts on the shelf are used.")
                 .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
             HStack {
-                Text("Supply").frame(maxWidth: .infinity, alignment: .leading)
+                Text("Item").frame(maxWidth: .infinity, alignment: .leading)
                 Text("Available").frame(width: 92, alignment: .trailing)
                 Text("Needed").frame(width: 80, alignment: .trailing)
             }.font(.callout.weight(.medium)).foregroundStyle(.secondary)
@@ -240,7 +319,9 @@ struct MaterialsPage: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(row.name).lineLimit(3)
+                                if let location = row.location { Text(location).foregroundStyle(.secondary).font(.callout) }
                                 if row.incoming > 0 { Text("\(units(row.incoming, row.unit)) on order").foregroundStyle(.secondary).font(.callout) }
+                                if let buy = plan.buyLine(row) { Text(buy).foregroundStyle(.secondary).font(.callout) }
                             }.frame(maxWidth: .infinity, alignment: .leading)
                             VStack(alignment: .trailing, spacing: 2) {
                                 Text(row.available.map { units($0, row.unit) } ?? "Unknown")
@@ -270,7 +351,8 @@ struct MaterialsPage: View {
 private struct MaterialRow: View {
     let tab: TabModel
     let row: BuildPlan.Row
-    let priced: Bool
+    /// The plan's currency when the build is priced; `nil` when it is not.
+    let currency: String??
     @State private var hovering = false
     var body: some View {
         Button {
@@ -283,8 +365,8 @@ private struct MaterialRow: View {
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 if row.printable { Image(systemName: "printer").foregroundStyle(.secondary) }
                 Text(units(row.quantity, row.unit)).frame(width: 70, alignment: .trailing)
-                if priced {
-                    Text(row.usd.map(money) ?? "—").foregroundStyle(row.usd == nil ? .secondary : .primary)
+                if let currency {
+                    Text(row.cost.map { money($0, currency) } ?? "—").foregroundStyle(row.cost == nil ? .secondary : .primary)
                         .frame(width: 84, alignment: .trailing)
                 }
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
@@ -330,8 +412,8 @@ public struct MaterialsInspector: View {
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Divider()
                     Text("Cost for this build").font(.headline)
-                    if let usd = plan.usd {
-                        LabeledContent("Priced materials", value: money(usd))
+                    if let cost = plan.cost {
+                        LabeledContent("Priced materials", value: plan.money(cost))
                     } else {
                         Text("No prices recorded for this build.").foregroundStyle(.secondary)
                     }
@@ -339,24 +421,44 @@ public struct MaterialsInspector: View {
                         LabeledContent("Work time", value: Duration.seconds(minutes * 60).formatted(.units(allowed: [.hours, .minutes], width: .abbreviated)))
                         if let rate = plan.hourlyRate {
                             let labor = minutes * rate / 60
-                            LabeledContent("Labor", value: money(labor))
-                            if let usd = plan.usd {
-                                LabeledContent("Known costs", value: money(usd + labor)).fontWeight(.semibold)
+                            LabeledContent("Labor", value: plan.money(labor))
+                            if let cost = plan.cost {
+                                LabeledContent("Known costs", value: plan.money(cost + labor)).fontWeight(.semibold)
                             }
                         }
                     }
-                    if plan.usd != nil {
+                    if plan.cost != nil {
                         Text("Each row shows its direct cost. A dash means no direct price. Assembly costs exclude their listed components.")
                             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         if plan.unpricedLines > 0 {
-                            Text("\(plan.unpricedLines) project ledger rows have no price.").font(.callout).foregroundStyle(.secondary)
+                            Text("\(plan.unpricedLines) rows of the project’s cost tables have no price.").font(.callout).foregroundStyle(.secondary)
                         }
                     }
                     if !plan.stock.isEmpty {
                         Divider()
                         Text("Project stock").font(.headline)
+                        if let buildable = plan.buildable {
+                            LabeledContent("Stock covers", value: buildable.quantity == 1 ? "1 build" : "\(buildable.quantity.formatted()) builds")
+                            if !buildable.limitedBy.isEmpty {
+                                Text("Limited by " + buildable.limitedBy.map(\.name).formatted(.list(type: .and)))
+                                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        if let toBuy = plan.toBuy {
+                            LabeledContent("To buy", value: toBuy.lines == 0 ? "Nothing" : toBuy.cost.map(plan.money) ?? "Unknown")
+                            if toBuy.unpriced > 0 {
+                                Text(toBuy.unpriced == 1 ? "1 item to buy has no price." : "\(toBuy.unpriced) items to buy have no price.")
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
+                            if toBuy.lines > 0 {
+                                Button("Copy order list") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(plan.orderList, forType: .string)
+                                }
+                            }
+                        }
                         if !plan.planned.isEmpty {
-                            LabeledContent("Supplies needed", value: plan.planned.count.formatted())
+                            LabeledContent("Items needed", value: plan.planned.count.formatted())
                             LabeledContent("Unknown balances", value: plan.planned.filter { $0.available == nil }.count.formatted())
                             Button("Review \(plan.shortages.count) possible shortages") {
                                 workspace.query = ""
@@ -380,7 +482,7 @@ public struct MaterialsInspector: View {
                     Button("Copy build link", systemImage: "link") { tab.copyLink(plan.view) }
                 }
                 .monospacedDigit()
-                .buttonStyle(.link).tint(Palette.marine)
+                .buttonStyle(MarineLink())
                 .padding(18).frame(maxWidth: .infinity, alignment: .leading)
             }
         }

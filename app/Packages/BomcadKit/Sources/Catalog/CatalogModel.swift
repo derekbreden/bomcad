@@ -59,7 +59,7 @@ final class CatalogModel {
         case .checks: checks.value?.count ?? tab.project.standing?.checks
         case .changes: changes.value?.count ?? tab.project.counts?.changes
         case .guides: guides.value?.count ?? tab.project.counts?.guides
-        case .cost, .build, .books, .erp: nil
+        case .cost, .build: nil
         }
     }
 
@@ -103,7 +103,7 @@ final class CatalogModel {
             } catch {
                 if guides.value == nil { guides = .failed(EngineError(error)) }
             }
-        case .cost, .build, .books, .erp:
+        case .cost, .build:
             break
         }
     }
@@ -115,7 +115,7 @@ final class CatalogModel {
         case .checks: checks = .loading
         case .changes: changes = .loading
         case .guides: guides = .loading
-        case .cost, .build, .books, .erp: break
+        case .cost, .build: break
         }
         await reload(place)
     }
@@ -253,6 +253,15 @@ final class CatalogModel {
 }
 
 extension CatalogModel {
+    /// Materials follows the selected assembly when it is available.
+    func destination(for place: Place) -> ViewSpec {
+        if place == .build, Place.parts.views.contains(tab.current.view),
+            let name = tab.current.name, item(named: name)?.marks?.assembly == true {
+            return ViewSpec(view: "build", name: name)
+        }
+        return place.overview
+    }
+
     /// The view a click on `item` shows.
     func view(for item: Item) -> ViewSpec {
         Catalog.view(for: item, from: tab.current)

@@ -81,6 +81,11 @@ private func names(_ sections: [ShownSection]) -> [[String]] {
     #expect(Place.shown(for: try project(places: ["parts", "weather", "parts", "cost"])) == [.parts, .cost])
 }
 
+@Test func projectDestinationsStayWithinTheProject() throws {
+    let list = try project(places: ["parts", "erp", "build", "books", "checks", "guides"])
+    #expect(Place.shown(for: list) == [.parts, .build, .checks, .guides])
+}
+
 @Test func theChosenPlaceIsTheOneHoldingTheCurrentView() {
     let places: [Place] = [.parts, .checks, .changes]
     #expect(Place.holding(ViewSpec(view: "print", name: "M-2"), among: places) == .parts)

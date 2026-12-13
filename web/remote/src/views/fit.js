@@ -1,5 +1,6 @@
-// Fit Workspace: declared fits & neighbour chooser, color-coded clearance verdict,
-// KPI cards, Seated/Apart Metal clearance heatmap PNG, and Open in 3D / Mac actions.
+// Fit Mode Workspace: declared fits & neighbour chooser for the current selection,
+// color-coded clearance verdict, KPI cards, Seated/Apart Metal clearance heatmap PNG,
+// and honest absent-fit / invalid-selection handling without silently altering selection.
 
 import {
   buildRenderUrl,
@@ -8,6 +9,7 @@ import {
   formatMm3,
   normalizeFitMeasure,
 } from "../api.js";
+import { declaredFitsFromChecks } from "../navigation.js";
 import { h, clear, icon } from "../dom.js";
 
 export function createFitView(ctx) {
@@ -15,14 +17,16 @@ export function createFitView(ctx) {
 
   let currentProject = null;
   let currentName = null;
+  let currentSelectedPart = null;
   let currentPose = "seated";
   let currentMap = true;
   let currentMeasure = null;
   let currentChoices = null;
   let renderSeq = 0;
+  let loadSeq = 0;
 
   const fitSelect = h("select", {
-    class: "bc-select",
+    class: "bc-select hidden",
     "aria-label": "Choose declared fit",
     onChange: () => {
       const val = fitSelect.value;
@@ -30,42 +34,27 @@ export function createFitView(ctx) {
     },
   });
 
-  const btnOpen3D = h(
-    "button",
-    {
-      class: "bc-btn bc-btn--sm",
-      type: "button",
-      onClick: () => {
-        if (!currentMeasure?.view) return;
-        const target = currentName?.includes("+")
-          ? currentName.split("+")[0]
-          : currentMeasure.a.split(",")[0]?.trim() || currentName;
-        if (target) ctx.navigate({ view: "3d", name: target });
-      },
-    },
-    icon("cube", 14),
-    "Open in 3D",
-  );
-
   const btnOpenMac = h(
     "button",
     {
       class: "bc-btn bc-btn--sm",
       type: "button",
-      onClick: () => ctx.openOnMac(buildFitViewObj()),
+      onClick: () => ctx.openOnMac(getView()),
     },
     icon("mac", 14),
     "Open on Mac",
   );
 
+  const headerSub = h("span", { class: "bc-ws-count" });
+
   const header = h(
     "div",
-    { class: "bc-ws-header" },
+    { class: "bc-ws-header bc-ws-header--compact" },
     h(
       "div",
       { class: "bc-ws-title-row" },
-      h("h1", { class: "bc-ws-title" }, "Fit"),
-      h("div", { class: "bc-ws-actions" }, fitSelect, btnOpen3D, btnOpenMac),
+      h("div", { class: "bc-ws-title-stack" }, h("h1", { class: "bc-ws-title" }, "Fit"), headerSub),
+      h("div", { class: "bc-ws-actions" }, fitSelect, btnOpenMac),
     ),
   );
 
@@ -76,17 +65,26 @@ export function createFitView(ctx) {
   let renderSpinnerEl = null;
 
   function buildFitViewObj() {
-    const view = {
-      view: "fit",
-      name: currentName,
-      pose: currentPose,
-      map: currentMap,
-    };
+    const view = { view: "fit", pose: currentPose, map: currentMap };
+    if (currentName) view.name = currentName;
     return view;
   }
 
+  function getView() {
+    return buildFitViewObj();
+  }
+
+  function notifyFitState() {
+    ctx.onFitStateChanged?.({
+      partName: currentSelectedPart?.name || null,
+      fitName: currentName,
+      pose: currentPose,
+      map: currentMap,
+    });
+  }
+
   async function refreshRender({ force = false } = {}) {
-    if (!currentProject || !currentName || !renderImgEl) return;
+    if (!currentProject || !currentName || !renderImgEl || !currentMeasure) return;
     const seq = ++renderSeq;
     renderSpinnerEl?.classList.remove("hidden");
     try {
@@ -107,7 +105,7 @@ export function createFitView(ctx) {
     clear(fitSelect);
     const list = Array.isArray(declaredFits) ? declaredFits : [];
     if (currentName && !list.some((f) => f.id === currentName)) {
-      fitSelect.appendChild(h("option", { value: currentName, selected: true }, currentName));
+      fitSelect.appendChild(h("option", { value: currentName, selected: true }, currentSelectedPart?.title || currentName));
     }
     for (const f of list) {
       const suffix = f.state && f.state !== "unmeasured" ? ` · ${f.state}` : "";
@@ -115,15 +113,117 @@ export function createFitView(ctx) {
         h("option", { value: f.id, selected: f.id === currentName }, `${f.name || f.id}${suffix}`),
       );
     }
-    fitSelect.classList.toggle("hidden", fitSelect.options.length === 0);
+    fitSelect.classList.toggle("hidden", fitSelect.options.length <= 1);
+  }
+
+  function renderDeclaredFitsSuggestions(declaredFits, heading = "Declared fits in this project") {
+    const others = (declaredFits || []).filter((f) => f.id !== currentName);
+    if (!others.length) return null;
+    return h(
+      "div",
+      { class: "bc-alt-choices" },
+      h("div", { class: "bc-alt-choices-label" }, heading),
+      h(
+        "div",
+        { class: "bc-alt-choices-list" },
+        ...others.map((f) =>
+          h(
+            "button",
+            {
+              class: "bc-chip-btn",
+              type: "button",
+              onClick: () => ctx.navigate({ view: "fit", name: f.id, pose: currentPose }),
+            },
+            h("span", { class: `bc-dot bc-dot--${fitStateTone(f.state)}` }),
+            f.name || f.id,
+          ),
+        ),
+      ),
+    );
+  }
+
+  function renderAbsentState({ title, body, declaredFits = [], tone = "default", show3D = false, retry = null }) {
+    clear(content);
+    btnOpenMac.disabled = !currentName || tone === "error";
+    headerSub.textContent = currentSelectedPart?.title || currentName || "";
+
+    const actions = h(
+      "div",
+      { class: "bc-empty-actions" },
+      show3D && (currentSelectedPart?.name || currentName)
+        ? h(
+            "button",
+            {
+              class: "bc-btn bc-btn--primary",
+              type: "button",
+              onClick: () =>
+                ctx.navigate(
+                  { view: "3d", name: currentSelectedPart?.name || currentName },
+                  { part: currentSelectedPart },
+                ),
+            },
+            icon("cube", 14),
+            "Back to 3D",
+          )
+        : null,
+      retry
+        ? h("button", { class: "bc-btn", type: "button", onClick: retry }, icon("refresh", 14), "Retry")
+        : null,
+      h(
+        "button",
+        {
+          class: show3D ? "bc-btn" : "bc-btn bc-btn--primary",
+          type: "button",
+          onClick: () => ctx.navigate({ view: "parts" }),
+        },
+        "Browse Parts",
+      ),
+    );
+
+    content.appendChild(
+      h(
+        "div",
+        { class: `bc-empty-state ${tone === "error" ? "is-error" : ""}` },
+        icon("fit", 28, "bc-empty-icon"),
+        h("h2", null, title),
+        h("p", null, body),
+        actions,
+        renderDeclaredFitsSuggestions(declaredFits),
+      ),
+    );
+    renderNeighboursCard();
   }
 
   function renderWorkspace(declaredFits) {
     clear(content);
 
+    const m = currentMeasure;
+    if (!m) {
+      const hasNeighbours = Array.isArray(currentChoices?.neighbours) && currentChoices.neighbours.length > 0;
+      const selectionTitle = currentSelectedPart?.title || currentName || "";
+      renderAbsentState({
+        title: !currentName
+          ? "No part selected"
+          : hasNeighbours
+            ? `Choose a neighbouring solid for ${selectionTitle}`
+            : `No clearance fit for ${selectionTitle}`,
+        body: !currentName
+          ? "Choose a part from Parts or open a declared fit below."
+          : hasNeighbours
+            ? "Pick a nearby solid below to measure minimum surface clearance and travel."
+            : "This selection has no declared [[fit]] in bomcad.toml and no neighbouring solids reported.",
+        declaredFits,
+        show3D: Boolean(currentSelectedPart?.views?.includes("3d")),
+      });
+      return;
+    }
+
+    btnOpenMac.disabled = false;
+    headerSub.textContent = `${m.a} vs ${m.b}`;
+
     // Declared fits quick strip when multiple exist
     if (declaredFits.length > 1) {
-      const strip = h("div", { class: "bc-pill-strip" });
+      const strip = h("div", { class: "bc-pill-strip", role: "tablist", "aria-label": "Declared fits" });
       for (const f of declaredFits) {
         const tone = fitStateTone(f.state);
         strip.appendChild(
@@ -132,6 +232,8 @@ export function createFitView(ctx) {
             {
               class: `bc-pill-tab ${f.id === currentName ? "is-active" : ""}`,
               type: "button",
+              role: "tab",
+              "aria-selected": String(f.id === currentName),
               onClick: () => ctx.navigate({ view: "fit", name: f.id, pose: currentPose }),
             },
             h("span", { class: `bc-dot bc-dot--${tone}` }),
@@ -140,27 +242,6 @@ export function createFitView(ctx) {
         );
       }
       content.appendChild(strip);
-    }
-
-    const m = currentMeasure;
-    if (!m) {
-      content.appendChild(
-        h(
-          "div",
-          { class: "bc-empty-state" },
-          icon("fit", 28, "bc-empty-icon"),
-          h("h2", null, "No fit selected"),
-          h(
-            "p",
-            null,
-            declaredFits.length
-              ? "Choose a declared fit above to inspect clearances and travel."
-              : "Declare a [[fit]] in bomcad.toml or choose a part with neighbouring solids.",
-          ),
-        ),
-      );
-      renderNeighboursCard();
-      return;
     }
 
     // Verdict banner
@@ -225,6 +306,7 @@ export function createFitView(ctx) {
           onClick: () => {
             if (currentPose === "seated") return;
             currentPose = "seated";
+            notifyFitState();
             renderWorkspace(declaredFits);
             refreshRender();
           },
@@ -240,6 +322,7 @@ export function createFitView(ctx) {
           onClick: () => {
             if (currentPose === "apart") return;
             currentPose = "apart";
+            notifyFitState();
             renderWorkspace(declaredFits);
             refreshRender();
           },
@@ -256,6 +339,7 @@ export function createFitView(ctx) {
         "aria-pressed": String(currentMap),
         onClick: () => {
           currentMap = !currentMap;
+          notifyFitState();
           renderWorkspace(declaredFits);
           refreshRender();
         },
@@ -295,7 +379,11 @@ export function createFitView(ctx) {
       h(
         "div",
         { class: "bc-card" },
-        h("div", { class: "bc-card-toolbar" }, h("span", { class: "bc-card-title" }, `Nearby Solids (${neighbours.length})`)),
+        h(
+          "div",
+          { class: "bc-card-toolbar" },
+          h("span", { class: "bc-card-title" }, `Nearby Solids (${neighbours.length})`),
+        ),
         h(
           "div",
           { class: "bc-neighbour-list" },
@@ -305,7 +393,11 @@ export function createFitView(ctx) {
               {
                 class: "bc-neighbour-row",
                 type: "button",
-                onClick: () => ctx.navigate({ view: "fit", name: `${side}+${n.name}`, pose: currentPose }),
+                onClick: () =>
+                  ctx.navigate(
+                    { view: "fit", name: `${side}+${n.name}`, pose: currentPose },
+                    { keepSelectedPart: true },
+                  ),
               },
               h("span", { class: "bc-mono" }, n.name),
               h("span", { class: "bc-num bc-soft" }, formatMm(n.mm, 2)),
@@ -353,54 +445,73 @@ export function createFitView(ctx) {
     }
   }
 
-  async function load(project, view = {}, { checksData = null, partsData = null, force = false } = {}) {
+  async function load(
+    project,
+    view = {},
+    { checksData = null, partsData = null, force = false, assessment = null, selectedPart = null } = {},
+  ) {
+    const seq = ++loadSeq;
     currentProject = project;
     currentPose = view.pose === "apart" ? "apart" : "seated";
     currentMap = view.map === undefined ? true : Boolean(view.map);
     currentMeasure = null;
     currentChoices = null;
+    currentSelectedPart = selectedPart || assessment?.part || null;
 
-    // Collect declared fits from checks list (fit:<id>)
-    const declaredFits = (checksData?.checks || [])
-      .filter((c) => c.kind === "fit" && c.id.startsWith("fit:"))
-      .map((c) => ({ id: c.id.slice(4), name: c.title, state: c.state }));
-
-    let targetName = view.name || null;
-    if (!targetName && declaredFits.length > 0) {
-      targetName = declaredFits[0].id;
-    }
-    if (!targetName && partsData?.all?.length) {
-      const fitPart = partsData.all.find((p) => p.views.includes("fit"));
-      if (fitPart) targetName = fitPart.name;
-    }
+    const declaredFits = declaredFitsFromChecks(checksData);
+    const targetName = view.name || assessment?.targetName || null;
     currentName = targetName;
 
-    if (!project || !targetName) {
+    if (!project || assessment?.status === "no-selection" || !targetName) {
       populateFitSelector(declaredFits);
-      renderWorkspace(declaredFits);
+      renderAbsentState({
+        title: "No part or fit selected",
+        body: declaredFits.length
+          ? "Choose a part from Parts or inspect one of the declared fits below."
+          : "Declare a [[fit]] in bomcad.toml or select a part with neighbouring solids.",
+        declaredFits,
+      });
       return;
     }
 
+    if (assessment?.status === "invalid-selection") {
+      populateFitSelector(declaredFits);
+      renderAbsentState({
+        title: "Selection not found",
+        body: assessment.reason || `"${targetName}" is not a part or declared fit in this project.`,
+        declaredFits,
+        tone: "error",
+      });
+      return;
+    }
+
+    headerSub.textContent = currentSelectedPart?.title || targetName;
     clear(content);
     content.appendChild(
-      h("div", { class: "bc-loading-row" }, h("div", { class: "bc-spinner" }), `Measuring fit ${targetName}…`),
+      h(
+        "div",
+        { class: "bc-loading-row" },
+        h("div", { class: "bc-spinner" }),
+        `Measuring fit for ${currentSelectedPart?.title || targetName}…`,
+      ),
     );
 
     try {
-      // Load fit.choices in parallel with fit.measure
-      const measureParams = view.moving && view.fixed
-        ? cleanParams({ project, model: targetName, a: view.moving, b: view.fixed })
-        : targetName.includes("+")
-          ? (() => {
-              const [a, b] = targetName.split("+");
-              return cleanParams({ project, a, b });
-            })()
-          : cleanParams({ project, fit: targetName });
+      const measureParams =
+        view.moving && view.fixed
+          ? cleanParams({ project, model: targetName, a: view.moving, b: view.fixed })
+          : targetName.includes("+")
+            ? (() => {
+                const [a, b] = targetName.split("+");
+                return cleanParams({ project, a, b });
+              })()
+            : cleanParams({ project, fit: targetName });
 
       const [choicesRes, measureRes] = await Promise.all([
         ctx.tunnel.call("fit.choices", cleanParams({ project, name: targetName })).catch(() => null),
         ctx.tunnel.call("fit.measure", measureParams).catch((err) => ({ _error: err })),
       ]);
+      if (seq !== loadSeq) return;
 
       currentChoices = choicesRes;
       if (Array.isArray(choicesRes?.fits) && choicesRes.fits.length) {
@@ -410,35 +521,31 @@ export function createFitView(ctx) {
       }
 
       if (measureRes?._error) {
-        // If user opened a part with no declared fit yet, show its neighbours so they can pick a counterpart
-        if (choicesRes?.neighbours?.length) {
-          currentMeasure = null;
-          populateFitSelector(declaredFits);
-          renderWorkspace(declaredFits);
-          return;
-        }
-        throw measureRes._error;
+        currentMeasure = null;
+        populateFitSelector(declaredFits);
+        renderWorkspace(declaredFits);
+        return;
       }
 
       currentMeasure = normalizeFitMeasure(measureRes);
+      notifyFitState();
       populateFitSelector(declaredFits);
       renderWorkspace(declaredFits);
       refreshRender({ force });
     } catch (err) {
+      if (seq !== loadSeq) return;
       populateFitSelector(declaredFits);
-      clear(content);
-      content.appendChild(
-        h(
-          "div",
-          { class: "bc-empty-state is-error" },
-          icon("fit", 28, "bc-empty-icon"),
-          h("h2", null, "Could not measure fit"),
-          h("p", null, String(err?.message || err)),
-        ),
-      );
-      renderNeighboursCard();
+      renderAbsentState({
+        title: `Could not measure fit for ${currentSelectedPart?.title || targetName}`,
+        body: String(err?.message || err),
+        declaredFits,
+        tone: "error",
+        show3D: Boolean(currentSelectedPart?.views?.includes("3d")),
+        retry: () =>
+          load(project, view, { checksData, partsData, force: true, assessment, selectedPart: currentSelectedPart }),
+      });
     }
   }
 
-  return { el: root, load };
+  return { el: root, load, getView };
 }

@@ -697,8 +697,13 @@ private func scriptedRequests(_ replies: [String: String]) -> Requests {
         ])
     )
 
-    #expect(ErpSection.allCases.count == 5)
-    #expect(ErpSection.allCases.contains(.copilotsDocs))
+    #expect(ErpSection.allCases.map(\.route) == [
+        "overview", "copilots", "configurator", "eto-ecm", "mrp", "ledger",
+        "mes", "wms-pm", "sap-atp", "field", "finance", "compliance",
+    ])
+    #expect(ErpSection.allCases.filter(\.isSharedPage).map(\.title) == [
+        "Engineering changes", "Shop floor", "Warehouse", "Sales & availability", "Field service",
+    ])
 
     // 1. Overview & Entities + homesodamachine reconciliation
     await model.loadCurrentSection()
@@ -713,7 +718,7 @@ private func scriptedRequests(_ replies: [String: String]) -> Requests {
     #expect(ov.compliance.passed == 3)
 
     // 2. Ledger & MRP (MD04)
-    model.section = .ledgerMrp
+    model.section = .inventory
     await model.loadCurrentSection()
     let ledger = try #require(model.ledger.value)
     #expect(ledger.allReconciled)
@@ -721,6 +726,8 @@ private func scriptedRequests(_ replies: [String: String]) -> Requests {
     #expect(model.activeCompanyLedger?.reconciliation.difference == "0.00")
     #expect(model.activeCompanyLedger?.reconciliation.glQStock1330 == "3400.00")
 
+    model.section = .planning
+    await model.loadCurrentSection()
     let mrp = try #require(model.mrp.value)
     #expect(mrp.hasMrpData)
     #expect(model.activeMd04List?.partId == "VT-REEL-600")
@@ -893,8 +900,15 @@ private func scriptedRequests(_ replies: [String: String]) -> Requests {
         #expect(Set(ov.companies.map(\.code)) == ["US01", "DE01", "MX01"])
         #expect(ov.consolidation?.isBalanced == true)
         #expect(ov.consolidation?.balanceDifference == "0.00")
-        #expect(ov.homesodamachine?.isClean == true)
-        #expect(ov.homesodamachine?.purchaseSpendDelta == "0.00")
+        let hsmRootEnv = ProcessInfo.processInfo.environment["BOMCAD_HSM_ROOT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !hsmRootEnv.isEmpty {
+            #expect(ov.homesodamachine != nil)
+        }
+        if let hsm = ov.homesodamachine {
+            #expect(hsm.isClean == true)
+            #expect(hsm.purchaseSpendDelta == "0.00")
+        }
         #expect(mrp.hasMrpData)
         #expect(!mrp.md04Lists.isEmpty)
         #expect(audit.sap.summary.totalAnomalies > 0)
@@ -1733,8 +1747,7 @@ private let copilotAgentForbiddenFixture = #"""
     #expect(model.copilotDecisionFeedback?.isError == false)
 
     // 2. Live ACDOCA Universal Journal & OB52 12-Period Matrix
-    model.section = .ledgerMrp
-    model.ledgerSubTab = .journalOb52
+    model.section = .journal
     await model.loadCurrentSection()
     let journal = try #require(model.journal.value)
     #expect(journal.summary.allBalanced)
@@ -1787,4 +1800,48 @@ private let copilotAgentForbiddenFixture = #"""
     #expect(model.part360History.isEmpty)
     model.closePart360()
     #expect(model.inspectedPartId == nil)
+}
+
+@MainActor
+@Test func erpDecodesNullableJournalFunctionalTotalsAndPart360RolledUpMaterialCost() async throws {
+    let mixedJournalFixture = journalFixture
+        .replacingOccurrences(of: "\"total_functional_debit\": \"4200.00\"", with: "\"total_functional_debit\": null")
+        .replacingOccurrences(of: "\"total_functional_credit\": \"4200.00\"", with: "\"total_functional_credit\": null")
+    let unavailableCostPartFixture = part360Fixture
+        .replacingOccurrences(of: "\"rolled_up_material_cost\": \"185.00\"", with: "\"rolled_up_material_cost\": null")
+
+    let suiteName = "bomcad.erp.nullable.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let requests = Requests { op, _ in
+        switch op {
+        case "erp.journal":
+            return Data(mixedJournalFixture.utf8)
+        case "erp.part_360":
+            return Data(unavailableCostPartFixture.utf8)
+        default:
+            return Data(#"{"ok":false,"error":{"code":"not_found","message":"unexpected op"}}"#.utf8)
+        }
+    }
+
+    let model = ErpWorkbenchModel(
+        workspacePath: "/tmp/volttrack",
+        requests: requests,
+        userDefaults: defaults
+    )
+
+    model.section = .journal
+    await model.loadCurrentSection()
+    let journal = try #require(model.journal.value)
+    let firstEntry = try #require(journal.entries.first { $0.id == "JE-US01-0001" })
+    #expect(firstEntry.totalFunctionalDebit == nil)
+    #expect(firstEntry.totalFunctionalCredit == nil)
+    let secondEntry = try #require(journal.entries.first { $0.id == "JE-DE01-0001" })
+    #expect(secondEntry.totalFunctionalDebit == "3000.00")
+    #expect(secondEntry.totalFunctionalCredit == "3000.00")
+
+    await model.loadPart360("VT-DRUM-600")
+    let part = try #require(model.part360.value)
+    #expect(part.bom.rolledUpMaterialCost == nil)
 }

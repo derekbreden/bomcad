@@ -437,5 +437,12 @@ export function createBomView(ctx) {
     await fetchPlan();
   }
 
-  return { el: root, load };
+  function getView() {
+    const view = { view: "build", quantity };
+    const id = selectedAssembly || plan?.id || null;
+    if (id) view.name = id;
+    return view;
+  }
+
+  return { el: root, load, getView };
 }

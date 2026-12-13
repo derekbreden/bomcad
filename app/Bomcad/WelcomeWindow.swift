@@ -50,7 +50,7 @@ struct WelcomeView: View {
                 HStack(spacing: 12) {
                     Image(nsImage: Self.icon)
                         .resizable()
-                        .frame(width: 78, height: 78)
+                        .frame(width: 62, height: 62)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Bomcad")
@@ -60,11 +60,14 @@ struct WelcomeView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .padding(.bottom, 35)
-                WelcomeAction(title: "Open a Folder…", detail: "Browse models, parts and prints.", symbol: "folder") {
+                .padding(.bottom, 20)
+                WelcomeAction(title: "Open Engineering…", detail: "Browse models, parts and prints.", symbol: WindowArea.engineering.symbol) {
                     app.chooseFolder()
                 }
-                WelcomeAction(title: "Open Books", detail: "Private small-business accounting & stock.", symbol: "books.vertical") {
+                WelcomeAction(title: "Open Operations…", detail: "Plan stock and review approvals.", symbol: WindowArea.operations.symbol) {
+                    app.chooseFolder(then: ViewSpec(view: "erp"))
+                }
+                WelcomeAction(title: "Open Books", detail: "Manage private company accounts.", symbol: WindowArea.books.symbol) {
                     app.openBooksWorkspace()
                 }
                 if !recent.isEmpty {

@@ -4,6 +4,10 @@ import PartFit
 import PartPrint
 import SwiftUI
 
+extension EnvironmentValues {
+    @Entry public var requestPartRevision: (@MainActor @Sendable (String) -> Void)? = nil
+}
+
 /// The inspector: what is known about whatever the tab shows (a part, a fit, a check, a guide, a
 /// change), in sections that appear only when they have something.
 public struct DetailsView: View {
@@ -188,6 +192,7 @@ private struct DetailsContent: View {
     let tab: TabModel
     let details: ShownDetails
     let record: Bool
+    @Environment(\.requestPartRevision) private var requestPartRevision
     @Environment(FitWorkspace.self) private var fit: FitWorkspace?
 
     var body: some View {
@@ -199,8 +204,24 @@ private struct DetailsContent: View {
         ScrollView {
             VStack(alignment: .leading, spacing: record ? 22 : 15) {
                 if details.picture != nil || content.isEmpty { heading }
-                if record, let item = details.picture, !item.views.isEmpty {
-                    Button("Open \(item.views.first == "print" ? "Print" : "Model")") { tab.show(item.defaultView) }
+                if let item = details.picture,
+                   record || tab.current.view == "3d" || tab.current.view == "print" || tab.current.view == "fit"
+                {
+                    let showOpen = record && !item.views.isEmpty
+                    let showRevisions = item.kind != "file" && requestPartRevision != nil
+                    if showOpen || showRevisions {
+                        HStack {
+                            if showOpen {
+                                Button("Open \(item.views.first == "print" ? "Print" : "Model")") { tab.show(item.defaultView) }
+                            }
+                            if item.kind != "file", let requestPartRevision {
+                                Button("Revision Requests…", systemImage: "text.bubble") {
+                                    requestPartRevision(item.name)
+                                }
+                                .accessibilityIdentifier("engineering.revisions")
+                            }
+                        }
+                    }
                 }
                 if hasReport {
                     if details.picture != nil { Divider() }

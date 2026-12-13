@@ -10,15 +10,48 @@ import Observation
 @Observable
 public final class BooksModel {
     public let projectRoot: String
+    public let isStandalone: Bool
+    public private(set) var availableProjectRoot: String?
+    @ObservationIgnored private var selectionID = UUID()
+    @ObservationIgnored private var refreshID = UUID()
+    @ObservationIgnored private var bankingID = UUID()
     @ObservationIgnored public var requests: Requests
     @ObservationIgnored private let registry: BooksVaultRegistry
     @ObservationIgnored private let defaults: UserDefaults
 
-    public var vaultPath: String?
-    public var section: BooksSection = .review
-    public var asOfDate: String = BooksModel.todayISO()
-    public var basis: BooksAccountingBasis = .accrual
-    public var selectedReconcileAccount: String = "1100"
+    public var vaultPath: String? {
+        didSet { if oldValue != vaultPath { clearCompany() } }
+    }
+    public var section: BooksSection = .review {
+        didSet {
+            if oldValue != section {
+                pendingSignOff = nil
+                presentedEvidence = nil
+            }
+        }
+    }
+    public var asOfDate: String = BooksModel.todayISO() {
+        didSet {
+            if oldValue != asOfDate {
+                clearPeriod()
+                statusBanner = nil
+            }
+        }
+    }
+    public var basis: BooksAccountingBasis = .accrual {
+        didSet { if oldValue != basis { financialStatements = nil } }
+    }
+    public var selectedReconcileAccount: String = "1100" {
+        didSet {
+            if oldValue != selectedReconcileAccount {
+                bankingID = UUID()
+                statementLines = []
+                reconciliation = nil
+                lastStatementImportSummary = nil
+                pendingSignOff = nil
+            }
+        }
+    }
     public var ownerActor: String {
         didSet { registry.ownerActor = ownerActor }
     }
@@ -34,7 +67,7 @@ public final class BooksModel {
     // Live loaded payloads (no hardcoded case results or fake defaults)
     public private(set) var vaultSummary: Loadable<BooksVaultSummary>? = nil
     public private(set) var dashboard: JSONValue? = nil
-    public private(set) var periodStatus: String = "open"
+    public private(set) var periodStatus: String = "unavailable"
     public private(set) var reviewAlerts: [String] = []
     public private(set) var accounts: [BooksAccountRecord] = []
     public private(set) var bills: [BooksVendorBillRow] = []
@@ -63,23 +96,56 @@ public final class BooksModel {
     // Owner-chosen evidence sheet (never auto-opened)
     public var presentedEvidence: BooksEvidenceItem? = nil
     // Pending sign-off confirmation
-    public var pendingSignOff: BooksSignOffRequest? = nil
+    public var pendingSignOff: BooksSignOffRequest? {
+        didSet { if pendingSignOff == nil { pendingSignOffHandler = nil } }
+    }
+    var showingSetup = false
     @ObservationIgnored private var pendingSignOffHandler: ((_ actor: String, _ note: String) async throws -> Void)?
 
     public init(
         projectRoot: String,
         requests: Requests,
         registry: BooksVaultRegistry = .shared,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        isStandalone: Bool = false,
+        linkedProjectRoot: String? = nil,
+        initialVaultPath: String? = nil
     ) {
-        self.projectRoot = FolderPath.standard(projectRoot)
+        let root = FolderPath.standard(projectRoot)
+        self.projectRoot = root
+        self.isStandalone = isStandalone
         self.requests = requests
         self.registry = registry
         self.defaults = defaults
         self.ownerActor = registry.ownerActor
         self.density = BooksDensity(rawValue: defaults.string(forKey: BooksDensity.defaultsKey) ?? "") ?? .comfortable
         self.appearance = BooksAppearance(rawValue: defaults.string(forKey: BooksAppearance.defaultsKey) ?? "") ?? .system
-        self.vaultPath = registry.linkedVaultPath(forProjectRoot: self.projectRoot)
+        self.vaultPath = initialVaultPath
+            ?? linkedProjectRoot.flatMap { registry.linkedVaultPath(forProjectRoot: $0) }
+            ?? registry.linkedVaultPath(forProjectRoot: root)
+        setAvailableProjectRoot(linkedProjectRoot ?? (isStandalone ? nil : root))
+    }
+
+    public func setAvailableProjectRoot(_ path: String?) {
+        guard let path, path.hasPrefix("/"), !(isStandalone && FolderPath.standard(path) == projectRoot),
+              !Self.isInternalFolder(path) else {
+            availableProjectRoot = nil
+            return
+        }
+        availableProjectRoot = FolderPath.standard(path)
+    }
+
+    private static func isInternalFolder(_ path: String) -> Bool {
+        FolderPath.standard(path).hasSuffix("/Application Support/Bomcad/BooksWorkspace")
+    }
+
+    /// A remembered company for a window does not imply a CAD link in that company's records.
+    public var linkedProjectRoot: String? {
+        guard let path = vaultSummary?.value?.meta.linkedCadProject, path.hasPrefix("/"),
+              !Self.isInternalFolder(path) else { return nil }
+        let root = FolderPath.standard(path)
+        guard !isStandalone || root != projectRoot else { return nil }
+        return root
     }
 
     public static func todayISO() -> String {
@@ -129,17 +195,26 @@ public final class BooksModel {
         _ request: BooksSignOffRequest,
         action: @escaping (_ actor: String, _ note: String) async throws -> Void
     ) {
+        guard vaultSummary?.value != nil, dashboard != nil else { return }
         pendingSignOffHandler = action
         pendingSignOff = request
     }
 
-    public func executePendingSignOff(actor: String, note: String) async throws {
-        guard let handler = pendingSignOffHandler else { return }
-        try await handler(actor, note)
+    public func executePendingSignOff(requestID: UUID, actor: String, note: String) async throws {
+        guard pendingSignOff?.id == requestID, let handler = pendingSignOffHandler else {
+            throw CancellationError()
+        }
         pendingSignOffHandler = nil
+        do {
+            try await handler(actor, note)
+            if pendingSignOff?.id == requestID { pendingSignOff = nil }
+        } catch {
+            if pendingSignOff?.id == requestID { pendingSignOffHandler = handler }
+            throw error
+        }
     }
 
-    // MARK: - Vault Lifecycle (Zero Terminal Required)
+    // MARK: - Company folders
 
     public func createBlankVault(
         at url: URL,
@@ -160,75 +235,67 @@ public final class BooksModel {
             "currency": .string(currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()),
             "fiscal_year_start_month": .number(Double(fiscalStartMonth)),
         ]
-        if linkCurrentProject, !projectRoot.isEmpty {
-            args["linked_cad_project"] = .string(projectRoot)
-        }
+        let link = linkCurrentProject ? availableProjectRoot : nil
+        if let link { args["linked_cad_project"] = .string(link) }
         let summary: BooksVaultSummary = try await callBooks("books.vault.create", args)
-        registry.record(
-            vaultURL: url,
-            companyName: summary.meta.legalName,
-            companyCode: summary.meta.companyCode,
-            currency: summary.meta.currency
-        )
-        registry.link(vaultPath: summary.vaultPath, toProjectRoot: projectRoot)
-        vaultPath = summary.vaultPath
-        vaultSummary = .loaded(summary)
-        statusBanner = "Created private SQLite vault for \(summary.meta.legalName)."
-        errorBanner = nil
+        vaultPath = FolderPath.standard(summary.vaultPath)
+        remember(summary, at: url)
+        if let link, link != projectRoot {
+            registry.link(vaultPath: summary.vaultPath, toProjectRoot: link)
+        }
+        statusBanner = "Created books for \(summary.meta.legalName)."
         await refreshAll()
     }
 
+    private func remember(_ summary: BooksVaultSummary, at url: URL) {
+        vaultSummary = .loaded(summary)
+        registry.record(
+            vaultURL: url, companyName: summary.meta.legalName,
+            companyCode: summary.meta.companyCode, currency: summary.meta.currency
+        )
+        registry.link(vaultPath: summary.vaultPath, toProjectRoot: projectRoot)
+        showingSetup = false
+    }
+
     public func openVault(at url: URL) async {
-        let stdPath = FolderPath.standard(url.path(percentEncoded: false))
         let accessing = url.startAccessingSecurityScopedResource()
-        if accessing {
-            registry.record(vaultURL: url, companyName: url.lastPathComponent, companyCode: "", currency: "USD")
-            url.stopAccessingSecurityScopedResource()
-        }
-        await openVault(path: stdPath)
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        let path = FolderPath.standard(url.path(percentEncoded: false))
+        if vaultPath == path { clearCompany() } else { vaultPath = path }
+        vaultSummary = .loading
+        await refreshAll(opening: url)
     }
 
     public func openVault(path: String) async {
-        let resolved = registry.ensureAccessible(path: path)
-        vaultPath = resolved
-        vaultSummary = .loading
-        errorBanner = nil
-        do {
-            let summary: BooksVaultSummary = try await callBooks("books.vault.summary", ["vault_path": .string(resolved)])
-            vaultSummary = .loaded(summary)
-            registry.record(
-                vaultURL: URL(fileURLWithPath: summary.vaultPath, isDirectory: true),
-                companyName: summary.meta.legalName,
-                companyCode: summary.meta.companyCode,
-                currency: summary.meta.currency
-            )
-            registry.link(vaultPath: summary.vaultPath, toProjectRoot: projectRoot)
-            await refreshAll()
-        } catch {
-            let engineError = EngineError(error)
-            vaultSummary = .failed(engineError)
-            errorBanner = engineError.description
-        }
+        await openVault(at: URL(fileURLWithPath: registry.ensureAccessible(path: path), isDirectory: true))
     }
 
     public func detachVault() {
         registry.unlinkProjectRoot(projectRoot)
         vaultPath = nil
+    }
+
+    private func clearCompany() {
+        selectionID = UUID()
         vaultSummary = nil
         clearPeriod()
-        pendingSignOff = nil
-        pendingSignOffHandler = nil
-        presentedEvidence = nil
+        selectedReconcileAccount = "1100"
+        showingSetup = false
         lastExportReport = nil
         lastRestoreReport = nil
         lastAccountantExport = nil
-        lastCloseReport = nil
-        lastStatementImportSummary = nil
         errorBanner = nil
         statusBanner = nil
     }
 
     private func clearPeriod() {
+        refreshID = UUID()
+        bankingID = UUID()
+        isRefreshing = false
+        pendingSignOff = nil
+        presentedEvidence = nil
+        lastCloseReport = nil
+        lastStatementImportSummary = nil
         dashboard = nil
         periodStatus = "unavailable"
         reviewAlerts = []
@@ -248,13 +315,18 @@ public final class BooksModel {
         lastTaxQuote = nil
     }
 
-    // MARK: - Full Live Refresh (Single Source of Truth from Private SQLite)
+    // MARK: - Reporting period
 
     public func refreshAll() async {
+        await refreshAll(opening: nil)
+    }
+
+    private func refreshAll(opening url: URL?) async {
         guard let vaultPath else { return }
-        let requestedDate = asOfDate
+        let id = UUID()
+        refreshID = id
         isRefreshing = true
-        defer { isRefreshing = false }
+        defer { if refreshID == id { isRefreshing = false } }
         errorBanner = nil
 
         let base: [String: JSONValue] = ["vault_path": .string(vaultPath)]
@@ -265,8 +337,21 @@ public final class BooksModel {
 
         do {
             let summary: BooksVaultSummary = try await callBooks("books.vault.summary", base)
-            vaultSummary = .loaded(summary)
+            guard refreshID == id else { return }
+            guard FolderPath.standard(summary.vaultPath) == vaultPath else {
+                throw EngineError(code: "invalid_vault", message: "The company folder does not match the one you selected.")
+            }
+            if let previous = vaultSummary?.value, previous.meta.vaultId != summary.meta.vaultId {
+                throw EngineError(code: "changed_vault", message: "A different company now occupies this folder. Open it again to review its records.")
+            }
+            if let url {
+                remember(summary, at: url)
+            } else {
+                vaultSummary = .loaded(summary)
+            }
         } catch {
+            guard refreshID == id else { return }
+            clearPeriod()
             vaultSummary = .failed(EngineError(error))
             errorBanner = EngineError(error).description
             return
@@ -274,9 +359,9 @@ public final class BooksModel {
 
         do {
             let dash: JSONValue = try await callBooks("books.dashboard", withDate)
-            guard vaultPath == self.vaultPath, requestedDate == asOfDate else { return }
+            guard refreshID == id else { return }
             dashboard = dash
-            periodStatus = dash.value(for: "period_status")?.string ?? "open"
+            periodStatus = dash.value(for: "period_status")?.string ?? "unavailable"
             reviewAlerts = dash.value(for: "review_alerts")?.array?.compactMap(\.string) ?? []
 
             // Hydrate accounts directly from live dashboard
@@ -334,13 +419,14 @@ public final class BooksModel {
                 futureQuotes = quotes.map { BooksFutureQuoteView.from($0) }
             }
         } catch {
-            guard vaultPath == self.vaultPath, requestedDate == asOfDate else { return }
+            guard refreshID == id else { return }
             clearPeriod()
             errorBanner = EngineError(error).description
             return
         }
 
         await refreshReconciliationAndStatements()
+        guard refreshID == id else { return }
 
         // Load financial statements using exact `from`, `to`, `basis` parameters
         var stmtArgs: [String: JSONValue] = [
@@ -353,10 +439,10 @@ public final class BooksModel {
         }
         do {
             let statements: JSONValue = try await callBooks("books.reports.statements", stmtArgs)
-            guard vaultPath == self.vaultPath, requestedDate == asOfDate else { return }
+            guard refreshID == id else { return }
             financialStatements = statements
         } catch {
-            guard vaultPath == self.vaultPath, requestedDate == asOfDate else { return }
+            guard refreshID == id else { return }
             financialStatements = nil
             errorBanner = EngineError(error).description
         }
@@ -364,21 +450,25 @@ public final class BooksModel {
 
     public func refreshReconciliationAndStatements() async {
         guard let vaultPath else { return }
-        let stmtArgs: [String: JSONValue] = [
+        let id = UUID()
+        bankingID = id
+        var arguments: [String: JSONValue] = [
             "vault_path": .string(vaultPath),
             "account_code": .string(selectedReconcileAccount),
         ]
-        if let rawLines: JSONValue = try? await callBooks("books.statements.list", stmtArgs) {
-            let arr = rawLines.array ?? []
-            statementLines = arr.enumerated().map { BooksStatementLineRow.from($0.element, index: $0.offset) }
-        }
-        let recArgs: [String: JSONValue] = [
-            "vault_path": .string(vaultPath),
-            "account_code": .string(selectedReconcileAccount),
-            "cutoff_date": .string(asOfDate),
-        ]
-        if let rawRec: JSONValue = try? await callBooks("books.reconcile.status", recArgs) {
-            reconciliation = BooksReconciliationView.from(rawRec)
+        do {
+            let lines: JSONValue = try await callBooks("books.statements.list", arguments)
+            guard bankingID == id else { return }
+            arguments["cutoff_date"] = .string(asOfDate)
+            let status: JSONValue = try await callBooks("books.reconcile.status", arguments)
+            guard bankingID == id else { return }
+            statementLines = (lines.array ?? []).enumerated().map { BooksStatementLineRow.from($0.element, index: $0.offset) }
+            reconciliation = BooksReconciliationView.from(status)
+        } catch {
+            guard bankingID == id else { return }
+            statementLines = []
+            reconciliation = nil
+            errorBanner = EngineError(error).description
         }
     }
 
@@ -390,9 +480,10 @@ public final class BooksModel {
         actor: String,
         successMessage: String
     ) async throws -> JSONValue {
-        guard let vaultPath else {
-            throw EngineError(code: "bad_request", message: "Create or open a private Books vault first.")
+        guard let vaultPath, vaultSummary?.value != nil, dashboard != nil else {
+            throw EngineError(code: "bad_request", message: "Open a company and load its records first.")
         }
+        let selection = selectionID
         var payload = arguments
         payload["vault_path"] = .string(vaultPath)
         payload["sign_off"] = BooksActionSignOff(confirmed: true, actorId: actor, displayName: actor, role: "admin").json
@@ -400,6 +491,7 @@ public final class BooksModel {
         statusBanner = successMessage
         errorBanner = nil
         await refreshAll()
+        guard selection == selectionID else { throw CancellationError() }
         return reply
     }
 
@@ -488,10 +580,10 @@ public final class BooksModel {
             "archive_path": .string(archivePath),
             "dest_path": .string(destPath),
         ])
+        await openVault(at: destURL)
+        guard vaultPath == FolderPath.standard(report.restoredVaultPath), vaultSummary?.value != nil else { return }
         lastRestoreReport = report
-        statusBanner = "Restored & verified \(report.verifiedFileCount) files (\(report.verifiedEventCount) events)."
-        errorBanner = nil
-        await openVault(path: report.restoredVaultPath)
+        statusBanner = "Restored and verified \(report.verifiedFileCount) files."
     }
 
     public func exportAccountantPackage(to destDirURL: URL) async throws {
@@ -542,6 +634,7 @@ public final class BooksModel {
                 sha256: sha,
                 sourcePath: fullPath
             )
+        } catch is CancellationError {
         } catch {
             errorBanner = "Couldn't open evidence: \(EngineError(error).description)"
         }
@@ -569,6 +662,7 @@ public final class BooksModel {
                 data: bytes,
                 sha256: nil
             )
+        } catch is CancellationError {
         } catch {
             errorBanner = "Couldn't render invoice PDF: \(EngineError(error).description)"
         }
@@ -584,7 +678,15 @@ public final class BooksModel {
         _ op: String,
         _ arguments: [String: JSONValue]
     ) async throws -> Result {
-        try await requests.call(op, arguments, as: Result.self)
+        let selection = selectionID
+        do {
+            let result = try await requests.call(op, arguments, as: Result.self)
+            guard selection == selectionID else { throw CancellationError() }
+            return result
+        } catch {
+            guard selection == selectionID else { throw CancellationError() }
+            throw error
+        }
     }
 
     private func decodeAccountList(_ raw: JSONValue) -> [BooksAccountRecord] {

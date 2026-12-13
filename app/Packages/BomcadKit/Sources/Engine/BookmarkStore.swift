@@ -17,6 +17,13 @@ public enum FolderPath {
         return path == folder || path.hasPrefix(folder + "/")
     }
 
+    /// A damaged Books company still belongs in Books. Only the Books engine verifies its records.
+    public static func isCompanyFolder(_ folder: URL) -> Bool {
+        ["vault.json", "server.sqlite"].allSatisfy {
+            FileManager.default.fileExists(atPath: folder.appending(path: $0).path(percentEncoded: false))
+        }
+    }
+
     /// Whether a project's folder is still where it was: a folder at `path`, not in the Trash.
     /// One that is gone is neither reopened at launch nor offered as a recent project.
     public static func isThere(_ path: String) -> Bool {

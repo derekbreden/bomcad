@@ -27,12 +27,10 @@ export function createStage3D(ctx) {
   viewer.setAttribute("theme", ctx.getEffectiveTheme());
   viewer.className = "bc-viewer-el";
 
-  // Top floating bar: part title + mode switcher (left), camera/tool pills (right)
+  // Top floating bar: version/compare pill (left), camera/tool pills (right)
   const topLeft = h("div", { class: "bc-stage-hud-left" });
-  const titleBadge = h("div", { class: "bc-glass bc-stage-title-pill" });
-  const modeSwitcher = h("div", { class: "bc-glass bc-seg bc-mode-switcher hidden", role: "tablist", "aria-label": "Part view mode" });
   const versionBanner = h("div", { class: "bc-glass bc-version-pill hidden" });
-  topLeft.append(titleBadge, modeSwitcher, versionBanner);
+  topLeft.append(versionBanner);
 
   // Floating Liquid Glass toolbar
   const toolbar = h("div", { class: "bc-stage-hud-right" });
@@ -62,16 +60,17 @@ export function createStage3D(ctx) {
   );
   const modeSeg = h("div", { class: "bc-glass bc-seg", role: "group", "aria-label": "Pointer mode" }, btnOrbit, btnPick);
 
-  const btnFit = h(
+  const btnFrame = h(
     "button",
     {
       class: "bc-glass bc-tool-btn",
       type: "button",
       title: "Frame model (F)",
+      "aria-label": "Frame model",
       onClick: () => viewer.frame(),
     },
     icon("frame", 15),
-    h("span", { class: "bc-tool-label" }, "Fit"),
+    h("span", { class: "bc-tool-label" }, "Frame"),
   );
 
   let allXray = false;
@@ -183,7 +182,7 @@ export function createStage3D(ctx) {
   );
   const solidsWrap = h("div", { class: "bc-popover-anchor" }, btnSolids, solidsPopover);
 
-  toolbar.append(modeSeg, btnFit, btnXray, camWrap, solidsWrap);
+  toolbar.append(modeSeg, btnFrame, btnXray, camWrap, solidsWrap);
 
   const hudTop = h("div", { class: "bc-stage-hud-top" }, topLeft, toolbar);
 
@@ -471,21 +470,36 @@ export function createStage3D(ctx) {
     pickBar.classList.add("hidden");
   }
 
-  function showOverlay(title, subtitle, { error = false, action = null, loading = false } = {}) {
+  function showOverlay(title, subtitle, { error = false, action = null, secondaryAction = null, loading = false } = {}) {
     clear(overlay);
+    const actionsRow =
+      action || secondaryAction
+        ? h(
+            "div",
+            { class: "bc-overlay-actions" },
+            action
+              ? h(
+                  "button",
+                  { class: "bc-btn bc-btn--primary", type: "button", onClick: action.onClick },
+                  action.label,
+                )
+              : null,
+            secondaryAction
+              ? h(
+                  "button",
+                  { class: "bc-btn", type: "button", onClick: secondaryAction.onClick },
+                  secondaryAction.label,
+                )
+              : null,
+          )
+        : null;
     const card = h(
       "div",
-      { class: `bc-glass bc-overlay-card ${error ? "is-error" : ""}` },
+      { class: `bc-glass bc-overlay-card ${error ? "is-error" : ""}`, role: error ? "alert" : "status" },
       loading ? h("div", { class: "bc-spinner", "aria-hidden": "true" }) : null,
       h("div", { class: "bc-overlay-title" }, title),
       subtitle ? h("p", { class: "bc-overlay-body" }, subtitle) : null,
-      action
-        ? h(
-            "button",
-            { class: "bc-btn bc-btn--primary", type: "button", onClick: action.onClick },
-            action.label,
-          )
-        : null,
+      actionsRow,
     );
     overlay.appendChild(card);
     overlay.classList.remove("hidden");
@@ -493,39 +507,6 @@ export function createStage3D(ctx) {
 
   function hideOverlay() {
     overlay.classList.add("hidden");
-  }
-
-  function renderModeSwitcher(part) {
-    clear(modeSwitcher);
-    if (!part) {
-      modeSwitcher.classList.add("hidden");
-      return;
-    }
-    const views = Array.isArray(part.views) ? part.views : [];
-    const available = ["3d", "print", "fit"].filter((v) => views.includes(v));
-    if (available.length < 2) {
-      modeSwitcher.classList.add("hidden");
-      return;
-    }
-    const labels = { "3d": "3D", print: "Print", fit: "Fit" };
-    for (const mode of available) {
-      modeSwitcher.appendChild(
-        h(
-          "button",
-          {
-            class: `bc-seg-btn ${mode === "3d" ? "is-active" : ""}`,
-            type: "button",
-            role: "tab",
-            "aria-selected": String(mode === "3d"),
-            onClick: () => {
-              if (mode !== "3d") ctx.navigate({ view: mode, name: part.name });
-            },
-          },
-          labels[mode],
-        ),
-      );
-    }
-    modeSwitcher.classList.remove("hidden");
   }
 
   function renderVersionBanner(view) {
@@ -604,30 +585,51 @@ export function createStage3D(ctx) {
     notifySolidsChanged();
   });
 
-  async function load(project, view, part = null, { force = false } = {}) {
+  async function load(project, view, part = null, { force = false, assessment = null } = {}) {
     currentProject = project;
     currentView = view;
     currentPart = part;
     clearPickBar();
     closePopovers();
-    renderModeSwitcher(part);
     renderVersionBanner(view);
 
-    if (!project || !view?.name) {
-      clear(titleBadge);
-      titleBadge.append(h("span", { class: "bc-stage-title-main" }, "3D Stage"));
+    if (!project || !view?.name || assessment?.status === "no-selection") {
+      compareOverlay.classList.add("hidden");
       statsChip.classList.add("hidden");
-      showOverlay("No model selected", "Choose a part with a 3D model from the Parts catalog.", {
+      showOverlay("No part selected", "Choose a part from Parts to inspect its 3D model.", {
         action: { label: "Browse Parts", onClick: () => ctx.navigate({ view: "parts" }) },
       });
       return;
     }
 
-    clear(titleBadge);
-    titleBadge.append(
-      h("span", { class: "bc-stage-title-main" }, part?.title || view.name),
-      part?.subtitle ? h("span", { class: "bc-stage-title-sub bc-mono" }, part.subtitle) : null,
-    );
+    if (assessment?.status === "invalid-selection") {
+      compareOverlay.classList.add("hidden");
+      statsChip.classList.add("hidden");
+      loadedKey = null;
+      showOverlay(
+        "Selection not found",
+        assessment.reason || `"${view.name}" is not available in this project.`,
+        {
+          action: { label: "Browse Parts", onClick: () => ctx.navigate({ view: "parts" }) },
+        },
+      );
+      return;
+    }
+
+    if (assessment?.status === "absent-model") {
+      compareOverlay.classList.add("hidden");
+      statsChip.classList.add("hidden");
+      loadedKey = null;
+      showOverlay(
+        `No 3D model for ${part?.title || view.name}`,
+        assessment.reason || "This catalog entry does not include 3D geometry.",
+        {
+          action: { label: "Open Details", onClick: () => ctx.openInspector?.() },
+          secondaryAction: { label: "Browse Parts", onClick: () => ctx.navigate({ view: "parts" }) },
+        },
+      );
+      return;
+    }
 
     // If this is a compare view, render the Metal difference image cleanly alongside an option to inspect 3D
     if (view.compare) {
@@ -689,9 +691,11 @@ export function createStage3D(ctx) {
     } catch (err) {
       if (seq !== loadSeq) return;
       loadedKey = null;
+      statsChip.classList.add("hidden");
       showOverlay("Could not load 3D model", String(err?.message || err), {
         error: true,
-        action: { label: "Retry", onClick: () => load(project, view, part, { force: true }) },
+        action: { label: "Retry", onClick: () => load(project, view, part, { force: true, assessment }) },
+        secondaryAction: { label: "Browse Parts", onClick: () => ctx.navigate({ view: "parts" }) },
       });
     }
   }
@@ -708,6 +712,11 @@ export function createStage3D(ctx) {
     el: root,
     load,
     setTheme,
+    clearPick: () => {
+      viewer.clear?.();
+      clearPickBar();
+      closePopovers();
+    },
     getSolids: getSolidsSnapshot,
     toggleSolidHidden,
     soloSolid,

@@ -9,21 +9,25 @@ private let remotePromise =
 /// Settings › Remote: master switch, pairing, paired devices & keys, activity, and relay options.
 public struct RemoteSettingsView: View {
     private let model: RemoteModel
+    private let projects: [ProjectInfo]
 
     @State private var showingPairingSheet = false
+    @State private var managingAccess: RemoteDevice?
     @State private var deviceToRevoke: RemoteDevice?
     @State private var confirmingRevokeAll = false
     @State private var showAdvanced = false
     @State private var relayDraft = ""
     @State private var webDraft = ""
 
-    public init(engine: Engine) {
+    public init(engine: Engine, projects: [ProjectInfo] = []) {
         model = RemoteModel.shared(for: engine)
+        self.projects = projects
     }
 
     /// View over a model created elsewhere, such as a demo or preview.
-    public init(model: RemoteModel) {
+    public init(model: RemoteModel, projects: [ProjectInfo] = []) {
         self.model = model
+        self.projects = projects
     }
 
     public var body: some View {
@@ -48,6 +52,9 @@ public struct RemoteSettingsView: View {
         .task { await model.refresh() }
         .sheet(isPresented: $showingPairingSheet, onDismiss: { model.endPairingSession() }) {
             PairingSheet(model: model)
+        }
+        .sheet(item: $managingAccess) { device in
+            ApplicationAccessSheet(model: model, device: device, projects: projects)
         }
         .confirmationDialog(
             "Revoke “\(deviceToRevoke?.label ?? "Device")”?",
@@ -217,11 +224,22 @@ public struct RemoteSettingsView: View {
                 Text("No devices paired yet.")
                     .foregroundStyle(.secondary)
             } else {
+                Text("Pairing allows project viewing. To share Operations or Books, choose Access on a connected device.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 TimelineView(.periodic(from: .now, by: 30)) { context in
                     ForEach(model.orderedDevices) { device in
                         DeviceRow(
                             device: device,
                             now: context.date,
+                            access: model.applications.filter { $0.deviceID == device.id }.map { grant in
+                                let name = projects.first { $0.project == grant.project }?.name ?? grant.project
+                                let areas = [grant.scope.operations.map { _ in "Operations" }, grant.scope.books.map { _ in "Books" }]
+                                return "\(name) · " + areas.compactMap { $0 }.joined(separator: " and ")
+                            },
+                            canManage: model.isConnected(device),
+                            onAccess: { managingAccess = device },
                             onRename: { newLabel in
                                 Task { await model.renameDevice(id: device.id, label: newLabel) }
                             },
@@ -340,6 +358,9 @@ public struct RemoteSettingsView: View {
 private struct DeviceRow: View {
     let device: RemoteDevice
     let now: Date
+    let access: [String]
+    let canManage: Bool
+    let onAccess: () -> Void
     let onRename: (String) -> Void
     let onRevoke: () -> Void
 
@@ -381,9 +402,21 @@ private struct DeviceRow: View {
                     }
                 }
                 .lineLimit(1)
+                if !access.isEmpty {
+                    Text(access.joined(separator: "\n"))
+                        .font(.caption)
+                        .foregroundStyle(Palette.marine)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Spacer(minLength: Spacing.s)
+
+            if canManage {
+                Button("Access…", action: onAccess)
+                    .controlSize(.small)
+                    .accessibilityLabel("Manage access for \(device.label)")
+            }
 
             Button {
                 draftLabel = device.label

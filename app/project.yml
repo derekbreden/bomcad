@@ -33,6 +33,10 @@ targets:
       - target: BomcadThumbnail
       - target: BomcadPreview
     postCompileScripts:
+      - name: Copy Operations pages
+        basedOnDependencyAnalysis: false
+        script: |
+          /bin/sh "$SRCROOT/Operations/stage.sh" "$SRCROOT" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Operations"
       # The STEP reader (step/README.md): bomcad's scripts and occt-import-js's loader, module and
       # licences, copied unmodified into Resources/step. Run `npm ci` in step/ once before building.
       - name: Copy the STEP reader

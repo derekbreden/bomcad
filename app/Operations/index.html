@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src bomcad-operations:; style-src bomcad-operations: 'unsafe-inline'; img-src data: blob:; worker-src bomcad-operations:; form-action 'none'; base-uri 'none'">
+  <title>Operations</title>
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./revisions.css">
+  <style>
+    body { display: flex; }
+    .main-stage { height: 100%; width: 100%; }
+    .main-stage .view-title,
+    .main-stage .rev-title { display: none; }
+    .main-stage .view-subtitle,
+    .main-stage .rev-subtitle { margin-top: 0; }
+    body[data-route="overview"] main > :has(#ov-event-search),
+    body[data-route="mrp"] main > :has(#mrp-whatif-form),
+    body[data-route="ledger"] main > :has(#me21n-form) { order: -1; }
+    body[data-route="ledger"] main > .view-header,
+    body[data-route="mrp"] main > .view-header { order: -2; }
+    body[data-route="overview"] main:has(#ov-event-search) > .view-header,
+    body[data-route="copilots"] main > .view-header .view-actions { display: none; }
+    dialog { width: min(720px, 90vw); background: var(--surface); color: var(--fg); border: 1px solid var(--line); border-radius: 10px; }
+    dialog::backdrop { background: rgba(10,18,22,.36); }
+  </style>
+  <script type="module" src="./mount.js"></script>
+</head>
+<body>
+  <main id="main-stage" class="main-stage">
+    <div class="loading-shell" role="status"><div class="spinner"></div>Opening workspace…</div>
+  </main>
+  <dialog aria-labelledby="detail-title">
+    <div class="drawer-header">
+      <div>
+        <h3 id="detail-title" class="drawer-title"></h3>
+        <div id="detail-subtitle" class="drawer-subtitle"></div>
+      </div>
+      <button type="button" class="icon-btn" aria-label="Close details">✕</button>
+    </div>
+    <pre class="code-block"></pre>
+  </dialog>
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+</body>
+</html>

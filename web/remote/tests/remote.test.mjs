@@ -36,8 +36,22 @@ import {
   summarizePick,
 } from "../src/api.js";
 
+import {
+  AREA_LABELS,
+  DESTINATIONS,
+  SELECTION_MODES,
+  assessSelectionForMode,
+  destinationForView,
+  isSelectionModeView,
+  partSupportsMode,
+  supportedAreas,
+  switchSelectionMode,
+} from "../src/navigation.js";
+import { mount } from "../src/app.js";
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.resolve(here, "../dist");
+const srcDir = path.resolve(here, "../src");
 
 describe("URL builders & asset sanitization", () => {
   it("validates project handles and rejects unsafe paths", () => {
@@ -50,7 +64,7 @@ describe("URL builders & asset sanitization", () => {
   });
 
   it("extracts and sanitizes basenames for change pictures", () => {
-    assert.equal(sanitizeBasename("/Users/derek/proj/changes/001/front-before.png"), "front-before.png");
+    assert.equal(sanitizeBasename("/Users/example/proj/changes/001/front-before.png"), "front-before.png");
     assert.equal(sanitizeBasename("C:\\proj\\001\\side-after.webp"), "side-after.webp");
     assert.throws(() => sanitizeBasename(".."));
     assert.throws(() => sanitizeBasename("a/.."));
@@ -374,7 +388,759 @@ describe("AssetUrlCache LRU & lifecycle", () => {
   });
 });
 
-describe("Production bundle artifacts (dist/)", () => {
+describe("Product hierarchy, capabilities & selection modes (navigation.js)", () => {
+  it("defines exact 5 destinations in order and positions 3D, Print, Fit as selection modes under Parts", () => {
+    assert.deepEqual(
+      DESTINATIONS.map((d) => d.label),
+      ["Parts", "Materials", "Checks", "Changes", "Guides"],
+    );
+    assert.deepEqual(
+      DESTINATIONS.map((d) => d.id),
+      ["parts", "build", "check", "change", "guide"],
+    );
+    assert.deepEqual(
+      SELECTION_MODES.map((m) => m.label),
+      ["3D", "Print", "Fit"],
+    );
+
+    assert.equal(AREA_LABELS.engineering, "Engineering");
+    assert.equal(destinationForView("parts"), "parts");
+    assert.equal(destinationForView("3d"), "parts");
+    assert.equal(destinationForView("print"), "parts");
+    assert.equal(destinationForView("fit"), "parts");
+    assert.equal(destinationForView("build"), "build");
+    assert.equal(destinationForView("bom"), "build");
+    assert.equal(destinationForView("cost"), "build");
+    assert.equal(destinationForView("check"), "check");
+    assert.equal(destinationForView("change"), "change");
+    assert.equal(destinationForView("guide"), "guide");
+
+    assert.equal(isSelectionModeView("3d"), true);
+    assert.equal(isSelectionModeView("print"), true);
+    assert.equal(isSelectionModeView("fit"), true);
+    assert.equal(isSelectionModeView("parts"), false);
+    assert.equal(isSelectionModeView("build"), false);
+  });
+
+  it("exposes Engineering only unless connection explicitly advertises Operations or Books", () => {
+    assert.deepEqual(supportedAreas(), ["engineering"]);
+    assert.deepEqual(supportedAreas({ hostName: "Derek's Mac" }, { projects: [] }), ["engineering"]);
+    assert.deepEqual(supportedAreas({ capabilities: { areas: ["engineering"] } }), ["engineering"]);
+    assert.deepEqual(
+      supportedAreas({ capabilities: { areas: ["operations", "books", "unknown"] } }),
+      ["engineering", "operations", "books"],
+    );
+  });
+
+  it("keeps selected part stable across 3D, Print, and Fit mode switches", () => {
+    const partsData = normalizeParts({
+      sections: [
+        {
+          title: "Parts",
+          items: [
+            { name: "PM-0001", title: "Pump Mount", kind: "assembly", views: ["3d", "print", "fit"], marks: { print: true, assembly: true } },
+            { name: "BRK-01", title: "Side Bracket", kind: "made", views: ["3d"], marks: { print: false } },
+          ],
+        },
+      ],
+    });
+
+    const toPrint = switchSelectionMode({
+      mode: "print",
+      selectedPartName: "BRK-01",
+      currentView: { view: "3d", name: "BRK-01" },
+      partsData,
+    });
+    assert.deepEqual(toPrint, { view: "print", name: "BRK-01" });
+
+    const toFit = switchSelectionMode({
+      mode: "fit",
+      selectedPartName: "BRK-01",
+      currentView: toPrint,
+      partsData,
+    });
+    assert.deepEqual(toFit, { view: "fit", name: "BRK-01" });
+
+    // Switching back from a declared fit ID preserves the selected part
+    const backTo3d = switchSelectionMode({
+      mode: "3d",
+      selectedPartName: "BRK-01",
+      currentView: { view: "fit", name: "pump-cover" },
+      partsData,
+    });
+    assert.deepEqual(backTo3d, { view: "3d", name: "BRK-01" });
+  });
+
+  it("honestly classifies absent print, absent 3D model, assembly print probe, valid fits, and invalid selections", () => {
+    const partsData = normalizeParts({
+      sections: [
+        {
+          title: "Parts",
+          items: [
+            { name: "ASM-01", title: "Main Assembly", kind: "assembly", views: ["3d"], marks: { print: false, assembly: true } },
+            { name: "COV-01", title: "Cover", kind: "made", views: ["3d", "print"], marks: { print: true } },
+            { name: "BRK-01", title: "Side Bracket", kind: "made", views: ["3d"], marks: { print: false } },
+            { name: "SCR-M3", title: "M3 Screw", kind: "bought", views: [], marks: { print: false } },
+          ],
+        },
+      ],
+    });
+    const checksData = normalizeChecks({
+      checks: [{ id: "fit:pump-cover", kind: "fit", title: "Pump to Cover", state: "pass" }],
+    });
+
+    assert.equal(partSupportsMode(partsData.all[1], "print"), true);
+    assert.equal(partSupportsMode(partsData.all[2], "print"), false);
+
+    // Non-printable made part -> honest absent-print without replacing selection
+    const absentPrint = assessSelectionForMode({
+      mode: "print",
+      view: { view: "print", name: "BRK-01" },
+      selectedPartName: "BRK-01",
+      partsData,
+      checksData,
+    });
+    assert.equal(absentPrint.status, "absent-print");
+    assert.equal(absentPrint.targetName, "BRK-01");
+    assert.deepEqual(absentPrint.printableParts.map((p) => p.name), ["COV-01"]);
+
+    // Assembly without direct print mark probes printable sub-components
+    const asmPrint = assessSelectionForMode({
+      mode: "print",
+      view: { view: "print", name: "ASM-01" },
+      selectedPartName: "ASM-01",
+      partsData,
+      checksData,
+    });
+    assert.equal(asmPrint.status, "ready");
+    assert.equal(asmPrint.isAssemblyProbe, true);
+
+    // Catalog-only bought part in 3D -> honest absent-model
+    const absentModel = assessSelectionForMode({
+      mode: "3d",
+      view: { view: "3d", name: "SCR-M3" },
+      selectedPartName: "SCR-M3",
+      partsData,
+      checksData,
+    });
+    assert.equal(absentModel.status, "absent-model");
+
+    // Deleted / invalid selection across modes -> honest invalid-selection
+    for (const mode of ["3d", "print", "fit"]) {
+      const invalid = assessSelectionForMode({
+        mode,
+        view: { view: mode, name: "GHOST-99" },
+        selectedPartName: null,
+        partsData,
+        checksData,
+      });
+      assert.equal(invalid.status, "invalid-selection", `${mode} should flag invalid-selection`);
+    }
+
+    // Declared fit ID and solid pair remain valid in Fit mode
+    const declaredFit = assessSelectionForMode({
+      mode: "fit",
+      view: { view: "fit", name: "pump-cover" },
+      selectedPartName: "BRK-01",
+      partsData,
+      checksData,
+    });
+    assert.equal(declaredFit.status, "ready");
+    assert.equal(declaredFit.isDeclaredFit, true);
+    assert.equal(declaredFit.part.name, "BRK-01");
+
+    const pairFit = assessSelectionForMode({
+      mode: "fit",
+      view: { view: "fit", name: "pump+cover" },
+      selectedPartName: "BRK-01",
+      partsData,
+      checksData,
+    });
+    assert.equal(pairFit.status, "ready");
+
+    // Missing selection
+    const empty = assessSelectionForMode({ mode: "print", view: { view: "print" }, partsData, checksData });
+    assert.equal(empty.status, "no-selection");
+  });
+});
+
+describe("Paired PWA mounted shell behavior (app.js)", () => {
+  function createMockDom() {
+    class MockNode {
+      constructor(nodeType, tagName = "") {
+        this.nodeType = nodeType;
+        this.tagName = tagName.toUpperCase();
+        this.children = [];
+        this.parentNode = null;
+        this.attrs = new Map();
+        this.dataset = {};
+        this.style = {};
+        this.listeners = new Map();
+        this._text = "";
+        this._value = "";
+        this.disabled = false;
+        this.selected = false;
+        this.classList = {
+          _set: new Set(),
+          add: (...cls) => {
+            for (const c of cls) if (c) this.classList._set.add(c);
+          },
+          remove: (...cls) => {
+            for (const c of cls) this.classList._set.delete(c);
+          },
+          toggle: (c, force) => {
+            const next = force === undefined ? !this.classList._set.has(c) : Boolean(force);
+            if (next) this.classList._set.add(c);
+            else this.classList._set.delete(c);
+            return next;
+          },
+          contains: (c) => this.classList._set.has(c),
+        };
+      }
+      get className() {
+        return [...this.classList._set].join(" ");
+      }
+      set className(val) {
+        this.classList._set = new Set(String(val || "").split(/\s+/).filter(Boolean));
+      }
+      get firstChild() {
+        return this.children[0] || null;
+      }
+      get isConnected() {
+        return true;
+      }
+      get options() {
+        return this.children.filter((c) => c.tagName === "OPTION");
+      }
+      get value() {
+        if (this.tagName === "SELECT" && !this._value) {
+          const sel = this.options.find((o) => o.selected) || this.options[0];
+          return sel ? sel.value : "";
+        }
+        return this._value;
+      }
+      set value(v) {
+        this._value = String(v ?? "");
+      }
+      get textContent() {
+        if (this.nodeType === 3) return this._text;
+        return this.children.map((c) => c.textContent).join("");
+      }
+      set textContent(v) {
+        if (this.nodeType === 3) {
+          this._text = String(v ?? "");
+          return;
+        }
+        this.children = [];
+        if (v !== "" && v !== null && v !== undefined) {
+          const t = new MockNode(3);
+          t._text = String(v);
+          this.appendChild(t);
+        }
+      }
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      }
+      append(...nodes) {
+        for (const n of nodes) {
+          if (n === null || n === undefined || n === false) continue;
+          if (n instanceof MockNode) this.appendChild(n);
+          else {
+            const t = new MockNode(3);
+            t._text = String(n);
+            this.appendChild(t);
+          }
+        }
+      }
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        child.parentNode = null;
+        return child;
+      }
+      remove() {
+        this.parentNode?.removeChild(this);
+      }
+      setAttribute(k, v) {
+        if (k === "class") this.className = v;
+        else if (k === "value") this._value = String(v);
+        else this.attrs.set(k, String(v));
+      }
+      getAttribute(k) {
+        if (k === "class") return this.className;
+        return this.attrs.has(k) ? this.attrs.get(k) : null;
+      }
+      removeAttribute(k) {
+        this.attrs.delete(k);
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(fn);
+      }
+      removeEventListener(type, fn) {
+        this.listeners.get(type)?.delete(fn);
+      }
+      dispatch(type, ev = {}) {
+        const event = { target: this, preventDefault() {}, stopPropagation() {}, ...ev };
+        for (const fn of this.listeners.get(type) || []) fn(event);
+      }
+      click() {
+        if (!this.disabled) this.dispatch("click");
+      }
+      // Minimal <bomcad-viewer> hooks
+      clear() {}
+      frame() {}
+      only() {}
+      xray() {}
+      highlight() {}
+      select() {}
+      find() {}
+      async loadBytes() {
+        this.solids = [{ index: 0, name: "body", data: { indices: new Uint16Array(9) } }];
+        this.state = { hidden: new Set(), xray: new Set(), lit: new Set() };
+      }
+    }
+
+    function walk(node, pred, out = []) {
+      if (pred(node)) out.push(node);
+      for (const ch of node.children) walk(ch, pred, out);
+      return out;
+    }
+
+    const docListeners = new Map();
+    const docEl = new MockNode(1, "html");
+    const mockDocument = {
+      documentElement: docEl,
+      createElement: (tag) => new MockNode(1, tag),
+      createElementNS: (_ns, tag) => new MockNode(1, tag),
+      createTextNode: (text) => {
+        const n = new MockNode(3);
+        n._text = String(text);
+        return n;
+      },
+      querySelector: () => null,
+      addEventListener: (t, fn) => {
+        if (!docListeners.has(t)) docListeners.set(t, new Set());
+        docListeners.get(t).add(fn);
+      },
+      removeEventListener: (t, fn) => docListeners.get(t)?.delete(fn),
+    };
+
+    const mockWindow = {
+      innerWidth: 1280,
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+
+    return { MockNode, mockDocument, mockWindow, walk };
+  }
+
+  it("renders Engineering -> Project picker -> 5 Destinations, preserves selection across 3D/Print/Fit, handles absent print & invalid selection honestly, and keeps pairing/Mac controls", async () => {
+    const { MockNode, mockDocument, mockWindow, walk } = createMockDom();
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevNode = globalThis.Node;
+    const prevRaf = globalThis.requestAnimationFrame;
+    globalThis.document = mockDocument;
+    globalThis.window = mockWindow;
+    globalThis.Node = MockNode;
+    globalThis.requestAnimationFrame = (fn) => fn();
+
+    let currentParts = [
+      { name: "PM-0001", title: "Pump Mount", kind: "assembly", views: ["3d", "print", "fit"], marks: { print: true, failing: true, assembly: true } },
+      { name: "BRK-01", title: "Side Bracket", kind: "made", views: ["3d"], marks: { print: false, failing: false, assembly: false } },
+      { name: "SCR-M3", title: "M3 Screw", kind: "bought", views: [], marks: { print: false, failing: false, assembly: false } },
+    ];
+    const rpcCalls = [];
+    let unpaired = false;
+    let eventHandler = null;
+
+    const fakeTunnel = {
+      async call(method, params) {
+        rpcCalls.push({ method, params });
+        if (method === "projects.list") {
+          return {
+            host_name: "Derek's MacBook",
+            projects: [
+              { project: "p1", name: "Pump Mount", counts: { parts: 3, fits: 1, changes: 1, guides: 1 }, standing: { checks: 1, fail: 1 } },
+              { project: "p2", name: "Test Jig", counts: { parts: 1 }, standing: { checks: 0, fail: 0 } },
+            ],
+          };
+        }
+        if (method === "parts.list") {
+          return { sections: [{ title: "All", items: currentParts }] };
+        }
+        if (method === "checks.list") {
+          return { checks: [{ id: "fit:pump-cover", kind: "fit", title: "Pump to Cover", state: "fail" }] };
+        }
+        if (method === "fit.choices") {
+          return { fits: [{ id: "pump-cover", name: "Pump to Cover", state: "fail" }], neighbours: [] };
+        }
+        if (method === "fit.measure") {
+          throw new Error("No declared fit for this part");
+        }
+        if (method === "view.details" || method === "part.details") {
+          return { title: params?.view?.name || "Details", sections: [] };
+        }
+        if (method === "versions.list") {
+          return { versions: [] };
+        }
+        if (method === "mac.open") {
+          return { ok: true };
+        }
+        return {};
+      },
+      async getAsset() {
+        return { bytes: new Uint8Array([1, 2, 3, 4]), contentType: "application/octet-stream" };
+      },
+      onEvent(fn) {
+        eventHandler = fn;
+        return () => {
+          eventHandler = null;
+        };
+      },
+      onStatus() {
+        return () => {};
+      },
+      reconnect() {},
+      unpair() {
+        unpaired = true;
+      },
+    };
+
+    const root = new MockNode(1, "div");
+    let unmount;
+    try {
+      unmount = mount(root, fakeTunnel, { hostName: "Derek's MacBook", label: "iPad Pro" });
+      await unmount.ready;
+
+      // 1. Upper-left Engineering area header, NO fake Operations or Books
+      const areaTitle = walk(root, (n) => n.classList?.contains("bc-area-title"))[0];
+      assert.equal(areaTitle?.textContent, "Engineering");
+      const allText = root.textContent;
+      assert.ok(!allText.includes("Operations"), "Must not show Operations without capability");
+      assert.ok(!allText.includes("Books"), "Must not show Books without capability");
+
+      // 2. Project picker sits inside sidebar directly beneath Engineering
+      const sidebar = walk(root, (n) => n.classList?.contains("bc-sidebar"))[0];
+      assert.ok(sidebar.children[0].classList.contains("bc-area-header"), "Area header is first in sidebar");
+      assert.ok(sidebar.children[1].classList.contains("bc-sidebar-project"), "Project picker is directly beneath Engineering");
+      assert.ok(sidebar.children[2].classList.contains("bc-nav-places"), "Destinations sit directly beneath Project picker");
+
+      const sidebarSelect = walk(sidebar, (n) => n.dataset?.role === "project-select-sidebar")[0];
+      assert.deepEqual(
+        sidebarSelect.options.map((o) => o.textContent),
+        ["Pump Mount", "Test Jig"],
+      );
+
+      // 3. Exact 5 destinations in sidebar and mobile bottom bar
+      const sidebarDestLabels = walk(sidebar.children[2], (n) => n.classList?.contains("bc-nav-label")).map(
+        (n) => n.textContent,
+      );
+      assert.deepEqual(sidebarDestLabels, ["Parts", "Materials", "Checks", "Changes", "Guides"]);
+
+      const mobileBar = walk(root, (n) => n.classList?.contains("bc-mobile-bar"))[0];
+      const mobileDestLabels = walk(mobileBar, (n) => n.classList?.contains("bc-mob-label")).map(
+        (n) => n.textContent,
+      );
+      assert.deepEqual(mobileDestLabels, ["Parts", "Materials", "Checks", "Changes", "Guides"]);
+
+      // 4. Select BRK-01 (3D-only, no print) -> verify Selection Mode Bar [3D | Print | Fit] & stable selection
+      const brkCard = walk(root, (n) => n.classList?.contains("bc-part-card") && n.textContent.includes("Side Bracket"))[0];
+      assert.ok(brkCard, "Side Bracket card should exist in Parts");
+      brkCard.click();
+      await new Promise((r) => setTimeout(r, 10));
+
+      const selBar = walk(root, (n) => n.classList?.contains("bc-selection-bar"))[0];
+      assert.equal(selBar.classList.contains("hidden"), false, "Selection mode bar visible in 3D mode");
+      const modeBtns = walk(selBar, (n) => n.getAttribute?.("role") === "tab");
+      assert.deepEqual(
+        modeBtns.map((b) => b.textContent),
+        ["3D", "Print", "Fit"],
+      );
+      assert.equal(modeBtns[0].getAttribute("aria-selected"), "true");
+
+      // Parts destination stays active while inspecting in 3D/Print/Fit
+      const partsNavBtn = walk(sidebar, (n) => n.dataset?.destination === "parts")[0];
+      assert.equal(partsNavBtn.getAttribute("aria-current"), "page");
+
+      // Switch to Print for BRK-01 -> stays on BRK-01, does NOT call print.summary, shows honest absent-print
+      rpcCalls.length = 0;
+      modeBtns[1].click();
+      await new Promise((r) => setTimeout(r, 10));
+
+      assert.equal(
+        rpcCalls.some((c) => c.method === "print.summary"),
+        false,
+        "Must not fire doomed print.summary for non-printable non-assembly part",
+      );
+      const printSection = walk(root, (n) => n.classList?.contains("bc-print"))[0];
+      assert.match(printSection.textContent, /No sliced print for Side Bracket/);
+      assert.match(printSection.textContent, /Printable parts in this project/);
+      const selSelect = walk(selBar, (n) => n.classList?.contains("bc-selection-select"))[0];
+      assert.equal(selSelect.value, "BRK-01", "Selection must remain BRK-01 on absent print");
+
+      // Switch to Fit then back to 3D -> BRK-01 selection remains completely stable
+      const modeBtnsAfterPrint = walk(selBar, (n) => n.getAttribute?.("role") === "tab");
+      modeBtnsAfterPrint[2].click();
+      await new Promise((r) => setTimeout(r, 10));
+      const fitSection = walk(root, (n) => n.classList?.contains("bc-fit"))[0];
+      assert.match(fitSection.textContent, /No clearance fit for Side Bracket/);
+      assert.equal(selSelect.value, "BRK-01", "Selection must remain BRK-01 in Fit");
+
+      const modeBtnsAfterFit = walk(selBar, (n) => n.getAttribute?.("role") === "tab");
+      modeBtnsAfterFit[0].click();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(selSelect.value, "BRK-01", "Selection must remain BRK-01 returning to 3D");
+
+      // 5. Open on Mac works with current selection
+      const openMacBtn = walk(root, (n) => n.textContent === "Open on Mac")[0];
+      openMacBtn.click();
+      await new Promise((r) => setTimeout(r, 5));
+      assert.ok(
+        rpcCalls.some((c) => c.method === "mac.open" && c.params?.project === "p1" && c.params?.view?.name === "BRK-01"),
+        "Open on Mac should send active view to Mac",
+      );
+
+      // 6. Removing BRK-01 on Mac triggers honest invalid-selection state
+      currentParts = currentParts.filter((p) => p.name !== "BRK-01");
+      eventHandler?.({ event: "project.changed", project: "p1" });
+      await new Promise((r) => setTimeout(r, 20));
+      const stage3dEl = walk(root, (n) => n.classList?.contains("bc-stage3d"))[0];
+      assert.match(stage3dEl.textContent, /Selection not found/);
+
+      // 7. Follow Mac reacts to mac.view
+      const followBtn = walk(root, (n) => n.classList?.contains("bc-pill-toggle"))[0];
+      followBtn.click();
+      assert.equal(followBtn.getAttribute("aria-pressed"), "true");
+      eventHandler?.({ event: "mac.view", project: "p1", view: { view: "check" }, title: "Checks" });
+      await new Promise((r) => setTimeout(r, 10));
+      const checksNavBtn = walk(sidebar, (n) => n.dataset?.destination === "check")[0];
+      assert.equal(checksNavBtn.getAttribute("aria-current"), "page");
+
+      // 8. Theme toggle flips cleanly between light and dark
+      const shellEl = walk(root, (n) => n.classList?.contains("bc-shell"))[0];
+      const themeBtn = walk(root, (n) => n.getAttribute?.("aria-label")?.includes("Light") || n.getAttribute?.("aria-label")?.includes("Dark"))[0];
+      const beforeTheme = shellEl.dataset.theme;
+      themeBtn.click();
+      assert.notEqual(shellEl.dataset.theme, beforeTheme);
+
+      // 9. Pairing / Forget this Mac confirmation triggers tunnel.unpair()
+      const connBtn = walk(root, (n) => n.classList?.contains("bc-conn-pill"))[0];
+      connBtn.click();
+      const forgetBtn = walk(root, (n) => n.textContent === "Forget this Mac")[0];
+      assert.ok(forgetBtn, "Device popover exposes Forget this Mac");
+      forgetBtn.click();
+      const confirmForget = walk(root, (n) => n.classList?.contains("bc-btn--danger") && n.textContent === "Forget this Mac")[0];
+      assert.ok(confirmForget, "Confirm Forget button appears");
+      confirmForget.click();
+      assert.equal(unpaired, true, "Confirming Forget calls tunnel.unpair()");
+    } finally {
+      unmount?.();
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+      globalThis.Node = prevNode;
+      globalThis.requestAnimationFrame = prevRaf;
+    }
+  });
+
+  it("hides project chevrons for <=1 project and gates Revision Requests… with partId handoff", async () => {
+    const { MockNode, mockDocument, mockWindow, walk } = createMockDom();
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevNode = globalThis.Node;
+    const prevRaf = globalThis.requestAnimationFrame;
+    const prevHtml = globalThis.PAIRED_WORKSPACE_HTML;
+    const prevChannel = globalThis.MessageChannel;
+
+    const iframes = [];
+    const origCreateElement = mockDocument.createElement;
+    mockDocument.createElement = (tag) => {
+      const node = origCreateElement(tag);
+      if (String(tag).toLowerCase() === "iframe") {
+        node.contentWindow = {
+          postMessage(payload, _origin, [port]) {
+            node.payload = payload;
+            node.port = port;
+          },
+        };
+        node._isFrame = true;
+      }
+      return node;
+    };
+    const origAppendChild = MockNode.prototype.appendChild;
+    MockNode.prototype.appendChild = function (child) {
+      origAppendChild.call(this, child);
+      if (child?._isFrame) {
+        iframes.push(child);
+        child.dispatch("load");
+      }
+      return child;
+    };
+
+    globalThis.document = mockDocument;
+    globalThis.window = mockWindow;
+    globalThis.Node = MockNode;
+    globalThis.requestAnimationFrame = (fn) => fn();
+    globalThis.PAIRED_WORKSPACE_HTML = "<!doctype html>";
+    globalThis.MessageChannel = class {
+      constructor() {
+        this.port2 = {
+          replies: [],
+          postMessage: (data) => this.port1.onmessage?.({ data }),
+        };
+        this.port1 = {
+          close: () => { this.port2.closed = true; },
+          postMessage: (data) => this.port2.replies.push(data),
+        };
+      }
+    };
+
+    let currentAccess = { operations: "buyer", companies: [], plants: [], revisions: false };
+    let eventHandler = null;
+    const parts = [
+      { name: "PM-0001", title: "Pump Mount", kind: "assembly", views: ["3d", "print", "fit"], marks: { print: true, assembly: true } },
+      { name: "PM-0003", title: "Pump Bracket", kind: "made", views: ["3d", "print", "fit"], marks: { print: true } },
+      { name: "SCR-M3", title: "M3 Screw", kind: "bought", views: [], marks: { print: false } },
+    ];
+
+    const fakeTunnel = {
+      async call(method, params) {
+        if (method === "projects.list") {
+          return {
+            host_name: "Studio Mac",
+            projects: [
+              { project: "p1", name: "Pump Mount", counts: { parts: 3, fits: 1 }, standing: { checks: 1, fail: 0 } },
+            ],
+          };
+        }
+        if (method === "app.access") return currentAccess;
+        if (method === "parts.list") return { sections: [{ title: "All", items: parts }] };
+        if (method === "checks.list") return { checks: [{ id: "fit:pump-cover", kind: "fit", title: "Pump to Cover", state: "pass" }] };
+        if (method === "fit.choices") return { fits: [{ id: "pump-cover", name: "Pump to Cover", state: "pass" }], neighbours: [] };
+        if (method === "fit.measure") return { state: "fits", least: { mm: 0.2 }, interference_mm3: 0 };
+        if (method === "print.summary") return { plate: 1, layers: 42, seconds: 600, grams: 14, slice: { state: "current" } };
+        if (method === "view.details" || method === "part.details") return { title: params?.view?.name || "Details", sections: [] };
+        if (method === "versions.list") return { versions: [] };
+        return {};
+      },
+      async getAsset() {
+        return { bytes: new Uint8Array([1, 2, 3, 4]), contentType: "application/octet-stream" };
+      },
+      onEvent(fn) {
+        eventHandler = fn;
+        return () => { eventHandler = null; };
+      },
+      onStatus() { return () => {}; },
+    };
+
+    const root = new MockNode(1, "div");
+    let unmount;
+    try {
+      unmount = mount(root, fakeTunnel, { hostName: "Studio Mac" });
+      await unmount.ready;
+      await new Promise((r) => setTimeout(r, 10));
+
+      // 1. Single project: chevrons hidden, selects disabled, wraps marked .is-static
+      const sidebarWrap = walk(root, (n) => n.classList?.contains("bc-project-select-wrap"))[0];
+      const mobilePicker = walk(root, (n) => n.classList?.contains("bc-mobile-project-picker"))[0];
+      const sidebarCaret = walk(sidebarWrap, (n) => n.classList?.contains("bc-select-caret"))[0];
+      const mobileCaret = walk(mobilePicker, (n) => n.classList?.contains("bc-select-caret"))[0];
+      const sidebarSelect = walk(sidebarWrap, (n) => n.dataset?.role === "project-select-sidebar")[0];
+      const mobileSelect = walk(mobilePicker, (n) => n.dataset?.role === "project-select-mobile")[0];
+
+      assert.equal(sidebarWrap.classList.contains("is-static"), true);
+      assert.equal(mobilePicker.classList.contains("is-static"), true);
+      assert.equal(sidebarCaret.classList.contains("hidden"), true);
+      assert.equal(mobileCaret.classList.contains("hidden"), true);
+      assert.equal(sidebarSelect.disabled, true);
+      assert.equal(mobileSelect.disabled, true);
+
+      // Adding a second open project re-enables switching and shows both chevrons
+      eventHandler?.({
+        event: "projects.changed",
+        projects: [
+          { project: "p1", name: "Pump Mount", counts: { parts: 3 }, standing: { checks: 1, fail: 0 } },
+          { project: "p2", name: "Test Jig", counts: { parts: 1 }, standing: { checks: 0, fail: 0 } },
+        ],
+      });
+      assert.equal(sidebarWrap.classList.contains("is-static"), false);
+      assert.equal(mobilePicker.classList.contains("is-static"), false);
+      assert.equal(sidebarCaret.classList.contains("hidden"), false);
+      assert.equal(mobileCaret.classList.contains("hidden"), false);
+      assert.equal(sidebarSelect.disabled, false);
+      assert.equal(mobileSelect.disabled, false);
+
+      // Returning to 1 project suppresses both chevrons again
+      eventHandler?.({
+        event: "projects.changed",
+        projects: [{ project: "p1", name: "Pump Mount", counts: { parts: 3 }, standing: { checks: 1, fail: 0 } }],
+      });
+      assert.equal(sidebarCaret.classList.contains("hidden"), true);
+      assert.equal(mobileCaret.classList.contains("hidden"), true);
+      assert.equal(sidebarSelect.disabled, true);
+
+      // 2. Non-engineer grant hides "Revision Requests…" on selected part
+      const bracketCard = walk(root, (n) => n.classList?.contains("bc-part-card") && n.textContent.includes("Pump Bracket"))[0];
+      bracketCard.click();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(walk(root, (n) => n.dataset?.action === "open-revisions").length, 0);
+
+      // 3. Engineer full-scope grant surfaces "Revision Requests…" across 3D, Print, and Fit
+      currentAccess = { operations: "engineer", companies: [], plants: [], revisions: true };
+      eventHandler?.({ event: "app.changed", project: "p1" });
+      await new Promise((r) => setTimeout(r, 10));
+
+      const revBtn3d = walk(root, (n) => n.dataset?.action === "open-revisions")[0];
+      assert.ok(revBtn3d, "Revision Requests button appears in 3D when authorized");
+      assert.equal(revBtn3d.textContent, "Revision Requests…");
+      assert.equal(revBtn3d.dataset.part, "PM-0003");
+
+      // Switch to Print -> button stays visible for PM-0003
+      const selBar = walk(root, (n) => n.classList?.contains("bc-selection-bar"))[0];
+      walk(selBar, (n) => n.getAttribute?.("role") === "tab")[1].click();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(walk(root, (n) => n.dataset?.action === "open-revisions")[0]?.dataset?.part, "PM-0003");
+
+      // Switch to Fit -> button stays visible for PM-0003
+      walk(selBar, (n) => n.getAttribute?.("role") === "tab")[2].click();
+      await new Promise((r) => setTimeout(r, 10));
+      const revBtnFit = walk(root, (n) => n.dataset?.action === "open-revisions")[0];
+      assert.equal(revBtnFit?.dataset?.part, "PM-0003");
+
+      // Clicking opens isolated revisions iframe with partId = "PM-0003"
+      revBtnFit.click();
+      assert.equal(iframes.length, 1);
+      assert.equal(iframes[0].payload.area, "revisions");
+      assert.equal(iframes[0].payload.projectName, "Pump Mount");
+      assert.equal(iframes[0].payload.partId, "PM-0003");
+      await iframes[0].port.postMessage({ back: true });
+      assert.equal(iframes[0].port.closed, true);
+
+      // Revoking grant hides the button immediately
+      currentAccess = {};
+      eventHandler?.({ event: "app.changed", project: "p1" });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(walk(root, (n) => n.dataset?.action === "open-revisions").length, 0);
+    } finally {
+      unmount?.();
+      MockNode.prototype.appendChild = origAppendChild;
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+      globalThis.Node = prevNode;
+      globalThis.requestAnimationFrame = prevRaf;
+      if (prevHtml === undefined) delete globalThis.PAIRED_WORKSPACE_HTML;
+      else globalThis.PAIRED_WORKSPACE_HTML = prevHtml;
+      if (prevChannel === undefined) delete globalThis.MessageChannel;
+      else globalThis.MessageChannel = prevChannel;
+    }
+  });
+});
+
+describe("Production bundle artifacts (dist/) & CSS coherence", () => {
   it("contains valid boot.json, remote.js exporting mount, remote.css, and edges-worker.js", () => {
     const bootPath = path.join(distDir, "boot.json");
     assert.ok(fs.existsSync(bootPath), "dist/boot.json exists");
@@ -394,5 +1160,27 @@ describe("Production bundle artifacts (dist/)", () => {
 
     const jsText = fs.readFileSync(path.join(distDir, "remote.js"), "utf8");
     assert.match(jsText, /export\s*\{[^}]*\bmount\b[^}]*\}/, "dist/remote.js exports mount()");
+    assert.ok(jsText.includes('title="Frame everything (F)">Frame</button>'), "dist/remote.js embeds viewer Frame button");
+    assert.ok(!jsText.includes('title="Frame everything (F)">Fit</button>'), "dist/remote.js no longer embeds stale viewer Fit button");
+    assert.ok(jsText.includes(".rev-shell") && jsText.includes(".rev-ev-card"), "dist/remote.js bundles revisions.css");
+    assert.ok(
+      jsText.includes("/api/engineering/revisions") && jsText.includes("Confirm human approval"),
+      "dist/remote.js bundles revisions.js",
+    );
+  });
+
+  it("defines balanced CSS with light/dark color-scheme, touch targets, tablet & phone rules, and reduced motion", () => {
+    const css = fs.readFileSync(path.join(srcDir, "styles.css"), "utf8");
+    const opens = (css.match(/\{/g) || []).length;
+    const closes = (css.match(/\}/g) || []).length;
+    assert.equal(opens, closes, "styles.css braces must be balanced");
+    assert.match(css, /color-scheme:\s*light/);
+    assert.match(css, /color-scheme:\s*dark/);
+    assert.match(css, /prefers-reduced-motion:\s*reduce/);
+    assert.match(css, /pointer:\s*coarse/);
+    assert.match(css, /\.bc-selection-bar/);
+    assert.match(css, /\.bc-area-header/);
+    assert.match(css, /\.bc-project-select-wrap\.is-static/);
+    assert.match(css, /\.bc-mobile-project-picker\.is-static/);
   });
 });

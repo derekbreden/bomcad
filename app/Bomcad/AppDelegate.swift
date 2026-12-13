@@ -30,7 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         remote.onOpenView = { [weak model] project, view in
             guard let model else { return }
             NSApp.activate()
-            if let session = model.sessions.values.first(where: {
+            if let session = model.sessions.values.filter({ !$0.isBooks }).first(where: {
                 $0.info?.project == project
                     || $0.info?.id == project
                     || FolderPath.standard($0.root.path(percentEncoded: false)) == FolderPath.standard(project)
@@ -87,7 +87,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func openFolder(_ sender: Any?) { model?.chooseFolder() }
 
-    @objc func openBooks(_ sender: Any?) { model?.openBooksWorkspace() }
+    @objc func openOperations(_ sender: Any?) { model?.chooseFolder(then: ViewSpec(view: "erp")) }
+
+    @objc func openBooks(_ sender: Any?) {
+        let controller = NSApp.keyWindow?.windowController as? ProjectWindowController
+        if let controller, !controller.session.isBooks {
+            controller.chooseArea(.books)
+        } else {
+            model?.openBooksWorkspace()
+        }
+    }
 
     @objc func openSample(_ sender: Any?) { model?.openSample() }
 
