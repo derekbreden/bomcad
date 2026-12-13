@@ -61,8 +61,8 @@ private struct CatalogSidebar: View {
                 .padding(.bottom, 12)
 
             VStack(spacing: 1) {
-                let primary = model.places.filter { $0 == .parts || $0 == .build } + [.erp]
-                let active = Place.holding(tab.current, among: model.places + [.erp])
+                let primary = model.places.filter { $0 == .parts || $0 == .build } + [.books, .erp]
+                let active = Place.holding(tab.current, among: model.places + [.books, .erp])
                 ForEach(primary) { place in
                     DestinationRow(place: place, count: model.count(for: place), selected: place == active) { intent in
                         let current = tab.current
@@ -80,7 +80,7 @@ private struct CatalogSidebar: View {
             .padding(.bottom, 10)
             Divider().padding(.horizontal, 16)
             let browsingCatalog = tab.current.view == "parts" && tab.current.name == nil
-            if !browsingCatalog, !model.places.isEmpty, model.place != .cost, model.place != .build, model.place != .erp {
+            if !browsingCatalog, !model.places.isEmpty, model.place != .cost, model.place != .build, model.place != .books, model.place != .erp {
                 HStack(spacing: 10) {
                     SearchField(text: $model.query, prompt: "Search \(model.place.title.lowercased())")
                     if model.place == .parts {
@@ -101,14 +101,14 @@ private struct CatalogSidebar: View {
                     case .checks: ChecksPlace(model: model)
                     case .changes: ChangesPlace(model: model)
                     case .guides: GuidesPlace(model: model)
-                    case .cost, .build, .erp: SummaryPlace(model: model, place: model.place)
+                    case .cost, .build, .books, .erp: SummaryPlace(model: model, place: model.place)
                     }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider().padding(.horizontal, 16)
             VStack(spacing: 11) {
-                let tools = model.places.filter { $0 != .parts && $0 != .build && $0 != .cost && $0 != .erp }
+                let tools = model.places.filter { $0 != .parts && $0 != .build && $0 != .cost && $0 != .books && $0 != .erp }
                 if !tools.isEmpty {
                     let active = Place.holding(tab.current, among: tools)
                     Menu {

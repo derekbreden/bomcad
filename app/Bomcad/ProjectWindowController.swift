@@ -202,6 +202,13 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         resolving?.cancel()
         guard let tab else { return }
         let view = tab.current
+        if view.view == "books" {
+            self.resolved = nil
+            readableTitle = "Books"
+            self.modes = []
+            updateChrome()
+            return
+        }
         if view.view == "erp" {
             self.resolved = nil
             readableTitle = "Enterprise ERP"
@@ -504,7 +511,7 @@ extension ProjectWindowController: NSMenuItemValidation {
         case #selector(goToPlace(_:)):
             guard let place = item.representedObject as? String, let tab else { return false }
             item.state = Place.view(of: place) == tab.current.view ? .on : .off
-            return place == "erp" || tab.project.places.contains(place)
+            return place == "books" || place == "erp" || tab.project.places.contains(place)
         case #selector(copy(_:)), #selector(copyPick(_:)): return tab?.pick != nil
         case #selector(compareWithPrevious(_:)): return tab.map { PreviousVersions.of($0).held() } ?? false
         case #selector(copyLink(_:)), #selector(copyPicture(_:)), #selector(savePicture(_:)), #selector(openQuickly(_:)):
@@ -605,7 +612,7 @@ extension ProjectWindowController: NSToolbarDelegate {
 enum Place {
     /// Places in the order the Go menu shows them, as `project.open` names them. A `cost` view
     /// opens Materials, so it is not a place of its own.
-    static let all = ["parts", "checks", "changes", "guides", "build", "erp"]
+    static let all = ["parts", "checks", "changes", "guides", "build", "books", "erp"]
 
     /// The link view that shows a place.
     static func view(of place: String) -> String {
@@ -627,6 +634,7 @@ enum Place {
         case "change", "changes": "Changes"
         case "guide", "guides": "Guides"
         case "cost", "build": "Materials"
+        case "books": "Books"
         case "erp": "Enterprise ERP"
         default: viewOrPlace.capitalized
         }
@@ -639,6 +647,7 @@ enum Place {
         case "changes": "clock.arrow.circlepath"
         case "guides": "book"
         case "build": "list.bullet.rectangle"
+        case "books": "books.vertical"
         case "erp": "building.2"
         default: "circle"
         }

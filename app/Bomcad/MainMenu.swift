@@ -60,6 +60,7 @@ enum MainMenu {
         let menu = NSMenu(title: "File")
         menu.addItem(item("New Tab", #selector(NSResponder.newWindowForTab(_:)), "t"))
         menu.addItem(item("Open Folder…", #selector(AppDelegate.openFolder(_:)), "o"))
+        menu.addItem(item("Open Books", #selector(AppDelegate.openBooks(_:)), "b", [.command, .shift], symbol: "books.vertical"))
         let recent = item("Open Recent", nil)
         let recentMenu = NSMenu(title: "Open Recent")
         recentMenu.delegate = RecentMenu.shared

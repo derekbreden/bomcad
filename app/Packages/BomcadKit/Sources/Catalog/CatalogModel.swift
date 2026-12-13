@@ -59,7 +59,7 @@ final class CatalogModel {
         case .checks: checks.value?.count ?? tab.project.standing?.checks
         case .changes: changes.value?.count ?? tab.project.counts?.changes
         case .guides: guides.value?.count ?? tab.project.counts?.guides
-        case .cost, .build, .erp: nil
+        case .cost, .build, .books, .erp: nil
         }
     }
 
@@ -103,7 +103,7 @@ final class CatalogModel {
             } catch {
                 if guides.value == nil { guides = .failed(EngineError(error)) }
             }
-        case .cost, .build, .erp:
+        case .cost, .build, .books, .erp:
             break
         }
     }
@@ -115,7 +115,7 @@ final class CatalogModel {
         case .checks: checks = .loading
         case .changes: changes = .loading
         case .guides: guides = .loading
-        case .cost, .build, .erp: break
+        case .cost, .build, .books, .erp: break
         }
         await reload(place)
     }

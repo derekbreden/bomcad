@@ -64,6 +64,9 @@ struct WelcomeView: View {
                 WelcomeAction(title: "Open a Folder…", detail: "Browse models, parts and prints.", symbol: "folder") {
                     app.chooseFolder()
                 }
+                WelcomeAction(title: "Open Books", detail: "Private small-business accounting & stock.", symbol: "books.vertical") {
+                    app.openBooksWorkspace()
+                }
                 if !recent.isEmpty {
                     WelcomeAction(title: "Open the Sample", detail: "Explore the pump mount assembly.", symbol: "cube") {
                         app.openSample()

@@ -87,6 +87,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func openFolder(_ sender: Any?) { model?.chooseFolder() }
 
+    @objc func openBooks(_ sender: Any?) { model?.openBooksWorkspace() }
+
     @objc func openSample(_ sender: Any?) { model?.openSample() }
 
     @objc func saveSampleCopy(_ sender: Any?) { model?.saveSampleCopy() }

@@ -19,6 +19,7 @@ use std::{
 };
 
 mod agents;
+mod books;
 mod erp;
 mod remote;
 
@@ -51,6 +52,7 @@ pub struct BCEngine {
     stage: Arc<Stage>,
     gate: Arc<Gate>,
     agents: agents::Agents,
+    books: books::Books,
     remote: remote::Remote,
     erp: erp::Erp,
 }
@@ -107,9 +109,10 @@ pub unsafe extern "C" fn bc_engine_new(options_json: *const c_char) -> *mut BCEn
                 let gate = Arc::new(Gate { open: RwLock::new(true), service: service.clone() });
                 let open_projects = Arc::new(bomcad_remote::OpenProjects::new());
                 let agents = agents::Agents::new(open_projects.clone());
+                let books = books::Books::new();
                 let remote = remote::Remote::new(&service, stage.clone(), gate.clone(), open_projects);
                 let erp = erp::Erp::new(cache_dir);
-                Box::into_raw(Box::new(BCEngine { stage, service, gate, agents, remote, erp }))
+                Box::into_raw(Box::new(BCEngine { stage, service, gate, agents, books, remote, erp }))
             }
             Err(_) => std::ptr::null_mut(),
         }
@@ -140,6 +143,9 @@ pub unsafe extern "C" fn bc_call(engine: *mut BCEngine, request_json: *const c_c
             return reply_text(reply);
         }
         if let Some(reply) = engine.remote.answer(request) {
+            return reply_text(reply);
+        }
+        if let Some(reply) = engine.books.answer(request) {
             return reply_text(reply);
         }
         if let Some(reply) = engine.erp.answer(request) {

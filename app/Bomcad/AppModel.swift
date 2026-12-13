@@ -104,10 +104,21 @@ final class AppModel {
     }
 
     /// Keeps a bookmark to a folder the person chose, so it opens again without asking.
+    /// Requests read-write security-scoped access (matching the app's user-selected read-write
+    /// entitlement) and falls back to read-only if the volume forbids writes.
+    private func makeBookmark(for url: URL) throws -> Data {
+        if let rw = try? url.bookmarkData(
+            options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
+        {
+            return rw
+        }
+        return try url.bookmarkData(
+            options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess], includingResourceValuesForKeys: nil, relativeTo: nil)
+    }
+
     private func remember(folder url: URL) {
         do {
-            let bookmark = try url.bookmarkData(
-                options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess], includingResourceValuesForKeys: nil, relativeTo: nil)
+            let bookmark = try makeBookmark(for: url)
             bookmarks.record(path: url.path(percentEncoded: false), bookmark: bookmark, name: url.lastPathComponent)
             saveBookmarks()
         } catch {
@@ -187,6 +198,21 @@ final class AppModel {
         }
     }
 
+    /// Opens a blank private Books workspace straight to the Books view (zero terminal required).
+    func openBooksWorkspace() {
+        let dir = URL.applicationSupportDirectory
+            .appending(path: "Bomcad", directoryHint: .isDirectory)
+            .appending(path: "BooksWorkspace", directoryHint: .isDirectory)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path(percentEncoded: false))
+        } catch {
+            presentFailure("Couldn't prepare the Books workspace", error)
+            return
+        }
+        open(root: dir, lease: nil, view: ViewSpec(view: "books"))
+    }
+
     /// Opens the sample project the engine carries.
     func openSample() {
         pendingOpens += 1
@@ -242,9 +268,7 @@ final class AppModel {
         if stale {
             let accessing = url.startAccessingSecurityScopedResource()
             defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-            if let fresh = try? url.bookmarkData(
-                options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess], includingResourceValuesForKeys: nil, relativeTo: nil)
-            {
+            if let fresh = try? makeBookmark(for: url) {
                 let path = url.path(percentEncoded: false)
                 if FolderPath.standard(path) == grant.path {
                     bookmarks.refresh(path: grant.path, bookmark: fresh)

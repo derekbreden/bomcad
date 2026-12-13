@@ -1,4 +1,5 @@
 import Agents
+import Books
 import Details
 import Engine
 import Catalog
@@ -141,6 +142,7 @@ struct TabContent: View {
         case "3d": Part3DView(tab: tab)
         case "print": PartPrintView(tab: tab)
         case "fit": PartFitView(tab: tab)
+        case "books": BooksWorkspaceView(tab: tab)
         default: PlaceView(tab: tab)
         }
     }
@@ -154,6 +156,8 @@ struct InspectorPane: View {
         if let tab = slot.tab {
             if ["build", "cost"].contains(tab.current.view) {
                 MaterialsInspector(tab: tab, workspace: slot.materials)
+            } else if tab.current.view == "books" {
+                BooksInspectorPane(tab: tab)
             } else {
                 DetailsView(tab: tab).environment(slot.fit)
             }

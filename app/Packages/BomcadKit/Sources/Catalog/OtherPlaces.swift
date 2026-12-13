@@ -244,6 +244,7 @@ struct SummaryPlace: View {
         let view = ViewSpec(view: place.rawValue)
         let title = switch place {
         case .cost: "What a unit costs"
+        case .books: "Private small-business Books"
         case .erp: "Enterprise ERP workbench"
         default: "What stock covers"
         }
