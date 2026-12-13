@@ -284,3 +284,50 @@ fn receipt_approval_clears_the_selected_charge_exactly_once() {
         stmts
     );
 }
+
+#[test]
+fn sandbox_collection_links_follow_only_the_unpaid_balance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    open_shop(dir);
+    request(
+        dir,
+        "invoices.create",
+        json!({
+            "invoice_id":"S1", "date":"2026-06-02", "customer_id":"C1", "customer_name":"Workshop",
+            "lines":[{"description":"Setup", "quantity":"1", "unit_price":"81.75", "is_service":true}]
+        }),
+    )
+    .unwrap();
+
+    let issue = || request(dir, "payments.link", json!({"invoice_id":"S1"}));
+    let invoice = || {
+        request(dir, "invoices.list", json!({"as_of":"2026-06-30"})).unwrap()["invoices"][0].clone()
+    };
+    let pay = |id: &str, amount: &str| {
+        request(
+            dir,
+            "payments.collect",
+            json!({
+                "invoice_id":"S1", "payment_id":id, "date":"2026-06-03",
+                "amount":amount, "deposit_account":"1100"
+            }),
+        )
+        .unwrap()
+    };
+    let count = || request(dir, "vault.summary", json!({})).unwrap()["event_count"].clone();
+    let original = issue().unwrap();
+    assert_eq!(amount(&original["amount"]), Decimal::new(8175, 2));
+    assert_eq!(invoice()["payment_link_url"], original["checkout_url"]);
+    pay("FIRST", "30");
+    assert!(invoice()["payment_link_url"].is_null());
+    let remainder = issue().unwrap();
+    assert_eq!(amount(&remainder["amount"]), Decimal::new(5175, 2));
+    assert_eq!(invoice()["payment_link_url"], remainder["checkout_url"]);
+    pay("FINAL", "51.75");
+    let before = count();
+    assert_eq!(invoice()["status"], "paid");
+    assert!(invoice()["payment_link_url"].is_null());
+    assert!(issue().unwrap_err().contains("no outstanding balance"));
+    assert_eq!(before, count());
+}

@@ -1057,11 +1057,12 @@ pub fn create_payment_link(
         .into_iter()
         .find(|i| i.invoice_id == req.invoice_id.trim())
         .ok_or_else(|| ErpError::NotFound(format!("invoice '{}' not found", req.invoice_id)))?;
-    let amt = if inv.open_amount > Decimal::ZERO {
-        inv.open_amount
-    } else {
-        inv.grand_total
-    };
+    let amt = inv.open_amount;
+    if amt <= Decimal::ZERO {
+        return Err(ErpError::Validation(format!(
+            "invoice '{}' has no outstanding balance", inv.invoice_id
+        )));
+    }
     let link_id = format!("plink_test_{}", inv.invoice_id);
     let rec = PaymentLinkRecord {
         link_id: link_id.clone(),
@@ -1710,10 +1711,10 @@ pub fn list_customer_invoices(
         aggregate_type: Some("books_payment_link".to_string()),
         ..Default::default()
     })?;
-    let mut links: BTreeMap<String, String> = BTreeMap::new();
+    let mut links = BTreeMap::new();
     for ev in link_events {
         if let Ok(rec) = serde_json::from_value::<PaymentLinkRecord>(ev.payload) {
-            links.insert(rec.invoice_id, rec.checkout_url);
+            links.insert(rec.invoice_id, (rec.amount, rec.checkout_url));
         }
     }
 
@@ -1753,7 +1754,10 @@ pub fn list_customer_invoices(
             total_overdue += open_amt;
         }
         invoices.push(BooksInvoice {
-            payment_link_url: links.get(&m.invoice_id).cloned(),
+            payment_link_url: links
+                .remove(&m.invoice_id)
+                .filter(|(amount, _)| open_amt > Decimal::ZERO && *amount == open_amt)
+                .map(|(_, url)| url),
             invoice_id: m.invoice_id,
             date: m.date,
             due_date: m.due_date,
