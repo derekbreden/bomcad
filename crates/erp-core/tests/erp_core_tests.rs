@@ -1033,3 +1033,41 @@ fn competing_orders_cannot_claim_the_same_bill() {
         assert_eq!(store.export_snapshot().unwrap().len(), 4);
     }
 }
+
+#[test]
+fn a_multi_step_command_is_invisible_until_commit_and_rolls_back_on_drop() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("commands.sqlite");
+    let observer = SqliteWalServerStore::open(&path).unwrap();
+    let start = || {
+        let mut writer = SqliteWalServerStore::open(&path).unwrap();
+        writer.begin_write().unwrap();
+        writer
+    };
+    let event = |kind: &str| {
+        EventEnvelope::new("US01", None, "owner", "test", kind, "WO1", kind, json!({}))
+    };
+    let attempt = start();
+    attempt.append(&[event("issue")]).unwrap();
+    assert_eq!(attempt.latest_seq().unwrap(), 1);
+    assert_eq!(observer.latest_seq().unwrap(), 0);
+    assert!(
+        attempt
+            .append_expected("issue", "WO1", 0, &[event("duplicate")])
+            .is_err()
+    );
+    drop(attempt);
+    assert_eq!(observer.latest_seq().unwrap(), 0);
+
+    let retry = start();
+    retry.append(&[event("issue")]).unwrap();
+    retry
+        .append_expected_all(
+            &[("issue", "WO1", 1), ("receipt", "WO1", 0)],
+            &[event("receipt")],
+        )
+        .unwrap();
+    assert_eq!(observer.latest_seq().unwrap(), 0);
+    retry.commit_write().unwrap();
+    assert_eq!(observer.latest_seq().unwrap(), 2);
+}

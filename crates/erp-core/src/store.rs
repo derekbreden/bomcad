@@ -340,7 +340,7 @@ CREATE TABLE IF NOT EXISTS segment_sync (
 );
 "#;
 
-fn insert_event_row(tx: &rusqlite::Transaction<'_>, ev: &EventEnvelope) -> ErpResult<Option<u64>> {
+fn insert_event_row(tx: &Connection, ev: &EventEnvelope) -> ErpResult<Option<u64>> {
     let payload_json = serde_json::to_string(&ev.payload)?;
     let changed = tx.execute(
         r#"
@@ -1314,7 +1314,7 @@ fn collect_jsonl_files(
     Ok(())
 }
 
-fn upsert_checkpoint(tx: &rusqlite::Transaction<'_>, cp: &Checkpoint) -> ErpResult<()> {
+fn upsert_checkpoint(tx: &Connection, cp: &Checkpoint) -> ErpResult<()> {
     tx.execute(
         r#"
         INSERT OR REPLACE INTO checkpoints(
@@ -1575,6 +1575,21 @@ impl SqliteWalServerStore {
         })
     }
 
+    /// Start a multi-step command on a dedicated connection. Earlier steps are visible
+    /// inside the command only. Dropping the connection before commit rolls back every step.
+    pub fn begin_write(&mut self) -> ErpResult<()> {
+        let conn = self.conn.get_mut().map_err(|e| ErpError::Storage(e.to_string()))?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(())
+    }
+
+    /// Finish a command and release its connection, including on a failed commit.
+    pub fn commit_write(self) -> ErpResult<()> {
+        let conn = self.conn.into_inner().map_err(|e| ErpError::Storage(e.to_string()))?;
+        conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
     /// One-way solo -> server graduation: replays all canonical Git JSONL events and period-close
     /// checkpoints into the server DB.
     pub fn graduate_from_jsonl(&self, source: &JsonlSqliteStore) -> ErpResult<usize> {
@@ -1615,18 +1630,30 @@ impl EventStore for SqliteWalServerStore {
             .conn
             .lock()
             .map_err(|e| ErpError::Storage(e.to_string()))?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        check_sqlite_versions(&tx, expected)?;
-        let mut appended = Vec::with_capacity(events.len());
-        for ev in events {
-            if let Some(seq) = insert_event_row(&tx, ev)? {
-                let mut ret = ev.clone();
-                ret.seq = Some(seq);
-                appended.push(ret);
+        let append = |tx: &Connection| -> ErpResult<Vec<EventEnvelope>> {
+            check_sqlite_versions(tx, expected)?;
+            let mut appended = Vec::with_capacity(events.len());
+            for ev in events {
+                if let Some(seq) = insert_event_row(tx, ev)? {
+                    let mut ret = ev.clone();
+                    ret.seq = Some(seq);
+                    appended.push(ret);
+                }
             }
+            Ok(appended)
+        };
+        if conn.is_autocommit() {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let appended = append(&tx)?;
+            tx.commit()?;
+            Ok(appended)
+        } else {
+            // Preserve batch rollback even when a caller handles a failed step and continues.
+            let step = conn.savepoint()?;
+            let appended = append(&step)?;
+            step.commit()?;
+            Ok(appended)
         }
-        tx.commit()?;
-        Ok(appended)
     }
 
     fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
@@ -1665,14 +1692,11 @@ impl EventStore for SqliteWalServerStore {
     }
 
     fn save_checkpoint(&self, cp: &Checkpoint) -> ErpResult<()> {
-        let mut conn = self
+        let conn = self
             .conn
             .lock()
             .map_err(|e| ErpError::Storage(e.to_string()))?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        upsert_checkpoint(&tx, cp)?;
-        tx.commit()?;
-        Ok(())
+        upsert_checkpoint(&conn, cp)
     }
 
     fn latest_checkpoint(&self, company: &CompanyCode) -> ErpResult<Option<Checkpoint>> {
