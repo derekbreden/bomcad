@@ -804,6 +804,38 @@ fn full_sd_quote_to_order_serialized_shipment_cogs_and_tax_invoice_flow() {
         .unwrap();
     let types: Vec<&str> = so_events.iter().map(|e| e.event_type.as_str()).collect();
     assert_eq!(types, vec!["so.created", "so.allocated", "so.shipped", "so.invoiced"]);
+    drop(store);
+    let company = CompanyCode::from("MX01");
+    let cutoff = d(2026, 4, 30);
+    for (day, amount, expected) in [
+        (8, "0", "195993.60"),
+        (11, "100000", "95993.60"),
+        (12, "95993.60", "0"),
+    ] {
+        if dec(amount) > Decimal::ZERO {
+            let store = JsonlSqliteStore::open(tmp.path()).unwrap();
+            finance.post_ar_receipt(&store, &admin, &bomcad_finance::ArReceiptRequest {
+                receipt_id: format!("COLLECT-{day}"),
+                company: company.clone(),
+                invoice_id: replayed_so.invoice_ids[0].clone(),
+                receipt_date: d(2026, 4, day),
+                amount: dec(amount),
+                currency: Currency::MXN,
+                fx_rate_to_functional: Decimal::ONE,
+                cash_account: None,
+                reference: replayed_so.id.clone(),
+            }).unwrap();
+        }
+
+        let reopened = JsonlSqliteStore::open(tmp.path()).unwrap();
+        let open = finance.open_ar_items(&reopened, &company, cutoff).unwrap();
+        let tb = finance.trial_balance(&reopened, &company, cutoff).unwrap();
+        let pnl = finance.income_statement(&reopened, &company, d(2026, 4, 1), cutoff).unwrap();
+        assert!(tb.is_balanced);
+        assert_eq!(tb.account_debit_minus_credit(accounts::ACCOUNTS_RECEIVABLE), dec(expected));
+        assert_eq!(open.iter().map(|i| i.open_amount).sum::<Decimal>(), dec(expected));
+        assert_eq!(pnl.gross_margin, dec("58960.00"));
+    }
 }
 
 #[test]

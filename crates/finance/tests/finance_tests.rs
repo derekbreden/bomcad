@@ -9814,3 +9814,69 @@ fn rt1_p10_p1_02_partial_mr21_writedown_scales_ic_markup_and_reverses_cleanly() 
         assert_eq!(cogs_feb, dec("100.00"));
     }
 }
+
+#[test]
+fn two_desks_settle_a_bill_only_once() {
+    use bomcad_erp_core::SqliteWalServerStore;
+    use std::sync::Barrier;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("company.sqlite");
+    let store = SqliteWalServerStore::open(&path).unwrap();
+    let engine = FinanceEngine::default();
+    let actor = Actor::system_admin("accounting");
+    let date = d(2026, 6, 30);
+    let company = CompanyCode::from("US01");
+    let invoice = make_invoice(
+        "A", "US01", InvoiceKind::Standard, date, date, Currency::USD, Decimal::ONE,
+        party("Vendor", "V", "US"), party("Buyer", "B", "US"),
+        dec("300"), Decimal::ZERO, Decimal::ZERO, None, None,
+    );
+    engine.post_ap_invoice(&store, &actor, &invoice, Currency::USD, None).unwrap();
+    engine.post_ar_invoice(&store, &actor, &invoice, Currency::USD, None).unwrap();
+
+    let barrier = Barrier::new(2);
+    let left = SqliteWalServerStore::open(&path).unwrap();
+    let right = SqliteWalServerStore::open(&path).unwrap();
+    let post = |desk: &str, connection: &SqliteWalServerStore| {
+        barrier.wait();
+        let payable = engine.post_ap_payment(connection, &actor, &ApPaymentRequest {
+            payment_id: desk.into(),
+            company: company.clone(),
+            invoice_id: "A".into(),
+            payment_date: date,
+            amount: dec("300"),
+            currency: Currency::USD,
+            fx_rate_to_functional: Decimal::ONE,
+            cash_account: None,
+            reference: "vendor".into(),
+        });
+        barrier.wait();
+        let receivable = engine.post_ar_receipt(connection, &actor, &ArReceiptRequest {
+            receipt_id: desk.into(),
+            company: company.clone(),
+            invoice_id: "A".into(),
+            receipt_date: date,
+            amount: dec("300"),
+            currency: Currency::USD,
+            fx_rate_to_functional: Decimal::ONE,
+            cash_account: None,
+            reference: "customer".into(),
+        });
+        (payable, receivable)
+    };
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| post("desk-1", &left));
+        let b = s.spawn(|| post("desk-2", &right));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_ne!(a.0.is_ok(), b.0.is_ok(), "{a:?} {b:?}");
+    assert_ne!(a.1.is_ok(), b.1.is_ok(), "{a:?} {b:?}");
+    let trial = engine.trial_balance(&store, &company, date).unwrap();
+    assert!(trial.is_balanced);
+    for account in [accounts::ACCOUNTS_RECEIVABLE, accounts::ACCOUNTS_PAYABLE] {
+        assert_eq!(trial.account_debit_minus_credit(account), Decimal::ZERO);
+    }
+    assert!(engine.open_ap_items(&store, &company, date).unwrap().is_empty());
+    assert!(engine.open_ar_items(&store, &company, date).unwrap().is_empty());
+}

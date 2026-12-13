@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use bomcad_erp_core::{
     accounts, AccountCode, Actor, Authorizer, CompanyCode, Currency, ErpError, ErpResult,
     EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod, InvoiceKind, JournalEntry,
-    JournalLine, PartId, Permission, TaxInvoice,
+    JournalLine, PartId, Permission, TaxInvoice, VendorId,
 };
 
 use crate::gl::{date_to_utc, FinanceEngine, PostedJournal};
@@ -115,11 +115,35 @@ pub struct SubledgerSettlementPosting {
     pub remaining_open_functional_amount: Decimal,
 }
 
+/// The number printed by the supplier stays distinct from the key used for settlement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchedPurchase {
+    pub vendor_id: VendorId,
+    pub invoice_number: String,
+    pub po_id: String,
+    pub due_date: Option<NaiveDate>,
+}
+
+impl MatchedPurchase {
+    /// Lengths keep separators inside company and vendor codes unambiguous.
+    pub fn bill_id(&self, company: &CompanyCode) -> String {
+        let vendor = self.vendor_id.as_str().trim();
+        format!(
+            "matched/{}/{company}/{}/{vendor}/{}",
+            company.as_str().len(),
+            vendor.len(),
+            self.invoice_number.trim()
+        )
+    }
+}
+
 /// An unpaid (or partially paid) AP or AR subledger open item as of a reporting date.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenItem {
     pub subledger: SubledgerKind,
     pub invoice_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purchase: Option<MatchedPurchase>,
     pub journal_entry_id: String,
     pub company: CompanyCode,
     pub counterparty_name: String,
@@ -170,6 +194,8 @@ pub struct AgingReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SubledgerInvoicePayload {
     pub invoice_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purchase: Option<MatchedPurchase>,
     pub journal_entry_id: String,
     pub kind: InvoiceKind,
     pub posting_date: NaiveDate,
@@ -409,6 +435,57 @@ fn make_line(
     }
 }
 
+/// Capture both identities before reading the open balance. Another writer may collect
+/// the same invoice with a different payment ID, or apply the same ID to a different bill.
+struct SettlementVersions {
+    invoice: u64,
+    journal: u64,
+}
+
+impl SettlementVersions {
+    fn read(
+        store: &dyn EventStore,
+        subledger: &str,
+        invoice_id: &str,
+        journal_id: &str,
+    ) -> ErpResult<Self> {
+        let version = |kind: &str, id: &str| -> ErpResult<u64> {
+            let events = store.query(&EventFilter {
+                aggregate_type: Some(kind.into()),
+                aggregate_id: Some(id.into()),
+                ..Default::default()
+            })?;
+            Ok(events.len() as u64)
+        };
+        Ok(Self {
+            invoice: version(subledger, invoice_id)?,
+            journal: version("journal", journal_id)?,
+        })
+    }
+
+    fn commit(
+        self,
+        engine: &FinanceEngine,
+        store: &dyn EventStore,
+        actor: &Actor,
+        entry: JournalEntry,
+        settlement: EventEnvelope,
+    ) -> ErpResult<PostedJournal> {
+        let kind = settlement.aggregate_type.clone();
+        let invoice_id = settlement.aggregate_id.clone();
+        let (journal, events) =
+            engine.prepare_journal_checked(store, actor, entry, vec![settlement])?;
+        store.append_expected_all(
+            &[
+                (&kind, &invoice_id, self.invoice),
+                ("journal", &journal.entry.id, self.journal),
+            ],
+            &events,
+        )?;
+        Ok(journal)
+    }
+}
+
 impl FinanceEngine {
     /// Posts a Vendor Invoice (`TaxInvoice`) to the AP subledger and Universal Journal.
     ///
@@ -614,6 +691,7 @@ impl FinanceEngine {
         };
 
         let sub_payload = SubledgerInvoicePayload {
+            purchase: None,
             invoice_id: invoice.invoice_id.clone(),
             journal_entry_id: je_id,
             kind: invoice.kind,
@@ -629,28 +707,126 @@ impl FinanceEngine {
             grand_total: invoice.grand_total,
             functional_grand_total: fn_grand,
         };
+        let (posting, batch) = self.prepare_payable(store, actor, entry, sub_payload)?;
+        store.append(&batch)?;
+        Ok(posting)
+    }
+
+    /// Reuse the approved receipt clearing, price variance and exchange differences.
+    /// The caller must commit these events with the match and guard the bill at version zero.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_matched_ap_invoice(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        entry: JournalEntry,
+        purchase: MatchedPurchase,
+        seller_name: Option<&str>,
+        seller_tax_id: Option<&str>,
+        booking_fx_rate: Decimal,
+    ) -> ErpResult<(SubledgerInvoicePosting, Vec<EventEnvelope>)> {
+        Authorizer::check(actor, Permission::PostInvoice, &entry.company, None)?;
+        Authorizer::check(actor, Permission::PostJournal, &entry.company, None)?;
+        let source = entry.source_event_id.ok_or_else(|| {
+            ErpError::Validation("matched invoice needs a purchase order event".into())
+        })?;
+        let matched = store.get(source)?.ok_or_else(|| {
+            ErpError::NotFound(format!("purchase order match {source}"))
+        })?;
+        if matched.company != entry.company
+            || matched.aggregate_type != "po"
+            || matched.aggregate_id != purchase.po_id
+            || matched.event_type != "po.invoice_matched"
+            || matched.payload["invoice_id"] != purchase.invoice_number
+            || matched.payload["journal_entry_id"] != entry.id
+            || purchase.vendor_id.as_str().trim().is_empty()
+            || purchase.invoice_number.trim().is_empty()
+        {
+            return Err(ErpError::Validation("invoice does not match its purchase order event".into()));
+        }
+
+        let control_account = AccountCode::from(accounts::ACCOUNTS_PAYABLE);
+        let mut lines = entry.lines.iter().filter(|l| l.account == control_account).peekable();
+        let first = lines.peek().ok_or_else(|| {
+            ErpError::Validation("matched journal has no trade payable".into())
+        })?;
+        let currency = first.currency;
+        let functional_currency = first.functional_currency;
+        if booking_fx_rate <= Decimal::ZERO
+            || (currency == functional_currency && booking_fx_rate != Decimal::ONE)
+        {
+            return Err(ErpError::Validation("invalid payable exchange rate".into()));
+        }
+
+        // Match accounting rounds per line. Summing the actual credits preserves those pennies.
+        let mut grand_total = Decimal::ZERO;
+        let mut functional_grand_total = Decimal::ZERO;
+        for line in lines {
+            if line.currency != currency || !line.debit.is_zero() || !line.functional_debit.is_zero() {
+                return Err(ErpError::Validation("inconsistent matched payable lines".into()));
+            }
+            grand_total = grand_total.checked_add(line.credit).ok_or_else(|| {
+                ErpError::Validation("matched payable amount overflow".into())
+            })?;
+            functional_grand_total = functional_grand_total
+                .checked_add(line.functional_credit)
+                .ok_or_else(|| ErpError::Validation("matched payable functional amount overflow".into()))?;
+        }
+        if grand_total <= Decimal::ZERO {
+            return Err(ErpError::Validation("matched bill must have a positive balance".into()));
+        }
+
+        let invoice_id = purchase.bill_id(&entry.company);
+        let payload = SubledgerInvoicePayload {
+            invoice_id,
+            journal_entry_id: entry.id.clone(),
+            kind: InvoiceKind::Standard,
+            posting_date: entry.posting_date,
+            due_date: purchase.due_date.unwrap_or(entry.posting_date),
+            counterparty_name: seller_name.filter(|s| !s.trim().is_empty())
+                .unwrap_or(purchase.vendor_id.as_str()).to_owned(),
+            counterparty_tax_id: seller_tax_id.unwrap_or_default().to_owned(),
+            partner_company: None,
+            control_account,
+            currency,
+            functional_currency,
+            booking_fx_rate,
+            grand_total,
+            functional_grand_total,
+            purchase: Some(purchase),
+        };
+        self.prepare_payable(store, actor, entry, payload)
+    }
+
+    fn prepare_payable(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        entry: JournalEntry,
+        payload: SubledgerInvoicePayload,
+    ) -> ErpResult<(SubledgerInvoicePosting, Vec<EventEnvelope>)> {
         let sub_ev = EventEnvelope::new(
-            invoice.company.clone(),
+            entry.company.clone(),
             None,
             &actor.id,
             &self.writer_id,
             "ap",
-            &invoice.invoice_id,
+            &payload.invoice_id,
             "ap.invoice_posted",
-            serde_json::to_value(&sub_payload)?,
+            serde_json::to_value(&payload)?,
         )
-        .with_occurred_at(date_to_utc(posting_date));
-        let sub_ev_id = sub_ev.id;
-
-        let journal = self.post_journal_checked(store, actor, entry, vec![sub_ev])?;
-        Ok(SubledgerInvoicePosting {
-            invoice_id: invoice.invoice_id.clone(),
+        .with_occurred_at(date_to_utc(entry.posting_date));
+        let subledger_event_id = sub_ev.id;
+        let (journal, batch) = self.prepare_journal_checked(store, actor, entry, vec![sub_ev])?;
+        let posting = SubledgerInvoicePosting {
+            invoice_id: payload.invoice_id,
             subledger: SubledgerKind::Ap,
             journal,
-            subledger_event_id: sub_ev_id,
-            control_account: payable_account,
-            functional_grand_total: fn_grand,
-        })
+            subledger_event_id,
+            control_account: payload.control_account,
+            functional_grand_total: payload.functional_grand_total,
+        };
+        Ok((posting, batch))
     }
 
     /// Posts a Vendor Payment against an open AP invoice, automatically booking Realized FX
@@ -673,6 +849,9 @@ impl FinanceEngine {
                 "payment fx_rate_to_functional must be positive".into(),
             ));
         }
+
+        let je_id = format!("AP-PAY-{}", payment.payment_id);
+        let versions = SettlementVersions::read(store, "ap", &payment.invoice_id, &je_id)?;
 
         // Validate remaining open balance across ALL unreversed settlements regardless of date
         // so backdated payments cannot double-settle an already paid invoice.
@@ -953,7 +1132,6 @@ impl FinanceEngine {
             ));
         }
 
-        let je_id = format!("AP-PAY-{}", payment.payment_id);
         let entry = JournalEntry {
             id: je_id.clone(),
             company: payment.company.clone(),
@@ -1009,7 +1187,7 @@ impl FinanceEngine {
                     payment.payment_id
                 ))
             })?;
-        let journal = self.post_journal_checked(store, actor, entry, vec![sub_ev])?;
+        let journal = versions.commit(self, store, actor, entry, sub_ev)?;
         Ok(SubledgerSettlementPosting {
             settlement_id: payment.payment_id.clone(),
             invoice_id: payment.invoice_id.clone(),
@@ -1135,6 +1313,7 @@ impl FinanceEngine {
         };
 
         let sub_payload = SubledgerInvoicePayload {
+            purchase: None,
             invoice_id: invoice.invoice_id.clone(),
             journal_entry_id: je_id,
             kind: invoice.kind,
@@ -1216,6 +1395,9 @@ impl FinanceEngine {
                 "receipt fx_rate_to_functional must be positive".into(),
             ));
         }
+
+        let je_id = format!("AR-REC-{}", receipt.receipt_id);
+        let versions = SettlementVersions::read(store, "ar", &receipt.invoice_id, &je_id)?;
 
         // Validate remaining open balance across ALL unreversed settlements regardless of date
         // so backdated receipts cannot double-settle an already settled invoice.
@@ -1491,7 +1673,6 @@ impl FinanceEngine {
             ));
         }
 
-        let je_id = format!("AR-REC-{}", receipt.receipt_id);
         let entry = JournalEntry {
             id: je_id.clone(),
             company: receipt.company.clone(),
@@ -1547,7 +1728,7 @@ impl FinanceEngine {
                     receipt.receipt_id
                 ))
             })?;
-        let journal = self.post_journal_checked(store, actor, entry, vec![sub_ev])?;
+        let journal = versions.commit(self, store, actor, entry, sub_ev)?;
         Ok(SubledgerSettlementPosting {
             settlement_id: receipt.receipt_id.clone(),
             invoice_id: receipt.invoice_id.clone(),
@@ -2397,10 +2578,15 @@ impl FinanceEngine {
                 })?;
             }
             if !open_amt.is_zero() || !open_fn.is_zero() {
-                let days_past_due = (as_of - inv.due_date).num_days().max(0);
+                let days_past_due = if inv.purchase.as_ref().is_some_and(|p| p.due_date.is_none()) {
+                    0
+                } else {
+                    (as_of - inv.due_date).num_days().max(0)
+                };
                 open.push(OpenItem {
                     subledger: kind,
                     invoice_id: inv.invoice_id,
+                    purchase: inv.purchase,
                     journal_entry_id: inv.journal_entry_id,
                     company: company.clone(),
                     counterparty_name: inv.counterparty_name,
@@ -2444,6 +2630,7 @@ impl FinanceEngine {
                 open.push(OpenItem {
                     subledger: kind,
                     invoice_id: cn.invoice_id,
+                    purchase: cn.purchase,
                     journal_entry_id: cn.journal_entry_id,
                     company: company.clone(),
                     counterparty_name: cn.counterparty_name,
