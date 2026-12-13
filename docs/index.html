@@ -254,38 +254,69 @@ bomcad serve --workspace ./volttrack</code></pre>
   <section class="wrap install" id="get" aria-labelledby="get-title">
     <header>
       <img src="brand/icon-128.png" width="64" height="64" alt="" loading="lazy">
-      <h2 id="get-title">Build bomcad for Mac.</h2>
+      <h2 id="get-title">Get started with bomcad</h2>
     </header>
-    <div class="build">
-      <div>
-        <p>You’ll need an Apple silicon Mac with macOS 26 or later, Xcode, <a href="https://github.com/yonaskolb/XcodeGen">XcodeGen</a>, Rust and Node.js. Run these commands in Terminal.</p>
-        <p>In bomcad, choose <strong>File › Open the Sample</strong>. With the sample open, <a href="open/#fit/pump-on-bracket?project=pump-mount">inspect the pump’s fit in the app</a>.</p>
-        <p>Press <kbd>⌘O</kbd> to open your own folder of <a href="reference/formats/">models, sliced prints and PDF guides</a>. As files change, your view updates and the camera stays put.</p>
-      </div>
-      <div class="commands">
-        <div><span>Terminal</span><button id="copy-commands" type="button" hidden>Copy commands</button></div>
-        <pre><code id="build-commands">git clone https://github.com/derekbreden/bomcad
+    <div class="setup">
+      <nav aria-label="Get started">
+        <a href="#mac">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10"/></svg>
+          <span>Mac app<small>Explore a project in 3D</small></span>
+        </a>
+        <a href="#connect">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18H5a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-7l-6 4zM7 8l3 2.5L7 13m6 0h4"/></svg>
+          <span>Coding agent<small>Ask about an open project</small></span>
+        </a>
+        <a href="#terminal">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="M6.5 8.5l3.5 3.5-3.5 3.5m6 0h5"/></svg>
+          <span>Terminal<small>Run project checks</small></span>
+        </a>
+      </nav>
+      <article id="mac" aria-labelledby="mac-title">
+        <h3 id="mac-title">Build the Mac app</h3>
+        <p>On an Apple silicon Mac with macOS 26 or later, install Xcode, <a href="https://github.com/yonaskolb/XcodeGen">XcodeGen</a>, Rust and Node.js. Run these commands in Terminal to download, build and open bomcad.</p>
+        <div class="commands">
+          <div><span>Terminal</span><button type="button" hidden>Copy commands</button></div>
+          <pre><code>git clone https://github.com/<wbr>derekbreden/<wbr>bomcad
 cd bomcad
 (cd step &amp;&amp; npm ci)
 scripts/build-app.sh --release
-open app/build/DerivedData/Build/Products/Release/Bomcad.app</code></pre>
-      </div>
-    </div>
-    <div class="setup" id="connect">
-      <h3>Connect your coding agent</h3>
-      <div>
-        <p>In <strong>Settings › Agents</strong>, turn on <strong>Let agents connect</strong>. Copy the setup line for your agent app. The built-in MCP server gives it read-only access to the project folders you’ve opened.</p>
-        <p>Your coding agent uses its own access to edit design files, guides and web pages. It can use bomcad to check the fit, compare models and show you the result.</p>
-        <p><a class="more" href="reference/agent-tools/">Explore the agent tools</a></p>
-      </div>
-    </div>
-    <details>
-      <summary>Install the command-line tools</summary>
-      <p>From the same checkout, install the command and run the sample’s checks.</p>
-      <pre><code>cargo install --path crates/cli
+open app/build/DerivedData/<wbr>Build/Products/<wbr>Release/Bomcad.app</code></pre>
+        </div>
+        <div class="setup-result">
+          <a href="images/hero-3d-1600.webp"><img src="images/hero-3d-960.webp" width="960" height="600" loading="lazy" alt="Enlarge the pump mount in the Mac app"></a>
+          <p>Choose <strong>File › Open the Sample</strong> to <a href="open/#fit/pump-on-bracket?project=pump-mount">inspect the pump’s fit</a>. Press <kbd>⌘O</kbd> to open your own <a href="reference/formats/">project files</a>.</p>
+        </div>
+      </article>
+      <article id="connect" aria-labelledby="agent-title">
+        <h3 id="agent-title">Connect your coding agent</h3>
+        <p>Open a project in <a href="#mac">bomcad for Mac</a>. The built-in connection gives your agent read-only access to projects you’ve opened.</p>
+        <ol>
+          <li>In <strong>Settings › Agents</strong>, turn on <strong>Let agents connect</strong>.</li>
+          <li>Choose your agent app. Settings tells you where to paste its setup line.</li>
+          <li>Choose <strong>File › Open the Sample</strong> in bomcad and ask your agent about the pump mount.</li>
+        </ol>
+        <div class="setup-result">
+          <a href="images/fit-1600.webp"><img src="images/fit-960.webp" width="960" height="600" loading="lazy" alt="Enlarge the gap between the pump and the cover"></a>
+          <p>“How much space is there between the pump and its cover? Show me the gap.”<br><a class="more" href="reference/agent-tools/">Explore the agent tools</a></p>
+        </div>
+      </article>
+      <article id="terminal" aria-labelledby="terminal-title">
+        <h3 id="terminal-title">Install the command-line tools</h3>
+        <p>Install Git and Rust, then run both blocks in Terminal. If you already have the source, open Terminal in the <code>bomcad</code> folder and run just the second block.</p>
+        <div class="commands">
+          <div><span>Download the source</span><button type="button" hidden>Copy commands</button></div>
+          <pre><code>git clone https://github.com/<wbr>derekbreden/<wbr>bomcad
+cd bomcad</code></pre>
+        </div>
+        <div class="commands">
+          <div><span>Install and check the sample</span><button type="button" hidden>Copy commands</button></div>
+          <pre><code>cargo install --path crates/cli
 bomcad --root examples/pump-mount checks</code></pre>
-      <p>Run <code>bomcad mcp</code> to start a standalone MCP server. See the <a href="reference/commands/">command reference</a> for more options, or learn how to <a href="reference/projects/">set up a project</a>.</p>
-    </details>
+        </div>
+        <p>Look for a <strong>0.200 mm</strong> gap between the pump and the bracket. To start a standalone MCP server, run <code>bomcad mcp</code>.</p>
+        <div class="setup-links"><a class="more" href="reference/commands/">Command reference</a><a class="more" href="reference/projects/">Set up a project</a></div>
+      </article>
+    </div>
   </section>
 
   <section id="contributors" class="wrap contributors" aria-labelledby="contributors-title">
@@ -389,19 +420,32 @@ done.addEventListener("click", () => {
   gate.focus({ preventScroll: true });
 });
 
-const copy = document.querySelector("#copy-commands");
-const commands = document.querySelector("#build-commands");
-copy.hidden = !navigator.clipboard?.writeText;
-copy.addEventListener("click", async () => {
-  try {
-    await navigator.clipboard.writeText(commands.textContent);
-    copy.textContent = "Copied";
-  } catch {
-    window.getSelection().selectAllChildren(commands);
-    copy.textContent = "Select and copy";
+const setupLinks = document.querySelectorAll(".setup nav a");
+function markSetup() {
+  const current = Array.from(setupLinks).find(link => link.hash === location.hash) || setupLinks[0];
+  for (const link of setupLinks) {
+    if (link === current) link.setAttribute("aria-current", "location");
+    else link.removeAttribute("aria-current");
   }
-  setTimeout(() => { copy.textContent = "Copy commands"; }, 2200);
-});
+}
+markSetup();
+window.addEventListener("hashchange", markSetup);
+
+for (const copy of document.querySelectorAll(".setup .commands button")) {
+  const commands = copy.closest(".commands").querySelector("code");
+  copy.hidden = !navigator.clipboard?.writeText;
+  copy.setAttribute("aria-live", "polite");
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(commands.textContent);
+      copy.textContent = "Copied";
+    } catch {
+      window.getSelection().selectAllChildren(commands);
+      copy.textContent = "Select and copy";
+    }
+    setTimeout(() => { copy.textContent = "Copy commands"; }, 2200);
+  });
+}
 </script>
 </body>
 </html>
