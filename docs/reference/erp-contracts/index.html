@@ -25,6 +25,7 @@
 <p>Every ERP crate in this workspace builds on <code>bomcad-erp-core</code> (<code>crates/erp-core/src/</code>) with zero circular dependencies.</p>
 <h2 id="1-persistence--event-architecture"><a class="anchor" href="#1-persistence--event-architecture">1. Persistence &amp; Event Architecture</a></h2>
 <ul><li><strong>Engineering Master</strong> (CAD, fits, BOMs, routings, variant rules, ECO definitions, QA specs): plain Git files at every tier, releasing immutable commit-pinned snapshots (<code>EventEnvelope.git_commit</code>).</li>
+<li><strong>Engineering Agent Revisions (<code>.bomcad/revisions.sqlite</code>)</strong>: project-confined, gitignored SQLite WAL queue (<code>0o700</code> <code>.bomcad/</code>, <code>0o600</code> DB and <code>-wal</code>/<code>-shm</code>/<code>-journal</code> sidecars, fail-closed on symlinks) storing operator revision requests, local-agent proposals with SHA-256 <code>content_digest</code> integrity verification, and human approval/rejection/withdrawal records (<code>applies_changes: false</code> — never mutates operator source files automatically).</li>
 <li><strong>Commercial/Operational Master</strong> (customers, vendors, price breaks, bins, GL accounts, cost centers, FX &amp; tax tables): Git files in Tier 1; event-sourced in <code>EventStore</code> in Tier 2–4 (<code>aggregate_type = "master"</code>).</li>
 <li><strong>Posted Operational Events</strong>: append-only <code>EventEnvelope</code> (<code>v: 1</code>, UUIDv7 <code>EventId</code>, deterministic <code>UpcasterRegistry</code>). Posted corrections are reversals (<code>reverses: Some(orig_id)</code>). Unsent drafts remain editable.</li>
 <li><strong>Tier 1 (<code>JsonlSqliteStore</code>)</strong>: sharded <code>ledger/events/YYYY-MM/&lt;writer_id&gt;.jsonl</code> in Git + gitignored <code>.bomcad/ledger.sqlite</code> WAL index + <code>ledger/checkpoints/&lt;company&gt;-YYYY-MM.checkpoint.json</code>.</li>
@@ -52,10 +53,12 @@
 </tbody>
 </table></div>
 <h2 id="4-compliance--e-invoice-boundary"><a class="anchor" href="#4-compliance--e-invoice-boundary">4. Compliance &amp; E-Invoice Boundary</a></h2>
-<p><code>bomcad-compliance</code> implements <code>bomcad_erp_core::CompliancePack</code> and <code>EInvoiceTransport</code> over canonical <code>TaxInvoice</code> for:</p>
+<p><code>bomcad-compliance</code> and <code>bomcad-compliance-global</code> implement <code>bomcad_erp_core::CompliancePack</code> and <code>EInvoiceTransport</code> over canonical <code>TaxInvoice</code> across 7 statutory jurisdictions:</p>
 <ul><li><code>US</code>: Nexus, exemption certificates, state/county/city sales tax rate-table loader.</li>
-<li><code>DE</code>: German USt, EU reverse-charge, GoBD/GDPdU (<code>index.xml</code> + CSV), XRechnung/ZUGFeRD EN 16931 &amp; Peppol BIS 3.0 XML validated against downloaded official XSD + Schematron schemas.</li>
-<li><code>MX</code>: CFDI 4.0 XML, real SAT catalogs, IVA &amp; retenciones, <code>cadena original</code>, X.509 test CSD RSA-SHA256 signing, pluggable PAC <code>timbrado</code> (<code>TimbreFiscalDigital</code> UUID + local mock PAC), validated against downloaded official SAT CFDI 4.0 XSDs.</li></ul>
+<li><code>DE</code>: German USt, EU reverse-charge, GoBD/GDPdU (<code>index.xml</code> + CSV), XRechnung/ZUGFeRD EN 16931 &amp; Peppol BIS 3.0 XML validated offline against vendored official XSD + Schematron schemas.</li>
+<li><code>MX</code>: CFDI 4.0 XML, real SAT catalogs, IVA &amp; retenciones, <code>cadena original</code>, X.509 CSD RSA-SHA256 signing, pluggable PAC <code>timbrado</code> (<code>TimbreFiscalDigital</code> UUID), Pagos 2.0 (PPD), and cancellation validated offline against official SAT CFDI 4.0 XSDs.</li>
+<li><code>FR</code> &amp; <code>IT</code> (<code>bomcad-compliance</code>): Factur-X 1.07 EN 16931 CII XML + hybrid PDF/A-3b + 18-column DGFiP FEC, and FatturaPA v1.2.2 SDI XML validated offline against official XSDs.</li>
+<li><code>BR</code> &amp; <code>IN</code> (<code>bomcad-compliance-global</code>): SEFAZ NF-e 4.00 XML (<code>Chave de Acesso</code> + XMLDSig) and NIC GST e-Invoice v1.1 JSON (IRN + signed QR) validated offline against official schemas.</li></ul>
 <p class="source">This page is <a href="https://github.com/derekbreden/bomcad/blob/main/docs/architecture/ERP-CONTRACTS.md"><code>docs/architecture/ERP-CONTRACTS.md</code></a>, rendered.</p>
 </article>
 </main>

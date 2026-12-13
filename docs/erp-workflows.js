@@ -1,4 +1,4 @@
-// Replays of VoltTrack FY2026 sample records, with SAP transaction codes for orientation.
+// Replays of VoltTrack FY2026 & Books sample records, with SAP transaction codes for orientation.
 // Source: crates/volttrack-sim/src/sim.rs, server.sqlite journal entries and the MD04 report.
 export const workflows = [
   {
@@ -130,40 +130,40 @@ export const workflows = [
 
 export const screens = [
   {
-    id: "plan", name: "Planning", code: "MD04",
-    caption: "5 on hand. 12 ordered. Make 9 to keep 2 in reserve.",
-    alt: "The stock timeline shows a seven-unit shortage and a planned order for nine beside the load at seven work centers.",
-    focus: [0.32, 0.42], icon: "M3 4v16h18M7 15h5m-5-5h10M7 5h14"
+    id: "planning", file: "ops-mrp.webp", name: "Planning", code: "MD04",
+    caption: "12 planned SKUs, branchable What-If simulation, and 7 finite-capacity APS work centers.",
+    alt: "Planning in Bomcad Operations showing time-phased MD04 netting, branchable What-If simulation, and seven finite-capacity APS work centers.",
+    focus: [0.46, 0.72], icon: "M3 4v16h18M7 15h5m-5-5h10M7 5h14"
   },
   {
-    id: "promise", name: "Availability", code: "CO09",
-    caption: "4 motors from Mexico and 9 from the US fill the order on time.",
-    alt: "The availability check promises all 13 motors by January 12, ahead of the February 10 request.",
-    focus: [0.34, 0.54], icon: "M21 7l-9-5-9 5v10l9 5 9-5zM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5"
+    id: "availability", file: "ops-sap-atp.webp", name: "Sales & ATP", code: "CO09",
+    caption: "Dual-SAP S/4HANA + Business One federation catching 26 discrepancies with cross-plant STO rescue.",
+    alt: "Sales & availability in Bomcad Operations showing DE01 and US01 S/4HANA federated with MX01 SAP Business One, 26 audited anomalies, and live global ATP testing.",
+    focus: [0.52, 0.56], icon: "M21 7l-9-5-9 5v10l9 5 9-5zM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5"
   },
   {
-    id: "receiving", name: "Receiving", code: "MIGO 101",
-    caption: "10 of 20 brackets received. The final 10 are ready to post.",
-    alt: "The warehouse selects the open purchase order for 10 more brackets at $310 each. The order still shows Partially Received.",
-    focus: [0.61, 0.59], icon: "M3 14v6h18v-6M12 3v12m-5-5 5 5 5-5"
+    id: "inventory", file: "ops-ledger.webp", name: "Inventory", code: "MATDOC",
+    caption: "29 live stock positions across DE01, MX01, and US01 verified to 0.00 variance against the general ledger.",
+    alt: "Inventory in Bomcad Operations showing Unrestricted and Project Q-Stock pools plus exact 0.00 subledger-to-GL reconciliation across DE01, MX01, and US01.",
+    focus: [0.58, 0.45], icon: "M3 21V8l9-5 9 5v13M7 21V11h10v10M7 15h10M7 19h10"
   },
   {
-    id: "posted", name: "Posting", code: "MIGO 101",
-    caption: "All 20 received. The $3,100 receipt posts to both accounts.",
-    alt: "The receipt confirmation shows a $3,100 inventory debit, a $3,100 goods receipt clearing credit and all 20 brackets received.",
-    focus: [0.33, 0.39], icon: "M6 3h14v18H6a3 3 0 0 1 0-6h14M3 18V6a3 3 0 0 1 3-3m3 6 2 2 4-4"
+    id: "journal", file: "ops-finance.webp", name: "Journal", code: "ACDOCA",
+    caption: "Multi-currency IAS 21 consolidation balanced to 0.00 across USD, EUR, and MXN with 9 IC eliminations.",
+    alt: "Journal in Bomcad Operations showing $647,855.50 USD group revenue, $5,132,108.43 consolidated assets balanced to 0.00, IAS 21 FX translation, and 9 intercompany eliminations.",
+    focus: [0.55, 0.50], icon: "M6 3h14v18H6a3 3 0 0 1 0-6h14M3 18V6a3 3 0 0 1 3-3m3 6 2 2 4-4"
   },
   {
-    id: "inventory", name: "Inventory", code: "MSPR",
-    caption: "The $3,100 lot is in project stock. All three companies balance.",
-    alt: "The warehouse highlights 10 brackets worth $3,100. The stock and general ledger totals match in each of the three companies.",
-    focus: [0.78, 0.68], icon: "M3 21V8l9-5 9 5v13M7 21V11h10v10M7 15h10M7 19h10"
+    id: "compliance", file: "ops-compliance.webp", name: "Compliance", code: "DRC",
+    caption: "100.0% offline statutory validation across 7 countries plus 6 pure-Rust PDF & hybrid Factur-X templates.",
+    alt: "Compliance in Bomcad Operations showing 17 of 17 statutory artifacts validated across 7 countries alongside 6 pure-Rust printable PDF and hybrid PDF/A-3b templates.",
+    focus: [0.56, 0.54], icon: "M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4zm-2.5 9.5 2 2 4-4"
   },
   {
-    id: "periods", name: "Period close", code: "OB52",
-    caption: "December is closed in all three companies. January is open.",
-    alt: "The posting calendar shows the 2026 months closed for Germany, Mexico and the US, with January 2027 open for posting.",
-    focus: [0.81, 0.69], icon: "M4 5h16v16H4zM8 3v4m8-4v4M4 10h16m-11 5 2 2 4-4"
+    id: "books", file: "books-review-light.webp", name: "Books", code: "Owner view",
+    caption: "Owner-facing company books with P&L, balanced balance sheet, and reconciled bank cash on the same ledger.",
+    alt: "Books Review showing Fictional Pump Shop LLC sample company records with $1,330.00 reconciled bank cash, $600.00 sales revenue, $382.00 net income, and a balanced balance sheet.",
+    focus: [0.56, 0.48], icon: "M4 5h16v16H4zM8 3v4m8-4v4M4 10h16m-11 5 2 2 4-4"
   }
 ];
 
@@ -171,14 +171,14 @@ const root = document.getElementById("erp-workflows");
 const params = new URLSearchParams(location.search);
 const search = document.getElementById("sample-search");
 const transaction = params.get("sap")?.trim().toUpperCase();
-const initialScreen = screens.find(s => s.id === params.get("screen") || s.code === transaction);
-const screenUrl = screen => new URL("./images/erp/" + screen.id + ".jpg", import.meta.url).href;
+const initialScreen = screens.find(s => s.id === params.get("screen") || s.code.toUpperCase() === transaction);
+const screenUrl = screen => new URL("./images/erp/" + screen.file, import.meta.url).href;
 const icon = path => `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
 const shot = root.querySelector("img");
 const frame = document.createElement("div");
 frame.className = "wf-tour";
 frame.innerHTML = `
-  <div class="wf-screens" role="group" aria-label="ERP screens">
+  <div class="wf-screens" role="group" aria-label="Operations and Books screens">
     ${screens.map(s => `<button type="button">${icon(s.icon)}${s.name}</button>`).join("")}
   </div>
   <figure>

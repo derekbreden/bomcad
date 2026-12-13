@@ -3,20 +3,30 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bomcad ERP · Planning, purchasing, inventory and financial close</title>
-<meta name="description" content="Explore six bomcad ERP screens with sample data. Check availability, plan production and follow a purchase order through receiving, accounting and inventory.">
-<meta property="og:title" content="Find your SAP workflow in bomcad">
-<meta property="og:description" content="Follow a $3,100 goods receipt into project stock and the general ledger.">
-<meta property="og:image" content="https://bomcad.com/images/erp/plan.jpg">
+<title>bomcad ERP · Engineering, Operations, and Books in one workbench</title>
+<meta name="description" content="Explore Bomcad across Engineering, Operations, and Books on Web Desktop, 390px Phone, Paired Remote PWA, Native Mac, and Native iOS/iPadOS.">
+<meta property="og:title" content="Operations, Books, and SAP workflows in bomcad">
+<meta property="og:description" content="Unified Engineering, Operations, and Books across 4 clients — from 3D clearances and signed agent revisions to multi-plant MRP, journal close, and 7-country tax compliance.">
+<meta property="og:image" content="https://bomcad.com/images/erp/overview-light-comfortable.webp">
+<meta property="og:image:alt" content="Bomcad Operations Overview reconciled across US, DE, and MX plants with 12 unified destinations">
 <link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../brand/favicon-180.png">
+<script>
+(() => {
+  try {
+    const t = localStorage.getItem("bomcad-erp-site-theme");
+    if (t === "light" || t === "dark") document.documentElement.dataset.siteTheme = t;
+  } catch {}
+})();
+</script>
 <link rel="stylesheet" href="../site.css">
 <link rel="stylesheet" href="./erp-site.css">
-<link rel="stylesheet" href="../erp-workflows.css?v=3">
+<link rel="stylesheet" href="../erp-workflows.css?v=4">
 </head>
 <body class="erp-page">
 <a class="skip" href="#content">Skip to content</a>
 
+<!-- 1. Site Header -->
 <header class="site">
   <div class="bar">
     <a class="brand" href="../">
@@ -24,28 +34,61 @@
       <svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg>
       <span class="visually-hidden">bomcad home</span>
     </a>
-    <nav aria-label="Site">
-      <a href="../">Overview</a>
-      <a href="./" aria-current="page">ERP</a>
-      <a href="../reference/">Reference</a>
-      <a href="../support/">Support</a>
-      <a href="https://github.com/derekbreden/bomcad">GitHub</a>
-    </nav>
+    <div class="erp-header-right">
+      <nav aria-label="Site">
+        <a href="../">Overview</a>
+        <a href="./" aria-current="page">ERP</a>
+        <a href="../reference/">Reference</a>
+        <a href="../support/">Support</a>
+        <a href="https://github.com/derekbreden/bomcad">GitHub</a>
+      </nav>
+      <div class="site-theme-toggle" role="group" aria-label="Page theme">
+        <button type="button" data-site-theme-btn="light" aria-pressed="false" title="Light theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
+          <span>Light</span>
+        </button>
+        <button type="button" data-site-theme-btn="dark" aria-pressed="false" title="Dark theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79Z"/></svg>
+          <span>Dark</span>
+        </button>
+        <button type="button" data-site-theme-btn="system" aria-pressed="true" title="Follow system theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18Z" fill="currentColor"/></svg>
+          <span>System</span>
+        </button>
+      </div>
+    </div>
   </div>
 </header>
+
+<!-- Sticky Section Anchor Rail -->
+<nav class="erp-subnav" aria-label="ERP page sections">
+  <div class="wrap erp-subnav-inner">
+    <div class="erp-subnav-links">
+      <a href="#ergonomics" aria-current="true">Sample screens</a>
+      <a href="#sap-reference">SAP reference</a>
+      <a href="#modules">Workbench</a>
+      <a href="#compliance">Tax &amp; invoices</a>
+      <a href="#mac-app">4 Clients</a>
+      <a href="#beyond-sap">3D &amp; Revisions</a>
+      <a href="#benchmarks">Setup</a>
+    </div>
+    <a class="erp-subnav-cta" href="#crosswalk">Find a transaction</a>
+  </div>
+</nav>
 
 <main id="content">
   <section class="erp-hero" id="ergonomics" aria-labelledby="erp-hero-title">
     <div class="wrap">
       <header class="wf-heading">
-        <h1 id="erp-hero-title">SAP workflows in bomcad</h1>
+        <h1 id="erp-hero-title">Operations, Books, and SAP workflows in bomcad</h1>
         <a class="more" href="#crosswalk">Find an SAP transaction</a>
       </header>
-      <div id="erp-workflows" role="region" aria-label="ERP workbench preview with sample data">
-        <img src="../images/erp/plan.jpg" width="1216" height="684" alt="Material planning in bomcad. Five units in stock and a planned order for nine cover a sale of twelve with two in reserve.">
+      <div id="erp-workflows" role="region" aria-label="Operations and Books workbench preview with sample data">
+        <img src="../images/erp/ops-mrp.webp" width="1440" height="900" alt="Planning in Bomcad Operations showing time-phased MD04 netting, branchable What-If simulation, and seven finite-capacity APS work centers.">
       </div>
       <div class="erp-hero-actions">
-        <a class="more" href="../#erp-run">Run the sample locally</a>
+        <a class="more" href="#sap-reference">More SAP transactions</a>
+        <a class="more" href="#modules">Explore Engineering, Operations &amp; Books</a>
       </div>
     </div>
   </section>
@@ -53,14 +96,962 @@
   <section id="crosswalk" class="wrap" aria-labelledby="sample-finder">
     <h2 id="sample-finder">Find a transaction</h2>
     <div class="sample-filter">
-      <input id="sample-search" type="search" aria-label="Find an example by task, SAP code or Business One object" placeholder="Try MIGO, MD04 or sales" autocomplete="off" spellcheck="false">
+      <input id="sample-search" type="search" aria-label="Find an example by task, SAP code or Business One object" placeholder="Try MIGO, MD04, Books or sales" autocomplete="off" spellcheck="false">
       <button type="button" id="sample-all" aria-expanded="false" aria-controls="sample-results">Browse all</button>
       <span id="sample-count" role="status"></span>
     </div>
     <ul id="sample-results"></ul>
   </section>
 
+  <section class="erp-section tinted" id="sap-reference" aria-labelledby="crosswalk-title">
+    <div class="wrap">
+      <header class="erp-section-head split-head">
+        <div>
+          <div class="erp-kicker">SAP S/4HANA &amp; Business One</div>
+          <h2 id="crosswalk-title">Explore more SAP transactions</h2>
+          <p class="lead">Search by task, transaction code, or Business One document. Each result points to the matching Engineering, Operations, or Books screen, report, or API.</p>
+        </div>
+        <a class="button quiet" href="../reference/sap-crosswalk/">Full SAP reference</a>
+      </header>
+
+      <div class="crosswalk-toolbar">
+        <div class="crosswalk-search-row">
+          <div class="crosswalk-input-wrap">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35"/></svg>
+            <input type="search" id="crosswalk-search" autocomplete="off" spellcheck="false"
+                   placeholder="Search for MIRO, sales orders, Books, or OPDN"
+                   aria-label="Filter SAP S/4HANA and Business One crosswalk">
+            <button type="button" id="crosswalk-clear" aria-label="Clear search" hidden>✕</button>
+          </div>
+          <span class="crosswalk-count" id="crosswalk-count" aria-live="polite">Showing 64 of 64 core mappings</span>
+        </div>
+
+        <div class="crosswalk-pills" role="group" aria-label="Filter crosswalk by SAP module">
+          <button type="button" class="cw-pill" data-cw-mod="All" aria-pressed="true">All (64)</button>
+          <button type="button" class="cw-pill" data-cw-mod="FI/CO" aria-pressed="false">FI/CO</button>
+          <button type="button" class="cw-pill" data-cw-mod="MM/Pur" aria-pressed="false">MM/Pur</button>
+          <button type="button" class="cw-pill" data-cw-mod="PP/MRP" aria-pressed="false">PP/MRP</button>
+          <button type="button" class="cw-pill" data-cw-mod="3D CPQ/PLM" aria-pressed="false">3D CPQ/PLM</button>
+          <button type="button" class="cw-pill" data-cw-mod="ETO/SD" aria-pressed="false">ETO/SD</button>
+          <button type="button" class="cw-pill" data-cw-mod="WMS/MES/PM" aria-pressed="false">WMS/MES/PM</button>
+          <button type="button" class="cw-pill" data-cw-mod="DRC/PDF" aria-pressed="false">DRC/PDF</button>
+          <button type="button" class="cw-pill" data-cw-mod="Wire/B1/AI" aria-pressed="false">Wire/B1/AI</button>
+        </div>
+
+        <div class="crosswalk-quick" aria-label="Quick T-code searches">
+          <span class="cw-quick-label">Common tasks</span>
+          <button type="button" class="cw-quick-btn" data-cw-quick="ME21N">Order · ME21N</button>
+          <button type="button" class="cw-quick-btn" data-cw-quick="MIGO">Receive · MIGO</button>
+          <button type="button" class="cw-quick-btn" data-cw-quick="MIRO">Check invoice · MIRO</button>
+          <button type="button" class="cw-quick-btn" data-cw-quick="VA01">Sell · VA01</button>
+          <button type="button" class="cw-quick-btn" data-cw-quick="VF01">Bill · VF01</button>
+          <button type="button" class="cw-quick-btn" data-cw-quick="MD04">Plan · MD04</button>
+          <button type="button" class="cw-quick-btn" data-cw-quick="FAGLB03">Review balances · FAGLB03</button>
+        </div>
+      </div>
+
+      <div class="table-scroll">
+        <table class="cw-table" aria-labelledby="crosswalk-title">
+          <thead>
+            <tr>
+              <th scope="col" style="width:22%">SAP S/4HANA T-Code / Table</th>
+              <th scope="col" style="width:16%">SAP Business One</th>
+              <th scope="col" style="width:27%">Where to find it in bomcad</th>
+              <th scope="col" style="width:35%">What bomcad does</th>
+            </tr>
+          </thead>
+          <tbody id="crosswalk-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="crosswalk-footer">
+        <p class="soft" style="margin:0;font-size:0.9rem">Need the full canonical Chart of Accounts (<code>1100</code>–<code>6110</code>), all 15 SAP movement types, and every OData v4 / MCP endpoint?</p>
+        <a class="more" href="../reference/sap-crosswalk/">Open the complete SAP T-Code Crosswalk</a>
+      </div>
+    </div>
+  </section>
+
+  <section class="erp-section" id="modules" aria-labelledby="modules-title">
+    <div class="wrap">
+      <header class="erp-section-head">
+        <div class="erp-kicker">Unified 3-Area Workbench</div>
+        <h2 id="modules-title">See the records behind the numbers.</h2>
+        <p class="lead">One consistent navigation structure across Engineering (5 views), Operations (12 views), and Books (5 sections). Compare Comfortable and Dense layouts in Light and Dark mode on public sample workspaces.</p>
+      </header>
+
+      <!-- Interactive 2x2 Ergonomic Studio Stage -->
+      <div class="studio-card" id="workbench-screens" aria-label="Interactive 2x2 Ergonomic Studio Switcher">
+        <div class="studio-controls">
+          <div class="studio-control-cluster">
+            <div>
+              <span class="seg-label">Density</span>
+              <div class="seg-group" role="group" aria-label="Density mode">
+                <button type="button" data-studio-density="comfortable" aria-pressed="true">Comfortable</button>
+                <button type="button" data-studio-density="dense" aria-pressed="false">Dense</button>
+              </div>
+            </div>
+            <div>
+              <span class="seg-label">Theme</span>
+              <div class="seg-group" role="group" aria-label="Studio theme">
+                <button type="button" data-studio-theme="light" aria-pressed="true">Light</button>
+                <button type="button" data-studio-theme="dark" aria-pressed="false">Dark</button>
+              </div>
+            </div>
+            <div>
+              <span class="seg-label">Area / Client</span>
+              <div class="seg-group" role="group" aria-label="Workspace area or client">
+                <button type="button" data-studio-surface="overview" aria-pressed="true">Operations</button>
+                <button type="button" data-studio-surface="books" aria-pressed="false">Books</button>
+                <button type="button" data-studio-surface="mac" aria-pressed="false">Native Mac</button>
+              </div>
+            </div>
+          </div>
+          <div class="tcode-strip" id="studio-tcodes">
+            <span class="tcode teal">T001</span>
+            <span class="tcode teal">T001W</span>
+            <span class="tcode teal">CXCD</span>
+            <span class="tcode teal">MATDOC</span>
+          </div>
+        </div>
+
+        <div class="studio-frame-wrap">
+          <button type="button" class="studio-frame-btn" id="studio-trigger" data-lightbox="overview-light-comfortable" aria-label="Open full-resolution screenshot in Lightbox">
+            <img id="studio-img" src="../images/erp/overview-light-comfortable.webp" width="1440" height="900" loading="lazy" alt="Operations Overview · Comfortable · Light">
+            <span class="zoom-badge">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35M11 8v6M8 11h6"/></svg>
+              Enlarge screenshot
+            </span>
+          </button>
+        </div>
+
+        <div class="studio-callout">
+          <div>
+            <div class="studio-callout-title">
+              <span class="tcode teal" id="studio-badge">Comfortable · Light · Operations</span>
+              <strong id="studio-headline">Unified Operations Overview with all 12 grouped destinations</strong>
+            </div>
+            <p id="studio-note">Breathable spacing, 3-plant KPI summary, Needs Attention banners, and matched US/DE/MX inventory-to-GL status under one clean Area → Workspace → Destinations rail.</p>
+          </div>
+          <div class="studio-specs">
+            <div class="studio-spec">
+              <span>Layout</span>
+              <strong id="studio-spec-row">Comfortable rows</strong>
+            </div>
+            <div class="studio-spec">
+              <span>Navigation</span>
+              <strong id="studio-spec-side">3-Area · 12 Views</strong>
+            </div>
+            <div class="studio-spec">
+              <span>Shop-Floor Guard</span>
+              <strong id="studio-spec-touch">MES ≥48px locked</strong>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Complete 12-Destination Operations Navigation Map Strip -->
+      <div class="module-map-strip" aria-label="12 Public Operations destinations">
+        <button type="button" class="module-chip" data-module-jump="#workbench-screens">Overview</button>
+        <button type="button" class="module-chip" data-module-jump="copilots">Approvals</button>
+        <button type="button" class="module-chip" data-module-jump="#beyond-sap">Configurator</button>
+        <button type="button" class="module-chip" data-module-jump="#beyond-sap">Engineering changes</button>
+        <button type="button" class="module-chip" data-module-jump="mrp">Planning</button>
+        <button type="button" class="module-chip active" data-module-jump="ledger">Inventory</button>
+        <button type="button" class="module-chip" data-module-jump="#beyond-sap">Shop floor</button>
+        <button type="button" class="module-chip" data-module-jump="wms">Warehouse</button>
+        <button type="button" class="module-chip" data-module-jump="wire">Sales &amp; availability</button>
+        <button type="button" class="module-chip" data-module-jump="#beyond-sap">Field service</button>
+        <button type="button" class="module-chip" data-module-jump="finance">Journal</button>
+        <button type="button" class="module-chip" data-module-jump="#compliance">Compliance</button>
+      </div>
+
+      <!-- 8 Deep-Dive Application Tour Tabs (Operations + Books + Engineering Revisions) -->
+      <div id="tour-stage">
+        <div class="tour-tabs" role="tablist" aria-label="Interactive platform application tour">
+          <button type="button" class="tour-tab" role="tab" data-tour-tab="ledger" aria-selected="true">Inventory &amp; Part 360°</button>
+          <button type="button" class="tour-tab" role="tab" data-tour-tab="mrp" aria-selected="false">Planning &amp; ⌘K</button>
+          <button type="button" class="tour-tab" role="tab" data-tour-tab="finance" aria-selected="false">Journal</button>
+          <button type="button" class="tour-tab" role="tab" data-tour-tab="books" aria-selected="false">Company Books</button>
+          <button type="button" class="tour-tab" role="tab" data-tour-tab="wire" aria-selected="false">Sales &amp; SAP</button>
+          <button type="button" class="tour-tab" role="tab" data-tour-tab="wms" aria-selected="false">Warehouse &amp; Kiosk</button>
+          <button type="button" class="tour-tab" role="tab" data-tour-tab="copilots" aria-selected="false">Approvals</button>
+          <button type="button" class="tour-tab" role="tab" data-tour-tab="engineering" aria-selected="false">Engineering &amp; Revisions</button>
+        </div>
+
+        <!-- Tab 1: Inventory (MATDOC) & Part 360° -->
+        <article class="tour-panel" role="tabpanel" data-tour-panel="ledger">
+          <div class="tour-panel-head">
+            <div>
+              <h3>Inventory (<code>MATDOC</code>), 0.00 GL Proof &amp; Material Master Part 360°</h3>
+              <p>Inspect 29 live <code>MATDOC</code> stock pools across Unrestricted, Project Q-Stock (<code>1330</code>), Quarantine (<code>1340</code>), and In-Transit (<code>1390</code>) reconciled to exact <code>0.00</code> variance across DE01, MX01, and US01 — or click any SKU to slide open its Part 360° cost and stock inspector.</p>
+            </div>
+            <div class="tcode-strip">
+              <span class="tcode teal">MATDOC</span>
+              <span class="tcode teal">MM03</span>
+              <span class="tcode teal">CK11N</span>
+              <span class="tcode teal">MIGO 101</span>
+              <span class="tcode ok">0.00 GL Proof</span>
+            </div>
+          </div>
+          <div class="tour-shots two-up">
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="ops-ledger" aria-label="Zoom Inventory MATDOC view">
+                <img src="../images/erp/ops-ledger.webp" width="1440" height="900" loading="lazy" alt="Bomcad Operations Inventory view showing 29 live MATDOC stock positions and 0.00 Subledger-to-GL Proof across DE01, MX01, and US01">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>Inventory (<code>MATDOC</code>)</strong><span>DE01 €17,960.00 · MX01 MX$408,805.66 · US01 $89,907.54 (0.00 variance)</span></figcaption>
+            </figure>
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="ops-part360-drawer" aria-label="Zoom Material Master Part 360 drawer">
+                <img src="../images/erp/ops-part360-drawer.webp" width="1440" height="900" loading="lazy" alt="Part 360 slide-over drawer inside Inventory showing CK11N standard cost rollup, MATDOC stock layers, and BOM / Where-Used tabs">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>Part 360° Slide-Over (<code>MM03</code>)</strong><span>Live <code>CK11N</code> rollup, open FIFO layers, where-used &amp; SAP status</span></figcaption>
+            </figure>
+          </div>
+          <div class="tour-highlights">
+            <div class="tour-highlight">
+              <strong>7-Dimensional <code>StockKey</code></strong>
+              <p>Tracks company, plant, storage location, lot, serial, WBS Q-stock (<code>1330</code>), Quarantine (<code>1340</code>), and Intercompany In-Transit (<code>1390</code>).</p>
+            </div>
+            <div class="tour-highlight">
+              <strong>Exact-Cent Subledger Reconciliation</strong>
+              <p>Every movement event updates FIFO valuation layers and double-entry GL accounts atomically with zero floating-point drift.</p>
+            </div>
+            <div class="tour-highlight">
+              <strong>3-Way Match &amp; Landed Cost</strong>
+              <p><code>MIRO</code> blocks overbilled or over-received vendor invoices with tolerance checks, clears GR/IR (<code>2110</code>), and allocates freight/duty.</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- Tab 2: Planning (MD04), APS & Cmd-K Palette -->
+        <article class="tour-panel" role="tabpanel" data-tour-panel="mrp" hidden>
+          <div class="tour-panel-head">
+            <div>
+              <h3>Planning (<code>MD04</code>), Branchable What-If &amp; <code>⌘K</code> Command Palette</h3>
+              <p>A <code>rayon</code>-parallel Rust planner computes <strong>100,000 SKUs / 1,000,000 BOM lines in ~67 ms</strong> on an 8 GB Mac. Fork the live <code>EventStore</code> in memory to test rush orders or lead-time spikes without mutating production, or hit <kbd>⌘K</kbd> to jump across Engineering, Operations, Books, and 68 SAP T-code shortcuts.</p>
+            </div>
+            <div class="tcode-strip">
+              <span class="tcode teal">MD01N</span>
+              <span class="tcode teal">MD04</span>
+              <span class="tcode teal">CM25</span>
+              <span class="tcode teal">⌘K</span>
+              <span class="tcode ok">~67 ms / 1M BOM</span>
+            </div>
+          </div>
+          <div class="tour-shots two-up">
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="ops-mrp" aria-label="Zoom Planning MD04 and What-If Simulator">
+                <img src="../images/erp/ops-mrp.webp" width="1440" height="900" loading="lazy" alt="Bomcad Operations Planning view showing Branchable What-If Simulation, MD04 timeline, and 7 Finite-Capacity APS work centers">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>Planning (<code>MD04</code>) &amp; What-If Branching</strong><span>12 planned SKUs · 10 planned orders · 7 finite-capacity APS work centers</span></figcaption>
+            </figure>
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="ops-palette" aria-label="Zoom Cmd-K Command Palette">
+                <img src="../images/erp/ops-palette.webp" width="1440" height="900" loading="lazy" alt="Bomcad Cmd-K command palette searching Operations, Engineering, Books, and SAP shortcuts">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong><code>⌘K</code> Unified Command Palette</strong><span>Jump across Operations, Engineering, Books, SAP shortcuts &amp; density</span></figcaption>
+            </figure>
+          </div>
+          <div class="tour-highlights">
+            <div class="tour-highlight">
+              <strong>Acyclic Low-Level Code Explosion</strong>
+              <p>Supports Lot-for-Lot, Fixed Order Qty, Period of Supply, and Pack Multiple lot sizing with scrap-inflated dependent demand and multi-level pegging.</p>
+            </div>
+            <div class="tour-highlight">
+              <strong>Read-Only <code>fork_from()</code> What-If</strong>
+              <p>Inject a rush order and supplier lead-time spike in milliseconds, diffing baseline vs. scenario delivery feasibility and planned spend.</p>
+            </div>
+            <div class="tour-highlight">
+              <strong>Finite-Capacity APS Leveling</strong>
+              <p>Visualizes peak vs. average work-center utilization across US, DE, and MX plants—and reacts live to Plant Maintenance breakdowns.</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- Tab 3: Journal (ACDOCA), OB52 & Consolidation -->
+        <article class="tour-panel" role="tabpanel" data-tour-panel="finance" hidden>
+          <div class="tour-panel-head">
+            <div>
+              <h3>Journal (<code>ACDOCA</code>), <code>OB52</code> Period Close &amp; IAS 21 Consolidation</h3>
+              <p>Every operational event writes a validated double-entry journal balanced to exact <code>Decimal</code> zero. Consolidate <code>US01</code> (USD), <code>DE01</code> (EUR), and <code>MX01</code> (MXN) in real time under IAS 21 / ASC 830—verified at <strong>$647,855.50</strong> revenue, <strong>$5,132,108.43</strong> balanced assets, <strong>0.00</strong> variance, and 9 automatic intercompany eliminations.</p>
+            </div>
+            <div class="tcode-strip">
+              <span class="tcode teal">ACDOCA</span>
+              <span class="tcode teal">CXCD</span>
+              <span class="tcode teal">OB52</span>
+              <span class="tcode teal">FAGL_FCV</span>
+              <span class="tcode ok">Balanced 0.00</span>
+            </div>
+          </div>
+          <div class="tour-shots one-up">
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="ops-finance" aria-label="Zoom Journal and Multi-Entity Consolidation">
+                <img src="../images/erp/ops-finance.webp" width="1440" height="900" loading="lazy" alt="Bomcad Operations Journal showing consolidated $647,855.50 USD revenue, $5,132,108.43 balanced assets, DE01/MX01/US01 IAS 21 FX translation, and 9 automatic intercompany eliminations">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>Statements, Consolidation &amp; Universal Journal</strong><span>Group Balance Sheet Balanced (0.00) · CTA -$1,779.76 · 9 IC eliminations ($132,128.92 rev / $54,250.00 AR/AP)</span></figcaption>
+            </figure>
+          </div>
+          <div class="tour-highlights">
+            <div class="tour-highlight">
+              <strong>Immutable Period-Close Checkpoints</strong>
+              <p>Closing a period under <code>Permission::ClosePeriod</code> locks backdated postings and writes verifiable fiscal checkpoints across all 3 entities.</p>
+            </div>
+            <div class="tour-highlight">
+              <strong>IAS 21 / ASC 830 Multi-Currency</strong>
+              <p>Translates P&amp;L at period-average FX, Balance Sheet at closing FX, books CTA to <code>3200</code>, and runs unrealized FX revaluation (<code>6110</code>).</p>
+            </div>
+            <div class="tour-highlight">
+              <strong>Append-Only <code>FB08</code> Reversals</strong>
+              <p>Corrections never erase posted vouchers—every reversal links back to its original entry for a tamper-evident GoBD / SOX trail.</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- Tab 4: Company Books (Owner-Facing 5-Section Vault) -->
+        <article class="tour-panel" role="tabpanel" data-tour-panel="books" hidden>
+          <div class="tour-panel-head">
+            <div>
+              <h3>Owner-Facing Company Books (5 Focused Sections)</h3>
+              <p>Small hardware companies do not need SAP jargon to keep accurate books. Bomcad’s <strong>Books</strong> area runs on the same double-entry ledger with five plain-English sections — <code>Review</code>, <code>Money out</code>, <code>Money in</code>, <code>Banking</code>, and <code>Builds &amp; close</code> — shown here on the Fictional Pump Shop LLC sample vault.</p>
+            </div>
+            <div class="tcode-strip">
+              <span class="tcode teal">Review</span>
+              <span class="tcode teal">Money out / in</span>
+              <span class="tcode teal">Banking</span>
+              <span class="tcode teal">Builds &amp; close</span>
+              <span class="tcode ok">Ledger balanced</span>
+            </div>
+          </div>
+          <div class="tour-shots two-up">
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="books-review-light" aria-label="Zoom Books Review Light">
+                <img src="../images/erp/books-review-light.webp" width="1440" height="900" loading="lazy" alt="Books Review Light showing $1,330.00 bank cash, $100.00 inventory, $600.00 sales revenue, and $382.00 net income">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>Review · Light</strong><span>P&amp;L, balanced balance sheet &amp; reconciled cash (no picker chevron for 1 company)</span></figcaption>
+            </figure>
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="books-review-dark" aria-label="Zoom Books Review Dark">
+                <img src="../images/erp/books-review-dark.webp" width="1440" height="900" loading="lazy" alt="Books Review Dark showing balanced company statements for Fictional Pump Shop LLC">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>Review · Dark</strong><span>Full dark-mode parity across Web, Paired Remote, Mac &amp; iOS</span></figcaption>
+            </figure>
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="books-banking" aria-label="Zoom Books Banking">
+                <img src="../images/erp/books-banking.webp" width="1440" height="900" loading="lazy" alt="Books Banking view showing checking reconciliation and bank statement matching">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>Banking &amp; Statement Matching</strong><span>Import statements and clear bank vs. book differences cleanly</span></figcaption>
+            </figure>
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="books-builds-close" aria-label="Zoom Books Builds and Close">
+                <img src="../images/erp/books-builds-close.webp" width="1440" height="900" loading="lazy" alt="Books Builds and close showing build costing, inventory on hand, and supplier quote comparisons">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>Builds &amp; Close</strong><span>Tie completed assemblies, COGS, and supplier quotes straight into period close</span></figcaption>
+            </figure>
+          </div>
+        </article>
+
+        <!-- Tab 5: Sales & Availability (Dual-SAP S/4 + B1 & Wire) -->
+        <article class="tour-panel" role="tabpanel" data-tour-panel="wire" hidden>
+          <div class="tour-panel-head">
+            <div>
+              <h3>Sales &amp; Availability — Dual-SAP S/4HANA + Business One Audit &amp; Wire</h3>
+              <p>Shadow-audit S/4HANA plants alongside regional SAP Business One subsidiaries without touching live SAP databases. Catch all 6 enterprise failure classes (26 anomalies), auto-plan cross-plant <code>US-01 → MX-01</code> STO rescues, and speak live ANSI EDI X12, SAP IDoc, and S/4HANA OData v4.</p>
+            </div>
+            <div class="tcode-strip">
+              <span class="tcode teal">LTMC</span>
+              <span class="tcode teal">B1if</span>
+              <span class="tcode teal">WE02</span>
+              <span class="tcode teal">OData v4</span>
+              <span class="tcode warn">26 Anomalies Caught</span>
+            </div>
+          </div>
+          <div class="tour-shots one-up">
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="ops-sap-atp" aria-label="Zoom Sales and Availability Dual-SAP Federation">
+                <img src="../images/erp/ops-sap-atp.webp" width="1440" height="900" loading="lazy" alt="Sales and availability view showing DE01 and US01 SAP S/4HANA federated with MX01 SAP Business One, 26 audited discrepancies, and live global ATP tester">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>S/4 + B1 Topology &amp; Global ATP Rescue</strong><span>16 S/4 + 13 B1 CSV codecs · 20-unit MX-01 STO rescue from US-01 · EDI X12 / IDoc / OData v4</span></figcaption>
+            </figure>
+          </div>
+          <div class="tour-highlights">
+            <div class="tour-highlight">
+              <strong>6 Failure Classes Audited Read-Only</strong>
+              <p>Flags Dirty Master Data (M vs. EA UoM), Drifted/Circular BOMs, CAD-to-ERP Drift, IC Re-Key Breaks, GR/IR-to-GL Breaks, and Blind B1 Stockouts.</p>
+            </div>
+            <div class="tour-highlight">
+              <strong>Native ANSI X12 &amp; SAP IDoc</strong>
+              <p>Pure-Rust codecs parse and emit <code>850/855/856/810</code> plus <code>MATMAS05</code>, <code>BOMMAT04</code>, <code>ORDERS05</code>, and <code>INVOIC02</code> with <code>EDI_DC40</code> headers.</p>
+            </div>
+            <div class="tour-highlight">
+              <strong>Live Mounted S/4 OData v4</strong>
+              <p>Serves <code>/sap/opu/odata4/bomcad/$metadata</code> and 5 S/4 API entity sets with recursive-descent <code>$filter</code>/<code>$orderby</code>/<code>$expand</code> and RBAC.</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- Tab 6: Warehouse (WMS/PM) & Phone Shop Floor -->
+        <article class="tour-panel" role="tabpanel" data-tour-panel="wms" hidden>
+          <div class="tour-panel-head">
+            <div>
+              <h3>Warehouse (EWM / Plant Maintenance) &amp; Mobile Shop-Floor Kiosk</h3>
+              <p>Run weighted directed putaway across 14 physical bins and 7 warehouse zones, generate FIFO/FEFO pick waves and GS1 SSCC-18 Handling Units conserved 100% against <code>MATDOC</code>, track equipment meters bridged to APS, and run touch-safe 3D shop-floor travelers on mobile screens.</p>
+            </div>
+            <div class="tcode-strip">
+              <span class="tcode teal">/SCWM/PRDI</span>
+              <span class="tcode teal">LT01</span>
+              <span class="tcode teal">HU02</span>
+              <span class="tcode teal">IP01</span>
+              <span class="tcode teal">IW31</span>
+            </div>
+          </div>
+          <div class="tour-shots two-up">
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="ops-wms-pm" aria-label="Zoom Warehouse Bin Heatmap">
+                <img src="../images/erp/ops-wms-pm.webp" width="1440" height="900" loading="lazy" alt="Warehouse zone and bin occupancy heatmap showing 14 physical bins, 7 occupied slots, 2 pick waves, and 2 SSCC-18 Handling Units">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>Warehouse Zone &amp; Bin Heatmap</strong><span>14 bins · 7 zones · 2 SSCC-18 HUs · 100% MATDOC conservation</span></figcaption>
+            </figure>
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger portrait-fit" data-lightbox="phone-ops-mes" aria-label="Zoom 390px Phone Shop-Floor Kiosk">
+                <img src="../images/erp/phone-ops-mes.webp" width="780" height="1688" loading="lazy" alt="390px Phone Operations Shop floor view showing station queue, QR Shop-Floor Traveler PDF button, and interactive 3D viewer">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>Mobile Shop-Floor Kiosk (<code>390×844</code>)</strong><span>QR Traveler PDF + 3D assembly viewer with <code>Frame</code> control</span></figcaption>
+            </figure>
+          </div>
+          <div class="tour-highlights">
+            <div class="tour-highlight">
+              <strong>Zero Bin-to-GL Drift</strong>
+              <p>Every directed putaway, pick confirmation, cycle count (<code>701/702</code>), and SSCC-18 pack conserves exact quantities against <code>StockLedger</code>.</p>
+            </div>
+            <div class="tour-highlight">
+              <strong>Dual-Trigger PM Meters</strong>
+              <p>Monotonic runtime-hour and cycle-counter ingestion refuses backward tampering and flags overdue preventive maintenance automatically.</p>
+            </div>
+            <div class="tour-highlight">
+              <strong>PM Breakdown → APS CTP Coupling</strong>
+              <p>Logging an unplanned breakdown on <code>WC-DE-CNC</code> computes lost capacity minutes and simulates delivery impact across open WOs.</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- Tab 7: Approvals (Copilots & RBAC Queue) -->
+        <article class="tour-panel" role="tabpanel" data-tour-panel="copilots" hidden>
+          <div class="tour-panel-head">
+            <div>
+              <h3>Approvals — Autonomous Copilots &amp; Event-Sourced RBAC Sign-Off</h3>
+              <p>Three Rust/MCP copilots analyze live shortages with 3D substitute fit checks, validate XML/EDI vendor invoices with 3-way match, and propose SAP S/4+B1 dirty-data repairs—while strict RBAC blocks <code>Role::Agent</code> from self-approving (<code>HTTP 403</code>) and guarantees idempotent execution (<code>HTTP 409</code>).</p>
+            </div>
+            <div class="tcode-strip">
+              <span class="tcode teal">SAP Joule</span>
+              <span class="tcode teal">10 erp_* MCP Tools</span>
+              <span class="tcode danger">Agent → HTTP 403</span>
+              <span class="tcode ok">Idempotent HTTP 409</span>
+            </div>
+          </div>
+          <div class="tour-shots one-up">
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="ops-copilots" aria-label="Zoom Approvals Copilots and RBAC Queue">
+                <img src="../images/erp/ops-copilots.webp" width="1440" height="900" loading="lazy" alt="Bomcad Operations Approvals view showing Shortage plus 3D Fit, XML/EDI Invoice 3-Way Match, and SAP S/4 plus B1 Repair copilots with RBAC human approval queue">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>3 Live Copilots + Human Sign-Off Queue</strong><span>Full 3D clearance, MrpDiff, XML schema &amp; SAP anomaly evidence attached to every proposal</span></figcaption>
+            </figure>
+          </div>
+          <div class="tour-highlights">
+            <div class="tour-highlight">
+              <strong>Shortage + 3D Substitute Fit</strong>
+              <p>Runs What-If MRP shortage analysis AND real <code>bomcad-fit</code> 3D checks on candidate substitutes—disqualifying clashing alternatives automatically.</p>
+            </div>
+            <div class="tour-highlight">
+              <strong>XML / EDI Invoice 3-Way Match</strong>
+              <p>Validates XRechnung UBL, SAT CFDI 4.0, EDI X12 <code>810</code>, or IDoc <code>INVOIC02</code> schemas and runs PO↔GR↔Invoice tolerance matching.</p>
+            </div>
+            <div class="tour-highlight">
+              <strong>Hard RBAC &amp; Audit Guardrails</strong>
+              <p>Agents propose; human roles (<code>Buyer</code>, <code>Planner</code>, <code>Accountant</code>, <code>Engineer</code>, <code>Admin</code>) approve and execute once—double execution returns <code>409</code>.</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- Tab 8: Engineering & Pump-Bracket 4 mm -> 6 mm Agent Revision Loop -->
+        <article class="tour-panel" role="tabpanel" data-tour-panel="engineering" hidden>
+          <div class="tour-panel-head">
+            <div>
+              <h3>Engineering &amp; the Pump-Bracket (4 mm → 6 mm) Agent Revision Loop</h3>
+              <p>Every Engineering project exposes five clean destinations (<code>Parts</code>, <code>Materials</code>, <code>Checks</code>, <code>Changes</code>, <code>Guides</code>) plus human-in-the-loop <strong>Revision requests</strong>. Local agents poll <code>bomcad-revisions pending</code>, rebuild and re-slice in an isolated temp directory without mutating operator files, and return SHA-256 digest-pinned Fit, Slice, and Cost proof.</p>
+            </div>
+            <div class="tcode-strip">
+              <span class="tcode teal">PM-0003</span>
+              <span class="tcode ok">Fit Pass · 0.20 mm</span>
+              <span class="tcode teal">BambuStudio · 9.43 g</span>
+              <span class="tcode">+$0.022 USD</span>
+            </div>
+          </div>
+          <div class="tour-shots two-up">
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="eng-parts-3d" aria-label="Zoom Engineering Parts 3D">
+                <img src="../images/erp/eng-parts-3d.webp" width="1440" height="900" loading="lazy" alt="Engineering Parts 3D showing Pump mount assembly with Frame camera control and Revisions section">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>Engineering · Parts 3D</strong><span>Same selected part across 3D, Print &amp; Fit with single <code>Frame</code> control</span></figcaption>
+            </figure>
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="eng-materials-qty2" aria-label="Zoom Priced Pump Mount Materials">
+                <img src="../images/erp/eng-materials-qty2.webp" width="1440" height="900" loading="lazy" alt="Engineering Materials at build quantity 2 showing $105.23 total material cost and stock breakdown">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>Engineering · Priced Materials</strong><span>$52.62/build · $105.23 for 2 builds · $26.20 to-buy shortage check</span></figcaption>
+            </figure>
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="eng-revisions-drawer" aria-label="Zoom Revision Requests queue drawer">
+                <img src="../images/erp/eng-revisions-drawer.webp" width="1440" height="900" loading="lazy" alt="Revision requests drawer for PM-0003 showing Local .bomcad/ only disclaimer and queued 4 mm to 6 mm request">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>Revision Queue · Local <code>.bomcad/</code></strong><span>Confined SQLite store (<code>0o700</code>/<code>0o600</code>) · <code>applies_changes: false</code></span></figcaption>
+            </figure>
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="eng-revisions-proposal" aria-label="Zoom Verified 4 mm to 6 mm Proposal">
+                <img src="../images/erp/eng-revisions-proposal.webp" width="1440" height="900" loading="lazy" alt="Verified proposal from pump-bracket-worker showing Fit Pass 0.20 mm and fresh BambuStudio 02.08.02.61 slice data">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>Verified Proposal · SHA-256 Pinned</strong><span>Fit Pass 0.20 mm · 156 layers · 9.43 g PETG · 17/17 source files untouched</span></figcaption>
+            </figure>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="erp-section tinted" id="compliance" aria-labelledby="compliance-title">
+    <div class="wrap">
+      <header class="erp-section-head">
+        <div class="erp-kicker"><span class="dot"></span>Document &amp; Reporting Compliance (DRC) + Pure-Rust PDF Engine</div>
+        <h2 id="compliance-title">Inspect sample invoices and tax files.</h2>
+        <p class="lead">Zero per-document external DRC fees and zero external PDF binaries. Every country pack runs over canonical <code>TaxInvoice</code> and validates offline against vendored official XSDs, EN 16931 Schematron rules, GoBD DTDs, OpenSSL RSA-2048 signatures, and NIC JSON Schemas (<strong>17 / 17 passed</strong>).</p>
+      </header>
+
+      <div class="compliance-layout">
+        <figure class="tour-shot-card" style="margin:0">
+          <button type="button" class="shot-trigger" data-lightbox="ops-compliance" aria-label="Zoom 7-Country Compliance and Printable PDFs screen">
+            <img src="../images/erp/ops-compliance.webp" width="1440" height="900" loading="lazy" alt="7-Country Statutory Compliance 100.0% 17/17 pass rate and 6 pure-Rust Printable PDF and Hybrid PDF/A-3b cards">
+            <span class="zoom-badge">Zoom</span>
+          </button>
+          <figcaption><strong>Compliance &amp; Printable PDFs Center</strong><span>100.0% (17 / 17 files passed) · 6 live pure-Rust PDF / PDF/A-3b endpoints</span></figcaption>
+        </figure>
+
+        <div class="country-panel-card" aria-label="7-Country Statutory Validator Selector">
+          <div class="country-tabs" role="tablist" aria-label="Select country jurisdiction">
+            <button type="button" class="country-tab" role="tab" data-country="US" aria-selected="false">US</button>
+            <button type="button" class="country-tab" role="tab" data-country="DE" aria-selected="true">DE / EU</button>
+            <button type="button" class="country-tab" role="tab" data-country="MX" aria-selected="false">MX</button>
+            <button type="button" class="country-tab" role="tab" data-country="FR" aria-selected="false">FR</button>
+            <button type="button" class="country-tab" role="tab" data-country="IT" aria-selected="false">IT</button>
+            <button type="button" class="country-tab" role="tab" data-country="BR" aria-selected="false">BR</button>
+            <button type="button" class="country-tab" role="tab" data-country="IN" aria-selected="false">IN</button>
+          </div>
+          <div class="country-detail-head">
+            <h3 id="country-title">Germany &amp; EU — XRechnung 3.0, Peppol BIS 3.0 &amp; GoBD / GDPdU</h3>
+            <span class="tcode ok" id="country-badge">4 / 4 Checks Passed</span>
+          </div>
+          <dl class="country-dl">
+            <div><dt>Statutory Format</dt><dd id="country-format"></dd></div>
+            <div><dt>Offline Validator</dt><dd id="country-validator"></dd></div>
+            <div><dt>Verified Artifacts</dt><dd id="country-artifacts"></dd></div>
+            <div><dt>Rust Crate</dt><dd><code id="country-crate"></code></dd></div>
+            <div><dt>Related SAP tools</dt><dd id="country-replaces"></dd></div>
+          </dl>
+        </div>
+      </div>
+
+      <!-- 6 Pure-Rust Printable PDF / Hybrid PDF/A-3b Templates -->
+      <h3 style="margin:0 0 0.85rem;font-size:1.18rem;letter-spacing:-0.02em">6 Pure-Rust Printable PDF 1.7 &amp; Hybrid PDF/A-3b Templates (<code>bomcad-docs-pdf</code>)</h3>
+      <div class="pdf-grid">
+        <article class="pdf-card">
+          <div class="pdf-card-top">
+            <h4>Purchase Order</h4>
+            <span class="tcode teal">PDF 1.7</span>
+          </div>
+          <p>Vendor PO with payment terms, plant ship-to, Code128B PO barcode, QR URI, and exact-cent tabular totals.</p>
+          <code>GET /api/docs/pdf/po</code>
+        </article>
+        <article class="pdf-card">
+          <div class="pdf-card-top">
+            <h4>GS1 SSCC-18 Packing Slip</h4>
+            <span class="tcode teal">PDF 1.7</span>
+          </div>
+          <p>SSCC-18 Handling Units, vector Code128B barcodes, lot/serial traceability, and net/gross shipment weights.</p>
+          <code>GET /api/docs/pdf/packing-slip</code>
+        </article>
+        <article class="pdf-card">
+          <div class="pdf-card-top">
+            <h4>Customs Commercial Invoice</h4>
+            <span class="tcode teal">PDF 1.7</span>
+          </div>
+          <p>8-digit HS tariff codes, Country of Origin, Incoterms 2020, and multi-currency FX customs declaration.</p>
+          <code>GET /api/docs/pdf/commercial-invoice</code>
+        </article>
+        <article class="pdf-card">
+          <div class="pdf-card-top">
+            <h4>Serialized CoC</h4>
+            <span class="tcode teal">PDF 1.7</span>
+          </div>
+          <p>As-built serial/lot genealogy, live BOMCAD 3D <code>bomcad-fit</code> clearance measurements (mm), and QA sign-off.</p>
+          <code>GET /api/docs/pdf/coc</code>
+        </article>
+        <article class="pdf-card">
+          <div class="pdf-card-top">
+            <h4>Hybrid Factur-X Invoice</h4>
+            <span class="tcode ok">PDF/A-3b</span>
+          </div>
+          <p>ISO 19005-3 compliant A4 visual invoice with sRGB ICC OutputIntent, XMP metadata, and byte-identical embedded <code>factur-x.xml</code>.</p>
+          <code>GET /api/docs/pdf/hybrid-facturx</code>
+        </article>
+        <article class="pdf-card">
+          <div class="pdf-card-top">
+            <h4>QR Shop-Floor Traveler</h4>
+            <span class="tcode teal">PDF 1.7</span>
+          </div>
+          <p>Scannable vector QR MES URL, Code128B work-order barcode, kit checklist, routing steps, and 3D envelope dims.</p>
+          <code>GET /api/docs/pdf/traveler</code>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="erp-section" id="mac-app" aria-labelledby="mac-app-title">
+    <div class="wrap">
+      <header class="erp-section-head split-head">
+        <div>
+          <div class="erp-kicker"><span class="dot"></span>4 Clients · 1 Shared Rust Engine · 1 Unified 3-Area Hierarchy</div>
+          <h2 id="mac-app-title">Native Mac, Paired Remote PWA, Web &amp; iOS/iPadOS.</h2>
+          <p class="lead">Every client speaks the exact same Engineering, Operations, and Books contracts — switch seamlessly between the unified Native Mac app, end-to-end encrypted Paired Remote PWA, 390px mobile web, and the native SwiftUI iOS/iPadOS companion.</p>
+        </div>
+        <div class="tcode-strip">
+          <span class="tcode ok">Native Mac</span>
+          <span class="tcode teal">E2EE Paired Remote</span>
+          <span class="tcode teal">390px Phone &amp; iOS</span>
+        </div>
+      </header>
+
+      <div class="mac-switcher-bar" role="tablist" aria-label="Bomcad 4-client captures">
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-engineering-light" aria-selected="true">Mac · Engineering (Light)</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-engineering-dark" aria-selected="false">Mac · Engineering (Dark)</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-revisions-light" aria-selected="false">Mac · Revisions (Light)</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-revisions-dark" aria-selected="false">Mac · Revisions (Dark)</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-operations-dark" aria-selected="false">Mac · Operations (Dark)</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-books-light" aria-selected="false">Mac · Books (Light)</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-books-dark" aria-selected="false">Mac · Books (Dark)</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="remote-desktop-3d" aria-selected="false">Remote · 3D</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="remote-desktop-fit" aria-selected="false">Remote · Fit</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="remote-desktop-revisions" aria-selected="false">Remote · Revisions</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="remote-phone-fit" aria-selected="false">Remote Phone · Fit</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="phone-eng-fit" aria-selected="false">Phone · Fit</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="phone-eng-revisions" aria-selected="false">Phone · Revisions</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="phone-books-review" aria-selected="false">Phone · Books</button>
+      </div>
+
+      <div class="mac-stage">
+        <button type="button" class="studio-frame-btn" id="mac-stage-trigger" data-lightbox="mac-engineering-light" aria-label="Zoom full-resolution client screenshot">
+          <img id="mac-stage-img" src="../images/erp/mac-engineering-light.webp" width="1600" height="1000" loading="lazy" alt="Native macOS Bomcad.app Engineering Light">
+          <span class="zoom-badge">Enlarge capture</span>
+        </button>
+        <div class="mac-stage-info">
+          <div>
+            <h3 id="mac-stage-title">Native Mac · Engineering (Light · 1600×1000 Retina)</h3>
+            <p id="mac-stage-desc">Native SwiftUI + Metal viewport with the unified Area switcher (Engineering | Operations | Books), 5 Engineering destinations, [3D | Print | Fit], and Revision Requests.</p>
+          </div>
+          <div class="mac-pill-grid" id="mac-stage-pills">
+            <span class="tcode teal">SwiftUI + Metal</span>
+            <span class="tcode teal">3 Unified Areas</span>
+            <span class="tcode teal">Revision Requests</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="erp-section tinted" id="beyond-sap" aria-labelledby="beyond-sap-title">
+    <div class="wrap">
+      <header class="erp-section-head">
+        <div class="erp-kicker">Geometry-Coupled Operations &amp; Revisions</div>
+        <h2 id="beyond-sap-title">Check the fit of a configured product.</h2>
+        <p class="lead">For teams with 3D models and configuration rules, bomcad checks clearances before a quote goes out, prices engineering changes against live stock, guides shop-floor assembly, and verifies local-agent revision proposals.</p>
+      </header>
+
+      <!-- Live Interactive 3D Stage -->
+      <div class="viewer-stage-grid">
+        <div id="erp-viewer-box">
+          <img class="viewer-poster" src="../images/erp/ops-configurator.webp" width="1440" height="900" loading="lazy" alt="VoltTrack Motorized Cable Reel VT-MCR-600-ATEX live 3D assembly preview">
+          <div class="erp-viewer-overlay-badge">vt-mcr-valid.mesh · 6 solids · 1,072 tris · +2.42 mm cleared</div>
+          <button type="button" class="erp-viewer-gate" id="erp-viewer-gate">
+            <span>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/></svg>
+              Explore 3D Motorized Cable Reel
+            </span>
+          </button>
+          <button type="button" class="erp-viewer-done" id="erp-viewer-done" hidden>Done</button>
+        </div>
+
+        <aside class="viewer-sidebar" aria-label="3D Motorized Cable Reel telemetry and pick readout">
+          <div>
+            <div class="tcode-strip" style="margin-bottom:0.65rem">
+              <span class="tcode teal">&lt;bomcad-viewer&gt;</span>
+              <span class="tcode ok">6/6 Fit Cleared</span>
+              <span class="tcode">VT-MCR-600-ATEX</span>
+            </div>
+            <h3>Live 3D Pick-to-ERP Stage</h3>
+            <p>Orbit the watertight <strong>VoltTrack Motorized Cable Reel</strong> directly in WebGL 2. Use <strong>Frame</strong> (<kbd>F</kbd>) to recenter, or switch to <strong>Pick</strong> and select any face or edge — BOMCAD emits the exact geometric pick string used by Configurator, Shop floor genealogy, Field service Pick-to-Spare, and MCP agents.</p>
+
+            <ul class="viewer-fact-list">
+              <li><span>Parametric Family</span><strong><code>VT-MCR</code> · 600 mm ATEX Drum</strong></li>
+              <li><span>Tightest Clearance</span><strong style="color:var(--erp-ok)">+2.42 mm (cable_pack ↔ reel_drum)</strong></li>
+              <li><span>Mesh Envelope</span><strong>860.0 × 600.0 × 740.0 mm</strong></li>
+              <li><span>Standard Cost (<code>CK11N</code>)</span><strong>$3,809.50 USD</strong></li>
+            </ul>
+          </div>
+
+          <div class="pick-console">
+            <div class="pick-console-head">
+              <span>Live Geometry Pick Output</span>
+              <button type="button" id="erp-pick-copy" class="cw-quick-btn" hidden>Copy pick</button>
+            </div>
+            <pre aria-live="polite"><code id="erp-pick-line">Click "Explore 3D Motorized Cable Reel", switch to Pick mode, and select any face or edge to inspect live pick coordinates…</code></pre>
+            <p class="viewer-error" id="erp-viewer-error" role="status"></p>
+          </div>
+        </aside>
+      </div>
+
+      <!-- 4-Card Visual Proof Grid -->
+      <div class="beyond-grid">
+        <!-- Proof 1: 3D Configurator & Engineering Fit -->
+        <article class="proof-card">
+          <div class="proof-card-top">
+            <div>
+              <span class="proof-card-num">01 / CONFIGURATOR &amp; FIT</span>
+              <span class="tcode ok" id="cpq-proof-status" style="margin-left:0.4rem">Verified · +2.42 mm · 0 Clashes</span>
+            </div>
+            <div class="seg-group" role="group" aria-label="Toggle Configurator vs Engineering Fit">
+              <button type="button" data-cpq-mode="cpq" aria-pressed="true">Configurator</button>
+              <button type="button" data-cpq-mode="fit" aria-pressed="false">Engineering Fit</button>
+            </div>
+          </div>
+          <button type="button" class="shot-trigger" id="cpq-proof-trigger" data-lightbox="ops-configurator" aria-label="Inspect 3D Configurator screenshot in Lightbox">
+            <img id="cpq-proof-img" src="../images/erp/ops-configurator.webp" width="1440" height="900" loading="lazy" alt="3D Variant Configurator verified with +2.42 mm clearance and 0 clashes">
+            <span class="zoom-badge">Zoom</span>
+          </button>
+          <div class="proof-card-body">
+            <h3>Quote-Time 3D Fit Verification (<code>CU50</code> + <code>bomcad-fit</code>)</h3>
+            <p id="cpq-proof-note">Declarative variant solver builds live parametric <code>.mesh</code> geometry and runs all 6 <code>bomcad-fit</code> clearance checks — clearing +2.42 mm quotes and blocking interfering IEC132 + Compact 400 mm builds automatically.</p>
+            <div class="proof-metrics-row">
+              <span class="tcode teal">CU41 · CU50 · AVC</span>
+              <span class="tcode">Frame Control</span>
+              <span class="tcode">Super-BOM + Routing</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Proof 2: Engineering Changes & ETO WBS/EVM -->
+        <article class="proof-card">
+          <div class="proof-card-top">
+            <div>
+              <span class="proof-card-num">02 / ENGINEERING CHANGES</span>
+              <span class="tcode ok" style="margin-left:0.4rem">$365k BAC · CPI 1.405 · 3D ECO</span>
+            </div>
+            <span class="tcode teal">CJ20N · CC01</span>
+          </div>
+          <button type="button" class="shot-trigger" data-lightbox="ops-eto-ecm" aria-label="Inspect Engineering changes and ETO project screenshot in Lightbox">
+            <img src="../images/erp/ops-eto-ecm.webp" width="1440" height="900" loading="lazy" alt="Engineering changes view showing Port of Tacoma ETO WBS hierarchy, $365,000 BAC, CPI 1.405, and 3D ECO Blast Radius tab">
+            <span class="zoom-badge">Zoom</span>
+          </button>
+          <div class="proof-card-body">
+            <h3>ETO Projects &amp; 3D ECO Blast Radius (<code>CJ20N</code> + <code>CC01</code>)</h3>
+            <p>Track multi-phase WBS budgets, earned value (<code>CPI 1.405</code>, <code>SPI 1.000</code>), and Q-stock beside volumetric <code>bomcad-compare</code> mesh diffs pricing stock, open POs, and WIP exposure before ECO approval.</p>
+            <div class="proof-metrics-row">
+              <span class="tcode teal">AENR · CS15 · CNE5</span>
+              <span class="tcode">UseAsIs / Rework / Scrap</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Proof 3: Live 3D Shop-Floor Kiosk -->
+        <article class="proof-card">
+          <div class="proof-card-top">
+            <div>
+              <span class="proof-card-num">03 / SHOP FLOOR</span>
+              <span class="tcode ok" id="mes-proof-status" style="margin-left:0.4rem">1440×900 Station Kiosk · GREEN +2.42 mm</span>
+            </div>
+            <div class="seg-group" role="group" aria-label="Toggle Shop floor desktop vs phone kiosk view">
+              <button type="button" data-mes-mode="desktop" aria-pressed="true">Desktop</button>
+              <button type="button" data-mes-mode="phone" aria-pressed="false">Phone 390px</button>
+            </div>
+          </div>
+          <button type="button" class="shot-trigger" id="mes-proof-trigger" data-lightbox="ops-mes" aria-label="Inspect 3D Shop-Floor Kiosk screenshot in Lightbox">
+            <img id="mes-proof-img" src="../images/erp/ops-mes.webp" width="1440" height="900" loading="lazy" alt="3D Shop-Floor Kiosk with live clearance overlays, Frame control, and operator timer">
+            <span class="zoom-badge">Zoom</span>
+          </button>
+          <div class="proof-card-body">
+            <h3>Live 3D Shop-Floor Kiosk (<code>CO11N</code> + <code>&lt;bomcad-viewer&gt;</code>)</h3>
+            <p>Touch-first station controls lock Start/Pause/Resume/Complete targets at <code>≥48px</code> even when planners use Dense mode. Binds live clearance badges (<code>+2.42 mm</code>, <code>+20.00 mm</code>), labor timers, genealogy, and QR Traveler PDFs.</p>
+            <div class="proof-metrics-row">
+              <span class="tcode teal">SAP DM · CO11N · QA32</span>
+              <span class="tcode">QR Shop-Floor Traveler PDF</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Proof 4: 20-Year As-Built 3D Field Digital Twin -->
+        <article class="proof-card">
+          <div class="proof-card-top">
+            <div>
+              <span class="proof-card-num">04 / FIELD SERVICE</span>
+              <span class="tcode ok" style="margin-left:0.4rem">12.5-Yr Asset → 3-Hop ECO → $2,024 Quote</span>
+            </div>
+            <span class="tcode teal">IE01 · IB51 · Pick-to-Spare</span>
+          </div>
+          <button type="button" class="shot-trigger" data-lightbox="ops-field" aria-label="Inspect Field Service 3D Digital Twin screenshot in Lightbox">
+            <img src="../images/erp/ops-field.webp" width="1440" height="900" loading="lazy" alt="Field service 3D Digital Twin resolving a 3-hop ECO spare quote from a 3D face pick">
+            <span class="zoom-badge">Zoom</span>
+          </button>
+          <div class="proof-card-body">
+            <h3>20-Year As-Built 3D Field Digital Twin (<code>IE01</code> / <code>IB51</code>)</h3>
+            <p>Every shipped serial freezes its commit-pinned <code>.mesh</code> and recursive component tree. Click <code>slip_ring_housing</code> on 2014 crane reel <code>VT-MCR-2014-0042</code> → walks 3 ECO hops (<code>VT-BRUSH-V1 → V4</code>) + 1 adapter kit → emits a <code>$2,024.00</code> quote.</p>
+            <div class="proof-metrics-row">
+              <span class="tcode teal">IW51 · OINS · MCP erp_pick_spare</span>
+              <span class="tcode">GL 4200 Aftermarket</span>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <!-- Proof 5 Banner: Verified Pump-Bracket Agent Revision Loop -->
+      <div class="fifth-proof-banner">
+        <div>
+          <div class="tcode-strip" style="margin-bottom:0.45rem">
+            <span class="proof-card-num">05 / AGENT REVISIONS</span>
+            <span class="tcode teal">bomcad-revisions CLI</span>
+            <span class="tcode ok">0.20 mm Fit · 9.43 g PETG · +$0.022</span>
+            <span class="tcode">applies_changes: false</span>
+          </div>
+          <h3>Human-in-the-Loop Pump-Bracket Revision Loop (4 mm → 6 mm)</h3>
+          <p>Queue a revision request from Web, Mac, Paired Remote, or iOS. Local agents rebuild and re-slice in an isolated temp directory (<code>BambuStudio 02.08.02.61</code>, 156 layers, 36m 56s) and submit SHA-256 digest-pinned proposals into <code>.bomcad/revisions.sqlite</code> for explicit human sign-off — leaving 17/17 operator source files untouched.</p>
+        </div>
+        <button type="button" class="button quiet" data-lightbox="eng-revisions-proposal">Inspect verified proposal</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="erp-section" id="benchmarks" aria-labelledby="benchmarks-title">
+    <div class="wrap">
+      <header class="erp-section-head">
+        <div class="erp-kicker">Try the samples locally</div>
+        <h2 id="benchmarks-title">Run VoltTrack or Pump Mount on your computer.</h2>
+        <p class="lead">With Rust installed, open a terminal in the <a href="https://github.com/derekbreden/bomcad">bomcad source folder</a>. Start either the 3-plant VoltTrack workspace or the Pump Mount engineering project, then open <code>localhost:3480</code> in your browser.</p>
+      </header>
+
+      <!-- Run-It-Yourself CLI Command Blocks -->
+      <div class="cli-grid" aria-label="Run it yourself CLI commands">
+        <div class="cli-card">
+          <div class="cli-card-head">
+            <span>VoltTrack FY2026 (Operations + Books)</span>
+            <button type="button" class="cli-copy-btn" data-copy-cli>Copy</button>
+          </div>
+          <pre><code>cargo run -p bomcad-volttrack-sim -- --out ./volttrack
+cargo run -p bomcad-server -- --workspace ./volttrack</code></pre>
+        </div>
+        <div class="cli-card">
+          <div class="cli-card-head">
+            <span>Pump Mount (Engineering + Revisions)</span>
+            <button type="button" class="cli-copy-btn" data-copy-cli>Copy</button>
+          </div>
+          <pre><code>cargo run -p bomcad-server -- --workspace examples/pump-mount
+# Open http://127.0.0.1:3480/#engineering/parts</code></pre>
+        </div>
+        <div class="cli-card">
+          <div class="cli-card-head">
+            <span>Pump-Bracket Agent Revision Worker</span>
+            <button type="button" class="cli-copy-btn" data-copy-cli>Copy</button>
+          </div>
+          <pre><code>python3 examples/agents/pump-bracket/worker.py \
+  --project /path/to/pump-mount-copy --once</code></pre>
+        </div>
+      </div>
+
+      <!-- 4 Enterprise Reference Docs Links -->
+      <div class="ref-doc-grid" aria-label="Enterprise ERP Reference Documentation">
+        <a class="ref-doc-card" href="../reference/erp-architecture/">
+          <span class="tcode teal" style="align-self:flex-start">Architecture</span>
+          <strong>ERP Architecture →</strong>
+          <p>Progressive formality (Tier 0–4), all 22 Rust ERP crates, dual-SAP S/4 + B1 federation, 7-country packs, and verified benchmarks.</p>
+        </a>
+        <a class="ref-doc-card" href="../reference/sap-crosswalk/">
+          <span class="tcode teal" style="align-self:flex-start">114 Entries</span>
+          <strong>SAP T-Code Crosswalk →</strong>
+          <p>Find related workflows by transaction, table, or Business One document.</p>
+        </a>
+        <a class="ref-doc-card" href="../reference/erp-contracts/">
+          <span class="tcode teal" style="align-self:flex-start">GL 1100–6110</span>
+          <strong>ERP Data &amp; GL Contracts →</strong>
+          <p>Append-only EventStore persistence, canonical chart of accounts, RBAC permission matrix, and compliance boundaries.</p>
+        </a>
+        <a class="ref-doc-card" href="../reference/server-api/">
+          <span class="tcode teal" style="align-self:flex-start">REST · SSE · OData v4</span>
+          <strong>Server &amp; Revisions API →</strong>
+          <p>Workspace bundle layout, Engineering Revisions, Books, REST + SSE + mounted S/4 OData v4 endpoints, and RBAC headers.</p>
+        </a>
+      </div>
+    </div>
+  </section>
 </main>
-<script type="module" src="./erp-site.js?v=3"></script>
+
+<footer class="site">
+  <div class="bar">
+    <p>bomcad is open source under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+    <nav aria-label="More information">
+      <a href="../">Overview</a>
+      <a href="../reference/">Reference</a>
+      <a href="../support/">Support</a>
+      <a href="../privacy/">Privacy</a>
+      <a href="https://github.com/derekbreden/bomcad/blob/main/THIRD-PARTY.md">Third-party notices</a>
+    </nav>
+  </div>
+</footer>
+
+<!-- Global Accessible Full-Screen Lightbox Zoom Modal -->
+<dialog id="erp-lightbox" class="erp-lightbox" aria-labelledby="lb-title">
+  <div class="lb-shell">
+    <header class="lb-header">
+      <div class="lb-title-wrap">
+        <h3 id="lb-title">Screenshot Preview</h3>
+      </div>
+      <div class="lb-actions">
+        <span class="soft num" id="lb-counter" style="font-size:0.8rem;margin-right:0.35rem">1 / 41</span>
+        <button type="button" class="lb-btn" id="lb-prev" aria-label="Previous capture">← Prev</button>
+        <button type="button" class="lb-btn" id="lb-next" aria-label="Next capture">Next →</button>
+        <button type="button" class="lb-btn" id="lb-close" aria-label="Close lightbox">✕ Esc</button>
+      </div>
+    </header>
+    <div class="lb-stage">
+      <img id="lb-img" src="../images/erp/overview-light-comfortable.webp" width="1440" height="900" alt="">
+    </div>
+    <footer class="lb-footer">
+      <p class="lb-caption" id="lb-caption"></p>
+      <div class="tcode-strip" id="lb-tcodes"></div>
+    </footer>
+  </div>
+</dialog>
+
+<script type="module" src="./erp-site.js?v=4"></script>
 </body>
 </html>

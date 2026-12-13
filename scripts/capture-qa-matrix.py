@@ -323,7 +323,9 @@ class ChromeCdpSession:
 
     def start(self) -> None:
         port = find_free_port()
-        self._profile_dir = tempfile.TemporaryDirectory(prefix="bomcad-qa-chrome-")
+        self._profile_dir = tempfile.TemporaryDirectory(
+            prefix="bomcad-qa-chrome-", ignore_cleanup_errors=True
+        )
         cmd = [
             str(self.chrome_bin),
             "--headless=new",
@@ -342,6 +344,7 @@ class ChromeCdpSession:
             "--hide-scrollbars",
             "--enable-webgl",
             "--ignore-gpu-blocklist",
+            "--disable-features=BackForwardCache",
             "--window-size=1440,900",
             "about:blank",
         ]
@@ -513,7 +516,10 @@ class ChromeCdpSession:
                     pass
             self._proc = None
         if self._profile_dir:
-            self._profile_dir.cleanup()
+            try:
+                self._profile_dir.cleanup()
+            except Exception:
+                pass
             self._profile_dir = None
 
 
@@ -986,6 +992,35 @@ def _configure_web_erp_prefs(
             localStorage.setItem("bomcad.erp.role", {json.dumps(role)});
             localStorage.setItem("bomcad.erp.sidebarCollapsed", "0");
           }} catch {{}}
+          try {{
+            const OrigES = window.EventSource;
+            if (typeof OrigES === "function" && !window.__qaEventSourceWrapped) {{
+              window.__qaEventSourceWrapped = true;
+              const openStreams = new Set();
+              window.__qaCloseStreams = () => {{
+                for (const s of Array.from(openStreams)) {{
+                  try {{ s.close(); }} catch {{}}
+                  openStreams.delete(s);
+                }}
+              }};
+              window.EventSource = function QaEventSource(url, config) {{
+                const inst = new OrigES(url, config);
+                openStreams.add(inst);
+                const origClose = inst.close.bind(inst);
+                inst.close = () => {{
+                  openStreams.delete(inst);
+                  return origClose();
+                }};
+                return inst;
+              }};
+              window.EventSource.prototype = OrigES.prototype;
+              window.EventSource.CONNECTING = OrigES.CONNECTING;
+              window.EventSource.OPEN = OrigES.OPEN;
+              window.EventSource.CLOSED = OrigES.CLOSED;
+              window.addEventListener("pagehide", window.__qaCloseStreams);
+              window.addEventListener("beforeunload", window.__qaCloseStreams);
+            }}
+          }} catch {{}}
         }})();
         """
     )
@@ -1014,6 +1049,12 @@ def _capture_page(
     assert_books_no_chevron: bool = False,
     assert_remote_no_chevron: bool = False,
 ) -> CaptureRecord:
+    # Close any live SSE EventSource streams before navigating away so Chrome's
+    # 6-connection HTTP/1.1 per-origin pool never saturates across captures.
+    try:
+        cdp.eval_js("window.__qaCloseStreams?.()", await_promise=False)
+    except Exception:
+        pass
     # Navigate through about:blank first so WebGL contexts, drawers, and SPA hash
     # caches reset deterministically between captures (no stale DOM or context cap).
     cdp.navigate("about:blank")
@@ -1021,12 +1062,13 @@ def _capture_page(
     cdp.reset_errors()
     cdp.navigate(url)
     cdp.wait_for("location.href !== 'about:blank' && document.readyState === 'complete'", timeout=15.0)
-    cdp.wait_for(wait_js, timeout=18.0)
+    wait_ok = cdp.wait_for(wait_js, timeout=20.0)
 
+    post_wait_ok = True
     if extra_action_js:
         cdp.eval_js(extra_action_js, await_promise=True)
         if post_wait_js:
-            cdp.wait_for(post_wait_js, timeout=15.0)
+            post_wait_ok = cdp.wait_for(post_wait_js, timeout=15.0)
 
     time.sleep(settle_seconds)
     audit = cdp.eval_js(_DOM_AUDIT_JS, await_promise=False) or {}
@@ -1038,6 +1080,7 @@ def _capture_page(
     privacy_hits = check_privacy_text(str(audit.get("text") or ""))
 
     checks: dict[str, Any] = dict(custom_checks or {})
+    checks["wait_ready"] = bool(wait_ok and post_wait_ok)
     if assert_viewer_frame:
         btns = audit.get("viewerFrameButtons") or []
         checks["viewer_frame_button"] = bool(btns) and all(b == "Frame" for b in btns)
@@ -1096,12 +1139,14 @@ def _capture_page(
 # ============================================================================
 
 
-def _collect_pump_remote_snapshot(pump_dir: Path, bomcad_bin: Path, server_base: str) -> dict[str, Any]:
-    """Build real Pump Mount RPC payloads from ``bomcad --no-daemon`` + live ``bomcad-server``."""
+def _collect_pump_remote_snapshot(
+    pump_dir: Path, bomcad_bin: Path, server_base: str, render_cache_dir: Path
+) -> dict[str, Any]:
+    """Build real Pump Mount RPC payloads & rendered PNGs from ``bomcad --no-daemon`` + live ``bomcad-server``."""
 
-    def _run_bomcad(*args: str) -> dict[str, Any]:
+    def _run_bomcad(root: Path, *args: str) -> dict[str, Any]:
         proc = subprocess.run(
-            [str(bomcad_bin), "--no-daemon", "--json", "--root", str(pump_dir), *args],
+            [str(bomcad_bin), "--no-daemon", "--json", "--root", str(root), *args],
             env=sanitized_env(),
             capture_output=True,
             text=True,
@@ -1113,9 +1158,42 @@ def _collect_pump_remote_snapshot(pump_dir: Path, bomcad_bin: Path, server_base:
 
     _, eng_reply = http_json(f"{server_base}/api/engineering", headers={"X-Bomcad-Role": "engineer"})
     eng_data = eng_reply.get("data") or {}
-    checks_res = _run_bomcad("checks")
-    bom_res = _run_bomcad("bom", "PM-0001", "plan=1", "quantity=1")
-    print_res = _run_bomcad("print", "PM-0003")
+    checks_res = _run_bomcad(pump_dir, "checks")
+    bom_res = _run_bomcad(pump_dir, "bom", "PM-0001", "plan=1", "quantity=1")
+    bom_q2_res = _run_bomcad(pump_dir, "bom", "PM-0001", "plan=1", "quantity=2")
+    print_res = _run_bomcad(pump_dir, "print", "PM-0003")
+    fit_pump_bracket = _run_bomcad(pump_dir, "fit", "PM-0003", "fit=pump-on-bracket")
+    fit_cover_pump = _run_bomcad(pump_dir, "fit", "PM-0006", "fit=cover-over-pump")
+
+    # Render real part thumbnails + fit clearance maps in a scratch copy so pump_dir stays 100% read-only.
+    render_cache_dir.mkdir(parents=True, exist_ok=True)
+    thumbs: dict[str, str] = {}
+    renders: dict[str, str] = {}
+    with tempfile.TemporaryDirectory(prefix="bomcad-remote-render-") as rtmp:
+        r_copy = copy_clean_pump_mount(Path(rtmp) / "pump")
+        for p in eng_data.get("parts") or []:
+            pid = str(p.get("id") or "")
+            if not pid or not p.get("model_url"):
+                continue
+            try:
+                pic = _run_bomcad(r_copy, "picture", "3d", pid, "width=320", "height=240")
+                src_out = Path(str(pic.get("out") or ""))
+                if src_out.is_file():
+                    dst = render_cache_dir / f"thumb-{pid}.png"
+                    shutil.move(str(src_out), str(dst))
+                    thumbs[pid] = str(dst)
+            except Exception:
+                pass
+        for fid in ("pump-on-bracket", "cover-over-pump"):
+            try:
+                pic = _run_bomcad(r_copy, "picture", "fit", fid, "width=800", "height=600", "map=true")
+                src_out = Path(str(pic.get("out") or ""))
+                if src_out.is_file():
+                    dst = render_cache_dir / f"fit-{fid}.png"
+                    shutil.move(str(src_out), str(dst))
+                    renders[fid] = str(dst)
+            except Exception:
+                pass
 
     parts_items = []
     for p in eng_data.get("parts") or []:
@@ -1147,7 +1225,14 @@ def _collect_pump_remote_snapshot(pump_dir: Path, bomcad_bin: Path, server_base:
         "checks": checks_res.get("checks") or [],
         "counts": checks_res.get("counts") or {},
         "bom": bom_res,
+        "bom_q2": bom_q2_res,
         "print": print_res,
+        "fits": {
+            "pump-on-bracket": fit_pump_bracket,
+            "cover-over-pump": fit_cover_pump,
+        },
+        "thumbs": thumbs,
+        "renders": renders,
     }
 
 
@@ -1193,6 +1278,7 @@ def _build_remote_harness_html(snapshot: dict[str, Any]) -> str:
           return {{ checks: SNAP.checks, counts: SNAP.counts }};
         }}
         if (method === "build.plan" || method === "bom") {{
+          if (Number(req?.quantity) === 2 && SNAP.bom_q2) return SNAP.bom_q2;
           return SNAP.bom;
         }}
         if (method === "print.summary") {{
@@ -1208,13 +1294,21 @@ def _build_remote_harness_html(snapshot: dict[str, Any]) -> str:
           }};
         }}
         if (method === "fit.measure") {{
+          const fid = req?.fit || req?.name || "pump-on-bracket";
+          if (fid === "cover-over-pump" && SNAP.fits?.["cover-over-pump"]) {{
+            return SNAP.fits["cover-over-pump"];
+          }}
+          if (SNAP.fits?.["pump-on-bracket"]) {{
+            return SNAP.fits["pump-on-bracket"];
+          }}
           return {{
             a: "pump",
             b: "bracket",
-            least_mm: 0.2,
+            state: "fits",
+            least: {{ mm: 0.2 }},
             interference_mm3: 0.0,
-            verdict: "fits",
-            meant: "0.05 to 0.30 mm clearance (fixed)",
+            meant: [0.05, 0.3],
+            travel: {{ free_mm: 100.0, meant_mm: null }},
             summary: "Fits. Least clearance 0.200 mm (meant 0.05 to 0.30).",
           }};
         }}
@@ -1301,7 +1395,11 @@ class ManagedRemoteHarnessServer:
     def __init__(self, pump_dir: Path, bomcad_server_url: str, snapshot: dict[str, Any]) -> None:
         self.pump_dir = pump_dir.resolve()
         self.bomcad_server_url = bomcad_server_url
-        self.html = _build_remote_harness_html(snapshot).encode("utf-8")
+        self.thumbs: dict[str, Path] = {k: Path(v) for k, v in (snapshot.get("thumbs") or {}).items()}
+        self.renders: dict[str, Path] = {k: Path(v) for k, v in (snapshot.get("renders") or {}).items()}
+        # Strip host filesystem paths before serializing SNAP into browser HTML (privacy hygiene).
+        public_snap = {k: v for k, v in snapshot.items() if k not in ("thumbs", "renders")}
+        self.html = _build_remote_harness_html(public_snap).encode("utf-8")
         self.port = find_free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
         self._httpd: http.server.ThreadingHTTPServer | None = None
@@ -1311,6 +1409,8 @@ class ManagedRemoteHarnessServer:
         pump_dir = self.pump_dir
         html_bytes = self.html
         upstream = self.bomcad_server_url
+        thumbs_map = self.thumbs
+        renders_map = self.renders
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, _fmt: str, *_args: Any) -> None:
@@ -1347,6 +1447,20 @@ class ManagedRemoteHarnessServer:
                 if parsed.path == "/asset":
                     qs = urllib.parse.parse_qs(parsed.query)
                     raw_p = (qs.get("p") or [""])[0]
+                    if raw_p.startswith("/api/thumb"):
+                        sub = urllib.parse.parse_qs(urllib.parse.urlparse(raw_p).query)
+                        name = (sub.get("name") or [""])[0]
+                        png = thumbs_map.get(name) or thumbs_map.get("PM-0001")
+                        if png and png.is_file():
+                            self._send(200, png.read_bytes(), "image/png")
+                            return
+                    if raw_p.startswith("/api/render"):
+                        png = renders_map.get("pump-on-bracket")
+                        if "cover-over-pump" in raw_p and "cover-over-pump" in renders_map:
+                            png = renders_map["cover-over-pump"]
+                        if png and png.is_file():
+                            self._send(200, png.read_bytes(), "image/png")
+                            return
                     if raw_p.startswith("/api/scene"):
                         asset = pump_dir / "cad" / "pump-mount.mesh"
                         self._send(200, asset.read_bytes(), "application/octet-stream")
@@ -1518,6 +1632,39 @@ def run_engineering_web_captures(
                         wait_js="Boolean(document.querySelector('[data-revisions]'))",
                         extra_action_js="document.querySelector('[data-revisions]')?.click()",
                         post_wait_js="Boolean(document.querySelector('#inspector-drawer .rev-card'))",
+                    )
+                )
+                records.append(
+                    _capture_page(
+                        cdp,
+                        suite="web-desktop",
+                        name="eng-revisions-proposal-approve",
+                        out_file=d_out / "eng-revisions-proposal-approve.png",
+                        url=f"{srv.base_url}/#engineering/parts?part=PM-0003&mode=fit",
+                        width=1440,
+                        height=900,
+                        scale=1.0,
+                        theme="light",
+                        density="comfortable",
+                        wait_js="Boolean(document.querySelector('[data-revisions]'))",
+                        extra_action_js="""
+                        (async () => {
+                          document.querySelector('[data-revisions]')?.click();
+                          for (let i = 0; i < 40; i++) {
+                            const btn = document.querySelector('#inspector-drawer .rev-card [data-rev-action="approve"]');
+                            if (btn) {
+                              btn.click();
+                              await new Promise((r) => setTimeout(r, 180));
+                              const target = document.querySelector('#inspector-drawer .rev-proposal')
+                                || document.querySelector('#inspector-drawer .rev-card');
+                              target?.scrollIntoView({ block: 'start' });
+                              break;
+                            }
+                            await new Promise((r) => setTimeout(r, 150));
+                          }
+                        })()
+                        """,
+                        post_wait_js="Boolean(document.querySelector('#inspector-drawer .rev-panel-approve'))",
                     )
                 )
                 records.append(
@@ -1703,7 +1850,7 @@ def run_engineering_web_captures(
                         scale=2.0,
                         theme="light",
                         density="comfortable",
-                        wait_js="Boolean(document.querySelector('#area-menu summary'))",
+                        wait_js=viewer_ready,
                         extra_action_js="document.querySelector('#area-menu')?.setAttribute('open', '')",
                         post_wait_js="document.querySelector('#area-menu')?.hasAttribute('open')",
                     )
@@ -1727,7 +1874,8 @@ def run_operations_and_books_captures(
         with ChromeCdpSession(chrome_bin) as cdp:
             stage_loaded = (
                 "document.querySelector('#main-stage') && "
-                "!document.querySelector('#main-stage .loading-shell')"
+                "!document.querySelector('#main-stage .loading-shell') && "
+                "!document.querySelector('#main-stage .spinner')"
             )
 
             if run_desktop:
@@ -1821,8 +1969,8 @@ def run_operations_and_books_captures(
                         theme="light",
                         density="comfortable",
                         wait_js=stage_loaded,
-                        extra_action_js="document.querySelector('[data-part-id]')?.click()",
-                        post_wait_js="Boolean(document.querySelector('#inspector-drawer'))",
+                        extra_action_js="document.querySelector('[data-part-360]')?.click()",
+                        post_wait_js="Boolean(document.querySelector('#inspector-drawer .part360-root') && !document.querySelector('#inspector-drawer .spinner'))",
                     )
                 )
 
@@ -1945,7 +2093,10 @@ def run_remote_pwa_captures(
         )
 
     r_out = out_dir / "remote"
-    with ManagedBomcadServer(server_bin, pump_dir, default_role="engineer") as srv:
+    with (
+        tempfile.TemporaryDirectory(prefix="bomcad-remote-cache-") as cache_str,
+        ManagedBomcadServer(server_bin, pump_dir, default_role="engineer") as srv,
+    ):
         seed_pump_revision_if_empty(
             srv.base_url,
             pump_dir,
@@ -1953,7 +2104,9 @@ def run_remote_pwa_captures(
             revisions_bin=revisions_bin,
             no_slicer=no_slicer,
         )
-        snapshot = _collect_pump_remote_snapshot(pump_dir, bomcad_bin, srv.base_url)
+        snapshot = _collect_pump_remote_snapshot(
+            pump_dir, bomcad_bin, srv.base_url, Path(cache_str)
+        )
 
         with ManagedRemoteHarnessServer(pump_dir, srv.base_url, snapshot) as harness:
             with ChromeCdpSession(chrome_bin) as cdp:
@@ -2006,7 +2159,7 @@ def run_remote_pwa_captures(
                         scale=1.0,
                         theme="light",
                         density="comfortable",
-                        wait_js=ready_js,
+                        wait_js=f"{ready_js} && Array.from(document.querySelectorAll('.bc-part-card img')).slice(0, 4).every(i => i.complete && i.naturalWidth > 0)",
                         assert_remote_no_chevron=True,
                     )
                 )
@@ -2043,7 +2196,7 @@ def run_remote_pwa_captures(
                         density="comfortable",
                         wait_js=ready_js,
                         extra_action_js=select_bracket_then_fit_js,
-                        post_wait_js="Boolean(document.querySelector('[data-mode=\"fit\"][aria-selected=\"true\"]'))",
+                        post_wait_js="Boolean(document.querySelector('[data-mode=\"fit\"][aria-selected=\"true\"]')) && (document.body.innerText || '').includes('0.20')",
                         assert_remote_no_chevron=True,
                     )
                 )
@@ -2116,7 +2269,7 @@ def run_remote_pwa_captures(
                         scale=2.0,
                         theme="light",
                         density="comfortable",
-                        wait_js=ready_js,
+                        wait_js=f"{ready_js} && Array.from(document.querySelectorAll('.bc-part-card img')).slice(0, 4).every(i => i.complete && i.naturalWidth > 0)",
                     )
                 )
                 records.append(
@@ -2133,7 +2286,7 @@ def run_remote_pwa_captures(
                         density="comfortable",
                         wait_js=ready_js,
                         extra_action_js=select_bracket_then_fit_js,
-                        post_wait_js="Boolean(document.querySelector('[data-mode=\"fit\"][aria-selected=\"true\"]'))",
+                        post_wait_js="Boolean(document.querySelector('[data-mode=\"fit\"][aria-selected=\"true\"]')) && (document.body.innerText || '').includes('0.20')",
                     )
                 )
                 records.append(

@@ -65,7 +65,7 @@
   cursor: zoom-in;
   background: var(--panel);
 }
-#erp-workflows .wf-image img { width: 100%; display: block; aspect-ratio: 16 / 9; height: auto; object-fit: contain; }
+#erp-workflows .wf-image img { width: 100%; display: block; aspect-ratio: 16 / 10; height: auto; object-fit: contain; }
 #erp-workflows figcaption, #erp-workflows figcaption > span, #erp-workflows .wf-zoom, #erp-workflows .wf-tools {
   display: flex;
   gap: 0.85rem;
