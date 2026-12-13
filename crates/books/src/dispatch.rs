@@ -123,7 +123,10 @@ pub fn dispatch_json(op: &str, mut params: Value) -> ErpResult<Value> {
         "books.invoices.pdf" => {
             let ws = open_ws(&params)?;
             let inv_id = req_str(&params, "invoice_id")?;
-            let bytes = render_domestic_invoice_pdf(&ws, &inv_id)?;
+            let bytes = match opt_date(&params, "as_of")? {
+                Some(day) => crate::pdf::render_invoice_as_of(&ws, &inv_id, day)?,
+                None => render_domestic_invoice_pdf(&ws, &inv_id)?,
+            };
             Ok(json!({
                 "invoice_id": inv_id,
                 "filename": format!("invoice-{inv_id}.pdf"),

@@ -4,19 +4,47 @@ use bomcad_docs_pdf::{
 use bomcad_erp_core::{ErpError, ErpResult};
 use rust_decimal::Decimal;
 
-use crate::builds_sales::list_customer_invoices;
+use crate::builds_sales::{BooksInvoice, list_customer_invoices};
 use crate::types::{fmt_money_2, round_ccy};
 use crate::vault::BooksWorkspace;
 
-/// Renders a clean, owner-friendly domestic small-business Invoice PDF via `bomcad-docs-pdf`.
+/// Print the current balance. A future-dated invoice can be previewed as of issue.
 pub fn render_domestic_invoice_pdf(ws: &BooksWorkspace, invoice_id: &str) -> ErpResult<Vec<u8>> {
-    let report = list_customer_invoices(ws, chrono::NaiveDate::MAX)?;
-    let inv = report
+    let today = chrono::Local::now().date_naive();
+    let inv = match invoice_at(ws, invoice_id, today)? {
+        Some(inv) => inv,
+        None => {
+            let future = invoice_at(ws, invoice_id, chrono::NaiveDate::MAX)?
+                .ok_or_else(|| ErpError::NotFound(format!("invoice '{invoice_id}' not found")))?;
+            invoice_at(ws, invoice_id, future.date)?
+                .ok_or_else(|| ErpError::NotFound(format!("invoice '{invoice_id}' missing at issue")))?
+        }
+    };
+    render_invoice(ws, inv)
+}
+
+fn invoice_at(
+    ws: &BooksWorkspace,
+    id: &str,
+    date: chrono::NaiveDate,
+) -> ErpResult<Option<BooksInvoice>> {
+    Ok(list_customer_invoices(ws, date)?
         .invoices
         .into_iter()
-        .find(|i| i.invoice_id == invoice_id.trim())
-        .ok_or_else(|| ErpError::NotFound(format!("invoice '{invoice_id}' not found")))?;
+        .find(|invoice| invoice.invoice_id == id.trim()))
+}
 
+pub(crate) fn render_invoice_as_of(
+    ws: &BooksWorkspace,
+    id: &str,
+    date: chrono::NaiveDate,
+) -> ErpResult<Vec<u8>> {
+    let inv = invoice_at(ws, id, date)?
+        .ok_or_else(|| ErpError::NotFound(format!("invoice '{id}' not found on {date}")))?;
+    render_invoice(ws, inv)
+}
+
+fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> {
     let ccy = ws.currency();
     let meta = DocumentMeta::new(
         format!("Invoice {}", inv.invoice_id),
@@ -43,7 +71,7 @@ pub fn render_domestic_invoice_pdf(ws: &BooksWorkspace, invoice_id: &str) -> Erp
         &inv.invoice_id,
         &subtitle,
         &[(status_label.as_str(), badge_style)],
-        inv.payment_link_url.as_deref(),
+        None,
         Some(&inv.invoice_id),
     )
     .map_err(|e| ErpError::Storage(format!("PDF header error: {e}")))?;
@@ -120,11 +148,8 @@ pub fn render_domestic_invoice_pdf(ws: &BooksWorkspace, invoice_id: &str) -> Erp
         ("Balance Due", format!("{} {}", fmt_money_2(inv.open_amount), ccy), true),
     ]);
 
-    let mut notes = vec![inv.tax_note.clone()];
-    if let Some(ref url) = inv.payment_link_url {
-        notes.push(format!("Test Payment Link (Sandbox): {url}"));
-    }
-    doc.draw_callout_box("Notes & Payment Instructions", &notes);
+    // The current provider only issues local test links. Keep them off customer copies.
+    doc.draw_callout_box("Notes", &[inv.tax_note]);
 
     doc.finish()
         .map_err(|e| ErpError::Storage(format!("PDF render error: {e}")))

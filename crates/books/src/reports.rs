@@ -63,7 +63,7 @@ pub struct MultiBankCashFlow {
     pub reconciles_to_gl: bool,
 }
 
-/// Cash-basis P&L summary computed from cash/bank-settled inflows and outflows.
+/// Net bank activity. DTO field names remain stable for existing clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CashBasisProfitAndLoss {
     pub from: NaiveDate,
@@ -465,7 +465,7 @@ fn compute_cash_basis_summary(
         cash_receipts_revenue: receipts_rev,
         cash_disbursements_expense: disb_exp,
         net_cash_income: receipts_rev - disb_exp,
-        note: "Cash-basis summary reflects operating bank inflows and outflows settled during the period (excluding opening equity and bank-to-bank transfers).".to_string(),
+        note: "Bank activity excludes opening funds and internal bank transfers. Use the income statement to see accrual profit.".to_string(),
     })
 }
 
