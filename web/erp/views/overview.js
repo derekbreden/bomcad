@@ -2,6 +2,7 @@
 
 import {
   esc,
+  extractCurrency,
   fmtDate,
   fmtEnum,
   fmtMoney,
@@ -20,6 +21,10 @@ function normalizeCompanies(overview) {
 function normalizePlants(overview) {
   const list = pick(overview, "plants") || [];
   return Array.isArray(list) ? list : Object.values(list);
+}
+
+function countOf(value) {
+  return Array.isArray(value) ? value.length : value;
 }
 
 function extractHsm(overview) {
@@ -117,19 +122,17 @@ export async function renderOverview(stage, ctx, isStale) {
     ov.consolidation?.is_balanced ??
     ov.consolidation?.balance_sheet?.is_balanced;
 
-  const mrpExceptions =
+  const mrpExceptions = countOf(
     pick(ov, "open_mrp_exceptions", "mrp_exceptions_count", "mrp_exceptions") ??
     ov.mrp?.open_exceptions_count ??
-    ov.mrp?.exceptions_count;
-  const sapAnomalies =
+    ov.mrp?.exceptions_count
+  );
+  const sapAnomalies = countOf(
     pick(ov, "sap_anomalies_detected", "sap_anomalies_count", "sap_anomalies") ??
-    ov.sap?.total_anomalies;
-  const etoCount =
-    pick(ov, "eto_projects_count", "eto_projects") ??
-    (Array.isArray(ov.eto_projects) ? ov.eto_projects.length : undefined);
-  const ecoCount =
-    pick(ov, "ecos_count", "eco_count", "ecos") ??
-    (Array.isArray(ov.ecos) ? ov.ecos.length : undefined);
+    ov.sap?.total_anomalies
+  );
+  const etoCount = countOf(pick(ov, "eto_projects_count", "eto_projects"));
+  const ecoCount = countOf(pick(ov, "ecos_count", "eco_count", "ecos"));
   const compSummary = extractComplianceSummary(ov);
   const hsm = extractHsm(ov);
 
@@ -172,91 +175,73 @@ export async function renderOverview(stage, ctx, isStale) {
     `;
   };
 
-  const renderPlantCards = () => {
+  const renderPlants = () => {
     const items = plants.length
       ? plants
       : companies.map((c) => ({
           id: c.code,
           company: c.code,
           name: c.legal_name,
-          city: c.country_iso2,
           country_iso2: c.country_iso2,
         }));
 
     if (!items.length) {
-      return emptyState("No plants configured in workspace", "Connect a multi-entity workspace to inspect global plant cards.");
+      return emptyState("No plants configured", "Open a workspace with a plant or legal entity to compare inventory.");
     }
 
+    const rows = items.map((p) => {
+      const co = companyMap.get(p.company) || {};
+      const stock = stockByCompany.get(p.company);
+      const currency = pick(p, "functional_currency", "currency") || co.functional_currency || ccy;
+      const value = stock?.total_inventory_value ?? pick(p, "stock_valuation", "inventory_value") ?? pick(co, "stock_valuation", "inventory_value");
+      return {
+        id: p.id || p.plant || p.company,
+        location: [p.city, p.country_iso2 || co.country_iso2].filter(Boolean).join(", "),
+        name: p.name || co.legal_name,
+        company: p.company || co.code,
+        taxId: co.tax_id,
+        system: fmtEnum(pick(p, "erp_origin", "origin") || co.erp_origin || "native"),
+        currency: extractCurrency(value, currency),
+        value,
+        pools: stock?.active_positions,
+        reconciled: stock?.is_reconciled,
+        orders: countOf(pick(p, "open_orders", "open_work_orders", "work_orders_count")),
+        exceptions: countOf(pick(p, "mrp_exceptions", "exceptions_count")),
+      };
+    });
+    const showOrders = rows.some(row => row.orders != null);
+    const showExceptions = rows.some(row => row.exceptions != null);
     return `
-      <div class="grid-3">
-        ${items.map((p) => {
-          const co = companyMap.get(p.company) || {};
-          const entityStock = stockByCompany.get(p.company) || null;
-          const origin = pick(p, "erp_origin", "origin") || co.erp_origin || "native";
-          const isB1 = String(origin).toLowerCase().includes("business_one") || String(origin).toLowerCase().includes("b1");
-          const functionalCcy = pick(p, "functional_currency", "currency") || co.functional_currency || "";
-          const stockVal = entityStock?.total_inventory_value ?? pick(p, "stock_valuation", "inventory_value") ?? pick(co, "stock_valuation", "inventory_value");
-          const stockReconciled = entityStock?.is_reconciled;
-          const activePools = entityStock?.active_positions;
-          const openOrders = pick(p, "open_orders", "open_work_orders", "work_orders_count");
-          const excCount = pick(p, "mrp_exceptions", "exceptions_count");
-          return `
-            <div class="card">
-              <div class="card-header">
-                <div>
-                  <div class="card-title">
-                    <span class="mono">${esc(p.id || p.plant || p.company)}</span>
-                    ${badge(fmtEnum(origin), isB1 ? "warn" : "info")}
-                  </div>
-                  <div class="card-subtitle">${esc(p.name || co.legal_name || "")}</div>
-                </div>
-                ${functionalCcy ? badge(functionalCcy, "accent") : ""}
-              </div>
-              <div class="card-body stack" style="gap: 8px;">
-                <div class="row-between">
-                  <span class="muted">Legal Entity</span>
-                  <span class="mono">${esc(p.company || co.code || "—")}${co.tax_id ? ` · ${esc(co.tax_id)}` : ""}</span>
-                </div>
-                <div class="row-between">
-                  <span class="muted">Location</span>
-                  <span>${esc([p.city, p.country_iso2 || co.country_iso2].filter(Boolean).join(", ") || "—")}</span>
-                </div>
-                ${stockVal != null ? `
-                  <div class="row-between">
-                    <span class="muted">Inventory Valuation</span>
-                    <span class="num mono">
-                      ${esc(fmtMoney(stockVal, functionalCcy || ccy))}
-                      ${stockReconciled !== undefined ? ` ${badge(stockReconciled ? "GL 0.00" : "Var", stockReconciled ? "pass" : "danger")}` : ""}
-                    </span>
-                  </div>
-                ` : ""}
-                ${activePools != null ? `
-                  <div class="row-between">
-                    <span class="muted">Active MATDOC Pools</span>
-                    <span class="num mono">${esc(activePools)}</span>
-                  </div>
-                ` : ""}
-                ${openOrders != null ? `
-                  <div class="row-between">
-                    <span class="muted">Open Orders</span>
-                    <span class="num mono">${esc(openOrders)}</span>
-                  </div>
-                ` : ""}
-                ${excCount != null ? `
-                  <div class="row-between">
-                    <span class="muted">MRP Exceptions</span>
-                    ${badge(String(excCount), Number(excCount) > 0 ? "warn" : "pass")}
-                  </div>
-                ` : ""}
-                <div class="row" style="margin-top: 4px;">
-                  <button class="btn btn-subtle btn-xs" data-nav="mrp">MD04 Plan</button>
-                  <button class="btn btn-subtle btn-xs" data-nav="ledger">Stock Ledger</button>
-                  <button class="btn btn-subtle btn-xs" data-nav="finance">GL / Statements</button>
-                </div>
-              </div>
-            </div>
-          `;
-        }).join("")}
+      <div class="table-wrap">
+        <table class="data-table plant-table" aria-label="Plants and company inventory">
+          <thead><tr>
+            <th scope="col">${plants.length ? "Plant" : "Company"}</th>
+            <th scope="col">Legal entity</th>
+            <th scope="col">System</th>
+            ${showOrders ? '<th class="num" scope="col">Open orders</th>' : ""}
+            ${showExceptions ? '<th class="num" scope="col">MRP exceptions</th>' : ""}
+            <th class="num" scope="col">MATDOC pools</th>
+            <th class="num" scope="col">Company inventory</th>
+            <th scope="col">General ledger</th>
+          </tr></thead>
+          <tbody>
+            ${rows.map(row => `
+              <tr>
+                <td>
+                  <strong>${esc(row.location || row.id)}</strong>${row.location ? ` <span class="mono muted">${esc(row.id)}</span>` : ""}
+                  <div class="card-subtitle">${esc(row.name)}</div>
+                </td>
+                <td data-label="Legal entity" class="mono"><div>${esc(row.company || "—")}<div class="card-subtitle">${esc(row.taxId)}</div></div></td>
+                <td data-label="System">${esc(row.system)}</td>
+                ${showOrders ? `<td data-label="Open orders" class="num">${esc(row.orders ?? "—")}</td>` : ""}
+                ${showExceptions ? `<td data-label="MRP exceptions" class="num">${row.exceptions == null ? "—" : badge(String(row.exceptions), Number(row.exceptions) > 0 ? "warn" : "pass")}</td>` : ""}
+                <td data-label="MATDOC pools" class="num">${esc(row.pools ?? "—")}</td>
+                <td data-label="Company inventory" class="num">${esc(fmtNum(row.value, row.currency === "JPY" ? 0 : 2))} ${esc(row.currency)}</td>
+                <td data-label="General ledger">${row.reconciled == null ? "—" : row.reconciled ? badge("Matched", "pass") : badge("Variance", "danger")}</td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
       </div>
     `;
   };
@@ -334,56 +319,56 @@ export async function renderOverview(stage, ctx, isStale) {
   stage.innerHTML = `
     <div class="view-header">
       <div>
-        <h1 class="view-title">Executive Command Overview</h1>
+        <h1 class="view-title">Executive overview</h1>
         <p class="view-subtitle">
-          Live consolidated position across ${companies.length || "—"} legal entities &amp; ${plants.length || "—"} plants ·
+          Consolidated across ${companies.length} legal entities and ${plants.length} plants ·
           ${ov.workspace_name ? esc(ov.workspace_name) : "BOMCAD Enterprise Graph"}
           ${ov.fiscal_year ? ` · FY ${esc(ov.fiscal_year)}` : ""}
         </p>
       </div>
       <div class="view-actions">
-        <button class="btn btn-primary btn-sm" data-nav="configurator">Launch 3D CPQ</button>
-        <button class="btn btn-subtle btn-sm" data-nav="sap-atp">SAP Shadow Audit</button>
-        <button class="btn btn-subtle btn-sm" data-nav="compliance">Compliance Center</button>
+        <button class="btn btn-primary btn-sm" data-nav="configurator">Configure a quote</button>
+        <button class="btn btn-subtle btn-sm" data-nav="sap-atp">SAP audit</button>
+        <button class="btn btn-subtle btn-sm" data-nav="compliance">Compliance</button>
       </div>
     </div>
 
-    <div class="kpi-grid">
+    <div class="overview-metrics">
       ${kpiCard({
-        label: `Consolidated Revenue (${ccy})`,
+        label: "Revenue",
         value: consolidatedRevenue != null ? fmtMoney(consolidatedRevenue, ccy) : "—",
         meta: eliminationsCount != null ? `${eliminationsCount} IC eliminations applied` : "Post-elimination group P&L",
         tone: "accent",
       })}
       ${kpiCard({
-        label: `Consolidated Net Income`,
+        label: "Net income",
         value: consolidatedNetIncome != null ? fmtMoney(consolidatedNetIncome, ccy) : "—",
-        meta: consolidationBalanced === true ? "Consolidated BS Balanced (0.00)" : consolidationBalanced === false ? "Check BS Balance" : "IAS 21 / ASC 830 translated",
-        tone: consolidationBalanced === false ? "danger" : "pass",
+        meta: consolidationBalanced === true ? "Balance sheet reconciled" : consolidationBalanced === false ? "Check balance sheet" : "IAS 21 / ASC 830 translated",
+        tone: consolidationBalanced === false ? "danger" : "",
       })}
       ${kpiCard({
-        label: "Inventory Subledger",
+        label: "Inventory",
         value: stockValuationDisplay,
         meta: stockValuationMeta,
         tone: allStockReconciled ? "pass" : "danger",
       })}
       ${kpiCard({
-        label: "Open MRP Exceptions",
-        value: mrpExceptions != null ? String(Array.isArray(mrpExceptions) ? mrpExceptions.length : mrpExceptions) : "—",
-        meta: "MD04 Expedite / Shortage / Past Due",
+        label: "Open MRP exceptions",
+        value: String(mrpExceptions ?? "—"),
+        meta: "MD04 · Shortages and delays",
         tone: toNum(mrpExceptions, 0) > 0 ? "warn" : "pass",
       })}
       ${kpiCard({
-        label: "SAP Shadow Anomalies",
-        value: sapAnomalies != null ? String(Array.isArray(sapAnomalies) ? sapAnomalies.length : sapAnomalies) : "—",
-        meta: "6-mode S/4 + B1 + CAD diff",
+        label: "SAP discrepancies",
+        value: String(sapAnomalies ?? "—"),
+        meta: "S/4HANA, Business One and CAD",
         tone: toNum(sapAnomalies, 0) > 0 ? "danger" : "pass",
       })}
       ${kpiCard({
-        label: "Statutory Compliance",
+        label: "Statutory checks",
         value: Number.isFinite(compSummary.rate) ? fmtPct(compSummary.rate, 1) : "—",
         meta: Number.isFinite(compSummary.passed) && Number.isFinite(compSummary.total)
-          ? `${compSummary.passed} / ${compSummary.total} XSD & OpenSSL valid`
+          ? `${compSummary.passed} / ${compSummary.total} files passed validation`
           : "US / DE XRechnung / MX CFDI 4.0",
         tone: Number.isFinite(compSummary.rate) && compSummary.rate >= 99.9 ? "pass" : "warn",
       })}
@@ -393,18 +378,22 @@ export async function renderOverview(stage, ctx, isStale) {
         meta: "Active WBS projects / 3D ECOs",
       })}
       ${kpiCard({
-        label: "Append-Only Events",
+        label: "Events",
         value: totalEvents != null ? fmtNum(totalEvents, 0) : "—",
-        meta: "SQLite WAL + EventStore replay",
+        meta: "Recorded in this workspace",
       })}
     </div>
 
-    <section class="stack">
-      <div class="row-between">
-        <h2 style="margin: 0; font-size: 13.5px; font-weight: 700;">Global Multi-Entity Plant Network</h2>
-        <span class="muted">Unified S/4HANA + Federated SAP Business One</span>
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">${plants.length ? "Plants" : "Companies"}</h2>
+        <div class="row">
+          <button class="btn btn-subtle btn-sm" data-nav="mrp">Plan materials · MD04</button>
+          <button class="btn btn-subtle btn-sm" data-nav="ledger">Stock ledger</button>
+          <button class="btn btn-subtle btn-sm" data-nav="finance">Financial statements</button>
+        </div>
       </div>
-      ${renderPlantCards()}
+      ${renderPlants()}
     </section>
 
     ${renderHsmCard()}
@@ -412,8 +401,8 @@ export async function renderOverview(stage, ctx, isStale) {
     <section class="card">
       <div class="card-header">
         <div>
-          <h2 class="card-title">Live Append-Only Event Stream</h2>
-          <div class="card-subtitle">Real-time envelopes from <code>/api/events</code> + <code>/api/stream</code> · Click any row to inspect payload</div>
+          <h2 class="card-title">Recent events</h2>
+          <div class="card-subtitle">Select a row to inspect the event.</div>
         </div>
         <div class="row">
           <select id="ov-agg-filter" aria-label="Filter events by aggregate type">
