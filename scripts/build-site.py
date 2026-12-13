@@ -86,6 +86,7 @@ def header(prefix, current):
         f'<a class="brand" href="{prefix}"><img src="{prefix}brand/mark.svg" width="22" height="22" alt="">{wordmark()}<span class="visually-hidden">bomcad home</span></a>\n'
         '<nav aria-label="Site">'
         + item("erp/", "ERP", "erp")
+        + item("personas/", "Personas", "personas")
         + item("reference/", "Reference", "reference")
         + item("support/", "Support", "support")
         + f'<a href="{REPO}">GitHub</a>'

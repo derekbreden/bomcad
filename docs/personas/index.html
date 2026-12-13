@@ -1,0 +1,1543 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Personas · bomcad</title>
+<meta name="description" content="Thoroughly complete customer personas — Jerry (retired farm tax preparer), Austin (MRP controller), and Shari (sales manager) — tested live against Bomcad with their biggest complaints, hidden features they couldn't find, silent traps, and honest verdicts.">
+<meta property="og:title" content="Personas · Jerry, Austin &amp; Shari test bomcad">
+<meta property="og:description" content="Honest, live-tested persona dossiers: biggest complaints, things that exist in the product they couldn't find, missing capabilities, real walkthrough screenshots, and kitchen-table verdicts.">
+<meta property="og:image" content="https://bomcad.com/images/personas/portrait-jerry.webp">
+<link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="../brand/favicon-180.png">
+<script>
+(() => {
+  try {
+    const t = localStorage.getItem("bomcad-erp-site-theme");
+    if (t === "light" || t === "dark") document.documentElement.dataset.siteTheme = t;
+  } catch {}
+})();
+</script>
+<link rel="stylesheet" href="../site.css">
+<link rel="stylesheet" href="./personas.css">
+</head>
+<body class="personas-page">
+<a class="skip" href="#content">Skip to content</a>
+
+<header class="site">
+  <div class="bar">
+    <a class="brand" href="../">
+      <img src="../brand/mark.svg" width="22" height="22" alt="">
+      <svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg>
+      <span class="visually-hidden">bomcad home</span>
+    </a>
+    <div class="personas-header-right">
+      <nav aria-label="Site">
+        <a href="../">Overview</a>
+        <a href="../erp/">ERP</a>
+        <a href="./" aria-current="page">Personas</a>
+        <a href="../reference/">Reference</a>
+        <a href="../support/">Support</a>
+        <a href="https://github.com/derekbreden/bomcad">GitHub</a>
+      </nav>
+      <div class="site-theme-toggle" role="group" aria-label="Page theme">
+        <button type="button" data-site-theme-btn="light" aria-pressed="false" title="Light theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
+          <span>Light</span>
+        </button>
+        <button type="button" data-site-theme-btn="dark" aria-pressed="false" title="Dark theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79Z"/></svg>
+          <span>Dark</span>
+        </button>
+        <button type="button" data-site-theme-btn="system" aria-pressed="true" title="Follow system theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18Z" fill="currentColor"/></svg>
+          <span>System</span>
+        </button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<nav class="persona-rail" aria-label="Persona switcher">
+  <div class="wrap persona-rail-inner">
+    <div class="persona-tabs" role="group" aria-label="Choose a persona">
+      <button type="button" class="persona-tab" data-persona-switch="jerry" aria-pressed="true">
+        <img src="../images/personas/portrait-jerry.webp" width="24" height="24" alt="">
+        Jerry <small>Farm Tax</small>
+      </button>
+      <button type="button" class="persona-tab" data-persona-switch="austin" aria-pressed="false">
+        <img src="../images/personas/portrait-austin.webp" width="24" height="24" alt="">
+        Austin <small>MRP</small>
+      </button>
+      <button type="button" class="persona-tab" data-persona-switch="shari" aria-pressed="false">
+        <img src="../images/personas/portrait-shari.webp" width="24" height="24" alt="">
+        Shari <small>Sales</small>
+      </button>
+      <button type="button" class="persona-tab all-tab" data-persona-switch="all" aria-pressed="false">
+        All three
+      </button>
+    </div>
+    <div class="rail-anchors" aria-label="Jump within active persona">
+      <a href="#jerry-complaint" data-section-jump="complaint">Biggest complaint</a>
+      <a href="#jerry-hidden" data-section-jump="hidden">Couldn't find</a>
+      <a href="#jerry-gaps" data-section-jump="gaps">Missing &amp; traps</a>
+      <a href="#jerry-wins" data-section-jump="wins">What impressed</a>
+      <a href="#jerry-screens" data-section-jump="screens">Walkthrough</a>
+      <a href="#jerry-collisions" data-section-jump="collisions">Vocabulary</a>
+      <a href="#jerry-scenarios" data-section-jump="scenarios">Scenarios</a>
+      <a href="#jerry-verdict" data-section-jump="verdict">Verdict</a>
+    </div>
+  </div>
+</nav>
+
+<main id="content">
+  <!-- Top Comparison Hero -->
+  <section class="personas-hero" aria-labelledby="personas-title">
+    <div class="wrap">
+      <div class="personas-hero-head">
+        <div class="kicker"><span class="dot" aria-hidden="true"></span> Live-Tested Product Personas · Honest Benchmarks</div>
+        <h1 id="personas-title">The people we hold bomcad accountable to.</h1>
+        <p class="lead">Not idealized marketing buyers — three deeply specific people who know PcMars, QuickBooks, and SAP inside out, walking through the live compiled Bomcad app and telling us where it shines, what they couldn't find, and what still stops them cold.</p>
+        <div class="audit-meta">
+          <span><strong>Evaluated against:</strong> Live Bomcad v2 Studio (<code>271b455</code>)</span>
+          <span><strong>Method:</strong> Zero-mock walkthroughs + codebase verification</span>
+          <span><strong>Focus:</strong> Click any person below to open their full dossier</span>
+        </div>
+      </div>
+
+      <div class="roster-grid" role="group" aria-label="Persona overview cards">
+        <button type="button" class="roster-card is-active" data-persona-card="jerry" aria-pressed="true">
+          <div class="roster-top">
+            <img class="roster-avatar" src="../images/personas/portrait-jerry.webp" width="68" height="68" alt="Editorial portrait of Jerry, retired farm tax preparer">
+            <div>
+              <div class="roster-name">Jerry</div>
+              <div class="roster-role">Retired Farm Tax Preparer</div>
+            </div>
+          </div>
+          <div class="roster-tools">
+            <span class="tool-chip">PcMars</span>
+            <span class="tool-chip">QuickBooks</span>
+            <span class="tool-chip">Schedule F</span>
+          </div>
+          <div class="roster-complaint">
+            <span class="roster-complaint-label">Jerry's biggest complaint</span>
+            <span class="roster-complaint-headline">Built for Programmers</span>
+            <p class="roster-complaint-blurb">Requires Git, Rust, and terminal commands just to start — and its farm quick-entry buttons crash live.</p>
+          </div>
+          <div class="roster-stats">
+            <span><strong>8</strong> couldn't find</span>
+            <span>· <strong>6</strong> missing</span>
+            <span>· <strong>5</strong> wins</span>
+            <span class="roster-cta">Open Jerry →</span>
+          </div>
+        </button>
+
+        <button type="button" class="roster-card" data-persona-card="austin" aria-pressed="false">
+          <div class="roster-top">
+            <img class="roster-avatar" src="../images/personas/portrait-austin.webp" width="68" height="68" alt="Editorial portrait of Austin, MRP controller">
+            <div>
+              <div class="roster-name">Austin</div>
+              <div class="roster-role">MRP Controller</div>
+            </div>
+          </div>
+          <div class="roster-tools">
+            <span class="tool-chip">SAP Material Master</span>
+            <span class="tool-chip">SAP Production Orders</span>
+          </div>
+          <div class="roster-complaint">
+            <span class="roster-complaint-label">Austin's biggest complaint</span>
+            <span class="roster-complaint-headline">Half-Wired Execution</span>
+            <p class="roster-complaint-blurb">Great MRP analytics and 3D ECO math, but expedites, non-stock buys, and BOM edits hit JSON boxes or dead ends.</p>
+          </div>
+          <div class="roster-stats">
+            <span><strong>8</strong> couldn't find</span>
+            <span>· <strong>6</strong> missing</span>
+            <span>· <strong>5</strong> wins</span>
+            <span class="roster-cta">Open Austin →</span>
+          </div>
+        </button>
+
+        <button type="button" class="roster-card" data-persona-card="shari" aria-pressed="false">
+          <div class="roster-top">
+            <img class="roster-avatar" src="../images/personas/portrait-shari.webp" width="68" height="68" alt="Editorial portrait of Shari, sales manager">
+            <div>
+              <div class="roster-name">Shari</div>
+              <div class="roster-role">Sales Manager</div>
+            </div>
+          </div>
+          <div class="roster-tools">
+            <span class="tool-chip">SAP Sales Orders</span>
+            <span class="tool-chip">CRM</span>
+            <span class="tool-chip">Configurator</span>
+          </div>
+          <div class="roster-complaint">
+            <span class="roster-complaint-label">Shari's biggest complaint</span>
+            <span class="roster-complaint-headline">No Order Workbench</span>
+            <p class="roster-complaint-blurb">Native Sales is a bare CNC calculator; real SAP SD diagnostics live only in read-only HANA while the Rust configurator has no UI.</p>
+          </div>
+          <div class="roster-stats">
+            <span><strong>8</strong> couldn't find</span>
+            <span>· <strong>6</strong> missing</span>
+            <span>· <strong>5</strong> wins</span>
+            <span class="roster-cta">Open Shari →</span>
+          </div>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Full Persona Dossiers -->
+  <div class="wrap dossiers-wrap" id="dossiers">
+
+    <!-- =================================================================== -->
+    <!-- PERSONA 1: JERRY                                                    -->
+    <!-- =================================================================== -->
+    <article class="persona-dossier" id="jerry" data-persona="jerry" aria-labelledby="jerry-heading">
+      <!-- 1. Identity & Human Context -->
+      <header class="dossier-hero">
+        <div class="dossier-portrait-col">
+          <img class="dossier-portrait" src="../images/personas/portrait-jerry.webp" width="172" height="172" alt="Editorial portrait of Jerry, retired farm tax preparer">
+          <div class="dossier-vitals">
+            <strong>Age 69 · Rural Midwest</strong>
+            40+ tax seasons prepared<br>
+            Retired from shoebox prep;<br>
+            still the county's phone call
+          </div>
+        </div>
+        <div>
+          <div class="dossier-head-row">
+            <h2 id="jerry-heading">Jerry</h2>
+            <span class="verdict-pill">Verdict: Parallel trial only — not yet for neighbors without IT help</span>
+          </div>
+          <p class="dossier-role-line">Retired Farm Tax Preparer · Trusted County Accounting &amp; Software Oracle</p>
+          <blockquote class="dossier-quote">“I love that the whole farm sits in one open file on your own computer instead of Intuit renting your own numbers back to you. Now tell me how a 68-year-old grain farmer whose kids moved to Omaha gets it installed and enters a Cargill scale ticket without calling a programmer.”</blockquote>
+
+          <div class="reach-out-grid">
+            <div class="reach-box">
+              <div class="reach-box-label">You reached out to Jerry when <span class="tense-tag">Retired from taking new returns</span></div>
+              <ul>
+                <li>You've got a <strong>shoebox</strong> of grain tickets, co-op statements, fuel stubs, and loan notices, <strong>“the kids that did the computer stuff moved out,”</strong> and you want your taxes done <em>correctly</em>.</li>
+              </ul>
+            </div>
+            <div class="reach-box">
+              <div class="reach-box-label">You still reach out to Jerry when <span class="tense-tag">Active today</span></div>
+              <ul>
+                <li>You need a <strong>recommendation</strong> on anything accounting or accounting software related — including <strong>which accounting software to use</strong> or <strong>how to use it</strong> when QuickBooks pushes another price hike or cloud migration.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="familiar-strip">
+            <span class="familiar-label">Most familiar interfaces:</span>
+            <span class="familiar-pill">PcMars <small>checkbook register · bushels &amp; head · enterprise codes · Schedule F</small></span>
+            <span class="familiar-pill">QuickBooks <small>Ctrl+A COA · Write Checks · Reconcile · Accountant's Copy</small></span>
+          </div>
+        </div>
+      </header>
+
+      <div class="character-grid">
+        <div class="character-card">
+          <h4>Background &amp; Reputation</h4>
+          <p>Spent four decades sorting grain elevator shrink, drying charges, Farm Credit LOC interest, breeding-herd culls, and 50/50 crop-share leases. Nobody calls Jerry for slick dashboards — they call him because his Schedule F never triggers an IRS notice.</p>
+        </div>
+        <div class="character-card">
+          <h4>Desk &amp; Tech Reality</h4>
+          <p>Windows desktop PC, 10-key adding machine, laser printer loaded with 3-part voucher checks, and a labeled USB flash drive for year-end backups. Comfortable with menus, registers, and spreadsheets; zero patience for terminals or developer acronyms.</p>
+        </div>
+        <div class="character-card">
+          <h4>What Earns Jerry's Trust</h4>
+          <p>Debits equal credits to the penny, Cash-Basis P&amp;L excludes loan draws and principal, gross grain sales aren't netted against drying charges, and the farmer owns their own file outright with a clean CPA handoff.</p>
+        </div>
+        <div class="character-card">
+          <h4>What Makes Jerry Say “Hold Off”</h4>
+          <p>Compiling from source, hidden menus, silent tax math errors (like wiping out an entire breeding herd on a partial cull), or handing a non-technical neighbor a screen full of factory BOMs and SAP codes.</p>
+        </div>
+      </div>
+
+      <!-- 2. Prominent Biggest Complaint -->
+      <section class="complaint-hero" id="jerry-complaint" aria-labelledby="jerry-complaint-h">
+        <div class="complaint-eyebrow">Jerry's biggest complaint</div>
+        <h3 class="complaint-headline" id="jerry-complaint-h">Built for Programmers</h3>
+        <p class="complaint-blurb">You cannot install, start, back up, or get shoebox receipt help in Bomcad without a developer's toolchain — Git, Rust, terminal commands, and an external AI coding harness. And once a farmer gets inside, the day-one accounting screens they expect aren't there while the farm quick-entry buttons crash live.</p>
+        <div class="complaint-detail">
+          <span class="complaint-detail-label">Slightly more detail</span>
+          Before Jerry will recommend software to a neighbor whose kids moved out, he asks one question: <strong>“Can they double-click an installer on their Windows PC and sit down with a stack of bills without calling their nephew?”</strong> Today, Bomcad ships zero prebuilt Windows or Mac installers — getting started means cloning from GitHub, compiling with Rust, and launching a local server from the command prompt. Even inside a seeded Farm workspace, the top-left bar leads with <code>Engineering | Operations | Books</code>, the top-right <strong>Agents</strong> modal instructs farmers to paste a <code>claude mcp add</code> command into a terminal, there is no Chart of Accounts screen, no running-balance Checkbook Register, no General Ledger browser, no desktop image OCR for scanned receipts, and clicking <strong>+ Grain Scale Ticket</strong>, <strong>+ Deferred Contract</strong>, <strong>+ 1099-PATR</strong>, or <strong>+ USDA CCC Loan</strong> crashes immediately with HTTP 404 or 422.
+        </div>
+      </section>
+
+      <!-- 3. Things That Exist in the Product, But Jerry Couldn't Find -->
+      <section class="dossier-section" id="jerry-hidden" aria-labelledby="jerry-hidden-h">
+        <div class="section-head">
+          <div>
+            <h3 id="jerry-hidden-h">Things that exist in the product, but Jerry couldn't find</h3>
+            <p class="section-sub">Every capability below is genuinely built and working in Bomcad today — yet a 40-year PcMars &amp; QuickBooks veteran walked right past all eight.</p>
+          </div>
+          <span class="count-pill warn">8 verified hidden capabilities</span>
+        </div>
+
+        <div class="hidden-grid">
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>QuickBooks 2-Step Migration Wizard (with $0.00 Tie-Out)</h4>
+              <span class="reason-tag">Wrong Area</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd>Inside <strong>Books</strong> or a QuickBooks-style <em>File → Import</em> menu.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>Filed under <strong>Operations</strong> beside SAP LTMC cutovers, SAP HANA SQL sandboxes, and OData API credentials.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Operations → Integrations &amp; Import → QuickBooks &amp; SAP LTMC 2-Step Cutover (or CLI <code>bomcad migrate quickbooks</code>)</div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Customer &amp; Vendor Address Book</h4>
+              <span class="reason-tag">Mixed with 21 Factory Tabs</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Books → Money In</strong> (Customer Center) and <strong>Books → Money Out</strong> (Vendor Center).</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>Moved out of Books into <strong>Operations → Contacts &amp; Accounts</strong>, buried inside 21 manufacturing pills (<em>BOMs, Routings, Work Centers, Warehouse Bins</em>).</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Operations → Contacts &amp; Accounts → Customers / Vendors pills</div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Curated 55-Account IRS Schedule F Chart of Accounts</h4>
+              <span class="reason-tag">Backend Only · Zero UI</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd>QuickBooks <code>Ctrl+A</code> Chart of Accounts, then <em>Operations → Contacts &amp; Accounts</em> (whose subtitle explicitly promises “chart of accounts”).</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>The full 55-account Schedule F + Form 4797 template and create/rename/deactivate CRUD exist in Rust, but <strong>no web UI screen</strong> lists or edits accounts.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Books API (<code>books.accounts.list|create|rename</code>) or inside <code>04_trial_balance.csv</code> in the CPA <code>.zip</code></div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>The 4 Farm-Critical CPA Schedules (Bridge, 4136, 943, Loan Interest)</h4>
+              <span class="reason-tag">Unchecked Default</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd>Clicked <strong>Download CPA .zip</strong> on a Farm workspace expecting all farm tax schedules automatically.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>Even on Farm workspaces, those 4 schedules are omitted unless you spot and check an <strong>unchecked-by-default “Extended Schedules”</strong> box first.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Books → Reports &amp; CPA → check <strong>Extended Schedules</strong> → Download CPA <code>.zip</code></div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Local Verified Backup, Opening Balances &amp; Account Transfers</h4>
+              <span class="reason-tag">API Only · No UI Button</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><em>File → Back Up Company</em> (for his USB flash drive) and <em>Banking → Transfer Funds</em> (Checking → LOC/Savings).</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>SHA-256 <code>.tar.gz</code> backup streaming, idempotent Opening Balances, and Checking/Card/LOC Transfers are all built in the server with zero UI buttons.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Direct HTTP calls (<code>GET /backup</code>, <code>books.opening.record</code>, <code>books.transfer.record</code>) or copying <code>workspace.sqlite</code> manually</div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Grain Bins, 50/50 Crop-Share (Form 4835), CCC Settlement &amp; Loan History</h4>
+              <span class="reason-tag">Rust Engine · Zero UI</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Books → Money In</strong> (grain bins &amp; crop-share landlord statements) and <strong>Equipment, Loans &amp; Tax</strong> (loan payment history).</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>Unit-tested Rust engines exist for grain bin balances, Form 4835 crop-share splits (1099-MISC exempt), CCC MLG/forfeitures, and loan payment history — with no web screens wired up.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Books API / MCP (<code>books.ag.*</code>, <code>books.loans.payments</code>, <code>books.loans.draws</code>)</div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Manual Journal Entries, Reverse JE, Period Close &amp; Cash-Basis Toggle</h4>
+              <span class="reason-tag">Hidden in Reports</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Books → Overview</strong> for Cash-Basis net income (locked to Accrual) and a QuickBooks-style <em>Company / Accountant</em> menu for JEs.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>Posting tools live inside <strong>Reports &amp; CPA</strong> (which sounds read-only), and the Cash-Basis switch resets back to Accrual on every visit.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Books → Reports &amp; CPA → switch <strong>Accrual → Cash</strong>; action toolbar holds <strong>Post Manual JE</strong>, <strong>Reverse JE</strong>, <strong>Close Period</strong></div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Form 4136 Fuel Credit, Form 943 Ag Payroll &amp; Real 1099-IRIS Engine</h4>
+              <span class="reason-tag">Buried / Bypassed</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd>Fuel in <strong>Money Out</strong>, payroll in an <em>Employees</em> tab, and 1099s via <strong>Export 1099 IRIS</strong> in Money Out.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>Forms 4136 and 943 sit below Fixed Assets &amp; Loans above a 50-state sales tax nexus widget; meanwhile the UI's 1099 button bypasses the real Rust exporter.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Books → Equipment, Loans &amp; Tax (scroll down) · For true 1099s: <code>07_1099_summary.csv</code> in CPA <code>.zip</code> or API <code>books.1099.iris_export</code></div></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- 4. Two-Column Contrast: Genuinely Missing vs. Quiet Traps -->
+      <section class="dossier-section" id="jerry-gaps" aria-labelledby="jerry-gaps-h">
+        <div class="section-head">
+          <div>
+            <h3 id="jerry-gaps-h">What genuinely doesn't exist yet — and the quiet traps Jerry stepped on</h3>
+            <p class="section-sub">Separating true missing features from live bugs that silently corrupt tax filings or crash on click.</p>
+          </div>
+          <span class="count-pill danger">6 missing · 4 live traps</span>
+        </div>
+
+        <div class="contrast-grid">
+          <div class="contrast-panel">
+            <div class="section-head" style="margin-bottom:0">
+              <h3 style="font-size:1.08rem">Genuinely missing today</h3>
+              <span class="count-pill">Not built yet</span>
+            </div>
+            <ul class="contrast-list">
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No PcMars Import or Export</h4><span class="mini-badge missing">Absent</span></div>
+                <p>Zero support for PcMars CSV exports, account/enterprise code tables, or multi-year Midwest farm histories.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Physical Quantity Columns (Bushels / Head / Acres)</h4><span class="mini-badge missing">Absent</span></div>
+                <p>Ledger entries store dollars and tags only — PcMars's signature bushels-sold, head-sold, and dollars-per-acre reporting alongside Schedule F doesn't exist.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Unified Checkbook Register or GL Browser</h4><span class="mini-badge missing">Absent</span></div>
+                <p>No chronological running-balance checking register (deposits + checks + ACH + loan payments together) and no searchable Journal Entry browser.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No QuickBooks .QBW or Accountant's Copy</h4><span class="mini-badge missing">Absent</span></div>
+                <p>Imports <code>.IIF</code>/CSV/QBO only — Desktop QuickBooks natively exports only Lists to <code>.IIF</code>, forcing tedious multi-report CSV exports.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Prebuilt Windows / Mac Desktop Installer</h4><span class="mini-badge missing">Absent</span></div>
+                <p>Zero downloadable <code>.exe</code>/<code>.msi</code>/<code>.dmg</code> releases — every path today requires Git, Rust, and compiling from source.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Desktop Receipt OCR or Batch Shoebox Scan</h4><span class="mini-badge missing">Absent</span></div>
+                <p>Receipt upload accepts only one file at a time, performs zero image OCR on JPG/PNG photos or scanned PDFs, and the approval modal doesn't even display the uploaded receipt image.</p>
+              </li>
+            </ul>
+          </div>
+
+          <div class="contrast-panel traps">
+            <div class="section-head" style="margin-bottom:0">
+              <h3 style="font-size:1.08rem">Quiet traps &amp; live landmines</h3>
+              <span class="count-pill danger">Verified live</span>
+            </div>
+            <ul class="contrast-list">
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>All 4 Farm Quick-Entry Buttons Crash Live (404 / 422)</h4><span class="mini-badge trap">Live crash</span></div>
+                <p><strong>+ Grain Scale Ticket</strong> and <strong>+ Deferred Contract</strong> call mistyped backend operation names (HTTP 404); <strong>+ 1099-PATR</strong> and <strong>+ USDA CCC Loan</strong> fail field validation (HTTP 422).</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>Partial Breeding-Herd Cull Silently Disposes the Entire Herd</h4><span class="mini-badge trap">Tax bomb</span></div>
+                <p>The UI sends <code>head_count_disposed</code> while the server expects <code>culled_head_count</code> — deserializing as empty and wiping out <strong>every cow in the herd</strong> on Form 4797.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>“Export 1099 IRIS” Emits Fake Hardcoded Omaha Data</h4><span class="mini-badge trap">Silent fake</span></div>
+                <p>The UI button bypasses the real Rust exporter and outputs dummy payer TIN <code>12-3456789</code>, fake <code>100 Main St, Omaha, NE</code> addresses, and fabricated Dec-15 payment dates.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>Reversing a Loan Payment Desyncs Loan Subledger Forever</h4><span class="mini-badge trap">GL drift</span></div>
+                <p>No loan edit/void exists; even if you dig the Journal ID out of a CPA CSV and run <strong>Reverse JE</strong>, the Loan Balance &amp; Interest Schedule ignore journal reversals and drift permanently from the Balance Sheet.</p>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. What Impressed Jerry -->
+      <section class="dossier-section" id="jerry-wins" aria-labelledby="jerry-wins-h">
+        <div class="section-head">
+          <div>
+            <h3 id="jerry-wins-h">Things that genuinely made Jerry stop and lean in</h3>
+            <p class="section-sub">Underneath the programmer-first wrapper, the accounting core earned real respect from a 40-year tax preparer.</p>
+          </div>
+          <span class="count-pill ok">5 verified strengths</span>
+        </div>
+        <div class="wins-grid">
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> One Open Local SQLite File — Zero Ransom</h4>
+            <p>Each farm lives in one portable, MIT-licensed <code>workspace.sqlite</code> file on the farmer's own hard drive. No Intuit subscription hikes, no cloud lock-out in March, readable forever.</p>
+          </article>
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> Genuine IRS Cash-Basis Schedule F Math</h4>
+            <p>Not a sloppy date filter: deducts credit-card charges on charge date (Rev. Rul. 78-38), grosses up grain sales vs drying/checkoff instead of netting, keeps non-cash depreciation, and excludes loan draws &amp; principal — with a live Cash-to-Accrual Bridge.</p>
+          </article>
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> Serious Agricultural Tax Engineering</h4>
+            <p>Pub. 946 MACRS with automatic Q4 &gt; 40% Mid-Quarter detection, §179 &amp; Bonus, Form 4797 24-month cattle holding rule, Form 4136 off-road vs dyed diesel rates ($0.243 / $0.183 / $0), Form 943 with H-2A FICA exemption, and Actual/365 LOC interest.</p>
+          </article>
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> SHA-256 CPA .zip + Period-13 Round-Trip</h4>
+            <p>One clean accountant package (P&amp;L, Balance Sheet, Trial Balance, enriched GL, 1099s, Assets/4797, Bank Recon PDF, manifest) — plus atomic CPA Adjusting Entry CSV import with Period-13 support.</p>
+          </article>
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> Real 3-Part Laser Voucher Checks &amp; Fail-Closed Import</h4>
+            <p>Prints genuine US Letter 3-part laser voucher checks with auto-numbering and append-only voids, and the QuickBooks importer refuses to commit unless Trial Balance debits equal credits to $0.00.</p>
+          </article>
+        </div>
+      </section>
+
+      <!-- 6. Live Walkthrough Screenshots -->
+      <section class="dossier-section" id="jerry-screens" aria-labelledby="jerry-screens-h">
+        <div class="section-head">
+          <div>
+            <h3 id="jerry-screens-h">Live screenshots from Jerry's walkthrough</h3>
+            <p class="section-sub">Captured directly from the running Bomcad binary on the seeded Cedar Ridge Orchard (<code>ag_farm</code>) workspace. Click any screen to inspect full-size.</p>
+          </div>
+          <span class="count-pill info">3 live captures</span>
+        </div>
+        <div class="shots-grid">
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-full="../images/personas/jerry-grain-404.webp" data-title="Jerry — Live + Grain Scale Ticket HTTP 404" data-caption="Clicking Post Schedule F Entry on Cargill Grain Elevator (1,050 bu yellow corn, $4,419.10 net) immediately fails with 404 NOT_FOUND: unknown Books operation 'books.ag.grain.record_ticket'.">
+              <img src="../images/personas/jerry-grain-404.webp" width="1440" height="900" loading="lazy" alt="Bomcad Books Money In showing Record Grain Scale Ticket Settlement modal failing with a red 404 NOT_FOUND toast">
+              <span class="shot-zoom-hint">Click to zoom</span>
+            </button>
+            <figcaption><strong>Farm Quick-Entry Live 404</strong>Submitting the Grain Scale Ticket drawer hits a live <code>404 NOT_FOUND</code> error because the UI calls a mistyped backend op name.</figcaption>
+          </figure>
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-full="../images/personas/jerry-reports-cpa.webp" data-title="Jerry — Reports &amp; CPA Defaults" data-caption="Even on an Ag / Schedule F farm workspace, Reports &amp; CPA opens on Accrual Basis, leaves Extended Schedules unchecked (omitting Form 4136, Form 943, Bridge &amp; Loan Interest from the CPA .zip), and hides Post Manual JE / Reverse JE inside the reports screen.">
+              <img src="../images/personas/jerry-reports-cpa.webp" width="1440" height="900" loading="lazy" alt="Bomcad Books Reports &amp; CPA screen showing Accrual Basis selected by default and Extended Schedules unchecked">
+              <span class="shot-zoom-hint">Click to zoom</span>
+            </button>
+            <figcaption><strong>Accrual Default &amp; Unchecked Farm Schedules</strong>Opens in Accrual on a Cash-basis farm, leaves <em>Extended Schedules</em> unchecked, and hides JE posting controls inside Reports.</figcaption>
+          </figure>
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-full="../images/personas/jerry-contacts-21-pills.webp" data-title="Jerry — Contacts &amp; Accounts Leaks 21 Factory Pills" data-caption="To add a grain elevator or co-op vendor, Jerry has to leave Books for Operations → Contacts &amp; Accounts, which dumps 21 manufacturing pills (BOMs, Routings, Work Centers, Planned Orders), shows 'AeroDynamics Systems Inc.' as placeholder, and includes zero Chart of Accounts tab.">
+              <img src="../images/personas/jerry-contacts-21-pills.webp" width="1440" height="900" loading="lazy" alt="Bomcad Operations Contacts &amp; Accounts screen on a Farm workspace displaying 21 manufacturing entity tabs and no Chart of Accounts">
+              <span class="shot-zoom-hint">Click to zoom</span>
+            </button>
+            <figcaption><strong>21 Factory Pills in “Contacts &amp; Accounts”</strong>Promises accounts, hides Chart of Accounts completely, and drops <em>BOMs</em>, <em>Routings</em>, and <em>Work Centers</em> into a farm's address book.</figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <!-- 7. Mental-Model Collisions -->
+      <section class="dossier-section" id="jerry-collisions" aria-labelledby="jerry-collisions-h">
+        <div class="section-head">
+          <div>
+            <h3 id="jerry-collisions-h">PcMars &amp; QuickBooks → Bomcad mental-model collisions</h3>
+            <p class="section-sub">Where 40 years of farm bookkeeping muscle memory collides head-on with Bomcad's current layout.</p>
+          </div>
+          <span class="count-pill">6 mappings</span>
+        </div>
+        <div class="table-wrap">
+          <table class="collision-table">
+            <thead>
+              <tr>
+                <th scope="col">What Jerry calls it</th>
+                <th scope="col">What he expects</th>
+                <th scope="col">What Bomcad actually does today</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Checkbook Register</td>
+                <td>One chronological running-balance register of deposits, checks, ACH, loan payments &amp; transfers.</td>
+                <td>Split across <em>Money Out → Checks</em> (printed checks only), <em>Banking &amp; Recon</em> (statement feeds), <em>Money In</em>, and <em>Equipment, Loans &amp; Tax</em> — no running balance.</td>
+              </tr>
+              <tr>
+                <td>Chart of Accounts (<code>Ctrl+A</code>) &amp; Enterprises</td>
+                <td>View, add, rename accounts, check Schedule F lines, and tag Crop/Field enterprises.</td>
+                <td>Promised in <em>Contacts &amp; Accounts</em>, yet zero COA UI exists; receipt approval labels enterprise splits as <code>Job / WBS</code>.</td>
+              </tr>
+              <tr>
+                <td>Customer &amp; Vendor Centers</td>
+                <td>Top-level lists inside Books to manage grain elevators, co-ops, seed dealers, and landlords.</td>
+                <td>Moved out of Books into <em>Operations → Contacts &amp; Accounts</em> alongside 21 manufacturing entity tabs.</td>
+              </tr>
+              <tr>
+                <td>Make Journal Entry &amp; Close Year</td>
+                <td>Top-level Company / Accountant menu with a browsable Journal Entry register.</td>
+                <td>Hidden inside <em>Reports &amp; CPA</em> toolbar; <em>Reverse JE</em> asks for a blind Entry ID from memory with no GL list to look it up.</td>
+              </tr>
+              <tr>
+                <td>Transfer Funds &amp; Opening Balances</td>
+                <td>Simple modal for Checking → Operating LOC / Savings and starting balances.</td>
+                <td>Built in the Rust backend, completely absent from the web UI — requires manual JEs or direct API calls.</td>
+              </tr>
+              <tr>
+                <td>File → Back Up / Accountant's Copy</td>
+                <td>1-click local USB backup and a complete year-end tax package.</td>
+                <td>No UI backup button; CPA <code>.zip</code> is strong, but drops the 4 farm schedules unless <em>Extended Schedules</em> is checked manually.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 8. Real Scenarios Tested End-to-End -->
+      <section class="dossier-section" id="jerry-scenarios" aria-labelledby="jerry-scenarios-h">
+        <div class="section-head">
+          <div>
+            <h3 id="jerry-scenarios-h">When the phone rings — Jerry's real scenarios tested live</h3>
+            <p class="section-sub">Walking through the exact three situations neighbors call Jerry about today.</p>
+          </div>
+          <span class="count-pill">3 live tests</span>
+        </div>
+        <div class="scenarios-grid">
+          <article class="scenario-card">
+            <div class="scenario-kicker">Scenario A · The Shoebox</div>
+            <h4>Neighbor brings grain tickets, co-op bills, fuel stubs &amp; loan notices</h4>
+            <ol class="scenario-steps">
+              <li class="scenario-step"><div class="step-row"><strong>Grain scale tickets</strong><span class="status-tag broken">Broken (404)</span></div><em>+ Grain Scale Ticket</em> crashes live; must fake a customer invoice or manual JE, losing bushel/shrink detail.</li>
+              <li class="scenario-step"><div class="step-row"><strong>40 scanned co-op receipts</strong><span class="status-tag missing">No OCR</span></div>Single-file upload only, zero image OCR, and Approve modal hides the receipt image — faster to use <em>+ Enter Bill</em>.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Off-road fuel (Form 4136)</strong><span class="status-tag buried">Buried · Works</span></div>Found under <em>Equipment, Loans &amp; Tax</em>; properly separates dyed vs undyed diesel ($0.243/gal) and gas ($0.183/gal).</li>
+              <li class="scenario-step"><div class="step-row"><strong>Loan payment stubs</strong><span class="status-tag works">Works (no log)</span></div>Principal/interest &amp; Actual/365 LOC accrual post cleanly, though there is no Payment History list afterward.</li>
+            </ol>
+          </article>
+
+          <article class="scenario-card">
+            <div class="scenario-kicker">Scenario B · The Recommendation Call</div>
+            <h4>“Should I leave QuickBooks Desktop for Bomcad?”</h4>
+            <ol class="scenario-steps">
+              <li class="scenario-step"><div class="step-row"><strong>Windows install</strong><span class="status-tag missing">Blocked</span></div>No <code>.exe</code> download anywhere — site asks a non-technical farmer to install Git, Rust, and run terminal commands.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Workspace setup</strong><span class="status-tag workaround">Confusing</span></div>Defaults to <em>Hardware &amp; 3D Products</em>; sidebar still shows <em>Engineering</em> &amp; <em>Operations</em> above Books.</li>
+              <li class="scenario-step"><div class="step-row"><strong>QuickBooks migration</strong><span class="status-tag buried">Buried · Works</span></div>No <code>.QBW</code> reader, but once exported to CSV/<code>.IIF</code>, the hidden 2-step importer in <em>Operations → Integrations</em> enforces $0.00 balance proof.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Post-import review</strong><span class="status-tag missing">No COA UI</span></div>Can verify Trial Balance totals, but cannot view, rename, or clean up imported Chart of Accounts in the browser.</li>
+            </ol>
+          </article>
+
+          <article class="scenario-card">
+            <div class="scenario-kicker">Scenario C · Year-End &amp; Cleanup</div>
+            <h4>Fix a misposted loan payment, print checks &amp; hand off to CPA</h4>
+            <ol class="scenario-steps">
+              <li class="scenario-step"><div class="step-row"><strong>Fix misposted loan</strong><span class="status-tag broken">Subledger Drift</span></div>No payment history or edit/void; reversing via <em>Reverse JE</em> fixes GL but leaves the Loan Subledger permanently wrong.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Print voucher checks</strong><span class="status-tag works">Works Great</span></div>3-part US Letter laser voucher checks with auto-numbering and clean append-only void reversals.</li>
+              <li class="scenario-step"><div class="step-row"><strong>CPA .zip handoff</strong><span class="status-tag buried">Check Box First</span></div>Strong package + Period-13 CSV round-trip — just remember to check <em>Extended Schedules</em> and avoid the UI's fake 1099 button.</li>
+            </ol>
+          </article>
+        </div>
+      </section>
+
+      <!-- 9. Verdict -->
+      <section class="dossier-section" id="jerry-verdict" aria-labelledby="jerry-verdict-h">
+        <div class="verdict-card">
+          <div>
+            <div class="kicker"><span class="dot" aria-hidden="true"></span> Kitchen-Table Verdict</div>
+            <h3 id="jerry-verdict-h" style="margin:0">Would Jerry recommend Bomcad today?</h3>
+            <p class="verdict-quote">“Don't cancel QuickBooks yet — and definitely don't try installing it yourself unless one of the kids is home for the weekend. The open SQLite file and the Schedule F tax math underneath are the real deal, and I hate Intuit's subscription just as much as you do. Fix the installer, give me a Chart of Accounts and checkbook register, and wire up those four farm buttons without crashing — then I'll tell half the county to switch.”</p>
+          </div>
+          <div class="flip-box">
+            <h4>3 things that flip Jerry to an unqualified Yes</h4>
+            <ol class="flip-list">
+              <li><strong>One-click Windows &amp; Mac installer</strong> that launches straight into a clean Farm Books mode (Cash Basis default, 1-click USB backup, zero terminal).</li>
+              <li><strong>Fix the 4 live farm tax bugs</strong> (Grain Ticket / Deferred / 1099-PATR / CCC 404/422s, partial herd cull, real 1099-IRIS export, loan reversal sync) and default <em>Extended Schedules</em> on for farms.</li>
+              <li><strong>Core day-one accounting screens:</strong> Chart of Accounts editor, unified running-balance Checkbook Register, browsable GL/Journal list, and side-by-side receipt image review.</li>
+            </ol>
+          </div>
+        </div>
+      </section>
+    </article>
+
+    <!-- =================================================================== -->
+    <!-- PERSONA 2: AUSTIN                                                   -->
+    <!-- =================================================================== -->
+    <article class="persona-dossier" id="austin" data-persona="austin" aria-labelledby="austin-heading" hidden>
+      <!-- 1. Identity & Human Context -->
+      <header class="dossier-hero">
+        <div class="dossier-portrait-col">
+          <img class="dossier-portrait" src="../images/personas/portrait-austin.webp" width="172" height="172" alt="Editorial portrait of Austin, MRP controller">
+          <div class="dossier-vitals">
+            <strong>Age 38 · Multi-Plant Mfg</strong>
+            12 years in SAP MM / PP<br>
+            Owns shortages, expedites,<br>
+            non-stock buys &amp; BOM ECOs
+          </div>
+        </div>
+        <div>
+          <div class="dossier-head-row">
+            <h2 id="austin-heading">Austin</h2>
+            <span class="verdict-pill">Verdict: Fast analytics &amp; 3D ECOs — blocked on daily floor execution</span>
+          </div>
+          <p class="dossier-role-line">MRP Controller · Plant Material Flow, Expediting &amp; Engineering Change Gatekeeper</p>
+          <blockquote class="dossier-quote">“Your MRP engine runs in milliseconds and the 3D subtractive ECO blast-radius math blew me away — SAP can't touch that out of the box. Now let me rush a work order, buy a non-stock bearing, and swap a BOM component on an open job without opening an ‘Advanced JSON’ text box.”</blockquote>
+
+          <div class="reach-out-grid single">
+            <div class="reach-box">
+              <div class="reach-box-label">You reach out to Austin when</div>
+              <ul>
+                <li>You need something <strong>expedited</strong> — rush parts ordered, open POs pulled in, or production orders re-prioritized ahead of the queue.</li>
+                <li>You need something <strong>we don't normally stock</strong> — a one-off specialty component, replacement fixture, or custom service buy that shouldn't pollute the permanent Material Master.</li>
+                <li>You're an <strong>engineer who wants to change a BOM</strong> (add, remove, or substitute a part) through the <strong>ECO process</strong> without stranding open work orders or buying obsolete stock.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="familiar-strip">
+            <span class="familiar-label">Most familiar interfaces:</span>
+            <span class="familiar-pill">SAP Material Master Data <small>MM02/MM03 · MRP 1–4 · DISMM · PLIFZ · MINBE · BESKZ · MMSTA · EKGRP</small></span>
+            <span class="familiar-pill">SAP Production Orders <small>CO01/CO02 · COHV · MD04 · MD07 · CM25 · CS02 · CS15 · CC01</small></span>
+          </div>
+        </div>
+      </header>
+
+      <div class="character-grid">
+        <div class="character-card">
+          <h4>Background &amp; Floor Reality</h4>
+          <p>Lives between buyers, machinists, sales reps, and design engineers. His entire day is turning surprises — a late casting, a broken spindle, a customer rush, or an engineer's Rev B drawing — into a clean, realistic schedule without stalling the shop.</p>
+        </div>
+        <div class="character-card">
+          <h4>Desk &amp; Interface Habits</h4>
+          <p>Dual monitors in Dense Dark mode, keyboard-driven T-code jumps (<code>MD04</code>, <code>MM02</code>, <code>CO02</code>, <code>CS15</code>), zero interest in scrolling marketing cards. Judges software by click count and whether actions actually close the loop.</p>
+        </div>
+        <div class="character-card">
+          <h4>What Earns Austin's Trust</h4>
+          <p>MRP that never steals project Q-stock or expired lots, instant pegging from shortage to customer order, honest finite-capacity leveling when a machine goes down, and 3D ECO impact math before cutting metal.</p>
+        </div>
+        <div class="character-card">
+          <h4>What Breaks Austin's Trust</h4>
+          <p>POs that silently fail to show up in <code>MD04</code>, read-only tables where he needs buttons, missing fields hidden behind raw JSON, or an ECO that bumps a revision letter without actually editing the BOM.</p>
+        </div>
+      </div>
+
+      <!-- 2. Prominent Biggest Complaint -->
+      <section class="complaint-hero" id="austin-complaint" aria-labelledby="austin-complaint-h">
+        <div class="complaint-eyebrow">Austin's biggest complaint</div>
+        <h3 class="complaint-headline" id="austin-complaint-h">Half-Wired Execution</h3>
+        <p class="complaint-blurb">Bomcad gives Austin impressive MRP/APS analytics and 3D ECO analysis, then strands him without the everyday execution controls to act on them. Across expediting, non-stock buys, and BOM ECOs, he hits split-brain PO stores, missing UI buttons for endpoints that already exist, or a raw “Advanced JSON” box.</p>
+        <div class="complaint-detail">
+          <span class="complaint-detail-label">Slightly more detail</span>
+          Look across all three reasons people walk over to Austin's desk: <strong>(1) Expediting:</strong> Work Orders have zero priority or rush flag, <em>Shop Floor (MES)</em> doesn't even display due dates or release/reschedule/kit controls, and 13+ built backend routes (WO reschedule/kit/cancel, PO reschedule, PR-to-PO conversion, planned-order split) have zero UI buttons. <strong>(2) Non-stock buys:</strong> <em>Operations</em> has no Purchasing screen at all; POs created in <em>Books → Money Out</em> (<code>books_po</code>) and Shortage POs from <em>Materials &amp; BOM</em> (<code>draft</code>) are both <strong>100% invisible to MRP</strong>, while <em>Master Data → Purchase Orders</em> creates empty POs (<code>lines: []</code>) and forces Item IDs with no free-text Item Category <code>N</code>. <strong>(3) Engineer BOM ECOs:</strong> <em>Materials &amp; BOM</em> is read-only, <em>Changes &amp; ECO</em> is CAD-only (literally passing empty <code>before_bom</code>/<code>after_bom</code> on Implement and bumping revision without changing a single BOM line), and there is no way to swap components on an already-open Work Order.
+        </div>
+      </section>
+
+      <!-- 3. Things That Exist in the Product, But Austin Couldn't Find -->
+      <section class="dossier-section" id="austin-hidden" aria-labelledby="austin-hidden-h">
+        <div class="section-head">
+          <div>
+            <h3 id="austin-hidden-h">Things that exist in the product, but Austin couldn't find</h3>
+            <p class="section-sub">Massive amounts of genuine SAP-grade MRP, purchasing, and movement engineering are already built — just hidden behind profile filters, raw JSON toggles, misleading labels, or unwired endpoints.</p>
+          </div>
+          <span class="count-pill warn">8 verified hidden capabilities</span>
+        </div>
+
+        <div class="hidden-grid">
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Planning Cockpit (MD04 / MD07 / CM25 / What-If) on CNC &amp; Hardware Workspaces</h4>
+              <span class="reason-tag">Hidden by Profile</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd>Left sidebar under <strong>Operations</strong>, or <code>⌘K → MD01N / CM25 / MS01</code>.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>Excluded from default navigation on <code>cnc_job_shop</code> and <code>hardware_d2c</code> profiles, and <code>⌘K</code> strips SAP T-codes.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Operations → expand <strong>More modules</strong> at bottom of sidebar → <strong>Planning (MD04 / MD07 / APS)</strong></div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>21 of 24 SAP MRP 1–4 Parameters + Multi-Plant &amp; BOM/PO Line Editing</h4>
+              <span class="reason-tag">Hidden in Advanced JSON</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Operations → Master Data → Items</strong> (Edit drawer) and <strong>Engineering → Materials &amp; BOM</strong>.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>The Fields form shows only 3 MRP inputs (Lot Sizing, Lead Days, Safety Stock) and zero BOM/PO line rows — hiding <code>DISMM</code>, <code>DISPO</code>, <code>STRGR</code>, <code>MINBE</code>, <code>FXHOR</code>, <code>SOBSL</code>, <code>AUSSS</code>, and line arrays.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Operations → Master Data → [Items | BOMs | POs] → Edit → toggle <strong>Advanced JSON</strong></div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>13+ Execution Routes + BOM-Redline &amp; 3D-Substitute ECOs</h4>
+              <span class="reason-tag">API / MCP Only</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Shop Floor (MES)</strong>, <strong>Planning</strong>, <strong>Master Data → PRs/POs/WOs</strong>, and <strong>Changes &amp; ECO</strong>.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>WO kit/reschedule/cancel, PO reschedule/receive, PR→PO convert, planned-order split, and <code>propose_eco</code> / <code>propose_bom_substitute</code> all exist in Rust/MCP with <strong>zero UI buttons</strong>.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Direct v2 REST (<code>/ops/work-orders/*/kit|reschedule</code>, <code>/procure/requisitions/convert-to-po</code>) or MCP + <strong>Approvals</strong></div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Full MIGO Goods Movement Console (101 / 261 / 311 / 321 / 322 / 551 / 601 / 701)</h4>
+              <span class="reason-tag">Misleading Button</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><code>⌘K → MIGO</code>, <strong>Shop Floor (MES)</strong> for 261 issue, or <strong>Books → Money Out</strong> for 101 receipt.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>The trigger button is labeled <strong>“Post Movement (541 / 101-SUB / 531)”</strong> — making the general 11-type MIGO console look like a niche subcontract button.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Operations → Inventory &amp; Remnants → <strong>Post Movement (541 / 101-SUB / 531)</strong> → change dropdown</div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Purchase Order Creation &amp; Goods Receipt (ME21N / MIGO 101)</h4>
+              <span class="reason-tag">No Purchasing Screen</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Operations</strong> sidebar looking for <em>Purchasing</em> or <em>Procurement</em>, or <code>⌘K → ME21N</code>.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>Operations has no Purchasing tab; PO entry is split between <strong>Books → Money Out</strong> and <strong>Engineering → Materials &amp; BOM</strong> (and neither feeds MRP cleanly).</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Books → Money Out → POs &amp; Landed Cost, or Engineering → Materials &amp; BOM → Create Shortage PO</div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Plant Material Status (MARC.MMSTA / T141) Blocking &amp; REVLV Drift</h4>
+              <span class="reason-tag">Wrong Area</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Operations → Master Data → Items</strong> (MRP 1 plant status) or <strong>Planning (MD04)</strong>.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>Lives over in <strong>Engineering → Parts &amp; 3D</strong> (HANA tenants only) and isn't enforced on native PO/WO creation.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Engineering → Parts &amp; 3D → scroll down to <strong>Cross-Plant Status (MARC.MMSTA) &amp; REVLV Drift Governance</strong></div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Deterministic Shortage Analyzer (Expedite Quotes &amp; 3D-Fit Substitutes)</h4>
+              <span class="reason-tag">Wrong Screen · Params Hidden</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd>Inside <strong>Operations → Planning (MD04 / MD07 / APS)</strong>.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>No button exists in Planning — buttons sit in <strong>Approvals</strong> and <strong>Materials &amp; BOM</strong>, and both strip out rush part/qty/due-date and expedite-quote inputs.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Operations → Approvals → <strong>Run Shortage Analyzer</strong> (or POST <code>/analyzers/shortage</code> for rush/expedite params)</div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Multi-Level Reverse BOM Where-Used (CS15)</h4>
+              <span class="reason-tag">Legacy v1 Only</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Materials &amp; BOM</strong>, <strong>Changes &amp; ECO</strong>, <strong>Master Data → Items</strong>, and <code>⌘K → CS15</code> (advertised on <code>bomcad.com/erp/</code>).</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>A working multi-level reverse BFS exists in legacy v1 routes, but was never mounted into v2 or wired into any UI button.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Legacy v1 <code>GET /api/v1/parts/{id}/where-used</code> (unexposed in v2 Studio UI)</div></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- 4. Two-Column Contrast: Genuinely Missing vs. Quiet Traps -->
+      <section class="dossier-section" id="austin-gaps" aria-labelledby="austin-gaps-h">
+        <div class="section-head">
+          <div>
+            <h3 id="austin-gaps-h">What genuinely doesn't exist yet — and the quiet traps Austin stepped on</h3>
+            <p class="section-sub">The exact gap between an MRP demo and running a real plant floor Monday morning.</p>
+          </div>
+          <span class="count-pill danger">6 missing · 4 live traps</span>
+        </div>
+
+        <div class="contrast-grid">
+          <div class="contrast-panel">
+            <div class="section-head" style="margin-bottom:0">
+              <h3 style="font-size:1.08rem">Genuinely missing today</h3>
+              <span class="count-pill">Not built yet</span>
+            </div>
+            <ul class="contrast-list">
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Work Order Priority, Rush Flag, or CM25 Reorder</h4><span class="mini-badge missing">Absent</span></div>
+                <p>APS schedules strictly by <code>(due_date, order_id)</code>. To bump a hot job ahead on CM25, Austin has to falsify the customer's due date.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Non-Stock / Free-Text Purchasing (Item Cat N)</h4><span class="mini-badge missing">Absent</span></div>
+                <p>Every PR and PO line requires a permanent Item Master SKU ID — zero free-text description, zero Item Category <code>N</code>, and zero Cost Center / Maintenance WO account assignment.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Editing Components on Open Production Orders (CO02)</h4><span class="mini-badge missing">Absent</span></div>
+                <p>Once a Work Order is created, its component reservation list is frozen — no way to swap an ECO component on an already-released job without cancelling and rebuilding.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Missing-Parts ATP Check on Release or COHV Mass Cockpit</h4><span class="mini-badge missing">Absent</span></div>
+                <p>Releasing a WO checks only permissions and status (zero component stock check), and there is no mass order-control table with due dates and shortage flags.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Vendor Expedite Tracking (Promise vs Need Date)</h4><span class="mini-badge missing">Absent</span></div>
+                <p>Only one <code>expected_date</code> exists (overwritten in place) — no separate vendor confirmed date, ack status, tracking number, or expedite call log.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>Missing SAP Master Fields (EKGRP, BESKZ=X, DZEIT/PLIFZ, Native MMSTA)</h4><span class="mini-badge missing">Absent</span></div>
+                <p>No Purchasing Group to route PRs to buyers, no dual make+buy overflow procurement type, no split internal/vendor lead times, and no native non-HANA plant status block.</p>
+              </li>
+            </ul>
+          </div>
+
+          <div class="contrast-panel traps">
+            <div class="section-head" style="margin-bottom:0">
+              <h3 style="font-size:1.08rem">Quiet traps &amp; live landmines</h3>
+              <span class="count-pill danger">Verified live</span>
+            </div>
+            <ul class="contrast-list">
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>Two PO Flows Are Silently Invisible to MD04 / MD07</h4><span class="mini-badge trap">Split-brain</span></div>
+                <p>POs placed in <strong>Books → Money Out</strong> (<code>books_po</code>) and Shortage POs from <strong>Materials &amp; BOM</strong> (<code>status: "draft"</code>) are both skipped by MRP — creating phantom repeat shortages.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>Implement ECO Bumps BOM Rev Without Editing Any BOM Lines</h4><span class="mini-badge trap">Silent no-op</span></div>
+                <p>Backend ECO implementation hardcodes empty <code>before_bom</code>, <code>after_bom</code>, and <code>purchase_orders</code> — skipping component PO exposure and leaving every BOM line untouched.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>Item Edit Silently Discards MRP Edits on Empty plant_mrp</h4><span class="mini-badge trap">Data loss</span></div>
+                <p>If an item has no existing plant MRP map, editing Lot Sizing, Lead Days, and Safety Stock in <strong>Master Data → Items</strong> saves without error while silently throwing the edits away.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>Site Promises ⌘K T-Codes That Return Zero Matches</h4><span class="mini-badge trap">Broken promise</span></div>
+                <p><code>bomcad.com/erp/</code> advertises <code>⌘K → MM03, CS15, ME21N, MIGO, CO01, CM25</code>, but the live Command Palette strips SAP T-codes and shows “No matching views or records.”</p>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. What Impressed Austin -->
+      <section class="dossier-section" id="austin-wins" aria-labelledby="austin-wins-h">
+        <div class="section-head">
+          <div>
+            <h3 id="austin-wins-h">Things that genuinely made Austin stop and lean in</h3>
+            <p class="section-sub">The rare capabilities that make an SAP veteran look twice and ask “Wait — how is it doing that?”</p>
+          </div>
+          <span class="count-pill ok">5 verified strengths</span>
+        </div>
+        <div class="wins-grid">
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> 3D Subtractive ECO Blast-Radius &amp; Auto Stop-Work Holds</h4>
+            <p>Diffs actual 3D geometry before/after, distinguishes reworkable removed material from un-reworkable added metal, splits open WOs by operation progress, and places automatic MES holds. SAP <code>CC01</code> can't touch this.</p>
+          </article>
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> True Multi-Plant MRP II + Zero-Mutation What-If Forks</h4>
+            <p>Strict <code>(Part, Plant, Segment)</code> isolation (never steals project Q-stock), SAP MD07 Exception Groups 1–8 with <code>RDS1/RDS2</code>, 1-click <code>CO41/MD14/OMDU</code>, CM25 PM breakdowns, and forked What-If simulations with zero DB mutation.</p>
+          </article>
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> Sub-Second Native Rust MRP Speed</h4>
+            <p>Pure-Rust multi-plant MRP runs live in-memory in milliseconds (with release benchmarks scaling to 100k SKUs / 1M BOM lines under 1s) — obliterating overnight SAP batch <code>MD01</code> waits.</p>
+          </article>
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> Zero-Drift Read-Only HANA Shadow Sandbox</h4>
+            <p>Preserves 100% of raw SAP columns and <code>ZZ_*</code> appends with <code>0.00</code> reconciliation proof, handling <code>EORD</code> blocked vendors, <code>EKBE</code> GR/IR, <code>ALPGR</code> alternates, <code>EQUK</code> quotas, and expired <code>VFDAT</code> batches without touching live SAP.</p>
+          </article>
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> 6-Decimal Bar-Stock Remnants &amp; Honest Stock Buckets</h4>
+            <p>Tracks bar-stock drops with saw-kerf math and MTR heat PDFs while strictly isolating QA, Quarantine, Blocked, Subcontract (O), Consignment (K @ $0.00), and Project Q-Stock from Unrestricted ATP.</p>
+          </article>
+        </div>
+      </section>
+
+      <!-- 6. Live Walkthrough Screenshots -->
+      <section class="dossier-section" id="austin-screens" aria-labelledby="austin-screens-h">
+        <div class="section-head">
+          <div>
+            <h3 id="austin-screens-h">Live screenshots from Austin's walkthrough</h3>
+            <p class="section-sub">Captured directly from the running Bomcad binary on the Midwest Hydraulic Controls (<code>enterprise_mfg</code>) workspace. Click any screen to inspect full-size.</p>
+          </div>
+          <span class="count-pill info">4 live captures</span>
+        </div>
+        <div class="shots-grid four-up">
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-full="../images/personas/austin-items-3fields.webp" data-title="Austin — Material Master Exposes Only 3 of 24 SAP MRP Fields" data-caption="Opening Edit Items / Parts on MHC-VALVE-ASSY exposes only Lot Sizing, Lead Days, and Safety Stock. The other 21 persisted SAP MRP 1–4 parameters (DISMM, DISPO, STRGR, MINBE, FXHOR, SOBSL, multi-plant maps) are hidden behind the Advanced JSON toggle in the top right.">
+              <img src="../images/personas/austin-items-3fields.webp" width="1440" height="900" loading="lazy" alt="Bomcad Master Data Items edit drawer showing only Lot Sizing, Lead Days, Safety Stock and an Advanced JSON toggle">
+              <span class="shot-zoom-hint">Click to zoom</span>
+            </button>
+            <figcaption><strong>3 of 24 MRP Fields Visible</strong><code>MM02</code> equivalent hides 21 real SAP MRP 1–4 fields behind <em>Advanced JSON</em> and only edits plant <code>[0]</code>.</figcaption>
+          </figure>
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-full="../images/personas/austin-eco-cad-only.webp" data-title="Austin — Create ECO Drawer Is CAD-Only (Zero BOM Lines)" data-caption="When an engineer asks Austin to add or swap a BOM component via ECO, Create Engineering Change Order asks only for part revision and CAD process — zero BOM redline lines, zero effectivity date (DATUV), and zero open-WO component cutover.">
+              <img src="../images/personas/austin-eco-cad-only.webp" width="1440" height="900" loading="lazy" alt="Bomcad Engineering Changes &amp; ECO modal showing CAD and revision fields with no BOM component editor">
+              <span class="shot-zoom-hint">Click to zoom</span>
+            </button>
+            <figcaption><strong>CAD-Only ECO Drawer</strong>Impressive 3D revision backdrop, yet zero fields to add, swap, or date-effect a BOM component.</figcaption>
+          </figure>
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-full="../images/personas/austin-migo-buried.webp" data-title="Austin — Full MIGO Console Hidden Under Subcontract Label" data-caption="All 11 SAP movement types (101, 261, 311, 321, 322, 531, 541, 101-SUB, 551, 601, 701) work inside this drawer — hidden behind a button labeled 'Post Movement (541 / 101-SUB / 531)'.">
+              <img src="../images/personas/austin-migo-buried.webp" width="1440" height="900" loading="lazy" alt="Bomcad Inventory &amp; Remnants Post Stock Movement drawer showing SAP Movement Type dropdown">
+              <span class="shot-zoom-hint">Click to zoom</span>
+            </button>
+            <figcaption><strong>Full MIGO Hidden Under “541 / 101-SUB / 531”</strong>General receipts (101), component issues (261), and transfers (311) sit behind a niche subcontract button label.</figcaption>
+          </figure>
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-full="../images/personas/austin-planning-cm25.webp" data-title="Austin — Live Planning (MD04 / MD07 / CM25 APS) Win" data-caption="Once Austin finds Planning, the real multi-plant MD04 pegging, MD07 exception cockpit, CM25 finite-capacity work-center board, What-If simulator, and dual in/mm 3D bounds in the Properties Inspector genuinely impress.">
+              <img src="../images/personas/austin-planning-cm25.webp" width="1440" height="900" loading="lazy" alt="Bomcad Operations Planning screen showing CM25 Finite-Capacity Work Center Dispatch Board and MD04/MD07/What-If tabs">
+              <span class="shot-zoom-hint">Click to zoom</span>
+            </button>
+            <figcaption><strong>The Genuine Win: Live MD04 / MD07 / CM25</strong>Clean finite-capacity work centers, live MRP II tabs, and real 3D part dimensions right in the Inspector.</figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <!-- 7. Mental-Model Collisions -->
+      <section class="dossier-section" id="austin-collisions" aria-labelledby="austin-collisions-h">
+        <div class="section-head">
+          <div>
+            <h3 id="austin-collisions-h">SAP MM / PP → Bomcad mental-model collisions</h3>
+            <p class="section-sub">How an MRP Controller's daily SAP transactions map — or fail to map — inside Bomcad today.</p>
+          </div>
+          <span class="count-pill">6 mappings</span>
+        </div>
+        <div class="table-wrap">
+          <table class="collision-table">
+            <thead>
+              <tr>
+                <th scope="col">SAP T-Code / Concept</th>
+                <th scope="col">What Austin expects</th>
+                <th scope="col">What Bomcad actually does today</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>MM02</code> / <code>MM03</code> (Material Master)</td>
+                <td>Tabbed per-plant MRP 1–4 views with <code>DISMM</code>, <code>DISPO</code>, <code>MINBE</code>, <code>PLIFZ</code>, <code>BESKZ</code>, <code>MMSTA</code>, <code>EKGRP</code>.</td>
+                <td>Split across <em>Master Data → Items</em> (3 of 24 fields; rest in Advanced JSON; plant <code>[0]</code> only) and <em>Engineering → Parts &amp; 3D</em> (HANA-only <code>MMSTA</code>).</td>
+              </tr>
+              <tr>
+                <td><code>MD04</code> / <code>MD07</code> / <code>MD14</code> / <code>CO41</code></td>
+                <td>Instant MRP Controller cockpit via <code>⌘K</code> with PR→PO convert &amp; planned-order split.</td>
+                <td><em>Operations → Planning</em> (hidden under <em>More modules</em> on CNC/Hardware). <code>MD04/MD07/CO41/MD14/OMDU</code> work well, but split &amp; PR→PO convert lack UI buttons.</td>
+              </tr>
+              <tr>
+                <td><code>CO01</code> / <code>CO02</code> / <code>COHV</code> / <code>COOIS</code></td>
+                <td>Order cockpit with priority/rush flag, ATP check on release, reschedule/kit, and component edits.</td>
+                <td>Split between <em>Shop Floor (MES)</em> (operator time cards only; no due dates/actions) and <em>Master Data → Work Orders</em> (header only). Zero priority or open-WO component edits.</td>
+              </tr>
+              <tr>
+                <td><code>ME51N</code> / <code>ME21N</code> (incl. Item Cat <code>N</code>)</td>
+                <td>Unified Purchasing with PR→PO convert, vendor promise dates, and free-text non-stock buys.</td>
+                <td>No Purchasing tab in Operations; POs split across <em>Books → Money Out</em> (invisible to MRP), <em>Materials &amp; BOM</em> (draft, invisible to MRP), and <em>Master Data</em> (empty lines). Zero Item Cat <code>N</code>.</td>
+              </tr>
+              <tr>
+                <td><code>CS02</code> / <code>CS15</code> / <code>CC01</code></td>
+                <td>Edit BOM lines under an ECO, check reverse where-used, set <code>DATUV</code>, and roll into open WOs.</td>
+                <td><em>Materials &amp; BOM</em> is read-only; <em>Changes &amp; ECO</em> is CAD-only; BOM edits require <em>Master Data → BOMs → Advanced JSON</em>; <code>CS15</code> is legacy v1 only.</td>
+              </tr>
+              <tr>
+                <td><code>MIGO</code> / <code>MMBE</code></td>
+                <td>General goods movements (101/261/311/541/551) and multi-bucket plant stock view.</td>
+                <td>Lives in <em>Inventory &amp; Remnants</em>, with full 11-type MIGO disguised behind <em>“Post Movement (541 / 101-SUB / 531)”</em>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 8. Real Scenarios Tested End-to-End -->
+      <section class="dossier-section" id="austin-scenarios" aria-labelledby="austin-scenarios-h">
+        <div class="section-head">
+          <div>
+            <h3 id="austin-scenarios-h">When the phone rings — Austin's real scenarios tested live</h3>
+            <p class="section-sub">Tracing all three daily triggers people call Austin for, step by step against live Bomcad.</p>
+          </div>
+          <span class="count-pill">3 live tests</span>
+        </div>
+        <div class="scenarios-grid">
+          <article class="scenario-card">
+            <div class="scenario-kicker">Scenario A · Expedite</div>
+            <h4>Sales &amp; shop floor ask to rush a part and bump a production order</h4>
+            <ol class="scenario-steps">
+              <li class="scenario-step"><div class="step-row"><strong>Diagnose shortage &amp; pegging</strong><span class="status-tag works">Works Great</span></div>Once in <em>Planning</em>, MD07/MD04 pegs the shortage directly up to the customer sales order with honest stock buckets.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Pull in open PO</strong><span class="status-tag workaround">MD07 Only / JSON</span></div>1-click <em>Expedite</em> works only on auto-generated MD07 exceptions; arbitrary PO rescheduling has no UI button (must edit Advanced JSON).</li>
+              <li class="scenario-step"><div class="step-row"><strong>Rush PO or PR → PO</strong><span class="status-tag broken">Hidden / Invisible</span></div><em>Books → Money Out</em> POs never appear in MD04; PR→PO convert endpoint has no UI button; zero promise-date tracking.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Re-prioritize Work Order</strong><span class="status-tag missing">No Priority</span></div>No rush flag or CM25 drag — Austin's only workaround is artificially backdating <code>due_date</code> in Master Data.</li>
+            </ol>
+          </article>
+
+          <article class="scenario-card">
+            <div class="scenario-kicker">Scenario B · Non-Stock Buy</div>
+            <h4>Maintenance needs a one-off custom fixture or replacement bearing</h4>
+            <ol class="scenario-steps">
+              <li class="scenario-step"><div class="step-row"><strong>Find Purchasing screen</strong><span class="status-tag missing">No Ops Tab</span></div>No Purchasing view in Operations; <code>⌘K → ME51N / ME21N</code> returns zero results.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Try Purchase Requisition</strong><span class="status-tag missing">SKU Required</span></div><em>Master Data → PRs</em> demands a permanent Item ID, offers no description/cost-center/price, and has no Convert to PO button.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Try Master Data or Books PO</strong><span class="status-tag broken">Empty / Isolated</span></div>Master Data PO creates <code>lines: []</code>; Books PO still requires a Part/SKU ID, allows 1 line, and isolates from MRP.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Forced workaround</strong><span class="status-tag workaround">Pollutes Master</span></div>Must create a throwaway <code>non_inventory</code> Item SKU (which still maps to Raw inventory) with no Cost Center charge.</li>
+            </ol>
+          </article>
+
+          <article class="scenario-card">
+            <div class="scenario-kicker">Scenario C · Engineer BOM ECO</div>
+            <h4>Engineer wants to add/swap a BOM component while WOs are open</h4>
+            <ol class="scenario-steps">
+              <li class="scenario-step"><div class="step-row"><strong>Where-Used (CS15) check</strong><span class="status-tag buried">Legacy v1 Only</span></div>No Where-Used screen in v2 UI to see every parent assembly and open PO/WO carrying the old part.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Create &amp; Implement ECO</strong><span class="status-tag broken">CAD-Only</span></div>3D blast-radius &amp; MES holds shine — but Implement hardcodes empty <code>before_bom</code>/<code>after_bom</code> and leaves BOM lines unchanged.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Edit the BOM lines</strong><span class="status-tag buried">Advanced JSON</span></div><em>Materials &amp; BOM</em> is read-only; must edit raw JSON in <em>Master Data → BOMs</em> (meanwhile AI agents have MCP <code>propose_eco</code>!).</li>
+              <li class="scenario-step"><div class="step-row"><strong>Update open Work Orders</strong><span class="status-tag missing">Frozen RESB</span></div>Cannot swap components on open WOs — must cancel via API and recreate, or issue manually via hidden MIGO 261.</li>
+            </ol>
+          </article>
+        </div>
+      </section>
+
+      <!-- 9. Verdict -->
+      <section class="dossier-section" id="austin-verdict" aria-labelledby="austin-verdict-h">
+        <div class="verdict-card">
+          <div>
+            <div class="kicker"><span class="dot" aria-hidden="true"></span> Plant-Floor Verdict</div>
+            <h3 id="austin-verdict-h" style="margin:0">Would Austin trust Bomcad on the floor today?</h3>
+            <p class="verdict-quote">“I'd run this tomorrow morning as a shadow planning &amp; 3D ECO analysis cockpit next to SAP — the speed, the HANA parity, and the 3D subtractive blast radius are legitimately next-level. As my live system of record? Not until one unified PO hits MD04 immediately, I can rush a job and buy a non-stock bearing in two clicks, and an ECO actually edits the BOM and open work orders.”</p>
+          </div>
+          <div class="flip-box">
+            <h4>3 things that flip Austin to an unqualified Yes</h4>
+            <ol class="flip-list">
+              <li><strong>Wire the 13+ built execution routes &amp; unify Purchasing:</strong> one Operations Purchasing screen (supporting free-text Item Cat <code>N</code> + PR→PO + promise dates) whose POs immediately feed <code>MD04</code>.</li>
+              <li><strong>Real Production Order control (CO02/COHV):</strong> Work Order priority/rush flag, CM25 sequence override, missing-parts ATP check on release, and editing open WO component reservations.</li>
+              <li><strong>Complete Material Master &amp; BOM ECO loop:</strong> tabbed MRP 1–4 editor (no Advanced JSON), live <code>CS15</code> Where-Used, and BOM redlines inside <em>Changes &amp; ECO</em> that execute onto both the BOM and open WOs.</li>
+            </ol>
+          </div>
+        </div>
+      </section>
+    </article>
+
+    <!-- =================================================================== -->
+    <!-- PERSONA 3: SHARI                                                    -->
+    <!-- =================================================================== -->
+    <article class="persona-dossier" id="shari" data-persona="shari" aria-labelledby="shari-heading" hidden>
+      <!-- 1. Identity & Human Context -->
+      <header class="dossier-hero">
+        <div class="dossier-portrait-col">
+          <img class="dossier-portrait" src="../images/personas/portrait-shari.webp" width="172" height="172" alt="Editorial portrait of Shari, sales manager">
+          <div class="dossier-vitals">
+            <strong>Age 46 · Enterprise B2B</strong>
+            15+ years in Sales Ops &amp; SAP SD<br>
+            The escalation hub for every<br>
+            unsolvable order blocker
+          </div>
+        </div>
+        <div>
+          <div class="dossier-head-row">
+            <h2 id="shari-heading">Shari</h2>
+            <span class="verdict-pill">Verdict: Sharp HANA forensic view — no live native order desk</span>
+          </div>
+          <p class="dossier-role-line">Sales Manager · Cross-Department Order Escalation &amp; Configuration Troubleshooter</p>
+          <blockquote class="dossier-quote">“Your HANA Sales screen puts six SAP transactions on one page and the right-hand Properties Inspector is a dream for escalating to IT. But when a rep can't book a real order in Bomcad itself, there's no configurator UI, no order editor, no blocker diagnostic, and nowhere to file the workaround ticket.”</blockquote>
+
+          <div class="reach-out-grid single">
+            <div class="reach-box">
+              <div class="reach-box-label">You reach out to Shari when</div>
+              <ul>
+                <li>You have a <strong>problem creating an order that no one else can solve</strong> — Shari reads the symptom, knows <strong>which part of the system your problem indicates</strong> (Credit/AR, Pricing, Master Data, Engineering/Configurator, or MRP/ATP), and tells you <strong>who to reach out to in which departments</strong> to get an answer — <strong>or the exact workaround and ticket to file</strong> to get the customer's order booked safely.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="familiar-strip">
+            <span class="familiar-label">Most familiar interfaces:</span>
+            <span class="familiar-pill">SAP Sales Orders <small>VA01/VA02 · V.02 · VKM3 · PRCD_ELEMENTS · VBPA · VBFA · CO09</small></span>
+            <span class="familiar-pill">CRM <small>accounts &amp; contacts · pipeline · contract pricing · escalation cases</small></span>
+            <span class="familiar-pill">Configurator <small>CU50 / KMAT · option rules · price roll-up · ETO exceptions</small></span>
+          </div>
+        </div>
+      </header>
+
+      <div class="character-grid">
+        <div class="character-card">
+          <h4>Background &amp; Superpower</h4>
+          <p>Doesn't just quote orders — she is the human Rosetta Stone between Sales, Credit/AR, Pricing, Supply Chain, Engineering, and IT. When a rep says “SAP won't let me save this,” Shari knows in 60 seconds whether it's <code>CMGST=B</code>, <code>MARC.MMSTA=04</code>, a missing <code>PR00</code> condition, or a KMAT rule.</p>
+        </div>
+        <div class="character-card">
+          <h4>Desk &amp; Daily Tempo</h4>
+          <p>Four windows open at once (SAP GUI, CRM, Configurator, Teams/ticketing) while a rep has a distributor waiting on the phone. Needs root-cause truth, department ownership, and clean evidence she can screenshot and hand off in seconds.</p>
+        </div>
+        <div class="character-card">
+          <h4>What Earns Shari's Trust</h4>
+          <p>Seeing pricing waterfall, 4-party partners (Sold-To/Ship-To/Bill-To/Payer), credit exposure, document flow, and honest stock availability in one place — without switching six T-codes or getting lied to by green badges.</p>
+        </div>
+        <div class="character-card">
+          <h4>What Drives Shari Crazy</h4>
+          <p>Misleading “green” status toasts while blocks are still active, commercial features buried over in Engineering or Books, and “CPQ” screens that turn out to be single-part machine-shop calculators.</p>
+        </div>
+      </div>
+
+      <!-- 2. Prominent Biggest Complaint -->
+      <section class="complaint-hero" id="shari-complaint" aria-labelledby="shari-complaint-h">
+        <div class="complaint-eyebrow">Shari's biggest complaint</div>
+        <h3 class="complaint-headline" id="shari-complaint-h">No Order Workbench</h3>
+        <p class="complaint-blurb">Bomcad splits commercial reality into two half-wired worlds: native Sales &amp; CPQ is a bare single-part CNC calculator with no order editor, no configurator UI, and zero credit/ATP checks, while every SAP SD diagnostic Shari relies on lives only inside a read-only HANA Sandbox tab — and material blocks live over in Engineering.</p>
+        <div class="complaint-detail">
+          <span class="complaint-detail-label">Slightly more detail</span>
+          When a rep calls Shari with a broken order, neither side of <strong>Operations → Sales &amp; CPQ</strong> lets her solve it. In a <strong>native tenant</strong>, the screen opens to a single-part CNC Quantity-Break calculator (hardcoded with <code>AeroDynamics Systems / Wichita, KS</code>), its Open Sales Orders rows aren't even clickable to view line items, there is <strong>zero “Create Sales Order” button</strong>, and <em>Master Data → Sales Orders</em> hardcodes empty <code>lines: []</code>. In a <strong>HANA Sandbox tenant</strong>, the read-only SD cockpit is genuinely sharp — yet she can't edit an order, can't release <code>LIFSK</code>/<code>FAKSK</code> blocks, can't see <code>KNVV</code> customer sales-area blocks (returned by the API, ignored by the UI), and has to switch to <em>Engineering → Parts &amp; 3D</em> to check <code>MARC.MMSTA=04</code> (whose dropdown hides <code>SO</code>!). Meanwhile, the real 3D Variant Configurator, Multi-Plant ATP/CTP, tiered PriceList, and ETO/WBS engines <strong>all exist in Rust</strong> — yet none are mounted in the v2 web app.
+        </div>
+      </section>
+
+      <!-- 3. Things That Exist in the Product, But Shari Couldn't Find -->
+      <section class="dossier-section" id="shari-hidden" aria-labelledby="shari-hidden-h">
+        <div class="section-head">
+          <div>
+            <h3 id="shari-hidden-h">Things that exist in the product, but Shari couldn't find</h3>
+            <p class="section-sub">Remarkable commercial engines — including a real 3D constraint-solving Variant Configurator and Multi-Plant ATP — already live inside the codebase, completely invisible from Sales &amp; CPQ.</p>
+          </div>
+          <span class="count-pill warn">8 verified hidden capabilities</span>
+        </div>
+
+        <div class="hidden-grid">
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Full 3D Geometry-Coupled Variant Configurator (LO-VC Solver &amp; Clash Blocking)</h4>
+              <span class="reason-tag">CLI / MCP / Legacy v1 Only</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Operations → Sales &amp; CPQ</strong> (and <code>#configurator</code> routes straight there).</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>The real Rust constraint solver with pruned-option explanations and quote-time 3D clash blocking is never mounted on v2 HTTP or the React UI.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>CLI (<code>bomcad erp families</code> / <code>bomcad erp configure</code>), MCP (<code>erp_configure</code>), or legacy v1 <code>POST /api/configurator/configure</code></div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Multi-Plant ATP / Finite-Capacity CTP &amp; Cross-Plant Rescue STO Engine</h4>
+              <span class="reason-tag">MCP / Legacy v1 Only</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Operations → Sales &amp; CPQ</strong> (whose own description promises “sales orders, and ATP”).</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>Zero live stock or ATP queries exist in <em>Sales &amp; CPQ</em>; the full transit-lane ATP/CTP engine is unmounted on v2.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>MCP tool <code>erp_atp</code> or legacy v1 <code>POST /api/sales/atp</code> (UI requires cross-checking <em>Inventory</em> &amp; <em>Planning</em> manually)</div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>B2B PriceList, CustomerTier, Volume Tiers &amp; Hard Margin-Floor Guard (VK11)</h4>
+              <span class="reason-tag">Rust Library Only</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Operations → Sales &amp; CPQ</strong> or <strong>Master Data (21)</strong>.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>Full customer-tier price lists, date-effective discounts, and max-discount guards exist in Rust, but aren't in the 21 Master Data entities or v2 API.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Rust crate <code>bomcad-sales</code> (not exposed in the web UI or v2 REST API)</div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Engineer-to-Order (ETO / SAP PS) WBS Hierarchy &amp; Milestone Billing</h4>
+              <span class="reason-tag">Legacy v1 Only</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Operations → Sales &amp; CPQ</strong> or <strong>Engineering → Changes &amp; ECO</strong> (where <code>#eto-ecm</code> routes).</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>Progressive BOM maturity gates, WBS elements, and earned-value milestone billing exist in Rust/legacy v1 with zero v2 UI.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Legacy v1 <code>GET /api/eto/projects</code> (only read-only HANA <code>FPLA/FPLT</code> milestones appear in Sales &amp; CPQ)</div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Plant Material Status (MARC.MMSTA=04) Fail-Closed Order Validator</h4>
+              <span class="reason-tag">Buried in Engineering · Hides SO</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Operations → Sales &amp; CPQ</strong> or <strong>Master Data → Items</strong>.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>Lives over in <strong>Engineering → Parts &amp; 3D</strong> — and even once Shari finds it, the dropdown offers only <code>PO</code> and <code>WO</code> even though the backend supports <code>SO</code>!</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Engineering → Parts &amp; 3D → scroll to <strong>MARC.MMSTA</strong> (API <code>POST /hana/engineering/validate-order</code> accepts <code>"SO"</code>)</div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Customer Sales Areas (KNVV), FBL5N Open AR &amp; CDPOS Credit-Limit Audit</h4>
+              <span class="reason-tag">Unrendered / Buried in Books</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd>On the Customer record or inside <strong>Operations → Sales &amp; CPQ</strong>.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd><code>customer_sales_areas</code> is returned in the Sales API response and ignored by the UI; <code>FBL5N</code> and <code>CDPOS</code> credit-limit history live 3 clicks deep in <strong>Books → Reports &amp; CPA</strong>.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Books → Reports &amp; CPA → SAP HANA Finance → <strong>FBL1N/FBL5N</strong> &amp; <strong>Change Audit (CDPOS)</strong></div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Full-Text ZZ_* Custom Extension Search &amp; 148 Preserved Raw SAP Columns</h4>
+              <span class="reason-tag">Wrong Screen / Collapsed</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><code>⌘K</code> Command Palette or the search input inside <strong>Sales &amp; CPQ</strong>.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd><code>ZZ_*</code> search sits in <strong>Integrations &amp; Import</strong>, and raw columns (like <code>KNVV.LIFSD</code>) require expanding a collapsed toggle in the right-side Properties Inspector.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Operations → Integrations &amp; Import (HANA tab) · Right-side <strong>Properties Inspector</strong> → <strong>Raw Columns</strong></div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>SO Reschedule/Cancel, Multi-Line OData/IDoc Orders, Upward Pegging &amp; Customer Credit Limit</h4>
+              <span class="reason-tag">Unwired UI / Advanced JSON</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Operations → Sales &amp; CPQ</strong> and <strong>Master Data → Customers</strong>.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>SO reschedule/cancel routes have zero UI buttons; multi-line SO creation works via OData/IDoc only; upward pegging &amp; Rush What-If live in <em>Planning</em>; Customer <code>credit_limit</code> &amp; addresses hide in <em>Advanced JSON</em>.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>v2 OData/REST · <em>Operations → Planning</em> (Pegging/What-If) · <em>Master Data → Customers → Edit → Advanced JSON</em></div></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- 4. Two-Column Contrast: Genuinely Missing vs. Quiet Traps -->
+      <section class="dossier-section" id="shari-gaps" aria-labelledby="shari-gaps-h">
+        <div class="section-head">
+          <div>
+            <h3 id="shari-gaps-h">What genuinely doesn't exist yet — and the quiet traps Shari stepped on</h3>
+            <p class="section-sub">Why Shari still has to leave Bomcad and jump into Teams &amp; Jira whenever an order breaks.</p>
+          </div>
+          <span class="count-pill danger">6 missing · 4 live traps</span>
+        </div>
+
+        <div class="contrast-grid">
+          <div class="contrast-panel">
+            <div class="section-head" style="margin-bottom:0">
+              <h3 style="font-size:1.08rem">Genuinely missing today</h3>
+              <span class="count-pill">Not built yet</span>
+            </div>
+            <ul class="contrast-list">
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No V.02 Order Incompletion Log &amp; Department Blocker Routing</h4><span class="mini-badge missing">Absent</span></div>
+                <p>Nothing evaluates an order across Customer, Credit, Pricing, ATP, Material Status, Partners, and Config to say <em>“Call Credit/AR for X, Engineering for Y.”</em></p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Internal Escalation Tickets or Workaround Log on Orders</h4><span class="mini-badge missing">Absent</span></div>
+                <p>Zero ticket/case entity, owner assignment, or workaround thread tied to a Sales Order — and even <em>Approvals</em> has no human “Create Proposal” button or Sales proposal kinds.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Live Credit Check, Delivery Block (LIFSK), Billing Block (FAKSK) or ABGRU</h4><span class="mini-badge missing">Absent</span></div>
+                <p>Native orders never check <code>credit_limit</code> on award or shipment, and carry no credit/delivery/billing block or rejection-reason fields outside the read-only HANA sandbox.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Interactive Multi-Line Sales Order (VA01) or Variant Configurator UI (CU50)</h4><span class="mini-badge missing">Absent</span></div>
+                <p>No UI to configure options, inspect pruned constraint rules, preview 3D fit clashes during quoting, or build a multi-line order.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No B2B CRM (Contacts, Pipeline, Activity Log, Contract Pricing)</h4><span class="mini-badge missing">Absent</span></div>
+                <p>The only screen named CRM is a residential lawn-care route manager (<em>gate code, dog warning, mowing height</em>) hidden on every manufacturing profile.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Native 4-Party Partner Functions (AG ≠ WE ≠ RE ≠ RG)</h4><span class="mini-badge missing">Absent</span></div>
+                <p>Outside HANA snapshots, native orders track only one <code>customer_id</code> — no distinct Ship-To (export tax), Bill-To (invoicing), and Payer (AR/credit) partners.</p>
+              </li>
+            </ul>
+          </div>
+
+          <div class="contrast-panel traps">
+            <div class="section-head" style="margin-bottom:0">
+              <h3 style="font-size:1.08rem">Quiet traps &amp; live landmines</h3>
+              <span class="count-pill danger">Verified live</span>
+            </div>
+            <ul class="contrast-list">
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>“Simulate Release” Falsely Toasts Green While Blocks Remain Active</h4><span class="mini-badge trap">False green</span></div>
+                <p>Ignores the server's remaining-blocks list and unconditionally toasts <em>“ATP/Delivery eligibility flipped green”</em> even while <code>LIFSK Z2</code> (Engineering Sign-Off) and <code>FAKSK 02</code> still block shipment.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>PRCD_ELEMENTS Waterfall Always Shows Line 000010 Only</h4><span class="mini-badge trap">Wrong line</span></div>
+                <p>Clicking line <code>000020</code> on a multi-line HANA order still extracts and displays line <code>000010</code>'s pricing waterfall (and several condition lines render <code>€0.00</code> in the Inspector while Net Value is €68,760).</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>Quote Award Books Unvalidated Orders With Blank Addresses</h4><span class="mini-badge trap">Zero checks</span></div>
+                <p>Awarding a quote hardcodes Net 30 and <code>bill_to/ship_to: None</code>, never verifies customer existence, credit limit, stock/ATP, or material status, and invents <code>PART-{quote.id}</code> if blank.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>Two Disconnected Quote Stores + Blind ⌘K Search</h4><span class="mini-badge trap">Split-brain</span></div>
+                <p><em>Books → Money In</em> Estimates can only convert to Invoices (never Sales Orders), while <code>⌘K</code> strips all SAP SD T-codes and never searches Customers, Quotes, or Sales Orders.</p>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. What Impressed Shari -->
+      <section class="dossier-section" id="shari-wins" aria-labelledby="shari-wins-h">
+        <div class="section-head">
+          <div>
+            <h3 id="shari-wins-h">Things that genuinely made Shari stop and lean in</h3>
+            <p class="section-sub">The forensic and governance rails that already feel built by someone who has survived an SAP order fire drill.</p>
+          </div>
+          <span class="count-pill ok">5 verified strengths</span>
+        </div>
+        <div class="wins-grid">
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> Six SAP SD T-Codes on One Forensic Screen</h4>
+            <p>Inside HANA SD, Shari sees <code>PRCD_ELEMENTS</code> pricing + margin, 4-party <code>VBPA</code> partners with tax/AR provenance, clickable <code>VBFA</code> document flow, <code>VBEP</code> schedules, <code>CUOBJ/AUSP</code> KMAT variants, struck-through <code>ABGRU</code> lines, and Return <code>651</code> disputes on one screen.</p>
+          </article>
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> Screenshot-Ready Inspector With SAP Lineage &amp; Deep-Links</h4>
+            <p>The right-side <em>Properties Inspector</em> puts exact IDs, SAP source tables (<code>VBAK/VBAP/VBPA</code>), <code>MANDT</code>, <code>PII MASKED</code>, preserved raw columns, custom <code>ZZ_*</code> fields, and a 1-click <code>bomcad://</code> deep-link on screen for zero-typo escalations.</p>
+          </article>
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> Honest Mutually Exclusive Qty-Break Quoting + PDF</h4>
+            <p>Never sums mutually exclusive 1/10/50/250 tiers, properly amortizes setup/CAM NRE and outside-process minimums, streams clean white-label quote PDFs, and links Award → SO + WO + deposit cleanly.</p>
+          </article>
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> Non-Lying Stock Buckets, Upward Pegging &amp; Rush What-If</h4>
+            <p>Strictly isolates Unrestricted stock from MTO E-stock, QA hold, Returns, and expired batches so reps don't promise unusable parts — plus live upward pegging and non-mutating Rush-Order What-If in Planning.</p>
+          </article>
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> Deterministic Human-Gated Approvals &amp; 3D Change-Order Math</h4>
+            <p><em>Approvals</em> enforces deterministic pre-flight checks with GL diffs (blocking AI agents from self-committing), and <em>Changes &amp; ECO</em> computes exact Customer Change Order quote deltas from a 3D revision diff.</p>
+          </article>
+        </div>
+      </section>
+
+      <!-- 6. Live Walkthrough Screenshots -->
+      <section class="dossier-section" id="shari-screens" aria-labelledby="shari-screens-h">
+        <div class="section-head">
+          <div>
+            <h3 id="shari-screens-h">Live screenshots from Shari's walkthrough</h3>
+            <p class="section-sub">Captured directly from the running Bomcad binary across native Enterprise Mfg and a live imported BKQ HANA Sandbox. Click any screen to inspect full-size.</p>
+          </div>
+          <span class="count-pill info">3 live captures</span>
+        </div>
+        <div class="shots-grid">
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-full="../images/personas/shari-sales-native.webp" data-title="Shari — Native Sales &amp; CPQ Opens to Bare CNC Calculator" data-caption="On a native Enterprise Mfg workspace, Operations → Sales &amp; CPQ shows a single-part CNC Quantity-Break calculator prefilled with 'AeroDynamics Systems / Wichita, KS' (ZIP input clipped), zero interactive Variant Configurator, and zero Create Sales Order button.">
+              <img src="../images/personas/shari-sales-native.webp" width="1440" height="900" loading="lazy" alt="Bomcad Operations Sales &amp; CPQ native screen showing a single-part CNC quantity-break calculator and no Create Sales Order button">
+              <span class="shot-zoom-hint">Click to zoom</span>
+            </button>
+            <figcaption><strong>Native Sales &amp; CPQ: Bare CNC Calculator</strong>No Variant Configurator, no Create Sales Order button, non-clickable Open SO rows, and clipped address fields.</figcaption>
+          </figure>
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-full="../images/personas/shari-hana-sd-cockpit.webp" data-title="Shari — Live HANA SD Forensic Cockpit + Properties Inspector" data-caption="Importing a HANA snapshot unlocks the forensic cockpit: SO 0000501422 (CREDIT BLOCKED +€18,400, FAKSK 02), SO 0000501887 (KMAT · 4-Party VBPA), and live VBAK/VBAP/VBPA lineage with 47 preserved raw columns in the right-hand Inspector.">
+              <img src="../images/personas/shari-hana-sd-cockpit.webp" width="1440" height="900" loading="lazy" alt="Bomcad Sales &amp; CPQ SAP HANA Orders tab showing credit-blocked SO 0000501422, 4-party VBPA SO 0000501887, and Properties Inspector SAP source lineage">
+              <span class="shot-zoom-hint">Click to zoom</span>
+            </button>
+            <figcaption><strong>HANA SD Forensic Cockpit + Inspector</strong>Credit blocks, 4-party VBPA, and live SAP lineage shine — though <em>Simulate Release</em> falsely toasts green and several Inspector lines show <code>€0.00</code>.</figcaption>
+          </figure>
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-full="../images/personas/shari-plm-mmsta.webp" data-title="Shari — Material Status Block (MARC.MMSTA=04) Buried in Engineering" data-caption="To find out why BK-SEAL-VITON-70 is blocked in Stuttgart Plant 2010, Shari has to leave Sales and scroll down Engineering → Parts &amp; 3D — where the validator dropdown offers only PO and WO even though the backend supports SO.">
+              <img src="../images/personas/shari-plm-mmsta.webp" width="1440" height="900" loading="lazy" alt="Bomcad Engineering Parts &amp; 3D screen showing Cross-Plant Status MARC.MMSTA validator with PO dropdown only">
+              <span class="shot-zoom-hint">Click to zoom</span>
+            </button>
+            <figcaption><strong>MARC.MMSTA=04 Buried in Engineering</strong>No warning in Sales &amp; CPQ; validator lives in <em>Engineering → Parts &amp; 3D</em> and hides <code>SO</code> from its dropdown.</figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <!-- 7. Mental-Model Collisions -->
+      <section class="dossier-section" id="shari-collisions" aria-labelledby="shari-collisions-h">
+        <div class="section-head">
+          <div>
+            <h3 id="shari-collisions-h">SAP SD / CRM / Configurator → Bomcad mental-model collisions</h3>
+            <p class="section-sub">Where an enterprise Sales Manager's daily tools collide with how Bomcad organizes commercial records.</p>
+          </div>
+          <span class="count-pill">6 mappings</span>
+        </div>
+        <div class="table-wrap">
+          <table class="collision-table">
+            <thead>
+              <tr>
+                <th scope="col">What Shari calls it</th>
+                <th scope="col">What she expects</th>
+                <th scope="col">What Bomcad actually does today</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>VA01</code> / <code>VA02</code> / <code>VA03</code></td>
+                <td>Full multi-line Sales Order workbench with pricing, partners, blocks, and ATP.</td>
+                <td>Split across <em>Sales &amp; CPQ</em> (Award or Ship only; read-only HANA), <em>Master Data → Sales Orders</em> (<code>lines: []</code>), and headless OData v4. <code>⌘K → VA01</code> returns nothing.</td>
+              </tr>
+              <tr>
+                <td><code>V.02</code> (Incompletion Log)</td>
+                <td>One diagnostic checklist showing every blocker and which department owns it.</td>
+                <td>Does not exist — Shari has to piece together clues across 4 screens spanning <em>Engineering</em>, <em>Operations</em>, and <em>Books</em>.</td>
+              </tr>
+              <tr>
+                <td><code>VKM3</code> / <code>UKM</code> + <code>LIFSK</code> / <code>FAKSK</code></td>
+                <td>Real credit hold enforcement, Finance release workflow, and delivery/billing block control.</td>
+                <td>Read-only HANA simulation (with false-green toast while <code>LIFSK/FAKSK</code> remain); native orders carry zero credit checks or block fields.</td>
+              </tr>
+              <tr>
+                <td><code>CU50</code> / <code>KMAT</code> / CPQ</td>
+                <td>Interactive Variant Configurator with compatibility rules, live pricing, and 3D clash validation.</td>
+                <td>UI “CPQ” is a single-part CNC cost calculator; the real 3D constraint-solving Configurator sits hidden in Rust / CLI / MCP.</td>
+              </tr>
+              <tr>
+                <td><code>CO09</code> / <code>VBFA</code></td>
+                <td>Live ATP promise check and full end-to-end order document flow inside the order.</td>
+                <td><code>VBFA</code> exists only on HANA; multi-plant <code>CO09</code> ATP is MCP/legacy-v1-only despite <em>Sales &amp; CPQ</em>'s subtitle promising “ATP.”</td>
+              </tr>
+              <tr>
+                <td>CRM Account / <code>XD03</code> / <code>VK11</code></td>
+                <td>Customer 360 with contacts, pipeline, credit limit, sales areas, and contract pricing.</td>
+                <td>Only screen named CRM is residential lawn-care routing; <code>Master Data → Customers</code> hides credit limit &amp; addresses in JSON; <code>PriceList</code> is Rust-only.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 8. Real Scenarios Tested End-to-End -->
+      <section class="dossier-section" id="shari-scenarios" aria-labelledby="shari-scenarios-h">
+        <div class="section-head">
+          <div>
+            <h3 id="shari-scenarios-h">When the phone rings — Shari's real scenarios tested live</h3>
+            <p class="section-sub">Walking through the exact escalation calls sales reps drop on Shari's desk.</p>
+          </div>
+          <span class="count-pill">3 live tests</span>
+        </div>
+        <div class="scenarios-grid">
+          <article class="scenario-card">
+            <div class="scenario-kicker">Scenario A · Broken Configured Quote</div>
+            <h4>Rep can't turn a configured quote / ETO option into a clean order</h4>
+            <ol class="scenario-steps">
+              <li class="scenario-step"><div class="step-row"><strong>Open Configurator (CU50)</strong><span class="status-tag buried">CLI / MCP Only</span></div><code>⌘K → CU50</code> returns nothing; <em>Sales &amp; CPQ</em> has no family selector, option rules, or 3D clash check — real engine is CLI/MCP only.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Check customer price / ETO</strong><span class="status-tag missing">No UI</span></div>Customer price lists and ETO/WBS maturity gates exist in Rust only; <em>Books</em> Estimates can't convert to Sales Orders.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Force-award manual quote</strong><span class="status-tag broken">Under-Validated</span></div>Awarding succeeds with zero customer, credit, ATP, or material checks — booking blank addresses and synthetic part IDs.</li>
+            </ol>
+          </article>
+
+          <article class="scenario-card">
+            <div class="scenario-kicker">Scenario B · Cross-Department Blocker</div>
+            <h4>Order blocked on credit, material status, or 4-party partner mismatch</h4>
+            <ol class="scenario-steps">
+              <li class="scenario-step"><div class="step-row"><strong>Credit &amp; 4-party VBPA (HANA)</strong><span class="status-tag works">Sharp · 2 Traps</span></div>Immediately shows <code>CREDIT BLOCKED</code>, <code>LIFSK Z2</code>, <code>FAKSK 02</code>, and AG/WE/RE/RG partners — watch out for false-green Simulate Release toast.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Audit AR &amp; credit changes</strong><span class="status-tag buried">3 Clicks in Books</span></div>Must leave Sales for <em>Books → Reports &amp; CPA → HANA Finance</em> to see <code>FBL5N</code> open AR and <code>CDPOS</code> credit-limit changes.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Check MARC.MMSTA=04</strong><span class="status-tag buried">In Engineering</span></div>No alert in Sales; must open <em>Engineering → Parts &amp; 3D</em> (where dropdown hides <code>SO</code>). Native tenants have zero block checks.</li>
+            </ol>
+          </article>
+
+          <article class="scenario-card">
+            <div class="scenario-kicker">Scenario C · Workaround &amp; Ticket</div>
+            <h4>Give the rep a safe workaround and align Finance, MRP &amp; Engineering</h4>
+            <ol class="scenario-steps">
+              <li class="scenario-step"><div class="step-row"><strong>Test rush workaround</strong><span class="status-tag buried">In Planning</span></div>Rush-Order What-If and upward SO pegging work well inside <em>Planning</em>, with no link from <em>Sales &amp; CPQ</em>.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Reschedule / cancel order</strong><span class="status-tag buried">API / JSON Only</span></div>Backend reschedule/cancel routes have zero UI buttons — forces raw JSON edits in Master Data.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Log escalation ticket</strong><span class="status-tag missing">Leave Bomcad</span></div>Zero ticket/case/comment system on orders; Shari copies the <code>bomcad://</code> Inspector deep-link + screenshot and files the ticket in Jira/Teams.</li>
+            </ol>
+          </article>
+        </div>
+      </section>
+
+      <!-- 9. Verdict -->
+      <section class="dossier-section" id="shari-verdict" aria-labelledby="shari-verdict-h">
+        <div class="verdict-card">
+          <div>
+            <div class="kicker"><span class="dot" aria-hidden="true"></span> Sales-Desk Verdict</div>
+            <h3 id="shari-verdict-h" style="margin:0">Would Shari move her team off SAP SD + CRM today?</h3>
+            <p class="verdict-quote">“Give me the HANA forensic view and that Properties Inspector right now — it already cuts my escalation detective work in half because I can hand IT, Finance, and Engineering one screenshot with every SAP key intact. To actually take orders here? Wire up the 3D Configurator and ATP you already built in Rust, give me a real order workbench with a V.02 blocker breakdown, and let me attach a cross-department ticket right onto the stuck order.”</p>
+          </div>
+          <div class="flip-box">
+            <h4>3 things that flip Shari to an unqualified Yes</h4>
+            <ol class="flip-list">
+              <li><strong>Surface the Rust commercial engines in Sales &amp; CPQ:</strong> interactive 3D Variant Configurator (<code>CU50</code>), live Multi-Plant ATP/CTP (<code>CO09</code>), tiered customer PriceLists, and a real multi-line Order Editor.</li>
+              <li><strong>One-glance Blocker &amp; Department Diagnostic (<code>V.02</code>):</strong> surface Credit (<code>VKM3</code>), Pricing, <code>MARC.MMSTA</code>, <code>KNVV</code>, 4-party <code>VBPA</code>, and ATP status together on the order — and fix the false-green release toast and multi-line waterfall bug.</li>
+              <li><strong>Built-in Escalation Ticket &amp; B2B Customer 360:</strong> attach cross-department escalation tickets/workarounds directly to stuck orders, route credit/price overrides through <em>Approvals</em>, and expose Customer credit limits, contacts, and addresses without JSON.</li>
+            </ol>
+          </div>
+        </div>
+      </section>
+    </article>
+
+  </div>
+</main>
+
+<dialog class="persona-lightbox" id="persona-lightbox" aria-labelledby="lightbox-title">
+  <div class="lightbox-bar">
+    <span class="lightbox-title" id="lightbox-title"></span>
+    <button type="button" class="lightbox-close" id="lightbox-close" aria-label="Close full-size screenshot">Close (Esc)</button>
+  </div>
+  <div class="lightbox-body">
+    <img id="lightbox-img" src="" alt="">
+  </div>
+  <div class="lightbox-caption" id="lightbox-caption"></div>
+</dialog>
+
+<footer class="site">
+  <div class="bar">
+    <p>bomcad is open source under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+    <nav aria-label="More information">
+      <a href="../">Overview</a>
+      <a href="../erp/">ERP</a>
+      <a href="./" aria-current="page">Personas</a>
+      <a href="../reference/">Reference</a>
+      <a href="../support/">Support</a>
+      <a href="../privacy/">Privacy</a>
+      <a href="https://github.com/derekbreden/bomcad/blob/main/THIRD-PARTY.md">Third-party notices</a>
+    </nav>
+  </div>
+</footer>
+
+<script type="module" src="./personas.js"></script>
+</body>
+</html>
