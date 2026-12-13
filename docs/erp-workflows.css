@@ -1,0 +1,152 @@
+#erp-workflows {
+  --inset: clamp(1rem, 3vw, 2.25rem);
+  --signal: var(--link);
+  container-type: inline-size;
+  margin: 1.75rem 0 2.5rem;
+  box-shadow: var(--shadow);
+  border-radius: 1rem;
+  background: var(--panel);
+  color: var(--ink);
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+}
+#erp-workflows > p { padding: var(--inset); }
+#erp-workflows button {
+  border: none;
+  background: transparent;
+  color: var(--soft);
+  font-family: inherit;
+  font-size: inherit;
+  cursor: pointer;
+  line-height: 1.35;
+}
+#erp-workflows button:focus-visible { outline-offset: -4px; }
+#erp-workflows button:hover { color: var(--link); background: var(--mist); }
+#erp-workflows .wf-menu { display: grid; grid-template-columns: repeat(4, 1fr); }
+#erp-workflows .wf-menu button {
+  padding: 1.15rem 0.75rem;
+  font-size: 1.06rem;
+  font-weight: 630;
+  border-bottom: 1px solid var(--rule);
+}
+#erp-workflows .wf-menu button:first-child { border-top-left-radius: 1rem; }
+#erp-workflows .wf-menu button:last-child { border-top-right-radius: 1rem; }
+#erp-workflows .wf-menu button[aria-pressed="true"] {
+  background: var(--shine);
+  color: var(--link);
+  box-shadow: inset 0 -3px var(--link);
+}
+#erp-workflows .wf-menu small {
+  display: block;
+  margin-top: 0.3rem;
+  font: 500 0.78rem/1.3 ui-monospace, Menlo, monospace;
+}
+#erp-workflows .wf-browse {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  padding: 1rem var(--inset);
+  border-bottom: 1px solid var(--rule);
+}
+#erp-workflows .wf-record { font-size: 0.92rem; font-weight: 570; }
+#erp-workflows .wf-stages:not([hidden]) {
+  display: flex;
+  background: var(--mist);
+  border: 1px solid var(--rule);
+  border-radius: 0.65rem;
+  padding: 3px;
+  gap: 2px;
+}
+#erp-workflows .wf-stages button {
+  padding: 0.55rem 0.86rem;
+  font-size: 0.91rem;
+  border-radius: 0.45rem;
+  font-weight: 540;
+}
+#erp-workflows .wf-stages button[aria-pressed="true"] {
+  background: var(--panel);
+  box-shadow: 0 0 0 1px var(--rule), 0 2px 5px #0001;
+  color: var(--link);
+  font-weight: 650;
+}
+#erp-workflows .wf-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 4fr) minmax(0, 6fr);
+  gap: clamp(2rem, 5vw, 4.5rem);
+  align-items: start;
+  padding: var(--inset);
+  min-height: 18.75rem;
+}
+#erp-workflows .wf-blocked { --signal: light-dark(#a23d11, #ffae87); }
+#erp-workflows .wf-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  font-size: 0.92rem;
+  color: var(--signal);
+  font-weight: 620;
+}
+#erp-workflows .wf-status::before {
+  content: "";
+  border: 0.25rem solid currentColor;
+  border-radius: 50%;
+}
+#erp-workflows h3 {
+  font-size: clamp(1.55rem, 3.1cqi, 2.1rem);
+  font-weight: 640;
+  letter-spacing: -0.04em;
+  margin: 0.75rem 0;
+  text-wrap: balance;
+  line-height: 1.12;
+}
+#erp-workflows .wf-reason p { color: var(--soft); font-size: 1.01rem; line-height: 1.5; margin: 0; }
+#erp-workflows table { width: 100%; border-collapse: collapse; font-size: 0.98rem; }
+#erp-workflows caption {
+  font-weight: 610;
+  text-align: left;
+  margin-bottom: 0.8rem;
+}
+#erp-workflows :is(th, td) {
+  padding: 0.78rem 0;
+  font-weight: 460;
+  border-bottom: 1px solid var(--rule);
+  text-align: left;
+}
+#erp-workflows :is(th, td):not(:first-child) { text-align: right; padding-left: 0.5rem; }
+#erp-workflows thead th { font-size: 0.85em; font-weight: 550; color: var(--soft); padding-block: 0.5rem; }
+#erp-workflows tfoot :is(th, td) { border: none; font-weight: 660; color: var(--ink); }
+#erp-workflows tfoot td:last-child { color: var(--signal); }
+
+@container (max-width: 54rem) {
+  #erp-workflows .wf-detail { grid-template-columns: 1fr; gap: 1.45rem; }
+  #erp-workflows .wf-browse { justify-content: center; }
+  #erp-workflows .wf-stages:not([hidden]) { width: 100%; }
+  #erp-workflows .wf-stages button { flex: auto; padding-inline: 0.42rem; }
+}
+@container (max-width: 43rem) {
+  #erp-workflows .wf-menu { grid-template-columns: 1fr 1fr; }
+  #erp-workflows .wf-menu button { font-size: 0.96rem; padding: 0.78rem 0.15rem; }
+  #erp-workflows .wf-menu button:nth-child(2) { border-top-right-radius: 1rem; }
+  #erp-workflows .wf-menu button:last-child { border-radius: 0; }
+  #erp-workflows .wf-menu small { font-size: clamp(0.68rem, 2.9cqi, 0.78rem); }
+  #erp-workflows .wf-stages:not([hidden]) { display: grid; grid-template-columns: repeat(2, 1fr); }
+  #erp-workflows .wf-stages button { font-size: 0.88rem; min-height: 44px; }
+  #erp-workflows .wf-stages button:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  #erp-workflows .wf-record { font-size: 0.83rem; text-align: center; }
+  #erp-workflows .wf-reason p { font-size: 0.97rem; }
+  #erp-workflows table { font-size: clamp(0.76rem, 3.9cqi, 0.97rem); }
+  #erp-workflows caption { font-size: 0.93rem; }
+  #erp-workflows :is(th, td):not(:first-child) { padding-left: 0.25rem; }
+}
+@container (max-width: 21rem) {
+  #erp-workflows .wf-menu button { font-size: 0.86rem; }
+  #erp-workflows .wf-menu small { font-family: inherit; font-size: 0.7rem; letter-spacing: -0.02em; }
+  #erp-workflows .wf-record { font-size: 0.78rem; }
+  #erp-workflows .wf-stages button { font-size: 0.81rem; }
+}
+@media (pointer: coarse) {
+  #erp-workflows .wf-stages button { min-height: 44px; }
+}

@@ -12,6 +12,8 @@
 <link rel="icon" href="brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="brand/favicon-180.png">
 <link rel="stylesheet" href="site.css">
+<link rel="stylesheet" href="erp-workflows.css">
+<script type="module" src="erp-workflows.js"></script>
 </head>
 <body class="home">
 <a class="skip" href="#content">Skip to content</a>
@@ -173,80 +175,28 @@
     <div class="wrap erp">
       <header class="erp-head">
         <span class="tier-kicker">Manufacturing ERP</span>
-        <h2 id="erp-title">Check the fit before you quote.</h2>
-        <p class="lead">In the VoltTrack sample, the motor hits the frame of a 400&nbsp;mm cable reel. See why bomcad blocks the quote and how the team plans materials and tracks costs across three plants.</p>
+        <h2 id="erp-title">Find your SAP workflow in bomcad.</h2>
+        <p class="lead">Check an invoice, follow a sale, plan production or close the books. Try each task with sample records, no setup required.</p>
       </header>
 
-      <ol class="tiers" aria-label="Progressive formality tiers">
-        <li>
-          <span class="tier-kicker">Tier 0–1 · Folder &amp; Maker</span>
-          <h3>Git models, zero-conflict ledger</h3>
-          <p>Open any folder of assemblies, prints and parts. Add sharded Git JSONL ledgers with a local SQLite WAL index—verified read-only on <code>homesodamachine</code> across <strong>2,320 events</strong>, <strong>$51,830.18</strong> reconciled to <strong>$0.00</strong>, and a full 25-unit batch build plan.</p>
-        </li>
-        <li>
-          <span class="tier-kicker">Tier 2 · Factory Server</span>
-          <h3>One-command graduation to <code>bomcad serve</code></h3>
-          <p>Replay solo history into an ACID SQLite WAL store with <code>bomcad erp graduate</code>. Serve the 12-view Browser ERP Workbench with a 6-Persona Cockpit, 3D MES Kiosk, WMS &amp; Plant Maintenance, printable PDFs, RBAC and 5 native Mac ERP workspaces.</p>
-        </li>
-        <li>
-          <span class="tier-kicker">Tier 3–4 · Global Multi-Plant</span>
-          <h3>S/4 + Business One federation &amp; Copilots</h3>
-          <p>Run US, German and Mexican subsidiaries in USD, EUR and MXN with IAS 21 / ASC 830 consolidation, 9 automatic intercompany eliminations, 7-country statutory e-invoicing, EDI/IDoc/OData v4 wire adapters and RBAC human-gated Agentic Copilots.</p>
-        </li>
-      </ol>
-
-      <div class="erp-grid">
-        <article>
-          <h3>Geometry-coupled 3D CPQ &amp; 3D MES Kiosk</h3>
-          <p>Declarative constraint solving explodes Super-BOMs, Super-Routings and watertight parametric <code>.mesh</code> assemblies, running live <a href="reference/fit/"><code>bomcad-fit</code></a> clearance checks that block physical clashes at quote time and overlay clearances on touch shop-floor MES kiosks.</p>
-        </article>
-        <article>
-          <h3>3D ECO Blast Radius &amp; 20-Year Field Twin</h3>
-          <p>Live <code>bomcad-compare</code> geometry diffs price scrap, rework and open PO exposure before ECO approval, while shipped 3D field digital twins walk multi-hop ECO supersessions and adapter kits from a single 3D face pick.</p>
-        </article>
-        <article>
-          <h3>7-Country Compliance &amp; Hybrid PDF/A-3b</h3>
-          <p>Sub-100 ms <code>MD04</code> MRP (<strong>100k SKUs / 1M BOM lines in ~67 ms</strong>) and double-entry <code>MATDOC</code> + <code>ACDOCA</code> feed offline official-schema validators for <strong>US, DE, MX (CFDI 4.0 + Pagos 2.0), FR (Factur-X + FEC), IT (FatturaPA), BR (NF-e 4.00) &amp; IN (GST e-Invoice)</strong> plus 6 pure-Rust printable PDF / PDF/A-3b templates.</p>
-        </article>
-        <article>
-          <h3>SAP S/4 + B1 Federation, Wire &amp; Copilots</h3>
-          <p>Shadow-audits S/4HANA + regional SAP B1 across 6 failure classes with cross-plant STO rescues, speaks ANSI EDI X12, SAP IDoc and live S/4 OData v4, and pairs 3 autonomous MCP Copilots with an event-sourced RBAC Human Approval Queue.</p>
-        </article>
+      <div id="erp-workflows" role="region" aria-label="Sample transactions and related SAP codes">
+        <p>VoltTrack ordered $17,000 in goods and received all 30 units. The supplier billed $19,100. Bomcad blocked that invoice, accepted a corrected invoice for $17,100 and recorded a $100 purchase price variance.</p>
       </div>
-
-      <dl class="erp-proof" aria-label="Verified Horizon 4 benchmarks">
-        <div>
-          <dt>100k-SKU / 1M-BOM MRP</dt>
-          <dd>~67 ms</dd>
-        </div>
-        <div>
-          <dt>3-plant USD/EUR/MXN variance</dt>
-          <dd>0.00</dd>
-        </div>
-        <div>
-          <dt>7-country schema checks</dt>
-          <dd>17 / 17</dd>
-        </div>
-        <div>
-          <dt>Red-team hardened tests</dt>
-          <dd>860+</dd>
-        </div>
-      </dl>
 
       <div class="erp-try">
         <div>
-          <h3>Run the 3-plant VoltTrack digital twin</h3>
-          <p>Generate a reconciled FY2026 workspace across Omaha (US S/4), Weil am Rhein (DE S/4) and Monterrey (MX SAP B1) and inspect it live in the browser workbench or <a href="reference/agent-tools/">via the <code>erp_*</code> agent tools</a>.</p>
+          <h3>Run the sample on your computer</h3>
+          <p>With Rust installed, open a terminal in the <a href="https://github.com/derekbreden/bomcad">bomcad source folder</a>. Run these commands to create VoltTrack’s records, then open <code>localhost:3480</code> in your browser.</p>
           <p class="erp-links">
-            <a class="more" href="https://github.com/derekbreden/bomcad/blob/main/docs/architecture/SAP-TO-BOMCAD.md">SAP to BOMCAD mapping</a>
-            <a class="more" href="https://github.com/derekbreden/bomcad/blob/main/docs/architecture/ERP-CONTRACTS.md">ERP contracts</a>
+            <a class="more" href="https://github.com/derekbreden/bomcad/blob/main/docs/architecture/SAP-TO-BOMCAD.md">Compare SAP and bomcad</a>
+            <a class="more" href="https://github.com/derekbreden/bomcad/blob/main/docs/architecture/ERP-CONTRACTS.md">Accounting rules</a>
             <a class="more" href="https://github.com/derekbreden/bomcad/blob/main/docs/architecture/SERVER-API-CONTRACT.md">Server API</a>
           </p>
         </div>
         <div class="commands">
-          <div><span>Terminal</span><span>VoltTrack FY2026</span></div>
+          <div><span>Terminal · VoltTrack FY2026</span><button type="button" hidden>Copy commands</button></div>
           <pre><code>cargo run -p bomcad-volttrack-sim -- --out ./volttrack
-bomcad serve --workspace ./volttrack</code></pre>
+cargo run -p bomcad-server -- --workspace ./volttrack</code></pre>
         </div>
       </div>
     </div>
@@ -432,7 +382,7 @@ function markSetup() {
 markSetup();
 window.addEventListener("hashchange", markSetup);
 
-for (const copy of document.querySelectorAll(".setup .commands button")) {
+for (const copy of document.querySelectorAll(".commands button")) {
   const commands = copy.closest(".commands").querySelector("code");
   copy.hidden = !navigator.clipboard?.writeText;
   copy.setAttribute("aria-live", "polite");
