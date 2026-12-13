@@ -72,7 +72,7 @@ fn typed(key: &str, text: &str, schema: &Value) -> Result<Value> {
         "boolean" => match text {
             "1" | "true" | "yes" | "on" => json!(true),
             "0" | "false" | "no" | "off" => json!(false),
-            _ => bail!("{key} takes 1 or 0, not {text:?}"),
+            _ => bail!("{key} is yes or no: write {key}=1 or {key}=0, not {key}={text}"),
         },
         "array" if schema["items"]["type"] == "number" => json!(text.split(',').map(number).collect::<Result<Vec<f64>>>()?),
         "array" if key == "pick" => json!([text]),

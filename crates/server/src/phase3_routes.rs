@@ -350,13 +350,19 @@ fn resolve_mesh_url_for_part(
 #[derive(Debug, Deserialize)]
 struct SnapshotPoReceivedOverlay {
     receipt: GoodsReceipt,
-    new_status: PoStatus,
 }
 
 #[derive(Debug, Deserialize)]
 struct SnapshotPoApprovedOverlay {
     approved_by: String,
     approved_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SnapshotPoInvoiceMatchedOverlay {
+    invoice_id: String,
+    #[serde(default)]
+    line_invoiced_qtys: Vec<(u32, Decimal)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -390,10 +396,18 @@ pub fn live_purchase_orders_for_actor(state: &AppState, actor: &Actor) -> Vec<Pu
             {
                 by_key.insert((co, po_id), replayed);
             } else if let Some(snap_po) = by_key.get_mut(&(co.clone(), po_id.clone()))
-                && let Some(evs) = events_by_key.get(&(co, po_id))
+                && let Some(evs) = events_by_key.get_mut(&(co, po_id))
             {
-                // Snapshot-backed PO with subsequent lifecycle events in EventStore
-                for ev in evs {
+                // Causally sort snapshot PO lifecycle events so out-of-order `occurred_at`
+                // timestamps (e.g. backdated receipts or late crash-recovery) never scramble state.
+                evs.sort_by(|a, b| {
+                    a.recorded_at
+                        .cmp(&b.recorded_at)
+                        .then(a.seq.unwrap_or(u64::MAX).cmp(&b.seq.unwrap_or(u64::MAX)))
+                        .then(a.id.cmp(&b.id))
+                });
+                let mut seen_invoices: BTreeSet<String> = BTreeSet::new();
+                for ev in evs.iter() {
                     if ev.company != snap_po.company || ev.plant.as_ref() != Some(&snap_po.plant) {
                         continue;
                     }
@@ -402,7 +416,9 @@ pub fn live_purchase_orders_for_actor(state: &AppState, actor: &Actor) -> Vec<Pu
                             if let Ok(p) =
                                 serde_json::from_value::<SnapshotPoApprovedOverlay>(ev.payload.clone())
                             {
-                                snap_po.status = PoStatus::Approved;
+                                if snap_po.status == PoStatus::Draft {
+                                    snap_po.status = PoStatus::Approved;
+                                }
                                 snap_po.approved_by = Some(p.approved_by);
                                 snap_po.approved_at = Some(p.approved_at);
                             }
@@ -422,15 +438,75 @@ pub fn live_purchase_orders_for_actor(state: &AppState, actor: &Actor) -> Vec<Pu
                                             l.received_qty.saturating_add(gl.quantity_received);
                                     }
                                 }
-                                snap_po.status = p.new_status;
                                 snap_po.receipts.push(p.receipt);
+                                if !matches!(
+                                    snap_po.status,
+                                    PoStatus::Invoiced | PoStatus::Closed | PoStatus::Cancelled
+                                ) {
+                                    let all_received = !snap_po.lines.is_empty()
+                                        && snap_po.lines.iter().all(|l| l.open_qty().is_zero());
+                                    let any_received = snap_po
+                                        .lines
+                                        .iter()
+                                        .any(|l| l.received_qty > Decimal::ZERO);
+                                    let all_invoiced = all_received
+                                        && (!seen_invoices.is_empty()
+                                            || snap_po
+                                                .lines
+                                                .iter()
+                                                .any(|l| l.invoiced_qty > Decimal::ZERO))
+                                        && snap_po
+                                            .lines
+                                            .iter()
+                                            .all(|l| l.invoiced_qty >= l.received_qty);
+                                    if all_invoiced {
+                                        snap_po.status = PoStatus::Invoiced;
+                                    } else if all_received {
+                                        snap_po.status = PoStatus::Received;
+                                    } else if any_received {
+                                        snap_po.status = PoStatus::PartiallyReceived;
+                                    }
+                                }
+                            }
+                        }
+                        "po.invoice_matched" => {
+                            if let Ok(p) = serde_json::from_value::<SnapshotPoInvoiceMatchedOverlay>(
+                                ev.payload.clone(),
+                            ) {
+                                if !seen_invoices.insert(p.invoice_id) {
+                                    continue;
+                                }
+                                for (line_no, qty) in p.line_invoiced_qtys {
+                                    if let Some(l) =
+                                        snap_po.lines.iter_mut().find(|l| l.line_no == line_no)
+                                    {
+                                        l.invoiced_qty = l.invoiced_qty.saturating_add(qty);
+                                    }
+                                }
+                                if !matches!(snap_po.status, PoStatus::Closed | PoStatus::Cancelled)
+                                {
+                                    let all_received = !snap_po.lines.is_empty()
+                                        && snap_po.lines.iter().all(|l| l.open_qty().is_zero());
+                                    let all_invoiced = !snap_po.lines.is_empty()
+                                        && snap_po
+                                            .lines
+                                            .iter()
+                                            .all(|l| l.invoiced_qty >= l.received_qty);
+                                    if all_received && all_invoiced {
+                                        snap_po.status = PoStatus::Invoiced;
+                                    }
+                                }
                             }
                         }
                         "po.closed" => {
-                            snap_po.status = PoStatus::Closed;
+                            if snap_po.status != PoStatus::Cancelled {
+                                snap_po.status = PoStatus::Closed;
+                            }
                         }
                         "po.cancelled" => {
-                            snap_po.status = PoStatus::Cancelled;
+                            if snap_po.status != PoStatus::Closed {
+                                snap_po.status = PoStatus::Cancelled;
+                            }
                             if let Ok(p) =
                                 serde_json::from_value::<SnapshotPoCancelledOverlay>(ev.payload.clone())
                             {
@@ -729,18 +805,17 @@ fn build_live_ledger_policy(
 
     // Merge each requested entity's own valuation policy strictly into `company_parts` so distinct
     // legal entities never overwrite each other's inventory class or currency-denominated standards.
+    // Preserve `cfg.currency` verbatim so `LedgerPolicy::part_config_for` converts cross-currency
+    // StandardCost via FX (or falls back to Fifo when FX is missing).
     for co in companies {
         if let Some(val) = snap.valuation_policies.get(co.as_str())
             && let Some(co_pol) = parse_ledger_policy_value(val, &fx)
         {
-            let co_ccy = policy.functional_currency(co);
-            for (_, mut cfg) in co_pol.parts {
-                cfg.currency = co_ccy;
+            for (_, cfg) in co_pol.parts {
                 policy.register_company_part(co.clone(), cfg);
             }
-            for ((cfg_co, _), mut cfg) in co_pol.company_parts {
+            for ((cfg_co, _), cfg) in co_pol.company_parts {
                 if &cfg_co == co {
-                    cfg.currency = co_ccy;
                     policy.register_company_part(cfg_co, cfg);
                 }
             }
@@ -794,14 +869,7 @@ fn build_live_ledger_policy(
 }
 
 fn has_company_wide_plant_scope(state: &AppState, actor: &Actor, company: &CompanyCode) -> bool {
-    if actor.allowed_plants.is_empty() {
-        return true;
-    }
-    let company_plants = state.known_plants_for_company(company);
-    !company_plants.is_empty()
-        && company_plants
-            .iter()
-            .all(|p| actor.allowed_plants.iter().any(|ap| ap == p))
+    state.has_company_wide_plant_scope(actor, company)
 }
 
 fn ensure_company_wide_plant_scope(
@@ -2833,6 +2901,7 @@ async fn api_finance_journal_post(
     // Serialize validate -> append critical section to prevent duplicate JE ID / OB52 TOCTOU races,
     // and re-read `state.store()` after acquiring `write_lock` in case graduation swapped stores.
     let _write_guard = state.inner.write_lock.lock().await;
+    let _perm_guard = state.private_perm_guard();
     let store = state.store();
 
     // Enforce OB52 closed-period protection before building/posting
@@ -3209,6 +3278,7 @@ async fn api_finance_journal_reverse(
     // Serialize validate -> reverse critical section so concurrent double-reversal is impossible,
     // and re-read `state.store()` after acquiring `write_lock` in case graduation swapped stores.
     let _write_guard = state.inner.write_lock.lock().await;
+    let _perm_guard = state.private_perm_guard();
     let store = state.store();
 
     // Scope journal lookup strictly to `(actor, req_company)` so foreign-company IDs return 404
@@ -3485,6 +3555,7 @@ async fn api_finance_periods(
     let mut total_unrealized_fx_6110_reporting = Decimal::ZERO;
     let mut total_unrealized_fx_6110_complete = true;
     let mut total_unrealized_fx_6110_by_currency: BTreeMap<Currency, Decimal> = BTreeMap::new();
+    let mut incomplete_fx_6110_currencies: BTreeSet<Currency> = BTreeSet::new();
     let mut missing_fx_rates: BTreeSet<String> = BTreeSet::new();
 
     for co in &target_companies {
@@ -3619,6 +3690,7 @@ async fn api_finance_periods(
         // Non-mutating FAGL_FCV open foreign-currency AP/AR items (6110) with active_revaluation_deltas parity
         let mut entity_open_fx_6110 = Decimal::ZERO;
         let mut entity_open_fx_count = 0usize;
+        let mut entity_open_fx_complete = true;
         let prior_deltas = engine
             .active_revaluation_deltas(&*store, co, as_of)
             .map_err(|e| map_phase3_erp_err(e, &hint))?;
@@ -3631,6 +3703,9 @@ async fn api_finance_periods(
             let closing_rate = match fx_table.rate(item.currency, item.functional_currency, as_of) {
                 Ok(r) => r,
                 Err(_) => {
+                    entity_open_fx_count += 1;
+                    entity_open_fx_complete = false;
+                    incomplete_fx_6110_currencies.insert(item.functional_currency);
                     missing_fx_rates
                         .insert(format!("{}->{}", item.currency, item.functional_currency));
                     total_unrealized_fx_6110_complete = false;
@@ -3763,7 +3838,12 @@ async fn api_finance_periods(
                     "cta_account": accounts::CTA_FX_TRANSLATION,
                     "unrealized_fx_account": accounts::FX_UNREALIZED_GAIN_LOSS,
                     "open_foreign_items_count": entity_open_fx_count,
-                    "open_foreign_unrealized_6110": fmt_money_dp(entity_open_fx_6110, func_ccy),
+                    "open_foreign_unrealized_6110": if entity_open_fx_complete {
+                        json!(fmt_money_dp(entity_open_fx_6110, func_ccy))
+                    } else {
+                        Value::Null
+                    },
+                    "open_foreign_fx_missing": !entity_open_fx_complete,
                     "fx_rate_missing": false,
                 }));
             } else {
@@ -3787,7 +3867,12 @@ async fn api_finance_periods(
                     "cta_account": accounts::CTA_FX_TRANSLATION,
                     "unrealized_fx_account": accounts::FX_UNREALIZED_GAIN_LOSS,
                     "open_foreign_items_count": entity_open_fx_count,
-                    "open_foreign_unrealized_6110": fmt_money_dp(entity_open_fx_6110, func_ccy),
+                    "open_foreign_unrealized_6110": if entity_open_fx_complete {
+                        json!(fmt_money_dp(entity_open_fx_6110, func_ccy))
+                    } else {
+                        Value::Null
+                    },
+                    "open_foreign_fx_missing": !entity_open_fx_complete,
                     "fx_rate_missing": true,
                 }));
             }
@@ -3834,11 +3919,24 @@ async fn api_finance_periods(
     }
     let next_open_period_str = next_open_period.unwrap_or_else(|| format!("{:04}-01", fy + 1));
 
-    let total_unrealized_by_ccy_json: BTreeMap<String, String> =
+    let mut total_unrealized_by_ccy_json: BTreeMap<String, Value> =
         total_unrealized_fx_6110_by_currency
             .iter()
-            .map(|(ccy, amt)| (ccy.to_string(), fmt_money_dp(*amt, *ccy)))
+            .map(|(ccy, amt)| {
+                if incomplete_fx_6110_currencies.contains(ccy) {
+                    (ccy.to_string(), Value::Null)
+                } else {
+                    (ccy.to_string(), json!(fmt_money_dp(*amt, *ccy)))
+                }
+            })
             .collect();
+    for ccy in &incomplete_fx_6110_currencies {
+        total_unrealized_by_ccy_json.insert(ccy.to_string(), Value::Null);
+    }
+    let incomplete_fx_6110_ccy_list: Vec<String> = incomplete_fx_6110_currencies
+        .iter()
+        .map(ToString::to_string)
+        .collect();
 
     ok_json(json!({
         "fiscal_year": fy,
@@ -3866,6 +3964,7 @@ async fn api_finance_periods(
                 Value::Null
             },
             "total_unrealized_fx_6110_by_currency": total_unrealized_by_ccy_json,
+            "incomplete_fx_6110_currencies": incomplete_fx_6110_ccy_list,
             "missing_fx_rates": missing_fx_rates,
         }
     }))
@@ -4058,6 +4157,7 @@ async fn api_procure_create_order(
     // Serialize validate -> append critical section to prevent duplicate PO ID races,
     // and re-read `state.store()` after acquiring `write_lock` in case graduation swapped stores.
     let _write_guard = state.inner.write_lock.lock().await;
+    let _perm_guard = state.private_perm_guard();
     let store = state.store();
 
     let existing_pos = live_purchase_orders_for_actor(&state, &actor);
@@ -4554,11 +4654,38 @@ fn reconstruct_migo_receipt_journal(
         "journal.posted",
         serde_json::to_value(&je)?,
     )
-    .with_occurred_at(stock_ev.occurred_at + chrono::Duration::microseconds(1));
+    .with_occurred_at(offset_within_period_bucket(
+        stock_ev.occurred_at,
+        chrono::Duration::microseconds(1),
+    ));
     je_env.id = journal_event_id;
     je_env.causation_id = Some(stock_ev.id);
     je_env.correlation_id = Some(corr_id.to_string());
     Ok((je, je_env))
+}
+
+/// Offsets `base` by `delta` while guaranteeing the result remains inside `base`'s UTC `YYYY-MM`
+/// `period_bucket()` (clamping to the last nanosecond of that month if `base` is within `delta`
+/// of month-end so multi-stream Tier 1 JSONL commits stay in a single segment).
+fn offset_within_period_bucket(
+    base: chrono::DateTime<chrono::Utc>,
+    delta: chrono::Duration,
+) -> chrono::DateTime<chrono::Utc> {
+    let candidate = base + delta;
+    if candidate.year() == base.year() && candidate.month() == base.month() {
+        candidate
+    } else {
+        let (next_year, next_month) = if base.month() == 12 {
+            (base.year() + 1, 1)
+        } else {
+            (base.year(), base.month() + 1)
+        };
+        NaiveDate::from_ymd_opt(next_year, next_month, 1)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|dt| dt.and_utc() - chrono::Duration::nanoseconds(1))
+            .filter(|clamped| *clamped >= base)
+            .unwrap_or(base)
+    }
 }
 
 fn is_stock_event_reversed(
@@ -4672,6 +4799,7 @@ async fn api_procure_receive(
     // Serialize validate -> append critical section so concurrent MIGO over-receipt is impossible,
     // and re-read `state.store()` after acquiring `write_lock` in case graduation swapped stores.
     let _write_guard = state.inner.write_lock.lock().await;
+    let _perm_guard = state.private_perm_guard();
     let store = state.store();
 
     // Look up PO strictly scoped to `(actor, req_company)` so unauthorized cross-tenant POs
@@ -4781,22 +4909,36 @@ async fn api_procure_receive(
             } else {
                 let probe_stock_id =
                     deterministic_receipt_event_id(&po.company, &po.id, gid, "stock");
-                if let Ok(Some(stock_ev)) = store.get(probe_stock_id)
+                if let Some(stock_ev) = store
+                    .get(probe_stock_id)
+                    .map_err(|e| map_phase3_erp_err(e, &hint))?
                     && let Ok(sp) = serde_json::from_value::<StockEventPayload>(stock_ev.payload)
-                    && let Some(rec_lno) = parse_po_line_reason(sp.reason.as_deref())
                 {
-                    if let Some(req_lno) = req.po_line_no
-                        && req_lno != rec_lno
-                    {
+                    if sp.part_id.as_str() != part_id_str {
                         return Err(err_json(
                             StatusCode::CONFLICT,
                             format!(
-                                "idempotency conflict: interrupted gr_id '{gid}' on PO '{}' belongs to line {rec_lno}, not line {req_lno}",
-                                po.id
+                                "idempotency conflict: interrupted gr_id '{gid}' on PO '{}' was recorded for part '{}', not '{part_id_str}'",
+                                po.id, sp.part_id
                             ),
                         ));
                     }
-                    Some(rec_lno)
+                    if let Some(rec_lno) = parse_po_line_reason(sp.reason.as_deref()) {
+                        if let Some(req_lno) = req.po_line_no
+                            && req_lno != rec_lno
+                        {
+                            return Err(err_json(
+                                StatusCode::CONFLICT,
+                                format!(
+                                    "idempotency conflict: interrupted gr_id '{gid}' on PO '{}' belongs to line {rec_lno}, not line {req_lno}",
+                                    po.id
+                                ),
+                            ));
+                        }
+                        Some(rec_lno)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -4956,21 +5098,22 @@ async fn api_procure_receive(
 
         let prior_received_qty = {
             let mut sum = Decimal::ZERO;
-            if let Ok(evs) = store.query(&EventFilter {
-                company: Some(sr_co.clone()),
-                aggregate_type: Some("stock".to_string()),
-                ..Default::default()
-            }) {
-                let reversed: BTreeSet<EventId> = evs.iter().filter_map(|e| e.reverses).collect();
-                for ev in evs {
-                    if ev.event_type == "stock.received"
-                        && !reversed.contains(&ev.id)
-                        && let Ok(p) = serde_json::from_value::<StockEventPayload>(ev.payload)
-                        && p.reference == po_id
-                        && p.part_id.as_str() == part_id_str
-                    {
-                        sum += p.base_qty;
-                    }
+            let evs = store
+                .query(&EventFilter {
+                    company: Some(sr_co.clone()),
+                    aggregate_type: Some("stock".to_string()),
+                    ..Default::default()
+                })
+                .map_err(|e| map_phase3_erp_err(e, &hint))?;
+            let reversed: BTreeSet<EventId> = evs.iter().filter_map(|e| e.reverses).collect();
+            for ev in evs {
+                if ev.event_type == "stock.received"
+                    && !reversed.contains(&ev.id)
+                    && let Ok(p) = serde_json::from_value::<StockEventPayload>(ev.payload)
+                    && p.reference == po_id
+                    && p.part_id.as_str() == part_id_str
+                {
+                    sum += p.base_qty;
                 }
             }
             sum
@@ -5212,7 +5355,10 @@ async fn api_procure_receive(
                         .map_err(|e| map_phase3_erp_err(e, &hint))?;
 
                     let mut po_event = po_prepared.event.clone();
-                    po_event.occurred_at = stock_ev.occurred_at + chrono::Duration::microseconds(2);
+                    po_event.occurred_at = offset_within_period_bucket(
+                        stock_ev.occurred_at,
+                        chrono::Duration::microseconds(2),
+                    );
                     recovery_events.push(po_event);
 
                     store
@@ -5438,8 +5584,10 @@ async fn api_procure_receive(
                 .map_err(|e| map_phase3_erp_err(e, &hint))?;
 
             let mut po_event = po_prepared.event.clone();
-            po_event.occurred_at =
-                prepared_mov.events[0].occurred_at + chrono::Duration::microseconds(2);
+            po_event.occurred_at = offset_within_period_bucket(
+                prepared_mov.events[0].occurred_at,
+                chrono::Duration::microseconds(2),
+            );
             let mut all_events = prepared_mov.events.clone();
             all_events.push(po_event);
 
@@ -5726,6 +5874,15 @@ async fn api_sales_sto_rescue(
             .unwrap_or_else(|| default_co.clone());
         authorize(&actor, Permission::PostStock, &owner, Some(pl)).map_err(map_rbac_err)?;
     }
+    if from_co_opt.is_none()
+        && from_pl_opt.is_none()
+        && to_co_opt.is_none()
+        && to_pl_opt.is_none()
+    {
+        let known = state.inner.snapshot.known_companies(&*store);
+        authorize_any_company(&actor, Permission::PostStock, &known, &default_co)
+            .map_err(map_rbac_err)?;
+    }
 
     if from_plant_str.is_empty() || to_plant_str.is_empty() || part_id_str.is_empty() {
         return Err(err_json(
@@ -5792,6 +5949,7 @@ async fn api_sales_sto_rescue(
     // cannot race on donor stock or strand inventory in 1390 InTransit, and re-read `state.store()`
     // after acquiring `write_lock` in case graduation swapped stores.
     let _write_guard = state.inner.write_lock.lock().await;
+    let _perm_guard = state.private_perm_guard();
     let store = state.store();
 
     // Pre-validate OB52 open periods across BOTH legal entities BEFORE writing any events!

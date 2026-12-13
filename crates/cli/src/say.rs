@@ -208,7 +208,98 @@ fn amount(line: &Value) -> String {
     }
 }
 
+/// An amount of money in the plan's currency: `4.20 USD`, or `4.20` when none is stated.
+fn money(value: &Value, currency: &Value) -> String {
+    match (value.as_f64(), currency.as_str()) {
+        (None, _) => "unknown".to_owned(),
+        (Some(v), Some(code)) => format!("{v:.2} {code}"),
+        (Some(v), None) => format!("{v:.2}"),
+    }
+}
+
+/// A build plan (`bom` with `plan`): its rows with quantities and costs, the totals, labor,
+/// stock with its shortages, what to buy and how many builds the stock covers.
+fn plan(r: &Value) -> String {
+    let currency = &r["currency"];
+    let mut out = format!("Materials for {} × {} {}\n", num(&r["quantity"]), text(&r["id"]), text(&r["name"]));
+    let rows = r["rows"].as_array().cloned().unwrap_or_default();
+    let width = rows.iter().map(|l| text(&l["id"]).chars().count()).max().unwrap_or(0);
+    let names = rows.iter().map(|l| text(&l["name"]).chars().count()).max().unwrap_or(0);
+    let priced = !r["cost"].is_null();
+    for l in &rows {
+        let cost = if priced { format!("  {:>12}", if l["cost"].is_null() { "—".to_owned() } else { money(&l["cost"], currency) }) } else { String::new() };
+        out += &format!("  {:>8}  {:<width$}  {:<names$}{cost}\n", amount(l), text(&l["id"]), text(&l["name"])).trim_end().to_owned();
+        out.push('\n');
+    }
+    match r["cost"].as_f64() {
+        Some(_) => {
+            let unpriced = r["unpriced"].as_u64().unwrap_or(0);
+            let note = if unpriced > 0 { format!(" ({unpriced} without a price)") } else { String::new() };
+            out += &format!("Materials cost: {}{note}\n", money(&r["cost"], currency));
+        }
+        None => out += "Materials cost: no prices recorded\n",
+    }
+    if let Some(minutes) = r["minutes"].as_f64() {
+        let labor = r["hourlyRate"].as_f64().map(|rate| format!(" · {} at {} an hour", money(&Value::from(minutes * rate / 60.), currency), money(&r["hourlyRate"], currency))).unwrap_or_default();
+        out += &format!("Labor: {} min{labor}\n", num(&Value::from(minutes)));
+    }
+    let stock = r["stock"].as_array().cloned().unwrap_or_default();
+    if !stock.is_empty() {
+        out += "Stock:\n";
+        for row in &stock {
+            let unit = |v: &Value| amount(&serde_json::json!({ "quantity": v, "unit": row["unit"] }));
+            let mut facts = vec![if row["available"].is_null() { "balance unknown".to_owned() } else { format!("{} available{}", unit(&row["available"]), if row["estimated"] == true { " (estimate)" } else { "" }) }];
+            if row["incoming"].as_f64().is_some_and(|n| n > 0.) {
+                facts.push(format!("{} on order", unit(&row["incoming"])));
+            }
+            if !row["needed"].is_null() {
+                facts.push(format!("needs {}", unit(&row["needed"])));
+            }
+            if row["shortage"].as_f64().is_some_and(|n| n > 0.) {
+                facts.push(format!("{} short", unit(&row["shortage"])));
+            }
+            let o = &row["order"];
+            if o.is_object() {
+                let mut line = format!("buy {} × {}", num(&o["packs"]), unit(&o["pack"]));
+                for part in [money(&o["cost"], currency), text(&o["from"]), text(&o["number"]), text(&o["url"])] {
+                    if part != "none" {
+                        line += &format!(" · {part}");
+                    }
+                }
+                if !o["leadDays"].is_null() {
+                    line += &format!(" · {} days", num(&o["leadDays"]));
+                }
+                facts.push(line);
+            }
+            out += &format!("  {} {}: {}\n", text(&row["id"]), text(&row["name"]), facts.join(", "));
+        }
+    }
+    let buy = &r["toBuy"];
+    if buy.is_object() {
+        let lines = buy["lines"].as_u64().unwrap_or(0);
+        if lines == 0 {
+            out += "To buy: nothing\n";
+        } else {
+            let unpriced = buy["unpriced"].as_u64().unwrap_or(0);
+            let note = if unpriced > 0 { format!(", {unpriced} without a price") } else { String::new() };
+            out += &format!("To buy: {} for {lines} line{} from {} seller{}{note}\n", money(&buy["cost"], currency), if lines == 1 { "" } else { "s" }, num(&buy["sellers"]), if buy["sellers"] == 1 { "" } else { "s" });
+        }
+    }
+    let built = &r["buildable"];
+    if built.is_object() {
+        let limited: Vec<String> = built["limitedBy"].as_array().into_iter().flatten().map(|p| text(&p["name"])).collect();
+        let limited = if limited.is_empty() { String::new() } else { format!("; limited by {}", limited.join(" · ")) };
+        let unknown = built["unknown"].as_u64().unwrap_or(0);
+        let unknown = if unknown > 0 { format!("; {unknown} balance{} unknown, counted as 0", if unknown == 1 { "" } else { "s" }) } else { String::new() };
+        out += &format!("Stock on hand covers {} build{}{limited}{unknown}\n", num(&built["quantity"]), if built["quantity"] == 1 { "" } else { "s" });
+    }
+    out + &link_line(r)
+}
+
 fn bom(r: &Value) -> String {
+    if r.get("rows").is_some() {
+        return plan(r);
+    }
     let of: Vec<String> = r["of"].as_array().into_iter().flatten().map(|a| format!("{} × {} {}", num(&a["quantity"]), text(&a["id"]), text(&a["name"]))).collect();
     let mut out = format!("bill of materials for {}\n", of.join(", "));
     if let Some(tree) = r["tree"].as_array() {
@@ -343,22 +434,8 @@ pub fn scene(op: &str, r: &Value) -> String {
             }
             out
         }
-        "gap" => {
-            let g = &d["gap"];
-            let mut out = format!(
-                "{} to {}: clearance {} mm · surface distance {} mm · closest points {} and {}\n",
-                solid(&d["a"]),
-                solid(&d["b"]),
-                num(&g["clearance_mm"]),
-                num(&g["surface_distance_mm"]),
-                point(&g["point_a"]),
-                point(&g["point_b"])
-            );
-            if g["intersection_volume_mm3"].as_f64().is_some_and(|v| v > 0.0) {
-                out += &format!("they share {} mm³\n", num(&g["intersection_volume_mm3"]));
-            }
-            out
-        }
+        "gap" => gap(d),
+        "overlap" if d["overlaps"].is_array() => overlaps(d),
         "overlap" => format!("{} and {} share {} mm³\n", solid(&d["a"]), solid(&d["b"]), num(&d["volume_mm3"])),
         "move" => {
             let by = point(&d["translation_mm"]);
@@ -381,13 +458,7 @@ pub fn scene(op: &str, r: &Value) -> String {
             let extent = if points.is_empty() { "nothing".to_owned() } else { format!("{} to {}", point(&serde_json::json!(lo)), point(&serde_json::json!(hi))) };
             format!("{} cut by the plane n {} at {} mm: {} segments, from {extent}\n", solid(&d["part"]), point(&d["section"]["normal"]), num(&d["section"]["offset_mm"]), segments.len())
         }
-        "ray" => match d["closest"]["hit"].as_object() {
-            Some(_) => {
-                let hit = &d["closest"]["hit"];
-                format!("hits {} at {}, {} mm along the ray, normal {}\n", solid(&d["closest"]["part"]), point(&hit["point"]), num(&hit["distance_mm"]), point(&hit["normal"]))
-            }
-            None => "hits nothing\n".to_owned(),
-        },
+        "ray" => ray(d),
         _ => lines(d),
     }
 }
@@ -409,4 +480,118 @@ pub fn render(r: &Value) -> String {
         out = lines(r);
     }
     out
+}
+
+/// A solid as a reply names it: its name, else its id.
+fn solid_name(s: &Value) -> String {
+    s["name"].as_str().map(str::to_owned).unwrap_or_else(|| text(&s["id"]))
+}
+
+/// A direction as words: `up (+Z)`, `+X`, or the unit vector.
+fn way(v: &Value) -> Option<String> {
+    let v: Vec<f64> = v.as_array()?.iter().filter_map(Value::as_f64).collect();
+    bomcad_query::words::direction(v.try_into().ok()?)
+}
+
+/// Two solids' gap in words: how far apart, or that they touch or cut in, and where.
+fn gap(d: &Value) -> String {
+    let mut out = String::new();
+    if let Some([pa, pb]) = d["patterns"].as_array().map(|p| [format!("\"{}\"", text(&p[0])), format!("\"{}\"", text(&p[1]))]) {
+        let (named, measured) = (d["pairs_named"].as_u64().unwrap_or(0), d["pairs_measured"].as_u64().unwrap_or(0));
+        let rest = if measured < named { format!(" ({measured} measured; the others' boxes lie farther apart)") } else { String::new() };
+        out += &format!("least clearance among the {named} pairs of {pa} and {pb}{rest}:\n");
+        if d["gap"].is_null() {
+            out += "  no pair could be measured\n";
+        }
+    }
+    let g = &d["gap"];
+    if g.is_object() {
+        let (a, b) = (solid_name(&d["a"]), solid_name(&d["b"]));
+        let at = |p: &str| point(&g[p]);
+        let shared = g["intersection_volume_mm3"].as_f64();
+        let surface = g["surface_distance_mm"].as_f64().unwrap_or(0.0);
+        let points = format!("from {} on {a} to {} on {b}", at("point_a"), at("point_b"));
+        out += &if g["surface_only"] == true {
+            if surface == 0.0 && g["point_a"].is_array() { format!("{a} and {b} meet at {}\n", at("point_a")) } else { format!("{a} to {b}: surface distance {} mm, {points}\n", num(&g["surface_distance_mm"])) }
+        } else if g["clearance_mm"].is_null() {
+            format!("{a} to {b}: surface distance {} mm, {points}; whether they cut into each other is unknown: {}\n", num(&g["surface_distance_mm"]), text(&g["volume_error"]))
+        } else if shared.is_some_and(|v| v > bomcad_query::geometry::CONTACT_RESIDUE_MM3) {
+            let v = num(&g["intersection_volume_mm3"]);
+            if surface > 0.0 {
+                format!("one of {a} and {b} lies inside the other: they share {v} mm³, and their surfaces are {} mm apart at the closest, {points}\n", num(&g["surface_distance_mm"]))
+            } else if g["point_a"].is_array() {
+                format!("{a} and {b} cut into each other: they share {v} mm³; their surfaces cross at {}\n", at("point_a"))
+            } else {
+                format!("{a} and {b} cut into each other: they share {v} mm³\n")
+            }
+        } else if g["clearance_mm"].as_f64() == Some(0.0) {
+            match (g["point_a"].is_array(), way(&g["normal_a"])) {
+                (true, Some(facing)) => format!("{a} and {b} touch, sharing no volume: at {}, where {a}'s surface faces {facing}\n", at("point_a")),
+                (true, None) => format!("{a} and {b} touch, sharing no volume: at {}\n", at("point_a")),
+                _ => format!("{a} and {b} touch, sharing no volume\n"),
+            }
+        } else {
+            format!("{a} to {b}: clearance {} mm, {points}\n", num(&g["clearance_mm"]))
+        };
+    }
+    let ties = d["pairs_at_least"].as_u64().unwrap_or(0);
+    if ties > 1 {
+        let more = ties - 1;
+        out += &if d["gap"]["clearance_mm"].as_f64() == Some(0.0) {
+            format!("{more} more {} touch or cut in; bomcad overlap '{}' '{}' lists those that cut in\n", if more == 1 { "pair" } else { "pairs" }, text(&d["patterns"][0]), text(&d["patterns"][1]))
+        } else {
+            format!("{more} more {} as close\n", if more == 1 { "pair is" } else { "pairs are" })
+        };
+    }
+    out + &unmeasured(d)
+}
+
+/// The pairs a glob question could not measure, the first few with the reason.
+fn unmeasured(d: &Value) -> String {
+    let unknown = d["unknown"].as_array().cloned().unwrap_or_default();
+    let mut out = String::new();
+    for u in unknown.iter().filter(|u| u["a"].is_object()).take(5) {
+        out += &format!("could not measure {} ∩ {}: {}\n", solid_name(&u["a"]), solid_name(&u["b"]), text(&u["error"]));
+    }
+    if unknown.len() > 5 {
+        out += &format!("and {} more pairs could not be measured\n", unknown.len() - 5);
+    }
+    out
+}
+
+/// `overlap` over globs: every pair that cuts in, worst first.
+fn overlaps(d: &Value) -> String {
+    let found = d["overlaps"].as_array().cloned().unwrap_or_default();
+    let (pa, pb) = (format!("\"{}\"", text(&d["patterns"][0])), format!("\"{}\"", text(&d["patterns"][1])));
+    let (named, measured) = (num(&d["pairs_named"]), num(&d["pairs_measured"]));
+    let mut out = if found.is_empty() {
+        format!("no pair cuts in: of the {named} pairs of {pa} and {pb}, {measured} have touching boxes and none of them share volume\n")
+    } else {
+        format!("{} of the {named} pairs of {pa} and {pb} cut in, worst first ({measured} pairs with touching boxes measured):\n", found.len())
+    };
+    const SHOWN: usize = 20;
+    let width = found.iter().take(SHOWN).map(|p| format!("{} ∩ {}", solid_name(&p["a"]), solid_name(&p["b"])).chars().count()).max().unwrap_or(0);
+    for p in found.iter().take(SHOWN) {
+        out += &format!("  {:<width$}  {} mm³\n", format!("{} ∩ {}", solid_name(&p["a"]), solid_name(&p["b"])), num(&p["volume_mm3"]));
+    }
+    if found.len() > SHOWN {
+        out += &format!("  and {} more; --json lists them all\n", found.len() - SHOWN);
+    }
+    out + &unmeasured(d)
+}
+
+/// The first surface a ray meets: where, how far, and which way the surface faces.
+fn ray(d: &Value) -> String {
+    let hit = &d["closest"]["hit"];
+    if !hit.is_object() {
+        return "hits nothing\n".to_owned();
+    }
+    let name = solid_name(&d["closest"]["part"]);
+    let facing = way(&hit["normal"]).map(|w| format!(", facing {w}")).unwrap_or_default();
+    let normal = format!("outward normal {}{facing}", point(&hit["normal"]));
+    if hit["leaving"] == true {
+        format!("starts inside {name} and leaves it at {}, {} mm along the ray · {normal}\n", point(&hit["point"]), num(&hit["distance_mm"]))
+    } else {
+        format!("hits {name} at {}, {} mm along the ray · {normal}\n", point(&hit["point"]), num(&hit["distance_mm"]))
+    }
 }

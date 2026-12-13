@@ -1141,8 +1141,8 @@ fn overlapping_pm_and_breakdown_waiting_parts_and_multi_plant_replay_isolation()
         "WC-DE-ASSY-01",
         "Munich Torque Assembly Station",
         EquipmentCategory::AssemblyStation,
-        "BOSCH-TS-404",
-        "Bosch Rexroth",
+        "NORD-TS-404",
+        "Nordwerk Hydraulics",
         d(2026, 1, 1),
         EquipmentCriticality::Standard,
     );
@@ -1785,3 +1785,297 @@ fn regression_rt3_p4_p0_05_agent_and_auditor_cannot_mutate_equipment_or_pm_plans
         "safety PM plan must remain active after unauthorized update attempts"
     );
 }
+
+#[test]
+fn rt4_p3_p1_02_meter_auth_before_oracle_scoped_pm_eval_replay_hardening_and_spare_guards() {
+    use bomcad_erp_core::{EventEnvelope, SerialNo};
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("admin");
+    let plant = PlantId::new("SHARED-PM-01");
+    let us_planner = Actor {
+        id: "us-planner".into(),
+        display_name: "US Planner".into(),
+        roles: vec![Role::Planner],
+        allowed_companies: vec![CompanyCode::new("US01")],
+        allowed_plants: vec![plant.clone()],
+    };
+    let de_planner = Actor {
+        id: "de-planner".into(),
+        display_name: "DE Planner".into(),
+        roles: vec![Role::Planner],
+        allowed_companies: vec![CompanyCode::new("DE01")],
+        allowed_plants: vec![plant.clone()],
+    };
+
+    let mut reg = MaintenanceRegistry::new(plant.clone(), "pm-rt4-p3");
+    let eq_us = Equipment::new(
+        "EQ-P3-US-1",
+        CompanyCode::new("US01"),
+        plant.clone(),
+        WorkCenterId::new("WC-US"),
+        "US Mill",
+        EquipmentCategory::CncMill,
+        SerialNo::new("SN-P3-US-1"),
+        "Nordwerk Machines",
+        d(2026, 1, 1),
+        EquipmentCriticality::Critical,
+    )
+    .with_initial_meters(dec("500"), 1000);
+    let eq_de = Equipment::new(
+        "EQ-P3-DE-1",
+        CompanyCode::new("DE01"),
+        plant.clone(),
+        WorkCenterId::new("WC-DE"),
+        "DE Mill",
+        EquipmentCategory::CncMill,
+        SerialNo::new("SN-P3-DE-1"),
+        "Nordwerk Machines",
+        d(2026, 1, 1),
+        EquipmentCriticality::Critical,
+    )
+    .with_initial_meters(dec("500"), 1000);
+    reg.register_equipment(&store, &admin, eq_us).unwrap();
+    reg.register_equipment(&store, &admin, eq_de).unwrap();
+
+    // 1. Unauthorized actor probing record_absolute_meter_reading with lower meter values MUST get Unauthorized (never monotonic meter oracle!)
+    let err_probe = reg
+        .record_absolute_meter_reading(
+            &store,
+            &de_planner,
+            &EquipmentId::new("EQ-P3-US-1"),
+            dec("100"),
+            50,
+            d(2026, 2, 1),
+        )
+        .expect_err("cross-company meter probe must fail with Unauthorized");
+    assert!(
+        matches!(err_probe, ErpError::Unauthorized { .. }),
+        "expected Unauthorized before meter comparison, got {err_probe:?}"
+    );
+
+    // 2. Shared plant with due PM plans for BOTH US01 and DE01: us_planner spawns ONLY US01 order (not DoS'd by DE01!)
+    let plan_us = PmPlan::new(
+        "PM-P3-US",
+        "EQ-P3-US-1",
+        "US 30d PM",
+        PmTrigger::CalendarIntervalDays(30),
+        vec![ChecklistTask::new(10, "Inspect spindle", true)],
+        30,
+        vec![],
+        CostCenter::new("CC-US"),
+        d(2026, 1, 1),
+    );
+    let plan_de = PmPlan::new(
+        "PM-P3-DE",
+        "EQ-P3-DE-1",
+        "DE 30d PM",
+        PmTrigger::CalendarIntervalDays(30),
+        vec![ChecklistTask::new(10, "Inspect spindle", true)],
+        30,
+        vec![],
+        CostCenter::new("CC-DE"),
+        d(2026, 1, 1),
+    );
+    reg.register_pm_plan(&store, &us_planner, plan_us).unwrap();
+    reg.register_pm_plan(&store, &de_planner, plan_de).unwrap();
+
+    let eval_us = reg
+        .evaluate_due_pm_orders(&store, &us_planner, d(2026, 2, 15))
+        .expect("US planner must evaluate due US PM orders without being DoS'd by DE equipment");
+    assert_eq!(eval_us.spawned_orders.len(), 1);
+    assert_eq!(eval_us.spawned_orders[0].company, CompanyCode::new("US01"));
+    let us_order_id = eval_us.spawned_orders[0].order_id.clone();
+
+    // 3. set_spare_unit_cost rejects negative cost & try_set_spare_unit_cost returns Validation error
+    reg.set_spare_unit_cost("SPARE-A", dec("25.00"));
+    reg.set_spare_unit_cost("SPARE-A", dec("-99.00"));
+    assert!(matches!(
+        reg.try_set_spare_unit_cost("SPARE-A", dec("-1.00")),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 4. create_order / report_breakdown / mark_waiting_parts require res.issued_qty == 0
+    let mut bad_res = SparePartReservation::new("SPARE-A", dec("2"), dec("25.00"), "SPARES");
+    bad_res.issued_qty = dec("1");
+    assert!(matches!(
+        reg.create_order(
+            &store,
+            &us_planner,
+            CreateMaintenanceOrderInput {
+                order_id: Some("MO-BAD-RES-1".into()),
+                equipment_id: "EQ-P3-US-1".into(),
+                kind: MaintenanceOrderKind::Preventive,
+                description: "Bad reservation".into(),
+                technician_cost_center: CostCenter::new("CC-US"),
+                currency: Currency::USD,
+                checklist: vec![],
+                estimated_downtime_minutes: 30,
+                scheduled_start: d(2026, 2, 16),
+                scheduled_end: d(2026, 2, 16),
+                spare_reservations: vec![bad_res.clone()],
+                created_on: d(2026, 2, 15),
+            },
+        ),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(matches!(
+        reg.report_breakdown(
+            &store,
+            &us_planner,
+            ReportBreakdownInput {
+                order_id: Some("BRK-BAD-RES-1".into()),
+                equipment_id: "EQ-P3-US-1".into(),
+                failure_mode: "Spindle fault".into(),
+                description: "Bad reservation".into(),
+                technician_cost_center: CostCenter::new("CC-US"),
+                currency: Currency::USD,
+                estimated_downtime_minutes: 60,
+                reported_date: d(2026, 2, 16),
+                estimated_repair_end: d(2026, 2, 16),
+                spare_reservations: vec![bad_res.clone()],
+                waiting_for_parts: false,
+            },
+        ),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(matches!(
+        reg.mark_waiting_parts(
+            &store,
+            &us_planner,
+            &us_order_id,
+            d(2026, 2, 16),
+            "waiting",
+            vec![bad_res],
+        ),
+        Err(ErpError::Validation(_))
+    ));
+
+    // Complete the US order so it becomes terminal.
+    reg.complete_order(
+        &store,
+        &admin,
+        &us_order_id,
+        CompleteMaintenanceOrderInput {
+            completion_date: d(2026, 2, 16),
+            actual_downtime_minutes: 20,
+            completed_checklist_steps: vec![(10, Some("OK".into()))],
+            spare_issues: vec![],
+            auto_issue_reserved_spares: false,
+            labor_entries: vec![],
+            root_cause: Some("Routine".into()),
+            overhead_account: None,
+            inventory_account: None,
+            labor_account: None,
+        },
+    )
+    .unwrap();
+
+    // 5. Replay hardening: cross-tenant equipment overwrite, negative delta_hours, cross-tenant order mutation, and terminal order mutation MUST all fail replay!
+    let base_events = store
+        .query(&EventFilter {
+            plant: Some(plant.clone()),
+            aggregate_type: Some("pm".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!base_events.is_empty(), "expected persisted pm events before tamper replay");
+
+    let test_tampered = |tampered_ev: EventEnvelope, label: &str| {
+        let s = InMemoryEventStore::new();
+        s.append(&base_events).unwrap();
+        s.append(&[tampered_ev]).unwrap();
+        let err = MaintenanceRegistry::replay(&s, &plant)
+            .expect_err(&format!("{label} must be rejected by apply_event replay"));
+        assert!(matches!(err, ErpError::Validation(_)), "{label}: {err:?}");
+    };
+
+    // 5a. Cross-tenant overwrite on pm.equipment_registered
+    let spoof_eq = Equipment::new(
+        "EQ-P3-US-1",
+        CompanyCode::new("DE01"),
+        plant.clone(),
+        WorkCenterId::new("WC-DE"),
+        "Hijacked",
+        EquipmentCategory::CncMill,
+        SerialNo::new("SN-HIJACK"),
+        "Fake",
+        d(2026, 1, 1),
+        EquipmentCriticality::Standard,
+    );
+    test_tampered(
+        EventEnvelope::new(
+            CompanyCode::new("DE01"),
+            Some(plant.clone()),
+            "attacker",
+            "forged",
+            "pm",
+            format!("plant:{plant}"),
+            "pm.equipment_registered",
+            serde_json::json!({ "equipment": spoof_eq }),
+        ),
+        "cross-tenant equipment overwrite",
+    );
+
+    // 5b. Negative delta_hours on pm.meter_recorded
+    test_tampered(
+        EventEnvelope::new(
+            CompanyCode::new("US01"),
+            Some(plant.clone()),
+            "attacker",
+            "forged",
+            "pm",
+            format!("plant:{plant}"),
+            "pm.meter_recorded",
+            serde_json::json!({
+                "reading": {
+                    "reading_id": "MTR-NEG",
+                    "equipment_id": "EQ-P3-US-1",
+                    "reading_date": "2026-02-17",
+                    "delta_hours": "-50",
+                    "delta_cycles": 0,
+                    "cumulative_hours": "450",
+                    "cumulative_cycles": 1000,
+                    "recorded_by": "attacker"
+                }
+            }),
+        ),
+        "negative delta_hours on pm.meter_recorded",
+    );
+
+    // 5c. Cross-tenant pm.order_started (DE01 targeting US01 order) & terminal order mutation (US01 reopening Completed order)
+    test_tampered(
+        EventEnvelope::new(
+            CompanyCode::new("DE01"),
+            Some(plant.clone()),
+            "attacker",
+            "forged",
+            "pm",
+            format!("plant:{plant}"),
+            "pm.order_started",
+            serde_json::json!({
+                "order_id": us_order_id,
+                "start_date": "2026-02-17"
+            }),
+        ),
+        "cross-tenant order mutation",
+    );
+    test_tampered(
+        EventEnvelope::new(
+            CompanyCode::new("US01"),
+            Some(plant.clone()),
+            "attacker",
+            "forged",
+            "pm",
+            format!("plant:{plant}"),
+            "pm.order_cancelled",
+            serde_json::json!({
+                "order_id": us_order_id,
+                "cancel_date": "2026-02-17",
+                "reason": "reopen terminal"
+            }),
+        ),
+        "mutation on terminal Completed order",
+    );
+}
+

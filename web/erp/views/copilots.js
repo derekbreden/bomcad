@@ -343,10 +343,8 @@ export async function renderCopilots(stage, ctx, isStale) {
     stage.innerHTML = `
       <div class="view-header">
         <div>
-          <h1 class="view-title">Agentic ERP Copilots &amp; Human Approval Queue</h1>
-          <p class="view-subtitle">
-            Autonomous copilots propose verified ERP actions; human roles (<code>Buyer</code>, <code>Planner</code>, <code>Accountant</code>, <code>Engineer</code>, <code>Admin</code>) gate every approval &amp; execution
-          </p>
+          <h1 class="view-title">Approvals</h1>
+          <p class="view-subtitle">Review proposed changes and decide which actions to approve.</p>
         </div>
         <div class="view-actions">
           ${badge(`Header RBAC Role: ${ctx.role}`, isAgentRole ? "danger" : "pass")}

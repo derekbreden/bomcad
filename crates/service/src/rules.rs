@@ -100,6 +100,9 @@ fn penetration(volume: f64) -> f64 {
 
 const LISTED: usize = 20;
 
+/// The most pairs a rule's line names; the rest are counted.
+const SAID: usize = 5;
+
 /// A measured value meets its limit within this much (mm or mm³): a mesh gives a gap designed
 /// as exactly 1 mm as 0.9999999999999991 mm.
 pub const TOLERANCE: f64 = 1e-6;
@@ -352,12 +355,12 @@ pub fn evaluate(prepared: &Arc<Prepared>, rules: &[Rule]) -> Value {
 
 /// A number as a rule writes it: no trailing zeros.
 fn short(v: &Value) -> String {
-    let text = format!("{:.3}", v.as_f64().unwrap_or(0.0));
+    let text = bomcad_query::words::fixed(v.as_f64().unwrap_or(0.0), 3);
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 fn number(v: &Value) -> String {
-    v.as_f64().map_or("unknown".into(), |v| format!("{v:.3}"))
+    v.as_f64().map_or("unknown".into(), |v| bomcad_query::words::fixed(v, 3))
 }
 
 fn pair_text(pair: &Value) -> String {
@@ -366,6 +369,16 @@ fn pair_text(pair: &Value) -> String {
         pair["a"]["name"].as_str().unwrap_or("?"),
         pair["b"]["name"].as_str().unwrap_or("?")
     )
+}
+
+/// The pairs that cut in, worst first: the first few with their volumes, then how many more.
+fn listed(r: &Value, cutting: &[Value]) -> String {
+    let mut said: Vec<String> = cutting.iter().take(SAID).map(|p| format!("{} {} mm³", pair_text(p), number(&p["volume_mm3"]))).collect();
+    let more = r["pairs_failing"].as_u64().unwrap_or(cutting.len() as u64).saturating_sub(said.len() as u64);
+    if more > 0 {
+        said.push(format!("and {more} more"));
+    }
+    said.join(", ")
 }
 
 /// One line per rule for a person, then a summary line.
@@ -434,17 +447,32 @@ pub fn detail(r: &Value) -> String {
         if r["pairs_checked"] == 0 {
             format!("{moved} {tested}: none came within reach, so nothing is cut into (max {} mm³)", limit["max"])
         } else {
+            let cutting = r["worst_pairs"].as_array().cloned().unwrap_or_default();
+            let worst = if cutting.len() > 1 {
+                listed(r, &cutting)
+            } else {
+                format!("{} {} mm³", pair_text(&r["worst"]), number(&r["value"]))
+            };
             format!(
-                "{} {} mm³ (max {}): {moved} {tested}, {} came within reach, {} cut in",
-                pair_text(&r["worst"]),
-                number(&r["value"]),
+                "{worst} (max {}): {moved} {tested}, {} came within reach, {} cut in",
                 limit["max"],
                 r["pairs_checked"],
                 r["pairs_failing"]
             )
         }
     } else {
+        let cutting = r["worst_pairs"].as_array().cloned().unwrap_or_default();
         let pair = if r["worst"].is_null() { "no pair touches".to_owned() } else { pair_text(&r["worst"]) };
+        if cutting.len() > 1 {
+            return format!(
+                "{} (max {}): {} of the {} pairs whose boxes touch cut in, of {} pairs named",
+                listed(r, &cutting),
+                limit["max"],
+                r["pairs_failing"],
+                r["pairs_checked"],
+                r["pairs_considered"]
+            );
+        }
         format!(
             "{pair} {} mm³ (max {}), {} of the {} pairs whose boxes touch cut in, of {} pairs named",
             number(&r["value"]),

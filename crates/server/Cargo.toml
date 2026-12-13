@@ -1,4 +1,5 @@
 [package]
+default-run = "bomcad-server"
 name = "bomcad-server"
 description = "Multi-user Horizon 4 BOMCAD ERP HTTP/SSE server (bomcad serve) with RBAC, live 3D CPQ, MRP what-if, and browser workbench."
 version.workspace = true
@@ -12,8 +13,14 @@ publish = false
 name = "bomcad-server"
 path = "src/main.rs"
 
+[[bin]]
+name = "bomcad-revisions"
+path = "src/bin/bomcad-revisions.rs"
+
 [dependencies]
 anyhow.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -28,6 +35,9 @@ futures-util = "0.3"
 tempfile.workspace = true
 bomcad-scene.workspace = true
 bomcad-io.workspace = true
+bomcad-print.workspace = true
+bomcad-project.workspace = true
+bomcad-query.workspace = true
 bomcad-fit.workspace = true
 bomcad-compare.workspace = true
 bomcad-erp-core.workspace = true
@@ -56,3 +66,4 @@ bomcad-books.workspace = true
 [dev-dependencies]
 flate2.workspace = true
 tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }

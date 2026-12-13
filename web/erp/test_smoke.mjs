@@ -252,7 +252,7 @@ await test("lib/ui.js renders KPI cards, RBAC error banners, and <bomcad-viewer>
   assert.ok(viewer.includes("<bomcad-viewer") && viewer.includes('src="/cad/scene.mesh"') && viewer.includes('mode="pick"'));
 
   const rbacErr = ui.errorBanner({ status: 403, role: "agent", isUnauthorized: true, message: "missing PostJournal" });
-  assert.ok(rbacErr.includes("RBAC Authorization Denied") && rbacErr.includes("agent"));
+  assert.ok(rbacErr.includes("Access denied (HTTP 403)") && rbacErr.includes("Role: agent") && rbacErr.includes("missing PostJournal"));
 });
 
 await test("lib/api.js builds X-Bomcad-Role headers, unwraps {ok:true,data}, and flags 403 RBAC denials", async () => {
@@ -974,27 +974,27 @@ await test("Phase 2 SAP Audit & ATP exposes Enterprise Wire tab (EDI X12, SAP ID
 });
 
 // 11. Cycle 1 UX Redesign assertions
-await test("Cycle 1: Sidebar numbering is cleanly 01..12 in exact visual order and 6-Persona Cockpit is wired", () => {
+await test("Area, workspace and section are ordered and role presets remain separate", () => {
   const html = fs.readFileSync(path.join(ERP_ROOT, "index.html"), "utf8");
-  const navIndices = [...html.matchAll(/<span class="nav-idx">(\d+)<\/span>/g)].map((m) => m[1]);
-  assert.deepEqual(
-    navIndices,
-    ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12"],
-    `Sidebar numbering out of order: ${navIndices.join(", ")}`,
-  );
+  const routes = [...html.matchAll(/data-route="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(routes, ["overview", "copilots", "configurator", "eto-ecm", "mrp", "ledger",
+    "mes", "wms-pm", "sap-atp", "field", "finance", "compliance"]);
+  assert.deepEqual([...html.matchAll(/id="open-([a-z]+)"/g)].map(m => m[1]), ["engineering", "operations", "books"]);
+  assert.ok(html.indexOf('id="area-menu"') < html.indexOf('id="workspace-name"'));
+  assert.ok(html.indexOf('id="workspace-name"') < html.indexOf('data-route="overview"'));
   for (const persona of ["engineer", "buyer", "planner", "shop_floor", "cfo", "mx_sales"]) {
     assert.match(html, new RegExp(`data-persona="${persona}"`), `Missing Persona Cockpit button '${persona}'`);
   }
   const appSrc = fs.readFileSync(path.join(ERP_ROOT, "app.js"), "utf8");
-  assert.ok(appSrc.includes("persona-focus") && appSrc.includes("activatePersona"), "app.js must wire persona focus dots and activation");
+  assert.ok(appSrc.includes("syncRoleLabel") && appSrc.includes("activatePersona"), "Test role label must track presets");
 });
 
-await test("Cycle 1: CSS defines 4-col KPI grid, 3-col PDF grid, responsive <=960px topbar, bounded workspace pill, and active pill contrast", () => {
+await test("Cycle 1: CSS defines 4-col KPI grid, 3-col PDF grid, responsive <=960px topbar, wrapping workspace name, and active pill contrast", () => {
   const css = fs.readFileSync(path.join(ERP_ROOT, "styles.css"), "utf8");
   assert.match(css, /grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/, "Missing explicit 4-col desktop .kpi-grid");
   assert.match(css, /\.pdf-grid\s*\{[\s\S]*?repeat\(3,\s*minmax\(0,\s*1fr\)\)/, "Missing symmetric 3-col .pdf-grid");
-  assert.match(css, /\.workspace-pill\s*\{[\s\S]*?max-width:\s*210px/, "Missing 210px desktop .workspace-pill max-width");
-  assert.match(css, /\.workspace-pill\s*\{[\s\S]*?max-width:\s*290px/, "Missing 290px widescreen .workspace-pill max-width");
+  assert.match(css, /\.source-name\s*\{[^}]*overflow-wrap:\s*anywhere/);
+  assert.match(css, /#compact-source\s*\{[^}]*text-overflow:\s*ellipsis/);
   assert.match(css, /@media\s*\(max-width:\s*960px\)/, "Missing <=960px tablet topbar responsive media query");
   assert.match(css, /\.chip\.active\s+\.muted[\s\S]*?rgba\(255,\s*255,\s*255,\s*0\.86\)/, "Missing active pill .muted contrast rule");
 });
@@ -1152,16 +1152,16 @@ await test("Cycle 1: MES & Field place live 3D heroes above the fold, PM flags o
 });
 
 await test("Cycle 2: Precision polishes (sidebar label, Overview KPI, ECO cm3 formatting, tablet dropdowns, MRP grid, MES badge alignment, toast dedup)", async () => {
-  // 1. Sidebar item 07 unclipped label
+  // 1. Compliance destination
   const html = fs.readFileSync(path.join(ERP_ROOT, "index.html"), "utf8");
-  assert.ok(html.includes('<span class="nav-label">Compliance &amp; PDFs</span>'), "Sidebar item 07 should be renamed to 'Compliance & PDFs'");
+  assert.ok(html.includes('<span class="nav-label">Compliance</span>'), "The Compliance destination should match its heading");
 
   // 2. Overview Inventory Subledger KPI
   const { renderOverview } = await import(pathToFileURL(path.join(ERP_ROOT, "views/overview.js")).href);
   const ovStage = makeStageStub();
   const ovCleanup = await renderOverview(ovStage, makeCtxStub(serverShapedApi), () => false);
   assert.ok(ovStage.allRenderedHtml.includes("1/1 Reconciled"), "Overview should show concise 'X/Y Reconciled' value");
-  assert.ok(ovStage.allRenderedHtml.includes("4 MATDOC pools · GL 0.00 proof"), "Overview should show pool count and GL proof in meta");
+  assert.ok(ovStage.allRenderedHtml.includes("4 active positions · matched to GL"), "Overview should show position count and GL match in meta");
   if (typeof ovCleanup === "function") ovCleanup();
 
   // 3. ECO large volume cm³ formatting (with exact mm³ in meta)
@@ -1192,8 +1192,8 @@ await test("Cycle 2: Precision polishes (sidebar label, Overview KPI, ECO cm3 fo
 
   // 4-6. CSS rules for tablet dropdowns, MRP What-If grid, and MES clearance header
   const css = fs.readFileSync(path.join(ERP_ROOT, "styles.css"), "utf8");
-  assert.match(css, /#role-select\s*\{\s*max-width:\s*138px/, "Tablet <=960px #role-select should be max-width 138px");
-  assert.match(css, /#entity-select\s*\{\s*max-width:\s*145px/, "Tablet <=960px #entity-select should be max-width 145px");
+  assert.ok(html.indexOf('id="access-menu"') < html.indexOf('id="role-select"'));
+  assert.ok(html.includes('aria-label="Filter events by company"'));
   assert.match(css, /\.mrp-whatif-grid\s*\{\s*grid-template-columns:\s*1\.65fr\s+1\.15fr\s+0\.65fr\s+1\.05fr\s+0\.85fr\s+1fr/, "Missing proportional MRP What-If grid");
   assert.match(css, /\.mes-clearance-card-header\s*\{[\s\S]*?align-items:\s*flex-start/, "Missing aligned MES clearance card header");
 
@@ -1269,15 +1269,15 @@ await test("UX Foundation: 3-way Light/Dark/System theme controls, live matchMed
   assert.match(css, /:focus-visible\s*\{[\s\S]*?outline:\s*2px solid var\(--accent-ink\)/, "Missing high-contrast 2px focus outline rule");
 });
 
-await test("UX Foundation: Collapsible 56px sidebar rail ([), topbar ⌘K trigger, and workbench context hooks", () => {
+await test("UX Foundation: Collapsible sidebar with visible workspace ([), topbar ⌘K trigger, and workbench context hooks", () => {
   const html = fs.readFileSync(path.join(ERP_ROOT, "index.html"), "utf8");
   assert.match(html, /id="sidebar-collapse-btn"/, "Missing #sidebar-collapse-btn in sidebar");
   assert.match(html, /id="palette-trigger"/, "Missing #palette-trigger ⌘K pill in topbar");
   assert.match(html, /id="command-palette"/, "Missing #command-palette modal in index.html");
 
   const css = fs.readFileSync(path.join(ERP_ROOT, "styles.css"), "utf8");
-  assert.match(css, /body\.sidebar-collapsed\s+\.sidebar\s*\{[\s\S]*?width:\s*56px/, "Missing 56px collapsible sidebar rail CSS");
-  assert.match(css, /body\.sidebar-collapsed\s+\.sidebar\s+\.nav-item\.persona-focus::after/, "Collapsed rail must preserve persona focus dots");
+  assert.match(css, /body\.sidebar-collapsed\s+\.sidebar\s*\{\s*display:\s*none/);
+  assert.match(css, /\.sidebar-collapsed #compact-source\s*\{\s*display:\s*block/);
 
   const appSrc = fs.readFileSync(path.join(ERP_ROOT, "app.js"), "utf8");
   for (const hook of ["get density()", "setDensity(", "get themeMode()", "setThemeMode(", "openPalette(", "openPart360("]) {
@@ -1438,6 +1438,8 @@ function makeInteractiveStageStub() {
       classList: { add() {}, remove() {}, toggle() {} },
       setAttribute() {},
       getAttribute() { return ""; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
       addEventListener(ev, fn) {
         if (!handlers[ev]) handlers[ev] = [];
         handlers[ev].push(fn);
@@ -1586,7 +1588,7 @@ await test("Wave 10: finance.js renders Statements, ACDOCA/FB03 + FB01/FB08 live
   failMode = "rbac";
   await errStage.querySelector("#fb01-form").trigger("submit", { preventDefault() {} });
   await new Promise((r) => setTimeout(r, 10));
-  assert.ok(errStage.innerHTML.includes("RBAC Authorization Denied (HTTP 403)"), "FB01 must render RBAC 403 banner cleanly");
+  assert.ok(errStage.innerHTML.includes("Access denied (HTTP 403)") && errStage.innerHTML.includes("Role: agent"), "FB01 must render RBAC 403 banner cleanly");
 
   // 4. Click inline Reverse (FB08)
   await stage.getBtn("[data-fb08-reverse]", { fb08Reverse: "JE-FB50-US01-001", fb08Company: "US01" }).trigger("click");
@@ -1718,7 +1720,7 @@ await test("Wave 10: sap_atp.js executes one-click Cross-Plant STO Rescue (641/1
   await renderSapAtp(deniedStage, { ...makeCtxStub(deniedApi), role: "sales" }, () => false);
   await deniedStage.getBtn("[data-exec-rescue]", { execRescue: "0" }).trigger("click");
   await new Promise((r) => setTimeout(r, 10));
-  assert.ok(deniedStage.innerHTML.includes("RBAC Authorization Denied (HTTP 403)"), "Unauthorized STO execution must display clean RBAC 403 banner");
+  assert.ok(deniedStage.innerHTML.includes("Access denied (HTTP 403)") && deniedStage.innerHTML.includes("Role: sales"), "Unauthorized STO execution must display clean RBAC 403 banner");
 });
 
 await test("Wave 10: app.js Part 360° drawer wires /api/parts/{id}/360, 220px <bomcad-viewer>, all SAP sections, and partLink across all 5 views", () => {
@@ -1770,10 +1772,10 @@ await test("Wave 12: Desktop/tablet topbar overflow guards, compact entity optio
   assert.match(css, /html,\s*body\s*\{[\s\S]*?overflow-x:\s*hidden/, "html, body must set overflow-x: hidden");
   assert.match(css, /\.erp-shell\s*\{[\s\S]*?max-width:\s*100vw[\s\S]*?overflow-x:\s*hidden/, ".erp-shell must clamp to 100vw with overflow-x: hidden");
   assert.match(css, /#palette-trigger\s*\{[\s\S]*?max-width:\s*155px/, "#palette-trigger must clamp to max-width: 155px");
-  assert.match(css, /#entity-select\s*\{[\s\S]*?max-width:\s*138px/, "Desktop #entity-select must clamp to max-width: 138px");
-  assert.match(css, /#role-select\s*\{[\s\S]*?max-width:\s*118px/, "Desktop #role-select must clamp to max-width: 118px");
-  assert.match(css, /@media\s*\(max-width:\s*1559px\)\s*\{[\s\S]*?\.control-label\s*\{\s*display:\s*none;\s*\}[\s\S]*?#refresh-btn\s+span\s*\{\s*display:\s*none;\s*\}/, "Control labels and refresh label must hide below 1560px");
-  assert.match(css, /@media\s*\(max-width:\s*1479px\)\s*\{[\s\S]*?\.brand-sub\s*\{\s*display:\s*none;\s*\}/, ".brand-sub must hide below 1480px");
+  assert.ok(appSrc.includes('getElementById("overview-entity-slot")?.append(eventFilter)'));
+  assert.match(css, /#access-menu summary strong\s*\{[^}]*text-overflow:\s*ellipsis/);
+  assert.match(css, /@media\s*\(max-width:\s*720px\)[\s\S]*?\.palette-trigger-text[^}]*display:\s*none/);
+  assert.match(css, /@media\s*\(max-width:\s*530px\)[\s\S]*?\.brand-mark\s*\{\s*display:\s*none/);
   assert.match(appSrc, /const label = \[code, ccy \? `\$\{ccy\}`|const label = \[code, ccy \? `\(\$\{ccy\}\)`/, "populateEntitySelector must format compact code + currency option text");
   assert.ok(appSrc.includes('title="${esc(c.title)}"'), "populateEntitySelector must place full legal name in option title");
 
@@ -2214,6 +2216,307 @@ await test("Behavioral (RT1-P1-3): FAGL_FCV view renders Incomplete (FX Missing)
   assert.ok(stage.innerHTML.includes("banner-warn"), "Missing FX rates must render a warning banner");
   assert.ok(!stage.innerHTML.includes("+$0.00 USD"), "Null FX totals must NEVER fabricate '+$0.00 USD'");
   assert.ok(stage.innerHTML.includes("+$200.00 USD"), "Healthy DE01 entity CTA must still render alongside missing JP01");
+});
+
+await test("Behavioral (RT3-P1-5/P1-6 & RT1-P1-2): statusTone contractions/zero-counts/danger tokens, OB52 P13 lock, null 6110 entity & by-currency FX missing, and field.js engineering-hold badge", async () => {
+  const ui = await import(pathToFileURL(path.join(ERP_ROOT, "lib/ui.js")).href);
+  const { renderFinance, computeJournalCurrencyTotals } = await import(pathToFileURL(path.join(ERP_ROOT, "views/finance.js")).href);
+  const { renderField } = await import(pathToFileURL(path.join(ERP_ROOT, "views/field.js")).href);
+
+  // 1. statusTone Pass 3 negative / danger / contraction / zero-count cases
+  for (const neg of [
+    "0/5 passed",
+    "0% compliant",
+    "0.0% compliant",
+    "not/ok",
+    "valid: false",
+    "doesn't fit",
+    "can't verify",
+    "didn't pass",
+    "isn't valid",
+    "aren't balanced",
+    "wasn't approved",
+    "weren't received",
+    "won't fit",
+    "false",
+    "fails",
+    "failing",
+    "unable",
+    "denied",
+    "refused",
+    "void",
+    "voided",
+    "aborted",
+    "halted",
+    "fault",
+    "faulty",
+    "damaged",
+    "defective",
+    "quarantined",
+    "disqualified",
+    "invalidated",
+    "malformed",
+    "corrupt",
+    "corrupted",
+  ]) {
+    assert.equal(ui.statusTone(neg), "danger", `statusTone(${JSON.stringify(neg)}) must be 'danger', got '${ui.statusTone(neg)}'`);
+  }
+
+  // Preserved positive / warning cases (no false positives from version numbers, decimals, or 10/100)
+  for (const [label, expected] of [
+    ["CFDI 4.0 valid", "pass"],
+    ["0.5 mm fit", "pass"],
+    ["10/10 passed", "pass"],
+    ["100% compliant", "pass"],
+    ["quarantine", "warn"],
+  ]) {
+    assert.equal(ui.statusTone(label), expected, `statusTone(${JSON.stringify(label)}) must be '${expected}', got '${ui.statusTone(label)}'`);
+  }
+
+  // 2. finance.js: OB52 P13 lock, null entity open_foreign_unrealized_6110, null by-currency entry + Missing FX meta, 2026-13 period choice, VND 0-minor-unit formatting
+  const financeSrc = fs.readFileSync(path.join(ERP_ROOT, "views/finance.js"), "utf8");
+  assert.ok(financeSrc.includes('"2026-13"'), "finance.js PERIOD_CHOICES must include '2026-13'");
+  const vndTotals = computeJournalCurrencyTotals(
+    [
+      {
+        id: "JE-VN-01",
+        company: "VN01",
+        functional_currency: "VND",
+        balanced: true,
+        lines: [
+          { account: "1100", functional_debit: "25000", functional_credit: "0", functional_currency: "VND" },
+          { account: "4000", functional_debit: "0", functional_credit: "25000", functional_currency: "VND" },
+        ],
+      },
+    ],
+    {},
+  );
+  assert.equal(vndTotals.pageTotals[0].total_debit, "25000", "VND must use 0 minor units");
+
+  const periodsStage = makeInteractiveStageStub();
+  await renderFinance(
+    periodsStage,
+    makeCtxStub({
+      ...serverShapedApi,
+      financePeriods: async () => ({
+        fiscal_year: 2026,
+        as_of: "2026-12-31",
+        next_open_period: "2027-01",
+        period_columns: ["2026-12", "2026-13", "2027-01"],
+        companies: [
+          {
+            company: "US01",
+            legal_name: "VoltTrack US Inc.",
+            functional_currency: "USD",
+            closed_count: 1,
+            open_count: 1,
+            periods: [
+              { period: "2026-12", status: "open", locked_by_period_13: true, posting_allowed: false, journal_count: 2, total_debit: "100.00", total_credit: "100.00" },
+              { period: "2026-13", status: "closed", posting_allowed: false, journal_count: 1, total_debit: "50.00", total_credit: "50.00" },
+              { period: "2027-01", status: "open", posting_allowed: true, journal_count: 0, total_debit: "0.00", total_credit: "0.00" },
+            ],
+          },
+        ],
+        fx_revaluation_preview: {
+          non_mutating: true,
+          as_of: "2026-12-31",
+          reporting_currency: "USD",
+          cta_account: "3200",
+          unrealized_fx_account: "6110",
+          entities: [
+            {
+              company: "DE01",
+              legal_name: "VoltTrack GmbH",
+              functional_currency: "EUR",
+              book_balance_local: "10000.00",
+              average_fx_rate: "1.100000",
+              closing_fx_rate: "1.120000",
+              book_usd: "11000.00",
+              revalued_usd: "11200.00",
+              unrealized_delta_usd: "200.00",
+              cta_adjustment_3200: "200.00",
+              open_foreign_unrealized_6110: "120.00",
+              open_foreign_fx_missing: false,
+            },
+            {
+              company: "JP01",
+              legal_name: "VoltTrack KK",
+              functional_currency: "JPY",
+              book_balance_local: "150000",
+              average_fx_rate: "0.006500",
+              closing_fx_rate: "0.006600",
+              book_usd: "975.00",
+              revalued_usd: "990.00",
+              unrealized_delta_usd: "15.00",
+              cta_adjustment_3200: "15.00",
+              open_foreign_unrealized_6110: null,
+              open_foreign_fx_missing: true,
+            },
+          ],
+          open_foreign_items: [
+            {
+              company: "DE01",
+              subledger: "ar",
+              invoice_id: "INV-DE-FX-1",
+              control_account: "1200",
+              open_foreign_amount: "1000.00",
+              foreign_currency: "USD",
+              book_functional_amount: "900.00",
+              functional_currency: "EUR",
+              closing_fx_rate: "0.920000",
+              revalued_functional_amount: "920.00",
+              unrealized_delta: "20.00",
+            },
+          ],
+          total_cta_delta_usd: "215.00",
+          total_unrealized_fx_6110: null,
+          total_unrealized_fx_6110_by_currency: { EUR: "120.00", JPY: null },
+          missing_fx_rates: ["JPY->USD"],
+        },
+      }),
+    }),
+    () => false,
+  );
+  await periodsStage.getBtn("[data-fin-top-tab]", { finTopTab: "periods" }).trigger("click");
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.match(periodsStage.innerHTML, /ob52-pill ob52-closed">Locked \(P13\)</, "Period locked by P13 must render ob52-closed 'Locked (P13)', never green Open");
+  assert.ok(periodsStage.innerHTML.includes("JPY: FX Missing"), "Null entry in total_unrealized_fx_6110_by_currency must render 'JPY: FX Missing'");
+  assert.ok(periodsStage.innerHTML.includes("Missing FX: JPY-&gt;USD") || periodsStage.innerHTML.includes("Missing FX: JPY->USD"), "KPI meta must always surface Missing FX rates when fx6110Missing");
+  assert.match(periodsStage.innerHTML, /JP01[\s\S]*?badge-warn[^>]*>Incomplete \(FX Missing\)</, "Null entity open_foreign_unrealized_6110 must render warning badge 'Incomplete (FX Missing)'");
+
+  // 3. field.js: Engineering-hold quote must NEVER render "Drop-In Fit" badge
+  const baseAsset = {
+    serial_no: "VT-MCR-2014-0042",
+    part_id: "VT-MCR-600",
+    description: "Motorized Cable Reel",
+    status: "in_service",
+    ship_date: "2014-03-15",
+    mesh_url: "/cad/vt-mcr-600.mesh",
+    as_built_bom: [
+      { part_id: "VT-BRKT-OLD", description: "Legacy Bracket", revision: "A", is_wear_part: true, solid_names: ["mounting_bracket"] },
+    ],
+    service_history: [],
+    certificates: [],
+  };
+
+  const holdStage = makeStageStub();
+  await renderField(
+    holdStage,
+    makeCtxStub({
+      ...serverShapedApi,
+      fieldAssets: async () => ({ assets: [baseAsset] }),
+      fieldPickSpare: async () => ({
+        picked_input: "mounting_bracket",
+        as_built_part: "VT-BRKT-OLD",
+        resolved_part: "VT-BRKT-REV3",
+        supersession_chain: [{ eco_id: "ECO-2024-99", effective_date: "2024-05-01", new_part: "VT-BRKT-REV3", interchangeability: "non_interchangeable" }],
+        required_adapter_kits: [],
+        requires_engineering_review: true,
+        compatibility_summary: "Non-interchangeable mounting geometry; engineering review required.",
+        quote: { currency: "USD", lines: [], total: "0.00" },
+      }),
+    }),
+    () => false,
+  );
+  assert.ok(holdStage.allRenderedHtml.includes("Engineering Review Required"), "Engineering-hold quote must display Engineering Review Required badge");
+  assert.ok(!holdStage.allRenderedHtml.includes("Drop-In Fit"), "Engineering-hold quote must NEVER display 'Drop-In Fit'");
+
+  const dropInStage = makeStageStub();
+  await renderField(
+    dropInStage,
+    makeCtxStub({
+      ...serverShapedApi,
+      fieldAssets: async () => ({ assets: [baseAsset] }),
+      fieldPickSpare: async () => ({
+        picked_input: "mounting_bracket",
+        as_built_part: "VT-BRKT-OLD",
+        resolved_part: "VT-BRKT-REV2",
+        supersession_chain: [],
+        required_adapter_kits: [],
+        requires_engineering_review: false,
+        compatibility_summary: "Direct drop-in replacement.",
+        quote: { currency: "USD", lines: [], total: "125.00" },
+      }),
+    }),
+    () => false,
+  );
+  assert.ok(dropInStage.allRenderedHtml.includes("Drop-In Fit"), "Compatible non-hold quote with zero adapter kits should display 'Drop-In Fit'");
+});
+
+await test("Wave 1 polish: viewer Frame button, SAP T-code toast check, palette hygiene, balanced CSS, and scrubbed hardware ledger paths", async () => {
+  const viewerSrc = fs.readFileSync(path.resolve(ERP_ROOT, "../viewer/bomcad-viewer.js"), "utf8");
+  assert.match(viewerSrc, /<button data-act="fit" title="Frame everything \(F\)">Frame<\/button>/, "Viewer framing button must be labeled Frame while keeping data-act=fit and (F)");
+
+  const appSrc = fs.readFileSync(path.join(ERP_ROOT, "app.js"), "utf8");
+  assert.ok(appSrc.includes("if (item?.isSapTcode)"), "app.js must check item?.isSapTcode for SAP T-code toasts");
+  assert.ok(!appSrc.includes('item?.category === "SAP T-Codes"'), "app.js must not keep dead SAP T-Codes category check");
+
+  const palSrc = fs.readFileSync(path.join(ERP_ROOT, "lib/palette.js"), "utf8");
+  assert.doesNotMatch(palSrc, /homesodamachine|\bhsm\b/i, "palette.js must not contain private HSM keywords");
+  assert.ok(palSrc.includes("allowed.length"), "palette.js must display allowed.length when filtering commands");
+
+  for (const cssFile of ["engineering.css", "mobile.css", "books.css"]) {
+    const css = fs.readFileSync(path.join(ERP_ROOT, cssFile), "utf8");
+    const opens = (css.match(/\{/g) || []).length;
+    const closes = (css.match(/\}/g) || []).length;
+    assert.equal(opens, closes, `Unbalanced CSS braces in ${cssFile}: ${opens} '{' vs ${closes} '}'`);
+  }
+
+  // Ledger & Overview never render private brand labels or raw host filesystem paths
+  const { renderLedger } = await import(pathToFileURL(path.join(ERP_ROOT, "views/ledger.js")).href);
+  const ledgerStage = makeStageStub();
+  await renderLedger(
+    ledgerStage,
+    makeCtxStub({
+      ...serverShapedApi,
+      homesodamachine: async () => ({
+        available: true,
+        hsm_root: "/var/private/hardware-ledger",
+        parts_total: 12,
+        purchase_spend_computed: "100.00",
+        purchase_spend_summary_declared: "100.00",
+        purchase_spend_delta: "0.00",
+        bom_is_acyclic: true,
+        discrepancies: [],
+      }),
+    }),
+    () => false,
+  );
+  assert.ok(ledgerStage.allRenderedHtml.includes("Hardware ledger reconciliation"), "ledger.js must use neutral Hardware ledger heading");
+  assert.doesNotMatch(ledgerStage.allRenderedHtml, /homesodamachine|\/var\/private\/hardware-ledger/i, "ledger.js must never render private brand or raw hsm_root paths");
+
+  const { renderOverview } = await import(pathToFileURL(path.join(ERP_ROOT, "views/overview.js")).href);
+  const drawerCaptures = [];
+  const ovStage = makeInteractiveStageStub();
+  const ovCleanup = await renderOverview(
+    ovStage,
+    {
+      ...makeCtxStub({
+        ...serverShapedApi,
+        overview: async () => ({
+          ...(await serverShapedApi.overview()),
+          homesodamachine: {
+            available: true,
+            path: "/var/private/hardware-ledger",
+            hsm_root: "/var/private/hardware-ledger",
+            is_clean: true,
+            parts_total: 12,
+            purchase_spend: { amount: "100.00", currency: "USD" },
+            events_ingested: 20,
+          },
+        }),
+      }),
+      openCodeDrawer: (opts) => drawerCaptures.push(opts),
+    },
+    () => false,
+  );
+  assert.doesNotMatch(ovStage.innerHTML, /homesodamachine|\/var\/private\/hardware-ledger/i, "overview.js must never render raw host paths");
+  await ovStage.querySelector("#ov-hsm-inspect").trigger("click");
+  assert.equal(drawerCaptures.length, 1, "overview.js Hardware ledger JSON inspect should open code drawer");
+  assert.equal(drawerCaptures[0].subtitle, "Read-only reconciliation report", "overview.js inspect drawer must never show raw host path as subtitle");
+  assert.doesNotMatch(drawerCaptures[0].content, /\/var\/private\/hardware-ledger|hsm_root/i, "overview.js inspect JSON must omit raw host paths");
+  if (typeof ovCleanup === "function") ovCleanup();
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed.`);

@@ -45,10 +45,12 @@ export function banner({ title, message, tone = "info", actionHtml = "" }) {
 
 export function errorBanner(err, { context = "API request failed" } = {}) {
   if (err?.isUnauthorized) {
+    const status = err.status || 403;
+    const roleSuffix = err.role ? ` — Role: ${err.role}` : "";
     return banner({
       tone: "danger",
-      title: `RBAC Authorization Denied (HTTP ${err.status || 403}) — Role: ${err.role || "unknown"}`,
-      message: `${err.message}. Switch the RBAC Role in the top header (e.g. Admin, Engineer, Planner, Accountant) to retry.`,
+      title: `Access denied (HTTP ${status})${roleSuffix}`,
+      message: err.message || "Your current role cannot perform this action.",
     });
   }
   return banner({
@@ -140,13 +142,15 @@ export function bindViewerTelemetry(viewerEl, factsEl, { onLoad, onPick, onSelec
 }
 
 const STATUS_DANGER_RE =
-  /(?:^|[^a-z0-9])(not_valid|not_balanced|not_reconciled|not_verified|not_approved|not_ok|out_of_service|non_interchangeable|non_compliant|past_due|blocked|breach|breached|clash|clashes|interference|interference_fit|error|errors|critical|fail|failed|failure|invalid|invalid_constraints|shortage|overdue|scrap|cancel|canceled|cancelled|rejected|unbalanced|imbalanced|unreconciled|unverified|unapproved|disapproved|incomplete|unmatched|mismatch|mismatched|missing|overload|overloaded|breakdown|red|cuts|ncr|decommissioned|uncommissioned|broken|revoked|expired)(?:$|[^a-z0-9])/;
+  /(?:^|[^a-z0-9])(not_valid|not_balanced|not_reconciled|not_verified|not_approved|not_ok|out_of_service|non_interchangeable|non_compliant|past_due|blocked|breach|breached|clash|clashes|interference|interference_fit|error|errors|critical|fail|failed|fails|failing|failure|false|invalid|invalid_constraints|invalidated|shortage|overdue|scrap|cancel|canceled|cancelled|rejected|denied|refused|unable|void|voided|aborted|halted|fault|faulty|damaged|defective|quarantined|disqualified|malformed|corrupt|corrupted|unbalanced|imbalanced|unreconciled|unverified|unapproved|disapproved|incomplete|unmatched|mismatch|mismatched|missing|overload|overloaded|breakdown|red|cuts|ncr|decommissioned|uncommissioned|broken|revoked|expired)(?:$|[^a-z0-9])/;
 
 const STATUS_WARN_RE =
   /(?:^|[^a-z0-9])(partially_received|partially_shipped|partially|pending_approval|in_transit|scheduled_pm|soft_closed|on_hold|at_risk|not_closed|unclosed|under_repair|adapter_kit|warn|warning|warnings|expedite|defer|deferred|provisional|pending|quarantine|rework|adapter|partial|draft|drafted|split|intercompany|amber|paused|tight|loose|high|waiting|urgent|locked|hold|delayed|late)(?:$|[^a-z0-9])/;
 
 const STATUS_NEGATION_RE =
-  /(?:^|_)(not|non|no|never|un|de|dis|mis|zero|0|cannot|does_not|did_not|failed_to|out_of|in_valid|interference)(?:_|$)/;
+  /(?:^|[^a-z0-9])(not|non|no|never|un|de|dis|mis|zero|cannot|can['\u2019]t|does_not|doesn['\u2019]t|did_not|didn['\u2019]t|isn['\u2019]t|aren['\u2019]t|wasn['\u2019]t|weren['\u2019]t|won['\u2019]t|failed_to|out_of|in_valid|interference)(?:$|[^a-z0-9])/;
+
+const STATUS_ZERO_COUNT_RE = /(?:^|[^a-z0-9.])0(?:\.0+)?(?=$|[^a-z0-9.])/;
 
 const STATUS_PASS_RE =
   /(?:^|[^a-z0-9])(in_service|local_stock|drop_in|use_as_is|verified|pass|passed|valid|balanced|reconciled|clean|complete|completed|closed|approved|executed|implemented|commissioned|operational|unlocked|green|fits|fit|shipped|packed|picked|received|keep|ok|healthy|matched|compliant)(?:$|[^a-z0-9])/;
@@ -167,7 +171,7 @@ export function statusTone(status) {
   if (STATUS_WARN_RE.test(s)) return "warn";
   if (s === "unrestricted") return "neutral";
   if (s === "unlocked") return "pass";
-  if (STATUS_NEGATION_RE.test(s)) return "danger";
+  if (STATUS_NEGATION_RE.test(s) || STATUS_ZERO_COUNT_RE.test(s)) return "danger";
   if (STATUS_PASS_RE.test(s)) return "pass";
   if (STATUS_INFO_RE.test(s)) return "info";
   return "neutral";

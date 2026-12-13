@@ -557,7 +557,7 @@ fn score_bin(
     };
 
     if request.preferred_zone == Some(bin.zone) {
-        zone_affinity += policy.preferred_zone_bonus;
+        zone_affinity = zone_affinity.saturating_add(policy.preferred_zone_bonus);
     }
 
     let abc_affinity = match bin.abc_class.distance(request.abc_class) {
@@ -597,7 +597,12 @@ fn score_bin(
     };
 
     let capacity = score_capacity(bin, occ, request, policy);
-    let total = dedicated_part + zone_affinity + abc_affinity + consolidation + hazmat + capacity;
+    let total = dedicated_part
+        .saturating_add(zone_affinity)
+        .saturating_add(abc_affinity)
+        .saturating_add(consolidation)
+        .saturating_add(hazmat)
+        .saturating_add(capacity);
 
     PutawayScoreBreakdown {
         dedicated_part,
@@ -610,34 +615,47 @@ fn score_bin(
     }
 }
 
+fn util_bps(post: Decimal, max_cap: Decimal) -> i64 {
+    if max_cap <= Decimal::ZERO {
+        return 10_000;
+    }
+    if post <= Decimal::ZERO {
+        return 0;
+    }
+    if post >= max_cap {
+        return 10_000;
+    }
+    let scale = Decimal::from(10_000);
+    let ratio = post
+        .checked_mul(scale)
+        .and_then(|num| num.checked_div(max_cap))
+        .or_else(|| post.checked_div(max_cap).and_then(|r| r.checked_mul(scale)));
+    match ratio {
+        Some(v) => v.trunc().to_i64().unwrap_or(10_000).clamp(0, 10_000),
+        None => 10_000,
+    }
+}
+
 fn score_capacity(
     bin: &BinLocation,
     occ: &BinOccupancy,
     request: &PutawayRequest,
     policy: &PutawayPolicy,
 ) -> i64 {
-    // Compute exact post-putaway utilization ratios in basis points (0..=10000).
-    let post_weight = occ.used_weight_kg + request.weight_kg;
-    let post_vol = occ.used_volume_m3 + request.volume_m3;
-    let scale = Decimal::from(10_000);
+    // Compute exact post-putaway utilization ratios in basis points (0..=10000) without panicking.
+    let post_weight = occ.used_weight_kg.saturating_add(request.weight_kg);
+    let post_vol = occ.used_volume_m3.saturating_add(request.volume_m3);
 
-    let weight_util_bps = ((post_weight * scale) / bin.max_weight_kg)
-        .trunc()
-        .to_i64()
-        .unwrap_or(0)
-        .clamp(0, 10_000);
-    let vol_util_bps = ((post_vol * scale) / bin.max_volume_m3)
-        .trunc()
-        .to_i64()
-        .unwrap_or(0)
-        .clamp(0, 10_000);
+    let weight_util_bps = util_bps(post_weight, bin.max_weight_kg);
+    let vol_util_bps = util_bps(post_vol, bin.max_volume_m3);
 
     let avg_util_bps = (weight_util_bps + vol_util_bps) / 2;
     let ratio_bps = match policy.capacity_strategy {
         CapacityStrategy::BestFit => avg_util_bps,
         CapacityStrategy::MostHeadroom => 10_000 - avg_util_bps,
     };
-    (ratio_bps * policy.capacity_weight) / 10_000
+    (i128::from(ratio_bps) * i128::from(policy.capacity_weight) / 10_000)
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
 fn summarize_rejections(rejected: &[RejectedBin]) -> String {

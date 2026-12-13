@@ -95,6 +95,19 @@ pub struct Config {
     pub changes_dir: Option<String>,
     pub rules_file: Option<String>,
     pub fits: Vec<Fit>,
+    /// `[costs]`; `None` when the section could not be read.
+    pub costs: Option<Costs>,
+    /// `[stock] file`: `Some(None)` for the default.
+    pub stock_file: Option<Option<String>>,
+}
+
+/// `[costs]`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Costs {
+    /// An ISO 4217 code, upper case.
+    pub currency: Option<String>,
+    /// What an hour of work costs, in `currency`.
+    pub labor_rate: Option<f64>,
 }
 
 impl Default for Config {
@@ -113,6 +126,8 @@ impl Default for Config {
             changes_dir: Some("changes".into()),
             rules_file: Some(crate::rules::FILE.into()),
             fits: Vec::new(),
+            costs: Some(Costs::default()),
+            stock_file: Some(None),
         }
     }
 }
@@ -129,6 +144,8 @@ impl Config {
             guides_include: None,
             changes_dir: None,
             rules_file: None,
+            costs: None,
+            stock_file: None,
             ..Config::default()
         }
     }
@@ -139,7 +156,7 @@ struct Reader<'a> {
     problems: Vec<Problem>,
 }
 
-const TOP: [&str; 13] = ["name", "id", "viewer", "scene", "scenes", "files", "parts", "prints", "guides", "changes", "rules", "fit", "$"];
+const TOP: [&str; 15] = ["name", "id", "viewer", "scene", "scenes", "files", "parts", "prints", "guides", "changes", "rules", "costs", "stock", "fit", "$"];
 
 impl Reader<'_> {
     fn problem(&mut self, table: &str, entry: usize, key: Option<&str>, message: String) {
@@ -391,6 +408,43 @@ pub fn read(text: &str) -> (Config, Vec<Problem>) {
         }
     }
 
+    config.costs = match reader.section(&top, "costs") {
+        Err(()) => None,
+        Ok(None) => Some(Costs::default()),
+        Ok(Some(t)) => (|| {
+            let known = reader.unknown(t, "costs", 0, &["currency", "labor_rate"]);
+            let currency = match reader.text(t, "costs", 0, "currency")? {
+                Some(code) if code.len() == 3 && code.bytes().all(|b| b.is_ascii_alphabetic()) => Some(code.to_ascii_uppercase()),
+                Some(code) => {
+                    reader.problem("costs", 0, Some("currency"), format!("currency {code:?} must be a three-letter ISO 4217 code, such as \"USD\" or \"EUR\""));
+                    return Err(());
+                }
+                None => None,
+            };
+            let labor_rate = match t.get("labor_rate") {
+                None => None,
+                Some(v) => match number(v) {
+                    Some(n) if n >= 0.0 => Some(n),
+                    _ => {
+                        reader.problem("costs", 0, Some("labor_rate"), "labor_rate must be a number, 0 or more: what an hour of work costs".into());
+                        return Err(());
+                    }
+                },
+            };
+            known.then_some(Costs { currency, labor_rate }).ok_or(())
+        })()
+        .ok(),
+    };
+
+    match reader.section(&top, "stock") {
+        Err(()) => config.stock_file = None,
+        Ok(None) => (),
+        Ok(Some(t)) => {
+            let known = reader.unknown(t, "stock", 0, &["file"]);
+            config.stock_file = reader.text(t, "stock", 0, "file").ok().filter(|_| known);
+        }
+    }
+
     match top.get("fit") {
         None => (),
         Some(Value::Array(entries)) => {
@@ -544,6 +598,13 @@ dir = "history"
 [rules]
 file = "checks.toml"
 
+[costs]
+currency = "eur"
+labor_rate = 42.5
+
+[stock]
+file = "ledger/stock.json"
+
 [[fit]]
 id = "spool-in-bore"
 name = "Spool in the bore"
@@ -580,15 +641,17 @@ kind = "press"
         assert_eq!(config.guides_include, Some(Some(vec!["docs/**/*.pdf".to_owned()])));
         assert_eq!(config.changes_dir.as_deref(), Some("history"));
         assert_eq!(config.rules_file.as_deref(), Some("checks.toml"));
+        assert_eq!(config.costs, Some(Costs { currency: Some("EUR".into()), labor_rate: Some(42.5) }));
+        assert_eq!(config.stock_file, Some(Some("ledger/stock.json".into())));
         let fit = &config.fits[0];
         assert_eq!(fit.id, "spool-in-bore");
         assert_eq!(fit.a, ["valve-spool"]);
         assert_eq!(fit.b, ["manifold-*", "plug"]);
         assert_eq!((fit.kind, fit.gap, fit.pull, fit.travel), (FitKind::Sliding, Some([0.15, 0.35]), Some([0.0, 0.0, 1.0]), Some(12.5)));
         assert_eq!(fit.meant(), [0.15, 0.35]);
-        assert_eq!(fit.line, Some(33));
+        assert_eq!(fit.line, Some(40));
         assert_eq!(config.fits[1].meant(), [-0.20, -0.01]);
-        assert_eq!(config.fits[1].line, Some(45));
+        assert_eq!(config.fits[1].line, Some(52));
     }
 
     #[test]
@@ -638,9 +701,22 @@ kind = "press"
         let (_, p) = one("[scenes]\nm = { path = \"m.stl\", up = \"x\" }\n");
         assert_eq!((p.line, p.key.as_deref()), (Some(2), Some("scenes.m.up")));
 
+        let (config, p) = one("[costs]\ncurrency = \"dollars\"\n");
+        assert_eq!((p.line, p.key.as_deref()), (Some(2), Some("costs.currency")));
+        assert_eq!(config.costs, None);
+
+        let (config, p) = one("[costs]\nlabor_rate = -5\n");
+        assert_eq!((p.line, p.key.as_deref()), (Some(2), Some("costs.labor_rate")));
+        assert_eq!(config.costs, None);
+
+        let (config, p) = one("[stock]\npath = \"s.json\"\n");
+        assert_eq!((p.line, p.key.as_deref()), (Some(2), Some("stock.path")));
+        assert_eq!(config.stock_file, None);
+
         let (config, p) = one("name = \"x\"\n[parts\nfile = 1\n");
         assert_eq!(p.line, Some(2));
         assert!(p.message.starts_with("not TOML"), "{}", p.message);
         assert_eq!((config.files, config.parts_file, config.rules_file), (None, None, None));
+        assert_eq!((config.costs, config.stock_file), (None, None));
     }
 }

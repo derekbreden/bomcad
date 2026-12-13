@@ -5,16 +5,16 @@
     "catalog": "parts.json",
     "counts": {
       "changes": 1,
-      "files": 16,
+      "files": 17,
       "fits": 2,
       "guides": 1,
       "kinds": {
         "assembly": 1,
-        "bought": 2,
+        "bought": 3,
         "made": 3,
         "tool": 1
       },
-      "parts": 7,
+      "parts": 8,
       "rules": 3,
       "with_model": 5,
       "with_print": 1

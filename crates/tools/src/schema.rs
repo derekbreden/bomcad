@@ -569,11 +569,11 @@ pub(crate) fn erp_tools() -> Vec<Tool> {
             "Run live strictly read-only reconciliation of a `homesodamachine` hardware ledger (`materials.json`, \
              `stock.json`, `purchases.export.json`, `labor.md`, `machine-time.md`, `fitted.json`) into an isolated \
              temporary event store, proving acyclic BOM integrity and exact-cent spend reconciliation. \
-             Example: {\"path\": \"/Users/derekbredensteiner/Developer/homesodamachine\"}.",
+             Example: {\"path\": \"/path/to/homesodamachine\"}.",
             object(
                 vec![(
                     "path",
-                    text("Optional absolute path to the homesodamachine repository (defaults to /Users/derekbredensteiner/Developer/homesodamachine)."),
+                    text("Optional absolute path to a hardware ledger repository (defaults to the BOMCAD_HSM_ROOT environment variable when set)."),
                 )],
                 &[],
             ),

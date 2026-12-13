@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query, State};
@@ -12,7 +12,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bomcad_erp_core::{
-    AccountCode, CompanyCode, Currency, ErpError, ErpOrigin, EventEnvelope, EventFilter,
+    AccountCode, Actor, CompanyCode, Currency, ErpError, ErpOrigin, EventEnvelope, EventFilter,
     FiscalPeriod, JournalEntry, PartId, Permission, PlantId, accounts,
 };
 use bomcad_eto::earned_value;
@@ -51,7 +51,7 @@ use crate::workspace::{detect_hsm_root, normalize_compliance_rel};
 /// Standard API envelope: `{ "ok": true, "data": ... }` or `{ "ok": false, "error": "..." }`.
 pub type ApiResult = Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)>;
 
-fn ok_json<T: Serialize>(data: T) -> ApiResult {
+pub(crate) fn ok_json<T: Serialize>(data: T) -> ApiResult {
     Ok((
         StatusCode::OK,
         Json(json!({
@@ -61,7 +61,7 @@ fn ok_json<T: Serialize>(data: T) -> ApiResult {
     ))
 }
 
-fn err_json(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
+pub(crate) fn err_json(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
     (
         status,
         Json(json!({
@@ -93,6 +93,24 @@ fn map_erp_err(err: ErpError) -> (StatusCode, Json<Value>) {
 
 fn map_rbac_err((status, msg): (StatusCode, String)) -> (StatusCode, Json<Value>) {
     err_json(status, msg)
+}
+
+fn ensure_company_wide_plant_scope(
+    state: &AppState,
+    actor: &Actor,
+    company: &CompanyCode,
+    action_label: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if !state.has_company_wide_plant_scope(actor, company) {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            format!(
+                "unauthorized: plant-restricted actor '{}' does not hold full company-wide plant scope for '{}' to {action_label}",
+                actor.id, company
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_opt_date(raw: Option<&str>, field: &str) -> Result<Option<NaiveDate>, (StatusCode, Json<Value>)> {
@@ -138,6 +156,8 @@ pub fn build_router(state: AppState) -> Router {
     router = attach_phase2_routes(router);
     router = attach_phase3_routes(router);
     router = crate::books_routes::attach_books_routes(router);
+    router = crate::engineering::attach(router);
+    router = crate::revisions::attach(router);
 
     let odata = bomcad_wire::odata_router(state.inner.odata_dataset.clone()).layer(
         middleware::from_fn_with_state(state.clone(), odata_rbac_middleware),
@@ -368,25 +388,33 @@ async fn api_stream(
     );
 
     let initial_stream = stream::once(async move { Ok::<Event, Infallible>(init) });
-    let live_stream = stream::unfold((rx, actor), |(mut rx, actor)| async move {
-        loop {
-            match rx.recv().await {
-                Ok(envelope) => {
-                    if !actor.can_access_scope(&envelope.company, envelope.plant.as_ref()) {
-                        continue;
+    let state_for_stream = state.clone();
+    let live_stream =
+        stream::unfold((rx, actor, state_for_stream), |(mut rx, actor, state)| async move {
+            loop {
+                match rx.recv().await {
+                    Ok(envelope) => {
+                        if !actor.can_access_scope(&envelope.company, envelope.plant.as_ref()) {
+                            continue;
+                        }
+                        if envelope.plant.is_none()
+                            && !actor.allowed_plants.is_empty()
+                            && !state.has_company_wide_plant_scope(&actor, &envelope.company)
+                        {
+                            continue;
+                        }
+                        let data = serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".into());
+                        let ev = Event::default()
+                            .event("erp_event")
+                            .id(envelope.id.to_string())
+                            .data(data);
+                        return Some((Ok::<Event, Infallible>(ev), (rx, actor, state)));
                     }
-                    let data = serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".into());
-                    let ev = Event::default()
-                        .event("erp_event")
-                        .id(envelope.id.to_string())
-                        .data(data);
-                    return Some((Ok::<Event, Infallible>(ev), (rx, actor)));
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return None,
                 }
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return None,
             }
-        }
-    });
+        });
 
     let combined = futures_util::StreamExt::chain(initial_stream, live_stream);
     Ok(Sse::new(combined).keep_alive(
@@ -484,7 +512,18 @@ async fn api_events(
     };
     let mut events = store.query(&filter).map_err(map_erp_err)?;
     if is_scoped {
-        events.retain(|ev| actor.can_access_scope(&ev.company, ev.plant.as_ref()));
+        let mut company_wide_cache: BTreeMap<CompanyCode, bool> = BTreeMap::new();
+        events.retain(|ev| {
+            if !actor.can_access_scope(&ev.company, ev.plant.as_ref()) {
+                return false;
+            }
+            if ev.plant.is_none() && !actor.allowed_plants.is_empty() {
+                return *company_wide_cache
+                    .entry(ev.company.clone())
+                    .or_insert_with(|| state.has_company_wide_plant_scope(&actor, &ev.company));
+            }
+            true
+        });
         if let Some(lim) = effective_limit {
             events.truncate(lim);
         }
@@ -695,6 +734,7 @@ async fn api_post_event(
     // Serialize ALL write branches (journal, period, generic events) against concurrent writes
     // and Tier 1 -> Server SQLite graduation, re-reading the active store after acquiring the lock.
     let _write_guard = state.inner.write_lock.lock().await;
+    let _perm_guard = state.private_perm_guard();
     let store = state.store();
 
     // Route journal events through canonical `FinanceEngine::post_manual_journal` to strictly
@@ -1105,9 +1145,13 @@ async fn api_ledger_stock(
                 if matches!(pos.valuation_method, ValuationMethod::Fifo) {
                     scoped_fifo_value += val;
                 }
-                *subledger_by_account
-                    .entry(pos.inventory_account())
-                    .or_insert(Decimal::ZERO) += val;
+                for layer in &pos.layers {
+                    let cls = layer.inventory_class.unwrap_or(pos.inventory_class);
+                    let acct = pos.key.bucket.inventory_account(cls);
+                    *subledger_by_account
+                        .entry(acct)
+                        .or_insert(Decimal::ZERO) += layer.remaining_value;
+                }
             }
             let scoped_wip_value = state
                 .inner
@@ -1202,6 +1246,7 @@ async fn api_finance_trial_balance(
         .map(CompanyCode::new)
         .unwrap_or_else(|| state.inner.snapshot.default_company(&*store));
     authorize(&actor, Permission::ReadAll, &company, None).map_err(map_rbac_err)?;
+    ensure_company_wide_plant_scope(&state, &actor, &company, "read trial balance")?;
 
     let (_, default_to) = state.inner.snapshot.fiscal_year_range();
     let as_of = parse_opt_date(q.as_of.as_deref(), "as_of")?.unwrap_or(default_to);
@@ -1235,6 +1280,7 @@ async fn api_finance_statements(
         .map(CompanyCode::new)
         .unwrap_or_else(|| state.inner.snapshot.default_company(&*store));
     authorize(&actor, Permission::ReadAll, &company, None).map_err(map_rbac_err)?;
+    ensure_company_wide_plant_scope(&state, &actor, &company, "read financial statements")?;
 
     let (default_from, default_to) = state.inner.snapshot.fiscal_year_range();
     let from = parse_opt_date(q.from.as_deref(), "from")?.unwrap_or(default_from);
@@ -1284,6 +1330,7 @@ async fn api_finance_consolidation(
     }
     for co in &companies {
         authorize(&actor, Permission::ReadAll, co, None).map_err(map_rbac_err)?;
+        ensure_company_wide_plant_scope(&state, &actor, co, "read group consolidation")?;
     }
 
     let reporting_currency = match q
@@ -1631,6 +1678,7 @@ async fn api_configurator_configure(
         }
         CpqCacheDirStatus::Missing => None,
     };
+    let _perm_guard = state.private_perm_guard();
     let res = run_cpq_configure(
         &req.family_id,
         &req.selections,
@@ -1993,6 +2041,9 @@ async fn api_field_pick_spare(
         return ok_json(res);
     }
 
+    let _write_guard = state.inner.write_lock.lock().await;
+    let _perm_guard = state.private_perm_guard();
+    let store = state.store();
     let mut assets = state
         .inner
         .field_assets
@@ -2054,13 +2105,15 @@ async fn api_sap_audit(State(state): State<AppState>, headers: HeaderMap) -> Api
             c.erp_origin == ErpOrigin::SapBusinessOne && actor.can_access_scope(&c.code, None)
         });
 
+    let canon_ws = fs::canonicalize(&state.inner.workspace)
+        .unwrap_or_else(|_| state.inner.workspace.clone());
     let s4_files = if can_read_s4 {
-        list_csv_files(&state.inner.workspace.join("sap").join("s4"))
+        list_csv_files(&canon_ws, &canon_ws.join("sap").join("s4"))
     } else {
         Vec::new()
     };
     let b1_files = if can_read_b1 {
-        list_csv_files(&state.inner.workspace.join("sap").join("b1"))
+        list_csv_files(&canon_ws, &canon_ws.join("sap").join("b1"))
     } else {
         Vec::new()
     };
@@ -2082,23 +2135,49 @@ async fn api_sap_audit(State(state): State<AppState>, headers: HeaderMap) -> Api
     }))
 }
 
-fn list_csv_files(dir: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(dir) else {
+fn list_csv_files(canon_ws: &Path, dir: &Path) -> Vec<String> {
+    let Some(real_dir) = verify_confined_real_dir(dir, canon_ws) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&real_dir) else {
         return Vec::new();
     };
     let mut out: Vec<String> = entries
         .flatten()
         .filter_map(|e| {
             let p = e.path();
-            if p.is_file() {
-                p.file_name().and_then(|n| n.to_str()).map(ToOwned::to_owned)
-            } else {
-                None
+            let meta = fs::symlink_metadata(&p).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
             }
+            let canon = fs::canonicalize(&p).ok()?;
+            if !canon.starts_with(canon_ws) || !canon.starts_with(&real_dir) {
+                return None;
+            }
+            p.file_name().and_then(|n| n.to_str()).map(ToOwned::to_owned)
         })
         .collect();
     out.sort();
     out
+}
+
+/// Resolves a compliance artifact path strictly inside a verified non-symlinked
+/// `<workspace>/compliance/` or `<workspace>/docs/` directory. Records originating from
+/// `compliance/docs/...` keep their `compliance/` prefix and ALWAYS resolve under
+/// `<workspace>/compliance/`, never `<workspace>/docs/`.
+fn resolve_compliance_artifact_path(workspace: &Path, filename: &str) -> Option<PathBuf> {
+    let canon_ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let norm = filename.trim().replace('\\', "/");
+    if let Some(rel_comp) = norm.strip_prefix("compliance/") {
+        let real_comp = verify_confined_real_dir(&canon_ws.join("compliance"), &canon_ws)?;
+        safe_join_under(&real_comp, rel_comp)
+    } else if let Some(rel_doc) = norm.strip_prefix("docs/") {
+        let real_docs = verify_confined_real_dir(&canon_ws.join("docs"), &canon_ws)?;
+        safe_join_under(&real_docs, rel_doc)
+    } else {
+        let real_comp = verify_confined_real_dir(&canon_ws.join("compliance"), &canon_ws)?;
+        safe_join_under(&real_comp, &norm)
+    }
 }
 
 // ============================================================================
@@ -2230,13 +2309,8 @@ async fn api_compliance_artifact_xml(
         return (st, Json(json!({ "ok": false, "error": msg }))).into_response();
     }
 
-    let comp_dir = state.inner.workspace.join("compliance");
     let filename = rec.filename;
-    let file_path_opt = if let Some(rel_doc) = filename.strip_prefix("docs/") {
-        safe_join_under(&state.inner.workspace.join("docs"), rel_doc)
-    } else {
-        safe_join_under(&comp_dir, normalize_compliance_rel(&filename))
-    };
+    let file_path_opt = resolve_compliance_artifact_path(&state.inner.workspace, &filename);
     let Some(file_path) = file_path_opt else {
         return (
             StatusCode::BAD_REQUEST,
@@ -2335,17 +2409,23 @@ async fn api_compliance_validate(
     if let Some(raw_content) = req.content.as_deref() {
         let jur = req.jurisdiction.as_deref().unwrap_or("");
         let fmt = req.format.as_deref().unwrap_or("");
-        let fname = req
+        let explicit_filename = req
             .filename
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| default_inline_compliance_filename(jur, fmt));
+            .filter(|s| !s.is_empty());
+        let (fname, invoice_id_hint) = match explicit_filename {
+            Some(f) => (f, None),
+            None => (
+                default_inline_compliance_filename(jur, fmt),
+                req.invoice_id.as_deref(),
+            ),
+        };
         let report = validate_compliance_bytes_with_hint(
             jur,
             fmt,
             fname,
-            req.invoice_id.as_deref(),
+            invoice_id_hint,
             raw_content.as_bytes(),
         )
         .map_err(map_erp_err)?;
@@ -2358,7 +2438,6 @@ async fn api_compliance_validate(
     }
 
     let filter_id = req.id;
-    let comp_dir = state.inner.workspace.join("compliance");
 
     let mut recs = state
         .inner
@@ -2401,11 +2480,7 @@ async fn api_compliance_validate(
             continue;
         }
 
-        let path_opt = if let Some(rel_doc) = rec.filename.strip_prefix("docs/") {
-            safe_join_under(&state.inner.workspace.join("docs"), rel_doc)
-        } else {
-            safe_join_under(&comp_dir, normalize_compliance_rel(&rec.filename))
-        };
+        let path_opt = resolve_compliance_artifact_path(&state.inner.workspace, &rec.filename);
         let Some(path) = path_opt else {
             rec.valid = false;
             rec.errors = vec![format!("invalid artifact path '{}'", rec.filename)];
@@ -2428,7 +2503,7 @@ async fn api_compliance_validate(
             &rec.jurisdiction,
             &rec.format,
             &rec.filename,
-            Some(&rec.invoice_id),
+            None,
             &bytes,
         ) {
             Ok(report) => {
@@ -2481,6 +2556,7 @@ async fn api_migrate_graduate(
     // Serialize graduation against all active mutators so no concurrent write lands on the
     // superseded Tier 1 store while active_store is being swapped.
     let _write_guard = state.inner.write_lock.lock().await;
+    let _perm_guard = state.private_perm_guard();
     let store = state.store();
     let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);

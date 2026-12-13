@@ -90,5 +90,8 @@ fn selecting_a_component_uses_its_plate_and_preserves_the_assembly_link() {
     let unsliced = resolve(json!({"view":"print","name":"other"})).unwrap();
     assert!(unsliced["stage"]["print"].is_null());
     assert_eq!(unsliced["modelFile"], json!(root.join("housing.stl")));
-    fs::remove_dir_all(cache).unwrap();
+    // Work the service started in the background (model history, checks) may still be writing
+    // to the cache as it winds down, so the folder is removed as far as it can be.
+    drop(service);
+    let _ = fs::remove_dir_all(cache);
 }

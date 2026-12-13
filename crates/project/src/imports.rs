@@ -92,7 +92,7 @@ pub(super) fn expand(root: &Path, base: &str, file: &str, parts: &mut [Part]) ->
                 part.bom.push(BomItem {
                     part: target.into(),
                     quantity,
-                    unit: "ea".into(),
+                    unit: String::new(),
                     solids,
                     note: row["role"].as_str().map(str::to_owned),
                     more: extra,

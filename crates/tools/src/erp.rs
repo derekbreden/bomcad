@@ -14,8 +14,8 @@ use bomcad_erp_core::{Actor, InMemoryEventStore, Role};
 use bomcad_field::preview_spare_from_3d_pick;
 use bomcad_mcp::ToolResult;
 use bomcad_server::{
-    AppState, AtpRequest, DEFAULT_HSM_PATH, RunInvoiceMatchInput, RunShortageCopilotInput,
-    ServerConfig, WhatIfRequest, compute_overview, inspect_approval_queue, run_cpq_configure,
+    AppState, AtpRequest, RunInvoiceMatchInput, RunShortageCopilotInput, ServerConfig,
+    WhatIfRequest, compute_overview, inspect_approval_queue, run_cpq_configure,
     run_hsm_reconciliation, run_invoice_match_copilot_live, run_multi_plant_atp,
     run_sap_repair_copilot_live, run_shortage_copilot_live, run_what_if,
 };
@@ -330,8 +330,22 @@ pub(crate) fn reconcile_hsm(tools: &Tools, arguments: &Map<String, Value>) -> Ou
     let raw = arguments
         .get("path")
         .and_then(Value::as_str)
-        .unwrap_or(DEFAULT_HSM_PATH);
-    let path = PathBuf::from(raw);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("BOMCAD_HSM_ROOT")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            ToolResult::error(
+                "missing required `path` for homesodamachine ledger reconciliation",
+                "Pass an absolute `path` argument to the ledger checkout or set the `BOMCAD_HSM_ROOT` environment variable.",
+            )
+        })?;
+    let path = PathBuf::from(&raw);
     if !path.is_absolute() {
         return Err(ToolResult::error(
             format!("path must be an absolute path, not {raw:?}"),

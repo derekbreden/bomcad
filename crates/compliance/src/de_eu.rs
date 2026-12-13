@@ -29,8 +29,10 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::xml_util::{
-    escape_xml, format_tax_fixed, format_unit_price_fixed, round_tax, schemas_dir, validate_dtd,
-    validate_schematron, validate_xsd,
+    checked_add_assign_opt, checked_add_dec, checked_div_dec, checked_mul_dec,
+    checked_sub_assign_opt, checked_sub_dec, checked_sum_dec, escape_xml, format_tax_fixed,
+    format_unit_price_fixed, round_tax, schemas_dir, validate_dtd, validate_schematron,
+    validate_xsd,
 };
 
 pub const XRECHNUNG_3_0_CUSTOMIZATION_ID: &str =
@@ -1498,15 +1500,17 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
     }
 
     // BR-CO-10: Sum of Invoice line net amount (BT-106) == sum(BT-131).
-    let sum_lines: Decimal = round_tax(
-        parsed_lines
-            .iter()
-            .filter_map(|l| l.line_extension_amount)
-            .sum::<Decimal>(),
-        2,
-    );
+    let sum_lines_opt = checked_sum_dec(
+        parsed_lines.iter().filter_map(|l| l.line_extension_amount),
+        "DE-Math",
+        "BR-CO-10 sum(line net amounts)",
+        errors,
+    )
+    .map(|v| round_tax(v, 2));
     if let Some(bt106) = lmt_line_ext {
-        if round_tax(bt106, 2) != sum_lines {
+        if let Some(sum_lines) = sum_lines_opt
+            && round_tax(bt106, 2) != sum_lines
+        {
             errors.push(format!(
                 "[BR-CO-10] LegalMonetaryTotal/LineExtensionAmount ({bt106}) != sum of line net amounts ({sum_lines})"
             ));
@@ -1518,30 +1522,36 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
     // BR-CO-11 / BR-CO-12: Document-level allowances & charges reconciliation.
     let allowance_total = lmt_allowance_total.unwrap_or(Decimal::ZERO);
     let charge_total = lmt_charge_total.unwrap_or(Decimal::ZERO);
-    let sum_doc_allowances: Decimal = round_tax(
+    let sum_doc_allowances_opt = checked_sum_dec(
         doc_allowance_charges
             .iter()
             .filter(|ac| ac.charge_indicator == Some(false))
-            .filter_map(|ac| ac.amount)
-            .sum::<Decimal>(),
-        2,
-    );
-    let sum_doc_charges: Decimal = round_tax(
+            .filter_map(|ac| ac.amount),
+        "DE-Math",
+        "BR-CO-11 sum(document allowances)",
+        errors,
+    )
+    .map(|v| round_tax(v, 2));
+    let sum_doc_charges_opt = checked_sum_dec(
         doc_allowance_charges
             .iter()
             .filter(|ac| ac.charge_indicator == Some(true))
-            .filter_map(|ac| ac.amount)
-            .sum::<Decimal>(),
-        2,
-    );
-    if (lmt_allowance_total.is_some() || !sum_doc_allowances.is_zero())
+            .filter_map(|ac| ac.amount),
+        "DE-Math",
+        "BR-CO-12 sum(document charges)",
+        errors,
+    )
+    .map(|v| round_tax(v, 2));
+    if let Some(sum_doc_allowances) = sum_doc_allowances_opt
+        && (lmt_allowance_total.is_some() || !sum_doc_allowances.is_zero())
         && round_tax(allowance_total, 2) != sum_doc_allowances
     {
         errors.push(format!(
             "[BR-CO-11] LegalMonetaryTotal/AllowanceTotalAmount ({allowance_total}) != sum of document allowances ({sum_doc_allowances})"
         ));
     }
-    if (lmt_charge_total.is_some() || !sum_doc_charges.is_zero())
+    if let Some(sum_doc_charges) = sum_doc_charges_opt
+        && (lmt_charge_total.is_some() || !sum_doc_charges.is_zero())
         && round_tax(charge_total, 2) != sum_doc_charges
     {
         errors.push(format!(
@@ -1552,22 +1562,42 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
     // BR-CO-13: TaxExclusiveAmount (BT-109) == LineExtensionAmount (BT-106)
     //           - AllowanceTotalAmount (BT-107) + ChargeTotalAmount (BT-108)
     //           == sum(TaxSubtotal/TaxableAmount).
-    let sum_sub_taxable: Decimal = round_tax(
-        subtotals
-            .iter()
-            .filter_map(|s| s.taxable_amount)
-            .sum::<Decimal>(),
-        2,
-    );
+    let sum_sub_taxable_opt = checked_sum_dec(
+        subtotals.iter().filter_map(|s| s.taxable_amount),
+        "DE-Math",
+        "BR-CO-13 sum(TaxSubtotal/TaxableAmount)",
+        errors,
+    )
+    .map(|v| round_tax(v, 2));
     if let Some(bt109) = lmt_tax_excl {
-        let bt106 = lmt_line_ext.unwrap_or(sum_lines);
-        let expected_tax_excl = round_tax(bt106 - allowance_total + charge_total, 2);
-        if round_tax(bt109, 2) != expected_tax_excl {
-            errors.push(format!(
-                "[BR-CO-13] LegalMonetaryTotal/TaxExclusiveAmount ({bt109}) != LineExtensionAmount ({bt106}) - AllowanceTotalAmount ({allowance_total}) + ChargeTotalAmount ({charge_total}) = {expected_tax_excl}"
-            ));
+        if let Some(bt106) = lmt_line_ext.or(sum_lines_opt)
+            && let Some(raw_tax_excl) = checked_sub_dec(
+                bt106,
+                allowance_total,
+                "DE-Math",
+                "BR-CO-13 LineExtensionAmount - AllowanceTotalAmount",
+                errors,
+            )
+            .and_then(|v| {
+                checked_add_dec(
+                    v,
+                    charge_total,
+                    "DE-Math",
+                    "BR-CO-13 + ChargeTotalAmount",
+                    errors,
+                )
+            })
+        {
+            let expected_tax_excl = round_tax(raw_tax_excl, 2);
+            if round_tax(bt109, 2) != expected_tax_excl {
+                errors.push(format!(
+                    "[BR-CO-13] LegalMonetaryTotal/TaxExclusiveAmount ({bt109}) != LineExtensionAmount ({bt106}) - AllowanceTotalAmount ({allowance_total}) + ChargeTotalAmount ({charge_total}) = {expected_tax_excl}"
+                ));
+            }
         }
-        if round_tax(bt109, 2) != sum_sub_taxable {
+        if let Some(sum_sub_taxable) = sum_sub_taxable_opt
+            && round_tax(bt109, 2) != sum_sub_taxable
+        {
             errors.push(format!(
                 "[BR-CO-13] LegalMonetaryTotal/TaxExclusiveAmount ({bt109}) != sum of TaxSubtotal/TaxableAmount ({sum_sub_taxable})"
             ));
@@ -1579,28 +1609,52 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
     // BR-S-08 / BR-Z-08 / BR-E-08 / BR-AE-08 / BR-K-08 / BR-G-08 / BR-O-08:
     // Reconcile line net amounts + document charges - document allowances grouped by
     // (ClassifiedTaxCategory/ID, Percent) against TaxSubtotal/TaxableAmount.
-    let mut expected_taxable_by_group: BTreeMap<(String, Option<Decimal>), Decimal> = BTreeMap::new();
+    let mut expected_taxable_by_group: BTreeMap<(String, Option<Decimal>), Option<Decimal>> =
+        BTreeMap::new();
     for line in &parsed_lines {
         let key = en16931_tax_group_key(&line.tax_category_id, line.tax_percent);
-        *expected_taxable_by_group.entry(key).or_insert(Decimal::ZERO) +=
-            line.line_extension_amount.unwrap_or(Decimal::ZERO);
+        let slot = expected_taxable_by_group
+            .entry(key)
+            .or_insert(Some(Decimal::ZERO));
+        checked_add_assign_opt(
+            slot,
+            line.line_extension_amount.unwrap_or(Decimal::ZERO),
+            "DE-Math",
+            "expected taxable group sum",
+            errors,
+        );
     }
     for ac in &doc_allowance_charges {
         let amt = ac.amount.unwrap_or(Decimal::ZERO);
         let key = en16931_tax_group_key(&ac.tax_category_id, ac.tax_percent);
-        let entry = expected_taxable_by_group.entry(key).or_insert(Decimal::ZERO);
+        let slot = expected_taxable_by_group
+            .entry(key)
+            .or_insert(Some(Decimal::ZERO));
         match ac.charge_indicator {
-            Some(true) => *entry += amt,
-            Some(false) => *entry -= amt,
+            Some(true) => {
+                checked_add_assign_opt(slot, amt, "DE-Math", "AllowanceCharge group sum", errors);
+            }
+            Some(false) => {
+                checked_sub_assign_opt(slot, amt, "DE-Math", "AllowanceCharge group sub", errors);
+            }
             None => {}
         }
     }
 
-    let mut subtotal_taxable_by_group: BTreeMap<(String, Option<Decimal>), Decimal> = BTreeMap::new();
+    let mut subtotal_taxable_by_group: BTreeMap<(String, Option<Decimal>), Option<Decimal>> =
+        BTreeMap::new();
     for st in &subtotals {
         let key = en16931_tax_group_key(&st.category_id, st.percent);
-        *subtotal_taxable_by_group.entry(key).or_insert(Decimal::ZERO) +=
-            st.taxable_amount.unwrap_or(Decimal::ZERO);
+        let slot = subtotal_taxable_by_group
+            .entry(key)
+            .or_insert(Some(Decimal::ZERO));
+        checked_add_assign_opt(
+            slot,
+            st.taxable_amount.unwrap_or(Decimal::ZERO),
+            "DE-Math",
+            "TaxSubtotal taxable group sum",
+            errors,
+        );
     }
 
     let all_tax_keys: BTreeSet<(String, Option<Decimal>)> = expected_taxable_by_group
@@ -1614,7 +1668,7 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
             expected_taxable_by_group.get(&key),
             subtotal_taxable_by_group.get(&key),
         ) {
-            (Some(&exp), Some(&act)) => {
+            (Some(&Some(exp)), Some(&Some(act))) => {
                 let exp_r = round_tax(exp, 2);
                 let act_r = round_tax(act, 2);
                 if act_r != exp_r {
@@ -1624,7 +1678,7 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
                     ));
                 }
             }
-            (Some(&exp), None) => {
+            (Some(&Some(exp)), None) => {
                 errors.push(format!(
                     "[{rule}] missing TaxSubtotal for category '{}' rate {:?} (expected TaxableAmount {})",
                     key.0,
@@ -1632,7 +1686,7 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
                     round_tax(exp, 2)
                 ));
             }
-            (None, Some(&act)) => {
+            (None, Some(&Some(act))) => {
                 errors.push(format!(
                     "[{rule}] unexpected TaxSubtotal for category '{}' rate {:?} with TaxableAmount {} (no matching invoice lines or document allowances/charges)",
                     key.0,
@@ -1640,7 +1694,7 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
                     round_tax(act, 2)
                 ));
             }
-            (None, None) => {}
+            _ => {}
         }
     }
 
@@ -1673,32 +1727,44 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
     let tax_total_amount = doc_ccy_tax_totals.first().copied();
 
     // BR-CO-14 / BR-CO-15 / BR-CO-16: Monetary totals arithmetic.
-    let sum_sub_tax: Decimal = round_tax(
-        subtotals
-            .iter()
-            .filter_map(|s| s.tax_amount)
-            .sum::<Decimal>(),
-        2,
-    );
+    let sum_sub_tax_opt = checked_sum_dec(
+        subtotals.iter().filter_map(|s| s.tax_amount),
+        "DE-Math",
+        "BR-CO-14 sum(TaxSubtotal/TaxAmount)",
+        errors,
+    )
+    .map(|v| round_tax(v, 2));
     if let Some(bt110) = tax_total_amount {
-        if round_tax(bt110, 2) != sum_sub_tax {
+        if let Some(sum_sub_tax) = sum_sub_tax_opt
+            && round_tax(bt110, 2) != sum_sub_tax
+        {
             errors.push(format!(
                 "[BR-CO-14] TaxTotal/TaxAmount ({bt110}) != sum of TaxSubtotal/TaxAmount ({sum_sub_tax})"
             ));
         }
-    } else if !sum_sub_tax.is_zero() || !subtotals.is_empty() {
+    } else if sum_sub_tax_opt.is_some_and(|s| !s.is_zero()) || !subtotals.is_empty() {
         errors.push(format!(
             "[BR-CO-14] missing TaxTotal/TaxAmount in DocumentCurrencyCode '{doc_ccy_upper}'"
         ));
     }
-    let effective_tax_total = tax_total_amount.unwrap_or(sum_sub_tax);
+    let effective_tax_total_opt = tax_total_amount.or(sum_sub_tax_opt);
     match (lmt_tax_excl, lmt_tax_incl) {
         (Some(bt109), Some(bt112)) => {
-            let expected_incl = round_tax(bt109 + effective_tax_total, 2);
-            if round_tax(bt112, 2) != expected_incl {
-                errors.push(format!(
-                    "[BR-CO-15] TaxInclusiveAmount ({bt112}) != TaxExclusiveAmount ({bt109}) + TaxAmount ({effective_tax_total})"
-                ));
+            if let Some(effective_tax_total) = effective_tax_total_opt
+                && let Some(raw_incl) = checked_add_dec(
+                    bt109,
+                    effective_tax_total,
+                    "DE-Math",
+                    "BR-CO-15 TaxExclusiveAmount + TaxAmount",
+                    errors,
+                )
+            {
+                let expected_incl = round_tax(raw_incl, 2);
+                if round_tax(bt112, 2) != expected_incl {
+                    errors.push(format!(
+                        "[BR-CO-15] TaxInclusiveAmount ({bt112}) != TaxExclusiveAmount ({bt109}) + TaxAmount ({effective_tax_total})"
+                    ));
+                }
             }
         }
         (_, None) => {
@@ -1710,11 +1776,28 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
         (Some(bt112), Some(bt115)) => {
             let prepaid = lmt_prepaid.unwrap_or(Decimal::ZERO);
             let rounding = lmt_payable_rounding.unwrap_or(Decimal::ZERO);
-            let expected_payable = round_tax(bt112 - prepaid + rounding, 2);
-            if round_tax(bt115, 2) != expected_payable {
-                errors.push(format!(
-                    "[BR-CO-16] PayableAmount ({bt115}) != TaxInclusiveAmount ({bt112}) - PrepaidAmount ({prepaid}) + PayableRoundingAmount ({rounding}) = {expected_payable}"
-                ));
+            if let Some(raw_payable) = checked_sub_dec(
+                bt112,
+                prepaid,
+                "DE-Math",
+                "BR-CO-16 TaxInclusiveAmount - PrepaidAmount",
+                errors,
+            )
+            .and_then(|v| {
+                checked_add_dec(
+                    v,
+                    rounding,
+                    "DE-Math",
+                    "BR-CO-16 + PayableRoundingAmount",
+                    errors,
+                )
+            }) {
+                let expected_payable = round_tax(raw_payable, 2);
+                if round_tax(bt115, 2) != expected_payable {
+                    errors.push(format!(
+                        "[BR-CO-16] PayableAmount ({bt115}) != TaxInclusiveAmount ({bt112}) - PrepaidAmount ({prepaid}) + PayableRoundingAmount ({rounding}) = {expected_payable}"
+                    ));
+                }
             }
         }
         (_, None) => {
@@ -1819,11 +1902,25 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
         // BR-CO-17: VAT category tax amount == round(TaxableAmount * Percent / 100, 2).
         match (st.taxable_amount, st.tax_amount, st.percent) {
             (Some(base), Some(amt), Some(pct)) => {
-                let expected = round_tax(base * pct / Decimal::from(100), 2);
-                if round_tax(amt, 2) != expected {
-                    errors.push(format!(
-                        "[BR-CO-17] TaxSubtotal category '{cat}' TaxAmount ({amt}) != round({base} * {pct}% / 100) = {expected}"
-                    ));
+                if let Some(prod) = checked_mul_dec(
+                    base,
+                    pct,
+                    "DE-Math",
+                    &format!("BR-CO-17 TaxSubtotal category '{cat}' TaxableAmount * Percent"),
+                    errors,
+                ) && let Some(quot) = checked_div_dec(
+                    prod,
+                    Decimal::from(100),
+                    "DE-Math",
+                    &format!("BR-CO-17 TaxSubtotal category '{cat}' / 100"),
+                    errors,
+                ) {
+                    let expected = round_tax(quot, 2);
+                    if round_tax(amt, 2) != expected {
+                        errors.push(format!(
+                            "[BR-CO-17] TaxSubtotal category '{cat}' TaxAmount ({amt}) != round({base} * {pct}% / 100) = {expected}"
+                        ));
+                    }
                 }
             }
             (Some(_), Some(_), None) if matches!(cat, "S" | "Z" | "E" | "AE" | "K" | "G") => {

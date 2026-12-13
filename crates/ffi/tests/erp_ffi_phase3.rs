@@ -3318,3 +3318,124 @@ fn rt3_p1_4_copilot_decide_preserves_owner_only_unix_permissions_without_followi
 
     unsafe { bc_engine_free(engine) };
 }
+
+#[cfg(unix)]
+#[test]
+fn rt3_p0_2_and_p1_1_private_workspace_guard_rejects_dir_symlinks_preserves_special_bits_and_covers_open_workspace() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = TempDir::new().unwrap();
+    let cache = tmp.path().join("cache");
+    let engine = new_engine(&cache);
+
+    // 1. Symlinked `.bomcad` and `ledger` pointing outside workspace must NEVER be descended into or chmodded!
+    let ws_sym = tmp.path().join("ws-sym-priv");
+    build_volttrack_phase3_workspace(&ws_sym);
+
+    let ext_bomcad = tmp.path().join("ext-bomcad");
+    let ext_cpq = ext_bomcad.join("cpq-cache");
+    fs::create_dir_all(&ext_cpq).unwrap();
+    let ext_db = ext_bomcad.join("ledger.sqlite");
+    fs::write(&ext_db, b"external").unwrap();
+    fs::set_permissions(&ext_bomcad, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&ext_cpq, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&ext_db, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let ext_ledger = tmp.path().join("ext-ledger");
+    let ext_events = ext_ledger.join("events").join("2026-06");
+    fs::create_dir_all(&ext_events).unwrap();
+    let ext_shard = ext_events.join("ext.jsonl");
+    fs::write(&ext_shard, "{}\n").unwrap();
+    fs::set_permissions(&ext_ledger, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(ext_ledger.join("events"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&ext_events, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&ext_shard, fs::Permissions::from_mode(0o644)).unwrap();
+
+    symlink(&ext_bomcad, ws_sym.join(".bomcad")).unwrap();
+    symlink(&ext_ledger, ws_sym.join("ledger")).unwrap();
+    fs::set_permissions(&ws_sym, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(ws_sym.join("server.sqlite"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Read-only `erp.journal` invokes `open_workspace` -> RAII PrivateWorkspacePermissionGuard!
+    let journal = call(engine, json!({ "op": "erp.journal", "workspace": ws_sym }));
+    assert_eq!(journal["ok"], true, "{journal}");
+
+    // Outside symlink targets MUST keep their original 0o755 / 0o644 modes untouched!
+    assert_eq!(fs::symlink_metadata(&ext_bomcad).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs::symlink_metadata(&ext_cpq).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs::symlink_metadata(&ext_db).unwrap().permissions().mode() & 0o777, 0o644);
+    assert_eq!(fs::symlink_metadata(&ext_ledger).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs::symlink_metadata(&ext_events).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs::symlink_metadata(&ext_shard).unwrap().permissions().mode() & 0o777, 0o644);
+
+    // Meanwhile real workspace server.sqlite & WAL sidecars MUST be owner-only!
+    for fname in ["server.sqlite", "server.sqlite-wal", "server.sqlite-shm"] {
+        let p = ws_sym.join(fname);
+        if p.exists() {
+            let mode = fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode & 0o077, 0, "{fname} leaked group/other bits: {mode:o}");
+        }
+    }
+
+    // 2. Special bits (sticky 0o1000 / setgid 0o2000) preserved when stripping 0o077,
+    //    AND symlinked month subdir inside real `ledger/events/` is rejected fail-closed and never descended into!
+    let ws_bits = tmp.path().join("ws-special-bits");
+    let month_real = ws_bits.join("ledger").join("events").join("2026-07");
+    let cp_dir = ws_bits.join("ledger").join("checkpoints");
+    fs::create_dir_all(&month_real).unwrap();
+    fs::create_dir_all(&cp_dir).unwrap();
+    fs::create_dir_all(ws_bits.join("state")).unwrap();
+    fs::write(ws_bits.join("state").join("erp_state.json"), "{}").unwrap();
+    fs::set_permissions(&month_real, fs::Permissions::from_mode(0o2755)).unwrap();
+    fs::set_permissions(&cp_dir, fs::Permissions::from_mode(0o1755)).unwrap();
+
+    // Mark workspace root owner-only (0700) BEFORE opening via `erp.overview` (calls `open_workspace`).
+    fs::set_permissions(&ws_bits, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let ov = call(engine, json!({ "op": "erp.overview", "workspace": ws_bits, "include_hsm": false }));
+    assert_eq!(ov["ok"], true, "{ov}");
+
+    let month_mode = fs::symlink_metadata(&month_real).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(
+        month_mode, 0o2700,
+        "setgid bit must be preserved while stripping 0o077: got {month_mode:o}"
+    );
+    let cp_mode = fs::symlink_metadata(&cp_dir).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(
+        cp_mode, 0o1700,
+        "sticky bit must be preserved while stripping 0o077: got {cp_mode:o}"
+    );
+    // `.bomcad` and `.bomcad/ledger.sqlite` created during `open_workspace` MUST be owner-only!
+    let bomcad_mode = fs::symlink_metadata(ws_bits.join(".bomcad")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(bomcad_mode & 0o077, 0, ".bomcad leaked bits on open_workspace: {bomcad_mode:o}");
+    let t1_db_mode = fs::symlink_metadata(ws_bits.join(".bomcad").join("ledger.sqlite"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(t1_db_mode & 0o077, 0, "Tier 1 ledger.sqlite leaked bits on open_workspace: {t1_db_mode:o}");
+
+    // Now plant a symlinked month subdir inside real `ledger/events/` pointing outside the workspace:
+    // `open_workspace` MUST reject it fail-closed AND the RAII permission guard MUST NOT descend into it!
+    let ext_month = tmp.path().join("ext-month");
+    fs::create_dir_all(&ext_month).unwrap();
+    let ext_month_file = ext_month.join("outside.jsonl");
+    fs::write(&ext_month_file, "{}\n").unwrap();
+    fs::set_permissions(&ext_month, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&ext_month_file, fs::Permissions::from_mode(0o644)).unwrap();
+    symlink(&ext_month, ws_bits.join("ledger").join("events").join("2026-08")).unwrap();
+
+    let ov_sym = call(engine, json!({ "op": "erp.overview", "workspace": ws_bits, "include_hsm": false }));
+    assert_eq!(ov_sym["ok"], false, "symlinked month dir must fail closed: {ov_sym}");
+    assert!(
+        ov_sym["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("symlink rejected"),
+        "expected symlink rejection error: {ov_sym}"
+    );
+    assert_eq!(fs::symlink_metadata(&ext_month).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs::symlink_metadata(&ext_month_file).unwrap().permissions().mode() & 0o777, 0o644);
+
+    unsafe { bc_engine_free(engine) };
+}

@@ -806,10 +806,8 @@ export async function renderSapAtp(stage, ctx, isStale) {
     stage.innerHTML = `
       <div class="view-header">
         <div>
-          <h1 class="view-title">SAP S/4 + B1 Audit, Multi-Plant ATP &amp; Enterprise Wire</h1>
-          <p class="view-subtitle">
-            Unified S/4HANA + Business One shadow-diff audit, cross-plant ATP/CTP rescue, and live EDI X12 · SAP IDoc · S/4HANA OData v4 explorer
-          </p>
+          <h1 class="view-title">Sales &amp; availability</h1>
+          <p class="view-subtitle">Check delivery options across plants and compare orders with SAP.</p>
         </div>
         <div class="view-actions">
           <div class="segmented" role="tablist" aria-label="SAP Audit and Wire sub-tabs">

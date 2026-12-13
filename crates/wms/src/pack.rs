@@ -208,9 +208,54 @@ impl CartonDimensionsCm {
         Ok(())
     }
 
-    /// Exact exterior volume in cubic meters (`m^3`).
+    /// Checked exterior volume in cubic meters (`m^3`), rejecting overflow and non-positive volume.
+    pub fn checked_volume_m3(&self) -> WmsResult<Decimal> {
+        self.validate()?;
+        let cm3 = self
+            .length_cm
+            .checked_mul(self.width_cm)
+            .and_then(|lw| lw.checked_mul(self.height_cm))
+            .ok_or_else(|| {
+                WmsError::Validation(format!(
+                    "carton dimensions {}x{}x{} cm volume decimal overflow",
+                    self.length_cm, self.width_cm, self.height_cm
+                ))
+            })?;
+        let m3 = cm3
+            .checked_div(Decimal::from(1_000_000))
+            .ok_or_else(|| WmsError::Validation("carton volume_m3 division overflow".into()))?
+            .normalize();
+        if m3 <= Decimal::ZERO {
+            return Err(WmsError::Validation(format!(
+                "carton dimensions {}x{}x{} cm yield non-positive volume_m3 ({m3})",
+                self.length_cm, self.width_cm, self.height_cm
+            )));
+        }
+        Ok(m3)
+    }
+
+    /// Exact exterior volume in cubic meters (`m^3`) with overflow-safe fallback (never panics).
     pub fn volume_m3(&self) -> Decimal {
-        ((self.length_cm * self.width_cm * self.height_cm) / Decimal::from(1_000_000)).normalize()
+        let direct = self
+            .length_cm
+            .checked_mul(self.width_cm)
+            .and_then(|lw| lw.checked_mul(self.height_cm))
+            .and_then(|cm3| cm3.checked_div(Decimal::from(1_000_000)));
+        let scaled = || {
+            let hundred = Decimal::from(100);
+            self.length_cm
+                .checked_div(hundred)
+                .and_then(|l| self.width_cm.checked_div(hundred).and_then(|w| l.checked_mul(w)))
+                .and_then(|lw| {
+                    self.height_cm
+                        .checked_div(hundred)
+                        .and_then(|h| lw.checked_mul(h))
+                })
+        };
+        match direct.or_else(scaled) {
+            Some(v) => v.normalize(),
+            None => Decimal::MAX,
+        }
     }
 }
 
@@ -227,6 +272,29 @@ pub struct CartonSpec {
 }
 
 impl CartonSpec {
+    pub fn validate(&self) -> WmsResult<()> {
+        let vol = self.dimensions_cm.checked_volume_m3()?;
+        if vol <= Decimal::ZERO {
+            return Err(WmsError::Validation(format!(
+                "carton '{}' volume_m3 must be positive, got {vol}",
+                self.spec_id
+            )));
+        }
+        if self.tare_weight_kg < Decimal::ZERO {
+            return Err(WmsError::Validation(format!(
+                "tare_weight_kg cannot be negative, got {}",
+                self.tare_weight_kg
+            )));
+        }
+        if self.max_gross_weight_kg <= self.tare_weight_kg {
+            return Err(WmsError::Validation(format!(
+                "max_gross_weight_kg ({}) must exceed tare_weight_kg ({})",
+                self.max_gross_weight_kg, self.tare_weight_kg
+            )));
+        }
+        Ok(())
+    }
+
     pub fn new(
         spec_id: impl Into<String>,
         kind: HandlingUnitKind,
@@ -234,28 +302,22 @@ impl CartonSpec {
         tare_weight_kg: Decimal,
         max_gross_weight_kg: Decimal,
     ) -> WmsResult<Self> {
-        dimensions_cm.validate()?;
-        if tare_weight_kg < Decimal::ZERO {
-            return Err(WmsError::Validation(format!(
-                "tare_weight_kg cannot be negative, got {tare_weight_kg}"
-            )));
-        }
-        if max_gross_weight_kg <= tare_weight_kg {
-            return Err(WmsError::Validation(format!(
-                "max_gross_weight_kg ({max_gross_weight_kg}) must exceed tare_weight_kg ({tare_weight_kg})"
-            )));
-        }
-        Ok(Self {
+        let spec = Self {
             spec_id: spec_id.into(),
             kind,
             dimensions_cm,
             tare_weight_kg,
             max_gross_weight_kg,
-        })
+        };
+        spec.validate()?;
+        Ok(spec)
     }
 
     pub fn max_net_weight_kg(&self) -> Decimal {
-        self.max_gross_weight_kg - self.tare_weight_kg
+        self.max_gross_weight_kg
+            .checked_sub(self.tare_weight_kg)
+            .unwrap_or(Decimal::ZERO)
+            .max(Decimal::ZERO)
     }
 }
 
@@ -324,7 +386,7 @@ impl HandlingUnit {
         spec: &CartonSpec,
         created_at: DateTime<Utc>,
     ) -> WmsResult<Self> {
-        spec.dimensions_cm.validate()?;
+        spec.validate()?;
         if sequence_no == 0 {
             return Err(WmsError::Validation(
                 "handling unit sequence_no must be >= 1".into(),
@@ -358,7 +420,10 @@ impl HandlingUnit {
     }
 
     pub fn remaining_weight_capacity_kg(&self) -> Decimal {
-        (self.max_gross_weight_kg - self.gross_weight_kg).max(Decimal::ZERO)
+        self.max_gross_weight_kg
+            .checked_sub(self.gross_weight_kg)
+            .unwrap_or(Decimal::ZERO)
+            .max(Decimal::ZERO)
     }
 
     pub fn total_units(&self) -> Decimal {
@@ -530,10 +595,14 @@ pub fn plan_cartonization(
             "cartonization requires at least one item line".into(),
         ));
     }
+    spec.validate()?;
     let company = company.into();
     let plant = plant.into();
-    let max_net_kg = spec.max_net_weight_kg();
-    let max_vol_m3 = spec.dimensions_cm.volume_m3();
+    let max_net_kg = spec
+        .max_gross_weight_kg
+        .checked_sub(spec.tare_weight_kg)
+        .ok_or_else(|| WmsError::Validation("carton max_net_weight_kg overflow".into()))?;
+    let max_vol_m3 = spec.dimensions_cm.checked_volume_m3()?;
 
     let mut cartons: Vec<(HandlingUnit, Decimal)> = Vec::new(); // (HU, used_volume_m3)
     let mut next_seq = starting_seq;
@@ -571,7 +640,10 @@ pub fn plan_cartonization(
             let mut placed = false;
             for (hu, used_vol) in &mut cartons {
                 let rem_w = hu.remaining_weight_capacity_kg();
-                let rem_v = (max_vol_m3 - *used_vol).max(Decimal::ZERO);
+                let rem_v = max_vol_m3
+                    .checked_sub(*used_vol)
+                    .unwrap_or(Decimal::ZERO)
+                    .max(Decimal::ZERO);
                 let fit_w = if line.unit_weight_kg.is_zero() {
                     remaining
                 } else if rem_w < line.unit_weight_kg {
@@ -592,7 +664,24 @@ pub fn plan_cartonization(
                         .and_then(|q| q.floor().to_u64())
                         .unwrap_or(remaining)
                 };
-                let take = remaining.min(fit_w).min(fit_v);
+                let mut take = remaining.min(fit_w).min(fit_v);
+                while take > 0 {
+                    let take_dec = Decimal::from(take);
+                    let w_ok = line
+                        .unit_weight_kg
+                        .checked_mul(take_dec)
+                        .is_some_and(|w| w <= rem_w);
+                    let v_ok = line
+                        .unit_volume_m3
+                        .checked_mul(take_dec)
+                        .is_some_and(|v| {
+                            v <= rem_v && used_vol.checked_add(v).is_some_and(|nv| nv <= max_vol_m3)
+                        });
+                    if w_ok && v_ok {
+                        break;
+                    }
+                    take -= 1;
+                }
                 if take > 0 {
                     let take_dec = Decimal::from(take);
                     let added_weight =
@@ -615,6 +704,12 @@ pub fn plan_cartonization(
                             line.part_id
                         ))
                     })?;
+                    if next_used_vol > max_vol_m3 {
+                        return Err(WmsError::Validation(format!(
+                            "cartonization volume ({next_used_vol} m3) exceeds carton '{}' limit ({max_vol_m3} m3)",
+                            spec.spec_id
+                        )));
+                    }
                     hu.pack_item(HandlingUnitItem {
                         part_id: line.part_id.clone(),
                         bucket: line.bucket.clone(),
@@ -641,7 +736,9 @@ pub fn plan_cartonization(
                     spec,
                     created_at,
                 )?;
-                next_seq += 1;
+                next_seq = next_seq.checked_add(1).ok_or_else(|| {
+                    WmsError::Validation("handling unit sequence_no overflow".into())
+                })?;
                 cartons.push((hu, Decimal::ZERO));
             }
         }
@@ -767,7 +864,7 @@ pub fn build_shipment_manifest(
         for wid in &hu.wave_ids {
             wave_set.insert(wid.clone());
         }
-        let vol = hu.dimensions_cm.volume_m3();
+        let vol = hu.dimensions_cm.checked_volume_m3()?;
         total_tare_weight_kg = total_tare_weight_kg
             .checked_add(hu.tare_weight_kg)
             .ok_or_else(|| {

@@ -15,6 +15,7 @@ import {
   stockBucketLabel,
   toNum,
 } from "./lib/format.js";
+import { booksLocation, destination, workArea, projectLocation, projectHash } from "./lib/navigation.js";
 import { createCommandPalette } from "./lib/palette.js";
 import {
   badge,
@@ -43,19 +44,26 @@ import { renderCopilots } from "./views/copilots.js";
 import { renderBooks } from "./views/books.js";
 
 const ROUTES = {
-  overview: { title: "Executive Overview", render: renderOverview },
-  configurator: { title: "3D Variant CPQ Configurator", render: renderConfigurator },
-  mrp: { title: "Time-Phased MRP (MD04) & What-If", render: renderMrp },
-  ledger: { title: "Stock Ledger, Procurement & HSM", render: renderLedger },
-  finance: { title: "Universal Journal & Financials", render: renderFinance },
-  "eto-ecm": { title: "ETO Projects & 3D ECO Blast Radius", render: renderEtoEcm },
-  "sap-atp": { title: "SAP Audit, Multi-ATP & Wire Protocols", render: renderSapAtp },
-  compliance: { title: "7-Country Compliance & Printable PDFs", render: renderCompliance },
-  field: { title: "As-Built 3D Field Digital Twin", render: renderField },
-  mes: { title: "3D Shop-Floor MES Kiosk", render: renderMes },
-  "wms-pm": { title: "WMS Barcode & Plant Maintenance", render: renderWmsPm },
-  copilots: { title: "Agentic Copilots & Human Approval Queue", render: renderCopilots },
-  books: { title: "Small-Business Books", render: renderBooks },
+  engineering: {
+    title: "Engineering",
+    async render(...args) {
+      const { renderEngineering } = await import("./views/engineering.js");
+      return renderEngineering(...args);
+    },
+  },
+  overview: { title: "Overview", render: renderOverview },
+  configurator: { title: "Configurator", render: renderConfigurator },
+  mrp: { title: "Planning", render: renderMrp },
+  ledger: { title: "Inventory", render: renderLedger },
+  finance: { title: "Journal", render: renderFinance },
+  "eto-ecm": { title: "Engineering changes", render: renderEtoEcm },
+  "sap-atp": { title: "Sales & availability", render: renderSapAtp },
+  compliance: { title: "Compliance", render: renderCompliance },
+  field: { title: "Field service", render: renderField },
+  mes: { title: "Shop floor", render: renderMes },
+  "wms-pm": { title: "Warehouse", render: renderWmsPm },
+  copilots: { title: "Approvals", render: renderCopilots },
+  books: { title: "Books", render: renderBooks },
 };
 
 const PERSONAS = {
@@ -65,7 +73,6 @@ const PERSONAS = {
     role: "engineer",
     entity: "",
     home: "configurator",
-    focus: ["configurator", "eto-ecm", "field"],
   },
   buyer: {
     id: "buyer",
@@ -73,7 +80,6 @@ const PERSONAS = {
     role: "buyer",
     entity: "",
     home: "ledger",
-    focus: ["ledger", "copilots", "overview"],
   },
   planner: {
     id: "planner",
@@ -81,7 +87,6 @@ const PERSONAS = {
     role: "planner",
     entity: "",
     home: "mrp",
-    focus: ["mrp", "wms-pm", "sap-atp"],
   },
   shop_floor: {
     id: "shop_floor",
@@ -89,7 +94,6 @@ const PERSONAS = {
     role: "shop_floor",
     entity: "",
     home: "mes",
-    focus: ["mes", "wms-pm"],
   },
   cfo: {
     id: "cfo",
@@ -97,7 +101,6 @@ const PERSONAS = {
     role: "accountant",
     entity: "",
     home: "finance",
-    focus: ["finance", "compliance", "overview"],
   },
   mx_sales: {
     id: "mx_sales",
@@ -105,7 +108,6 @@ const PERSONAS = {
     role: "sales",
     entity: "MX01",
     home: "sap-atp",
-    focus: ["sap-atp", "field", "configurator"],
   },
 };
 
@@ -156,12 +158,34 @@ function isTypingTarget(target) {
   return Boolean(typeof target.closest === "function" && target.closest("[contenteditable='true']"));
 }
 
-const initialThemeMode = loadInitialThemeMode();
+const paired = window.bomcadPaired;
+// Sandboxed remote frames cannot put a private company's navigation on the pairing page.
+const currentLocation = paired ? {
+  get hash() { return paired.hash; },
+  set hash(value) {
+    if (paired.hash === value) return;
+    paired.hash = value;
+    void renderActiveRoute();
+  },
+} : location;
+function rememberView(hash, push) {
+  if (paired) paired.hash = hash;
+  else history[push ? "pushState" : "replaceState"](null, "", hash);
+}
+
+const initialThemeMode = paired?.theme || loadInitialThemeMode();
+function preference(key) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function remember(key, value) {
+  try { localStorage.setItem(key, value); } catch { /* Storage is optional on paired devices. */ }
+}
 
 const state = {
-  route: "overview",
-  role: localStorage.getItem("bomcad.erp.role") || "admin",
-  entity: localStorage.getItem("bomcad.erp.entity") || "",
+  route: parseRoute(),
+  booksContext: null,
+  role: paired?.scope.operations || paired?.scope.books || preference("bomcad.erp.role") || "admin",
+  entity: preference("bomcad.erp.entity") || "",
   density: loadInitialDensity(),
   themeMode: initialThemeMode,
   theme: resolveTheme(initialThemeMode),
@@ -187,7 +211,7 @@ function resolveActivePersonaId(role, entity) {
 function syncPersonaUi(explicitId = null) {
   const activeId = explicitId !== null ? explicitId : resolveActivePersonaId(state.role, state.entity);
   const persona = activeId ? PERSONAS[activeId] : null;
-  const focusSet = new Set(persona?.focus || []);
+  syncRoleLabel();
 
   document.querySelectorAll(".persona-btn[data-persona]").forEach((btn) => {
     const isActive = btn.dataset.persona === activeId;
@@ -195,9 +219,6 @@ function syncPersonaUi(explicitId = null) {
     btn.setAttribute("aria-pressed", isActive ? "true" : "false");
   });
 
-  document.querySelectorAll(".nav-item[data-route]").forEach((el) => {
-    el.classList.toggle("persona-focus", focusSet.has(el.dataset.route));
-  });
 
   const tag = document.getElementById("persona-active-tag");
   if (tag) {
@@ -208,12 +229,12 @@ function syncPersonaUi(explicitId = null) {
 
 function activatePersona(personaId) {
   const persona = PERSONAS[personaId];
-  if (!persona) return;
+  if (!persona || paired) return;
 
   state.role = persona.role;
   state.entity = persona.entity;
-  localStorage.setItem("bomcad.erp.role", state.role);
-  localStorage.setItem("bomcad.erp.entity", state.entity);
+  remember("bomcad.erp.role", state.role);
+  remember("bomcad.erp.entity", state.entity);
 
   const roleSel = document.getElementById("role-select");
   if (roleSel) roleSel.value = state.role;
@@ -234,6 +255,7 @@ function activatePersona(personaId) {
   const actorBadge = document.getElementById("actor-badge");
   if (actorBadge) actorBadge.textContent = getActorForRole(state.role);
 
+  closeMenus();
   syncPersonaUi(persona.id);
   showToast(
     `Persona: ${persona.label} · Role: ${state.role}${state.entity ? ` · Entity: ${state.entity}` : " · All Entities"}`,
@@ -244,14 +266,15 @@ function activatePersona(personaId) {
   if (parseRoute() === persona.home) {
     renderActiveRoute();
   } else {
-    location.hash = `#${persona.home}`;
+    currentLocation.hash = `#${persona.home}`;
   }
 }
 
 function setEntityScope(entityCode) {
+  if (workArea(state.route) !== "operations") return;
   const code = String(entityCode || "");
   state.entity = code;
-  localStorage.setItem("bomcad.erp.entity", state.entity);
+  remember("bomcad.erp.entity", state.entity);
   const entitySel = document.getElementById("entity-select");
   if (entitySel) {
     if (code && !Array.from(entitySel.options).some((opt) => opt.value === code)) {
@@ -266,11 +289,12 @@ function setEntityScope(entityCode) {
   }
   syncPersonaUi();
   showToast(
-    code ? `Active entity scope: ${code}` : "Active entity scope: All Entities",
+    code ? `Event history · ${code}` : "Event history · All companies",
     "pass",
     { key: "entity", durationMs: 1800 },
   );
-  renderActiveRoute();
+  if (state.route === "overview") entitySel?.dispatchEvent(new Event("change", { bubbles: true }));
+  else currentLocation.hash = "#overview";
 }
 
 function getActorForRole(roleId) {
@@ -312,22 +336,36 @@ function showToast(message, tone = "neutral", { key = "", durationMs = 3600 } = 
   setTimeout(() => el.remove(), durationMs);
 }
 
-function openDrawer({ title, subtitle = "", html = "", rawText = "" }) {
+let drawerCleanup = null;
+
+function openDrawer({ title, subtitle = "", html = "", rawText = "", onClose = null } = {}) {
   const drawer = document.getElementById("inspector-drawer");
   const backdrop = document.getElementById("drawer-backdrop");
   const titleEl = document.getElementById("drawer-title");
   const subEl = document.getElementById("drawer-subtitle");
   const bodyEl = document.getElementById("drawer-body");
-  if (!drawer || !backdrop || !bodyEl) return;
+  const copyBtn = document.getElementById("drawer-copy");
+  if (!drawer || !backdrop || !bodyEl) return null;
+  if (typeof drawerCleanup === "function") {
+    try { drawerCleanup(); } catch { /* noop */ }
+    drawerCleanup = null;
+  }
   titleEl.textContent = title || "Inspector";
   subEl.textContent = subtitle || "";
   bodyEl.innerHTML = html;
   state.drawerRawText = rawText || "";
+  if (copyBtn) copyBtn.hidden = !state.drawerRawText;
+  drawerCleanup = typeof onClose === "function" ? onClose : null;
   drawer.hidden = false;
   backdrop.hidden = false;
+  return bodyEl;
 }
 
 function closeDrawer() {
+  if (typeof drawerCleanup === "function") {
+    try { drawerCleanup(); } catch { /* noop */ }
+    drawerCleanup = null;
+  }
   const drawer = document.getElementById("inspector-drawer");
   const backdrop = document.getElementById("drawer-backdrop");
   if (drawer) drawer.hidden = true;
@@ -350,7 +388,7 @@ function applyDensity(mode, { announce = false } = {}) {
   state.density = next;
   document.documentElement.setAttribute("data-density", next);
   try {
-    localStorage.setItem("bomcad.erp.density", next);
+    remember("bomcad.erp.density", next);
   } catch {
     // Ignore storage restriction.
   }
@@ -383,8 +421,8 @@ function applyThemeMode(mode, { announce = false } = {}) {
   document.documentElement.setAttribute("data-theme", state.theme);
   document.documentElement.setAttribute("data-theme-mode", state.themeMode);
   try {
-    localStorage.setItem("bomcad.erp.themeMode", state.themeMode);
-    localStorage.setItem("bomcad.erp.theme", state.theme);
+    remember("bomcad.erp.themeMode", state.themeMode);
+    remember("bomcad.erp.theme", state.theme);
   } catch {
     // Ignore storage restriction.
   }
@@ -413,35 +451,22 @@ function applyThemeMode(mode, { announce = false } = {}) {
 }
 
 // --- Collapsible Sidebar Rail (`[`) ---
-function applySidebarCollapsed(collapsed, { announce = false } = {}) {
+function applySidebarCollapsed(collapsed) {
   state.sidebarCollapsed = Boolean(collapsed);
   document.body.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
   try {
-    localStorage.setItem("bomcad.erp.sidebarCollapsed", state.sidebarCollapsed ? "1" : "0");
+    remember("bomcad.erp.sidebarCollapsed", state.sidebarCollapsed ? "1" : "0");
   } catch {
     // Ignore storage restriction.
   }
 
-  const btn = document.getElementById("sidebar-collapse-btn");
-  if (btn) {
-    btn.setAttribute("aria-pressed", state.sidebarCollapsed ? "true" : "false");
-    btn.setAttribute("aria-label", state.sidebarCollapsed ? "Expand sidebar rail" : "Collapse sidebar rail");
-    btn.title = state.sidebarCollapsed ? "Expand sidebar rail ([)" : "Collapse sidebar rail ([)";
-  }
-
-  if (announce) {
-    showToast(
-      state.sidebarCollapsed ? "Sidebar collapsed to 56px rail ([)" : "Sidebar expanded ([)",
-      "neutral",
-      { key: "sidebar", durationMs: 1600 },
-    );
-  }
+  syncSidebar();
 }
 
 // --- Live Material Master 360° Inspector (`MM03 · CS03 · CS15 · CK11N · MD04` + 3D) ---
 async function fetchLivePartsCatalog() {
   try {
-    const res = await api.parts(state.entity ? { company: state.entity } : {});
+    const res = await api.parts({});
     const list = Array.isArray(res) ? res : (res?.parts || res?.items || []);
     if (Array.isArray(list)) return list;
   } catch {
@@ -1096,7 +1121,7 @@ async function openPart360(partId = "") {
     btn.addEventListener("click", () => {
       const target = btn.dataset.part360Nav;
       closeDrawer();
-      if (ROUTES[target]) location.hash = `#${target}`;
+      if (ROUTES[target]) currentLocation.hash = `#${target}`;
     });
   });
 
@@ -1129,7 +1154,11 @@ async function refreshHealth() {
     if (wsName) wsName.textContent = h?.workspace_name || h?.workspace || "BOMCAD Workspace";
     const pill = document.getElementById("workspace-pill");
     if (pill && h?.workspace) pill.title = `Workspace: ${h.workspace}`;
-    if (wsMode) wsMode.textContent = String(h?.mode || "LIVE").toUpperCase();
+    const workspace = wsName.textContent;
+    document.getElementById("operations-description").textContent = workspace;
+    document.getElementById("engineering-description").textContent = workspace;
+    if (state.route !== "books") setSource(workspace);
+    if (wsMode) wsMode.textContent = h?.status === "ok" ? "Connected" : "Check connection";
     if (eventsEl) eventsEl.textContent = h?.event_count != null ? Number(h.event_count).toLocaleString("en-US") : "—";
     if (versionEl) versionEl.textContent = h?.version || "—";
 
@@ -1139,7 +1168,9 @@ async function refreshHealth() {
   } catch (err) {
     if (dot) dot.className = "status-dot dot-danger";
     if (wsName) wsName.textContent = "Server unreachable";
-    if (wsMode) wsMode.textContent = "OFFLINE";
+    if (wsMode) wsMode.textContent = "Offline";
+    document.getElementById("operations-description").textContent = "Server unreachable";
+    if (state.route !== "books") setSource("Server unreachable");
     console.warn("Health check failed:", err);
   }
 }
@@ -1164,7 +1195,7 @@ function populateEntitySelector(companies) {
     return { code, label, title };
   }).filter((c) => c.code);
 
-  sel.innerHTML = `<option value="" title="All legal entities">All Entities</option>` +
+  sel.innerHTML = `<option value="" title="All legal entities">All companies</option>` +
     normalized.map((c) => `<option value="${esc(c.code)}" title="${esc(c.title)}">${esc(c.label)}</option>`).join("");
   if (normalized.some((c) => c.code === current)) {
     sel.value = current;
@@ -1228,29 +1259,151 @@ function initSse() {
   });
 }
 
-// --- Routing & View Execution ---
-function parseRoute() {
-  const raw = (location.hash || "#overview").replace(/^#\/?/, "").split("?")[0].trim();
-  return ROUTES[raw] ? raw : "overview";
+const smallScreen = window.matchMedia("(max-width: 960px)");
+const sidebar = document.getElementById("sidebar");
+const toggle = document.getElementById("sidebar-collapse-btn");
+const scrim = document.getElementById("nav-scrim");
+const areaMenu = document.getElementById("area-menu");
+const compactSource = document.getElementById("compact-source");
+const operationsLink = document.getElementById("open-operations");
+const booksLink = document.getElementById("open-books");
+const engineeringLink = document.getElementById("open-engineering");
+const menus = document.querySelectorAll(".shell-menu");
+const eventFilter = document.getElementById("entity-filter");
+
+function syncSidebar() {
+  const overlay = smallScreen.matches && sidebar.classList.contains("open");
+  const visible = smallScreen.matches ? overlay : !state.sidebarCollapsed;
+  toggle.setAttribute("aria-expanded", String(visible));
+  toggle.title = visible ? "Hide sidebar ([)" : "Show sidebar ([)";
+  toggle.setAttribute("aria-label", visible ? "Hide sidebar" : "Show sidebar");
+  scrim.hidden = !overlay;
+  document.getElementById("main-stage").inert = overlay;
 }
 
-function buildContext() {
+function closeNavigation() {
+  sidebar.classList.remove("open");
+  syncSidebar();
+}
+
+function toggleNavigation() {
+  if (smallScreen.matches) {
+    sidebar.classList.toggle("open");
+    syncSidebar();
+    if (sidebar.classList.contains("open")) {
+      sidebar.querySelector('div:not([hidden]) > .nav-group [aria-current="page"]')?.focus();
+    } else {
+      toggle.focus();
+    }
+  } else {
+    applySidebarCollapsed(!state.sidebarCollapsed);
+  }
+}
+
+function closeMenus(except) {
+  for (const menu of menus) if (menu !== except) menu.open = false;
+}
+
+function updateArea(route) {
+  const area = workArea(route);
+  if (paired && area !== "engineering") state.role = paired.scope[area] || "auditor";
+  const links = { engineering: engineeringLink, operations: operationsLink, books: booksLink };
+  document.getElementById("area-name").textContent = area[0].toUpperCase() + area.slice(1);
+  for (const [name, link] of Object.entries(links)) {
+    document.getElementById(name + "-rail").hidden = name !== area;
+    if (name === area) link.setAttribute("aria-current", "true");
+    else link.removeAttribute("aria-current");
+  }
+  if (area === "operations") operationsLink.href = "#" + route;
+  if (area === "engineering") engineeringLink.href = currentLocation.hash;
+  setSource(area === "books" ? "Opening company…" : document.getElementById("workspace-name").textContent);
+}
+
+function showProject(ticket, project, title, view, push) {
+  if (ticket !== state.renderTicket || parseRoute() !== "engineering") return;
+  const hash = projectHash(view);
+  if (currentLocation.hash !== hash) rememberView(hash, push);
+  engineeringLink.href = hash;
+  setSource(project);
+  document.getElementById("engineering-description").textContent = project;
+  document.title = `${title} · ${project} · Bomcad Engineering`;
+}
+
+function setSource(name) {
+  compactSource.textContent = name;
+  const area = document.getElementById("area-name").textContent;
+  const summary = areaMenu.querySelector("summary");
+  summary.setAttribute("aria-label", `${area}, ${name}. Switch area`);
+  summary.title = `${area} · ${name}`;
+}
+
+function showBooksSection(ticket, current) {
+  if (ticket !== state.renderTicket || parseRoute() !== "books") return;
+  const company = current.company || "Choose a company";
+  const { hash, push } = booksLocation(state.booksContext, current);
+  state.booksContext = current;
+  if (currentLocation.hash !== hash) rememberView(hash, push);
+  booksLink.href = hash;
+  setSource(company);
+  document.getElementById("books-description").textContent = company;
+  document.title = `${current.section} · ${company} · Bomcad Books`;
+}
+
+function syncRoleLabel() {
+  const role = document.getElementById("role-select").selectedOptions[0]?.textContent || state.role;
+  document.getElementById("current-role").textContent = role;
+  document.querySelector("#access-menu summary").setAttribute("aria-label", "Test role, " + role);
+}
+
+function wireNavigation() {
+  for (const menu of menus) {
+    menu.addEventListener("toggle", () => {
+      if (menu.open) closeMenus(menu);
+    });
+  }
+  document.addEventListener("pointerdown", (event) => closeMenus(event.target.closest(".shell-menu")));
+  document.addEventListener("focusin", (event) => closeMenus(event.target.closest(".shell-menu")));
+  areaMenu.addEventListener("click", (event) => {
+    const link = event.target.closest("a");
+    if (!link) return;
+    if (link.hasAttribute("aria-current")) event.preventDefault();
+    closeMenus();
+  });
+  smallScreen.addEventListener("change", closeNavigation);
+  scrim.addEventListener("click", closeNavigation);
+  toggle.addEventListener("click", toggleNavigation);
+  sidebar.addEventListener("click", (event) => {
+    if (event.target.closest("a.nav-item")) closeNavigation();
+  });
+}
+
+function parseRoute() {
+  return destination(currentLocation.hash, ROUTES).route;
+}
+
+function buildContext(ticket) {
   return {
+    engineeringRail: document.getElementById("engineering-rail"),
+    setProject: (...args) => showProject(ticket, ...args),
+    booksRail: document.getElementById("books-rail"),
+    booksSection: destination(currentLocation.hash, ROUTES).section,
+    setBooksContext: current => showBooksSection(ticket, current),
+    closeNavigation,
     api,
     get role() { return state.role; },
-    get entity() { return state.entity; },
+    get entity() { return state.route === "overview" ? state.entity : ""; },
     get theme() { return state.theme; },
     get themeMode() { return state.themeMode; },
     setThemeMode(mode) { applyThemeMode(mode, { announce: true }); },
     get density() { return state.density; },
     setDensity(mode) { applyDensity(mode, { announce: true }); },
     get sidebarCollapsed() { return state.sidebarCollapsed; },
-    setSidebarCollapsed(collapsed) { applySidebarCollapsed(collapsed, { announce: true }); },
+    setSidebarCollapsed(collapsed) { applySidebarCollapsed(collapsed); },
     get health() { return state.health; },
     get companies() { return state.companies; },
     get liveEvents() { return state.liveEvents; },
     navigate(route) {
-      if (ROUTES[route]) location.hash = `#${route}`;
+      if (Object.hasOwn(ROUTES, route)) currentLocation.hash = `#${route}`;
     },
     toast: showToast,
     openDrawer,
@@ -1274,8 +1427,18 @@ function buildContext() {
 
 async function renderActiveRoute() {
   const route = parseRoute();
+  if (paired && !paired.scope[workArea(route)]) {
+    paired.back();
+    return;
+  }
   state.route = route;
   const ticket = ++state.renderTicket;
+  state.booksContext = null;
+  closeMenus();
+  closeDrawer();
+  closeNavigation();
+  updateArea(route);
+  document.getElementById("filter-storage").append(eventFilter);
 
   if (typeof state.activeCleanup === "function") {
     try { state.activeCleanup(); } catch { /* noop */ }
@@ -1283,9 +1446,12 @@ async function renderActiveRoute() {
   }
 
   document.querySelectorAll(".nav-item[data-route]").forEach((el) => {
-    el.classList.toggle("active", el.dataset.route === route);
+    const active = el.dataset.route === route;
+    el.classList.toggle("active", active);
+    if (active) el.setAttribute("aria-current", "page");
+    else el.removeAttribute("aria-current");
   });
-  document.getElementById("sidebar")?.classList.remove("open");
+
 
   const stage = document.getElementById("main-stage");
   if (!stage) return;
@@ -1293,12 +1459,18 @@ async function renderActiveRoute() {
   document.body.dataset.route = route;
 
   const def = ROUTES[route];
-  document.title = `${def.title} · BOMCAD ERP`;
-  stage.innerHTML = loadingState(`Loading ${def.title} from live server…`);
+  document.title = `${def.title} · ${route === "books" ? "Bomcad" : document.getElementById("workspace-name").textContent + " · Bomcad"}`;
+  stage.scrollTop = 0;
+  stage.innerHTML = loadingState(`Opening ${def.title}…`);
 
   try {
-    const cleanup = await def.render(stage, buildContext(), () => state.renderTicket !== ticket);
-    if (state.renderTicket === ticket && typeof cleanup === "function") {
+    const cleanup = await def.render(stage, buildContext(ticket), () => state.renderTicket !== ticket);
+    if (state.renderTicket !== ticket) {
+      if (typeof cleanup === "function" && route !== "books") cleanup();
+      return;
+    }
+    document.getElementById("overview-entity-slot")?.append(eventFilter);
+    if (typeof cleanup === "function") {
       state.activeCleanup = cleanup;
     }
     syncAllViewerThemes(state.theme);
@@ -1314,14 +1486,14 @@ function wireControls() {
   const actorBadge = document.getElementById("actor-badge");
   if (roleSel) {
     roleSel.value = ROLES.some((r) => r.id === state.role) ? state.role : "admin";
-    state.role = roleSel.value;
+    if (!paired) state.role = roleSel.value;
     if (actorBadge) actorBadge.textContent = getActorForRole(state.role);
     roleSel.addEventListener("change", () => {
-      state.role = roleSel.value;
-      localStorage.setItem("bomcad.erp.role", state.role);
+      if (!paired) state.role = roleSel.value;
+      remember("bomcad.erp.role", state.role);
       if (actorBadge) actorBadge.textContent = getActorForRole(state.role);
       syncPersonaUi();
-      showToast(`Active RBAC header: X-Bomcad-Role: ${state.role}`, "pass", { key: "role", durationMs: 2200 });
+      showToast(`Test role changed to ${roleSel.selectedOptions[0].textContent}`, "pass", { key: "role", durationMs: 2200 });
       renderActiveRoute();
     });
   }
@@ -1330,10 +1502,9 @@ function wireControls() {
   if (entitySel) {
     entitySel.addEventListener("change", () => {
       state.entity = entitySel.value;
-      localStorage.setItem("bomcad.erp.entity", state.entity);
+      remember("bomcad.erp.entity", state.entity);
       syncEntitySelectTitle(entitySel);
       syncPersonaUi();
-      renderActiveRoute();
     });
   }
 
@@ -1366,23 +1537,30 @@ function wireControls() {
     }
   }
 
-  // Collapsible Sidebar Rail (`[`)
-  document.getElementById("sidebar-collapse-btn")?.addEventListener("click", () => {
-    applySidebarCollapsed(!state.sidebarCollapsed, { announce: true });
-  });
+  wireNavigation();
 
   // Universal ⌘K Command Palette & SAP T-Code Launcher
   state.palette = createCommandPalette({
+    getArea: () => workArea(state.route),
+    access: paired?.scope,
     getCompanies: () => state.companies,
     fetchParts: fetchLivePartsCatalog,
     onNavigate(route, item) {
-      if (item?.category === "SAP T-Codes") {
+      if (item?.isSapTcode) {
         showToast(`${item.code} → ${item.title}`, "pass", { key: "tcode", durationMs: 2000 });
       }
-      if (parseRoute() === route) {
+      if (route.startsWith("engineering/")) {
+        const previous = projectLocation(engineeringLink.hash);
+        const target = projectLocation(route);
+        previous.section = target.section;
+        if (route.includes("mode=")) previous.mode = target.mode;
+        currentLocation.hash = projectHash(previous);
+      } else if (route.startsWith("books/") && destination(route, ROUTES).section) {
+        currentLocation.hash = "#" + route;
+      } else if (parseRoute() === route) {
         renderActiveRoute();
       } else if (ROUTES[route]) {
-        location.hash = `#${route}`;
+        currentLocation.hash = `#${route}`;
       }
     },
     onPersona(personaId) {
@@ -1398,7 +1576,7 @@ function wireControls() {
       applyThemeMode(themeMode, { announce: true });
     },
     onToggleSidebar() {
-      applySidebarCollapsed(!state.sidebarCollapsed, { announce: true });
+      toggleNavigation();
     },
     onPart360(partId) {
       openPart360(partId);
@@ -1406,6 +1584,7 @@ function wireControls() {
   });
 
   document.getElementById("palette-trigger")?.addEventListener("click", () => {
+    closeMenus();
     state.palette?.open("");
   });
 
@@ -1414,9 +1593,6 @@ function wireControls() {
     await renderActiveRoute();
   });
 
-  document.getElementById("nav-toggle")?.addEventListener("click", () => {
-    document.getElementById("sidebar")?.classList.toggle("open");
-  });
 
   document.getElementById("drawer-close")?.addEventListener("click", closeDrawer);
   document.getElementById("drawer-backdrop")?.addEventListener("click", closeDrawer);
@@ -1477,16 +1653,37 @@ function wireControls() {
     }
   });
 
-  window.addEventListener("hashchange", () => renderActiveRoute());
+  if (paired) {
+    document.addEventListener("click", event => {
+      const link = event.target.closest('a[href^="#"]');
+      if (!link || event.defaultPrevented) return;
+      event.preventDefault();
+      currentLocation.hash = link.getAttribute("href");
+    });
+  } else {
+    window.addEventListener("hashchange", () => renderActiveRoute());
+  }
   window.addEventListener("keydown", (ev) => {
-    // ⌘K / Ctrl+K opens/toggles Command Palette from anywhere
+    if (document.querySelector("dialog[open]")) return;
+    // ⌘K / Ctrl+K opens or closes search.
     if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === "k") {
       ev.preventDefault();
+      closeMenus();
       state.palette?.toggle();
       return;
     }
 
     if (ev.key === "Escape") {
+      const menu = document.querySelector(".shell-menu[open]");
+      if (menu) {
+        closeMenus();
+        menu.querySelector("summary").focus();
+        return;
+      }
+      if (!scrim.hidden) {
+        toggleNavigation();
+        return;
+      }
       if (state.palette?.isOpen()) {
         state.palette.close();
       } else {
@@ -1505,7 +1702,7 @@ function wireControls() {
       applyDensity(state.density === "dense" ? "comfortable" : "dense", { announce: true });
     } else if (ev.key === "[") {
       ev.preventDefault();
-      applySidebarCollapsed(!state.sidebarCollapsed, { announce: true });
+      toggleNavigation();
     } else if (ev.key === "r" || ev.key === "R") {
       ev.preventDefault();
       refreshHealth().then(() => renderActiveRoute());
@@ -1515,12 +1712,13 @@ function wireControls() {
 
 // --- Boot ---
 async function main() {
+  updateArea(parseRoute());
   applyDensity(state.density, { announce: false });
   applyThemeMode(state.themeMode, { announce: false });
-  applySidebarCollapsed(state.sidebarCollapsed, { announce: false });
+  applySidebarCollapsed(state.sidebarCollapsed);
   wireControls();
   ensureViewerComponent();
-  initSse();
+  if (!paired) initSse();
   await refreshHealth();
   await renderActiveRoute();
 }

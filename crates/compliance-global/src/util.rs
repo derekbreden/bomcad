@@ -514,3 +514,89 @@ pub fn validate_xsd(xml: &[u8], xsd_path: &Path, catalog_path: &Path) -> ErpResu
         errors,
     })
 }
+
+/// Checked `Decimal` summation over an iterator using `try_fold`, recording a structured
+/// `[<tag>] <context>: numeric overflow` validation error instead of panicking on overflow.
+pub(crate) fn checked_sum_dec<I: IntoIterator<Item = Decimal>>(
+    iter: I,
+    tag: &str,
+    context: &str,
+    errors: &mut Vec<String>,
+) -> Option<Decimal> {
+    match iter
+        .into_iter()
+        .try_fold(Decimal::ZERO, |acc, v| acc.checked_add(v))
+    {
+        Some(v) => Some(v),
+        None => {
+            errors.push(format!("[{tag}] {context}: numeric overflow"));
+            None
+        }
+    }
+}
+
+pub(crate) fn checked_add_assign_opt(
+    slot: &mut Option<Decimal>,
+    rhs: Decimal,
+    tag: &str,
+    context: &str,
+    errors: &mut Vec<String>,
+) {
+    if let Some(cur) = *slot {
+        match cur.checked_add(rhs) {
+            Some(next) => *slot = Some(next),
+            None => {
+                errors.push(format!("[{tag}] {context}: numeric overflow"));
+                *slot = None;
+            }
+        }
+    }
+}
+
+pub(crate) fn checked_sub_dec(
+    a: Decimal,
+    b: Decimal,
+    tag: &str,
+    context: &str,
+    errors: &mut Vec<String>,
+) -> Option<Decimal> {
+    match a.checked_sub(b) {
+        Some(v) => Some(v),
+        None => {
+            errors.push(format!("[{tag}] {context}: numeric overflow"));
+            None
+        }
+    }
+}
+
+pub(crate) fn checked_mul_dec(
+    a: Decimal,
+    b: Decimal,
+    tag: &str,
+    context: &str,
+    errors: &mut Vec<String>,
+) -> Option<Decimal> {
+    match a.checked_mul(b) {
+        Some(v) => Some(v),
+        None => {
+            errors.push(format!("[{tag}] {context}: numeric overflow"));
+            None
+        }
+    }
+}
+
+pub(crate) fn checked_div_dec(
+    a: Decimal,
+    b: Decimal,
+    tag: &str,
+    context: &str,
+    errors: &mut Vec<String>,
+) -> Option<Decimal> {
+    match a.checked_div(b) {
+        Some(v) => Some(v),
+        None => {
+            errors.push(format!("[{tag}] {context}: numeric overflow"));
+            None
+        }
+    }
+}

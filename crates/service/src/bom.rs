@@ -31,18 +31,20 @@ fn described(project: &Project, id: &str) -> Value {
     }
 }
 
-/// Every leaf `of` takes, `times` over: by part and unit, the quantity, and each assembly it is
+/// Every leaf and made part `of` takes, `times` over: by part and unit, the quantity, and each assembly it is
 /// used in with the quantity that assembly takes in all.
 fn roll(project: &Project, of: &Part, times: f64, depth: usize, out: &mut BTreeMap<(String, String), (f64, BTreeMap<String, f64>)>) {
     for item in &of.bom {
         let quantity = item.quantity * times;
-        match project.part(&item.part) {
-            Some(child) if assembly(child) && depth < DEEPEST && child.id != of.id => roll(project, child, quantity, depth + 1, out),
-            _ => {
-                let entry = out.entry((item.part.clone(), item.unit.clone())).or_default();
-                entry.0 += quantity;
-                *entry.1.entry(of.id.clone()).or_default() += quantity;
-            }
+        let child = project.part(&item.part).filter(|c| assembly(c) && depth < DEEPEST && c.id != of.id);
+        // A part made here from what its bom lists is a line to make, and its bom is followed.
+        if child.is_none_or(|c| c.kind == Kind::Made) {
+            let entry = out.entry((item.part.clone(), item.unit.clone())).or_default();
+            entry.0 += quantity;
+            *entry.1.entry(of.id.clone()).or_default() += quantity;
+        }
+        if let Some(child) = child {
+            roll(project, child, quantity, depth + 1, out);
         }
     }
 }
@@ -98,6 +100,10 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
     if of.is_empty() {
         return Err(not_found("the project has no assembly: no part lists a bom").hint("give a part a bom in the catalog (bomcad reference project)"));
     }
+    let mut view = json!({ "view": "build", "quantity": times as u64 });
+    if let [one] = &of[..] {
+        view["name"] = json!(one.id);
+    }
     let assemblies: Vec<Value> = of
         .iter()
         .map(|p| {
@@ -116,7 +122,7 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
                 a
             })
             .collect();
-        return Ok(json!({ "of": assemblies, "tree": items, "view": { "view": "parts" } }));
+        return Ok(json!({ "of": assemblies, "tree": items, "view": view }));
     }
     let mut rolled = BTreeMap::new();
     for p in &of {
@@ -138,5 +144,5 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
         line["used_in"] = json!([]);
         groups.entry("tools").or_default().push(line);
     }
-    Ok(json!({ "of": assemblies, "make": groups["make"], "buy": groups["buy"], "tools": groups["tools"], "other": groups["other"], "view": { "view": "parts" } }))
+    Ok(json!({ "of": assemblies, "make": groups["make"], "buy": groups["buy"], "tools": groups["tools"], "other": groups["other"], "view": view }))
 }

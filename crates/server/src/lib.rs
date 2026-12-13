@@ -6,6 +6,7 @@
 //! browser workbench & 3D `<bomcad-viewer>` assets.
 
 pub mod books_routes;
+mod engineering;
 pub mod odata_rbac;
 pub mod ops_api;
 pub mod phase2_ops;
@@ -13,6 +14,8 @@ pub mod phase2_routes;
 pub mod phase2_state;
 pub mod phase3_routes;
 pub mod rbac;
+mod review;
+pub mod revisions;
 pub mod routes;
 pub mod state;
 pub mod workspace;

@@ -33,7 +33,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::de_eu::{is_eu_member_state, validate_eu_vat_id};
 use crate::xml_util::{
-    escape_xml, format_tax_fixed, format_unit_price_fixed, round_tax, schemas_dir, validate_xsd,
+    checked_add_assign_opt, checked_add_dec, checked_div_dec, checked_mul_dec,
+    checked_sub_assign_opt, checked_sub_dec, checked_sum_dec, escape_xml, format_tax_fixed,
+    format_unit_price_fixed, round_tax, schemas_dir, validate_xsd,
 };
 
 pub const CII_RSM_NS: &str = "urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100";
@@ -1580,12 +1582,16 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
         );
     }
 
-    let lines_sum: Decimal = parsed_lines
-        .iter()
-        .filter_map(|l| l.line_total)
-        .sum();
+    let lines_sum_opt = checked_sum_dec(
+        parsed_lines.iter().filter_map(|l| l.line_total),
+        "FR-Math",
+        "BR-CO-10 sum(Line LineTotalAmount)",
+        errors,
+    );
     if let Some(lta) = sum_line_total {
-        if round_tax(lta, 2) != round_tax(lines_sum, 2) {
+        if let Some(lines_sum) = lines_sum_opt
+            && round_tax(lta, 2) != round_tax(lines_sum, 2)
+        {
             errors.push(format!(
                 "[BR-CO-10] Header LineTotalAmount ({lta}) != sum(Line LineTotalAmount) ({lines_sum})"
             ));
@@ -1597,30 +1603,36 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
     // BR-CO-11 / BR-CO-12: Document-level allowances & charges reconciliation.
     let allowance_total = sum_allowance_total.unwrap_or(Decimal::ZERO);
     let charge_total = sum_charge_total.unwrap_or(Decimal::ZERO);
-    let sum_doc_allowances: Decimal = round_tax(
+    let sum_doc_allowances_opt = checked_sum_dec(
         doc_allowance_charges
             .iter()
             .filter(|ac| ac.charge_indicator == Some(false))
-            .filter_map(|ac| ac.actual_amount)
-            .sum::<Decimal>(),
-        2,
-    );
-    let sum_doc_charges: Decimal = round_tax(
+            .filter_map(|ac| ac.actual_amount),
+        "FR-Math",
+        "BR-CO-11 sum(document allowances)",
+        errors,
+    )
+    .map(|v| round_tax(v, 2));
+    let sum_doc_charges_opt = checked_sum_dec(
         doc_allowance_charges
             .iter()
             .filter(|ac| ac.charge_indicator == Some(true))
-            .filter_map(|ac| ac.actual_amount)
-            .sum::<Decimal>(),
-        2,
-    );
-    if (sum_allowance_total.is_some() || !sum_doc_allowances.is_zero())
+            .filter_map(|ac| ac.actual_amount),
+        "FR-Math",
+        "BR-CO-12 sum(document charges)",
+        errors,
+    )
+    .map(|v| round_tax(v, 2));
+    if let Some(sum_doc_allowances) = sum_doc_allowances_opt
+        && (sum_allowance_total.is_some() || !sum_doc_allowances.is_zero())
         && round_tax(allowance_total, 2) != sum_doc_allowances
     {
         errors.push(format!(
             "[BR-CO-11] Header AllowanceTotalAmount ({allowance_total}) != sum(document allowances) ({sum_doc_allowances})"
         ));
     }
-    if (sum_charge_total.is_some() || !sum_doc_charges.is_zero())
+    if let Some(sum_doc_charges) = sum_doc_charges_opt
+        && (sum_charge_total.is_some() || !sum_doc_charges.is_zero())
         && round_tax(charge_total, 2) != sum_doc_charges
     {
         errors.push(format!(
@@ -1628,9 +1640,10 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
         ));
     }
 
-    let mut tax_basis_sum = Decimal::ZERO;
-    let mut tax_calc_sum = Decimal::ZERO;
-    let mut header_basis_by_group: BTreeMap<(String, Option<Decimal>), Decimal> = BTreeMap::new();
+    let mut tax_basis_sum = Some(Decimal::ZERO);
+    let mut tax_calc_sum = Some(Decimal::ZERO);
+    let mut header_basis_by_group: BTreeMap<(String, Option<Decimal>), Option<Decimal>> =
+        BTreeMap::new();
     for (idx, tax) in header_taxes.iter().enumerate() {
         let cat = tax.category_code.as_str();
         if !matches!(cat, "S" | "Z" | "E" | "AE" | "K" | "G" | "O" | "L" | "M") {
@@ -1640,10 +1653,31 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
         }
         let basis = tax.basis_amount.unwrap_or(Decimal::ZERO);
         let calc = tax.calculated_amount.unwrap_or(Decimal::ZERO);
-        tax_basis_sum += basis;
-        tax_calc_sum += calc;
+        checked_add_assign_opt(
+            &mut tax_basis_sum,
+            basis,
+            "FR-Math",
+            "sum(ApplicableTradeTax/BasisAmount)",
+            errors,
+        );
+        checked_add_assign_opt(
+            &mut tax_calc_sum,
+            calc,
+            "FR-Math",
+            "sum(ApplicableTradeTax/CalculatedAmount)",
+            errors,
+        );
         let group_key = cii_en16931_tax_group_key(&tax.category_code, tax.rate_percent);
-        *header_basis_by_group.entry(group_key).or_insert(Decimal::ZERO) += basis;
+        let slot = header_basis_by_group
+            .entry(group_key)
+            .or_insert(Some(Decimal::ZERO));
+        checked_add_assign_opt(
+            slot,
+            basis,
+            "FR-Math",
+            "header ApplicableTradeTax group sum",
+            errors,
+        );
 
         if let Some(code_raw) = tax.exemption_reason_code.as_deref() {
             let code = code_raw.trim().to_ascii_uppercase();
@@ -1711,11 +1745,25 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
         }
 
         let rate_pct = tax.rate_percent.unwrap_or(Decimal::ZERO);
-        let expected_calc = round_tax(basis * (rate_pct / Decimal::from(100)), 2);
-        if round_tax(calc, 2) != expected_calc {
-            errors.push(format!(
-                "[BR-CO-17] ApplicableTradeTax[{idx}] CalculatedAmount ({calc}) != BasisAmount ({basis}) * Rate ({rate_pct}%) = {expected_calc}"
-            ));
+        if let Some(rate_frac) = checked_div_dec(
+            rate_pct,
+            Decimal::from(100),
+            "FR-Math",
+            &format!("BR-CO-17 ApplicableTradeTax[{idx}] Rate / 100"),
+            errors,
+        ) && let Some(raw_calc) = checked_mul_dec(
+            basis,
+            rate_frac,
+            "FR-Math",
+            &format!("BR-CO-17 ApplicableTradeTax[{idx}] BasisAmount * Rate"),
+            errors,
+        ) {
+            let expected_calc = round_tax(raw_calc, 2);
+            if round_tax(calc, 2) != expected_calc {
+                errors.push(format!(
+                    "[BR-CO-17] ApplicableTradeTax[{idx}] CalculatedAmount ({calc}) != BasisAmount ({basis}) * Rate ({rate_pct}%) = {expected_calc}"
+                ));
+            }
         }
         if cat == "AE" {
             if buyer_vat_ids.is_empty() || buyer_vat_ids.iter().any(|v| v.trim().is_empty()) {
@@ -1732,7 +1780,8 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
 
     // Reconcile line sums + document charges - document allowances per (CategoryCode, RateApplicablePercent)
     // against header ApplicableTradeTax/BasisAmount (BR-S/Z/E/AE/K/G/O-08), enforcing BR-CL-18 on all lines/ACs.
-    let mut expected_basis_by_group: BTreeMap<(String, Option<Decimal>), Decimal> = BTreeMap::new();
+    let mut expected_basis_by_group: BTreeMap<(String, Option<Decimal>), Option<Decimal>> =
+        BTreeMap::new();
     for (idx, line) in parsed_lines.iter().enumerate() {
         let line_cat = line.category_code.trim();
         if !matches!(line_cat, "S" | "Z" | "E" | "AE" | "K" | "G" | "O" | "L" | "M") {
@@ -1742,8 +1791,16 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
             ));
         }
         let key = cii_en16931_tax_group_key(&line.category_code, line.rate_percent);
-        *expected_basis_by_group.entry(key).or_insert(Decimal::ZERO) +=
-            line.line_total.unwrap_or(Decimal::ZERO);
+        let slot = expected_basis_by_group
+            .entry(key)
+            .or_insert(Some(Decimal::ZERO));
+        checked_add_assign_opt(
+            slot,
+            line.line_total.unwrap_or(Decimal::ZERO),
+            "FR-Math",
+            "expected basis group sum",
+            errors,
+        );
     }
     for (idx, ac) in doc_allowance_charges.iter().enumerate() {
         let ac_cat = ac.category_code.trim();
@@ -1755,10 +1812,16 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
         }
         let amt = ac.actual_amount.unwrap_or(Decimal::ZERO);
         let key = cii_en16931_tax_group_key(&ac.category_code, ac.rate_percent);
-        let entry = expected_basis_by_group.entry(key).or_insert(Decimal::ZERO);
+        let slot = expected_basis_by_group
+            .entry(key)
+            .or_insert(Some(Decimal::ZERO));
         match ac.charge_indicator {
-            Some(true) => *entry += amt,
-            Some(false) => *entry -= amt,
+            Some(true) => {
+                checked_add_assign_opt(slot, amt, "FR-Math", "AllowanceCharge group sum", errors);
+            }
+            Some(false) => {
+                checked_sub_assign_opt(slot, amt, "FR-Math", "AllowanceCharge group sub", errors);
+            }
             None => {}
         }
     }
@@ -1774,7 +1837,7 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
             expected_basis_by_group.get(&key),
             header_basis_by_group.get(&key),
         ) {
-            (Some(&exp), Some(&act)) => {
+            (Some(&Some(exp)), Some(&Some(act))) => {
                 let exp_r = round_tax(exp, 2);
                 let act_r = round_tax(act, 2);
                 if act_r != exp_r {
@@ -1784,7 +1847,7 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
                     ));
                 }
             }
-            (Some(&exp), None) => {
+            (Some(&Some(exp)), None) => {
                 errors.push(format!(
                     "[{rule}] missing header ApplicableTradeTax for category '{}' rate {:?} (expected BasisAmount {})",
                     key.0,
@@ -1792,7 +1855,7 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
                     round_tax(exp, 2)
                 ));
             }
-            (None, Some(&act)) => {
+            (None, Some(&Some(act))) => {
                 errors.push(format!(
                     "[{rule}] unexpected header ApplicableTradeTax for category '{}' rate {:?} with BasisAmount {} (no matching invoice lines or document allowances/charges)",
                     key.0,
@@ -1800,7 +1863,7 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
                     round_tax(act, 2)
                 ));
             }
-            (None, None) => {}
+            _ => {}
         }
     }
 
@@ -1824,16 +1887,36 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
     // BR-CO-13: TaxBasisTotalAmount == LineTotalAmount - AllowanceTotalAmount + ChargeTotalAmount
     //           == sum(ApplicableTradeTax/BasisAmount).
     if let Some(tbt) = sum_tax_basis {
-        let base_lta = sum_line_total.unwrap_or(lines_sum);
-        let expected_tbt = round_tax(base_lta - allowance_total + charge_total, 2);
-        if round_tax(tbt, 2) != expected_tbt {
-            errors.push(format!(
-                "[BR-CO-13] TaxBasisTotalAmount ({tbt}) != LineTotalAmount ({base_lta}) - AllowanceTotalAmount ({allowance_total}) + ChargeTotalAmount ({charge_total}) = {expected_tbt}"
-            ));
+        if let Some(base_lta) = sum_line_total.or(lines_sum_opt)
+            && let Some(raw_tbt) = checked_sub_dec(
+                base_lta,
+                allowance_total,
+                "FR-Math",
+                "BR-CO-13 LineTotalAmount - AllowanceTotalAmount",
+                errors,
+            )
+            .and_then(|v| {
+                checked_add_dec(
+                    v,
+                    charge_total,
+                    "FR-Math",
+                    "BR-CO-13 + ChargeTotalAmount",
+                    errors,
+                )
+            })
+        {
+            let expected_tbt = round_tax(raw_tbt, 2);
+            if round_tax(tbt, 2) != expected_tbt {
+                errors.push(format!(
+                    "[BR-CO-13] TaxBasisTotalAmount ({tbt}) != LineTotalAmount ({base_lta}) - AllowanceTotalAmount ({allowance_total}) + ChargeTotalAmount ({charge_total}) = {expected_tbt}"
+                ));
+            }
         }
-        if round_tax(tbt, 2) != round_tax(tax_basis_sum, 2) {
+        if let Some(tbs) = tax_basis_sum
+            && round_tax(tbt, 2) != round_tax(tbs, 2)
+        {
             errors.push(format!(
-                "[BR-CO-13] TaxBasisTotalAmount ({tbt}) != sum(ApplicableTradeTax/BasisAmount) ({tax_basis_sum})"
+                "[BR-CO-13] TaxBasisTotalAmount ({tbt}) != sum(ApplicableTradeTax/BasisAmount) ({tbs})"
             ));
         }
     } else {
@@ -1841,28 +1924,40 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
     }
 
     // BR-CO-14: Always evaluate even when optional <ram:TaxTotalAmount> is omitted.
-    let tax_calc_sum_r = round_tax(tax_calc_sum, 2);
-    if let Some(tt) = sum_tax_total {
-        if round_tax(tt, 2) != tax_calc_sum_r {
+    if let Some(tcs) = tax_calc_sum {
+        let tax_calc_sum_r = round_tax(tcs, 2);
+        if let Some(tt) = sum_tax_total {
+            if round_tax(tt, 2) != tax_calc_sum_r {
+                errors.push(format!(
+                    "[BR-CO-14] TaxTotalAmount ({tt}) != sum(ApplicableTradeTax/CalculatedAmount) ({tcs})"
+                ));
+            }
+        } else if !tax_calc_sum_r.is_zero() {
             errors.push(format!(
-                "[BR-CO-14] TaxTotalAmount ({tt}) != sum(ApplicableTradeTax/CalculatedAmount) ({tax_calc_sum})"
+                "[BR-CO-14] missing TaxTotalAmount in invoice currency '{invoice_currency}' when sum(ApplicableTradeTax/CalculatedAmount) is {tax_calc_sum_r}"
             ));
         }
-    } else if !tax_calc_sum_r.is_zero() {
-        errors.push(format!(
-            "[BR-CO-14] missing TaxTotalAmount in invoice currency '{invoice_currency}' when sum(ApplicableTradeTax/CalculatedAmount) is {tax_calc_sum_r}"
-        ));
     }
 
     // BR-CO-15: GrandTotalAmount == TaxBasisTotalAmount + TaxTotalAmount (or tax_calc_sum if omitted).
-    let effective_tax_total = sum_tax_total.unwrap_or(tax_calc_sum);
+    let effective_tax_total_opt = sum_tax_total.or(tax_calc_sum);
     match (sum_tax_basis, sum_grand_total) {
         (Some(tbt), Some(gt)) => {
-            let expected_gt = round_tax(tbt + effective_tax_total, 2);
-            if round_tax(gt, 2) != expected_gt {
-                errors.push(format!(
-                    "[BR-CO-15] GrandTotalAmount ({gt}) != TaxBasisTotalAmount ({tbt}) + TaxTotal ({effective_tax_total}) = {expected_gt}"
-                ));
+            if let Some(effective_tax_total) = effective_tax_total_opt
+                && let Some(raw_gt) = checked_add_dec(
+                    tbt,
+                    effective_tax_total,
+                    "FR-Math",
+                    "BR-CO-15 TaxBasisTotalAmount + TaxTotal",
+                    errors,
+                )
+            {
+                let expected_gt = round_tax(raw_gt, 2);
+                if round_tax(gt, 2) != expected_gt {
+                    errors.push(format!(
+                        "[BR-CO-15] GrandTotalAmount ({gt}) != TaxBasisTotalAmount ({tbt}) + TaxTotal ({effective_tax_total}) = {expected_gt}"
+                    ));
+                }
             }
         }
         (_, None) => {
@@ -1876,11 +1971,28 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
         (Some(gt), Some(due)) => {
             let prepaid = sum_prepaid.unwrap_or(Decimal::ZERO);
             let rounding = sum_rounding.unwrap_or(Decimal::ZERO);
-            let expected_due = round_tax(gt - prepaid + rounding, 2);
-            if round_tax(due, 2) != expected_due {
-                errors.push(format!(
-                    "[BR-CO-16] DuePayableAmount ({due}) != GrandTotalAmount ({gt}) - TotalPrepaidAmount ({prepaid}) + RoundingAmount ({rounding}) = {expected_due}"
-                ));
+            if let Some(raw_due) = checked_sub_dec(
+                gt,
+                prepaid,
+                "FR-Math",
+                "BR-CO-16 GrandTotalAmount - TotalPrepaidAmount",
+                errors,
+            )
+            .and_then(|v| {
+                checked_add_dec(
+                    v,
+                    rounding,
+                    "FR-Math",
+                    "BR-CO-16 + RoundingAmount",
+                    errors,
+                )
+            }) {
+                let expected_due = round_tax(raw_due, 2);
+                if round_tax(due, 2) != expected_due {
+                    errors.push(format!(
+                        "[BR-CO-16] DuePayableAmount ({due}) != GrandTotalAmount ({gt}) - TotalPrepaidAmount ({prepaid}) + RoundingAmount ({rounding}) = {expected_due}"
+                    ));
+                }
             }
         }
         (_, None) => {
@@ -2346,7 +2458,7 @@ pub fn validate_fec_export(filename: &str, content: &str) -> ValidationReport {
         ));
     }
 
-    let mut entry_balances: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
+    let mut entry_balances: BTreeMap<String, (Option<Decimal>, Option<Decimal>)> = BTreeMap::new();
     let mut entry_header_meta: BTreeMap<String, (String, Option<NaiveDate>)> = BTreeMap::new();
     let mut seen_closed_entries: BTreeSet<String> = BTreeSet::new();
     let mut active_entry: Option<String> = None;
@@ -2467,10 +2579,22 @@ pub fn validate_fec_export(filename: &str, content: &str) -> ValidationReport {
                     ));
                 }
                 let entry = entry_balances
-                    .entry(ec_num)
-                    .or_insert((Decimal::ZERO, Decimal::ZERO));
-                entry.0 += debit;
-                entry.1 += credit;
+                    .entry(ec_num.clone())
+                    .or_insert((Some(Decimal::ZERO), Some(Decimal::ZERO)));
+                checked_add_assign_opt(
+                    &mut entry.0,
+                    debit,
+                    "FEC-Math",
+                    &format!("EcritureNum '{ec_num}' row {row_no} sum(Debit)"),
+                    &mut errors,
+                );
+                checked_add_assign_opt(
+                    &mut entry.1,
+                    credit,
+                    "FEC-Math",
+                    &format!("EcritureNum '{ec_num}' row {row_no} sum(Credit)"),
+                    &mut errors,
+                );
             }
             (d, c) => {
                 if let Err(e) = d {
@@ -2507,9 +2631,11 @@ pub fn validate_fec_export(filename: &str, content: &str) -> ValidationReport {
     }
 
     for (ec_num, (debits, credits)) in &entry_balances {
-        if *debits != *credits {
+        if let (Some(d), Some(c)) = (*debits, *credits)
+            && d != c
+        {
             errors.push(format!(
-                "[FEC-Balance] EcritureNum '{ec_num}' unbalanced: sum(Debit)={debits} != sum(Credit)={credits}"
+                "[FEC-Balance] EcritureNum '{ec_num}' unbalanced: sum(Debit)={d} != sum(Credit)={c}"
             ));
         }
     }

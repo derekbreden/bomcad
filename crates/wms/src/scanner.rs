@@ -852,6 +852,7 @@ impl ScanSession {
     ) -> WmsResult<(WmsProjection, u64, DateTime<Utc>)> {
         let stream_id = self.plant_stream_id();
         let existing = store.query(&EventFilter {
+            company: Some(self.company.clone()),
             plant: Some(self.plant.clone()),
             aggregate_type: Some(WMS_AGGREGATE_TYPE.to_string()),
             ..Default::default()
@@ -866,7 +867,7 @@ impl ScanSession {
             Some(prev) if base <= prev => prev + Duration::microseconds(1),
             _ => base,
         };
-        let proj = WmsProjection::replay_events(&self.plant, &existing)?;
+        let proj = WmsProjection::replay_events_for_company(&self.company, &self.plant, &existing)?;
         Ok((proj, expected_version, next_ts))
     }
 
@@ -999,6 +1000,12 @@ impl ScanSession {
                 .waves
                 .get(wave_id)
                 .ok_or_else(|| WmsError::NotFound(format!("wave '{wave_id}' not found")))?;
+            if wave.company != self.company || wave.plant != self.plant {
+                return Err(WmsError::Validation(format!(
+                    "wave '{}' belongs to {}/{}, cannot release from session {}/{}",
+                    wave.wave_id, wave.company, wave.plant, self.company, self.plant
+                )));
+            }
             if !wave.status.can_transition_to(WaveStatus::Released) {
                 return Err(WmsError::InvalidWaveState {
                     wave_id: wave_id.to_string(),
@@ -1206,7 +1213,7 @@ impl ScanSession {
                 weight_kg,
             } => {
                 self.require_post_stock()?;
-                let proj = WmsProjection::replay(store, &self.plant)?;
+                let proj = WmsProjection::replay_for_company(store, &self.company, &self.plant)?;
                 let bin = proj
                     .resolve_bin_barcode(&bin_barcode)
                     .ok_or_else(|| WmsError::UnknownBinBarcode(bin_barcode.clone()))?;
@@ -1364,6 +1371,12 @@ impl ScanSession {
                 .waves
                 .get(wave_id)
                 .ok_or_else(|| WmsError::NotFound(format!("wave '{wave_id}' not found")))?;
+            if wave.company != self.company || wave.plant != self.plant {
+                return Err(WmsError::Validation(format!(
+                    "wave '{}' belongs to {}/{}, cannot pick from session {}/{}",
+                    wave.wave_id, wave.company, wave.plant, self.company, self.plant
+                )));
+            }
             if !matches!(wave.status, WaveStatus::Released | WaveStatus::Picking) {
                 return Err(WmsError::InvalidWaveState {
                     wave_id: wave_id.to_string(),
@@ -1523,6 +1536,12 @@ impl ScanSession {
             let hu = proj.resolve_handling_unit(lpn_input).ok_or_else(|| {
                 WmsError::NotFound(format!("handling unit '{lpn_input}' not found"))
             })?;
+            if hu.company != self.company || hu.plant != self.plant {
+                return Err(WmsError::Validation(format!(
+                    "handling unit '{}' belongs to {}/{}, cannot pack from session {}/{}",
+                    hu.lpn, hu.company, hu.plant, self.company, self.plant
+                )));
+            }
             if hu.status != HandlingUnitStatus::Open {
                 return Err(WmsError::InvalidHandlingUnitState {
                     lpn: hu.lpn.clone(),
@@ -1717,6 +1736,13 @@ impl ScanSession {
                         }
                         _ => counted_qty,
                     };
+                    if slot.reserved_qty > Decimal::ZERO && counted_in_slot_unit < slot.reserved_qty
+                    {
+                        return Err(WmsError::Validation(format!(
+                            "cannot cycle count bin '{}' part '{}' below reserved_qty ({} < {}) while open pick tasks hold reservations on this slot",
+                            bin.bin_id, part_id, counted_in_slot_unit, slot.reserved_qty
+                        )));
+                    }
                     let new_weight = if counted_in_slot_unit.is_zero() {
                         Decimal::ZERO
                     } else if slot.qty > Decimal::ZERO {
@@ -1903,6 +1929,12 @@ impl ScanSession {
             let hu = proj.resolve_handling_unit(lpn_input).ok_or_else(|| {
                 WmsError::NotFound(format!("handling unit '{lpn_input}' not found"))
             })?;
+            if hu.company != self.company || hu.plant != self.plant {
+                return Err(WmsError::Validation(format!(
+                    "handling unit '{}' belongs to {}/{}, cannot ship from session {}/{}",
+                    hu.lpn, hu.company, hu.plant, self.company, self.plant
+                )));
+            }
 
             let mut shipped_hu = hu.clone();
             shipped_hu.mark_shipped(carrier.clone(), tracking_no.clone(), ts)?;
@@ -2066,11 +2098,47 @@ impl WmsProjection {
         Self::replay_events(plant, &events)
     }
 
+    /// Deterministically replays all `wms.*` events for `(company, plant)` from any [`EventStore`].
+    pub fn replay_for_company(
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        plant: &PlantId,
+    ) -> WmsResult<Self> {
+        let events = store.query(&EventFilter {
+            company: Some(company.clone()),
+            plant: Some(plant.clone()),
+            aggregate_type: Some(WMS_AGGREGATE_TYPE.to_string()),
+            ..Default::default()
+        })?;
+        Self::replay_events_for_company(company, plant, &events)
+    }
+
     /// Deterministically replays an explicit slice of [`EventEnvelope`]s for `plant`.
     pub fn replay_events(plant: &PlantId, envelopes: &[EventEnvelope]) -> WmsResult<Self> {
+        Self::replay_events_filtered(None, plant, envelopes)
+    }
+
+    /// Deterministically replays an explicit slice of [`EventEnvelope`]s strictly for `(company, plant)`.
+    pub fn replay_events_for_company(
+        company: &CompanyCode,
+        plant: &PlantId,
+        envelopes: &[EventEnvelope],
+    ) -> WmsResult<Self> {
+        Self::replay_events_filtered(Some(company), plant, envelopes)
+    }
+
+    fn replay_events_filtered(
+        company: Option<&CompanyCode>,
+        plant: &PlantId,
+        envelopes: &[EventEnvelope],
+    ) -> WmsResult<Self> {
         let mut ordered: Vec<&EventEnvelope> = envelopes
             .iter()
-            .filter(|e| e.plant.as_ref() == Some(plant) && e.aggregate_type == WMS_AGGREGATE_TYPE)
+            .filter(|e| {
+                e.plant.as_ref() == Some(plant)
+                    && e.aggregate_type == WMS_AGGREGATE_TYPE
+                    && company.is_none_or(|c| &e.company == c)
+            })
             .collect();
         ordered.sort_by(|a, b| a.occurred_at.cmp(&b.occurred_at).then(a.id.cmp(&b.id)));
 
@@ -2160,10 +2228,30 @@ impl WmsProjection {
             }
             events::WAVE_CREATED => {
                 let p: WaveCreatedPayload = serde_json::from_value(env.payload.clone())?;
+                if p.wave.company != env.company || env.plant.as_ref() != Some(&p.wave.plant) {
+                    return Err(WmsError::Validation(format!(
+                        "wave '{}' tenant {}/{} does not match event envelope {}/{:?}",
+                        p.wave.wave_id, p.wave.company, p.wave.plant, env.company, env.plant
+                    )));
+                }
+                if self.waves.contains_key(&p.wave.wave_id) {
+                    return Err(WmsError::Validation(format!(
+                        "duplicate wave '{}' on replay",
+                        p.wave.wave_id
+                    )));
+                }
                 self.waves.insert(p.wave.wave_id.clone(), p.wave);
             }
             events::WAVE_RELEASED => {
                 let p: WaveReleasedPayload = serde_json::from_value(env.payload.clone())?;
+                if let Some(wave) = self.waves.get(&p.wave_id)
+                    && wave.company != env.company
+                {
+                    return Err(WmsError::Validation(format!(
+                        "cross-tenant wave release rejected for '{}' (owned by '{}', event by '{}')",
+                        p.wave_id, wave.company, env.company
+                    )));
+                }
                 for task in &p.tasks {
                     let slot_key = BinSlotKey::new(
                         task.bin_id.clone(),
@@ -2190,6 +2278,14 @@ impl WmsProjection {
             }
             events::PICK_CONFIRMED => {
                 let p: PickConfirmedPayload = serde_json::from_value(env.payload.clone())?;
+                if let Some(wave) = self.waves.get(&p.wave_id)
+                    && wave.company != env.company
+                {
+                    return Err(WmsError::Validation(format!(
+                        "cross-tenant pick rejected for wave '{}' (owned by '{}', event by '{}')",
+                        p.wave_id, wave.company, env.company
+                    )));
+                }
                 let slot_key = BinSlotKey::new(
                     p.bin_id.clone(),
                     p.part_id.clone(),
@@ -2267,11 +2363,42 @@ impl WmsProjection {
             }
             events::HU_CREATED => {
                 let p: HuCreatedPayload = serde_json::from_value(env.payload.clone())?;
+                if p.handling_unit.company != env.company
+                    || env.plant.as_ref() != Some(&p.handling_unit.plant)
+                {
+                    return Err(WmsError::Validation(format!(
+                        "handling unit '{}' tenant {}/{} does not match event envelope {}/{:?}",
+                        p.handling_unit.lpn,
+                        p.handling_unit.company,
+                        p.handling_unit.plant,
+                        env.company,
+                        env.plant
+                    )));
+                }
+                if self.handling_units.contains_key(&p.handling_unit.lpn)
+                    || self
+                        .handling_units
+                        .values()
+                        .any(|existing| existing.sscc18 == p.handling_unit.sscc18)
+                {
+                    return Err(WmsError::Validation(format!(
+                        "duplicate handling unit LPN '{}' or SSCC-18 '{}' on replay",
+                        p.handling_unit.lpn, p.handling_unit.sscc18
+                    )));
+                }
                 self.handling_units
                     .insert(p.handling_unit.lpn.clone(), p.handling_unit);
             }
             events::HU_PACKED => {
                 let p: HuPackedPayload = serde_json::from_value(env.payload.clone())?;
+                if let Some(hu) = self.handling_units.get(&p.lpn)
+                    && hu.company != env.company
+                {
+                    return Err(WmsError::Validation(format!(
+                        "cross-tenant pack rejected for handling unit '{}' (owned by '{}', event by '{}')",
+                        p.lpn, hu.company, env.company
+                    )));
+                }
                 let mut touched_waves: BTreeSet<String> = BTreeSet::new();
 
                 for slice in &p.slices {
@@ -2353,6 +2480,15 @@ impl WmsProjection {
                     p.bucket.clone(),
                     p.lot_id.clone(),
                 );
+                if let Some(slot) = self.slots.get(&slot_key) {
+                    let counted_in_slot = normalize_unit_qty(p.counted_qty, p.unit, slot.unit)?;
+                    if slot.reserved_qty > Decimal::ZERO && counted_in_slot < slot.reserved_qty {
+                        return Err(WmsError::Validation(format!(
+                            "cycle count for bin '{}' part '{}' ({}) cannot go below reserved_qty ({})",
+                            p.bin_id, p.part_id, counted_in_slot, slot.reserved_qty
+                        )));
+                    }
+                }
                 if p.counted_qty.is_zero() {
                     self.slots.remove(&slot_key);
                 } else if let Some(slot) = self.slots.get_mut(&slot_key) {
@@ -2398,6 +2534,14 @@ impl WmsProjection {
             }
             events::HU_SHIPPED => {
                 let p: HuShippedPayload = serde_json::from_value(env.payload.clone())?;
+                if let Some(hu) = self.handling_units.get(&p.lpn)
+                    && hu.company != env.company
+                {
+                    return Err(WmsError::Validation(format!(
+                        "cross-tenant ship rejected for handling unit '{}' (owned by '{}', event by '{}')",
+                        p.lpn, hu.company, env.company
+                    )));
+                }
                 let mut affected_waves: Vec<String> = Vec::new();
                 if let Some(hu) = self.handling_units.get_mut(&p.lpn) {
                     hu.mark_shipped(p.carrier, p.tracking_no, p.shipped_at)?;

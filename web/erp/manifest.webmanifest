@@ -1,0 +1,16 @@
+{
+  "id": "./",
+  "name": "Bomcad",
+  "short_name": "Bomcad",
+  "description": "Open your connected Bomcad workspace, manage operations and review company books.",
+  "lang": "en",
+  "scope": "./",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f5f7f8",
+  "theme_color": "#007a76",
+  "icons": [
+    { "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ]
+}

@@ -294,10 +294,8 @@ export async function renderCompliance(stage, ctx, isStale) {
     stage.innerHTML = `
       <div class="view-header">
         <div>
-          <h1 class="view-title">7-Country Statutory Compliance &amp; Printable PDFs</h1>
-          <p class="view-subtitle">
-            US Sales Tax · DE XRechnung/Peppol/GoBD · MX CFDI 4.0 + Pagos 2.0 + Cancel · FR Factur-X CII + FEC · IT FatturaPA · BR NF-e 4.00 · IN GST e-Invoice v1.1
-          </p>
+          <h1 class="view-title">Compliance</h1>
+          <p class="view-subtitle">Check invoices and prepare the files required for each country.</p>
         </div>
         <div class="view-actions">
           <button type="button" class="btn btn-subtle btn-sm" id="comp-open-pdf-drawer">

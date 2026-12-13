@@ -653,33 +653,50 @@ fn find_comp_desc(comp: &bomcad_field::AsBuiltComponent, part_id: &str) -> Optio
 
 /// Strips an optional leading `compliance/` prefix so records persisted relative to workspace root
 /// (`compliance/mx-cfdi-001.xml`) and relative to `<workspace>/compliance/` (`mx-cfdi-001.xml`)
-/// resolve and deduplicate consistently.
+/// resolve and deduplicate consistently — while preserving the `compliance/` prefix whenever the
+/// remainder starts with `docs/` so `compliance/docs/...` is NEVER confused with `<workspace>/docs/...`.
 pub fn normalize_compliance_rel(raw: &str) -> &str {
     let trimmed = raw.trim();
-    trimmed
+    if let Some(rest) = trimmed
         .strip_prefix("compliance/")
         .or_else(|| trimmed.strip_prefix("compliance\\"))
-        .unwrap_or(trimmed)
+    {
+        let rest_lower = rest.to_ascii_lowercase();
+        if rest_lower.starts_with("docs/") || rest_lower.starts_with("docs\\") {
+            trimmed
+        } else {
+            rest
+        }
+    } else {
+        trimmed
+    }
 }
 
 /// Discovers any compliance `.xml` / `.json` files under `<workspace>/compliance/` that are not
-/// already present in `records`.
+/// already present in `records`. Strictly confines directory traversal to non-symlinked entries
+/// inside the canonicalized workspace root.
 pub fn discover_compliance_records(workspace: &Path, records: &mut Vec<ComplianceRecord>) {
     for r in records.iter_mut() {
         let normalized = r.filename.replace('\\', "/");
         r.filename = normalize_compliance_rel(&normalized).to_string();
     }
-    let comp_dir = workspace.join("compliance");
-    if !comp_dir.is_dir() {
+    let canon_ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let comp_dir = canon_ws.join("compliance");
+    let Some(real_comp_dir) = crate::state::verify_confined_real_dir(&comp_dir, &canon_ws) else {
         return;
-    }
+    };
     let known: BTreeSet<String> = records.iter().map(|r| r.filename.clone()).collect();
     let mut discovered = Vec::new();
-    collect_compliance_files(&comp_dir, &comp_dir, &mut discovered);
+    collect_compliance_files(&canon_ws, &real_comp_dir, &real_comp_dir, &mut discovered);
     discovered.sort();
 
     for rel in discovered {
-        if known.contains(&rel) {
+        let stored_filename = if rel.to_ascii_lowercase().starts_with("docs/") {
+            format!("compliance/{rel}")
+        } else {
+            rel.clone()
+        };
+        if known.contains(&stored_filename) {
             continue;
         }
         let lower = rel.to_ascii_lowercase();
@@ -715,7 +732,7 @@ pub fn discover_compliance_records(workspace: &Path, records: &mut Vec<Complianc
         } else {
             continue;
         };
-        let id = rel
+        let id = stored_filename
             .replace(['/', '\\', '.'], "-")
             .trim_matches('-')
             .to_string();
@@ -723,7 +740,7 @@ pub fn discover_compliance_records(workspace: &Path, records: &mut Vec<Complianc
             id,
             jurisdiction: jurisdiction.to_string(),
             format: format.to_string(),
-            filename: rel.clone(),
+            filename: stored_filename,
             invoice_id: Path::new(&rel)
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -740,20 +757,39 @@ pub fn discover_compliance_records(workspace: &Path, records: &mut Vec<Complianc
     }
 }
 
-fn collect_compliance_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
+fn collect_compliance_files(
+    canon_ws: &Path,
+    base: &Path,
+    dir: &Path,
+    out: &mut Vec<String>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            collect_compliance_files(base, &path, out);
-        } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(canon_entry) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon_entry.starts_with(canon_ws) || !canon_entry.starts_with(base) {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_compliance_files(canon_ws, base, &canon_entry, out);
+        } else if meta.is_file()
+            && let Some(ext) = canon_entry.extension().and_then(|e| e.to_str())
+        {
             let ext_lower = ext.to_ascii_lowercase();
-            if matches!(ext_lower.as_str(), "xml" | "json" | "txt" | "pdf") {
-                if let Ok(rel) = path.strip_prefix(base) {
-                    out.push(rel.to_string_lossy().replace('\\', "/"));
-                }
+            if matches!(ext_lower.as_str(), "xml" | "json" | "txt" | "pdf")
+                && let Ok(rel) = canon_entry.strip_prefix(base)
+            {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
             }
         }
     }

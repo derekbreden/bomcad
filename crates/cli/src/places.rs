@@ -325,6 +325,9 @@ pub fn checks_command(client: &Client, context: &Invocation, id: Option<&str>) -
         let state = c["state"].as_str().unwrap_or("").to_uppercase();
         let said = c["measured"].as_str().or(c["reason"].as_str()).unwrap_or("");
         text += &format!("{state:<10}  {:<width$}  {} · {said}\n", c["id"].as_str().unwrap_or(""), c["title"].as_str().unwrap_or(""));
+        if let Some(next) = c["next"].as_str().or(c["evidence"]["next"].as_str()) {
+            text += &format!("{:<10}  {:<width$}  next: {next}\n", "", "");
+        }
     }
     let count = |s: &str| checks.iter().filter(|c| c["state"] == s).count();
     text += &format!("{} passed, {} failed, {} unmeasured\n", count("pass"), count("fail"), count("unmeasured"));
@@ -349,7 +352,15 @@ fn subjects(result: &Value) -> Vec<String> {
             names.push(name.to_owned());
         }
     }
-    names.dedup();
+    for pair in data["overlaps"].as_array().into_iter().flatten() {
+        for side in ["a", "b", "part"] {
+            if let Some(name) = pair[side]["name"].as_str() {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|n| seen.insert(n.clone()));
     names
 }
 

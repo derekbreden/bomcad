@@ -1,0 +1,233 @@
+/* The stage can be narrower than the window when the sidebar is open. */
+.main-stage:not([data-active-route="engineering"]) {
+  container: workbench / inline-size;
+}
+.main-stage :is(.table-wrap, .fb01-lines-wrap, .ob52-matrix-wrap, .code-block),
+.drawer-body :is(.table-wrap, .code-block) {
+  min-width: 0;
+  max-width: 100%;
+  overscroll-behavior-inline: contain;
+}
+.main-stage .grid-2 > div:has(> table) {
+  min-width: 0;
+  overflow-x: auto;
+}
+
+/* The desktop journal uses one shared header. In a narrow stage each line
+   carries its own labels and remove action. */
+.fb01-line-grid > label { min-width: 0; }
+.fb01-line-grid > label input { width: 100%; }
+.fb01-line-number { display: none; }
+.fb01-line-grid > label span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+}
+@container workbench (max-width: 890px) {
+  .fb01-line-head { display: none; }
+  .fb01-line-grid[data-fb01-row] {
+    min-width: 0;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    border-top: 1px solid var(--line);
+    padding: 4px 2px 12px;
+  }
+  .fb01-line-number { display: block; }
+  .fb01-line-grid > button { grid-area: 1 / 2; justify-self: end; }
+  .fb01-line-grid > label { display: grid; gap: 4px; font-size: 12px; color: var(--fg-2); }
+  .fb01-line-grid > label:has([data-fb01-field="account"], [data-fb01-field="text"]) { grid-column: 1 / -1; }
+  .fb01-line-grid > label span { position: static; width: auto; height: auto; clip-path: none; }
+}
+
+@container workbench (max-width: 850px) {
+  .grid-2, .grid-3, .grid-split-wide, .grid-split-3d, .kiosk-3d-layout,
+  .field-hero-grid, .mes-hero-grid, .copilot-launch-grid, .topology-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .card-header, .mes-clearance-card-header, .tree-row, .banner { flex-wrap: wrap; }
+  .card-header > :not(:first-child) { max-width: 100%; flex-shrink: 1; }
+  .card-header > .row { justify-content: flex-start; }
+  .card-title, .view-actions, .viewer-meta-bar, .verdict-banner, .fb01-balance-bar,
+  .tree-row, .field, .field label, .control-label, .field-quote-pill, .endpoint-pill {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .form-grid { grid-template-columns: repeat(auto-fit, minmax(min(172px, 100%), 1fr)); }
+  .pm-equip-grid { grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr)); }
+  .mes-clearance-grid { grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); }
+  .kpi-label, .kpi-ccy-row, .field label, .control-group, .segmented { flex-wrap: wrap; }
+  .kpi-grid .kpi-value, .overview-metrics .kpi-value { font-size: clamp(16px, 4cqi, var(--kpi-val-fs)); }
+  .kpi-value, .kpi-meta, .kpi-label > span, .mes-station-sub {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    overflow: visible;
+  }
+  .mes-station-strip { grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); }
+  .ncr-lock-banner > div:first-child { min-width: 0 !important; }
+  .kiosk-timer-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .range-row input[type="range"] { min-width: 0; }
+}
+
+@container workbench (max-width: 540px) {
+  .view-actions { margin-left: 0; }
+  .view-header > div:first-child { flex-basis: 100%; }
+  .kpi-grid, .kpi-grid.kpi-grid-3, .kpi-grid.kpi-grid-5, .pdf-grid,
+  .mes-console-inputs, .mes-station-strip, .mes-console-metrics, .part360-cost-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .view-header .btn, .tab-bar .tab-btn { flex: 1 1 auto; }
+  .viewer-shell { min-height: 0; }
+  .viewer-shell bomcad-viewer { height: clamp(235px, 78cqi, 350px); }
+  .ob52-co-col { min-width: 106px; max-width: 125px; white-space: normal; overflow-wrap: anywhere; }
+
+  /* The overview's task list is easier to scan as a status and an action over the description. */
+  .table-wrap table:has([data-row-nav]), .table-wrap tbody:has([data-row-nav]) { display: block; }
+  .table-wrap tr[data-row-nav] {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: center;
+    gap: 4px;
+    padding: 9px 12px 14px;
+    border-block-end: 1px solid var(--line);
+  }
+  .table-wrap tr[data-row-nav] td {
+    min-width: 0;
+    width: auto !important;
+    white-space: normal !important;
+    overflow-wrap: anywhere;
+    padding: 0;
+    border: 0;
+  }
+  .table-wrap tr[data-row-nav] td:nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
+  .table-wrap tr[data-row-nav] td:last-child { grid-column: 2; grid-row: 1; }
+
+  .books-shell form[style*="grid-template-columns"] {
+    grid-template-columns: repeat(auto-fit, minmax(min(148px, 100%), 1fr)) !important;
+  }
+  .books-shell form .btn[type="submit"] { width: 100%; }
+  .books-shell .books-tool-list { max-width: calc(100cqi - 2px); }
+  .books-shell .books-approval { padding: 16px; grid-template-columns: minmax(0, 1fr); }
+  .books-shell .books-approval .view-actions { justify-content: end; }
+  .books-shell .books-heading { gap: 10px; }
+  .books-shell .books-columns .card-header { min-height: 0; }
+}
+@container workbench (max-width: 349px) {
+  .books-shell .books-period { grid-template-columns: 1fr auto; }
+  .books-shell .books-period label {
+    grid-column: 1 / -1;
+    grid-template-columns: 38px minmax(0, 1fr);
+    align-items: center;
+  }
+  .books-shell .books-totals dt { font-size: 12px; }
+  .overview-metrics .kpi-card { display: flex; flex-direction: column; }
+  .overview-metrics .kpi-value { text-align: left; }
+  .books-shell #books-create-vault-form { grid-template-columns: 1fr; }
+  .books-shell .books-heading .view-title { font-size: 20px; }
+}
+
+/* Give dense-mode users the same touch area without changing desktop row spacing. */
+@media (max-width: 1100px), (any-pointer: coarse) {
+  .main-stage:not([data-active-route="engineering"]), .drawer, .palette-modal {
+    --input-h: 44px;
+    --btn-h: 44px;
+    overflow-wrap: anywhere;
+  }
+  :is(#main-stage:not([data-active-route="engineering"]), #inspector-drawer, #command-palette)
+    :is(button, a, summary, .chip, .tree-row, .palette-item, label:has(input[type="checkbox"])) {
+    box-sizing: border-box;
+    min-height: 44px;
+    min-width: 44px;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    touch-action: manipulation;
+  }
+  :is(#main-stage, #inspector-drawer) :is(.tab-btn, .part-link, a:not(.btn), .segmented button) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  :is(#main-stage, #inspector-drawer) :is(.btn-sm, .btn-xs, .tab-btn, .chip) {
+    font-size: 13px;
+    line-height: 1.3;
+  }
+  #main-stage tr.clickable:not([data-row-nav]) { height: 44px; }
+  #main-stage :is(.mes-op-btn, .kiosk-btn, .kiosk-btn-lg) { min-height: 48px; }
+  #sidebar .nav-item, #sidebar .books-picker { min-height: 44px; }
+  #sidebar .books-picker { align-content: center; }
+  :is(#main-stage:not([data-active-route="engineering"]), #inspector-drawer, #command-palette)
+    :is(input:not([type="checkbox"], [type="radio"]), select, textarea) {
+    min-width: 0;
+    max-width: 100%;
+    font-size: 16px !important;
+  }
+  :is(#main-stage:not([data-active-route="engineering"]), #inspector-drawer, #command-palette)
+    :is(input:not([type="checkbox"], [type="radio"]), select) {
+    min-height: 44px !important;
+  }
+  #main-stage input:is([type="date"], [type="file"]) { width: 100%; }
+  #main-stage .books-period input { width: auto; }
+  #main-stage :is(.field, .row, .row-between, .card-toolbar, .view-actions, .control-group, .banner, .card-header, .stack) > :not(button, a, summary) {
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
+  #main-stage :is(.field, .books-shell form) label { font-size: 12px; }
+  #main-stage .badge { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+  #main-stage .table-wrap { overflow-wrap: normal; }
+  .drawer-body .table-wrap { overflow-wrap: normal; }
+  #main-stage .table-wrap table:not(.plant-table) .num { white-space: nowrap; }
+  .main-stage .data-table th:not(.num) { white-space: normal; }
+  .main-stage .table-wrap table:not(.plant-table) .badge { overflow-wrap: normal; }
+  #main-stage .kpi-grid .kpi-card { display: flex; flex-direction: column; align-items: stretch; }
+  #main-stage .kpi-grid :is(.kpi-label > span:first-child, .kpi-value, .kpi-meta) {
+    white-space: normal;
+    overflow: visible;
+    overflow-wrap: anywhere;
+    text-align: left;
+  }
+  .main-stage .kpi-grid .kpi-label { flex-wrap: wrap; }
+  #main-stage .overview-metrics .kpi-card { grid-template-columns: minmax(0, 1fr) auto; }
+  .drawer-header > div:first-child { min-width: 0; }
+  .drawer-actions, .palette-header { flex: none; }
+  .drawer-body, .palette-results { min-height: 0; overscroll-behavior-y: contain; }
+  .drawer-body, .sidebar, .main-stage { padding-bottom: max(20px, env(safe-area-inset-bottom)); }
+  .toast-region { max-width: calc(100vw - 24px); right: 12px; bottom: max(12px, env(safe-area-inset-bottom)); }
+  .toast { overflow-wrap: anywhere; }
+}
+
+@media (max-width: 600px) {
+  .main-stage, .drawer {
+    --card-gap: 14px;
+    --card-p: 14px 12px;
+    --card-header-p: 12px;
+    --card-toolbar-p: 10px 12px;
+    --row-px: 9px;
+    --kpi-gap: 9px;
+    --kpi-p: 12px;
+  }
+  #main-stage[data-active-route="engineering"] {
+    --card-gap: 10px;
+    padding-top: 10px;
+  }
+  .drawer { width: 100%; border: 0; }
+  .drawer-header { align-items: start; padding: 10px 12px; }
+  .drawer-subtitle { max-height: 18dvh; overflow-y: auto; }
+  .drawer-body { padding-inline: 12px; }
+  .drawer .part360-cost-grid { grid-template-columns: 1fr; }
+  .drawer .part360-cost-tile { flex-flow: row wrap; justify-content: space-between; align-items: center; }
+  .drawer #part360-input { flex-basis: 100% !important; }
+  .palette-modal { top: max(8px, env(safe-area-inset-top)); max-height: calc(100dvh - 20px - env(safe-area-inset-top)); }
+  .palette-header { padding: 7px 8px; gap: 6px; }
+  .palette-results { padding: 6px; }
+  .palette-item { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2.8fr); gap: 5px 9px; }
+  .palette-code { min-width: 0; overflow-wrap: anywhere; padding-inline: 3px; }
+  .palette-item-meta { grid-column: 2; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .palette-item-title, .palette-item-desc { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+}
+@media (any-pointer: coarse) {
+  .palette-footer { display: none; }
+}

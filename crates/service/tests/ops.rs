@@ -161,8 +161,8 @@ fn the_sample_opens_with_everything_in_its_place() {
     assert_eq!((open["id"].as_str(), open["name"].as_str()), (Some("pump-mount"), Some("Pump mount")));
     assert_eq!(open["places"], json!(["parts", "build", "checks", "changes", "guides"]));
     assert_eq!(open["problems"], json!([]));
-    assert_eq!(open["counts"]["parts"], 7);
-    assert_eq!(open["counts"]["kinds"], json!({"assembly": 1, "made": 3, "bought": 2, "tool": 1}));
+    assert_eq!(open["counts"]["parts"], 8);
+    assert_eq!(open["counts"]["kinds"], json!({"assembly": 1, "made": 3, "bought": 3, "tool": 1}));
     assert_eq!((open["counts"]["fits"].as_u64(), open["counts"]["rules"].as_u64()), (Some(2), Some(3)));
     let again = e.ask(json!({"op": "project.open", "root": root}));
     assert_eq!(again["project"], open["project"], "opening an open root returns the same handle");
@@ -185,12 +185,12 @@ fn parts_are_listed_roots_first_then_by_kind() {
     let sections = list["sections"].as_array().unwrap();
     assert_eq!(names(&sections[0]), ["PM-0001"]);
     assert_eq!(names(&sections[1]), ["PM-0002", "PM-0003", "PM-0006"]);
-    assert_eq!(names(&sections[2]), ["PM-0004", "PM-0005"]);
+    assert_eq!(names(&sections[2]), ["PM-0004", "PM-0005", "PM-0008"]);
     assert_eq!(names(&sections[3]), ["PM-0007"]);
     let bracket = &sections[1]["items"][1];
     assert_eq!((bracket["title"].as_str(), bracket["subtitle"].as_str(), bracket["kind"].as_str()), (Some("Bracket"), Some("PM-0003"), Some("made")));
     assert_eq!(bracket["views"], json!(["3d", "print", "fit"]));
-    assert_eq!(bracket["marks"], json!({"print": true, "failing": false}));
+    assert_eq!(bracket["marks"], json!({"print": true, "failing": false, "assembly": true}), "made from filament its bom lists");
     let screw = &sections[2]["items"][1];
     assert_eq!(screw["views"], json!([]), "a bought part with no model has no view");
     let found = e.ask(json!({"op": "parts.list", "project": p, "query": "SCREW"}));
@@ -230,7 +230,7 @@ fn details_read_the_model_and_the_catalog() {
     let used = &section(&base, "Contains and used in")["rows"][0];
     assert_eq!((used["label"].as_str(), used["links"][0]["title"].as_str()), (Some("Used in"), Some("Pump mount")));
 
-    let missing = e.fail(json!({"op": "part.details", "project": p, "name": "PM-0008"}));
+    let missing = e.fail(json!({"op": "part.details", "project": p, "name": "PM-0009"}));
     assert_eq!(missing["code"], "not_found");
     assert!(missing["hint"].as_str().unwrap().starts_with("nearest: PM-000"), "{missing}");
 }
@@ -545,8 +545,23 @@ fn requests_are_read_strictly() {
     assert_eq!(error["message"], "root must be an absolute path, not \"examples/bracket\"");
     let error = e.fail(json!({"op": "parts.list"}));
     assert_eq!(error["message"], "parts.list needs project");
-    let error = e.fail(json!({"op": "cost.summary", "project": p}));
-    assert_eq!(error["code"], "unsupported");
+    let error = e.fail(json!({"op": "build.plan", "project": p, "quantity": 0}));
+    assert_eq!(error["message"], "Choose a build quantity from 1 to 1,000,000.");
+}
+
+#[test]
+fn the_sample_plans_costs_stock_and_what_to_buy() {
+    let e = engine();
+    let (root, p) = e.sample();
+    let reply = e.reply(json!({"op": "build.plan", "project": p, "quantity": 2}));
+    e.fixture("build.plan", &reply, &root);
+    let plan = &reply["result"];
+    assert_eq!((plan["id"].as_str(), plan["currency"].as_str(), plan["hourlyRate"].as_f64()), (Some("PM-0001"), Some("USD"), Some(40.0)));
+    assert_eq!(plan["minutes"], 44.0);
+    assert_eq!(plan["toBuy"], json!({"cost": 26.2, "unpriced": 0, "lines": 2, "sellers": 2}));
+    assert_eq!(plan["buildable"]["quantity"], 1);
+    let one = e.ask(json!({"op": "build.plan", "project": p, "quantity": 1}));
+    assert_eq!(one["toBuy"]["lines"], 0, "the stock covers one build");
 }
 
 #[test]

@@ -112,7 +112,7 @@ export async function renderField(stage, ctx, isStale) {
           </div>
           <div class="row">
             ${badge(`${hops.length}-Hop ECO Chain`, hops.length > 0 ? "accent" : "neutral")}
-            ${kits.length ? badge(`${kits.length} Adapter Kit Required`, "warn") : badge("Drop-In Fit", "pass")}
+            ${r.requires_engineering_review ? "" : kits.length ? badge(`${kits.length} Adapter Kit Required`, "warn") : badge("Drop-In Fit", "pass")}
             ${r.requires_engineering_review ? badge("Engineering Review Required", "danger") : ""}
           </div>
         </div>
@@ -414,10 +414,8 @@ export async function renderField(stage, ctx, isStale) {
   stage.innerHTML = `
     <div class="view-header">
       <div>
-        <h1 class="view-title">As-Built 3D Field Digital Twin</h1>
-        <p class="view-subtitle">
-          Frozen shipped CAD + as-built BOM genealogy · Click any 3D solid in <code>Pick</code> mode to walk multi-hop ECO supersessions &amp; quote spares
-        </p>
+        <h1 class="view-title">Field service</h1>
+        <p class="view-subtitle">Find a shipped unit by serial number and identify its replacement parts.</p>
       </div>
       <div class="view-actions">
         <label class="control-group">

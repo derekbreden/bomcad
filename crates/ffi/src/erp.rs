@@ -91,6 +91,8 @@ use sha2::{Digest, Sha256};
 
 #[path = "erp_phase3.rs"]
 mod phase3;
+#[path = "erp_workbench.rs"]
+mod workbench;
 
 const SUPPORTED_COMPLIANCE_JURISDICTIONS: [&str; 7] = ["US", "DE", "MX", "FR", "IT", "BR", "IN"];
 const SUPPORTED_PDF_KINDS: [&str; 6] = [
@@ -112,6 +114,7 @@ fn default_hsm_root() -> Option<PathBuf> {
 
 pub(crate) struct Erp {
     cache_dir: PathBuf,
+    workbench: workbench::Workbench,
     hsm_cache: Mutex<BTreeMap<PathBuf, HsmReconciliationReport>>,
 }
 
@@ -120,6 +123,7 @@ impl Erp {
         Self {
             cache_dir,
             hsm_cache: Mutex::new(BTreeMap::new()),
+            workbench: workbench::Workbench::default(),
         }
     }
 
@@ -136,6 +140,8 @@ impl Erp {
         }
         let started = Instant::now();
         let answer = match op {
+            "erp.workbench" => self.workbench.request(fields),
+            "erp.workbench.close" => self.workbench.close(fields),
             "erp.overview" => self.overview(fields),
             "erp.ledger" => self.ledger(fields),
             "erp.mrp" => self.mrp(fields),
@@ -1174,6 +1180,9 @@ impl Erp {
         let canon_ws = ws_opt
             .as_deref()
             .and_then(|ws| fs::canonicalize(ws).ok());
+        let mut perm_guard = canon_ws
+            .as_ref()
+            .map(|ws| phase3::PrivateWorkspacePermissionGuard::new(ws.clone()));
 
         let validated_out_opt = match out_path_opt {
             Some(ref requested) => Some(confine_pdf_output_path(
@@ -1194,6 +1203,9 @@ impl Erp {
                 confine_pdf_output_path(&default_path, &canon_cache, None)?
             }
         };
+        if let Some(ref mut guard) = perm_guard {
+            guard.track_confined_path(write_path.clone());
+        }
         if let Some(parent) = write_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1274,6 +1286,7 @@ impl Erp {
 
         let server_db = canonical.join("server.sqlite");
         let tier1_events_dir = canonical.join("ledger").join("events");
+        let _open_perm_guard = phase3::PrivateWorkspacePermissionGuard::new(canonical.clone());
 
         let (mode, store, hsm_report): (
             String,
@@ -1401,6 +1414,7 @@ impl Erp {
             state_compliance,
             phase2_json,
             hsm_report,
+            _perm_guard: phase3::PrivateWorkspacePermissionGuard::new(canonical),
         })
     }
 
@@ -1486,6 +1500,7 @@ struct WorkspaceContext {
     state_compliance: Vec<StateComplianceRecord>,
     phase2_json: Option<Value>,
     hsm_report: Option<HsmReconciliationReport>,
+    _perm_guard: phase3::PrivateWorkspacePermissionGuard,
 }
 
 impl WorkspaceContext {
@@ -2154,11 +2169,6 @@ fn normalize_compliance_rel(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn raw_has_dir_separator(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    trimmed.contains('/') || trimmed.contains('\\')
-}
-
 fn normalize_jurisdiction_code(raw: &str) -> String {
     let trimmed = raw.trim();
     let base = trimmed.split('-').next().unwrap_or(trimmed);
@@ -2341,15 +2351,12 @@ fn resolve_compliance_route(
             ComplianceRoute::DeUbl
         }
     };
+    let is_fec_fmt = meta_fmt.contains("dgfip")
+        || meta_fmt.split(['-', '_', ' ', '/']).any(|t| t == "fec");
     let pick_fr = || {
         if is_pdf {
             ComplianceRoute::FrPdf
-        } else if lower_name.ends_with(".txt")
-            || meta_fmt == "fec"
-            || meta_fmt.contains("dgfip")
-            || meta_fmt.contains("-fec")
-            || meta_fmt.contains(" fec")
-        {
+        } else if lower_name.ends_with(".txt") || is_fec_fmt {
             ComplianceRoute::FrFec
         } else {
             ComplianceRoute::FrCii
@@ -2388,13 +2395,7 @@ fn resolve_compliance_route(
     if meta_fmt.starts_with("in-") || meta_fmt.contains("gst-einvoice") || meta_fmt.contains("nic") {
         return Some(ComplianceRoute::InGst);
     }
-    if meta_fmt.contains("factur")
-        || meta_fmt.contains("cii")
-        || meta_fmt == "fec"
-        || meta_fmt.contains("dgfip")
-        || meta_fmt.contains("-fec")
-        || meta_fmt.contains(" fec")
-    {
+    if meta_fmt.contains("factur") || meta_fmt.contains("cii") || is_fec_fmt {
         return Some(pick_fr());
     }
     if meta_fmt.contains("fatturapa") || meta_fmt.contains("fpr12") || meta_fmt.contains("fpa12") {
@@ -2472,10 +2473,13 @@ fn resolve_compliance_route(
         let looks_like_in_gst = lower_name.starts_with("in-")
             || lower_name.contains("gst")
             || parsed_json.is_some_and(|v| {
-                (v.get("SignedInvoice").is_some() && v.get("Invoice").is_some())
-                    || (v.get("DocDtls").is_some() && v.get("SellerDtls").is_some())
+                v.get("SignedInvoice").is_some()
+                    || v.get("SignedQRCode").is_some()
+                    || v.get("DocDtls").is_some()
+                    || v.get("SellerDtls").is_some()
                     || v.get("Irn").is_some()
                     || v.get("TranDtls").is_some()
+                    || v.get("ValDtls").is_some()
             });
         if looks_like_in_gst {
             return Some(ComplianceRoute::InGst);
@@ -2546,22 +2550,29 @@ fn validate_workspace_compliance(
     ws_path: &Path,
     state_records: &[StateComplianceRecord],
 ) -> Vec<VerifiedComplianceArtifact> {
-    let comp_dir = ws_path.join("compliance");
     let mut files = Vec::new();
-    if comp_dir.is_dir() {
-        collect_compliance_files(&comp_dir, &mut files);
-    }
+    let comp_dir = if let Ok(canon_ws) = fs::canonicalize(ws_path) {
+        let candidate = canon_ws.join("compliance");
+        let root_ok = fs::symlink_metadata(&candidate)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            && fs::canonicalize(&candidate).is_ok_and(|c| c.starts_with(&canon_ws));
+        if root_ok {
+            collect_compliance_files(&candidate, &canon_ws, &mut files);
+        }
+        candidate
+    } else {
+        ws_path.join("compliance")
+    };
     files.sort();
 
-    let mut state_by_rel: BTreeMap<String, &StateComplianceRecord> = BTreeMap::new();
-    let mut state_by_bare_name: BTreeMap<String, &StateComplianceRecord> = BTreeMap::new();
-    for r in state_records {
+    // Match strictly by exact normalized relative path under `compliance/`; never fall back
+    // across directories by bare basename so a missing root file (`compliance/index.xml`) cannot
+    // be masked or have its metadata hijacked by a subdirectory file (`compliance/gobd/index.xml`).
+    let mut state_by_rel: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, r) in state_records.iter().enumerate() {
         let norm = normalize_compliance_rel(&r.filename);
-        state_by_rel.insert(norm.clone(), r);
-        // Only allow bare-name fallback when the RAW filename had NO directory separator
-        // (before `normalize_compliance_rel` strips `compliance/`).
-        if !raw_has_dir_separator(&r.filename) {
-            state_by_bare_name.entry(norm).or_insert(r);
+        if !norm.is_empty() {
+            state_by_rel.entry(norm).or_insert(idx);
         }
     }
 
@@ -2574,8 +2585,7 @@ fn validate_workspace_compliance(
     let in_pack = InGstPack::new();
 
     let mut out = Vec::new();
-    let mut seen_rel_paths: BTreeSet<String> = BTreeSet::new();
-    let mut seen_basenames: BTreeSet<String> = BTreeSet::new();
+    let mut claimed_records: BTreeSet<usize> = BTreeSet::new();
 
     for file_path in files {
         let rel = file_path
@@ -2590,10 +2600,8 @@ fn validate_workspace_compliance(
             .to_string();
         let lower_rel = normalize_compliance_rel(&rel);
         let lower_name = filename.to_ascii_lowercase();
-        let meta = state_by_rel
-            .get(&lower_rel)
-            .or_else(|| state_by_bare_name.get(&lower_name))
-            .copied();
+        let matched_idx = state_by_rel.get(&lower_rel).copied();
+        let meta = matched_idx.map(|i| &state_records[i]);
 
         let bytes = match fs::read(&file_path) {
             Ok(b) => b,
@@ -2602,8 +2610,9 @@ fn validate_workspace_compliance(
                     "disk-presence-check",
                     format!("file missing or unreadable: {e}"),
                 );
-                seen_rel_paths.insert(lower_rel);
-                seen_basenames.insert(lower_name);
+                if let Some(i) = matched_idx {
+                    claimed_records.insert(i);
+                }
                 out.push(build_verified_artifact(
                     meta, &rel, &file_path, "UNKNOWN", "unknown", "UNKNOWN", None, report,
                 ));
@@ -2973,22 +2982,16 @@ fn validate_workspace_compliance(
             }
         };
 
-        seen_rel_paths.insert(lower_rel);
-        seen_basenames.insert(lower_name);
+        if let Some(i) = matched_idx {
+            claimed_records.insert(i);
+        }
         out.push(verified);
     }
 
-    // Any state compliance record whose file is missing on disk MUST fail validation (`valid: false`)
-    // rather than blindly trusting a cached `rec.valid: true`. Records whose raw filename included
-    // a directory separator (e.g., `compliance/<file>`) strictly require exact `seen_rel_paths` match.
-    for rec in state_records {
-        let norm_key = normalize_compliance_rel(&rec.filename);
-        let matched = if raw_has_dir_separator(&rec.filename) {
-            seen_rel_paths.contains(&norm_key)
-        } else {
-            seen_rel_paths.contains(&norm_key) || seen_basenames.contains(&norm_key)
-        };
-        if matched {
+    // Any state compliance record that did not bind to its exact file on disk MUST fail validation
+    // (`valid: false`) rather than trusting a cached `rec.valid: true` or matching a sibling file.
+    for (idx, rec) in state_records.iter().enumerate() {
+        if claimed_records.contains(&idx) {
             continue;
         }
         let mut errors = rec.errors.clone();
@@ -3089,58 +3092,117 @@ fn validate_us_sales_tax_return(ret: &UsSalesTaxReturn) -> ValidationReport {
     if ret.currency != Currency::USD {
         errors.push(format!("expected USD currency, got {}", ret.currency));
     }
-    let header_sum = ret.total_exempt_sales + ret.total_out_of_nexus_sales + ret.total_taxable_sales;
-    if header_sum != ret.total_gross_sales {
-        errors.push(format!(
-            "total_exempt_sales + total_out_of_nexus_sales + total_taxable_sales ({header_sum}) != total_gross_sales ({})",
-            ret.total_gross_sales
-        ));
+    match ret
+        .total_exempt_sales
+        .checked_add(ret.total_out_of_nexus_sales)
+        .and_then(|v| v.checked_add(ret.total_taxable_sales))
+    {
+        Some(header_sum) => {
+            if header_sum != ret.total_gross_sales {
+                errors.push(format!(
+                    "total_exempt_sales + total_out_of_nexus_sales + total_taxable_sales ({header_sum}) != total_gross_sales ({})",
+                    ret.total_gross_sales
+                ));
+            }
+        }
+        None => {
+            errors.push(
+                "decimal overflow computing total_exempt_sales + total_out_of_nexus_sales + total_taxable_sales"
+                    .into(),
+            );
+        }
     }
 
-    let mut sum_gross = Decimal::ZERO;
-    let mut sum_exempt = Decimal::ZERO;
-    let mut sum_taxable = Decimal::ZERO;
-    let mut sum_tax = Decimal::ZERO;
+    let mut sum_gross = Some(Decimal::ZERO);
+    let mut sum_exempt = Some(Decimal::ZERO);
+    let mut sum_taxable = Some(Decimal::ZERO);
+    let mut sum_tax = Some(Decimal::ZERO);
     for (idx, line) in ret.lines.iter().enumerate() {
-        if line.exempt_sales + line.taxable_sales != line.gross_sales {
-            errors.push(format!(
-                "line[{idx}] exempt_sales + taxable_sales != gross_sales ({})",
-                line.gross_sales
-            ));
+        match line.exempt_sales.checked_add(line.taxable_sales) {
+            Some(line_sum) => {
+                if line_sum != line.gross_sales {
+                    errors.push(format!(
+                        "line[{idx}] exempt_sales + taxable_sales != gross_sales ({})",
+                        line.gross_sales
+                    ));
+                }
+            }
+            None => {
+                errors.push(format!(
+                    "line[{idx}] decimal overflow computing exempt_sales + taxable_sales"
+                ));
+            }
         }
-        let breakdown = line.state_tax + line.county_tax + line.city_tax + line.special_tax;
-        if breakdown != line.total_tax_due {
-            errors.push(format!(
-                "line[{idx}] state+county+city+special ({breakdown}) != total_tax_due ({})",
-                line.total_tax_due
-            ));
+        match line
+            .state_tax
+            .checked_add(line.county_tax)
+            .and_then(|v| v.checked_add(line.city_tax))
+            .and_then(|v| v.checked_add(line.special_tax))
+        {
+            Some(breakdown) => {
+                if breakdown != line.total_tax_due {
+                    errors.push(format!(
+                        "line[{idx}] state+county+city+special ({breakdown}) != total_tax_due ({})",
+                        line.total_tax_due
+                    ));
+                }
+            }
+            None => {
+                errors.push(format!(
+                    "line[{idx}] decimal overflow computing state+county+city+special"
+                ));
+            }
         }
-        sum_gross += line.gross_sales;
-        sum_exempt += line.exempt_sales;
-        sum_taxable += line.taxable_sales;
-        sum_tax += line.total_tax_due;
+        sum_gross = sum_gross.and_then(|acc| acc.checked_add(line.gross_sales));
+        sum_exempt = sum_exempt.and_then(|acc| acc.checked_add(line.exempt_sales));
+        sum_taxable = sum_taxable.and_then(|acc| acc.checked_add(line.taxable_sales));
+        sum_tax = sum_tax.and_then(|acc| acc.checked_add(line.total_tax_due));
     }
 
-    if sum_tax.round_dp(2) != ret.total_tax_due.round_dp(2) {
-        errors.push(format!(
-            "line total_tax_due sum ({sum_tax}) != total_tax_due ({})",
-            ret.total_tax_due
-        ));
+    match sum_tax {
+        Some(st) => {
+            if st.round_dp(2) != ret.total_tax_due.round_dp(2) {
+                errors.push(format!(
+                    "line total_tax_due sum ({st}) != total_tax_due ({})",
+                    ret.total_tax_due
+                ));
+            }
+        }
+        None => errors.push("decimal overflow accumulating line total_tax_due".into()),
     }
-    if sum_taxable.round_dp(2) != ret.total_taxable_sales.round_dp(2) {
-        errors.push(format!(
-            "line taxable_sales sum ({sum_taxable}) != total_taxable_sales ({})",
-            ret.total_taxable_sales
-        ));
+    match sum_taxable {
+        Some(stx) => {
+            if stx.round_dp(2) != ret.total_taxable_sales.round_dp(2) {
+                errors.push(format!(
+                    "line taxable_sales sum ({stx}) != total_taxable_sales ({})",
+                    ret.total_taxable_sales
+                ));
+            }
+        }
+        None => errors.push("decimal overflow accumulating line taxable_sales".into()),
     }
     // `export_exempt` is the signed net of non-US exempt invoices & credit notes not tied to a US state line.
-    let export_exempt = ret.total_exempt_sales - sum_exempt;
-    let reconciled_gross = sum_gross + ret.total_out_of_nexus_sales + export_exempt;
-    if reconciled_gross != ret.total_gross_sales {
-        errors.push(format!(
-            "sum(lines.gross_sales) + out_of_nexus + export_exempt ({reconciled_gross}) != total_gross_sales ({})",
-            ret.total_gross_sales
-        ));
+    match (sum_gross, sum_exempt) {
+        (Some(sg), Some(se)) => {
+            match ret
+                .total_exempt_sales
+                .checked_sub(se)
+                .and_then(|export_exempt| {
+                    sg.checked_add(ret.total_out_of_nexus_sales)
+                        .and_then(|v| v.checked_add(export_exempt))
+                }) {
+                Some(reconciled_gross) => {
+                    if reconciled_gross != ret.total_gross_sales {
+                        errors.push(format!(
+                            "sum(lines.gross_sales) + out_of_nexus + export_exempt ({reconciled_gross}) != total_gross_sales ({})",
+                            ret.total_gross_sales
+                        ));
+                    }
+                }
+                None => errors.push("decimal overflow computing reconciled gross sales".into()),
+            }
+        }
+        _ => errors.push("decimal overflow accumulating line gross/exempt sales".into()),
     }
     if ret.total_tax_due < Decimal::ZERO {
         warnings.push("net credit-note / refund filing period (negative total_tax_due)".into());
@@ -3165,13 +3227,31 @@ fn failed_validation(validator: &str, err: String) -> ValidationReport {
     }
 }
 
-fn collect_compliance_files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_compliance_files(dir: &Path, canon_ws: &Path, out: &mut Vec<PathBuf>) {
+    let dir_ok = fs::symlink_metadata(dir)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        && fs::canonicalize(dir).is_ok_and(|c| c.starts_with(canon_ws));
+    if !dir_ok {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            collect_compliance_files(&path, out);
-        } else if path.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon.starts_with(canon_ws) {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_compliance_files(&path, canon_ws, out);
+        } else if meta.is_file() {
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -3640,15 +3720,14 @@ fn build_printable_docs_catalog(ws_path: &Path, ctx: &WorkspaceContext) -> Vec<V
             let disk_candidate = p2
                 .and_then(|v| v.get("filename"))
                 .and_then(Value::as_str)
-                .map(|rel| ws_path.join(rel))
-                .filter(|p| p.is_file())
-                .or_else(|| {
-                    let candidate = ws_path.join("docs").join(&default_filename);
-                    candidate.is_file().then_some(candidate)
-                });
+                .and_then(|rel| resolve_confined_doc_file(ws_path, rel))
+                .or_else(|| resolve_confined_doc_file(ws_path, &default_filename));
             let (existing_path, existing_bytes) = match disk_candidate {
                 Some(p) => {
-                    let len = fs::metadata(&p).ok().map(|m| m.len() as usize);
+                    let len = fs::symlink_metadata(&p)
+                        .ok()
+                        .filter(|m| !m.file_type().is_symlink() && m.is_file())
+                        .map(|m| m.len() as usize);
                     (Some(p.to_string_lossy().into_owned()), len)
                 }
                 None => (None, None),
@@ -3667,6 +3746,70 @@ fn build_printable_docs_catalog(ws_path: &Path, ctx: &WorkspaceContext) -> Vec<V
             })
         })
         .collect()
+}
+
+/// Strictly resolves a relative document filename under canonical `<ws_path>/docs`,
+/// rejecting absolute paths, `..` traversal, NULs, and any symlink component.
+fn resolve_confined_doc_file(ws_path: &Path, raw_rel: &str) -> Option<PathBuf> {
+    let trimmed = raw_rel.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+    {
+        return None;
+    }
+    let rel_path = Path::new(trimmed);
+    if rel_path.is_absolute() {
+        return None;
+    }
+    let canon_ws = fs::canonicalize(ws_path).ok()?;
+    let docs_dir = canon_ws.join("docs");
+    let docs_meta = fs::symlink_metadata(&docs_dir).ok()?;
+    if docs_meta.file_type().is_symlink() || !docs_meta.is_dir() {
+        return None;
+    }
+    let canon_docs = fs::canonicalize(&docs_dir).ok()?;
+    if !canon_docs.starts_with(&canon_ws) {
+        return None;
+    }
+
+    let mut segs: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(s) => segs.push(s),
+            _ => return None,
+        }
+    }
+    if segs.first().and_then(|s| s.to_str()) == Some("docs") {
+        segs.remove(0);
+    }
+    if segs.is_empty() {
+        return None;
+    }
+
+    let mut cur = canon_docs.clone();
+    for (idx, seg) in segs.iter().enumerate() {
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        let is_last = idx + 1 == segs.len();
+        if is_last {
+            if !meta.is_file() {
+                return None;
+            }
+        } else if !meta.is_dir() {
+            return None;
+        }
+    }
+    let canon_file = fs::canonicalize(&cur).ok()?;
+    if !canon_file.starts_with(&canon_docs) {
+        return None;
+    }
+    Some(canon_file)
 }
 
 /// Sanitizes any workspace document ID (`po.id`, `inv_no`, `cert_id`, `wo.id`) into a strict
@@ -3742,84 +3885,36 @@ fn confine_pdf_output_path(
         canon_cache.join(requested)
     };
 
-    let is_within_approved = |p: &Path| -> bool {
-        p.starts_with(canon_cache) || canon_ws.is_some_and(|ws| p.starts_with(ws))
-    };
-
-    // Refuse overwriting an existing symlink or directory.
-    if let Ok(meta) = fs::symlink_metadata(&candidate) {
-        if meta.file_type().is_symlink() {
-            return Err((
-                "bad_request",
-                format!("out_path '{}' cannot overwrite a symlink", requested.display()),
-            ));
+    // Match the shortest real (non-symlink) prefix of `candidate` that canonicalizes to either
+    // `canon_cache` or `canon_ws`, then walk EVERY remaining raw uncanonicalized component via
+    // `symlink_metadata` across both existing and non-existing branches.
+    let components: Vec<std::path::Component<'_>> = candidate.components().collect();
+    let mut matched: Option<(&Path, usize)> = None;
+    let mut prefix = PathBuf::new();
+    for (idx, comp) in components.iter().enumerate() {
+        prefix.push(comp.as_os_str());
+        let Ok(meta) = fs::symlink_metadata(&prefix) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
         }
-        if meta.is_dir() {
-            return Err((
-                "bad_request",
-                format!("out_path '{}' is a directory", requested.display()),
-            ));
+        let Ok(canon_prefix) = fs::canonicalize(&prefix) else {
+            continue;
+        };
+        if canon_prefix == canon_cache {
+            matched = Some((canon_cache, idx + 1));
+            break;
         }
-        let canon_target = fs::canonicalize(&candidate).map_err(|e| {
-            (
-                "bad_request",
-                format!("failed resolving out_path '{}': {e}", requested.display()),
-            )
-        })?;
-        if !is_within_approved(&canon_target) {
-            return Err((
-                "bad_request",
-                format!(
-                    "out_path '{}' escapes allowed workspace and cache directories",
-                    requested.display()
-                ),
-            ));
+        if let Some(ws) = canon_ws
+            && canon_prefix == ws
+        {
+            matched = Some((ws, idx + 1));
+            break;
         }
-        return Ok((canon_target, requested.to_path_buf()));
     }
 
-    // Walk up to deepest existing ancestor (catching dangling symlinks too).
-    let mut existing = candidate.clone();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        if fs::symlink_metadata(&existing).is_ok() {
-            return Err((
-                "bad_request",
-                format!(
-                    "out_path '{}' traverses a dangling symlink",
-                    requested.display()
-                ),
-            ));
-        }
-        let Some(name) = existing.file_name().map(ToOwned::to_owned) else {
-            return Err((
-                "bad_request",
-                format!(
-                    "out_path '{}' escapes allowed workspace and cache directories",
-                    requested.display()
-                ),
-            ));
-        };
-        tail.push(name);
-        let Some(parent) = existing.parent() else {
-            return Err((
-                "bad_request",
-                format!(
-                    "out_path '{}' escapes allowed workspace and cache directories",
-                    requested.display()
-                ),
-            ));
-        };
-        existing = parent.to_path_buf();
-    }
-
-    let canon_anc = fs::canonicalize(&existing).map_err(|e| {
-        (
-            "bad_request",
-            format!("failed resolving out_path parent '{}': {e}", requested.display()),
-        )
-    })?;
-    if !is_within_approved(&canon_anc) {
+    let Some((matched_root, tail_start)) = matched else {
         return Err((
             "bad_request",
             format!(
@@ -3827,37 +3922,99 @@ fn confine_pdf_output_path(
                 requested.display()
             ),
         ));
+    };
+
+    let raw_tail = &components[tail_start..];
+    if raw_tail.is_empty() {
+        return Err((
+            "bad_request",
+            format!("out_path '{}' is a directory", requested.display()),
+        ));
     }
 
-    // Verify no symlink exists along the path inside the approved root.
-    let matched_root = if canon_anc.starts_with(canon_cache) {
-        canon_cache
-    } else {
-        canon_ws.expect("matched approved root")
-    };
-    if let Ok(rel) = canon_anc.strip_prefix(matched_root) {
-        let mut cur = matched_root.to_path_buf();
-        for comp in rel.components() {
-            cur.push(comp);
-            if let Ok(m) = fs::symlink_metadata(&cur)
-                && m.file_type().is_symlink()
-            {
+    let mut cur = matched_root.to_path_buf();
+    let mut seen_nonexistent = false;
+    for (offset, comp) in raw_tail.iter().enumerate() {
+        let is_last = offset + 1 == raw_tail.len();
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(seg) => cur.push(seg),
+            _ => {
                 return Err((
                     "bad_request",
                     format!(
-                        "out_path '{}' traverses a symlink inside output directory",
+                        "out_path '{}' contains an invalid path component",
                         requested.display()
                     ),
                 ));
             }
         }
+        if seen_nonexistent {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err((
+                        "bad_request",
+                        format!(
+                            "out_path '{}' cannot traverse or overwrite a symlink",
+                            requested.display()
+                        ),
+                    ));
+                }
+                if is_last {
+                    if meta.is_dir() {
+                        return Err((
+                            "bad_request",
+                            format!("out_path '{}' is a directory", requested.display()),
+                        ));
+                    }
+                } else if !meta.is_dir() {
+                    return Err((
+                        "bad_request",
+                        format!(
+                            "out_path '{}' has a non-directory parent component",
+                            requested.display()
+                        ),
+                    ));
+                }
+                let canon_cur = fs::canonicalize(&cur).map_err(|e| {
+                    (
+                        "bad_request",
+                        format!("failed resolving out_path '{}': {e}", requested.display()),
+                    )
+                })?;
+                if !canon_cur.starts_with(matched_root) {
+                    return Err((
+                        "bad_request",
+                        format!(
+                            "out_path '{}' escapes allowed workspace and cache directories",
+                            requested.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                seen_nonexistent = true;
+            }
+            Err(e) => {
+                return Err((
+                    "bad_request",
+                    format!("failed inspecting out_path '{}': {e}", requested.display()),
+                ));
+            }
+        }
     }
 
-    let mut resolved = canon_anc;
-    for seg in tail.into_iter().rev() {
-        resolved.push(seg);
+    if cur == matched_root {
+        return Err((
+            "bad_request",
+            format!("out_path '{}' is a directory", requested.display()),
+        ));
     }
-    Ok((resolved, requested.to_path_buf()))
+
+    Ok((cur, requested.to_path_buf()))
 }
 
 fn ffi_email_slug(name: &str) -> String {
@@ -4085,13 +4242,23 @@ fn ffi_customs_party(
 }
 
 fn ffi_workspace_envelope_mm(ws_opt: Option<&Path>) -> Option<PartDimensionsMm> {
-    let cad_dir = ws_opt?.join("cad");
+    let canon_ws = fs::canonicalize(ws_opt?).ok()?;
+    let cad_dir = canon_ws.join("cad");
+    let cad_meta = fs::symlink_metadata(&cad_dir).ok()?;
+    if cad_meta.file_type().is_symlink() || !cad_meta.is_dir() {
+        return None;
+    }
+    if !fs::canonicalize(&cad_dir).ok()?.starts_with(&canon_ws) {
+        return None;
+    }
     let entries = fs::read_dir(&cad_dir).ok()?;
     let mut files: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.is_file()
+            fs::symlink_metadata(p)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                && fs::canonicalize(p).is_ok_and(|c| c.starts_with(&canon_ws))
                 && p.extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("mesh"))

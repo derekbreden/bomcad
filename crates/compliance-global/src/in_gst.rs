@@ -24,7 +24,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::util::{
-    DigestAlgorithm, RsaX509Credentials, round_tax, schemas_dir, verify_with_pubkey_pem,
+    DigestAlgorithm, RsaX509Credentials, checked_add_assign_opt, checked_div_dec, checked_mul_dec,
+    checked_sub_dec, checked_sum_dec, round_tax, schemas_dir, verify_with_pubkey_pem,
 };
 
 pub const NIC_EINVOICE_VERSION: &str = "1.1";
@@ -1019,14 +1020,14 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
         && !igst_on_intra
         && norm_seller_stcd.is_some()
         && norm_seller_stcd == norm_buyer_pos;
-    let mut sum_ass = Decimal::ZERO;
-    let mut sum_cgst = Decimal::ZERO;
-    let mut sum_sgst = Decimal::ZERO;
-    let mut sum_igst = Decimal::ZERO;
-    let mut sum_ces = Decimal::ZERO;
-    let mut sum_st_ces = Decimal::ZERO;
-    let mut sum_item_oth = Decimal::ZERO;
-    let mut sum_tot_item = Decimal::ZERO;
+    let mut sum_ass = Some(Decimal::ZERO);
+    let mut sum_cgst = Some(Decimal::ZERO);
+    let mut sum_sgst = Some(Decimal::ZERO);
+    let mut sum_igst = Some(Decimal::ZERO);
+    let mut sum_ces = Some(Decimal::ZERO);
+    let mut sum_st_ces = Some(Decimal::ZERO);
+    let mut sum_item_oth = Some(Decimal::ZERO);
+    let mut sum_tot_item = Some(Decimal::ZERO);
 
     let parse_req_dec =
         |obj: &Value, field: &str, ctx: &str, errs: &mut Vec<String>| -> Option<Decimal> {
@@ -1121,8 +1122,16 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
                     }
                 }
             }
-            if let Some(tot_amt) = tot_amt_opt {
-                let exp_ass = round_tax(tot_amt - discount, 2);
+            if let Some(tot_amt) = tot_amt_opt
+                && let Some(raw_ass) = checked_sub_dec(
+                    tot_amt,
+                    discount,
+                    "GST-Math",
+                    &format!("Item {sl}: TotAmt - Discount"),
+                    errors,
+                )
+            {
+                let exp_ass = round_tax(raw_ass, 2);
                 if round_tax(ass, 2) != exp_ass {
                     errors.push(format!(
                         "[GST-Math] Item {sl}: AssAmt ({ass}) != TotAmt ({tot_amt}) - Discount ({discount}) = {exp_ass}"
@@ -1130,7 +1139,13 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
                 }
             }
 
-            let rate_frac = gst_rt / Decimal::from(100);
+            let rate_frac_opt = checked_div_dec(
+                gst_rt,
+                Decimal::from(100),
+                "GST-Math",
+                &format!("Item {sl}: GstRt / 100"),
+                errors,
+            );
             if matches!(sup_typ, "EXPWOP" | "SEZWOP") {
                 if !cgst.is_zero() || !sgst.is_zero() || !igst.is_zero() {
                     errors.push(format!(
@@ -1138,11 +1153,28 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
                     ));
                 }
             } else if is_intra {
-                let exp_half = round_tax(ass * (rate_frac / Decimal::from(2)), 2);
-                if round_tax(cgst, 2) != exp_half || round_tax(sgst, 2) != exp_half {
-                    errors.push(format!(
-                        "[GST-Math] Item {sl}: intra-state CGST ({cgst}) & SGST ({sgst}) must each equal {exp_half}"
-                    ));
+                if let Some(rate_frac) = rate_frac_opt
+                    && let Some(half_rate) = checked_div_dec(
+                        rate_frac,
+                        Decimal::from(2),
+                        "GST-Math",
+                        &format!("Item {sl}: GstRt / 200"),
+                        errors,
+                    )
+                    && let Some(raw_half) = checked_mul_dec(
+                        ass,
+                        half_rate,
+                        "GST-Math",
+                        &format!("Item {sl}: AssAmt * (GstRt / 200)"),
+                        errors,
+                    )
+                {
+                    let exp_half = round_tax(raw_half, 2);
+                    if round_tax(cgst, 2) != exp_half || round_tax(sgst, 2) != exp_half {
+                        errors.push(format!(
+                            "[GST-Math] Item {sl}: intra-state CGST ({cgst}) & SGST ({sgst}) must each equal {exp_half}"
+                        ));
+                    }
                 }
                 if !igst.is_zero() {
                     errors.push(format!(
@@ -1150,11 +1182,21 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
                     ));
                 }
             } else {
-                let exp_igst = round_tax(ass * rate_frac, 2);
-                if round_tax(igst, 2) != exp_igst {
-                    errors.push(format!(
-                        "[GST-Math] Item {sl}: inter-state IGST ({igst}) != expected ({exp_igst})"
-                    ));
+                if let Some(rate_frac) = rate_frac_opt
+                    && let Some(raw_igst) = checked_mul_dec(
+                        ass,
+                        rate_frac,
+                        "GST-Math",
+                        &format!("Item {sl}: AssAmt * (GstRt / 100)"),
+                        errors,
+                    )
+                {
+                    let exp_igst = round_tax(raw_igst, 2);
+                    if round_tax(igst, 2) != exp_igst {
+                        errors.push(format!(
+                            "[GST-Math] Item {sl}: inter-state IGST ({igst}) != expected ({exp_igst})"
+                        ));
+                    }
                 }
                 if !cgst.is_zero() || !sgst.is_zero() {
                     errors.push(format!(
@@ -1163,24 +1205,70 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
                 }
             }
 
-            let exp_tot_item = round_tax(
-                ass + cgst + sgst + igst + ces + ces_non_advl + state_ces + state_ces_non_advl + oth,
-                2,
-            );
-            if round_tax(tot, 2) != exp_tot_item {
-                errors.push(format!(
-                    "[GST-Math] Item {sl}: TotItemVal ({tot}) != AssAmt + taxes ({exp_tot_item})"
-                ));
+            if let Some(raw_tot_item) = checked_sum_dec(
+                [
+                    ass,
+                    cgst,
+                    sgst,
+                    igst,
+                    ces,
+                    ces_non_advl,
+                    state_ces,
+                    state_ces_non_advl,
+                    oth,
+                ],
+                "GST-Math",
+                &format!("Item {sl}: TotItemVal"),
+                errors,
+            ) {
+                let exp_tot_item = round_tax(raw_tot_item, 2);
+                if round_tax(tot, 2) != exp_tot_item {
+                    errors.push(format!(
+                        "[GST-Math] Item {sl}: TotItemVal ({tot}) != AssAmt + taxes ({exp_tot_item})"
+                    ));
+                }
             }
 
-            sum_ass += ass;
-            sum_cgst += cgst;
-            sum_sgst += sgst;
-            sum_igst += igst;
-            sum_ces += ces + ces_non_advl;
-            sum_st_ces += state_ces + state_ces_non_advl;
-            sum_item_oth += oth;
-            sum_tot_item += tot;
+            checked_add_assign_opt(&mut sum_ass, ass, "GST-Math", "sum(ItemList.AssAmt)", errors);
+            checked_add_assign_opt(&mut sum_cgst, cgst, "GST-Math", "sum(ItemList.CgstAmt)", errors);
+            checked_add_assign_opt(&mut sum_sgst, sgst, "GST-Math", "sum(ItemList.SgstAmt)", errors);
+            checked_add_assign_opt(&mut sum_igst, igst, "GST-Math", "sum(ItemList.IgstAmt)", errors);
+            checked_add_assign_opt(&mut sum_ces, ces, "GST-Math", "sum(ItemList.CesAmt)", errors);
+            checked_add_assign_opt(
+                &mut sum_ces,
+                ces_non_advl,
+                "GST-Math",
+                "sum(ItemList.CesNonAdvlAmt)",
+                errors,
+            );
+            checked_add_assign_opt(
+                &mut sum_st_ces,
+                state_ces,
+                "GST-Math",
+                "sum(ItemList.StateCesAmt)",
+                errors,
+            );
+            checked_add_assign_opt(
+                &mut sum_st_ces,
+                state_ces_non_advl,
+                "GST-Math",
+                "sum(ItemList.StateCesNonAdvlAmt)",
+                errors,
+            );
+            checked_add_assign_opt(
+                &mut sum_item_oth,
+                oth,
+                "GST-Math",
+                "sum(ItemList.OthChrg)",
+                errors,
+            );
+            checked_add_assign_opt(
+                &mut sum_tot_item,
+                tot,
+                "GST-Math",
+                "sum(ItemList.TotItemVal)",
+                errors,
+            );
         }
     }
 
@@ -1196,51 +1284,88 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
         let v_rnd = parse_opt_dec(val_dtls, "RndOffAmt", "ValDtls", errors).unwrap_or(Decimal::ZERO);
         let v_tot = parse_req_dec(val_dtls, "TotInvVal", "ValDtls", errors).unwrap_or(Decimal::ZERO);
 
-        if round_tax(v_ass, 2) != round_tax(sum_ass, 2) {
+        if let Some(sa) = sum_ass
+            && round_tax(v_ass, 2) != round_tax(sa, 2)
+        {
             errors.push(format!(
-                "[GST-Math] ValDtls.AssVal ({v_ass}) != sum(ItemList.AssAmt) ({sum_ass})"
+                "[GST-Math] ValDtls.AssVal ({v_ass}) != sum(ItemList.AssAmt) ({sa})"
             ));
         }
-        if round_tax(v_cgst, 2) != round_tax(sum_cgst, 2) {
+        if let Some(sc) = sum_cgst
+            && round_tax(v_cgst, 2) != round_tax(sc, 2)
+        {
             errors.push(format!(
-                "[GST-Math] ValDtls.CgstVal ({v_cgst}) != sum(ItemList.CgstAmt) ({sum_cgst})"
+                "[GST-Math] ValDtls.CgstVal ({v_cgst}) != sum(ItemList.CgstAmt) ({sc})"
             ));
         }
-        if round_tax(v_sgst, 2) != round_tax(sum_sgst, 2) {
+        if let Some(ss) = sum_sgst
+            && round_tax(v_sgst, 2) != round_tax(ss, 2)
+        {
             errors.push(format!(
-                "[GST-Math] ValDtls.SgstVal ({v_sgst}) != sum(ItemList.SgstAmt) ({sum_sgst})"
+                "[GST-Math] ValDtls.SgstVal ({v_sgst}) != sum(ItemList.SgstAmt) ({ss})"
             ));
         }
-        if round_tax(v_igst, 2) != round_tax(sum_igst, 2) {
+        if let Some(si) = sum_igst
+            && round_tax(v_igst, 2) != round_tax(si, 2)
+        {
             errors.push(format!(
-                "[GST-Math] ValDtls.IgstVal ({v_igst}) != sum(ItemList.IgstAmt) ({sum_igst})"
+                "[GST-Math] ValDtls.IgstVal ({v_igst}) != sum(ItemList.IgstAmt) ({si})"
             ));
         }
-        if round_tax(v_ces, 2) != round_tax(sum_ces, 2) {
+        if let Some(sces) = sum_ces
+            && round_tax(v_ces, 2) != round_tax(sces, 2)
+        {
             errors.push(format!(
-                "[GST-Math] ValDtls.CesVal ({v_ces}) != sum(ItemList.CesAmt + CesNonAdvlAmt) ({sum_ces})"
+                "[GST-Math] ValDtls.CesVal ({v_ces}) != sum(ItemList.CesAmt + CesNonAdvlAmt) ({sces})"
             ));
         }
-        if round_tax(v_st_ces, 2) != round_tax(sum_st_ces, 2) {
+        if let Some(sst) = sum_st_ces
+            && round_tax(v_st_ces, 2) != round_tax(sst, 2)
+        {
             errors.push(format!(
-                "[GST-Math] ValDtls.StCesVal ({v_st_ces}) != sum(ItemList.StateCesAmt + StateCesNonAdvlAmt) ({sum_st_ces})"
+                "[GST-Math] ValDtls.StCesVal ({v_st_ces}) != sum(ItemList.StateCesAmt + StateCesNonAdvlAmt) ({sst})"
             ));
         }
-        let exp_tot = round_tax(
-            v_ass + v_cgst + v_sgst + v_igst + v_ces + v_st_ces + sum_item_oth + v_oth + v_rnd
-                - v_disc,
-            2,
-        );
-        if round_tax(v_tot, 2) != exp_tot {
-            errors.push(format!(
-                "[GST-Math] ValDtls.TotInvVal ({v_tot}) != expected ({exp_tot})"
-            ));
+        if let Some(s_oth) = sum_item_oth
+            && let Some(gross_tot) = checked_sum_dec(
+                [
+                    v_ass, v_cgst, v_sgst, v_igst, v_ces, v_st_ces, s_oth, v_oth, v_rnd,
+                ],
+                "GST-Math",
+                "ValDtls.TotInvVal",
+                errors,
+            )
+            && let Some(raw_exp_tot) =
+                checked_sub_dec(gross_tot, v_disc, "GST-Math", "ValDtls.TotInvVal", errors)
+        {
+            let exp_tot = round_tax(raw_exp_tot, 2);
+            if round_tax(v_tot, 2) != exp_tot {
+                errors.push(format!(
+                    "[GST-Math] ValDtls.TotInvVal ({v_tot}) != expected ({exp_tot})"
+                ));
+            }
         }
-        let exp_tot_from_items = round_tax(sum_tot_item + v_oth + v_rnd - v_disc, 2);
-        if round_tax(v_tot, 2) != exp_tot_from_items {
-            errors.push(format!(
-                "[GST-Math] ValDtls.TotInvVal ({v_tot}) != sum(ItemList.TotItemVal) ({sum_tot_item}) + ValDtls.OthChrg ({v_oth}) + RndOffAmt ({v_rnd}) - Discount ({v_disc}) = {exp_tot_from_items}"
-            ));
+        if let Some(sti) = sum_tot_item
+            && let Some(gross_items) = checked_sum_dec(
+                [sti, v_oth, v_rnd],
+                "GST-Math",
+                "ValDtls.TotInvVal from items",
+                errors,
+            )
+            && let Some(raw_from_items) = checked_sub_dec(
+                gross_items,
+                v_disc,
+                "GST-Math",
+                "ValDtls.TotInvVal from items",
+                errors,
+            )
+        {
+            let exp_tot_from_items = round_tax(raw_from_items, 2);
+            if round_tax(v_tot, 2) != exp_tot_from_items {
+                errors.push(format!(
+                    "[GST-Math] ValDtls.TotInvVal ({v_tot}) != sum(ItemList.TotItemVal) ({sti}) + ValDtls.OthChrg ({v_oth}) + RndOffAmt ({v_rnd}) - Discount ({v_disc}) = {exp_tot_from_items}"
+                ));
+            }
         }
     }
 }

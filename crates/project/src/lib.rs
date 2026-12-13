@@ -10,6 +10,7 @@ mod imports;
 pub mod json;
 pub mod names;
 pub mod rules;
+pub mod stock;
 mod toml_lines;
 pub mod walk;
 mod watch;
@@ -23,7 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 pub use changes::Change;
-pub use config::{Config, Fit, FitKind};
+pub use config::{Config, Costs, Fit, FitKind};
+pub use stock::{Stock, StockEntry};
 pub use names::{Ambiguity, Names, Rule};
 pub use walk::{Index, Stamp};
 pub use watch::Watch;
@@ -158,6 +160,24 @@ pub struct BomItem {
     pub line: Option<u32>,
 }
 
+/// One place a part is bought.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Buy {
+    pub from: Option<String>,
+    /// The seller's number for it.
+    pub number: Option<String>,
+    pub url: Option<String>,
+    /// What one pack costs, in the project's currency.
+    pub price: Option<f64>,
+    /// How many of the part's unit one pack holds.
+    pub pack: f64,
+    pub lead_days: Option<f64>,
+    /// When the price was last seen.
+    pub checked: Option<String>,
+    pub note: Option<String>,
+    pub more: Map<String, Value>,
+}
+
 /// A part: from the catalog, or a model or sliced file found by discovery.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
@@ -173,6 +193,12 @@ pub struct Part {
     /// Keys of an object-form `bom` besides `items`.
     pub bom_more: Map<String, Value>,
     pub maker_number: Option<String>,
+    /// What it is counted in: `ea` unless the catalog says otherwise.
+    pub unit: String,
+    /// Where it is bought, preferred seller first.
+    pub buy: Vec<Buy>,
+    /// Hands-on minutes to make or put together one, not counting what its `bom` lists.
+    pub labor_minutes: Option<f64>,
     /// Extension fields retained for project tools.
     pub more: Map<String, Value>,
     /// Its line in the catalog.
@@ -224,6 +250,8 @@ pub struct Project {
     pub catalog_stamp: Option<Stamp>,
     pub cost_root: Option<String>,
     pub parts: Vec<Part>,
+    /// The stock file read, when there is one in the layout PROJECT.md names.
+    pub stock: Option<Stock>,
     /// Ids of the parts listed first.
     pub roots: Vec<String>,
     pub fits: Vec<Fit>,
@@ -346,6 +374,7 @@ impl Project {
             catalog_stamp: None,
             cost_root: None,
             parts: Vec::new(),
+            stock: None,
             roots: Vec::new(),
             fits: Vec::new(),
             rules: None,
@@ -360,6 +389,7 @@ impl Project {
             names: Names::default(),
         };
         project.read_parts();
+        project.read_stock();
         project.read_prints();
         project.fits = project.config.fits.clone();
         project.check_fits();
@@ -481,6 +511,7 @@ impl Project {
         let Some(mut catalog) = catalog else { return };
         self.cost_root = catalog.cost_root.clone();
         self.problems.extend(imports::expand(&self.root, &base, &file, &mut catalog.parts));
+        self.problems.extend(catalog::units(&mut catalog, &file));
         self.problems.extend(catalog::integrity(&catalog, &file));
         let named: BTreeSet<String> = catalog.parts.iter().flat_map(|p| p.models.iter().map(|m| m.file.clone())).collect();
         self.roots = match &catalog.roots {
@@ -526,6 +557,9 @@ impl Project {
             bom: Vec::new(),
             bom_more: Map::new(),
             maker_number: None,
+            unit: "ea".into(),
+            buy: Vec::new(),
+            labor_minutes: None,
             more: Map::new(),
             line: None,
             folder: Some(folder),
@@ -898,10 +932,51 @@ impl Project {
         places
     }
 
+    /// The files costs and stock are read from: the stock file, and a ledger kept beside the
+    /// catalog.
     fn ledger_paths(&self) -> impl Iterator<Item = String> + '_ {
         let folder = self.catalog_file.as_deref().and_then(|file| Path::new(file).parent());
         ["bom.md", "labor.md", "stock.json", "purchases.export.json", "purchases.md"]
-            .into_iter().filter_map(move |name| Some(folder?.join(name).to_string_lossy().into_owned()))
+            .into_iter()
+            .filter_map(move |name| Some(folder?.join(name).to_string_lossy().into_owned()))
+            .chain(self.stock_path())
+    }
+
+    /// The stock file `[stock] file` names, else `stock.json` at the root.
+    fn stock_path(&self) -> Option<String> {
+        match self.config.stock_file.as_ref()? {
+            Some(file) => join("", file),
+            None => Some(stock::FILE.to_owned()),
+        }
+    }
+
+    fn read_stock(&mut self) {
+        let Some(named) = self.config.stock_file.clone() else { return };
+        let Some(path) = self.stock_path() else {
+            self.problems.push(Problem {
+                file: self.config_file.clone().unwrap_or_default(),
+                line: None,
+                key: Some("stock.file".into()),
+                message: format!("{:?} is not a path inside the project", named.unwrap_or_default()),
+            });
+            return;
+        };
+        let full = self.root.join(&path);
+        if !full.is_file() {
+            if named.is_some() {
+                self.problems.push(Problem { file: path, line: None, key: None, message: "the stock file named by [stock] file does not exist".into() });
+            }
+            return;
+        }
+        match std::fs::read_to_string(&full) {
+            Ok(text) => {
+                let beside = self.catalog_file.as_deref().map(|c| join(walk::folder(c), stock::FILE).unwrap_or_default());
+                let (stock, found) = stock::read(&text, &path, &self.parts, beside.as_deref() == Some(path.as_str()));
+                self.problems.extend(found);
+                self.stock = stock;
+            }
+            Err(e) => self.problems.push(Problem { file: path, line: None, key: None, message: format!("cannot read: {e}") }),
+        }
     }
 
     /// The absolute path of a file from the root.

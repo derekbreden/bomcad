@@ -344,8 +344,11 @@ pub struct Gap {
     pub surface_only: bool,
     /// Minimum distance between triangle surfaces; positive for a contained body.
     pub surface_distance_mm: f64,
+    /// The closest points; where the surfaces meet, a point of their contact on each.
     pub point_a: Option<[f64; 3]>,
     pub point_b: Option<[f64; 3]>,
+    /// Where the surfaces meet: the outward normal of `a`'s surface at `point_a`.
+    pub normal_a: Option<[f64; 3]>,
     pub intersection_volume_mm3: Option<f64>,
     /// Zero for solid penetration or containment, otherwise the surface distance. `None` when
     /// it could not be measured.
@@ -355,10 +358,80 @@ pub struct Gap {
     pub unknown: Vec<&'static str>,
 }
 
+/// The outward normal of triangle `t` of a mesh, from its winding; `None` for a sliver.
+fn outward(mesh: &Mesh, t: u32) -> Option<Vector<f64>> {
+    let tri = mesh.shape.triangle(t);
+    let n = (tri.b - tri.a).cross(&(tri.c - tri.a));
+    let length = n.norm();
+    (length.is_finite() && length > 0.0).then(|| n / length)
+}
+
+/// Where two triangles that meet touch: the nearest of each corner against the other triangle,
+/// each pair of edges, and each edge through the other triangle, as a point on each.
+fn touch(a: &Mesh, i: u32, b: &Mesh, j: u32, by: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    use parry3d_f64::{query::{PointQuery, details::closest_points_segment_segment_with_locations_nD}, shape::Segment};
+    let ta = a.shape.triangle(i).transformed(&pose(by));
+    let tb = b.shape.triangle(j);
+    let (ca, cb) = ([ta.a, ta.b, ta.c], [tb.a, tb.b, tb.c]);
+    let mut pairs: Vec<(Point<f64>, Point<f64>)> = Vec::new();
+    for p in ca {
+        pairs.push((p, tb.project_local_point(&p, false).point));
+    }
+    for p in cb {
+        pairs.push((ta.project_local_point(&p, false).point, p));
+    }
+    let edges = |c: [Point<f64>; 3]| [Segment::new(c[0], c[1]), Segment::new(c[1], c[2]), Segment::new(c[2], c[0])];
+    for ea in edges(ca) {
+        for eb in edges(cb) {
+            let (la, lb) = closest_points_segment_segment_with_locations_nD((&ea.a, &ea.b), (&eb.a, &eb.b));
+            pairs.push((ea.point_at(&la), eb.point_at(&lb)));
+        }
+        if let Some(t) = tb.cast_local_ray(&Ray::new(ea.a, ea.b - ea.a), 1.0, false) {
+            let p = ea.a + (ea.b - ea.a) * t;
+            pairs.push((p, p));
+        }
+    }
+    for eb in edges(cb) {
+        if let Some(t) = ta.cast_local_ray(&Ray::new(eb.a, eb.b - eb.a), 1.0, false) {
+            let p = eb.a + (eb.b - eb.a) * t;
+            pairs.push((p, p));
+        }
+    }
+    let (pa, pb) = pairs
+        .into_iter()
+        .filter(|(p, q)| p.coords.iter().chain(q.coords.iter()).all(|v| v.is_finite()))
+        .min_by(|x, y| (x.0 - x.1).norm().total_cmp(&(y.0 - y.1).norm()))?;
+    Some((xyz(pa), xyz(pb)))
+}
+
+/// Among the triangle pairs that meet (at most a few thousand looked at), the pair whose faces
+/// lie against each other most squarely: faces that touch, rather than an edge on a face. `None`
+/// when no pair meets face to face.
+fn face_to_face(a: &Mesh, b: &Mesh, by: [f64; 3]) -> Option<(u32, u32)> {
+    let shift = Vector::from(by);
+    let touching = |n1: &BvhNode, n2: &BvhNode| box_gap(n1.mins(), n1.maxs(), n2.mins(), n2.maxs(), &shift) <= 0.0;
+    let mut best: Option<(f64, u32, u32)> = None;
+    for (i, j) in a.shape.bvh().leaf_pairs(b.shape.bvh(), touching).take(4096) {
+        let (Some(na), Some(nb)) = (outward(a, i), outward(b, j)) else { continue };
+        let facing = na.dot(&nb);
+        if facing > -0.999 || best.is_some_and(|(f, _, _)| f <= facing) {
+            continue;
+        }
+        let d = query::distance(&pose(by), &a.shape.triangle(i), &Isometry::identity(), &b.shape.triangle(j));
+        if d.is_ok_and(|d| d <= 1e-9) {
+            best = Some((facing, i, j));
+        }
+    }
+    best.map(|(_, i, j)| (i, j))
+}
+
 pub fn gap(a: &Mesh, b: &Mesh, by: [f64; 3]) -> Result<Gap> {
     let (d, i, j) = closest(a, b, by)?;
+    let face = if d == 0.0 { face_to_face(a, b, by) } else { None };
+    let (i, j) = face.unwrap_or((i, j));
+    let meet = |(pa, pb): ([f64; 3], [f64; 3])| (0.0, Some(pa), Some(pb));
     let (distance, pa, pb) = if d == 0.0 {
-        (0.0, None, None)
+        touch(a, i, b, j, by).map_or((0.0, None, None), meet)
     } else {
         match query::closest_points(
             &pose(by),
@@ -370,16 +443,18 @@ pub fn gap(a: &Mesh, b: &Mesh, by: [f64; 3]) -> Result<Gap> {
         .map_err(|_| anyhow!("unsupported triangle distance query"))?
         {
             ClosestPoints::WithinMargin(pa, pb) => ((pa - pb).norm(), Some(xyz(pa)), Some(xyz(pb))),
-            ClosestPoints::Intersecting => (0.0, None, None),
+            ClosestPoints::Intersecting => touch(a, i, b, j, by).map_or((0.0, None, None), meet),
             ClosestPoints::Disjoint => return Err(anyhow!("no closest triangle pair")),
         }
     };
+    let normal_a = face.filter(|_| pa.is_some()).and_then(|(i, _)| outward(a, i)).map(|n| [n.x, n.y, n.z]);
     if a.triangle_ids.is_some() || b.triangle_ids.is_some() {
         return Ok(Gap {
             surface_only: true,
             surface_distance_mm: distance,
             point_a: pa,
             point_b: pb,
+            normal_a,
             intersection_volume_mm3: None,
             clearance_mm: None,
             volume_error: None,
@@ -415,6 +490,7 @@ pub fn gap(a: &Mesh, b: &Mesh, by: [f64; 3]) -> Result<Gap> {
         surface_distance_mm: distance,
         point_a: pa,
         point_b: pb,
+        normal_a,
         intersection_volume_mm3: volume,
         clearance_mm: clearance,
         volume_error: error,
@@ -426,7 +502,11 @@ pub fn gap(a: &Mesh, b: &Mesh, by: [f64; 3]) -> Result<Gap> {
 pub struct Hit {
     pub distance_mm: f64,
     pub point: [f64; 3],
+    /// The surface's outward normal there, from its triangle's winding.
     pub normal: [f64; 3],
+    /// Whether the ray passes out of the solid here: true for the first hit when the ray
+    /// starts inside it.
+    pub leaving: bool,
     pub triangle: Option<u32>,
     pub face: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -483,10 +563,12 @@ pub fn ray(mesh: &Mesh, origin: [f64; 3], direction: [f64; 3], max: f64) -> Resu
                 }
                 _ => None,
             };
+            let normal = triangle.and_then(|i| outward(mesh, i)).unwrap_or(hit.normal);
             Hit {
                 distance_mm: hit.time_of_impact,
                 point: xyz(ray.point_at(hit.time_of_impact)),
-                normal: hit.normal.into(),
+                normal: normal.into(),
+                leaving: normal.dot(&ray.dir) > 0.0,
                 triangle: triangle.map(|i| mesh.solid_triangle(i)),
                 face: triangle.and_then(|i| mesh.face(i)),
                 sources: mesh.sources(triangle.and_then(|i| mesh.face(i))),

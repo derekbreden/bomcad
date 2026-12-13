@@ -74,6 +74,8 @@ fn an_assembly_exposes_documents_components_and_named_navigation() {
     assert_eq!(section(&pair, "Sides")[1]["value"], "cover");
     let raw = service.answer(&json!({"op":"part.details","project":handle,"name":"mount"})).unwrap();
     assert!(section(&raw, "More").iter().any(|r| r["label"] == "relations"));
+    // Work the service started in the background (model history, checks) may still be writing
+    // to the cache as it winds down, so the folder is removed as far as it can be.
     drop(service);
-    fs::remove_dir_all(cache).unwrap();
+    let _ = fs::remove_dir_all(cache);
 }

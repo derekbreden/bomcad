@@ -63,16 +63,23 @@ fn seen_file(service: &Service, root: &Path) -> PathBuf {
 }
 
 /// The model files whose size or time differs from when they were last seen, and the record of
-/// them as they are now.
+/// them as they are now: one entry per part, so a rebuild that writes a part's model and the
+/// mesh read in its place is one change, named for the file the part is read from.
 fn on_disk(service: &Service, project: &Project) -> Vec<Value> {
     let file = seen_file(service, &project.root);
     let before: BTreeMap<String, [f64; 2]> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let now: BTreeMap<String, [f64; 2]> = project.index.models.iter().map(|(path, s)| (path.clone(), [s.size as f64, s.modified])).collect();
-    let mut out = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
     for (path, stamp) in &now {
         if before.get(path).is_some_and(|old| old != stamp) {
             let owner = project.parts.iter().find(|p| p.models.iter().any(|m| m.read == *path || m.file == *path));
-            out.push(json!({ "file": path, "name": owner.map(|p| p.id.clone()), "modified": stamp[1] }));
+            let entry = json!({ "file": path, "name": owner.map(|p| p.id.clone()), "modified": stamp[1] });
+            let read = owner.is_some_and(|p| p.models.iter().any(|m| m.read == *path));
+            match out.iter_mut().find(|e| owner.is_some() && e["name"] == entry["name"]) {
+                Some(kept) if read => *kept = entry,
+                Some(_) => {}
+                None => out.push(entry),
+            }
         }
     }
     if let Some(parent) = file.parent() {
@@ -147,9 +154,9 @@ pub(crate) fn reread(service: &Service, handle: &str, paths: &[String]) -> Reply
     let disk = on_disk(service, &after);
     service.with_open(handle, |o| {
         o.project = Arc::new(after);
-        // A file seen to change again stays one entry, as it is now.
+        // A file or part seen to change again stays one entry, as it is now.
         for entry in disk {
-            o.on_disk.retain(|e| e["file"] != entry["file"]);
+            o.on_disk.retain(|e| e["file"] != entry["file"] && (entry["name"].is_null() || e["name"] != entry["name"]));
             o.on_disk.push(entry);
         }
     })?;

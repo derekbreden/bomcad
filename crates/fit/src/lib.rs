@@ -17,6 +17,7 @@ pub use region::{Histogram, Patch};
 
 use anyhow::{Result, ensure};
 use bomcad_query::Prepared;
+use bomcad_query::words::fixed;
 use parry3d_f64::math::{Point, Vector};
 use serde::{Deserialize, Serialize};
 use side::Side;
@@ -221,6 +222,8 @@ pub struct Travel {
     pub limit_mm: f64,
     /// The file index of the solid met first, when one was met.
     pub blocked_by: Option<usize>,
+    /// The name of the solid met first, when one was met.
+    pub meets: Option<String>,
     /// The travel meant, mm.
     pub meant_mm: Option<f64>,
 }
@@ -333,31 +336,29 @@ impl FitReport {
     pub fn summary_of(&self, a: &str, b: &str) -> String {
         let mut out = format!("{}.", capital(self.state.name()));
         if let Some(least) = &self.least {
-            out += &format!(" Least clearance {:.3} mm", least.mm);
+            out += &format!(" Least clearance {} mm", fixed(least.mm, 3));
             let [lo, hi] = self.meant;
             out += &if hi.is_finite() {
-                format!(" (meant {lo:.2} to {hi:.2}).")
+                format!(" (meant {} to {}).", fixed(lo, 2), fixed(hi, 2))
             } else {
-                format!(" (meant {lo:.2} and up).")
+                format!(" (meant {} and up).", fixed(lo, 2))
             };
         }
         let h = &self.meeting_a.histogram;
         if let (Some((mode, area)), Some((low, low_area))) = (h.mode(), h.lowest()) {
             out += &format!(
-                " Mostly {:.3} to {:.3} mm over {:.0} of {:.0} mm² of {a}; the least {:.3} to {:.3} mm over {:.1} mm².",
-                mode[0], mode[1], area, self.meeting_a.area_mm2, low[0], low[1], low_area
+                " Mostly {} to {} mm over {:.0} of {:.0} mm² of {a}; the least {} to {} mm over {:.1} mm².",
+                fixed(mode[0], 3),
+                fixed(mode[1], 3),
+                area,
+                self.meeting_a.area_mm2,
+                fixed(low[0], 3),
+                fixed(low[1], 3),
+                low_area
             );
         }
         if let Some(d) = self.pull.direction {
-            out += &format!(" Pull [{:.3}, {:.3}, {:.3}]", d[0], d[1], d[2]);
-            if let Some(t) = &self.travel {
-                out += &if t.blocked_by.is_none() && t.free_mm >= t.limit_mm {
-                    format!(", free for at least {:.2} mm, as far as it was tested", t.free_mm)
-                } else {
-                    format!(", free for {:.2} mm", t.free_mm)
-                };
-            }
-            out += ".";
+            out += &format!(" {}", self.pulled(d, a));
         } else if !self.pull.candidates.is_empty() {
             out += &format!(" No direction frees {a}.");
         }
@@ -366,6 +367,23 @@ impl FitReport {
             out += &reason;
         }
         out
+    }
+
+    /// Which way `a` is pulled, how far it moves, and what it meets first, as a sentence.
+    fn pulled(&self, d: [f64; 3], a: &str) -> String {
+        let way = bomcad_query::words::direction(d).unwrap_or_default();
+        let way = if way.starts_with("up") || way.starts_with("down") { way } else { format!("along {way}") };
+        let mm = |v: f64| fixed(v, 2);
+        match &self.travel {
+            None => format!("Pulled {way}, {a} comes away."),
+            Some(t) if t.blocked_by.is_none() && t.free_mm >= t.limit_mm => {
+                format!("Pulled {way}, {a} moves at least {} mm with nothing in the way, as far as it was tested.", mm(t.free_mm))
+            }
+            Some(t) => {
+                let met = t.meets.clone().unwrap_or_else(|| "another solid".to_owned());
+                format!("Pulled {way}, {a} moves {} mm, then meets {met}.", mm(t.free_mm))
+            }
+        }
     }
 }
 
@@ -635,7 +653,8 @@ pub fn measure(prepared: &Prepared, a: &[usize], b: &[usize], around: &[usize], 
         }
         let met = sweep::contact(&mover, &obstacles, &d, limit, false);
         let blocked_by = met.map(|(_, k, at)| if k == 0 { nearest_solid(&side_b, &at) } else { ids[k] });
-        report.travel = Some(Travel { free_mm: met.map_or(limit, |m| m.0), limit_mm: limit, blocked_by, meant_mm: meant.travel });
+        let meets = blocked_by.and_then(|i| prepared.names().get(i).cloned());
+        report.travel = Some(Travel { free_mm: met.map_or(limit, |m| m.0), limit_mm: limit, blocked_by, meets, meant_mm: meant.travel });
         if given.is_some() && !report.pull.frees {
             reasons.push(format!(
                 "Along the pull given, a cuts into b after {:.3} mm, before it is clear of b at {:.3} mm.",
@@ -671,18 +690,19 @@ pub fn measure(prepared: &Prepared, a: &[usize], b: &[usize], around: &[usize], 
     let l = least.mm;
     report.state = if !signed {
         reasons.push(format!(
-            "{} The surfaces are {l:.3} mm apart, but whether the parts cut into each other cannot be told.",
-            volume_error.clone().unwrap_or_default()
+            "{} The surfaces are {} mm apart, but whether the parts cut into each other cannot be told.",
+            volume_error.clone().unwrap_or_default(),
+            fixed(l, 3)
         ));
         State::Unmeasured
     } else if l < 0.0 && lo >= 0.0 {
         reasons.push(format!("The parts cut into each other {:.3} mm deep, and the range meant allows no interference.", -l));
         State::Cuts
     } else if l < lo {
-        reasons.push(format!("{l:.3} mm is below the least meant, {lo:.3} mm."));
+        reasons.push(format!("{} mm is below the least meant, {} mm.", fixed(l, 3), fixed(lo, 3)));
         State::Tight
     } else if l > hi {
-        reasons.push(format!("{l:.3} mm is above the most meant, {hi:.3} mm."));
+        reasons.push(format!("{} mm is above the most meant, {} mm.", fixed(l, 3), fixed(hi, 3)));
         State::Loose
     } else {
         State::Fits

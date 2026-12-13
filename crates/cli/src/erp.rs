@@ -11,8 +11,7 @@ use bomcad_erp_core::{
 };
 use bomcad_procure::reconcile_homesodamachine;
 use bomcad_server::{
-    DEFAULT_HSM_PATH, DefaultActorConfig, ServerConfig, parse_role, run_cpq_configure,
-    run_hsm_reconciliation, serve,
+    DefaultActorConfig, ServerConfig, parse_role, run_cpq_configure, run_hsm_reconciliation, serve,
 };
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -56,7 +55,7 @@ pub struct ErpArgs {
 pub enum ErpCommand {
     /// Reconcile a homesodamachine hardware ledger strictly read-only into an isolated event store.
     ReconcileHsm {
-        /// Path to the homesodamachine repository (default: local checkout or current directory).
+        /// Path to the ledger repository (defaults to BOMCAD_HSM_ROOT or current directory).
         path: Option<PathBuf>,
         /// Optional explicit directory for the isolated Tier 1 event store (default: temporary dir).
         #[arg(long)]
@@ -124,14 +123,28 @@ pub fn run_serve(args: ServeArgs, start: &Path) -> Result<i32> {
 pub fn run_erp(context: &Invocation, args: ErpArgs, started: Instant) -> Result<i32> {
     match args.command {
         ErpCommand::ReconcileHsm { path, store_dir } => {
+            let path = path.filter(|p| !p.to_string_lossy().trim().is_empty());
             let hsm_path = match path {
                 Some(p) if p.is_absolute() => p,
                 Some(p) => context.start.join(p),
                 None => {
-                    if context.start.join("hardware/ledger/materials.json").is_file() {
+                    if let Some(env_root) = std::env::var("BOMCAD_HSM_ROOT")
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let p = PathBuf::from(env_root);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            context.start.join(p)
+                        }
+                    } else if context.start.join("hardware/ledger/materials.json").is_file() {
                         context.start.clone()
                     } else {
-                        PathBuf::from(DEFAULT_HSM_PATH)
+                        bail!(
+                            "missing ledger path for `bomcad erp reconcile-hsm`: pass a path (`bomcad erp reconcile-hsm /path/to/ledger`), run from a checkout containing hardware/ledger/materials.json, or set BOMCAD_HSM_ROOT"
+                        );
                     }
                 }
             };

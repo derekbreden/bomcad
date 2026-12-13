@@ -188,6 +188,32 @@ pub struct OverviewPayload {
     pub fiscal_year_summary: Option<FiscalYearSummary>,
 }
 
+/// Redacts raw host filesystem paths down to a single non-sensitive display basename so HTTP
+/// payloads never leak local OS home directories or absolute host paths.
+fn redact_host_path_label(raw: &str, fallback: &str) -> String {
+    let segments: Vec<&str> = raw
+        .trim()
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+        .collect();
+    if segments.len() == 2
+        && (segments[0].eq_ignore_ascii_case("users") || segments[0].eq_ignore_ascii_case("home"))
+    {
+        return fallback.to_string();
+    }
+    if segments.len() == 3
+        && segments[0].ends_with(':')
+        && segments[1].eq_ignore_ascii_case("users")
+    {
+        return fallback.to_string();
+    }
+    match segments.last() {
+        Some(&name) if !name.ends_with(':') => name.to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
 /// Computes live executive KPIs directly from `EventStore` + workspace operational snapshot.
 pub fn compute_overview(state: &AppState) -> ErpResult<OverviewPayload> {
     compute_overview_for_actor(state, &Actor::system_admin("bomcad-system"))
@@ -445,7 +471,10 @@ pub fn compute_overview_for_actor(state: &AppState, actor: &Actor) -> ErpResult<
         match (hsm_path, cached_hsm) {
             (Some(p), Some(rep)) => HsmOverview {
                 available: true,
-                path: Some(p.display().to_string()),
+                path: Some(redact_host_path_label(
+                    &p.to_string_lossy(),
+                    "hardware-ledger",
+                )),
                 is_clean: Some(rep.is_clean()),
                 parts_total: Some(rep.parts_total),
                 purchase_spend: Some(rep.purchase_spend_computed),
@@ -453,7 +482,10 @@ pub fn compute_overview_for_actor(state: &AppState, actor: &Actor) -> ErpResult<
             },
             (Some(p), None) => HsmOverview {
                 available: true,
-                path: Some(p.display().to_string()),
+                path: Some(redact_host_path_label(
+                    &p.to_string_lossy(),
+                    "hardware-ledger",
+                )),
                 is_clean: None,
                 parts_total: None,
                 purchase_spend: None,
@@ -461,7 +493,7 @@ pub fn compute_overview_for_actor(state: &AppState, actor: &Actor) -> ErpResult<
             },
             (None, Some(rep)) => HsmOverview {
                 available: true,
-                path: Some(rep.hsm_root.clone()),
+                path: Some(redact_host_path_label(&rep.hsm_root, "hardware-ledger")),
                 is_clean: Some(rep.is_clean()),
                 parts_total: Some(rep.parts_total),
                 purchase_spend: Some(rep.purchase_spend_computed),
@@ -481,7 +513,10 @@ pub fn compute_overview_for_actor(state: &AppState, actor: &Actor) -> ErpResult<
 
     Ok(OverviewPayload {
         workspace_name: snap.workspace_name.clone(),
-        workspace_path: state.inner.workspace.display().to_string(),
+        workspace_path: redact_host_path_label(
+            &state.inner.workspace.to_string_lossy(),
+            &snap.workspace_name,
+        ),
         mode: state.mode().as_str().to_string(),
         fiscal_year: snap.fiscal_year,
         total_events,
@@ -1459,6 +1494,7 @@ struct XmlRootInfo {
 
 fn detect_xml_root_element(bytes: &[u8]) -> Option<XmlRootInfo> {
     let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     if !text.trim_start().starts_with('<') {
         return None;
     }
@@ -1664,6 +1700,7 @@ fn validate_mx_bytes(
     root: Option<&XmlRootInfo>,
 ) -> ErpResult<ValidationReport> {
     let text_preview = std::str::from_utf8(bytes).unwrap_or("");
+    let text_preview = text_preview.strip_prefix('\u{FEFF}').unwrap_or(text_preview);
     let is_acuse_root = root.is_some_and(|r| r.local_name == "Acuse");
     let is_cancel_or_cfdi_root =
         root.is_some_and(|r| r.local_name == "Cancelacion" || r.local_name == "Comprobante");
@@ -1736,65 +1773,147 @@ pub fn validate_us_sales_tax_return(ret: &UsSalesTaxReturn) -> ValidationReport 
     }
 
     // Header sales partition identity: gross == exempt + out_of_nexus + taxable
-    let header_sum = ret.total_exempt_sales + ret.total_out_of_nexus_sales + ret.total_taxable_sales;
-    if header_sum != ret.total_gross_sales {
-        errors.push(format!(
-            "total_exempt_sales ({}) + total_out_of_nexus_sales ({}) + total_taxable_sales ({}) = {} != total_gross_sales ({})",
-            ret.total_exempt_sales,
-            ret.total_out_of_nexus_sales,
-            ret.total_taxable_sales,
-            header_sum,
-            ret.total_gross_sales
-        ));
+    match ret
+        .total_exempt_sales
+        .checked_add(ret.total_out_of_nexus_sales)
+        .and_then(|s| s.checked_add(ret.total_taxable_sales))
+    {
+        Some(header_sum) => {
+            if header_sum != ret.total_gross_sales {
+                errors.push(format!(
+                    "total_exempt_sales ({}) + total_out_of_nexus_sales ({}) + total_taxable_sales ({}) = {} != total_gross_sales ({})",
+                    ret.total_exempt_sales,
+                    ret.total_out_of_nexus_sales,
+                    ret.total_taxable_sales,
+                    header_sum,
+                    ret.total_gross_sales
+                ));
+            }
+        }
+        None => {
+            errors.push(
+                "header sales total overflow: total_exempt_sales + total_out_of_nexus_sales + total_taxable_sales exceeds Decimal range".to_string(),
+            );
+        }
     }
 
-    let mut line_gross_sum = Decimal::ZERO;
-    let mut line_exempt_sum = Decimal::ZERO;
-    let mut line_taxable_sum = Decimal::ZERO;
-    let mut line_tax_sum = Decimal::ZERO;
+    let mut line_gross_sum: Option<Decimal> = Some(Decimal::ZERO);
+    let mut line_exempt_sum: Option<Decimal> = Some(Decimal::ZERO);
+    let mut line_taxable_sum: Option<Decimal> = Some(Decimal::ZERO);
+    let mut line_tax_sum: Option<Decimal> = Some(Decimal::ZERO);
 
     for (idx, line) in ret.lines.iter().enumerate() {
         let label = format!("line[{idx}] ({}/{})", line.state, line.city);
-        let line_sales_sum = line.exempt_sales + line.taxable_sales;
-        if line_sales_sum != line.gross_sales {
-            errors.push(format!(
-                "{label}: exempt_sales ({}) + taxable_sales ({}) = {} != gross_sales ({})",
-                line.exempt_sales, line.taxable_sales, line_sales_sum, line.gross_sales
-            ));
+        match line.exempt_sales.checked_add(line.taxable_sales) {
+            Some(line_sales_sum) => {
+                if line_sales_sum != line.gross_sales {
+                    errors.push(format!(
+                        "{label}: exempt_sales ({}) + taxable_sales ({}) = {} != gross_sales ({})",
+                        line.exempt_sales, line.taxable_sales, line_sales_sum, line.gross_sales
+                    ));
+                }
+            }
+            None => {
+                errors.push(format!(
+                    "{label}: exempt_sales + taxable_sales exceeds Decimal range"
+                ));
+            }
         }
-        let breakdown_tax = line.state_tax + line.county_tax + line.city_tax + line.special_tax;
-        if breakdown_tax != line.total_tax_due {
-            errors.push(format!(
-                "{label}: state_tax + county_tax + city_tax + special_tax ({breakdown_tax}) != total_tax_due ({})",
-                line.total_tax_due
-            ));
+        match line
+            .state_tax
+            .checked_add(line.county_tax)
+            .and_then(|s| s.checked_add(line.city_tax))
+            .and_then(|s| s.checked_add(line.special_tax))
+        {
+            Some(breakdown_tax) => {
+                if breakdown_tax != line.total_tax_due {
+                    errors.push(format!(
+                        "{label}: state_tax + county_tax + city_tax + special_tax ({breakdown_tax}) != total_tax_due ({})",
+                        line.total_tax_due
+                    ));
+                }
+            }
+            None => {
+                errors.push(format!(
+                    "{label}: tax breakdown sum exceeds Decimal range"
+                ));
+            }
         }
-        line_gross_sum += line.gross_sales;
-        line_exempt_sum += line.exempt_sales;
-        line_taxable_sum += line.taxable_sales;
-        line_tax_sum += line.total_tax_due;
+        if let Some(acc) = line_gross_sum {
+            line_gross_sum = acc.checked_add(line.gross_sales);
+            if line_gross_sum.is_none() {
+                errors.push(format!(
+                    "{label}: cumulative gross_sales sum exceeds Decimal range"
+                ));
+            }
+        }
+        if let Some(acc) = line_exempt_sum {
+            line_exempt_sum = acc.checked_add(line.exempt_sales);
+            if line_exempt_sum.is_none() {
+                errors.push(format!(
+                    "{label}: cumulative exempt_sales sum exceeds Decimal range"
+                ));
+            }
+        }
+        if let Some(acc) = line_taxable_sum {
+            line_taxable_sum = acc.checked_add(line.taxable_sales);
+            if line_taxable_sum.is_none() {
+                errors.push(format!(
+                    "{label}: cumulative taxable_sales sum exceeds Decimal range"
+                ));
+            }
+        }
+        if let Some(acc) = line_tax_sum {
+            line_tax_sum = acc.checked_add(line.total_tax_due);
+            if line_tax_sum.is_none() {
+                errors.push(format!(
+                    "{label}: cumulative total_tax_due sum exceeds Decimal range"
+                ));
+            }
+        }
     }
 
-    if line_taxable_sum != ret.total_taxable_sales {
+    if let Some(sum) = line_taxable_sum
+        && sum != ret.total_taxable_sales
+    {
         errors.push(format!(
-            "jurisdiction taxable_sales sum ({line_taxable_sum}) != total_taxable_sales ({})",
+            "jurisdiction taxable_sales sum ({sum}) != total_taxable_sales ({})",
             ret.total_taxable_sales
         ));
     }
-    if line_tax_sum != ret.total_tax_due {
+    if let Some(sum) = line_tax_sum
+        && sum != ret.total_tax_due
+    {
         errors.push(format!(
-            "jurisdiction tax sum ({line_tax_sum}) != total_tax_due ({})",
+            "jurisdiction tax sum ({sum}) != total_tax_due ({})",
             ret.total_tax_due
         ));
     }
     // `export_exempt` is the signed net of non-US exempt invoices & credit notes.
-    let export_exempt = ret.total_exempt_sales - line_exempt_sum;
-    let reconciled_gross = line_gross_sum + ret.total_out_of_nexus_sales + export_exempt;
-    if reconciled_gross != ret.total_gross_sales {
-        errors.push(format!(
-            "sum(lines.gross_sales) ({line_gross_sum}) + total_out_of_nexus_sales ({}) + export_exempt ({export_exempt}) = {reconciled_gross} != total_gross_sales ({})",
-            ret.total_out_of_nexus_sales, ret.total_gross_sales
-        ));
+    if let (Some(gross_sum), Some(exempt_sum)) = (line_gross_sum, line_exempt_sum) {
+        match ret
+            .total_exempt_sales
+            .checked_sub(exempt_sum)
+            .and_then(|export_exempt| {
+                gross_sum
+                    .checked_add(ret.total_out_of_nexus_sales)
+                    .and_then(|s| s.checked_add(export_exempt))
+                    .map(|reconciled_gross| (export_exempt, reconciled_gross))
+            }) {
+            Some((export_exempt, reconciled_gross)) => {
+                if reconciled_gross != ret.total_gross_sales {
+                    errors.push(format!(
+                        "sum(lines.gross_sales) ({gross_sum}) + total_out_of_nexus_sales ({}) + export_exempt ({export_exempt}) = {reconciled_gross} != total_gross_sales ({})",
+                        ret.total_out_of_nexus_sales, ret.total_gross_sales
+                    ));
+                }
+            }
+            None => {
+                errors.push(
+                    "gross sales reconciliation overflow: sum(lines.gross_sales) + total_out_of_nexus_sales + export_exempt exceeds Decimal range".to_string(),
+                );
+            }
+        }
     }
     if ret.total_tax_due < Decimal::ZERO {
         warnings.push("net credit-note / refund filing period (negative total_tax_due)".to_string());
@@ -2069,4 +2188,52 @@ pub fn safe_join_under(base_dir: &Path, rel: &str) -> Option<PathBuf> {
         }
     }
     Some(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_host_path_label;
+
+    #[test]
+    fn redact_host_path_label_strips_home_and_absolute_prefixes() {
+        let mac_repo = ["", "Users", "example", "Developer", "host_hsm_repo"].join("/");
+        let mac_repo_trailing = format!("{mac_repo}/");
+        let mac_home = ["", "Users", "example"].join("/");
+        let win_repo = ["C:", "Users", "example", "host_hsm_repo", ""].join("\\");
+        let win_home = ["C:", "Users", "example"].join("\\");
+        let linux_home = ["", "home", "example", ""].join("/");
+
+        assert_eq!(
+            redact_host_path_label(&mac_repo, "hardware-ledger"),
+            "host_hsm_repo"
+        );
+        assert_eq!(
+            redact_host_path_label(&mac_repo_trailing, "hardware-ledger"),
+            "host_hsm_repo"
+        );
+        assert_eq!(
+            redact_host_path_label(&win_repo, "hardware-ledger"),
+            "host_hsm_repo"
+        );
+        assert_eq!(
+            redact_host_path_label(&mac_home, "hardware-ledger"),
+            "hardware-ledger"
+        );
+        assert_eq!(
+            redact_host_path_label(&linux_home, "hardware-ledger"),
+            "hardware-ledger"
+        );
+        assert_eq!(
+            redact_host_path_label(&win_home, "hardware-ledger"),
+            "hardware-ledger"
+        );
+        assert_eq!(
+            redact_host_path_label("/", "hardware-ledger"),
+            "hardware-ledger"
+        );
+        assert_eq!(
+            redact_host_path_label("", "hardware-ledger"),
+            "hardware-ledger"
+        );
+    }
 }

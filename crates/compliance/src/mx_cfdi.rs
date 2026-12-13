@@ -40,8 +40,9 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::xml_util::{
-    canonicalize_xml_c14n, escape_xml, format_tax_fixed, openssl_bin, round_tax, schemas_dir,
-    validate_well_formed_xml, validate_xsd,
+    canonicalize_xml_c14n, checked_add_assign_opt, checked_add_dec, checked_div_dec,
+    checked_mul_dec, checked_sub_dec, checked_sum_dec, escape_xml, format_tax_fixed, openssl_bin,
+    round_tax, schemas_dir, validate_well_formed_xml, validate_xsd,
 };
 
 pub const CFDI_NAMESPACE: &str = "http://www.sat.gob.mx/cfd/4";
@@ -3860,11 +3861,13 @@ fn build_pagos20_cfdi_struct(
 }
 
 fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String>) {
-    let mut sum_conceptos = Decimal::ZERO;
-    let mut sum_concepto_descuento = Decimal::ZERO;
-    let mut agg_con_traslados: BTreeMap<(String, String, Option<Decimal>), (Decimal, Decimal)> =
-        BTreeMap::new();
-    let mut agg_con_retenciones: BTreeMap<String, Decimal> = BTreeMap::new();
+    let mut sum_conceptos = Some(Decimal::ZERO);
+    let mut sum_concepto_descuento = Some(Decimal::ZERO);
+    let mut agg_con_traslados: BTreeMap<
+        (String, String, Option<Decimal>),
+        (Option<Decimal>, Option<Decimal>),
+    > = BTreeMap::new();
+    let mut agg_con_retenciones: BTreeMap<String, Option<Decimal>> = BTreeMap::new();
 
     for (idx, c) in parsed.conceptos.iter().enumerate() {
         let qty = c.cantidad.parse::<Decimal>();
@@ -3872,13 +3875,27 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
         let imp = c.importe.parse::<Decimal>();
         match (qty, vu, imp) {
             (Ok(q), Ok(v), Ok(i)) => {
-                let expected_imp = round_tax(q * v, 2);
-                if round_tax(i, 2) != expected_imp {
-                    errors.push(format!(
-                        "[CFDI-Math] Concepto[{idx}] Importe ({i}) != round(Cantidad ({q}) * ValorUnitario ({v}), 2) = {expected_imp}"
-                    ));
+                if let Some(prod) = checked_mul_dec(
+                    q,
+                    v,
+                    "CFDI-Math",
+                    &format!("Concepto[{idx}] Cantidad * ValorUnitario"),
+                    errors,
+                ) {
+                    let expected_imp = round_tax(prod, 2);
+                    if round_tax(i, 2) != expected_imp {
+                        errors.push(format!(
+                            "[CFDI-Math] Concepto[{idx}] Importe ({i}) != round(Cantidad ({q}) * ValorUnitario ({v}), 2) = {expected_imp}"
+                        ));
+                    }
                 }
-                sum_conceptos += i;
+                checked_add_assign_opt(
+                    &mut sum_conceptos,
+                    i,
+                    "CFDI-Math",
+                    "sum(Concepto.Importe)",
+                    errors,
+                );
             }
             _ => {
                 errors.push(format!(
@@ -3890,7 +3907,13 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
 
         if let Some(desc_str) = &c.descuento {
             match desc_str.parse::<Decimal>() {
-                Ok(d) => sum_concepto_descuento += d,
+                Ok(d) => checked_add_assign_opt(
+                    &mut sum_concepto_descuento,
+                    d,
+                    "CFDI-Math",
+                    "sum(Concepto.Descuento)",
+                    errors,
+                ),
                 Err(_) => errors.push(format!(
                     "[CFDI-Math] Concepto[{idx}] invalid Descuento '{desc_str}'"
                 )),
@@ -3914,8 +3937,14 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
             if t.tipo_factor == "Exento" {
                 let entry = agg_con_traslados
                     .entry((t.impuesto.clone(), "Exento".into(), None))
-                    .or_insert((Decimal::ZERO, Decimal::ZERO));
-                entry.0 += base;
+                    .or_insert((Some(Decimal::ZERO), Some(Decimal::ZERO)));
+                checked_add_assign_opt(
+                    &mut entry.0,
+                    base,
+                    "CFDI-Math",
+                    "sum(Concepto Traslado Exento Base)",
+                    errors,
+                );
             } else {
                 let tasa_opt = t
                     .tasa_o_cuota
@@ -3924,8 +3953,18 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
                 let amt_opt = t.importe.as_deref().and_then(|s| s.parse::<Decimal>().ok());
                 match (tasa_opt, amt_opt) {
                     (Some(tasa), Some(amt)) => {
-                        if t.tipo_factor == "Tasa" || t.tipo_factor == "Cuota" {
-                            let expected = round_tax(base * tasa, 2);
+                        if (t.tipo_factor == "Tasa" || t.tipo_factor == "Cuota")
+                            && let Some(prod) = checked_mul_dec(
+                                base,
+                                tasa,
+                                "CFDI-Math",
+                                &format!(
+                                    "Concepto[{idx}].Traslado[{t_idx}] Base * TasaOCuota"
+                                ),
+                                errors,
+                            )
+                        {
+                            let expected = round_tax(prod, 2);
                             if round_tax(amt, 2) != expected {
                                 errors.push(format!(
                                     "[CFDI-Math] Concepto[{idx}].Traslado[{t_idx}] Importe ({amt}) != round(Base ({base}) * TasaOCuota ({tasa}), 2) = {expected}"
@@ -3938,9 +3977,21 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
                                 t.tipo_factor.clone(),
                                 Some(tasa.normalize()),
                             ))
-                            .or_insert((Decimal::ZERO, Decimal::ZERO));
-                        entry.0 += base;
-                        entry.1 += amt;
+                            .or_insert((Some(Decimal::ZERO), Some(Decimal::ZERO)));
+                        checked_add_assign_opt(
+                            &mut entry.0,
+                            base,
+                            "CFDI-Math",
+                            "sum(Concepto Traslado Base)",
+                            errors,
+                        );
+                        checked_add_assign_opt(
+                            &mut entry.1,
+                            amt,
+                            "CFDI-Math",
+                            "sum(Concepto Traslado Importe)",
+                            errors,
+                        );
                     }
                     _ => {
                         errors.push(format!(
@@ -3967,17 +4018,32 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
             let amt_opt = r.importe.as_deref().and_then(|s| s.parse::<Decimal>().ok());
             match (tasa_opt, amt_opt) {
                 (Some(tasa), Some(amt)) => {
-                    if r.tipo_factor == "Tasa" || r.tipo_factor == "Cuota" {
-                        let expected = round_tax(base * tasa, 2);
+                    if (r.tipo_factor == "Tasa" || r.tipo_factor == "Cuota")
+                        && let Some(prod) = checked_mul_dec(
+                            base,
+                            tasa,
+                            "CFDI-Math",
+                            &format!("Concepto[{idx}].Retencion[{r_idx}] Base * TasaOCuota"),
+                            errors,
+                        )
+                    {
+                        let expected = round_tax(prod, 2);
                         if round_tax(amt, 2) != expected {
                             errors.push(format!(
                                 "[CFDI-Math] Concepto[{idx}].Retencion[{r_idx}] Importe ({amt}) != round(Base ({base}) * TasaOCuota ({tasa}), 2) = {expected}"
                             ));
                         }
                     }
-                    *agg_con_retenciones
+                    let slot = agg_con_retenciones
                         .entry(r.impuesto.clone())
-                        .or_insert(Decimal::ZERO) += amt;
+                        .or_insert(Some(Decimal::ZERO));
+                    checked_add_assign_opt(
+                        slot,
+                        amt,
+                        "CFDI-Math",
+                        "sum(Concepto Retencion Importe)",
+                        errors,
+                    );
                 }
                 _ => {
                     errors.push(format!(
@@ -3989,9 +4055,11 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
     }
 
     // Reconcile Concepto Traslados against top-level Impuestos/Traslados & TotalImpuestosTrasladados.
-    let mut agg_top_traslados: BTreeMap<(String, String, Option<Decimal>), (Decimal, Decimal)> =
-        BTreeMap::new();
-    let mut sum_top_tras_non_exento = Decimal::ZERO;
+    let mut agg_top_traslados: BTreeMap<
+        (String, String, Option<Decimal>),
+        (Option<Decimal>, Option<Decimal>),
+    > = BTreeMap::new();
+    let mut sum_top_tras_non_exento = Some(Decimal::ZERO);
     let mut has_non_exento_top_tras = false;
     for (idx, t) in parsed.top_traslados.iter().enumerate() {
         let Ok(base) = t.base.parse::<Decimal>() else {
@@ -4004,8 +4072,14 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
         if t.tipo_factor == "Exento" {
             let entry = agg_top_traslados
                 .entry((t.impuesto.clone(), "Exento".into(), None))
-                .or_insert((Decimal::ZERO, Decimal::ZERO));
-            entry.0 += base;
+                .or_insert((Some(Decimal::ZERO), Some(Decimal::ZERO)));
+            checked_add_assign_opt(
+                &mut entry.0,
+                base,
+                "CFDI-Math",
+                "sum(Impuestos/Traslado Exento Base)",
+                errors,
+            );
         } else {
             let tasa_opt = t
                 .tasa_o_cuota
@@ -4015,16 +4089,34 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
             match (tasa_opt, amt_opt) {
                 (Some(tasa), Some(amt)) => {
                     has_non_exento_top_tras = true;
-                    sum_top_tras_non_exento += amt;
+                    checked_add_assign_opt(
+                        &mut sum_top_tras_non_exento,
+                        amt,
+                        "CFDI-Math",
+                        "sum(Impuestos/Traslados)",
+                        errors,
+                    );
                     let entry = agg_top_traslados
                         .entry((
                             t.impuesto.clone(),
                             t.tipo_factor.clone(),
                             Some(tasa.normalize()),
                         ))
-                        .or_insert((Decimal::ZERO, Decimal::ZERO));
-                    entry.0 += base;
-                    entry.1 += amt;
+                        .or_insert((Some(Decimal::ZERO), Some(Decimal::ZERO)));
+                    checked_add_assign_opt(
+                        &mut entry.0,
+                        base,
+                        "CFDI-Math",
+                        "sum(Impuestos/Traslado Base)",
+                        errors,
+                    );
+                    checked_add_assign_opt(
+                        &mut entry.1,
+                        amt,
+                        "CFDI-Math",
+                        "sum(Impuestos/Traslado Importe)",
+                        errors,
+                    );
                 }
                 _ => {
                     errors.push(format!(
@@ -4043,42 +4135,59 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
         .collect();
     for key in all_tras_keys {
         match (agg_con_traslados.get(&key), agg_top_traslados.get(&key)) {
-            (Some(&(c_base, c_amt)), Some(&(t_base, t_amt))) => {
-                if round_tax(t_base, 2) != round_tax(c_base, 2) {
+            (Some(&(c_base_opt, c_amt_opt)), Some(&(t_base_opt, t_amt_opt))) => {
+                if let (Some(c_base), Some(t_base)) = (c_base_opt, t_base_opt)
+                    && round_tax(t_base, 2) != round_tax(c_base, 2)
+                {
                     errors.push(format!(
                         "[CFDI-Math] Impuestos/Traslado ({}, {}, {:?}) Base ({t_base}) != sum(Concepto Traslado Base) ({c_base})",
                         key.0, key.1, key.2
                     ));
                 }
-                if key.1 != "Exento" && round_tax(t_amt, 2) != round_tax(c_amt, 2) {
+                if key.1 != "Exento"
+                    && let (Some(c_amt), Some(t_amt)) = (c_amt_opt, t_amt_opt)
+                    && round_tax(t_amt, 2) != round_tax(c_amt, 2)
+                {
                     errors.push(format!(
                         "[CFDI-Math] Impuestos/Traslado ({}, {}, {:?}) Importe ({t_amt}) != sum(Concepto Traslado Importe) ({c_amt})",
                         key.0, key.1, key.2
                     ));
                 }
             }
-            (Some(&(c_base, c_amt)), None) => {
+            (Some(&(Some(c_base), Some(c_amt))), None) => {
                 errors.push(format!(
                     "[CFDI-Math] missing top-level Impuestos/Traslado for ({}, {}, {:?}) (Concepto Base={c_base}, Importe={c_amt})",
                     key.0, key.1, key.2
                 ));
             }
-            (None, Some(&(t_base, t_amt))) => {
+            (None, Some(&(Some(t_base), Some(t_amt)))) => {
                 errors.push(format!(
                     "[CFDI-Math] unexpected top-level Impuestos/Traslado for ({}, {}, {:?}) (Base={t_base}, Importe={t_amt}) with no matching Concepto Traslados",
                     key.0, key.1, key.2
                 ));
             }
-            (None, None) => {}
+            _ => {}
         }
     }
 
     let has_non_exento_con_tras = agg_con_traslados.keys().any(|k| k.1 != "Exento");
-    let sum_con_tras_non_exento: Decimal = agg_con_traslados
+    let con_tras_any_overflow = agg_con_traslados
         .iter()
         .filter(|(k, _)| k.1 != "Exento")
-        .map(|(_, &(_, amt))| amt)
-        .sum();
+        .any(|(_, &(_, amt))| amt.is_none());
+    let sum_con_tras_non_exento_opt = if con_tras_any_overflow {
+        None
+    } else {
+        checked_sum_dec(
+            agg_con_traslados
+                .iter()
+                .filter(|(k, _)| k.1 != "Exento")
+                .filter_map(|(_, &(_, amt))| amt),
+            "CFDI-Math",
+            "sum(Concepto Traslados)",
+            errors,
+        )
+    };
     if has_non_exento_con_tras
         || has_non_exento_top_tras
         || parsed.total_impuestos_trasladados.is_some()
@@ -4089,14 +4198,18 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
             .map(str::parse::<Decimal>)
         {
             Some(Ok(tot_tras)) => {
-                if round_tax(tot_tras, 2) != round_tax(sum_top_tras_non_exento, 2) {
+                if let Some(sum_top_tras) = sum_top_tras_non_exento
+                    && round_tax(tot_tras, 2) != round_tax(sum_top_tras, 2)
+                {
                     errors.push(format!(
-                        "[CFDI-Math] TotalImpuestosTrasladados ({tot_tras}) != sum(Impuestos/Traslados) ({sum_top_tras_non_exento})"
+                        "[CFDI-Math] TotalImpuestosTrasladados ({tot_tras}) != sum(Impuestos/Traslados) ({sum_top_tras})"
                     ));
                 }
-                if round_tax(tot_tras, 2) != round_tax(sum_con_tras_non_exento, 2) {
+                if let Some(sum_con_tras) = sum_con_tras_non_exento_opt
+                    && round_tax(tot_tras, 2) != round_tax(sum_con_tras, 2)
+                {
                     errors.push(format!(
-                        "[CFDI-Math] TotalImpuestosTrasladados ({tot_tras}) != sum(Concepto Traslados) ({sum_con_tras_non_exento})"
+                        "[CFDI-Math] TotalImpuestosTrasladados ({tot_tras}) != sum(Concepto Traslados) ({sum_con_tras})"
                     ));
                 }
             }
@@ -4104,16 +4217,22 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
                 "[CFDI-Math] invalid TotalImpuestosTrasladados '{}'",
                 parsed.total_impuestos_trasladados.as_deref().unwrap_or("")
             )),
-            None => errors.push(format!(
-                "[CFDI-Math] missing TotalImpuestosTrasladados (expected {})",
-                round_tax(sum_con_tras_non_exento, 2)
-            )),
+            None => {
+                if let Some(sum_con_tras) = sum_con_tras_non_exento_opt {
+                    errors.push(format!(
+                        "[CFDI-Math] missing TotalImpuestosTrasladados (expected {})",
+                        round_tax(sum_con_tras, 2)
+                    ));
+                } else {
+                    errors.push("[CFDI-Math] missing TotalImpuestosTrasladados".into());
+                }
+            }
         }
     }
 
     // Reconcile Concepto Retenciones against top-level Impuestos/Retenciones & TotalImpuestosRetenidos.
-    let mut agg_top_retenciones: BTreeMap<String, Decimal> = BTreeMap::new();
-    let mut sum_top_ret = Decimal::ZERO;
+    let mut agg_top_retenciones: BTreeMap<String, Option<Decimal>> = BTreeMap::new();
+    let mut sum_top_ret = Some(Decimal::ZERO);
     for (idx, r) in parsed.top_retenciones.iter().enumerate() {
         let Ok(amt) = r.importe.parse::<Decimal>() else {
             errors.push(format!(
@@ -4122,10 +4241,23 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
             ));
             continue;
         };
-        sum_top_ret += amt;
-        *agg_top_retenciones
+        checked_add_assign_opt(
+            &mut sum_top_ret,
+            amt,
+            "CFDI-Math",
+            "sum(Impuestos/Retenciones)",
+            errors,
+        );
+        let slot = agg_top_retenciones
             .entry(r.impuesto.clone())
-            .or_insert(Decimal::ZERO) += amt;
+            .or_insert(Some(Decimal::ZERO));
+        checked_add_assign_opt(
+            slot,
+            amt,
+            "CFDI-Math",
+            "sum(Impuestos/Retencion group)",
+            errors,
+        );
     }
 
     let all_ret_keys: BTreeSet<String> = agg_con_retenciones
@@ -4135,28 +4267,38 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
         .collect();
     for key in all_ret_keys {
         match (agg_con_retenciones.get(&key), agg_top_retenciones.get(&key)) {
-            (Some(&c_amt), Some(&t_amt)) => {
+            (Some(&Some(c_amt)), Some(&Some(t_amt))) => {
                 if round_tax(t_amt, 2) != round_tax(c_amt, 2) {
                     errors.push(format!(
                         "[CFDI-Math] Impuestos/Retencion ({key}) Importe ({t_amt}) != sum(Concepto Retencion Importe) ({c_amt})"
                     ));
                 }
             }
-            (Some(&c_amt), None) => {
+            (Some(&Some(c_amt)), None) => {
                 errors.push(format!(
                     "[CFDI-Math] missing top-level Impuestos/Retencion for '{key}' (Concepto Importe={c_amt})"
                 ));
             }
-            (None, Some(&t_amt)) => {
+            (None, Some(&Some(t_amt))) => {
                 errors.push(format!(
                     "[CFDI-Math] unexpected top-level Impuestos/Retencion for '{key}' (Importe={t_amt}) with no matching Concepto Retenciones"
                 ));
             }
-            (None, None) => {}
+            _ => {}
         }
     }
 
-    let sum_con_ret: Decimal = agg_con_retenciones.values().copied().sum();
+    let con_ret_any_overflow = agg_con_retenciones.values().any(Option::is_none);
+    let sum_con_ret_opt = if con_ret_any_overflow {
+        None
+    } else {
+        checked_sum_dec(
+            agg_con_retenciones.values().filter_map(|v| *v),
+            "CFDI-Math",
+            "sum(Concepto Retenciones)",
+            errors,
+        )
+    };
     if !agg_con_retenciones.is_empty()
         || !agg_top_retenciones.is_empty()
         || parsed.total_impuestos_retenidos.is_some()
@@ -4167,14 +4309,18 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
             .map(str::parse::<Decimal>)
         {
             Some(Ok(tot_ret)) => {
-                if round_tax(tot_ret, 2) != round_tax(sum_top_ret, 2) {
+                if let Some(st_ret) = sum_top_ret
+                    && round_tax(tot_ret, 2) != round_tax(st_ret, 2)
+                {
                     errors.push(format!(
-                        "[CFDI-Math] TotalImpuestosRetenidos ({tot_ret}) != sum(Impuestos/Retenciones) ({sum_top_ret})"
+                        "[CFDI-Math] TotalImpuestosRetenidos ({tot_ret}) != sum(Impuestos/Retenciones) ({st_ret})"
                     ));
                 }
-                if round_tax(tot_ret, 2) != round_tax(sum_con_ret, 2) {
+                if let Some(sc_ret) = sum_con_ret_opt
+                    && round_tax(tot_ret, 2) != round_tax(sc_ret, 2)
+                {
                     errors.push(format!(
-                        "[CFDI-Math] TotalImpuestosRetenidos ({tot_ret}) != sum(Concepto Retenciones) ({sum_con_ret})"
+                        "[CFDI-Math] TotalImpuestosRetenidos ({tot_ret}) != sum(Concepto Retenciones) ({sc_ret})"
                     ));
                 }
             }
@@ -4182,10 +4328,16 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
                 "[CFDI-Math] invalid TotalImpuestosRetenidos '{}'",
                 parsed.total_impuestos_retenidos.as_deref().unwrap_or("")
             )),
-            None => errors.push(format!(
-                "[CFDI-Math] missing TotalImpuestosRetenidos (expected {})",
-                round_tax(sum_con_ret, 2)
-            )),
+            None => {
+                if let Some(sc_ret) = sum_con_ret_opt {
+                    errors.push(format!(
+                        "[CFDI-Math] missing TotalImpuestosRetenidos (expected {})",
+                        round_tax(sc_ret, 2)
+                    ));
+                } else {
+                    errors.push("[CFDI-Math] missing TotalImpuestosRetenidos".into());
+                }
+            }
         }
     }
 
@@ -4193,17 +4345,21 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
     match parsed.subtotal.parse::<Decimal>() {
         Err(_) => errors.push(format!("[CFDI-Math] invalid SubTotal '{}'", parsed.subtotal)),
         Ok(sub) => {
-            if round_tax(sub, 2) != round_tax(sum_conceptos, 2) {
+            if let Some(sc) = sum_conceptos
+                && round_tax(sub, 2) != round_tax(sc, 2)
+            {
                 errors.push(format!(
-                    "[CFDI-Math] SubTotal ({sub}) != sum(Concepto.Importe) ({sum_conceptos})"
+                    "[CFDI-Math] SubTotal ({sub}) != sum(Concepto.Importe) ({sc})"
                 ));
             }
             let desc = match parsed.descuento.as_deref() {
                 Some(s) => match s.parse::<Decimal>() {
                     Ok(d) => {
-                        if round_tax(d, 2) != round_tax(sum_concepto_descuento, 2) {
+                        if let Some(scd) = sum_concepto_descuento
+                            && round_tax(d, 2) != round_tax(scd, 2)
+                        {
                             errors.push(format!(
-                                "[CFDI-Math] Comprobante/@Descuento ({d}) != sum(Concepto/@Descuento) ({sum_concepto_descuento})"
+                                "[CFDI-Math] Comprobante/@Descuento ({d}) != sum(Concepto/@Descuento) ({scd})"
                             ));
                         }
                         d
@@ -4214,9 +4370,11 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
                     }
                 },
                 None => {
-                    if !round_tax(sum_concepto_descuento, 2).is_zero() {
+                    if let Some(scd) = sum_concepto_descuento
+                        && !round_tax(scd, 2).is_zero()
+                    {
                         errors.push(format!(
-                            "[CFDI-Math] missing Comprobante/@Descuento (sum(Concepto/@Descuento)={sum_concepto_descuento})"
+                            "[CFDI-Math] missing Comprobante/@Descuento (sum(Concepto/@Descuento)={scd})"
                         ));
                     }
                     Decimal::ZERO
@@ -4234,11 +4392,25 @@ fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String
                 .unwrap_or(Decimal::ZERO);
             match parsed.total.parse::<Decimal>() {
                 Ok(tot) => {
-                    let expected_total = round_tax(sub - desc + tras - ret, 2);
-                    if round_tax(tot, 2) != expected_total {
-                        errors.push(format!(
-                            "[CFDI-Math] Total ({tot}) != SubTotal ({sub}) - Descuento ({desc}) + Trasladados ({tras}) - Retenidos ({ret}) = {expected_total}"
-                        ));
+                    if let Some(raw_total) = checked_sub_dec(
+                        sub,
+                        desc,
+                        "CFDI-Math",
+                        "SubTotal - Descuento",
+                        errors,
+                    )
+                    .and_then(|v| {
+                        checked_add_dec(v, tras, "CFDI-Math", "+ TotalImpuestosTrasladados", errors)
+                    })
+                    .and_then(|v| {
+                        checked_sub_dec(v, ret, "CFDI-Math", "- TotalImpuestosRetenidos", errors)
+                    }) {
+                        let expected_total = round_tax(raw_total, 2);
+                        if round_tax(tot, 2) != expected_total {
+                            errors.push(format!(
+                                "[CFDI-Math] Total ({tot}) != SubTotal ({sub}) - Descuento ({desc}) + Trasladados ({tras}) - Retenidos ({ret}) = {expected_total}"
+                            ));
+                        }
                     }
                 }
                 Err(_) => errors.push(format!("[CFDI-Math] invalid Total '{}'", parsed.total)),
@@ -4251,9 +4423,12 @@ fn check_pagos20_totales_field(
     field_name: &str,
     actual_opt: Option<&str>,
     expected_present: bool,
-    expected_val: Decimal,
+    expected_val_opt: Option<Decimal>,
     errors: &mut Vec<String>,
 ) {
+    let Some(expected_val) = expected_val_opt else {
+        return;
+    };
     let expected_r = round_tax(expected_val, 2);
     if expected_present {
         match actual_opt {
@@ -4348,17 +4523,17 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
     let rate_16 = Decimal::new(16, 2);
     let rate_08 = Decimal::new(8, 2);
 
-    let mut sum_monto_mxn = Decimal::ZERO;
-    let mut exp_tot_ret_iva = Decimal::ZERO;
-    let mut exp_tot_ret_isr = Decimal::ZERO;
-    let mut exp_tot_ret_ieps = Decimal::ZERO;
-    let mut exp_tot_base_iva16 = Decimal::ZERO;
-    let mut exp_tot_imp_iva16 = Decimal::ZERO;
-    let mut exp_tot_base_iva8 = Decimal::ZERO;
-    let mut exp_tot_imp_iva8 = Decimal::ZERO;
-    let mut exp_tot_base_iva0 = Decimal::ZERO;
-    let mut exp_tot_imp_iva0 = Decimal::ZERO;
-    let mut exp_tot_base_iva_exento = Decimal::ZERO;
+    let mut sum_monto_mxn = Some(Decimal::ZERO);
+    let mut exp_tot_ret_iva = Some(Decimal::ZERO);
+    let mut exp_tot_ret_isr = Some(Decimal::ZERO);
+    let mut exp_tot_ret_ieps = Some(Decimal::ZERO);
+    let mut exp_tot_base_iva16 = Some(Decimal::ZERO);
+    let mut exp_tot_imp_iva16 = Some(Decimal::ZERO);
+    let mut exp_tot_base_iva8 = Some(Decimal::ZERO);
+    let mut exp_tot_imp_iva8 = Some(Decimal::ZERO);
+    let mut exp_tot_base_iva0 = Some(Decimal::ZERO);
+    let mut exp_tot_imp_iva0 = Some(Decimal::ZERO);
+    let mut exp_tot_base_iva_exento = Some(Decimal::ZERO);
     let mut has_iva16 = false;
     let mut has_iva8 = false;
     let mut has_iva0 = false;
@@ -4409,12 +4584,30 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
                 },
             }
         };
-        sum_monto_mxn += round_tax(monto * tc, 2);
+        if let Some(prod) = checked_mul_dec(
+            monto,
+            tc,
+            "Pagos20-Math",
+            &format!("Pago[{idx}] Monto * TipoCambioP"),
+            errors,
+        ) {
+            checked_add_assign_opt(
+                &mut sum_monto_mxn,
+                round_tax(prod, 2),
+                "Pagos20-Math",
+                "sum(Pago.Monto * TipoCambioP)",
+                errors,
+            );
+        } else {
+            sum_monto_mxn = None;
+        }
 
-        let mut dr_sum_in_moneda_p = Decimal::ZERO;
-        let mut expected_ret_p: BTreeMap<String, Decimal> = BTreeMap::new();
-        let mut expected_tras_p: BTreeMap<(String, String, Option<Decimal>), (Decimal, Decimal)> =
-            BTreeMap::new();
+        let mut dr_sum_in_moneda_p = Some(Decimal::ZERO);
+        let mut expected_ret_p: BTreeMap<String, Option<Decimal>> = BTreeMap::new();
+        let mut expected_tras_p: BTreeMap<
+            (String, String, Option<Decimal>),
+            (Option<Decimal>, Option<Decimal>),
+        > = BTreeMap::new();
 
         for (d_idx, dr) in p.doctos_relacionados.iter().enumerate() {
             // EquivalenciaDR: required (> 0) when MonedaDR != MonedaP; "1" or omitted when equal.
@@ -4459,14 +4652,38 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
             let ins = dr.imp_saldo_insoluto.parse::<Decimal>();
             match (ant, pag, ins) {
                 (Ok(a), Ok(pg), Ok(i)) => {
-                    let expected_ins = round_tax(a - pg, 2);
-                    if round_tax(i, 2) != expected_ins {
-                        errors.push(format!(
-                            "[Pagos20-Math] Pago[{idx}].DR[{d_idx}] ImpSaldoInsoluto ({i}) != ImpSaldoAnt ({a}) - ImpPagado ({pg}) = {expected_ins}"
-                        ));
+                    if let Some(raw_ins) = checked_sub_dec(
+                        a,
+                        pg,
+                        "Pagos20-Math",
+                        &format!("Pago[{idx}].DR[{d_idx}] ImpSaldoAnt - ImpPagado"),
+                        errors,
+                    ) {
+                        let expected_ins = round_tax(raw_ins, 2);
+                        if round_tax(i, 2) != expected_ins {
+                            errors.push(format!(
+                                "[Pagos20-Math] Pago[{idx}].DR[{d_idx}] ImpSaldoInsoluto ({i}) != ImpSaldoAnt ({a}) - ImpPagado ({pg}) = {expected_ins}"
+                            ));
+                        }
                     }
                     if eq > Decimal::ZERO {
-                        dr_sum_in_moneda_p += round_tax(pg / eq, 2);
+                        if let Some(converted) = checked_div_dec(
+                            pg,
+                            eq,
+                            "Pagos20-Math",
+                            &format!("Pago[{idx}].DR[{d_idx}] ImpPagado / EquivalenciaDR"),
+                            errors,
+                        ) {
+                            checked_add_assign_opt(
+                                &mut dr_sum_in_moneda_p,
+                                round_tax(converted, 2),
+                                "Pagos20-Math",
+                                &format!("Pago[{idx}] sum(DoctoRelacionado.ImpPagado)"),
+                                errors,
+                            );
+                        } else {
+                            dr_sum_in_moneda_p = None;
+                        }
                     }
                 }
                 _ => {
@@ -4501,8 +4718,18 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
                 let imp_opt = r.importe.as_deref().and_then(|s| s.parse::<Decimal>().ok());
                 match (tasa_opt, imp_opt) {
                     (Some(tasa_dr), Some(imp_dr)) => {
-                        if r.tipo_factor == "Tasa" || r.tipo_factor == "Cuota" {
-                            let exp_imp = round_tax(base_dr * tasa_dr, 2);
+                        if (r.tipo_factor == "Tasa" || r.tipo_factor == "Cuota")
+                            && let Some(prod) = checked_mul_dec(
+                                base_dr,
+                                tasa_dr,
+                                "Pagos20-Math",
+                                &format!(
+                                    "Pago[{idx}].DR[{d_idx}].RetencionDR[{r_idx}] BaseDR * TasaOCuotaDR"
+                                ),
+                                errors,
+                            )
+                        {
+                            let exp_imp = round_tax(prod, 2);
                             if round_tax(imp_dr, 2) != exp_imp {
                                 errors.push(format!(
                                     "[Pagos20-Math] Pago[{idx}].DR[{d_idx}].RetencionDR[{r_idx}] ImporteDR ({imp_dr}) != round(BaseDR ({base_dr}) * TasaOCuotaDR ({tasa_dr}), 2) = {exp_imp}"
@@ -4510,9 +4737,28 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
                             }
                         }
                         if eq > Decimal::ZERO {
-                            *expected_ret_p
+                            let slot = expected_ret_p
                                 .entry(r.impuesto.clone())
-                                .or_insert(Decimal::ZERO) += round_tax(imp_dr / eq, 2);
+                                .or_insert(Some(Decimal::ZERO));
+                            if let Some(conv) = checked_div_dec(
+                                imp_dr,
+                                eq,
+                                "Pagos20-Math",
+                                &format!(
+                                    "Pago[{idx}].DR[{d_idx}].RetencionDR[{r_idx}] ImporteDR / EquivalenciaDR"
+                                ),
+                                errors,
+                            ) {
+                                checked_add_assign_opt(
+                                    slot,
+                                    round_tax(conv, 2),
+                                    "Pagos20-Math",
+                                    &format!("Pago[{idx}] sum(converted RetencionDR)"),
+                                    errors,
+                                );
+                            } else {
+                                *slot = None;
+                            }
                         }
                     }
                     _ => {
@@ -4531,16 +4777,35 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
                     ));
                     continue;
                 };
-                let base_p = if eq > Decimal::ZERO {
-                    round_tax(base_dr / eq, 2)
+                let base_p_opt = if eq > Decimal::ZERO {
+                    checked_div_dec(
+                        base_dr,
+                        eq,
+                        "Pagos20-Math",
+                        &format!(
+                            "Pago[{idx}].DR[{d_idx}].TrasladoDR[{t_idx}] BaseDR / EquivalenciaDR"
+                        ),
+                        errors,
+                    )
+                    .map(|v| round_tax(v, 2))
                 } else {
-                    Decimal::ZERO
+                    Some(Decimal::ZERO)
                 };
                 if tr.tipo_factor == "Exento" {
                     let entry = expected_tras_p
                         .entry((tr.impuesto.clone(), "Exento".into(), None))
-                        .or_insert((Decimal::ZERO, Decimal::ZERO));
-                    entry.0 += base_p;
+                        .or_insert((Some(Decimal::ZERO), Some(Decimal::ZERO)));
+                    if let Some(base_p) = base_p_opt {
+                        checked_add_assign_opt(
+                            &mut entry.0,
+                            base_p,
+                            "Pagos20-Math",
+                            &format!("Pago[{idx}] sum(converted TrasladoDR Exento BaseDR)"),
+                            errors,
+                        );
+                    } else {
+                        entry.0 = None;
+                    }
                 } else {
                     let tasa_opt = tr
                         .tasa_o_cuota
@@ -4552,18 +4817,37 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
                         .and_then(|s| s.parse::<Decimal>().ok());
                     match (tasa_opt, imp_opt) {
                         (Some(tasa_dr), Some(imp_dr)) => {
-                            if tr.tipo_factor == "Tasa" || tr.tipo_factor == "Cuota" {
-                                let exp_imp = round_tax(base_dr * tasa_dr, 2);
+                            if (tr.tipo_factor == "Tasa" || tr.tipo_factor == "Cuota")
+                                && let Some(prod) = checked_mul_dec(
+                                    base_dr,
+                                    tasa_dr,
+                                    "Pagos20-Math",
+                                    &format!(
+                                        "Pago[{idx}].DR[{d_idx}].TrasladoDR[{t_idx}] BaseDR * TasaOCuotaDR"
+                                    ),
+                                    errors,
+                                )
+                            {
+                                let exp_imp = round_tax(prod, 2);
                                 if round_tax(imp_dr, 2) != exp_imp {
                                     errors.push(format!(
                                         "[Pagos20-Math] Pago[{idx}].DR[{d_idx}].TrasladoDR[{t_idx}] ImporteDR ({imp_dr}) != round(BaseDR ({base_dr}) * TasaOCuotaDR ({tasa_dr}), 2) = {exp_imp}"
                                     ));
                                 }
                             }
-                            let imp_p = if eq > Decimal::ZERO {
-                                round_tax(imp_dr / eq, 2)
+                            let imp_p_opt = if eq > Decimal::ZERO {
+                                checked_div_dec(
+                                    imp_dr,
+                                    eq,
+                                    "Pagos20-Math",
+                                    &format!(
+                                        "Pago[{idx}].DR[{d_idx}].TrasladoDR[{t_idx}] ImporteDR / EquivalenciaDR"
+                                    ),
+                                    errors,
+                                )
+                                .map(|v| round_tax(v, 2))
                             } else {
-                                Decimal::ZERO
+                                Some(Decimal::ZERO)
                             };
                             let entry = expected_tras_p
                                 .entry((
@@ -4571,9 +4855,29 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
                                     tr.tipo_factor.clone(),
                                     Some(tasa_dr.normalize()),
                                 ))
-                                .or_insert((Decimal::ZERO, Decimal::ZERO));
-                            entry.0 += base_p;
-                            entry.1 += imp_p;
+                                .or_insert((Some(Decimal::ZERO), Some(Decimal::ZERO)));
+                            if let Some(base_p) = base_p_opt {
+                                checked_add_assign_opt(
+                                    &mut entry.0,
+                                    base_p,
+                                    "Pagos20-Math",
+                                    &format!("Pago[{idx}] sum(converted TrasladoDR BaseDR)"),
+                                    errors,
+                                );
+                            } else {
+                                entry.0 = None;
+                            }
+                            if let Some(imp_p) = imp_p_opt {
+                                checked_add_assign_opt(
+                                    &mut entry.1,
+                                    imp_p,
+                                    "Pagos20-Math",
+                                    &format!("Pago[{idx}] sum(converted TrasladoDR ImporteDR)"),
+                                    errors,
+                                );
+                            } else {
+                                entry.1 = None;
+                            }
                         }
                         _ => {
                             errors.push(format!(
@@ -4586,18 +4890,36 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
             }
         }
 
-        if (round_tax(monto, 2) - round_tax(dr_sum_in_moneda_p, 2)).abs() > Decimal::new(1, 2) {
+        if let Some(dr_sum) = dr_sum_in_moneda_p
+            && let Some(diff) = checked_sub_dec(
+                round_tax(monto, 2),
+                round_tax(dr_sum, 2),
+                "Pagos20-Math",
+                &format!("Pago[{idx}] Monto - sum(ImpPagado)"),
+                errors,
+            )
+            && diff.abs() > Decimal::new(1, 2)
+        {
             errors.push(format!(
-                "[Pagos20-Math] Pago[{idx}] Monto ({monto}) != sum(DoctoRelacionado.ImpPagado) ({dr_sum_in_moneda_p})"
+                "[Pagos20-Math] Pago[{idx}] Monto ({monto}) != sum(DoctoRelacionado.ImpPagado) ({dr_sum})"
             ));
         }
 
         // Reconcile ImpuestosP/RetencionesP against converted RetencionesDR, and accumulate Totales.
-        let mut actual_ret_p: BTreeMap<String, Decimal> = BTreeMap::new();
+        let mut actual_ret_p: BTreeMap<String, Option<Decimal>> = BTreeMap::new();
         for (r_idx, r) in p.retenciones_p.iter().enumerate() {
             match r.importe.parse::<Decimal>() {
                 Ok(amt) => {
-                    *actual_ret_p.entry(r.impuesto.clone()).or_insert(Decimal::ZERO) += amt;
+                    let slot = actual_ret_p
+                        .entry(r.impuesto.clone())
+                        .or_insert(Some(Decimal::ZERO));
+                    checked_add_assign_opt(
+                        slot,
+                        amt,
+                        "Pagos20-Math",
+                        &format!("Pago[{idx}].RetencionP[{r_idx}] sum(ImporteP)"),
+                        errors,
+                    );
                 }
                 Err(_) => errors.push(format!(
                     "[Pagos20-Math] Pago[{idx}].RetencionP[{r_idx}] invalid ImporteP '{}'",
@@ -4612,39 +4934,61 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
             .collect();
         for key in all_ret_p_keys {
             match (expected_ret_p.get(&key), actual_ret_p.get(&key)) {
-                (Some(&exp), Some(&act)) => {
+                (Some(&Some(exp)), Some(&Some(act))) => {
                     if round_tax(act, 2) != round_tax(exp, 2) {
                         errors.push(format!(
                             "[Pagos20-Math] Pago[{idx}].RetencionP ({key}) ImporteP ({act}) != sum(converted RetencionDR) ({exp})"
                         ));
                     }
                 }
-                (Some(&exp), None) => {
+                (Some(&Some(exp)), None) => {
                     errors.push(format!(
                         "[Pagos20-Math] Pago[{idx}] missing ImpuestosP/RetencionP for '{key}' (expected ImporteP {exp})"
                     ));
                 }
-                (None, Some(&act)) => {
+                (None, Some(&Some(act))) => {
                     errors.push(format!(
                         "[Pagos20-Math] Pago[{idx}] unexpected ImpuestosP/RetencionP for '{key}' (ImporteP {act}) with no matching RetencionesDR"
                     ));
                 }
-                (None, None) => {}
+                _ => {}
             }
         }
-        for (imp, amt_p) in &actual_ret_p {
-            let amt_mxn = round_tax(round_tax(*amt_p, 2) * tc, 2);
-            match imp.as_str() {
-                "001" => exp_tot_ret_isr += amt_mxn,
-                "002" => exp_tot_ret_iva += amt_mxn,
-                "003" => exp_tot_ret_ieps += amt_mxn,
-                _ => {}
+        for (imp, amt_p_opt) in &actual_ret_p {
+            let target_slot = match imp.as_str() {
+                "001" => Some(&mut exp_tot_ret_isr),
+                "002" => Some(&mut exp_tot_ret_iva),
+                "003" => Some(&mut exp_tot_ret_ieps),
+                _ => None,
+            };
+            if let Some(slot) = target_slot {
+                if let Some(amt_p) = *amt_p_opt
+                    && let Some(prod) = checked_mul_dec(
+                        round_tax(amt_p, 2),
+                        tc,
+                        "Pagos20-Math",
+                        &format!("Pago[{idx}].RetencionP ({imp}) * TipoCambioP"),
+                        errors,
+                    )
+                {
+                    checked_add_assign_opt(
+                        slot,
+                        round_tax(prod, 2),
+                        "Pagos20-Math",
+                        &format!("Totales Retenciones ({imp})"),
+                        errors,
+                    );
+                } else {
+                    *slot = None;
+                }
             }
         }
 
         // Reconcile ImpuestosP/TrasladosP against converted TrasladosDR, and accumulate Totales.
-        let mut actual_tras_p: BTreeMap<(String, String, Option<Decimal>), (Decimal, Decimal)> =
-            BTreeMap::new();
+        let mut actual_tras_p: BTreeMap<
+            (String, String, Option<Decimal>),
+            (Option<Decimal>, Option<Decimal>),
+        > = BTreeMap::new();
         for (t_idx, tr) in p.traslados_p.iter().enumerate() {
             let Ok(base_p) = tr.base.parse::<Decimal>() else {
                 errors.push(format!(
@@ -4656,8 +5000,14 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
             if tr.tipo_factor == "Exento" {
                 let entry = actual_tras_p
                     .entry((tr.impuesto.clone(), "Exento".into(), None))
-                    .or_insert((Decimal::ZERO, Decimal::ZERO));
-                entry.0 += base_p;
+                    .or_insert((Some(Decimal::ZERO), Some(Decimal::ZERO)));
+                checked_add_assign_opt(
+                    &mut entry.0,
+                    base_p,
+                    "Pagos20-Math",
+                    &format!("Pago[{idx}].TrasladoP[{t_idx}] sum(BaseP)"),
+                    errors,
+                );
             } else {
                 let tasa_opt = tr
                     .tasa_o_cuota
@@ -4675,9 +5025,21 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
                                 tr.tipo_factor.clone(),
                                 Some(tasa_p.normalize()),
                             ))
-                            .or_insert((Decimal::ZERO, Decimal::ZERO));
-                        entry.0 += base_p;
-                        entry.1 += imp_p;
+                            .or_insert((Some(Decimal::ZERO), Some(Decimal::ZERO)));
+                        checked_add_assign_opt(
+                            &mut entry.0,
+                            base_p,
+                            "Pagos20-Math",
+                            &format!("Pago[{idx}].TrasladoP[{t_idx}] sum(BaseP)"),
+                            errors,
+                        );
+                        checked_add_assign_opt(
+                            &mut entry.1,
+                            imp_p,
+                            "Pagos20-Math",
+                            &format!("Pago[{idx}].TrasladoP[{t_idx}] sum(ImporteP)"),
+                            errors,
+                        );
                     }
                     _ => {
                         errors.push(format!(
@@ -4695,54 +5057,147 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
             .collect();
         for key in all_tras_p_keys {
             match (expected_tras_p.get(&key), actual_tras_p.get(&key)) {
-                (Some(&(exp_b, exp_i)), Some(&(act_b, act_i))) => {
-                    if round_tax(act_b, 2) != round_tax(exp_b, 2) {
+                (Some(&(exp_b_opt, exp_i_opt)), Some(&(act_b_opt, act_i_opt))) => {
+                    if let (Some(exp_b), Some(act_b)) = (exp_b_opt, act_b_opt)
+                        && round_tax(act_b, 2) != round_tax(exp_b, 2)
+                    {
                         errors.push(format!(
                             "[Pagos20-Math] Pago[{idx}].TrasladoP ({}, {}, {:?}) BaseP ({act_b}) != sum(converted TrasladoDR BaseDR) ({exp_b})",
                             key.0, key.1, key.2
                         ));
                     }
-                    if key.1 != "Exento" && round_tax(act_i, 2) != round_tax(exp_i, 2) {
+                    if key.1 != "Exento"
+                        && let (Some(exp_i), Some(act_i)) = (exp_i_opt, act_i_opt)
+                        && round_tax(act_i, 2) != round_tax(exp_i, 2)
+                    {
                         errors.push(format!(
                             "[Pagos20-Math] Pago[{idx}].TrasladoP ({}, {}, {:?}) ImporteP ({act_i}) != sum(converted TrasladoDR ImporteDR) ({exp_i})",
                             key.0, key.1, key.2
                         ));
                     }
                 }
-                (Some(&(exp_b, exp_i)), None) => {
+                (Some(&(Some(exp_b), Some(exp_i))), None) => {
                     errors.push(format!(
                         "[Pagos20-Math] Pago[{idx}] missing ImpuestosP/TrasladoP for ({}, {}, {:?}) (expected BaseP={exp_b}, ImporteP={exp_i})",
                         key.0, key.1, key.2
                     ));
                 }
-                (None, Some(&(act_b, act_i))) => {
+                (None, Some(&(Some(act_b), Some(act_i)))) => {
                     errors.push(format!(
                         "[Pagos20-Math] Pago[{idx}] unexpected ImpuestosP/TrasladoP for ({}, {}, {:?}) (BaseP={act_b}, ImporteP={act_i}) with no matching TrasladosDR",
                         key.0, key.1, key.2
                     ));
                 }
-                (None, None) => {}
+                _ => {}
             }
         }
-        for ((imp, factor, tasa_opt), (base_p, imp_p)) in &actual_tras_p {
+        for ((imp, factor, tasa_opt), (base_p_opt, imp_p_opt)) in &actual_tras_p {
             if imp == "002" {
-                let base_mxn = round_tax(round_tax(*base_p, 2) * tc, 2);
-                let imp_mxn = round_tax(round_tax(*imp_p, 2) * tc, 2);
+                let base_mxn_opt = base_p_opt.and_then(|bp| {
+                    checked_mul_dec(
+                        round_tax(bp, 2),
+                        tc,
+                        "Pagos20-Math",
+                        &format!("Pago[{idx}].TrasladoP BaseP * TipoCambioP"),
+                        errors,
+                    )
+                    .map(|v| round_tax(v, 2))
+                });
+                let imp_mxn_opt = imp_p_opt.and_then(|ip| {
+                    checked_mul_dec(
+                        round_tax(ip, 2),
+                        tc,
+                        "Pagos20-Math",
+                        &format!("Pago[{idx}].TrasladoP ImporteP * TipoCambioP"),
+                        errors,
+                    )
+                    .map(|v| round_tax(v, 2))
+                });
                 if factor == "Exento" {
                     has_iva_exento = true;
-                    exp_tot_base_iva_exento += base_mxn;
+                    if let Some(bm) = base_mxn_opt {
+                        checked_add_assign_opt(
+                            &mut exp_tot_base_iva_exento,
+                            bm,
+                            "Pagos20-Math",
+                            "Totales TotalTrasladosBaseIVAExento",
+                            errors,
+                        );
+                    } else {
+                        exp_tot_base_iva_exento = None;
+                    }
                 } else if *tasa_opt == Some(rate_16) {
                     has_iva16 = true;
-                    exp_tot_base_iva16 += base_mxn;
-                    exp_tot_imp_iva16 += imp_mxn;
+                    if let Some(bm) = base_mxn_opt {
+                        checked_add_assign_opt(
+                            &mut exp_tot_base_iva16,
+                            bm,
+                            "Pagos20-Math",
+                            "Totales TotalTrasladosBaseIVA16",
+                            errors,
+                        );
+                    } else {
+                        exp_tot_base_iva16 = None;
+                    }
+                    if let Some(im) = imp_mxn_opt {
+                        checked_add_assign_opt(
+                            &mut exp_tot_imp_iva16,
+                            im,
+                            "Pagos20-Math",
+                            "Totales TotalTrasladosImpuestoIVA16",
+                            errors,
+                        );
+                    } else {
+                        exp_tot_imp_iva16 = None;
+                    }
                 } else if *tasa_opt == Some(rate_08) {
                     has_iva8 = true;
-                    exp_tot_base_iva8 += base_mxn;
-                    exp_tot_imp_iva8 += imp_mxn;
+                    if let Some(bm) = base_mxn_opt {
+                        checked_add_assign_opt(
+                            &mut exp_tot_base_iva8,
+                            bm,
+                            "Pagos20-Math",
+                            "Totales TotalTrasladosBaseIVA8",
+                            errors,
+                        );
+                    } else {
+                        exp_tot_base_iva8 = None;
+                    }
+                    if let Some(im) = imp_mxn_opt {
+                        checked_add_assign_opt(
+                            &mut exp_tot_imp_iva8,
+                            im,
+                            "Pagos20-Math",
+                            "Totales TotalTrasladosImpuestoIVA8",
+                            errors,
+                        );
+                    } else {
+                        exp_tot_imp_iva8 = None;
+                    }
                 } else if tasa_opt.is_some_and(|r| r.is_zero()) {
                     has_iva0 = true;
-                    exp_tot_base_iva0 += base_mxn;
-                    exp_tot_imp_iva0 += imp_mxn;
+                    if let Some(bm) = base_mxn_opt {
+                        checked_add_assign_opt(
+                            &mut exp_tot_base_iva0,
+                            bm,
+                            "Pagos20-Math",
+                            "Totales TotalTrasladosBaseIVA0",
+                            errors,
+                        );
+                    } else {
+                        exp_tot_base_iva0 = None;
+                    }
+                    if let Some(im) = imp_mxn_opt {
+                        checked_add_assign_opt(
+                            &mut exp_tot_imp_iva0,
+                            im,
+                            "Pagos20-Math",
+                            "Totales TotalTrasladosImpuestoIVA0",
+                            errors,
+                        );
+                    } else {
+                        exp_tot_imp_iva0 = None;
+                    }
                 }
             }
         }
@@ -4753,21 +5208,21 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
     check_pagos20_totales_field(
         "TotalRetencionesIVA",
         t.total_retenciones_iva.as_deref(),
-        exp_tot_ret_iva > Decimal::ZERO,
+        exp_tot_ret_iva.is_some_and(|v| v > Decimal::ZERO),
         exp_tot_ret_iva,
         errors,
     );
     check_pagos20_totales_field(
         "TotalRetencionesISR",
         t.total_retenciones_isr.as_deref(),
-        exp_tot_ret_isr > Decimal::ZERO,
+        exp_tot_ret_isr.is_some_and(|v| v > Decimal::ZERO),
         exp_tot_ret_isr,
         errors,
     );
     check_pagos20_totales_field(
         "TotalRetencionesIEPS",
         t.total_retenciones_ieps.as_deref(),
-        exp_tot_ret_ieps > Decimal::ZERO,
+        exp_tot_ret_ieps.is_some_and(|v| v > Decimal::ZERO),
         exp_tot_ret_ieps,
         errors,
     );
@@ -4822,9 +5277,11 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
     );
 
     if let Ok(tot_pagos) = pagos.totales.monto_total_pagos.parse::<Decimal>() {
-        if round_tax(tot_pagos, 2) != round_tax(sum_monto_mxn, 2) {
+        if let Some(sm) = sum_monto_mxn
+            && round_tax(tot_pagos, 2) != round_tax(sm, 2)
+        {
             errors.push(format!(
-                "[Pagos20-Math] Totales/@MontoTotalPagos ({tot_pagos}) != sum(Pago.Monto * TipoCambioP) ({sum_monto_mxn})"
+                "[Pagos20-Math] Totales/@MontoTotalPagos ({tot_pagos}) != sum(Pago.Monto * TipoCambioP) ({sm})"
             ));
         }
     } else {

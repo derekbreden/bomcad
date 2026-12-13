@@ -90,7 +90,13 @@ bound how far they can hide.
 
 Along the pull, the same sweep against `b` and every solid of `around` whose box meets the box
 `a` sweeps, up to 100 mm (or the travel meant, when longer). `blocked_by` is the solid met
-first. Surroundings are read as their own triangles: every crossing of them counts.
+first (its file index) and `meets` its name. Surroundings are read as their own triangles: every
+crossing of them counts.
+
+The summary says the pull in words: which way (`up (+Z)`, `down (-Z)`, along `+X`, or along a
+unit vector such as `0.707 0 0.707`), how far `a` moves, and what it meets first, as in "Pulled
+down (-Z), motor moves 1.50 mm, then meets bracket.", or that nothing is in the way as far as it
+was tested. The vector itself is `pull.direction`. No number is written as `-0`.
 
 ## Sections
 

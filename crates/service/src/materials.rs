@@ -1,11 +1,13 @@
-//! Quantities, cost allocations and stock for a single chosen product. Read-only.
+//! Quantities, costs, stock and what to buy for a single chosen product. Read-only.
+mod lots;
 mod stock;
+mod tables;
 use crate::{Failure, Reply, Request, Service, bad, not_found, views};
 use bomcad_project::{Found, Part, Project};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-type Quantities = BTreeMap<String, (f64, String)>;
+pub(super) type Quantities = BTreeMap<String, (f64, String)>;
 
 fn visit<'a>(
     project: &'a Project,
@@ -35,7 +37,7 @@ fn visit<'a>(
 }
 
 // Propagate totals in parent-first order so shared subassemblies are expanded only once.
-fn quantities(project: &Project, root: &Part) -> Result<Quantities, Failure> {
+pub(super) fn quantities(project: &Project, root: &Part) -> Result<Quantities, Failure> {
     let mut order = vec![];
     visit(
         project,
@@ -66,118 +68,44 @@ fn quantities(project: &Project, root: &Part) -> Result<Quantities, Failure> {
     Ok(totals)
 }
 
-fn read(project: &Project, name: &str) -> Option<String> {
-    let catalog = project.path(project.catalog_file.as_deref()?);
-    let file = catalog.parent()?.join(name).canonicalize().ok()?;
-    if !file.starts_with(project.root.canonicalize().ok()?) || !file.is_file() {
-        return None;
-    }
-    std::fs::read_to_string(file).ok()
-}
-
-#[derive(Default)]
+/// Direct costs and labor of one of each part, from the catalog's `buy` and `labor_minutes`,
+/// else from a ledger kept as Markdown tables.
 struct Costs {
-    dollars: BTreeMap<String, f64>,
+    unit: BTreeMap<String, f64>,
     minutes: BTreeMap<String, f64>,
     rate: Option<f64>,
+    currency: Option<String>,
+    /// Ledger price rows with no amount.
     missing: usize,
 }
 
-fn amount(text: &str) -> Option<f64> {
-    let token = text
-        .trim_start_matches([' ', '[', '*'])
-        .split(|c: char| !c.is_ascii_digit() && c != ',' && c != '.')
-        .next()?;
-    token
-        .replace(',', "")
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite())
-}
-
-fn allocate(
-    row: &str,
-    value: f64,
-    root: &str,
-    base: &Quantities,
-    direct: &mut BTreeMap<String, f64>,
-) {
-    let targets = row
-        .split_once("<!--parts")
-        .and_then(|(_, tail)| tail.split_once("-->"))
-        .map_or("", |(ids, _)| ids);
-    let weights: Vec<_> = targets
-        .split_ascii_whitespace()
-        .filter_map(|target| {
-            let (id, weight) = target
-                .trim_matches(',')
-                .split_once(':')
-                .map_or((target.trim_matches(','), None), |(id, w)| (id, amount(w)));
-            let qty = base.get(id)?.0;
-            Some((id, qty, weight.unwrap_or(qty)))
-        })
-        .collect();
-    let sum: f64 = weights.iter().map(|entry| entry.2).sum();
-    if sum > 0. {
-        for (id, qty, weight) in weights {
-            *direct.entry(id.into()).or_default() += value * weight / sum / qty;
-        }
-    } else {
-        *direct.entry(root.into()).or_default() += value;
-    }
-}
-
 fn costs(project: &Project) -> Costs {
-    let mut out = Costs::default();
-    let Some(root) = project.cost_root.as_deref().and_then(|id| project.part(id)) else {
-        return out;
-    };
-    let Ok(base) = quantities(project, root) else {
-        return out;
-    };
-    for (file, labor) in [("bom.md", false), ("labor.md", true)] {
-        let Some(text) = read(project, file) else {
-            continue;
+    let stated = project.config.costs.clone().unwrap_or_default();
+    let clean = project.parts.iter().any(|p| !p.buy.is_empty() || p.labor_minutes.is_some());
+    if clean {
+        return Costs {
+            unit: project
+                .parts
+                .iter()
+                .filter_map(|p| {
+                    let buy = p.buy.iter().find(|b| b.price.is_some())?;
+                    Some((p.id.clone(), buy.price? / buy.pack))
+                })
+                .collect(),
+            minutes: project.parts.iter().filter_map(|p| Some((p.id.clone(), p.labor_minutes?))).collect(),
+            rate: stated.labor_rate,
+            currency: stated.currency,
+            missing: 0,
         };
-        if labor {
-            out.rate = text
-                .split_once("](LABOR_RATE)")
-                .and_then(|(head, _)| head.rsplit_once("[$"))
-                .and_then(|(_, v)| amount(v));
-        }
-        let mut in_section = false;
-        for line in text.lines() {
-            if let Some(title) = line.strip_prefix("## ") {
-                in_section = title
-                    .split_once('.')
-                    .is_some_and(|(n, _)| n.parse::<u32>().is_ok());
-                continue;
-            }
-            if !in_section || !line.starts_with('|') {
-                continue;
-            }
-            let cells = line.trim_end().trim_matches('|');
-            let Some((before, last)) = cells.rsplit_once('|') else {
-                continue;
-            };
-            let last = last.split("<!--").next().unwrap_or("").trim();
-            if labor {
-                if before.trim_start().starts_with("**") {
-                    continue;
-                }
-                if let Some(minutes) = amount(last) {
-                    allocate(line, minutes, &root.id, &base, &mut out.minutes);
-                }
-            } else if line.contains("<!--@") {
-                if let Some(usd) = last.split_once('$').and_then(|(_, tail)| amount(tail)) {
-                    allocate(line, usd, &root.id, &base, &mut out.dollars);
-                } else {
-                    out.missing += 1;
-                }
-            }
-        }
     }
-    out
+    let ledger = tables::costs(project);
+    Costs {
+        unit: ledger.amounts,
+        minutes: ledger.minutes,
+        rate: stated.labor_rate.or(ledger.rate),
+        currency: stated.currency.or_else(|| ledger.read.then(|| "USD".to_owned())),
+        missing: ledger.missing,
+    }
 }
 
 pub(crate) fn plan(service: &Service, request: &Request, priced: bool) -> Reply {
@@ -195,19 +123,23 @@ pub(crate) fn plan(service: &Service, request: &Request, priced: bool) -> Reply 
             part.name.to_lowercase(),
         )
     });
+    let default = project
+        .cost_root
+        .iter()
+        .chain(&project.roots)
+        .filter_map(|id| project.part(id))
+        .find(|part| !part.bom.is_empty())
+        .or_else(|| choices.first().copied());
     let root = match request.text_or("name")? {
         Some(name) => match views::part(&project, name)? {
             Found::Part(p) if !p.bom.is_empty() => p,
             _ => return Err(bad(format!("{name} has no bill of materials."))),
         },
-        None => choices
-            .first()
-            .copied()
-            .ok_or_else(|| not_found("This project has no assembly with a bill of materials."))?,
+        None => default.ok_or_else(|| not_found("This project has no assembly with a bill of materials."))?,
     };
     let quantities = quantities(&project, root)?;
     let ledger = costs(&project);
-    if priced && ledger.dollars.is_empty() {
+    if priced && ledger.unit.is_empty() {
         return Err(Failure::new(
             "unsupported",
             "This project has no priced bill of materials.",
@@ -226,7 +158,7 @@ pub(crate) fn plan(service: &Service, request: &Request, priced: bool) -> Reply 
         if part.is_none() {
             missing += 1;
         }
-        if !assembly && !ledger.dollars.contains_key(id) {
+        if !assembly && !ledger.unit.contains_key(id) {
             unpriced += 1;
         }
         let mode = if part.is_some_and(|p| !p.models.is_empty()) {
@@ -237,7 +169,8 @@ pub(crate) fn plan(service: &Service, request: &Request, priced: bool) -> Reply 
         rows.push(json!({
             "id": id, "name": part.map_or(id, |p| &p.name),
             "kind": part.map_or("missing",|p|p.kind.name()), "assembly":assembly, "quantity":quantity,"unit":unit,
-            "usd": ledger.dollars.get(id).map(|price| price * quantity),
+            "unitCost": ledger.unit.get(id),
+            "cost": ledger.unit.get(id).map(|price| price * quantity),
             "minutes": ledger.minutes.get(id).map(|mins| mins * quantity),
             "view": part.map(|_|json!({"view":mode,"name":id})),
             "printable":part.is_some_and(|p| !crate::slices::choices(&project,p).is_empty()),
@@ -255,7 +188,16 @@ pub(crate) fn plan(service: &Service, request: &Request, priced: bool) -> Reply 
         .into_iter()
         .map(|part| json!({"id": part.id,"name":part.name,"model":!part.models.is_empty()}))
         .collect::<Vec<_>>();
-    let stock = stock::inventory(&project, root, count);
+    let (stock, to_buy, buildable) = match &project.stock {
+        Some(file) => {
+            let mut order = vec![];
+            visit(&project, root, &mut BTreeSet::new(), &mut BTreeSet::new(), &mut order)?;
+            order.reverse();
+            let planned = stock::plan(&project, file, &order, count);
+            (planned.rows, planned.to_buy, planned.buildable)
+        }
+        None => (lots::inventory(&project, root, count), Value::Null, Value::Null),
+    };
     let partial = project.problems.iter().any(|problem| {
         problem
             .key
@@ -264,7 +206,8 @@ pub(crate) fn plan(service: &Service, request: &Request, priced: bool) -> Reply 
     });
     Ok(json!({
         "id":root.id, "name":root.name, "quantity":count, "assemblies":assemblies, "rows":rows, "stock":stock,
-        "usd":total(&ledger.dollars), "minutes":total(&ledger.minutes), "hourlyRate": ledger.rate, "missing":missing,
+        "toBuy":to_buy, "buildable":buildable, "currency":ledger.currency,
+        "cost":total(&ledger.unit), "minutes":total(&ledger.minutes), "hourlyRate": ledger.rate, "missing":missing,
         "unpriced":unpriced, "unpricedLines":ledger.missing, "partial":partial,
         "costRoot":project.cost_root, "view":{"view":"build","name":root.id,"quantity":count},
     }))

@@ -346,7 +346,7 @@ fn ap_ar_subledger_realized_fx_and_aging_buckets() {
         d(2026, 2, 9),
         Currency::EUR,
         dec("1.10"),
-        party("Bosch Precision GmbH", "DE123456789", "DE"),
+        party("Nordkapp Precision GmbH", "DE123456789", "DE"),
         party("BOMCAD US Inc", "12-3456789", "US"),
         dec("8600.00"),
         dec("1900.00"),

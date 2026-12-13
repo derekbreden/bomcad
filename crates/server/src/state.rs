@@ -5,8 +5,8 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 use bomcad_erp_core::{
-    CompanyCode, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore, JsonlSqliteStore,
-    LotId, PartId, PlantId, Revision, SerialNo, SqliteWalServerStore, Unit,
+    Actor, CompanyCode, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore,
+    JsonlSqliteStore, LotId, PartId, PlantId, Revision, SerialNo, SqliteWalServerStore, Unit,
 };
 use bomcad_field::{AsBuiltComponent, InstalledAsset, ServiceRecord};
 use bomcad_procure::HsmReconciliationReport;
@@ -118,6 +118,16 @@ impl AppState {
     /// Opens an enterprise workspace (Tier 2–4 `server.sqlite` or Tier 1 `ledger/events/`) or
     /// starts cleanly against any bare/local project folder (including read-only `homesodamachine`).
     pub fn open(config: ServerConfig) -> Result<Self> {
+        Self::open_with_assets(config, true)
+    }
+
+    /// In-process clients supply their own signed UI. Never serve project-local scripts or
+    /// create a workspace cache for them.
+    pub fn open_embedded(config: ServerConfig) -> Result<Self> {
+        Self::open_with_assets(config, false)
+    }
+
+    fn open_with_assets(config: ServerConfig, serve_assets: bool) -> Result<Self> {
         let workspace = config
             .workspace
             .canonicalize()
@@ -163,13 +173,18 @@ impl AppState {
         let phase2_snapshot = Phase2StateSnapshot::load_from_workspace(&workspace)?;
         let odata_dataset = build_live_odata_dataset(&workspace, &snapshot, &*active_store.store);
         let quality_engine = hydrate_quality_engine(&*active_store.store, &snapshot);
-        let web_erp_dir = locate_web_erp_dir(config.web_dir.as_deref(), &workspace);
-        let web_viewer_dir = locate_web_viewer_dir(web_erp_dir.as_deref(), &workspace);
+        let (web_erp_dir, web_viewer_dir) = if serve_assets {
+            let erp = locate_web_erp_dir(config.web_dir.as_deref(), &workspace);
+            let viewer = locate_web_viewer_dir(erp.as_deref(), &workspace);
+            (erp, viewer)
+        } else {
+            (None, None)
+        };
 
         // Keep read-only / homesodamachine workspaces completely untouched by using a TempDir
         // for dynamically generated CPQ `.mesh` files unless this is a dedicated ERP workspace.
         let use_workspace_cache =
-            !is_hsm_checkout && active_store.mode != WorkspaceMode::BareReadOnly;
+            serve_assets && !is_hsm_checkout && active_store.mode != WorkspaceMode::BareReadOnly;
         let (cpq_cache_dir, temp_guard) = if use_workspace_cache {
             let dot_bomcad = workspace.join(".bomcad");
             match fs::symlink_metadata(&dot_bomcad) {
@@ -228,9 +243,12 @@ impl AppState {
             (verified_dir, None)
         } else {
             let td = tempfile::tempdir().context("creating temporary CPQ cache dir")?;
-            let dir = td.path().join("cpq-cache");
+            let canon_root =
+                fs::canonicalize(td.path()).unwrap_or_else(|_| td.path().to_path_buf());
+            let dir = canon_root.join("cpq-cache");
             fs::create_dir_all(&dir)?;
-            (dir, Some(td))
+            let verified_dir = verify_confined_real_dir(&dir, &canon_root).unwrap_or(dir);
+            (verified_dir, Some(td))
         };
 
         let field_assets = hydrate_field_assets(&*active_store.store, &snapshot);
@@ -258,15 +276,41 @@ impl AppState {
                 write_lock: tokio::sync::Mutex::new(()),
             }),
         };
-        app.preserve_private_permissions();
+        if serve_assets || app.mode() != WorkspaceMode::BareReadOnly {
+            app.preserve_private_permissions();
+        }
         Ok(app)
     }
 
     /// Preserves owner-only Unix permissions (clearing `0o077` bits without widening read-only
-    /// owner modes) whenever the workspace directory or `server.sqlite` is restricted to owner-only
-    /// access (`mode & 0o077 == 0`). Never follows symlinks and never alters public/shared modes.
+    /// owner modes) whenever the workspace directory, `server.sqlite`, or confined
+    /// `.bomcad/ledger.sqlite` is restricted to owner-only access (`mode & 0o077 == 0`).
+    /// Never follows symlinks and never alters public/shared modes.
     pub fn preserve_private_permissions(&self) {
         preserve_private_permissions_at(&self.inner.workspace, None);
+    }
+
+    /// Returns an RAII guard whose `Drop` enforces [`Self::preserve_private_permissions`] even on
+    /// early `?` error returns after partial SQLite/WAL/JSONL writes.
+    pub(crate) fn private_perm_guard(&self) -> PrivatePermGuard<'_> {
+        PrivatePermGuard::new(self)
+    }
+
+    /// Returns `true` when `actor` either has no plant restriction (`allowed_plants.is_empty()`)
+    /// or covers every known plant belonging to `company`.
+    pub(crate) fn has_company_wide_plant_scope(
+        &self,
+        actor: &Actor,
+        company: &CompanyCode,
+    ) -> bool {
+        if actor.allowed_plants.is_empty() {
+            return true;
+        }
+        let company_plants = self.known_plants_for_company(company);
+        !company_plants.is_empty()
+            && company_plants
+                .iter()
+                .all(|p| actor.allowed_plants.iter().any(|ap| ap == p))
     }
 
     /// Verifies `cpq_cache_dir` (and its `.bomcad` parent when workspace-backed) is a real,
@@ -525,18 +569,59 @@ impl AppState {
             None => None,
         };
 
-        let events_dir = src_path.join("ledger").join("events");
+        let _perm_guard = PrivatePermGuard::with_extra_sqlite(self, confined_target.clone());
+
+        let ledger_dir = src_path.join("ledger");
+        let events_dir = ledger_dir.join("events");
+        let ledger_is_symlink = fs::symlink_metadata(&ledger_dir)
+            .ok()
+            .is_some_and(|m| m.file_type().is_symlink());
+        let events_is_symlink = fs::symlink_metadata(&events_dir)
+            .ok()
+            .is_some_and(|m| m.file_type().is_symlink());
+        if ledger_is_symlink || events_is_symlink {
+            return Err(ErpError::Validation(
+                "source_dir ledger/events must not be symlinked".into(),
+            ));
+        }
         if !events_dir.is_dir() {
             return Err(ErpError::NotFound(format!(
                 "no Tier 1 JSONL ledger found at {}",
                 events_dir.display()
             )));
         }
-        let canon_events = fs::canonicalize(&events_dir).map_err(ErpError::Io)?;
-        if !canon_events.starts_with(&canon_ws) {
-            return Err(ErpError::Validation(
-                "source_dir ledger/events escapes workspace boundary".into(),
-            ));
+        let canon_events = verify_confined_real_dir(&events_dir, &canon_ws).ok_or_else(|| {
+            ErpError::Validation(
+                "source_dir ledger/events is symlinked or escapes workspace boundary".into(),
+            )
+        })?;
+        if let Ok(entries) = fs::read_dir(&canon_events) {
+            for entry in entries.flatten() {
+                if fs::symlink_metadata(entry.path())
+                    .ok()
+                    .is_some_and(|m| m.file_type().is_symlink())
+                {
+                    return Err(ErpError::Validation(
+                        "source_dir ledger/events contains a symlinked segment".into(),
+                    ));
+                }
+            }
+        }
+        let src_dot_bomcad = src_path.join(".bomcad");
+        if fs::symlink_metadata(&src_dot_bomcad).is_ok() {
+            let real_dot = verify_confined_real_dir(&src_dot_bomcad, &canon_ws).ok_or_else(|| {
+                ErpError::Validation(
+                    "source_dir .bomcad is symlinked or escapes workspace boundary".into(),
+                )
+            })?;
+            if fs::symlink_metadata(real_dot.join("ledger.sqlite"))
+                .ok()
+                .is_some_and(|m| m.file_type().is_symlink())
+            {
+                return Err(ErpError::Validation(
+                    "source_dir .bomcad/ledger.sqlite must not be a symlink".into(),
+                ));
+            }
         }
 
         let jsonl = JsonlSqliteStore::open(&src_path)?;
@@ -645,6 +730,35 @@ pub(crate) enum CpqCacheDirStatus {
     SymlinkRejected,
 }
 
+/// RAII guard that enforces owner-only private workspace permissions on drop — including
+/// early `?` error returns after partial SQLite/WAL/JSONL writes.
+pub(crate) struct PrivatePermGuard<'a> {
+    state: &'a AppState,
+    extra_sqlite: Option<PathBuf>,
+}
+
+impl<'a> PrivatePermGuard<'a> {
+    pub(crate) fn new(state: &'a AppState) -> Self {
+        Self {
+            state,
+            extra_sqlite: None,
+        }
+    }
+
+    pub(crate) fn with_extra_sqlite(state: &'a AppState, extra_sqlite: Option<PathBuf>) -> Self {
+        Self {
+            state,
+            extra_sqlite,
+        }
+    }
+}
+
+impl Drop for PrivatePermGuard<'_> {
+    fn drop(&mut self) {
+        preserve_private_permissions_at(&self.state.inner.workspace, self.extra_sqlite.as_deref());
+    }
+}
+
 /// Verifies `dir` is a real non-symlinked directory, that no path component from `canon_ws` to
 /// `dir` is a symlink, and that `canonicalize(dir)` remains strictly confined under `canon_ws`.
 pub(crate) fn verify_confined_real_dir(dir: &Path, canon_ws: &Path) -> Option<PathBuf> {
@@ -652,14 +766,19 @@ pub(crate) fn verify_confined_real_dir(dir: &Path, canon_ws: &Path) -> Option<Pa
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return None;
     }
-    if let Ok(rel) = dir.strip_prefix(canon_ws) {
-        let mut cur = canon_ws.to_path_buf();
-        for comp in rel.components() {
-            cur.push(comp);
-            let m = fs::symlink_metadata(&cur).ok()?;
-            if m.file_type().is_symlink() || !m.is_dir() {
-                return None;
+    let rel = dir.strip_prefix(canon_ws).ok()?;
+    let mut cur = canon_ws.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                let m = fs::symlink_metadata(&cur).ok()?;
+                if m.file_type().is_symlink() || !m.is_dir() {
+                    return None;
+                }
             }
+            _ => return None,
         }
     }
     let canon = fs::canonicalize(dir).ok()?;
@@ -711,7 +830,10 @@ fn preserve_private_permissions_at(workspace: &Path, extra_sqlite: Option<&Path>
     {
         let canon_ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
         let db_path = canon_ws.join("server.sqlite");
-        let is_private_ws = is_owner_only_path(&canon_ws) || is_owner_only_path(&db_path);
+        let tier1_db_private = verify_confined_real_dir(&canon_ws.join(".bomcad"), &canon_ws)
+            .is_some_and(|d| is_owner_only_path(&d.join("ledger.sqlite")));
+        let is_private_ws =
+            is_owner_only_path(&canon_ws) || is_owner_only_path(&db_path) || tier1_db_private;
 
         // Decouple `extra_sqlite` privacy from workspace-wide privacy: graduating a public
         // workspace to a private custom `target_sqlite` tightens ONLY `extra_sqlite` (+ sidecars)
@@ -733,6 +855,7 @@ fn preserve_private_permissions_at(workspace: &Path, extra_sqlite: Option<&Path>
         if let Some(real_dot_bomcad) = verify_confined_real_dir(&dot_bomcad, &canon_ws) {
             tighten_mode_if_regular(&real_dot_bomcad);
             tighten_sqlite_and_sidecars(&real_dot_bomcad.join("ledger.sqlite"));
+            tighten_sqlite_and_sidecars(&real_dot_bomcad.join("revisions.sqlite"));
             let cpq_cache = real_dot_bomcad.join("cpq-cache");
             if let Some(real_cpq) = verify_confined_real_dir(&cpq_cache, &canon_ws) {
                 tighten_mode_if_regular(&real_cpq);
@@ -796,62 +919,86 @@ fn confine_workspace_path(
         }
     }
 
-    let candidate = if requested.is_absolute() {
-        requested.to_path_buf()
+    let rel: PathBuf = if requested.is_absolute() {
+        if let Ok(r) = requested.strip_prefix(canon_ws) {
+            r.to_path_buf()
+        } else {
+            let ancestors: Vec<&Path> = requested.ancestors().collect();
+            let matched_root = ancestors.into_iter().rev().find(|anc| {
+                fs::canonicalize(anc)
+                    .ok()
+                    .is_some_and(|c| c == canon_ws)
+            });
+            let Some(root) = matched_root else {
+                return Err(ErpError::Validation(format!(
+                    "{label} '{}' is outside the workspace boundary",
+                    requested.display()
+                )));
+            };
+            requested
+                .strip_prefix(root)
+                .map_err(|_| {
+                    ErpError::Validation(format!(
+                        "{label} '{}' is outside the workspace boundary",
+                        requested.display()
+                    ))
+                })?
+                .to_path_buf()
+        }
     } else {
-        canon_ws.join(requested)
+        requested.to_path_buf()
     };
 
-    if must_exist {
-        let meta = fs::symlink_metadata(&candidate).map_err(|_| {
-            ErpError::Validation(format!(
-                "{label} '{}' does not exist inside workspace",
-                requested.display()
-            ))
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(ErpError::Validation(format!(
-                "{label} must not be a symlink"
-            )));
-        }
-        let canon_target = fs::canonicalize(&candidate).map_err(|e| {
-            ErpError::Validation(format!(
-                "failed resolving {label} '{}': {e}",
-                requested.display()
-            ))
-        })?;
-        if !canon_target.starts_with(canon_ws) {
-            return Err(ErpError::Validation(format!(
-                "{label} '{}' is outside the workspace boundary",
-                requested.display()
-            )));
-        }
-        // Reject any symlink component inside the workspace path.
-        if let Ok(rel) = canon_target.strip_prefix(canon_ws) {
-            let mut cur = canon_ws.to_path_buf();
-            for comp in rel.components() {
-                cur.push(comp);
-                if let Ok(m) = fs::symlink_metadata(&cur)
-                    && m.file_type().is_symlink()
-                {
-                    return Err(ErpError::Validation(format!(
-                        "{label} traverses a symlink inside workspace"
-                    )));
+    // Walk raw uncanonicalized components from `canon_ws` across BOTH existing and non-existing
+    // branches so any intermediate, leaf, or dangling symlink inside the workspace is rejected.
+    let mut cur = canon_ws.to_path_buf();
+    let mut deepest_existing = canon_ws.to_path_buf();
+    let mut missing_seen = false;
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                if missing_seen {
+                    continue;
+                }
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(ErpError::Validation(format!(
+                                "{label} must not traverse or target a symlink"
+                            )));
+                        }
+                        deepest_existing = cur.clone();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if must_exist {
+                            return Err(ErpError::Validation(format!(
+                                "{label} '{}' does not exist inside workspace",
+                                requested.display()
+                            )));
+                        }
+                        missing_seen = true;
+                    }
+                    Err(e) => {
+                        return Err(ErpError::Validation(format!(
+                            "failed inspecting {label} '{}': {e}",
+                            requested.display()
+                        )));
+                    }
                 }
             }
+            _ => {
+                return Err(ErpError::Validation(format!(
+                    "{label} '{}' contains unsupported path components",
+                    requested.display()
+                )));
+            }
         }
-        return Ok(canon_target);
     }
 
-    // For output paths that may not yet exist: reject symlinks if target exists,
-    // and verify the deepest existing ancestor resolves strictly inside `canon_ws`.
-    if let Ok(meta) = fs::symlink_metadata(&candidate) {
-        if meta.file_type().is_symlink() {
-            return Err(ErpError::Validation(format!(
-                "{label} must not target a symlink"
-            )));
-        }
-        let canon_target = fs::canonicalize(&candidate).map_err(|e| {
+    if !missing_seen {
+        let canon_target = fs::canonicalize(&cur).map_err(|e| {
             ErpError::Validation(format!(
                 "failed resolving {label} '{}': {e}",
                 requested.display()
@@ -866,32 +1013,7 @@ fn confine_workspace_path(
         return Ok(canon_target);
     }
 
-    let mut existing = candidate.clone();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        // Also catch dangling symlinks along the ancestor chain.
-        if fs::symlink_metadata(&existing).is_ok() {
-            return Err(ErpError::Validation(format!(
-                "{label} traverses a dangling symlink"
-            )));
-        }
-        let Some(name) = existing.file_name().map(ToOwned::to_owned) else {
-            return Err(ErpError::Validation(format!(
-                "{label} '{}' is outside the workspace boundary",
-                requested.display()
-            )));
-        };
-        tail.push(name);
-        let Some(parent) = existing.parent() else {
-            return Err(ErpError::Validation(format!(
-                "{label} '{}' is outside the workspace boundary",
-                requested.display()
-            )));
-        };
-        existing = parent.to_path_buf();
-    }
-
-    let canon_anc = fs::canonicalize(&existing).map_err(|e| {
+    let canon_anc = fs::canonicalize(&deepest_existing).map_err(|e| {
         ErpError::Validation(format!(
             "failed resolving ancestor of {label} '{}': {e}",
             requested.display()
@@ -903,25 +1025,13 @@ fn confine_workspace_path(
             requested.display()
         )));
     }
-    if let Ok(rel) = canon_anc.strip_prefix(canon_ws) {
-        let mut cur = canon_ws.to_path_buf();
-        for comp in rel.components() {
-            cur.push(comp);
-            if let Ok(m) = fs::symlink_metadata(&cur)
-                && m.file_type().is_symlink()
-            {
-                return Err(ErpError::Validation(format!(
-                    "{label} traverses a symlink inside workspace"
-                )));
-            }
-        }
-    }
-
-    let mut final_path = canon_anc;
-    for seg in tail.into_iter().rev() {
-        final_path.push(seg);
-    }
-    Ok(final_path)
+    let tail = cur.strip_prefix(&deepest_existing).map_err(|_| {
+        ErpError::Validation(format!(
+            "{label} '{}' is outside the workspace boundary",
+            requested.display()
+        ))
+    })?;
+    Ok(canon_anc.join(tail))
 }
 
 fn dec_lit(s: &str) -> Decimal {

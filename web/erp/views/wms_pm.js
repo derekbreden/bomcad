@@ -1182,10 +1182,8 @@ export async function renderWmsPm(stage, ctx, isStale) {
     stage.innerHTML = `
       <div class="view-header">
         <div>
-          <h1 class="view-title">WMS Barcode &amp; Plant Maintenance</h1>
-          <p class="view-subtitle">
-            Bin occupancy heatmap, directed putaway scoring, FIFO/FEFO wave pick-pack-ship (SSCC-18), RF barcode scanning, and SAP PM → APS breakdown simulation
-          </p>
+          <h1 class="view-title">Warehouse</h1>
+          <p class="view-subtitle">Put stock away, pick orders and plan maintenance.</p>
         </div>
         <div class="view-actions">
           <div class="segmented" role="tablist" aria-label="WMS and PM sub-tabs">

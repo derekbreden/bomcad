@@ -53,6 +53,7 @@ const DOC_TYPE_OPTIONS = [
 
 const PERIOD_CHOICES = [
   "2027-01",
+  "2026-13",
   "2026-12", "2026-11", "2026-10", "2026-09", "2026-08", "2026-07",
   "2026-06", "2026-05", "2026-04", "2026-03", "2026-02", "2026-01",
 ];
@@ -96,7 +97,7 @@ function formatScaledBigInt(scaled, dp = 2) {
 
 function currencyMinorUnits(ccy) {
   const c = String(ccy || "USD").trim().toUpperCase();
-  if (c === "JPY" || c === "KRW" || c === "CLP") return 0;
+  if (c === "JPY" || c === "KRW" || c === "CLP" || c === "VND") return 0;
   if (c === "KWD" || c === "BHD" || c === "OMR" || c === "JOD" || c === "TND") return 3;
   return 2;
 }
@@ -580,10 +581,8 @@ export async function renderFinance(stage, ctx, isStale) {
     return `
       <div class="view-header">
         <div>
-          <h1 class="view-title">Universal Journal &amp; Consolidated Financials</h1>
-          <p class="view-subtitle">
-            Live double-entry General Ledger (<code>ACDOCA</code>), <code>FB01</code>/<code>FB08</code> postings, <code>OB52</code> period close, <code>FAGL_FCV</code> FX revaluation, and IAS 21 consolidation
-          </p>
+          <h1 class="view-title">Journal</h1>
+          <p class="view-subtitle">Review entries, financial statements and posting periods.</p>
         </div>
         <div class="view-actions">
           ${finTopTab === "statements" ? `
@@ -849,7 +848,7 @@ export async function renderFinance(stage, ctx, isStale) {
                     <button type="button" class="btn btn-subtle btn-xs" id="fb01-add-line">+ Add Line</button>
                   </div>
                   <div class="fb01-lines-wrap">
-                    <div class="fb01-line-grid fb01-line-head">
+                    <div class="fb01-line-grid fb01-line-head" aria-hidden="true">
                       <span>GL Account</span>
                       <span>Debit (${esc(composerCcy)})</span>
                       <span>Credit (${esc(composerCcy)})</span>
@@ -859,14 +858,27 @@ export async function renderFinance(stage, ctx, isStale) {
                       <span></span>
                     </div>
                     ${fb01Form.lines.map((l, idx) => `
-                      <div class="fb01-line-grid" data-fb01-row="${idx}">
-                        <input type="text" class="mono" list="fb01-coa-list" data-fb01-field="account" data-idx="${idx}" value="${esc(l.account)}" placeholder="1100" required>
-                        <input type="number" class="mono" min="0" step="0.01" data-fb01-field="debit" data-idx="${idx}" value="${esc(l.debit)}" placeholder="0.00">
-                        <input type="number" class="mono" min="0" step="0.01" data-fb01-field="credit" data-idx="${idx}" value="${esc(l.credit)}" placeholder="0.00">
-                        <input type="text" class="mono" data-fb01-field="cost_center" data-idx="${idx}" value="${esc(l.cost_center)}" placeholder="CC-...">
-                        <input type="text" class="mono" data-fb01-field="wbs" data-idx="${idx}" value="${esc(l.wbs)}" placeholder="WBS-...">
-                        <input type="text" data-fb01-field="text" data-idx="${idx}" value="${esc(l.text)}" placeholder="Optional memo">
-                        <button type="button" class="btn btn-subtle btn-xs" data-fb01-del="${idx}" ${fb01Form.lines.length <= 2 ? "disabled" : ""} title="Remove line">×</button>
+                      <div class="fb01-line-grid" data-fb01-row="${idx}" role="group" aria-label="Journal line ${idx + 1}">
+                        <strong class="fb01-line-number" aria-hidden="true">Line ${idx + 1}</strong>
+                        <label><span>Ledger account</span>
+                          <input type="text" class="mono" list="fb01-coa-list" data-fb01-field="account" data-idx="${idx}" value="${esc(l.account)}" placeholder="1100" required>
+                        </label>
+                        <label><span>Debit (${esc(composerCcy)})</span>
+                          <input type="number" class="mono" min="0" step="0.01" data-fb01-field="debit" data-idx="${idx}" value="${esc(l.debit)}" placeholder="0.00">
+                        </label>
+                        <label><span>Credit (${esc(composerCcy)})</span>
+                          <input type="number" class="mono" min="0" step="0.01" data-fb01-field="credit" data-idx="${idx}" value="${esc(l.credit)}" placeholder="0.00">
+                        </label>
+                        <label><span>Cost center</span>
+                          <input type="text" class="mono" data-fb01-field="cost_center" data-idx="${idx}" value="${esc(l.cost_center)}" placeholder="CC-...">
+                        </label>
+                        <label><span>WBS</span>
+                          <input type="text" class="mono" data-fb01-field="wbs" data-idx="${idx}" value="${esc(l.wbs)}" placeholder="WBS-...">
+                        </label>
+                        <label><span>Line text</span>
+                          <input type="text" data-fb01-field="text" data-idx="${idx}" value="${esc(l.text)}" placeholder="Optional memo">
+                        </label>
+                        <button type="button" class="btn btn-subtle btn-xs" data-fb01-del="${idx}" ${fb01Form.lines.length <= 2 ? "disabled" : ""} title="Remove line" aria-label="Remove journal line ${idx + 1}">×</button>
                       </div>
                     `).join("")}
                   </div>
@@ -1189,6 +1201,23 @@ export async function renderFinance(stage, ctx, isStale) {
         ? "—"
         : fmtMoney(fx.total_unrealized_fx_6110, repCcy, { signed: true });
 
+    const fx6110ByCcyEntries = fx.total_unrealized_fx_6110_by_currency
+      ? Object.entries(fx.total_unrealized_fx_6110_by_currency).sort(([a], [b]) => a.localeCompare(b))
+      : [];
+    const fx6110MetaParts = [];
+    if (fx6110ByCcyEntries.length) {
+      const perCcySummary = fx6110ByCcyEntries
+        .map(([c, v]) => (v == null ? `${c}: FX Missing` : `${c} ${fmtMoney(v, c, { signed: true })}`))
+        .join(" · ");
+      fx6110MetaParts.push(`${openFxItems.length} open items · ${perCcySummary}`);
+    } else if (!(fx6110Missing && missingFxRates.length)) {
+      fx6110MetaParts.push(`${openFxItems.length} open foreign-currency AP/AR items`);
+    }
+    if (fx6110Missing && missingFxRates.length) {
+      fx6110MetaParts.push(`Missing FX: ${missingFxRates.join(", ")}`);
+    }
+    const fx6110Meta = fx6110MetaParts.join(" · ");
+
     stage.innerHTML = `
       ${renderHeader()}
 
@@ -1224,11 +1253,7 @@ export async function renderFinance(stage, ctx, isStale) {
           ${kpiCard({
             label: `Open FX Unrealized (${fx.unrealized_fx_account || "6110"})`,
             value: fx6110TotalDisplay,
-            meta: fx.total_unrealized_fx_6110_by_currency && Object.keys(fx.total_unrealized_fx_6110_by_currency).length
-              ? `${openFxItems.length} open items · ${Object.entries(fx.total_unrealized_fx_6110_by_currency).sort(([a], [b]) => a.localeCompare(b)).map(([c, v]) => `${c} ${fmtMoney(v, c, { signed: true })}`).join(" · ")}`
-              : fx6110Missing && missingFxRates.length
-                ? `Missing FX: ${missingFxRates.join(", ")}`
-                : `${openFxItems.length} open foreign-currency AP/AR items`,
+            meta: fx6110Meta,
             tone: fx6110Missing || openFxItems.length ? "warn" : "pass",
           })}
         </div>
@@ -1274,8 +1299,9 @@ export async function renderFinance(stage, ctx, isStale) {
                         </td>
                         ${(coRow.periods || []).map((cell) => {
                           const st = String(cell.status || "open").toLowerCase();
-                          const cls = st === "closed" ? "ob52-closed" : st === "soft_closed" ? "ob52-soft" : "ob52-open";
-                          const label = st === "closed" ? "Closed" : st === "soft_closed" ? "Soft" : "Open";
+                          const lockedByP13 = st === "open" && (cell.locked_by_period_13 || cell.posting_allowed === false);
+                          const cls = st === "closed" || lockedByP13 ? "ob52-closed" : st === "soft_closed" ? "ob52-soft" : "ob52-open";
+                          const label = st === "closed" ? "Closed" : lockedByP13 ? "Locked (P13)" : st === "soft_closed" ? "Soft" : "Open";
                           const title = `${coRow.company} ${cell.period} · ${label} · ${cell.journal_count} JEs · Dr ${cell.total_debit} / Cr ${cell.total_credit}${cell.closed_by ? ` · Closed by ${cell.closed_by}` : ""}`;
                           return `
                             <td class="ob52-cell ${cls}" title="${esc(title)}">
@@ -1340,7 +1366,7 @@ export async function renderFinance(stage, ctx, isStale) {
                         <td class="num mono">${esc(e.revalued_usd == null ? "—" : fmtMoney(e.revalued_usd, repCcy))}</td>
                         <td class="num mono ${e.unrealized_delta_usd == null ? "muted" : toNum(e.unrealized_delta_usd, 0) >= 0 ? "text-pass" : "text-danger"}">${esc(e.unrealized_delta_usd == null ? "—" : fmtMoney(e.unrealized_delta_usd, repCcy, { signed: true }))}</td>
                         <td class="num mono">${e.cta_adjustment_3200 == null ? badge("Incomplete (FX Missing)", "warn") : `<strong>${esc(fmtMoney(e.cta_adjustment_3200, repCcy, { signed: true }))}</strong>`}</td>
-                        <td class="num mono">${esc(e.open_foreign_unrealized_6110 == null ? "—" : fmtMoney(e.open_foreign_unrealized_6110, e.functional_currency, { signed: true }))}</td>
+                        <td class="num mono">${e.open_foreign_unrealized_6110 == null || e.open_foreign_fx_missing ? badge("Incomplete (FX Missing)", "warn") : esc(fmtMoney(e.open_foreign_unrealized_6110, e.functional_currency, { signed: true }))}</td>
                       </tr>
                     `).join("")}
                     <tr class="row-total">
@@ -1390,9 +1416,9 @@ export async function renderFinance(stage, ctx, isStale) {
                         <td class="mono">${esc(it.control_account)}</td>
                         <td class="num mono">${esc(fmtMoney(it.open_foreign_amount, it.foreign_currency))}</td>
                         <td class="num mono">${esc(fmtMoney(it.book_functional_amount, it.functional_currency))}</td>
-                        <td class="num mono">${esc(fmtNum(it.closing_fx_rate, 6))}</td>
-                        <td class="num mono">${esc(fmtMoney(it.revalued_functional_amount, it.functional_currency))}</td>
-                        <td class="num mono ${toNum(it.unrealized_delta, 0) >= 0 ? "text-pass" : "text-danger"}"><strong>${esc(fmtMoney(it.unrealized_delta, it.functional_currency, { signed: true }))}</strong></td>
+                        <td class="num mono">${esc(it.closing_fx_rate == null ? "—" : fmtNum(it.closing_fx_rate, 6))}</td>
+                        <td class="num mono">${esc(it.revalued_functional_amount == null ? "—" : fmtMoney(it.revalued_functional_amount, it.functional_currency))}</td>
+                        <td class="num mono ${it.unrealized_delta == null ? "muted" : toNum(it.unrealized_delta, 0) >= 0 ? "text-pass" : "text-danger"}">${it.unrealized_delta == null ? badge("Incomplete (FX Missing)", "warn") : `<strong>${esc(fmtMoney(it.unrealized_delta, it.functional_currency, { signed: true }))}</strong>`}</td>
                       </tr>
                     `).join("")}
                   </tbody>

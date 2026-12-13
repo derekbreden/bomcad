@@ -4,7 +4,7 @@
 //! forwarding live `Service` events via a weak subscriber, and emitting `remote.*`
 //! host events through the engine's `Gate`.
 
-use crate::Gate;
+use crate::{Gate, erp::Erp};
 use bomcad_remote::{
     DEFAULT_PAIR_TTL_SECONDS, DEFAULT_RELAY_URL, DEFAULT_WEB_URL, HostEventCallback, OpenProjects, RemoteManager, StartConfig,
 };
@@ -34,7 +34,7 @@ impl Remote {
     }
 
     /// Answers `remote.*` requests before `Service::call`; returns `None` for any other op.
-    pub(crate) fn answer(&self, request: &str) -> Option<String> {
+    pub(crate) fn answer(&self, request: &str, erp: &Erp) -> Option<String> {
         if !request.contains("remote.") {
             return None;
         }
@@ -53,6 +53,9 @@ impl Remote {
             "remote.device.rename" => self.device_rename(fields),
             "remote.device.revoke" => self.device_revoke(fields),
             "remote.device.revoke_all" => self.device_revoke_all(fields),
+            "remote.application.grant" | "remote.application.revoke" | "remote.application.vaults" => {
+                self.application(erp, op, fields)
+            }
             "remote.mac_view" => self.mac_view(fields),
             other => Err(("unsupported", format!("no op named {other:?}"))),
         };
@@ -171,6 +174,34 @@ impl Remote {
         let data_dir = optional_text(fields, "data_dir")?.map(PathBuf::from);
         let status = self.manager.revoke_all_in(data_dir.as_deref()).map_err(map_error)?;
         Ok(json!(status))
+    }
+
+    fn application(&self, erp: &Erp, op: &str, fields: &Map<String, Value>) -> Answer {
+        let project = required_text(fields, "project", op)?;
+        let state = || {
+            let root = self.open_projects.root_of(project)
+                .filter(|root| root.canonicalize().ok().as_ref() == Some(root))
+                .ok_or(("forbidden", "Open this project on the Mac first.".to_owned()))?;
+            erp.operations_state(&root, false)
+                .map_err(|_| ("unavailable", "The project workspace could not be opened.".to_owned()))
+        };
+        if op == "remote.application.vaults" {
+            allow(op, fields, &["project"])?;
+            return Ok(bomcad_remote::application_choices(&state()?));
+        }
+        let device = required_text(fields, "device_id", op)?;
+        let connection = required_text(fields, "connection_id", op)?;
+        if op == "remote.application.revoke" {
+            allow(op, fields, &["device_id", "connection_id", "project"])?;
+            self.manager.revoke_application(device, connection, project)
+        } else {
+            allow(op, fields, &["device_id", "connection_id", "project", "scope"])?;
+            let scope = serde_json::from_value(fields.get("scope").cloned().unwrap_or(Value::Null))
+                .map_err(|_| ("bad_request", "Choose the access to share.".to_owned()))?;
+            self.manager.grant_application(device, connection, project, state()?, scope)
+        }
+        .map_err(|e| ("forbidden", e.to_string()))?;
+        Ok(json!(self.manager.status()))
     }
 
     fn mac_view(&self, fields: &Map<String, Value>) -> Answer {
@@ -331,7 +362,27 @@ mod tests {
         assert_eq!(devices[0]["id"], pair_id);
         assert_eq!(devices[0]["status"], "pending");
         assert_eq!(devices[0]["label"], "Bench iPad");
+        assert!(devices[0]["connection_id"].is_null());
+        assert_eq!(st["result"]["applications"], json!([]));
         assert!(!st.to_string().contains(url.split("&p=").nth(1).unwrap().split('&').next().unwrap()));
+
+        let folder = base.join("project");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("bomcad.toml"), "name = \"Workshop\"\n").unwrap();
+        let opened = call(engine, json!({"op":"project.open", "root":folder}));
+        let project = opened["result"]["project"].as_str().unwrap();
+        let choices = call(engine, json!({"op":"remote.application.vaults", "project":project}));
+        assert_eq!(choices["result"], json!({"vaults":[], "companies":[], "plants":[]}), "{choices}");
+        let pending = call(engine, json!({
+            "op":"remote.application.grant", "device_id":pair_id, "connection_id":"pending",
+            "project":project, "scope":{"operations":"auditor"}
+        }));
+        assert_eq!(pending["error"]["code"], "forbidden");
+        let wrong = call(engine, json!({"op":"remote.application.vaults","project":project,"workspace":folder}));
+        assert_eq!(wrong["error"]["code"], "bad_request");
+        assert_eq!(call(engine, json!({"op":"project.close", "project":project}))["ok"], true);
+        let closed = call(engine, json!({"op":"remote.application.vaults", "project":project}));
+        assert_eq!(closed["error"]["code"], "forbidden");
 
         // Rename pending slot
         let renamed = call(engine, json!({ "op": "remote.device.rename", "id": pair_id, "label": "Shop iPad" }));

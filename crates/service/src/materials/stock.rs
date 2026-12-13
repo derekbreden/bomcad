@@ -1,217 +1,139 @@
-//! Opening balances from purchase lots or counts, followed by physical stock events.
-//! Only resource totals leave the project. Order numbers and purchase records stay here.
-use super::read;
-use bomcad_project::{Part, Project};
+//! A build netted against the stock file: what each part needs, what is short, what to buy and
+//! how many builds the stock on hand covers.
+use bomcad_project::{Buy, Kind, Part, Project, Stock};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-fn array(value: &Value) -> &[Value] {
-    value.as_array().map(Vec::as_slice).unwrap_or_default()
-}
+/// The most builds `buildable` looks for.
+const MOST: u64 = 1_000_000;
 
-fn date(purchase: &Value) -> Option<&str> {
-    ["delivery_date", "receipt_date", "order_date", "row_date"]
-        .into_iter()
-        .find_map(|key| {
-            let date = &purchase[key];
-            date.as_str().and_then(|d| d.get(..10)).or_else(|| {
-                (date["precision"] == "day")
-                    .then(|| date["value"].as_str())
-                    .flatten()
-            })
-        })
-}
-
-struct Lots<'a> {
-    purchases: BTreeMap<&'a str, &'a Value>,
-    products: BTreeMap<&'a str, Vec<&'a str>>,
-}
-
-impl<'a> Lots<'a> {
-    fn new(export: &'a Value, rows: &'a str) -> Self {
-        let purchases = array(&export["purchases"])
-            .iter()
-            .filter_map(|p| Some((p["purchase_id"].as_str()?, p)))
-            .collect();
-        let mut products: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for line in rows.lines() {
-            let Some((_, tail)) = line.split_once("<!--purchase:") else {
-                continue;
-            };
-            let Some((id, _)) = tail.split_once("-->") else {
-                continue;
-            };
-            let Some(cell) = line.trim().trim_matches('|').split('|').nth(1) else {
-                continue;
-            };
-            for code in cell
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|s| s.len() == 10 && s.starts_with("B0"))
-            {
-                products.entry(code).or_default().push(id);
-            }
-        }
-        Self {
-            purchases,
-            products,
-        }
-    }
-
-    fn balance(&self, item: &Value) -> Option<(f64, f64)> {
-        if let Some(q) = item["onHand"].as_f64() {
-            return Some((q, item["incoming"].as_f64().unwrap_or_default()));
-        }
-        if item["balanceUnknown"] == true {
-            return None;
-        }
-        let rules = &item["match"];
-        let mut lots = BTreeMap::new();
-        let codes = array(&rules["asins"])
-            .iter()
-            .filter_map(Value::as_str)
-            .chain(rules["asin"].as_str());
-        for code in codes {
-            for &id in self.products.get(code).into_iter().flatten() {
-                if array(&rules["exclude"]).iter().any(|v| v == id) {
-                    continue;
-                }
-                let purchase = self.purchases.get(id)?;
-                if purchase["record_role"] == "group_summary" {
-                    continue;
-                }
-                let n = rules["overrides"][id].as_f64().unwrap_or_else(|| {
-                    purchase["quantity"].as_f64().unwrap_or(1.)
-                        * rules["packSize"].as_f64().unwrap_or(1.)
-                });
-                lots.insert(id, n);
-            }
-        }
-        for lot in array(&item["purchases"]) {
-            let id = lot.as_str().or_else(|| lot["id"].as_str())?;
-            let purchase = self.purchases.get(id)?;
-            let n = lot["quantity"].as_f64().unwrap_or_else(|| {
-                purchase["quantity"].as_f64().unwrap_or(1.) * lot["packSize"].as_f64().unwrap_or(1.)
-            });
-            lots.insert(id, n);
-        }
-        let reported = &item["reported"];
-        let baseline = reported["onHand"].as_f64();
-        if lots.is_empty() && baseline.is_none() {
-            return None;
-        }
-        let through = reported["through"]
-            .as_str()
-            .or_else(|| reported["asOf"].as_str())
-            .unwrap_or_default();
-        let mut usable = baseline.unwrap_or_else(|| -item["deducted"].as_f64().unwrap_or_default());
-        let mut incoming = 0.;
-        for (id, n) in lots {
-            let purchase = self.purchases.get(id)?;
-            match purchase["fulfillment"].as_str()? {
-                "ACQUIRED" | "REPLACEMENT"
-                    if baseline.is_none() || date(purchase).is_some_and(|d| d > through) =>
-                {
-                    usable += n
-                }
-                "ON-ORDER" => incoming += n,
-                _ => {}
-            }
-        }
-        Some((usable.max(0.), incoming))
-    }
-}
-
-fn rounded(n: f64) -> f64 {
+pub(super) fn rounded(n: f64) -> f64 {
     (n * 1e9).round() / 1e9
 }
 
-pub(super) fn inventory(project: &Project, root: &Part, count: u64) -> Vec<Value> {
-    let Some(stock) =
-        read(project, "stock.json").and_then(|text| serde_json::from_str::<Value>(&text).ok())
-    else {
-        return vec![];
-    };
-    let export = read(project, "purchases.export.json")
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or(Value::Null);
-    let lines = read(project, "purchases.md").unwrap_or_default();
-    let lots = Lots::new(&export, &lines);
-    let mut rows = vec![];
-    for resource in array(&stock["resources"]) {
-        let (Some(id), Some(name), Some(unit)) = (
-            resource["id"].as_str(),
-            resource["name"].as_str(),
-            resource["unit"].as_str(),
-        ) else {
-            continue;
-        };
-        let mut reserved = resource["reserved"].as_f64().unwrap_or_default();
-        let balance = lots.balance(resource);
-        let mut on_hand = balance.map(|v| v.0);
-        let mut incoming = balance.map(|v| v.1).unwrap_or_default();
-        let mut estimated = resource["estimated"]
-            .as_bool()
-            .unwrap_or_else(|| resource["onHand"].is_null() && on_hand.is_some_and(|n| n > 0.));
-        for event in array(&stock["observations"])
-            .iter()
-            .chain(array(&stock["events"]))
-        {
-            if event["resource"] == id {
-                if let Some(n) = event["reserved"].as_f64() {
-                    reserved = n;
-                }
-                if let Some(n) = event["incoming"].as_f64() {
-                    incoming = n;
-                }
-                match event["kind"].as_str() {
-                    Some("receipt") => {
-                        if let Some(q) = event["quantity"].as_f64() {
-                            on_hand = Some(on_hand.unwrap_or_default() + q);
-                            incoming = (incoming - q).max(0.);
-                        }
-                    }
-                    Some("count") | None => {
-                        on_hand = event
-                            .get("quantity")
-                            .or_else(|| event.get("onHand"))
-                            .and_then(Value::as_f64);
-                        estimated = event["estimated"].as_bool().unwrap_or(false);
-                    }
-                    _ => {}
-                }
-            }
-            if event["kind"] == "completion" {
-                for input in array(&event["inputs"])
-                    .iter()
-                    .filter(|i| i["resource"] == id)
-                {
-                    on_hand = on_hand.zip(input["quantity"].as_f64()).map(|(n, q)| n - q);
-                    estimated |= input["estimated"] == true;
-                }
-                if event["output"]["resource"] == id {
-                    on_hand = event["output"]["quantity"]
-                        .as_f64()
-                        .map(|q| on_hand.unwrap_or_default() + q);
-                }
+/// What reaches a part from above it: the parts its parents are short of, times their lines.
+/// A part that is bought, or has no `bom`, passes nothing down.
+fn passes_down(part: &Part) -> bool {
+    !part.bom.is_empty() && part.kind != Kind::Bought
+}
+
+/// On hand less reserved; unknown when no count is recorded.
+fn available(stock: &Stock, id: &str) -> Option<f64> {
+    let entry = stock.entry(id)?;
+    entry.on_hand.map(|n| rounded((n - entry.reserved).max(0.)))
+}
+
+/// Need and shortage of every part `order` (parents first) reaches, for `count` of its first.
+/// The product itself is not netted against its own stock. An unknown balance counts as 0.
+fn net(order: &[&Part], stock: &Stock, count: f64) -> BTreeMap<String, (f64, f64)> {
+    let mut needs: BTreeMap<String, f64> = BTreeMap::new();
+    let mut out = BTreeMap::new();
+    for (at, part) in order.iter().enumerate() {
+        let need = if at == 0 { count } else { rounded(needs.get(&part.id).copied().unwrap_or(0.)) };
+        let short = if at == 0 { need } else { rounded((need - available(stock, &part.id).unwrap_or(0.)).max(0.)) };
+        if passes_down(part) {
+            for line in &part.bom {
+                *needs.entry(line.part.clone()).or_default() += short * line.quantity;
             }
         }
-        let available = on_hand
-            .filter(|n| *n >= 0.)
-            .map(|n| rounded((n - reserved).max(0.)));
-        let plan = &resource["planning"];
-        let need = (plan["root"] == root.id)
-            .then(|| plan["perUnit"].as_f64())
-            .flatten()
-            .map(|q| {
-                rounded(if plan["reusable"] == true {
-                    q
-                } else {
-                    q * count as f64
-                })
-            });
-        let shortage = need.zip(available).map(|(q, n)| rounded((q - n).max(0.)));
-        rows.push(json!({"id":id,"name":name,"unit":unit,"available":available,"incoming":rounded(incoming),"estimated":estimated,"needed":need,"shortage":shortage}));
+        out.insert(part.id.clone(), (need, short));
     }
+    out
+}
+
+/// The parts bought or made to order: those that pass nothing down.
+fn leaves<'a>(order: &[&'a Part]) -> Vec<&'a Part> {
+    order.iter().skip(1).filter(|p| !passes_down(p)).copied().collect()
+}
+
+/// The first buy entry with a price, else the first.
+fn seller(part: &Part) -> Option<&Buy> {
+    part.buy.iter().find(|b| b.price.is_some()).or_else(|| part.buy.first())
+}
+
+fn order_line(part: &Part, quantity: f64) -> Value {
+    let buy = seller(part);
+    let pack = buy.map_or(1., |b| b.pack);
+    let packs = (quantity / pack - 1e-9).ceil().max(1.);
+    let cost = buy.and_then(|b| b.price).map(|price| rounded(packs * price));
+    json!({
+        "packs": packs, "pack": pack, "quantity": rounded(packs * pack), "cost": cost,
+        "from": buy.and_then(|b| b.from.as_ref()), "number": buy.and_then(|b| b.number.as_ref()),
+        "url": buy.and_then(|b| b.url.as_ref()), "leadDays": buy.and_then(|b| b.lead_days),
+    })
+}
+
+pub(super) struct Planned {
+    pub rows: Vec<Value>,
+    pub to_buy: Value,
+    pub buildable: Value,
+}
+
+/// `order` is every part the product reaches, parents first, the product first of all.
+pub(super) fn plan(project: &Project, stock: &Stock, order: &[&Part], count: u64) -> Planned {
+    let netted = net(order, stock, count as f64);
+    let leaves = leaves(order);
+    let mut orders: BTreeMap<&str, Value> = BTreeMap::new();
+    for part in &leaves {
+        let short = netted[&part.id].1;
+        let on_order = stock.entry(&part.id).map_or(0., |e| e.on_order);
+        let quantity = rounded((short - on_order).max(0.));
+        if quantity > 0. {
+            orders.insert(&part.id, order_line(part, quantity));
+        }
+    }
+    let priced: Vec<f64> = orders.values().filter_map(|o| o["cost"].as_f64()).collect();
+    let sellers: BTreeSet<&str> = orders.values().filter_map(|o| o["from"].as_str()).collect();
+    let to_buy = json!({
+        "cost": if orders.is_empty() || !priced.is_empty() { Some(rounded(priced.iter().fold(0., |sum, cost| sum + cost))) } else { None },
+        "unpriced": orders.len() - priced.len(), "lines": orders.len(), "sellers": sellers.len(),
+    });
+
+    let feasible = |m: u64| {
+        let netted = net(order, stock, m as f64);
+        leaves.iter().all(|p| netted[&p.id].1 <= 0.)
+    };
+    let (mut low, mut high) = (0, MOST);
+    if feasible(MOST) {
+        low = MOST;
+    } else {
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if feasible(mid) { low = mid } else { high = mid }
+        }
+    }
+    let next = net(order, stock, (low + 1).min(MOST) as f64);
+    let mut limited: Vec<&Part> = if low == MOST { vec![] } else { leaves.iter().filter(|p| next[&p.id].1 > 0.).copied().collect() };
+    limited.sort_by_cached_key(|p| p.name.to_lowercase());
+    let unknown = leaves.iter().filter(|p| next[&p.id].0 > 0. && available(stock, &p.id).is_none()).count();
+    let buildable = json!({
+        "quantity": low,
+        "limitedBy": limited.iter().map(|p| json!({"id": p.id, "name": p.name})).collect::<Vec<_>>(),
+        "unknown": unknown,
+    });
+
+    let root = order.first().map(|p| p.id.as_str());
+    let mut ids: Vec<&str> = order.iter().skip(1).map(|p| p.id.as_str()).collect();
+    ids.extend(stock.entries.iter().map(|e| e.part.as_str()).filter(|id| !netted.contains_key(*id) || Some(*id) == root));
+    let mut rows: Vec<Value> = ids
+        .into_iter()
+        .filter_map(|id| {
+            let part = project.part(id)?;
+            let entry = stock.entry(id);
+            let reached = netted.get(id).filter(|_| Some(id) != root);
+            let mut row = json!({
+                "id": id, "name": part.name, "unit": part.unit,
+                "available": available(stock, id), "incoming": rounded(entry.map_or(0., |e| e.on_order)),
+                "estimated": entry.is_some_and(|e| e.estimated),
+                "needed": reached.map(|n| n.0), "shortage": reached.map(|n| n.1),
+                "location": entry.and_then(|e| e.location.as_ref()), "counted": entry.and_then(|e| e.counted.as_ref()),
+            });
+            if let Some(line) = orders.get(id) {
+                row["order"] = line.clone();
+            }
+            Some(row)
+        })
+        .collect();
     rows.sort_by_cached_key(|v| v["name"].as_str().unwrap_or("").to_lowercase());
-    rows
+    Planned { rows, to_buy, buildable }
 }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 /// Read-only `Service` operations allowed over the encrypted remote tunnel.
@@ -69,6 +69,7 @@ pub struct OpenProjects {
 #[derive(Default)]
 struct OpenProjectsState {
     projects: Vec<OpenProject>,
+    lifetimes: std::collections::HashMap<String, Arc<()>>,
     active: Option<ActiveMacView>,
 }
 
@@ -92,6 +93,9 @@ impl OpenProjects {
     pub fn register(&self, handle: String, root: PathBuf, info: Value) {
         let canonical = root.canonicalize().unwrap_or(root);
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.projects.iter().any(|p| p.handle == handle && p.root == canonical) {
+            state.lifetimes.insert(handle.clone(), Arc::new(()));
+        }
         if let Some(existing) = state.projects.iter_mut().find(|p| p.handle == handle) {
             existing.root = canonical;
             existing.info = info;
@@ -104,6 +108,7 @@ impl OpenProjects {
     pub fn remove(&self, handle: &str) -> Option<Vec<Value>> {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let before = state.projects.len();
+        state.lifetimes.remove(handle);
         state.projects.retain(|p| p.handle != handle);
         if state.active.as_ref().is_some_and(|a| a.project == handle) {
             state.active = None;
@@ -114,6 +119,13 @@ impl OpenProjects {
     pub fn root_of(&self, handle: &str) -> Option<PathBuf> {
         let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.projects.iter().find(|p| p.handle == handle).map(|p| p.root.clone())
+    }
+
+    /// Closing and reopening even the same folder ends any prior grant.
+    pub(crate) fn live_project(&self, handle: &str) -> Option<(PathBuf, Weak<()>)> {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let root = state.projects.iter().find(|p| p.handle == handle)?.root.clone();
+        Some((root, Arc::downgrade(state.lifetimes.get(handle)?)))
     }
 
     pub fn contains(&self, handle: &str) -> bool {

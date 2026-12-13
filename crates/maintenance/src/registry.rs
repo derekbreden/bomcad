@@ -227,9 +227,28 @@ impl MaintenanceRegistry {
     }
 
     /// Registers a standard unit cost for a spare part SKU so auto-spawned PM orders carry accurate
-    /// reservation unit costs immediately.
+    /// reservation unit costs immediately. Negative unit costs are rejected (ignored).
     pub fn set_spare_unit_cost(&mut self, part_id: impl Into<PartId>, unit_cost: Decimal) {
+        if unit_cost < Decimal::ZERO {
+            return;
+        }
         self.spare_unit_costs.insert(part_id.into(), unit_cost);
+    }
+
+    /// Validated variant of [`Self::set_spare_unit_cost`] returning `Err(ErpError::Validation)`
+    /// if `unit_cost` is negative.
+    pub fn try_set_spare_unit_cost(
+        &mut self,
+        part_id: impl Into<PartId>,
+        unit_cost: Decimal,
+    ) -> ErpResult<()> {
+        if unit_cost < Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "spare unit_cost cannot be negative, got {unit_cost}"
+            )));
+        }
+        self.spare_unit_costs.insert(part_id.into(), unit_cost);
+        Ok(())
     }
 
     pub fn equipment(&self, id: &EquipmentId) -> Option<&Equipment> {
@@ -739,6 +758,12 @@ impl MaintenanceRegistry {
             let eq = reg.equipment.get(equipment_id).ok_or_else(|| {
                 ErpError::NotFound(format!("equipment '{equipment_id}' not found"))
             })?;
+            Authorizer::check(
+                actor,
+                Permission::ReleaseProduction,
+                &eq.company,
+                Some(&eq.plant),
+            )?;
             if cumulative_hours < eq.runtime_hours {
                 return Err(ErpError::Validation(format!(
                     "monotonic meter violation on '{}': cumulative_hours ({}) < current ({})",
@@ -801,7 +826,15 @@ impl MaintenanceRegistry {
         as_of: NaiveDate,
     ) -> ErpResult<PmEvaluationOutcome> {
         self.with_occ_retry(store, |reg| {
-            let evaluations = reg.preview_due_pm_plans(as_of);
+            let evaluations: Vec<PmDueEvaluation> = reg
+                .preview_due_pm_plans(as_of)
+                .into_iter()
+                .filter(|eval| {
+                    reg.equipment
+                        .get(&eval.equipment_id)
+                        .is_some_and(|eq| actor.can_access_scope(&eq.company, Some(&eq.plant)))
+                })
+                .collect();
             if evaluations.is_empty() {
                 return Ok(PmEvaluationOutcome {
                     evaluations,
@@ -885,7 +918,7 @@ impl MaintenanceRegistry {
         for res in &input.spare_reservations {
             if res.reserved_qty <= Decimal::ZERO
                 || res.unit_cost < Decimal::ZERO
-                || res.issued_qty < Decimal::ZERO
+                || res.issued_qty != Decimal::ZERO
             {
                 return Err(ErpError::Validation(format!(
                     "invalid spare reservation for '{}'",
@@ -1010,7 +1043,7 @@ impl MaintenanceRegistry {
         for res in &input.spare_reservations {
             if res.reserved_qty <= Decimal::ZERO
                 || res.unit_cost < Decimal::ZERO
-                || res.issued_qty < Decimal::ZERO
+                || res.issued_qty != Decimal::ZERO
             {
                 return Err(ErpError::Validation(format!(
                     "invalid spare reservation for '{}'",
@@ -1174,7 +1207,7 @@ impl MaintenanceRegistry {
         for res in &additional_spares {
             if res.reserved_qty <= Decimal::ZERO
                 || res.unit_cost < Decimal::ZERO
-                || res.issued_qty < Decimal::ZERO
+                || res.issued_qty != Decimal::ZERO
             {
                 return Err(ErpError::Validation(format!(
                     "invalid spare reservation for '{}'",
@@ -1890,6 +1923,20 @@ impl MaintenanceRegistry {
         match ev.event_type.as_str() {
             "pm.equipment_registered" => {
                 let p: EquipmentRegisteredPayload = serde_json::from_value(ev.payload.clone())?;
+                if p.equipment.company != ev.company || p.equipment.plant != self.plant {
+                    return Err(ErpError::Validation(format!(
+                        "pm.equipment_registered tenant {}/{} does not match event {}/{}",
+                        p.equipment.company, p.equipment.plant, ev.company, self.plant
+                    )));
+                }
+                if let Some(existing) = self.equipment.get(&p.equipment.equipment_id)
+                    && existing.company != p.equipment.company
+                {
+                    return Err(ErpError::Validation(format!(
+                        "cross-tenant overwrite rejected for equipment '{}' (owned by '{}', event by '{}')",
+                        p.equipment.equipment_id, existing.company, p.equipment.company
+                    )));
+                }
                 self.equipment
                     .insert(p.equipment.equipment_id.clone(), p.equipment);
             }
@@ -1897,13 +1944,31 @@ impl MaintenanceRegistry {
                 let p: EquipmentDecommissionedPayload =
                     serde_json::from_value(ev.payload.clone())?;
                 if let Some(eq) = self.equipment.get_mut(&p.equipment_id) {
+                    if eq.company != ev.company {
+                        return Err(ErpError::Validation(format!(
+                            "cross-tenant pm.equipment_decommissioned rejected for '{}' (owned by '{}', event by '{}')",
+                            p.equipment_id, eq.company, ev.company
+                        )));
+                    }
                     eq.status = EquipmentStatus::Decommissioned;
                 }
             }
             "pm.meter_recorded" => {
                 let mut p: MeterRecordedPayload = serde_json::from_value(ev.payload.clone())?;
+                if p.reading.delta_hours < Decimal::ZERO {
+                    return Err(ErpError::Validation(format!(
+                        "negative delta_hours ({}) rejected on pm.meter_recorded for '{}'",
+                        p.reading.delta_hours, p.reading.equipment_id
+                    )));
+                }
                 self.reading_seq += 1;
                 if let Some(eq) = self.equipment.get_mut(&p.reading.equipment_id) {
+                    if eq.company != ev.company {
+                        return Err(ErpError::Validation(format!(
+                            "cross-tenant pm.meter_recorded rejected for '{}' (owned by '{}', event by '{}')",
+                            eq.equipment_id, eq.company, ev.company
+                        )));
+                    }
                     eq.runtime_hours = eq
                         .runtime_hours
                         .checked_add(p.reading.delta_hours)
@@ -1928,14 +1993,61 @@ impl MaintenanceRegistry {
             }
             "pm.plan_registered" => {
                 let p: PlanRegisteredPayload = serde_json::from_value(ev.payload.clone())?;
+                if let Some(eq) = self.equipment.get(&p.plan.equipment_id)
+                    && eq.company != ev.company
+                {
+                    return Err(ErpError::Validation(format!(
+                        "cross-tenant pm.plan_registered rejected for plan '{}' on equipment '{}' (owned by '{}', event by '{}')",
+                        p.plan.plan_id, eq.equipment_id, eq.company, ev.company
+                    )));
+                }
                 self.plans.insert(p.plan.plan_id.clone(), p.plan);
             }
             "pm.plan_updated" => {
                 let p: PlanUpdatedPayload = serde_json::from_value(ev.payload.clone())?;
+                if let Some(old_plan) = self.plans.get(&p.plan.plan_id)
+                    && let Some(old_eq) = self.equipment.get(&old_plan.equipment_id)
+                    && old_eq.company != ev.company
+                {
+                    return Err(ErpError::Validation(format!(
+                        "cross-tenant pm.plan_updated rejected for plan '{}' (owned by '{}', event by '{}')",
+                        p.plan.plan_id, old_eq.company, ev.company
+                    )));
+                }
+                if let Some(eq) = self.equipment.get(&p.plan.equipment_id)
+                    && eq.company != ev.company
+                {
+                    return Err(ErpError::Validation(format!(
+                        "cross-tenant pm.plan_updated target equipment '{}' (owned by '{}', event by '{}')",
+                        eq.equipment_id, eq.company, ev.company
+                    )));
+                }
                 self.plans.insert(p.plan.plan_id.clone(), p.plan);
             }
             "pm.order_created" => {
                 let p: OrderCreatedPayload = serde_json::from_value(ev.payload.clone())?;
+                if p.order.company != ev.company || p.order.plant != self.plant {
+                    return Err(ErpError::Validation(format!(
+                        "pm.order_created tenant {}/{} does not match event {}/{}",
+                        p.order.company, p.order.plant, ev.company, self.plant
+                    )));
+                }
+                if let Some(eq) = self.equipment.get(&p.order.equipment_id)
+                    && eq.company != ev.company
+                {
+                    return Err(ErpError::Validation(format!(
+                        "cross-tenant pm.order_created for equipment '{}' (owned by '{}', event by '{}')",
+                        eq.equipment_id, eq.company, ev.company
+                    )));
+                }
+                if let Some(existing) = self.orders.get(&p.order.order_id)
+                    && existing.company != ev.company
+                {
+                    return Err(ErpError::Validation(format!(
+                        "cross-tenant overwrite rejected for maintenance order '{}' (owned by '{}', event by '{}')",
+                        p.order.order_id, existing.company, ev.company
+                    )));
+                }
                 self.order_seq += 1;
                 let eq_id = p.order.equipment_id.clone();
                 if !self.orders.contains_key(&p.order.order_id) {
@@ -1945,6 +2057,28 @@ impl MaintenanceRegistry {
             }
             "pm.breakdown_reported" => {
                 let p: BreakdownReportedPayload = serde_json::from_value(ev.payload.clone())?;
+                if p.order.company != ev.company || p.order.plant != self.plant {
+                    return Err(ErpError::Validation(format!(
+                        "pm.breakdown_reported tenant {}/{} does not match event {}/{}",
+                        p.order.company, p.order.plant, ev.company, self.plant
+                    )));
+                }
+                if let Some(eq) = self.equipment.get(&p.order.equipment_id)
+                    && eq.company != ev.company
+                {
+                    return Err(ErpError::Validation(format!(
+                        "cross-tenant pm.breakdown_reported for equipment '{}' (owned by '{}', event by '{}')",
+                        eq.equipment_id, eq.company, ev.company
+                    )));
+                }
+                if let Some(existing) = self.orders.get(&p.order.order_id)
+                    && existing.company != ev.company
+                {
+                    return Err(ErpError::Validation(format!(
+                        "cross-tenant overwrite rejected for maintenance order '{}' (owned by '{}', event by '{}')",
+                        p.order.order_id, existing.company, ev.company
+                    )));
+                }
                 self.order_seq += 1;
                 let eq_id = p.order.equipment_id.clone();
                 if !self.orders.contains_key(&p.order.order_id) {
@@ -1955,6 +2089,18 @@ impl MaintenanceRegistry {
             "pm.order_started" => {
                 let p: OrderStartedPayload = serde_json::from_value(ev.payload.clone())?;
                 let eq_id = if let Some(o) = self.orders.get_mut(&p.order_id) {
+                    if ev.company != o.company {
+                        return Err(ErpError::Validation(format!(
+                            "cross-tenant pm.order_started rejected for '{}' (owned by '{}', event by '{}')",
+                            o.order_id, o.company, ev.company
+                        )));
+                    }
+                    if o.status.is_terminal() {
+                        return Err(ErpError::Validation(format!(
+                            "cannot apply pm.order_started to terminal maintenance order '{}' ({:?})",
+                            o.order_id, o.status
+                        )));
+                    }
                     o.status = MaintenanceOrderStatus::InProgress;
                     if o.actual_start.is_none() {
                         o.actual_start = Some(p.start_date);
@@ -1969,7 +2115,30 @@ impl MaintenanceRegistry {
             }
             "pm.order_waiting_parts" => {
                 let p: OrderWaitingPartsPayload = serde_json::from_value(ev.payload.clone())?;
+                for res in &p.additional_spares {
+                    if res.reserved_qty <= Decimal::ZERO
+                        || res.unit_cost < Decimal::ZERO
+                        || res.issued_qty != Decimal::ZERO
+                    {
+                        return Err(ErpError::Validation(format!(
+                            "invalid spare reservation for '{}' on pm.order_waiting_parts",
+                            res.part_id
+                        )));
+                    }
+                }
                 let eq_id = if let Some(o) = self.orders.get_mut(&p.order_id) {
+                    if ev.company != o.company {
+                        return Err(ErpError::Validation(format!(
+                            "cross-tenant pm.order_waiting_parts rejected for '{}' (owned by '{}', event by '{}')",
+                            o.order_id, o.company, ev.company
+                        )));
+                    }
+                    if o.status.is_terminal() {
+                        return Err(ErpError::Validation(format!(
+                            "cannot apply pm.order_waiting_parts to terminal maintenance order '{}' ({:?})",
+                            o.order_id, o.status
+                        )));
+                    }
                     apply_additional_spares_to_order(o, &p.additional_spares)?;
                     o.status = MaintenanceOrderStatus::WaitingParts;
                     Some(o.equipment_id.clone())
@@ -1983,6 +2152,18 @@ impl MaintenanceRegistry {
             "pm.spares_issued" => {
                 let p: SparesIssuedPayload = serde_json::from_value(ev.payload.clone())?;
                 if let Some(o) = self.orders.get_mut(&p.order_id) {
+                    if ev.company != o.company {
+                        return Err(ErpError::Validation(format!(
+                            "cross-tenant pm.spares_issued rejected for '{}' (owned by '{}', event by '{}')",
+                            o.order_id, o.company, ev.company
+                        )));
+                    }
+                    if o.status.is_terminal() {
+                        return Err(ErpError::Validation(format!(
+                            "cannot apply pm.spares_issued to terminal maintenance order '{}' ({:?})",
+                            o.order_id, o.status
+                        )));
+                    }
                     apply_spare_issues_to_order(o, &p.lines)?;
                     o.recompute_costs()?;
                 }
@@ -1990,6 +2171,18 @@ impl MaintenanceRegistry {
             "pm.labor_booked" => {
                 let p: LaborBookedPayload = serde_json::from_value(ev.payload.clone())?;
                 if let Some(o) = self.orders.get_mut(&p.order_id) {
+                    if ev.company != o.company {
+                        return Err(ErpError::Validation(format!(
+                            "cross-tenant pm.labor_booked rejected for '{}' (owned by '{}', event by '{}')",
+                            o.order_id, o.company, ev.company
+                        )));
+                    }
+                    if o.status.is_terminal() {
+                        return Err(ErpError::Validation(format!(
+                            "cannot apply pm.labor_booked to terminal maintenance order '{}' ({:?})",
+                            o.order_id, o.status
+                        )));
+                    }
                     o.labor_entries.push(p.entry);
                     o.checked_total_labor_hours()?;
                     o.recompute_costs()?;
@@ -1998,6 +2191,18 @@ impl MaintenanceRegistry {
             "pm.order_completed" => {
                 let p: OrderCompletedPayload = serde_json::from_value(ev.payload.clone())?;
                 let eq_id = if let Some(o) = self.orders.get_mut(&p.order_id) {
+                    if ev.company != o.company {
+                        return Err(ErpError::Validation(format!(
+                            "cross-tenant pm.order_completed rejected for '{}' (owned by '{}', event by '{}')",
+                            o.order_id, o.company, ev.company
+                        )));
+                    }
+                    if o.status.is_terminal() {
+                        return Err(ErpError::Validation(format!(
+                            "cannot apply pm.order_completed to terminal maintenance order '{}' ({:?})",
+                            o.order_id, o.status
+                        )));
+                    }
                     if o.actual_start.is_none() {
                         o.actual_start = Some(o.scheduled_start);
                     }
@@ -2033,11 +2238,20 @@ impl MaintenanceRegistry {
                 }
 
                 if let Some(upd) = p.plan_baseline_update
-                    && let Some(plan) = self.plans.get_mut(&upd.plan_id)
+                    && let Some(plan) = self.plans.get(&upd.plan_id)
+                    && let Some(eq) = self.equipment.get(&plan.equipment_id)
                 {
-                    plan.last_completed_date = upd.completed_date;
-                    plan.last_completed_hours = upd.completed_hours;
-                    plan.last_completed_cycles = upd.completed_cycles;
+                    if eq.company != ev.company {
+                        return Err(ErpError::Validation(format!(
+                            "cross-tenant plan baseline update rejected for plan '{}' (owned by '{}', event by '{}')",
+                            upd.plan_id, eq.company, ev.company
+                        )));
+                    }
+                    if let Some(plan_mut) = self.plans.get_mut(&upd.plan_id) {
+                        plan_mut.last_completed_date = upd.completed_date;
+                        plan_mut.last_completed_hours = upd.completed_hours;
+                        plan_mut.last_completed_cycles = upd.completed_cycles;
+                    }
                 }
 
                 if let Some(id) = eq_id {
@@ -2047,6 +2261,18 @@ impl MaintenanceRegistry {
             "pm.order_cancelled" => {
                 let p: OrderCancelledPayload = serde_json::from_value(ev.payload.clone())?;
                 let eq_id = if let Some(o) = self.orders.get_mut(&p.order_id) {
+                    if ev.company != o.company {
+                        return Err(ErpError::Validation(format!(
+                            "cross-tenant pm.order_cancelled rejected for '{}' (owned by '{}', event by '{}')",
+                            o.order_id, o.company, ev.company
+                        )));
+                    }
+                    if o.status.is_terminal() {
+                        return Err(ErpError::Validation(format!(
+                            "cannot apply pm.order_cancelled to terminal maintenance order '{}' ({:?})",
+                            o.order_id, o.status
+                        )));
+                    }
                     o.status = MaintenanceOrderStatus::Cancelled;
                     Some(o.equipment_id.clone())
                 } else {

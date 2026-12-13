@@ -240,7 +240,24 @@ bomcad --json -s examples/bracket/bracket.mesh features
 
 ## gap
 
-Between two solids: the shortest distance between their surfaces with the closest point on each (`point_a`, `point_b`), the intersection volume, and the solid clearance. Clearance is 0 when the solids intersect or one is inside the other, even though the surfaces are apart. A value that cannot be measured (a solid that is not closed) is `null` and named under `unknown`, with the reason in `volume_error`. A feature selects surfaces only: its reply sets `surface_only` and gives no volume.
+Between two solids: the shortest distance between their surfaces with the closest point on each (`point_a`, `point_b`), the intersection volume, and the solid clearance. Clearance is 0 when the solids touch, intersect, or one is inside the other, even though the surfaces are apart. Where the surfaces meet, `point_a` and `point_b` are a point of the contact, and when faces lie against each other `normal_a` is the outward normal of `a`'s face there. A value that cannot be measured (a solid that is not closed) is `null` and named under `unknown`, with the reason in `volume_error`. A feature selects surfaces only: its reply sets `surface_only` and gives no volume.
+
+With a glob (`*`, `?`) on either side, as a rules file writes them, `gap` measures every pair of different solids the two sides name and answers with the least clearance: the pair (`a`, `b`) and its `gap`, `pairs_named`, `pairs_measured` (pairs whose boxes lie no farther apart than the least clearance found), `pairs_at_least` (how many pairs share that least clearance) and `unknown` (pairs that could not be measured). A glob that matches nothing is an error.
+
+```sh
+bomcad -s examples/bracket/bracket.mesh gap motor carriage
+bomcad -s examples/bracket/bracket.mesh gap motor bracket
+bomcad -s examples/bracket/bracket.mesh gap base_plate limit_switch
+bomcad -s examples/bracket/bracket.mesh gap 'screw_*' base_plate
+```
+
+```text
+motor to carriage: clearance 11.15 mm, from 72 40 31.15 on motor to 72 40 20 on carriage
+motor and bracket touch, sharing no volume: at 55 61.15 50.8, where motor's surface faces +X
+base_plate and limit_switch cut into each other: they share 40 mm³; their surfaces cross at 80 15 6
+least clearance among the 4 pairs of "screw_*" and "base_plate":
+screw_3 to base_plate: clearance 0.2 mm, from 24.739 71.989 6 on screw_3 to 24.725 72.188 6 on base_plate
+```
 
 ```sh
 bomcad --json -s examples/bracket/bracket.mesh gap motor carriage
@@ -263,6 +280,7 @@ bomcad --json -s examples/bracket/bracket.mesh gap motor carriage
       "gap": {
         "clearance_mm": 11.14999961853027,
         "intersection_volume_mm3": 0.0,
+        "normal_a": null,
         "point_a": [72.0, 40.0, 31.14999961853027],
         "point_b": [72.0, 39.99999999999999, 20.0],
         "surface_distance_mm": 11.14999961853027,
@@ -285,6 +303,19 @@ bomcad --json -s examples/bracket/bracket.mesh gap motor carriage
 ## overlap
 
 The intersection volume of two solids in mm³, a solid inside another included. `null`, listed under `unknown`, when a solid is not closed.
+
+With a glob (`*`, `?`) on either side, as a rules file writes them, `overlap` answers for every pair of different solids the two sides name, each once: `overlaps` lists each pair that cuts in (more than 1e-6 mm³) with its volume, worst first; `pairs_named` counts the pairs, `pairs_measured` those whose boxes touch (the rest cannot share volume), and `unknown` the pairs that could not be measured, with the reason. `bomcad overlap '*' '*'` answers whether anything in the model collides. A glob that matches nothing is an error that says how to list the names.
+
+```sh
+bomcad -s examples/bracket/bracket.mesh overlap '*' '*'
+bomcad -s examples/bracket/bracket.mesh overlap motor '*'
+```
+
+```text
+1 of the 45 pairs of "*" and "*" cut in, worst first (13 pairs with touching boxes measured):
+  base_plate ∩ limit_switch  40 mm³
+no pair cuts in: of the 9 pairs of "motor" and "*", 2 have touching boxes and none of them share volume
+```
 
 ```sh
 bomcad --json -s examples/bracket/bracket.mesh overlap base_plate limit_switch
@@ -367,7 +398,7 @@ bomcad --json -s examples/bracket/bracket.mesh move cover --by 0 0 -2
 
 ## section
 
-Cuts a part with the plane normal·point = offset. Each segment is one triangle's crossing, in mm, with its triangle and face; segments are not joined into outlines. Triangles lying in the plane are listed in `coplanar_triangles`.
+Cuts a part with the plane normal·point = offset, written `section PART NX NY NZ OFFSET` or `section PART --normal NX NY NZ --offset OFFSET`. Each segment is one triangle's crossing, in mm, with its triangle and face; segments are not joined into outlines. Triangles lying in the plane are listed in `coplanar_triangles`.
 
 ```sh
 bomcad --json -s examples/bracket/bracket.mesh section carriage --normal 0 0 1 --offset 10
@@ -421,7 +452,17 @@ bomcad --json -s examples/bracket/bracket.mesh section carriage --normal 0 0 1 -
 
 ## ray
 
-The nearest surface hit along a ray: distance in mm, point, surface normal, the solid, triangle and face. The direction need not be unit length. `--part` tests one solid or feature; `--max-distance` (default 1e6 mm) bounds the search. `closest` is `null` on a miss.
+The nearest surface hit along a ray, written `ray X Y Z DX DY DZ` or `ray --origin X Y Z --direction DX DY DZ`: distance in mm, point, the surface's outward normal there (from its triangle's winding), the solid, triangle and face. `leaving` is true when the ray passes out of the solid there, as the first hit of a ray that starts inside a solid does. The direction need not be unit length. `--part` tests one solid or feature; `--max-distance` (default 1e6 mm) bounds the search. `closest` is `null` on a miss.
+
+```sh
+bomcad -s examples/bracket/bracket.mesh ray 77 40 100 0 0 -1
+bomcad -s examples/bracket/bracket.mesh ray 35 40 59.7 0 0 -1
+```
+
+```text
+hits motor at 77 40 36.15, 63.85 mm along the ray · outward normal 0 -0.022 1, facing 0 -0.022 1
+starts inside cover and leaves it at 35 40 56.8, 2.9 mm along the ray · outward normal 0 0 -1, facing down (-Z)
+```
 
 ```sh
 bomcad --json -s examples/bracket/bracket.mesh ray --origin 77 40 100 --direction 0 0 -1
@@ -437,6 +478,7 @@ bomcad --json -s examples/bracket/bracket.mesh ray --origin 77 40 100 --directio
         "hit": {
           "distance_mm": 63.849998474121094,
           "face": 10,
+          "leaving": false,
           "normal": [0.0, -0.021823668413967233, 0.9997618353872874],
           "point": [77.0, 40.0, 36.150001525878906],
           "triangle": 949
@@ -626,6 +668,7 @@ bomcad --json request '{"op": "gap", "a": "#2", "b": "#4", "scene": "examples/br
       "gap": {
         "clearance_mm": 11.14999961853027,
         "intersection_volume_mm3": 0.0,
+        "normal_a": null,
         "point_a": [72.0, 40.0, 31.14999961853027],
         "point_b": [72.0, 39.99999999999999, 20.0],
         "surface_distance_mm": 11.14999961853027,
@@ -645,9 +688,63 @@ bomcad --json request '{"op": "gap", "a": "#2", "b": "#4", "scene": "examples/br
 }
 ```
 
+## The rules file
+
+What must stay true of a model, as `bomcad.rules.toml` beside `bomcad.toml` (`[rules] file`
+names another). Each `[[rule]]` holds one `gap`, `overlap` or `move`. This one, for
+`examples/bracket`, has one rule of each:
+
+```toml
+scene = "bracket"                      # a [scenes] name or a path from this file's folder; default: the project's scene
+
+[[rule]]
+name = "carriage rides 1 to 1.5 mm above the plate"
+gap = ["carriage", "base_plate"]       # solid clearance between the two
+min = 1.0                              # mm, at least
+max = 1.5                              # mm, at most
+
+[[rule]]
+name = "no part cuts into another"
+overlap = ["*", "*"]                   # every pair of the solids named, each once
+max = 0.001                            # mm³ any one pair may share
+allow = [["screw_*", "*"]]             # pairs meant to cut in: screws pass through what they fasten
+
+[[rule]]
+name = "the cover lifts straight off"
+move = "cover"                         # one solid, moved without changing anything
+by = [0.0, 0.0, 40.0]                  # mm
+steps = 8                              # positions tested along the way, the last at the full move
+against = "*"                          # what it must not cut into
+max = 0.0                              # mm³ it may cut into, at any position
+```
+
+| Key | Rule | Meaning |
+| --- | --- | --- |
+| `scene` | | The model the rules measure. Default: the project's `scene`. |
+| `name` | every | Required, unique. The rule's check is `rule:` and its name in lower-case words joined by `-`. |
+| `gap` | gap | Two selectors. With a glob on a side, every pair named must hold the limits. |
+| `min`, `max` | gap | Solid clearance in mm: at least `min`, at most `max`; one of them is required. Clearance is 0 when the solids touch or cut in. |
+| `overlap` | overlap | Two selectors; every pair of different solids they name is checked once, measured when their boxes touch. |
+| `max` | overlap, move | Required. The most mm³ any one pair may share. |
+| `allow` | overlap | Pairs of selectors left out, either way round. |
+| `move` | move | One solid. |
+| `by` | move | Required. The translation `[x, y, z]` in mm. |
+| `against` | move | A selector: what the moved solid must not cut into. Default `"*"`, every other solid. |
+| `steps` | move | Positions tested along `by`, evenly spaced, 1 to 1000. Default 1, the end position only. |
+
+A selector is a solid's name ignoring case (an exact name beats a partial one, and it must name
+one solid), `#index` (`#3` is the fourth solid), `body::feature` in a `gap` (surfaces only), or a
+glob: `*` matches any run of characters and `?` one, over the whole name, ignoring case. A value
+meets its limit within a tolerance of 1e-6 (mm or mm³), stated as `tolerance` in the result, so a
+gap designed as exactly 1 mm passes `min = 1.0`. A file with a problem (a key no rule takes, a
+rule without its limit, a name used twice) is refused whole, naming the line.
+
+`bomcad overlap '*' '*'` and `bomcad gap` take the same globs, to ask once what a rule would
+hold.
+
 ## check
 
-Checks the rules in a rules file (default `bomcad.rules.toml` beside `bomcad.toml`). A rule holds a `gap` to `min`/`max` mm of solid clearance, an `overlap` to `max` mm³ (globs `*` and `?` on both sides, every pair whose boxes touch, minus `allow` pairs), or a `move` by `by` mm to `max` mm³ against `against` (default every other solid), testing `steps` positions along the way (default 1: the end position only). A value meets its limit within a tolerance of 1e-6 (mm or mm³), stated as `tolerance` in the result, so a gap designed as exactly 1 mm passes `min = 1.0`.
+Checks the rules in a rules file ([above](#the-rules-file); default `bomcad.rules.toml` beside `bomcad.toml`).
 
 Exit 0: every rule ran and passed. 1: a rule failed (this wins over 3). 2: the rules file or the scene could not be read. 3: a rule could not be measured (a selector matched nothing, or a solid is not closed). It prints one line per rule; `--pictures DIR` draws one PNG per failed rule when the renderer is built in.
 
@@ -819,8 +916,8 @@ bomcad project examples/pump-mount
 ```text
 Pump mount (pump-mount) · /path/to/bomcad/examples/pump-mount
 places: parts, checks, changes, guides
-parts: 7 (assembly 1, bought 2, made 3, tool 1) · with a model 5 · with a print 1
-fits 2 · rules 3 · changes 1 · guides 1 · files 16 · read in 4.0 ms
+parts: 8 (assembly 1, bought 3, made 3, tool 1) · with a model 5 · with a print 1
+fits 2 · rules 3 · changes 1 · guides 1 · files 17 · read in 4.0 ms
 catalog: parts.json
 checks: 1 pass, 0 fail, 0 unmeasured, 7 not measured yet; bomcad checks measures them now
 problems in its files: none
@@ -898,7 +995,8 @@ Exit status 1.
 ## links
 
 With `--link`, a command prints the link to what it showed instead of its answer: `gap` and
-`overlap` the fit of the two solids, `where`, `around`, `move` and `ray` the scene with the
+`overlap` the fit of the two solids (with globs, of the pair found; the scene with them
+highlighted when several pairs cut in), `where`, `around`, `move` and `ray` the scene with the
 solids they named highlighted, `section` the scene cut by the plane, `info` the scene, `render`
 (without drawing) the scene from the picture's camera with its `only`, `hide`, `xray`, `ghost`,
 `highlight`, `select`, `section` and `clip`, `check` every check, and `project`, `parts` and
@@ -928,9 +1026,9 @@ the folder of the nearest `bomcad.toml`, else the working folder; `-s` gives `me
 | Command | Words | Example |
 | --- | --- | --- |
 | `part` | name | `bomcad part PM-0003` |
-| `bom` | assembly | `bomcad bom` (the products), `bomcad bom PM-0001 quantity=10`, `tree=1` keeps the nesting |
+| `bom` | assembly | `bomcad bom` (the products), `bomcad bom PM-0001 quantity=10`, `tree=1` keeps the nesting, `plan=1` the build plan |
 | `picture` | view, name | `bomcad picture 3d PM-0001 camera=front xray=cover --out front.png` |
-| `measure` | question, then its solids | `bomcad measure gap pump cover`, `bomcad measure move pump by=30,0,0` |
+| `measure` | question, then its solids | `bomcad measure gap pump cover`, `bomcad measure overlap '*' '*'`, `bomcad measure move pump by=30,0,0` |
 | `compare` | name | `bomcad compare PM-0001`; `picture=1 --out diff.png` draws it |
 | `fit` | fit | `bomcad fit pump-on-bracket`, `bomcad fit a=pump b=cover` |
 | `print` | name | `bomcad print PM-0003 plate=1` |
@@ -949,13 +1047,47 @@ To make:
 To buy:
      2  PM-0004  Pump · DP-12-30
      4  PM-0005  Screw, M4 × 10, socket head · ISO 4762 M4x10
+  18 g  PM-0008  PETG filament
 Tools:
      -  PM-0007  Drill jig
-link: https://bomcad.com/open#parts?in=/path/to/bomcad/examples/pump-mount&project=pump-mount
+link: https://bomcad.com/open#build/PM-0001?in=/path/to/bomcad/examples/pump-mount&project=pump-mount&quantity=2
 ```
 
 A part used in more than one sub-assembly is one line with its total and, after it, the
-quantity in each (`12 in A, 6 in B`). A tool no bom names is listed with `-`.
+quantity in each (`12 in A, 6 in B`). A part made here from what its own bom lists is a line
+to make, and what it is made from is listed too. A tool no bom names is listed with `-`. The
+link opens Materials for that build.
+
+`plan=1` gives the build plan instead ([`PROJECT.md`](../project/PROJECT.md), Costs, labor and
+stock): each part with its quantity and its cost for the build, the materials cost, labor,
+each part's stock with what reaches it and what is short, what to buy, and how many builds the
+stock on hand covers. `name` picks the assembly; `--json` prints the whole reply.
+
+```sh
+bomcad --root examples/pump-mount bom plan=1 quantity=2
+```
+
+```text
+Materials for 2 × PM-0001 Pump mount
+         2  PM-0002  Base plate                      37.00 USD
+         2  PM-0003  Bracket                                 —
+         2  PM-0006  Cover                           19.50 USD
+      18 g  PM-0008  PETG filament                    0.40 USD
+         2  PM-0004  Pump                            48.00 USD
+         4  PM-0005  Screw, M4 × 10, socket head      0.34 USD
+Materials cost: 105.23 USD
+Labor: 44 min · 29.33 USD at 40.00 USD an hour
+Stock:
+  PM-0002 Base plate: 3 available, needs 2
+  PM-0003 Bracket: 1 available, needs 2, 1 short
+  PM-0006 Cover: 1 available, 4 on order, needs 2, 1 short
+  PM-0008 PETG filament: balance unknown, needs 9 g, 9 g short, buy 1 × 1000 g · 22.00 USD · Filament Shop · PETG-175-BLK-1KG · https://example.com/filament-shop/petg-black · 4 days
+  PM-0004 Pump: 2 available, needs 2
+  PM-0005 Screw, M4 × 10, socket head: 3 available (estimate), needs 4, 1 short, buy 1 × 50 · 4.20 USD · Fastener Depot · SHCS-M4-10-50 · https://example.com/fastener-depot/shcs-m4-10 · 3 days
+To buy: 26.20 USD for 2 lines from 2 sellers
+Stock on hand covers 1 build; limited by Cover · PETG filament · Screw, M4 × 10, socket head; 1 balance unknown, counted as 0
+link: https://bomcad.com/open#build/PM-0001?in=/path/to/bomcad/examples/pump-mount&project=pump-mount&quantity=2
+```
 
 A `print` picture's answer says what the colours mean: each kind of path's colour, or for
 `color=height` and `color=speed` the ramp's ends with their values. A stale slice's answer ends
@@ -979,7 +1111,7 @@ bomcad --root examples/pump-mount fit pump-on-bracket
 ```
 
 ```text
-Fits. Least clearance 0.200 mm (meant 0.05 to 0.30). Mostly 0.200 to 0.250 mm over 705 of 904 mm² of pump; the least 0.200 to 0.250 mm over 704.8 mm². Pull [1.000, 0.000, 0.000], free for at least 100.00 mm, as far as it was tested.
+Fits. Least clearance 0.200 mm (meant 0.05 to 0.30). Mostly 0.200 to 0.250 mm over 705 of 904 mm² of pump; the least 0.200 to 0.250 mm over 704.8 mm². Pulled along +X, pump moves at least 100.00 mm with nothing in the way, as far as it was tested.
 least clearance: 0.2 mm, at 50.2 18.1 22.869 on pump, 50 18.1 22.869 on bracket
 link: https://bomcad.com/open#fit/pump-on-bracket?in=/path/to/bomcad/examples/pump-mount&project=pump-mount
 ```

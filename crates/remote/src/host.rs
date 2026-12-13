@@ -1,8 +1,10 @@
 //! Outbound coordinator host client, per-client E2EE session multiplexer,
 //! live event fan-out, and instant device revocation.
+mod application_access;
 
 use crate::{
     api::{self, ActiveMacView, ApiOutcome, OpenProjects},
+    application::{ApplicationSummary, Grant, Mutations},
     assets,
     crypto::{FRAME_JSON, HostIdentity, MAX_CHUNK_PAYLOAD, server_handshake},
     relay::{CLOSE_REVOKED, LocalRelay, RELAY_CLOSE, RELAY_DATA, RELAY_OPEN, RELAY_PING, RELAY_PONG, decode_relay_frame, encode_relay_frame},
@@ -28,7 +30,7 @@ use std::{
 };
 use tokio::{
     runtime::Runtime,
-    sync::{mpsc, watch},
+    sync::{Semaphore, mpsc, watch},
 };
 use tokio_tungstenite::{
     connect_async_with_config,
@@ -67,6 +69,8 @@ pub struct RemoteStatus {
     pub local_relay_port: Option<u16>,
     pub connected_count: usize,
     pub devices: Vec<DeviceSummary>,
+    #[serde(default)]
+    pub applications: Vec<ApplicationSummary>,
     pub since: Option<f64>,
     pub requests: u64,
 }
@@ -105,6 +109,8 @@ struct ClientSlot {
     in_tx: mpsc::UnboundedSender<Vec<u8>>,
     out_tx: mpsc::UnboundedSender<ClientOutbound>,
     authed: Option<AuthedSession>,
+    connection_id: String,
+    applications: HashMap<String, Arc<Grant>>,
 }
 
 struct SharedState {
@@ -115,6 +121,7 @@ struct SharedState {
     on_event: HostEventCallback,
     meta: Mutex<RuntimeMeta>,
     clients: Mutex<HashMap<u32, ClientSlot>>,
+    mutations: Arc<Mutations>,
     requests: AtomicU64,
 }
 
@@ -132,22 +139,50 @@ struct RuntimeMeta {
 
 impl SharedState {
     fn status_snapshot(&self) -> RemoteStatus {
-        let (connected_count, connected_ids) = {
+        let (connected_count, connections, applications) = {
             let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
             let mut count = 0usize;
-            let mut ids = HashSet::new();
-            for slot in clients.values() {
+            // Deterministic per-device connection selection: prefer a socket with an
+            // active grant, otherwise choose the highest `cid` (most recent socket).
+            let mut chosen: HashMap<String, (bool, u32, String)> = HashMap::new();
+            let mut applications = Vec::new();
+            for (&cid, slot) in clients.iter() {
                 if let Some(a) = &slot.authed {
                     count += 1;
-                    ids.insert(a.device_id.clone());
+                    let mut has_active_grant = false;
+                    for grant in slot.applications.values().filter(|g| g.active()) {
+                        has_active_grant = true;
+                        applications.push(grant.summary.clone());
+                    }
+                    let candidate = (has_active_grant, cid, slot.connection_id.clone());
+                    let replace = chosen.get(&a.device_id).is_none_or(|existing| {
+                        (candidate.0, candidate.1, &candidate.2)
+                            > (existing.0, existing.1, &existing.2)
+                    });
+                    if replace {
+                        chosen.insert(a.device_id.clone(), candidate);
+                    }
                 }
             }
-            (count, ids)
+            applications.sort_by(|a, b| {
+                a.device_id
+                    .cmp(&b.device_id)
+                    .then_with(|| a.project.cmp(&b.project))
+                    .then_with(|| a.connection_id.cmp(&b.connection_id))
+            });
+            let ids: HashMap<String, String> = chosen
+                .into_iter()
+                .map(|(device_id, (_, _, connection_id))| (device_id, connection_id))
+                .collect();
+            (count, ids, applications)
         };
         let (host_id, devices) = {
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
             let host_id = store.identity().host_id.clone();
-            let devices = store.summaries(&connected_ids);
+            let mut devices = store.summaries(&connections.keys().cloned().collect::<HashSet<_>>());
+            for device in &mut devices {
+                device.connection_id = connections.get(&device.id).cloned();
+            }
             (host_id, devices)
         };
         let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -162,6 +197,7 @@ impl SharedState {
             local_relay_port: meta.local_relay_port,
             connected_count,
             devices,
+            applications,
             since: meta.since,
             requests: self.requests.load(Ordering::Relaxed),
         }
@@ -205,6 +241,7 @@ impl SharedState {
                 .values_mut()
                 .filter_map(|c| {
                     if c.authed.as_ref().is_some_and(|a| a.device_id == device_id) {
+                        c.applications.clear();
                         c.authed = None;
                         Some(c.out_tx.clone())
                     } else {
@@ -227,6 +264,7 @@ impl SharedState {
             clients
                 .values_mut()
                 .map(|c| {
+                    c.applications.clear();
                     c.authed = None;
                     c.out_tx.clone()
                 })
@@ -271,6 +309,7 @@ pub struct RemoteManager {
     open_projects: Arc<OpenProjects>,
     on_event: HostEventCallback,
     inner: Mutex<ManagerInner>,
+    mutations: Arc<Mutations>,
 }
 
 struct ManagerInner {
@@ -286,6 +325,7 @@ impl RemoteManager {
             open_projects,
             on_event,
             inner: Mutex::new(ManagerInner { shared: None, running: None }),
+            mutations: Arc::default(),
         }
     }
 
@@ -358,6 +398,7 @@ impl RemoteManager {
                 since: Some(now_seconds()),
             }),
             clients: Mutex::new(HashMap::new()),
+            mutations: self.mutations.clone(),
             requests: AtomicU64::new(0),
         });
 
@@ -533,6 +574,7 @@ impl RemoteManager {
     /// Broadcasts `projects.changed` to all authenticated remote clients.
     pub fn notify_projects_changed(&self, projects: Vec<Value>) {
         if let Some(shared) = self.current_shared() {
+            shared.expire_applications();
             shared.broadcast_event(json!({
                 "event": "projects.changed",
                 "projects": projects,
@@ -610,6 +652,7 @@ impl RemoteManager {
                 since: None,
             }),
             clients: Mutex::new(HashMap::new()),
+            mutations: self.mutations.clone(),
             requests: AtomicU64::new(0),
         });
         guard.shared = Some(shared.clone());
@@ -662,6 +705,7 @@ fn empty_status() -> RemoteStatus {
         local_relay_port: None,
         connected_count: 0,
         devices: Vec::new(),
+        applications: Vec::new(),
         since: None,
         requests: 0,
     }
@@ -846,10 +890,14 @@ fn spawn_client_session(
 ) {
     let (in_tx, in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (out_tx, out_rx) = mpsc::unbounded_channel::<ClientOutbound>();
+    let Ok(nonce) = crate::crypto::random_bytes::<16>() else { return };
+    let connection_id = crate::crypto::hex_encode(&nonce);
 
     {
         let mut clients = shared.clients.lock().unwrap_or_else(|e| e.into_inner());
-        clients.insert(cid, ClientSlot { in_tx, out_tx: out_tx.clone(), authed: None });
+        clients.insert(cid, ClientSlot {
+            in_tx, out_tx: out_tx.clone(), authed: None, connection_id, applications: HashMap::new(),
+        });
     }
 
     tokio::spawn(async move {
@@ -870,7 +918,7 @@ async fn run_client_session(
     let hello_bytes = match tokio::time::timeout(HANDSHAKE_TIMEOUT, in_rx.recv()).await {
         Ok(Some(bytes)) => bytes,
         _ => {
-            cleanup_client(&shared, cid, false);
+            cleanup_client(&shared, cid, &out_tx, false);
             let _ = relay_tx.send(encode_relay_frame(cid, RELAY_CLOSE, &1008u16.to_be_bytes()));
             return;
         }
@@ -879,19 +927,20 @@ async fn run_client_session(
     let (ack_bytes, mut cipher) = match server_handshake(&identity.host_id, &identity.host_sk, &identity.host_pk, &hello_bytes) {
         Ok(pair) => pair,
         Err(_) => {
-            cleanup_client(&shared, cid, false);
+            cleanup_client(&shared, cid, &out_tx, false);
             let _ = relay_tx.send(encode_relay_frame(cid, RELAY_CLOSE, &1002u16.to_be_bytes()));
             return;
         }
     };
 
     if relay_tx.send(encode_relay_frame(cid, RELAY_DATA, &ack_bytes)).is_err() {
-        cleanup_client(&shared, cid, false);
+        cleanup_client(&shared, cid, &out_tx, false);
         return;
     }
 
     let mut authed: Option<AuthedSession> = None;
     let mut was_revoked = false;
+    let app_permits = Arc::new(Semaphore::new(8));
 
     loop {
         tokio::select! {
@@ -992,8 +1041,12 @@ async fn run_client_session(
                                 Ok((pair_id, rec, device_token, summary)) => {
                                     let session = AuthedSession { device_id: rec.id.clone(), label: rec.label.clone() };
                                     authed = Some(session.clone());
-                                    if let Some(slot) = shared.clients.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&cid) {
+                                    if let Some(slot) = shared.clients.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&cid)
+                                        && slot.out_tx.same_channel(&out_tx)
+                                    {
                                         slot.authed = Some(session);
+                                    } else {
+                                        break;
                                     }
                                     let (host_name, app_version) = {
                                         let meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -1048,8 +1101,12 @@ async fn run_client_session(
                                 Ok(rec) => {
                                     let session = AuthedSession { device_id: rec.id.clone(), label: rec.label.clone() };
                                     authed = Some(session.clone());
-                                    if let Some(slot) = shared.clients.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&cid) {
+                                    if let Some(slot) = shared.clients.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&cid)
+                                        && slot.out_tx.same_channel(&out_tx)
+                                    {
                                         slot.authed = Some(session);
+                                    } else {
+                                        break;
                                     }
                                     let (host_name, app_version) = {
                                         let meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -1098,6 +1155,34 @@ async fn run_client_session(
                     "api.call" => {
                         let method = req.get("method").and_then(Value::as_str).unwrap_or("").to_owned();
                         let params = req.get("params").cloned().unwrap_or(Value::Null);
+                        if matches!(method.as_str(), "app.access" | "app.request") {
+                            let shared_c = shared.clone();
+                            let out_tx_c = out_tx.clone();
+                            let permits = app_permits.clone();
+                            tokio::spawn(async move {
+                                let _permit = if method == "app.request" {
+                                    let Ok(p) = permits.acquire_owned().await else { return };
+                                    Some(p)
+                                } else {
+                                    None
+                                };
+                                let result = shared_c
+                                    .application_call(cid, &out_tx_c, &session, &method, params)
+                                    .await;
+                                shared_c.requests.fetch_add(1, Ordering::Relaxed);
+                                let _ = shared_c
+                                    .store
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .record_request(&session.device_id);
+                                let response = match result {
+                                    Ok(result) => json!({"id": id, "ok": true, "result": result}),
+                                    Err(err) => json!({"id": id, "ok": false, "error": err.json()}),
+                                };
+                                let _ = out_tx_c.send(ClientOutbound::Json(response));
+                            });
+                            continue;
+                        }
                         let shared_c = shared.clone();
                         let out_tx_c = out_tx.clone();
                         let host_name = shared.meta.lock().unwrap_or_else(|e| e.into_inner()).host_name.clone();
@@ -1221,11 +1306,17 @@ async fn run_client_session(
         }
     }
 
-    cleanup_client(&shared, cid, was_revoked);
+    cleanup_client(&shared, cid, &out_tx, was_revoked);
 }
 
-fn cleanup_client(shared: &Arc<SharedState>, cid: u32, was_revoked: bool) {
-    let removed = shared.clients.lock().unwrap_or_else(|e| e.into_inner()).remove(&cid);
+fn cleanup_client(shared: &Arc<SharedState>, cid: u32, out: &mpsc::UnboundedSender<ClientOutbound>, was_revoked: bool) {
+    let removed = {
+        let mut clients = shared.clients.lock().unwrap_or_else(|e| e.into_inner());
+        if !clients.get(&cid).is_some_and(|slot| slot.out_tx.same_channel(out)) {
+            return;
+        }
+        clients.remove(&cid)
+    };
     if let Some(slot) = removed
         && let Some(authed) = slot.authed
     {

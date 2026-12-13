@@ -1035,6 +1035,7 @@ pub struct PreparedGoodsReceipt {
     pub event: EventEnvelope,
     pub receipt: GoodsReceipt,
     pub journal: JournalEntry,
+    validated_receipt: GoodsReceipt,
     next_lines: Vec<PoLine>,
     new_status: PoStatus,
     fx_rate: Decimal,
@@ -1150,6 +1151,91 @@ impl PurchaseOrder {
                     "goods receipt '{}' line {} qty ({}) exceeds open PO quantity ({})",
                     req.gr_id, inp.po_line_no, accum, open
                 )));
+            }
+        }
+
+        // Cross-check durable store state so a stale handle cannot post duplicate `gr_id`,
+        // over-receive beyond `ordered_qty`, or receive against a Cancelled/Closed PO.
+        let mut store_events = store.query(&EventFilter {
+            company: Some(self.company.clone()),
+            aggregate_type: Some("po".to_string()),
+            aggregate_id: Some(self.id.clone()),
+            ..Default::default()
+        })?;
+        sort_po_events_causal(&mut store_events);
+
+        let mut store_seen_gr_ids: BTreeSet<String> = BTreeSet::new();
+        let mut store_received_by_line: BTreeMap<u32, Decimal> = BTreeMap::new();
+        for ev in store_events {
+            if ev.company != self.company || ev.plant.as_ref() != Some(&self.plant) {
+                continue;
+            }
+            match ev.event_type.as_str() {
+                "po.cancelled" => {
+                    return Err(ErpError::Validation(format!(
+                        "PO '{}' has been cancelled in event store and cannot receive goods",
+                        self.id
+                    )));
+                }
+                "po.closed" => {
+                    return Err(ErpError::Validation(format!(
+                        "PO '{}' has been closed in event store and cannot receive goods",
+                        self.id
+                    )));
+                }
+                "po.received" => {
+                    let p: PoReceivedPayload = serde_json::from_value(ev.payload)?;
+                    if p.receipt.gr_id == req.gr_id {
+                        return Err(ErpError::Validation(format!(
+                            "duplicate goods receipt id '{}' already persisted on PO '{}'",
+                            req.gr_id, self.id
+                        )));
+                    }
+                    if !store_seen_gr_ids.insert(p.receipt.gr_id) {
+                        continue;
+                    }
+                    for rl in &p.receipt.lines {
+                        if rl.quantity_received <= Decimal::ZERO {
+                            continue;
+                        }
+                        let slot = store_received_by_line
+                            .entry(rl.po_line_no)
+                            .or_insert(Decimal::ZERO);
+                        *slot = slot.checked_add(rl.quantity_received).ok_or_else(|| {
+                            ErpError::Validation(format!(
+                                "PO '{}' line {} store cumulative received_qty overflow",
+                                self.id, rl.po_line_no
+                            ))
+                        })?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for po_line in &self.lines {
+            let store_rec = store_received_by_line
+                .get(&po_line.line_no)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            if store_rec != po_line.received_qty {
+                return Err(ErpError::Validation(format!(
+                    "stale PO '{}' handle for line {}: in-memory received_qty ({}) diverges from store ({})",
+                    self.id, po_line.line_no, po_line.received_qty, store_rec
+                )));
+            }
+            if let Some(&add_qty) = pending_by_line.get(&po_line.line_no) {
+                let total_after = store_rec.checked_add(add_qty).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "goods receipt '{}' line {} store cumulative quantity numeric overflow ({} + {})",
+                        req.gr_id, po_line.line_no, store_rec, add_qty
+                    ))
+                })?;
+                if total_after > po_line.ordered_qty {
+                    return Err(ErpError::Validation(format!(
+                        "goods receipt '{}' line {} cumulative qty ({}) exceeds ordered PO quantity ({})",
+                        req.gr_id, po_line.line_no, total_after, po_line.ordered_qty
+                    )));
+                }
             }
         }
 
@@ -1280,7 +1366,10 @@ impl PurchaseOrder {
                 break;
             }
         }
-        let new_status = if all_received {
+        let all_invoiced = next_lines.iter().all(|l| l.invoiced_qty >= l.received_qty);
+        let new_status = if all_received && all_invoiced {
+            PoStatus::Invoiced
+        } else if all_received {
             PoStatus::Received
         } else {
             PoStatus::PartiallyReceived
@@ -1333,11 +1422,13 @@ impl PurchaseOrder {
         let expected_company = self.company.clone();
         let expected_plant = self.plant.clone();
         let expected_gr_id = receipt.gr_id.clone();
+        let validated_receipt = receipt.clone();
 
         Ok(PreparedGoodsReceipt {
             event: env,
             receipt,
             journal,
+            validated_receipt,
             next_lines,
             new_status,
             fx_rate,
@@ -1351,8 +1442,14 @@ impl PurchaseOrder {
     }
 
     /// Applies an already-persisted [`PreparedGoodsReceipt`] to the in-memory `PurchaseOrder`,
-    /// failing closed on PO identity mismatch, duplicate `gr_id`, or stale pre-receipt baseline.
+    /// failing closed on PO identity mismatch, receipt tampering, duplicate `gr_id`, or stale pre-receipt baseline.
     pub fn apply_prepared_receipt(&mut self, prepared: &PreparedGoodsReceipt) -> ErpResult<()> {
+        if prepared.receipt != prepared.validated_receipt {
+            return Err(ErpError::Validation(format!(
+                "prepared goods receipt '{}' was modified after preparation for PO '{}'",
+                prepared.expected_gr_id, prepared.expected_po_id
+            )));
+        }
         if prepared.receipt.po_id != prepared.expected_po_id
             || prepared.receipt.company != prepared.expected_company
             || prepared.receipt.plant != prepared.expected_plant
@@ -1376,6 +1473,18 @@ impl PurchaseOrder {
                 self.id,
                 self.company,
                 self.plant
+            )));
+        }
+        if self.vendor_id != prepared.receipt.vendor_id {
+            return Err(ErpError::Validation(format!(
+                "prepared goods receipt '{}' vendor '{}' does not match PO '{}' vendor '{}'",
+                prepared.receipt.gr_id, prepared.receipt.vendor_id, self.id, self.vendor_id
+            )));
+        }
+        if self.currency != prepared.receipt.currency {
+            return Err(ErpError::Validation(format!(
+                "prepared goods receipt '{}' currency {} does not match PO '{}' currency {}",
+                prepared.receipt.gr_id, prepared.receipt.currency, self.id, self.currency
             )));
         }
         if !matches!(self.status, PoStatus::Approved | PoStatus::PartiallyReceived) {
@@ -1408,6 +1517,10 @@ impl PurchaseOrder {
                 .zip(prepared.next_lines.iter())
                 .all(|(cur, nxt)| {
                     cur.line_no == nxt.line_no
+                        && cur.part_id == nxt.part_id
+                        && cur.unit == nxt.unit
+                        && cur.unit_price == nxt.unit_price
+                        && cur.wbs_id == nxt.wbs_id
                         && cur.ordered_qty == nxt.ordered_qty
                         && cur.invoiced_qty == nxt.invoiced_qty
                 });
@@ -1420,10 +1533,10 @@ impl PurchaseOrder {
 
         self.lines = prepared.next_lines.clone();
         self.status = prepared.new_status;
-        self.receipts.push(prepared.receipt.clone());
+        self.receipts.push(prepared.validated_receipt.clone());
         record_po_gr_meta(
             self,
-            &prepared.receipt.gr_id,
+            &prepared.validated_receipt.gr_id,
             prepared.fx_rate,
             prepared.line_functional_amounts.clone(),
         );
@@ -1510,14 +1623,16 @@ impl PurchaseOrder {
     /// Loads durable GR/IR metadata, cleared GR quantities, and matched invoice IDs for this PO
     /// strictly from `store` (never leaking process-global state across forked stores).
     pub(crate) fn load_gr_ir_meta_from_store(&self, store: &dyn EventStore) -> ErpResult<PoGrIrMetadata> {
-        let events = store.query(&EventFilter {
+        let mut events = store.query(&EventFilter {
             company: Some(self.company.clone()),
             aggregate_type: Some("po".to_string()),
             aggregate_id: Some(self.id.clone()),
             ..Default::default()
         })?;
+        sort_po_events_causal(&mut events);
         let mut meta = PoGrIrMetadata::default();
         let mut cum_received_by_line: BTreeMap<u32, Decimal> = BTreeMap::new();
+        let mut seen_gr_ids: BTreeSet<String> = BTreeSet::new();
         for ev in events {
             if ev.company != self.company || ev.plant.as_ref() != Some(&self.plant) {
                 continue;
@@ -1525,7 +1640,14 @@ impl PurchaseOrder {
             match ev.event_type.as_str() {
                 "po.received" => {
                     let p: PoReceivedPayload = serde_json::from_value(ev.payload)?;
+                    if p.receipt.gr_id.trim().is_empty() || !seen_gr_ids.insert(p.receipt.gr_id.clone())
+                    {
+                        continue;
+                    }
                     for rl in &p.receipt.lines {
+                        if rl.quantity_received <= Decimal::ZERO {
+                            continue;
+                        }
                         let slot = cum_received_by_line
                             .entry(rl.po_line_no)
                             .or_insert(Decimal::ZERO);
@@ -1543,7 +1665,9 @@ impl PurchaseOrder {
                 }
                 "po.invoice_matched" => {
                     let p: PoInvoiceMatchedPayload = serde_json::from_value(ev.payload)?;
-                    meta.matched_invoice_ids.insert(p.invoice_id);
+                    if !meta.matched_invoice_ids.insert(p.invoice_id) {
+                        continue;
+                    }
                     if !p.line_cleared_gr_qtys.is_empty() {
                         for (line_no, cleared_q) in p.line_cleared_gr_qtys {
                             let slot = meta
@@ -1674,122 +1798,223 @@ impl PurchaseOrder {
         Self::replay_events(events, po_id)
     }
 
-    fn replay_events(events: Vec<EventEnvelope>, po_id: &str) -> ErpResult<Self> {
+    fn derive_status(&self, is_closed: bool, is_cancelled: bool) -> PoStatus {
+        if is_cancelled {
+            return PoStatus::Cancelled;
+        }
+        if is_closed {
+            return PoStatus::Closed;
+        }
+        let all_received =
+            !self.lines.is_empty() && self.lines.iter().all(|l| l.open_qty().is_zero());
+        let any_received = !self.receipts.is_empty()
+            || self.lines.iter().any(|l| l.received_qty > Decimal::ZERO);
+        let all_invoiced =
+            !self.lines.is_empty() && self.lines.iter().all(|l| l.invoiced_qty >= l.received_qty);
+        if all_received && all_invoiced {
+            PoStatus::Invoiced
+        } else if all_received {
+            PoStatus::Received
+        } else if any_received {
+            PoStatus::PartiallyReceived
+        } else if self.approved_by.is_some() {
+            PoStatus::Approved
+        } else {
+            PoStatus::Draft
+        }
+    }
+
+    fn replay_events(mut events: Vec<EventEnvelope>, po_id: &str) -> ErpResult<Self> {
+        sort_po_events_causal(&mut events);
+
+        // Initialize from the earliest valid `po.drafted` event first so backdated/same-day
+        // `po.received` events are never dropped when stores return events ordered by `occurred_at`.
         let mut po_opt: Option<Self> = None;
+        for ev in &events {
+            if ev.event_type != "po.drafted" {
+                continue;
+            }
+            let drafted: Self = serde_json::from_value(ev.payload.clone())?;
+            if ev.company != drafted.company || ev.plant.as_ref() != Some(&drafted.plant) {
+                continue;
+            }
+            po_opt = Some(drafted);
+            break;
+        }
+        let mut po = po_opt.ok_or_else(|| {
+            ErpError::NotFound(format!("PO '{po_id}' not found in event store"))
+        })?;
+
+        let mut is_closed = false;
+        let mut is_cancelled = false;
+        let mut seen_gr_ids: BTreeSet<String> = po.receipts.iter().map(|r| r.gr_id.clone()).collect();
         let mut replayed_meta = PoGrIrMetadata::default();
+        po.status = po.derive_status(is_closed, is_cancelled);
+
         for ev in events {
+            if ev.event_type == "po.drafted" {
+                // Never allow a subsequent `po.drafted` event to overwrite an already-drafted
+                // PO or wipe its `invoiced_qty` / `matched_invoice_ids`.
+                continue;
+            }
+            if ev.company != po.company || ev.plant.as_ref() != Some(&po.plant) {
+                continue;
+            }
             match ev.event_type.as_str() {
-                "po.drafted" => {
-                    // Never allow a subsequent `po.drafted` event to overwrite an already-drafted
-                    // PO or wipe its `invoiced_qty` / `matched_invoice_ids`.
-                    if po_opt.is_some() {
-                        continue;
-                    }
-                    let drafted: Self = serde_json::from_value(ev.payload)?;
-                    if ev.company != drafted.company || ev.plant.as_ref() != Some(&drafted.plant) {
-                        continue;
-                    }
-                    po_opt = Some(drafted);
-                    replayed_meta = PoGrIrMetadata::default();
-                }
                 "po.approved" => {
-                    if let Some(po) = po_opt.as_mut()
-                        && ev.company == po.company
-                        && ev.plant.as_ref() == Some(&po.plant)
-                    {
-                        let p: PoApprovedPayload = serde_json::from_value(ev.payload)?;
-                        po.status = PoStatus::Approved;
-                        po.approved_by = Some(p.approved_by);
-                        po.approved_at = Some(p.approved_at);
+                    if po.status != PoStatus::Draft {
+                        continue;
                     }
+                    let p: PoApprovedPayload = serde_json::from_value(ev.payload)?;
+                    po.approved_by = Some(p.approved_by);
+                    po.approved_at = Some(p.approved_at);
+                    po.status = po.derive_status(is_closed, is_cancelled);
                 }
                 "po.received" => {
-                    if let Some(po) = po_opt.as_mut()
-                        && ev.company == po.company
-                        && ev.plant.as_ref() == Some(&po.plant)
-                    {
-                        let p: PoReceivedPayload = serde_json::from_value(ev.payload)?;
-                        for gl in &p.receipt.lines {
-                            if let Some(l) =
-                                po.lines.iter_mut().find(|l| l.line_no == gl.po_line_no)
-                            {
-                                l.received_qty = l
-                                    .received_qty
-                                    .checked_add(gl.quantity_received)
-                                    .ok_or_else(|| {
-                                        ErpError::Validation(format!(
-                                            "PO '{}' line {} received_qty replay overflow",
-                                            po_id, gl.po_line_no
-                                        ))
-                                    })?;
-                            }
-                        }
-                        let gr_id = p.receipt.gr_id.clone();
-                        let fx = p.fx_rate_to_functional.unwrap_or(po.fx_rate_to_functional);
-                        let line_fns = p.line_functional_amounts;
-                        po.status = p.new_status;
-                        po.receipts.push(p.receipt);
-                        replayed_meta.gr_fx_and_fn.insert(gr_id, (fx, line_fns));
+                    if !matches!(po.status, PoStatus::Approved | PoStatus::PartiallyReceived) {
+                        continue;
                     }
-                }
-                "po.invoice_matched" => {
-                    if let Some(po) = po_opt.as_mut()
-                        && ev.company == po.company
-                        && ev.plant.as_ref() == Some(&po.plant)
+                    let p: PoReceivedPayload = serde_json::from_value(ev.payload)?;
+                    if p.receipt.gr_id.trim().is_empty()
+                        || seen_gr_ids.contains(&p.receipt.gr_id)
+                        || p.receipt.po_id != po.id
+                        || p.receipt.company != po.company
+                        || p.receipt.plant != po.plant
+                        || p.receipt.lines.is_empty()
                     {
-                        let p: PoInvoiceMatchedPayload = serde_json::from_value(ev.payload)?;
-                        for (line_no, qty) in p.line_invoiced_qtys {
-                            if let Some(l) = po.lines.iter_mut().find(|l| l.line_no == line_no) {
-                                l.invoiced_qty =
-                                    l.invoiced_qty.checked_add(qty).ok_or_else(|| {
-                                        ErpError::Validation(format!(
-                                            "PO '{}' line {} invoiced_qty replay overflow",
-                                            po_id, line_no
-                                        ))
-                                    })?;
-                            }
+                        continue;
+                    }
+                    let mut pending_by_line: BTreeMap<u32, Decimal> = BTreeMap::new();
+                    let mut valid_receipt = true;
+                    for gl in &p.receipt.lines {
+                        if gl.quantity_received <= Decimal::ZERO {
+                            valid_receipt = false;
+                            break;
                         }
-                        po.status = p.new_status;
-                        if replayed_meta.matched_invoice_ids.insert(p.invoice_id) {
-                            for (line_no, q) in &p.line_cleared_gr_qtys {
-                                let slot = replayed_meta
-                                    .cleared_gr_qty_by_line
-                                    .entry(*line_no)
-                                    .or_insert(Decimal::ZERO);
-                                *slot = slot.checked_add(*q).ok_or_else(|| {
+                        if !po.lines.iter().any(|l| l.line_no == gl.po_line_no) {
+                            valid_receipt = false;
+                            break;
+                        }
+                        let slot = pending_by_line.entry(gl.po_line_no).or_insert(Decimal::ZERO);
+                        *slot = slot.checked_add(gl.quantity_received).ok_or_else(|| {
+                            ErpError::Validation(format!(
+                                "PO '{}' line {} received_qty replay overflow",
+                                po_id, gl.po_line_no
+                            ))
+                        })?;
+                    }
+                    if !valid_receipt {
+                        continue;
+                    }
+                    for (line_no, add_qty) in &pending_by_line {
+                        let po_line = po
+                            .lines
+                            .iter()
+                            .find(|l| l.line_no == *line_no)
+                            .expect("validated above");
+                        let next_qty =
+                            po_line.received_qty.checked_add(*add_qty).ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "PO '{}' line {} received_qty replay overflow",
+                                    po_id, line_no
+                                ))
+                            })?;
+                        if next_qty > po_line.ordered_qty {
+                            valid_receipt = false;
+                            break;
+                        }
+                    }
+                    if !valid_receipt {
+                        continue;
+                    }
+                    for (line_no, add_qty) in pending_by_line {
+                        if let Some(l) = po.lines.iter_mut().find(|l| l.line_no == line_no) {
+                            l.received_qty =
+                                l.received_qty.checked_add(add_qty).ok_or_else(|| {
                                     ErpError::Validation(format!(
-                                        "PO '{}' line {} cleared_gr_qty replay overflow",
+                                        "PO '{}' line {} received_qty replay overflow",
                                         po_id, line_no
                                     ))
                                 })?;
-                            }
                         }
                     }
+                    let gr_id = p.receipt.gr_id.clone();
+                    seen_gr_ids.insert(gr_id.clone());
+                    let fx = p.fx_rate_to_functional.unwrap_or(po.fx_rate_to_functional);
+                    let line_fns = p.line_functional_amounts;
+                    po.receipts.push(p.receipt);
+                    po.status = po.derive_status(is_closed, is_cancelled);
+                    replayed_meta.gr_fx_and_fn.insert(gr_id, (fx, line_fns));
+                }
+                "po.invoice_matched" => {
+                    if !matches!(
+                        po.status,
+                        PoStatus::PartiallyReceived | PoStatus::Received | PoStatus::Invoiced
+                    ) {
+                        continue;
+                    }
+                    let p: PoInvoiceMatchedPayload = serde_json::from_value(ev.payload)?;
+                    if !replayed_meta.matched_invoice_ids.insert(p.invoice_id) {
+                        continue;
+                    }
+                    for (line_no, qty) in p.line_invoiced_qtys {
+                        if let Some(l) = po.lines.iter_mut().find(|l| l.line_no == line_no) {
+                            l.invoiced_qty =
+                                l.invoiced_qty.checked_add(qty).ok_or_else(|| {
+                                    ErpError::Validation(format!(
+                                        "PO '{}' line {} invoiced_qty replay overflow",
+                                        po_id, line_no
+                                    ))
+                                })?;
+                        }
+                    }
+                    for (line_no, q) in &p.line_cleared_gr_qtys {
+                        let slot = replayed_meta
+                            .cleared_gr_qty_by_line
+                            .entry(*line_no)
+                            .or_insert(Decimal::ZERO);
+                        *slot = slot.checked_add(*q).ok_or_else(|| {
+                            ErpError::Validation(format!(
+                                "PO '{}' line {} cleared_gr_qty replay overflow",
+                                po_id, line_no
+                            ))
+                        })?;
+                    }
+                    po.status = po.derive_status(is_closed, is_cancelled);
                 }
                 "po.closed" => {
-                    if let Some(po) = po_opt.as_mut()
-                        && ev.company == po.company
-                        && ev.plant.as_ref() == Some(&po.plant)
-                    {
-                        let _p: PoClosedPayload = serde_json::from_value(ev.payload)?;
-                        po.status = PoStatus::Closed;
+                    if po.status != PoStatus::Invoiced {
+                        continue;
                     }
+                    let _p: PoClosedPayload = serde_json::from_value(ev.payload)?;
+                    is_closed = true;
+                    po.status = po.derive_status(is_closed, is_cancelled);
                 }
                 "po.cancelled" => {
-                    if let Some(po) = po_opt.as_mut()
-                        && ev.company == po.company
-                        && ev.plant.as_ref() == Some(&po.plant)
+                    if !matches!(po.status, PoStatus::Draft | PoStatus::Approved)
+                        || !po.receipts.is_empty()
+                        || po.lines.iter().any(|l| l.received_qty > Decimal::ZERO)
                     {
-                        let p: PoCancelledPayload = serde_json::from_value(ev.payload)?;
-                        po.status = PoStatus::Cancelled;
-                        po.cancel_reason = Some(p.reason);
+                        continue;
                     }
+                    let p: PoCancelledPayload = serde_json::from_value(ev.payload)?;
+                    is_cancelled = true;
+                    po.cancel_reason = Some(p.reason);
+                    po.status = po.derive_status(is_closed, is_cancelled);
                 }
                 _ => {}
             }
         }
-        let po = po_opt.ok_or_else(|| ErpError::NotFound(format!("PO '{po_id}' not found in event store")))?;
         replace_po_gr_ir_meta(&po, replayed_meta);
         Ok(po)
     }
+}
+
+fn sort_po_events_causal(events: &mut [EventEnvelope]) {
+    events.sort_by(|a, b| {
+        a.recorded_at
+            .cmp(&b.recorded_at)
+            .then_with(|| a.seq.unwrap_or(u64::MAX).cmp(&b.seq.unwrap_or(u64::MAX)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }

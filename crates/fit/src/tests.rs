@@ -266,7 +266,27 @@ fn a_stated_pull_is_followed_into_the_surroundings() {
     let travel = r.travel.as_ref().unwrap();
     near(travel.free_mm, 4.0, 1e-6);
     assert_eq!(travel.blocked_by, Some(2));
+    assert_eq!(travel.meets.as_deref(), Some("shelf"));
     assert_eq!(r.state, State::Cuts, "{}", r.summary());
+    let said = r.summary_of("pin", "block");
+    assert!(said.contains("Pulled up (+Z), pin moves 4.00 mm, then meets shelf."), "{said}");
+    assert!(!said.contains("-0.0") && !said.contains('['), "{said}");
+}
+
+#[test]
+fn a_free_pull_says_nothing_is_in_the_way_and_never_minus_zero() {
+    let p = scene(vec![solid_of("pin", prism(5.0, N, 0.0, 0.0, 30.0, true)), solid("block", &bored_block(5.2))]);
+    let mut r = measure_ab(&p, &sliding());
+    let said = r.summary_of("pin", "block");
+    assert!(said.contains("Pulled up (+Z), pin moves at least 100.00 mm with nothing in the way, as far as it was tested."), "{said}");
+    // A direction a hair off an axis, as measured meshes give, reads as the axis, never as -0.000.
+    r.pull.direction = Some([0.0, -0.0, -1.0]);
+    let travel = r.travel.as_mut().unwrap();
+    (travel.free_mm, travel.blocked_by, travel.meets) = (1.5, Some(1), Some("block".into()));
+    r.least.as_mut().unwrap().mm = -0.0;
+    let said = r.summary_of("pin", "block");
+    assert!(said.contains("Pulled down (-Z), pin moves 1.50 mm, then meets block."), "{said}");
+    assert!(said.contains("Least clearance 0.000 mm") && !said.contains("-0.0"), "{said}");
 }
 
 #[test]

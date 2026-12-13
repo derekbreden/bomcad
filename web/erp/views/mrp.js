@@ -271,10 +271,8 @@ export async function renderMrp(stage, ctx, isStale) {
     stage.innerHTML = `
       <div class="view-header">
         <div>
-          <h1 class="view-title">Time-Phased MRP (<code>MD04</code>) &amp; What-If Simulator</h1>
-          <p class="view-subtitle">
-            Low-level code net requirements explosion, multi-level demand pegging, finite-capacity APS scheduling, and branchable what-if diffs
-          </p>
+          <h1 class="view-title">Planning</h1>
+          <p class="view-subtitle">Compare demand with stock and capacity before changing the production plan.</p>
         </div>
         <div class="view-actions">
           <label class="control-group">

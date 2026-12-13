@@ -9,6 +9,7 @@
       "kind": "assembly",
       "models": [{ "file": "cad/pump-mount.mesh", "groups": [{ "name": "Fasteners", "solids": ["screw-*"] }] }],
       "documents": [{ "title": "Assembly guide", "file": "docs/assembly.pdf" }],
+      "labor_minutes": 12,
       "bom": [
         { "part": "PM-0002", "quantity": 1, "solids": ["base"] },
         { "part": "PM-0003", "quantity": 1, "solids": ["bracket"] },
@@ -24,7 +25,12 @@
       "kind": "made",
       "aliases": ["base"],
       "models": [{ "file": "cad/pump-mount.mesh", "solids": ["base"] }],
-      "finish": "clear anodized"
+      "finish": "clear anodized",
+      "labor_minutes": 3,
+      "buy": [
+        { "from": "Northside Machining", "number": "Q-1182 base plate", "url": "https://example.com/northside/quotes/1182",
+          "price": 18.5, "lead_days": 10, "checked": "2026-12-01", "note": "Machined and anodized to the drawing" }
+      ]
     },
     {
       "id": "PM-0003",
@@ -34,7 +40,9 @@
       "aliases": ["bracket"],
       "models": [{ "file": "cad/bracket.stl" }],
       "prints": [{ "file": "prints/bracket.gcode.3mf" }],
-      "documents": [{ "title": "Assembly guide", "file": "docs/assembly.pdf" }]
+      "documents": [{ "title": "Assembly guide", "file": "docs/assembly.pdf" }],
+      "labor_minutes": 5,
+      "bom": [{ "part": "PM-0008", "quantity": 9, "note": "8.81 g in the slice, and a little for the purge" }]
     },
     {
       "id": "PM-0004",
@@ -43,27 +51,52 @@
       "kind": "bought",
       "aliases": ["pump"],
       "models": [{ "file": "cad/pump-mount.mesh", "solids": ["pump"] }],
-      "maker_number": "DP-12-30"
+      "maker_number": "DP-12-30",
+      "buy": [
+        { "from": "Pumpworks Supply", "number": "DP-12-30", "url": "https://example.com/pumpworks/dp-12-30",
+          "price": 24.0, "lead_days": 7, "checked": "2026-12-05" }
+      ]
     },
     {
       "id": "PM-0005",
       "name": "Screw, M4 × 10, socket head",
       "kind": "bought",
       "aliases": ["screw"],
-      "maker_number": "ISO 4762 M4x10"
+      "maker_number": "ISO 4762 M4x10",
+      "buy": [
+        { "from": "Fastener Depot", "number": "SHCS-M4-10-50", "url": "https://example.com/fastener-depot/shcs-m4-10",
+          "price": 4.2, "pack": 50, "lead_days": 3, "checked": "2026-12-05", "note": "Box of 50" },
+        { "from": "Corner Hardware", "price": 0.35, "note": "Sold singly, in store" }
+      ]
     },
     {
       "id": "PM-0006",
       "name": "Cover",
       "description": "Seven ventilation slots in 2 mm aluminium sheet.",
       "kind": "made",
-      "models": [{ "file": "cad/pump-mount.mesh", "solids": ["cover"] }]
+      "models": [{ "file": "cad/pump-mount.mesh", "solids": ["cover"] }],
+      "labor_minutes": 2,
+      "buy": [
+        { "from": "Bendline Sheet Metal", "number": "Q-77 vented cover", "url": "https://example.com/bendline/quotes/77",
+          "price": 9.75, "lead_days": 12, "checked": "2026-12-01", "note": "Laser cut and bent to the drawing" }
+      ]
     },
     {
       "id": "PM-0007",
       "name": "Drill jig",
       "description": "Drill jig for the base plate's screw holes",
       "kind": "tool"
+    },
+    {
+      "id": "PM-0008",
+      "name": "PETG filament",
+      "description": "PETG filament, 1.75 mm, black, on 1 kg spools.",
+      "kind": "bought",
+      "unit": "g",
+      "buy": [
+        { "from": "Filament Shop", "number": "PETG-175-BLK-1KG", "url": "https://example.com/filament-shop/petg-black",
+          "price": 22.0, "pack": 1000, "lead_days": 4, "checked": "2026-12-05" }
+      ]
     }
   ]
 }

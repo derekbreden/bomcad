@@ -75,7 +75,7 @@ use crate::phase2_state::{
     GeneratedPdfDoc, GeneratedWireFile, default_odata_endpoints, load_sap_landscape_from_workspace,
     normalize_rel_prefix,
 };
-use crate::state::AppState;
+use crate::state::{AppState, verify_confined_real_dir};
 use crate::workspace::normalize_compliance_rel;
 
 pub const CANONICAL_PDF_KINDS: [&str; 6] = [
@@ -379,13 +379,19 @@ pub fn build_docs_catalog_for_actor(state: &AppState, actor: &Actor) -> Vec<PdfC
     let mut seen_kinds = BTreeSet::new();
     let snap = &state.inner.snapshot;
 
+    let canon_ws = fs::canonicalize(&state.inner.workspace)
+        .unwrap_or_else(|_| state.inner.workspace.clone());
+    let real_docs_dir = verify_confined_real_dir(&canon_ws.join("docs"), &canon_ws);
+
     for doc in &state.inner.phase2_snapshot.docs {
         if !doc_authorized_for_actor(state, actor, doc) {
             continue;
         }
         let (co_opt, pl_opt) = infer_doc_scope(state, doc);
         let rel = normalize_rel_prefix(&doc.filename, "docs/");
-        let on_disk = safe_join_under(&state.inner.workspace.join("docs"), rel)
+        let on_disk = real_docs_dir
+            .as_deref()
+            .and_then(|d| safe_join_under(d, rel))
             .is_some_and(|p| p.is_file());
         seen_kinds.insert(doc.kind.clone());
         entries.push(PdfCatalogEntry {
@@ -569,7 +575,12 @@ pub fn load_or_generate_pdf_for_actor(
     actor: &Actor,
     kind: &str,
 ) -> ErpResult<(String, Vec<u8>)> {
-    let docs_dir = state.inner.workspace.join("docs");
+    let canon_ws = fs::canonicalize(&state.inner.workspace)
+        .unwrap_or_else(|_| state.inner.workspace.clone());
+    let raw_docs_dir = canon_ws.join("docs");
+    let real_docs_dir = verify_confined_real_dir(&raw_docs_dir, &canon_ws);
+    let docs_dir_symlink_rejected =
+        real_docs_dir.is_none() && fs::symlink_metadata(&raw_docs_dir).is_ok();
     let raw_key = kind.trim();
     let is_direct_pdf = raw_key.to_ascii_lowercase().ends_with(".pdf");
 
@@ -582,7 +593,13 @@ pub fn load_or_generate_pdf_for_actor(
             continue;
         }
         if doc_authorized_for_actor(state, actor, doc) {
-            if let Some(path) = safe_join_under(&docs_dir, rel)
+            if docs_dir_symlink_rejected {
+                return Err(ErpError::Validation(
+                    "docs directory is symlinked or escapes workspace boundary".into(),
+                ));
+            }
+            if let Some(ref docs_dir) = real_docs_dir
+                && let Some(path) = safe_join_under(docs_dir, rel)
                 && path.is_file()
             {
                 let bytes = fs::read(&path)?;
@@ -606,42 +623,68 @@ pub fn load_or_generate_pdf_for_actor(
 
     // 2. Direct `.pdf` disk lookup: restrict strictly to docs tagged with an authorized company!
     if is_direct_pdf {
-        if let Some(path) = safe_join_under(&docs_dir, raw_key)
-            && path.is_file()
-        {
-            if is_actor_scoped(actor) {
-                let synth_doc = GeneratedPdfDoc {
-                    kind: "pdf".into(),
-                    filename: format!("docs/{raw_key}"),
-                    title: raw_key.to_string(),
-                    bytes: 0,
-                    reference_id: Path::new(raw_key)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(raw_key)
-                        .to_string(),
-                    company: None,
-                    plant: None,
-                    embedded_xml_name: None,
-                    verified: false,
-                };
-                if !doc_authorized_for_actor(state, actor, &synth_doc) {
-                    let (co_opt, _) = infer_doc_scope(state, &synth_doc);
-                    return Err(ErpError::Unauthorized {
-                        actor: actor.id.clone(),
-                        permission: "read_all".into(),
-                        company: co_opt
-                            .unwrap_or_else(|| state.inner.snapshot.default_company(&*state.store()))
+        if docs_dir_symlink_rejected {
+            return Err(ErpError::Validation(
+                "docs directory is symlinked or escapes workspace boundary".into(),
+            ));
+        }
+        if let Some(ref docs_dir) = real_docs_dir {
+            if let Some(path) = safe_join_under(docs_dir, raw_key)
+                && path.is_file()
+            {
+                if is_actor_scoped(actor) {
+                    let synth_doc = GeneratedPdfDoc {
+                        kind: "pdf".into(),
+                        filename: format!("docs/{raw_key}"),
+                        title: raw_key.to_string(),
+                        bytes: 0,
+                        reference_id: Path::new(raw_key)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(raw_key)
                             .to_string(),
-                    });
+                        company: None,
+                        plant: None,
+                        embedded_xml_name: None,
+                        verified: false,
+                    };
+                    if !doc_authorized_for_actor(state, actor, &synth_doc) {
+                        let (co_opt, _) = infer_doc_scope(state, &synth_doc);
+                        return Err(ErpError::Unauthorized {
+                            actor: actor.id.clone(),
+                            permission: "read_all".into(),
+                            company: co_opt
+                                .unwrap_or_else(|| {
+                                    state.inner.snapshot.default_company(&*state.store())
+                                })
+                                .to_string(),
+                        });
+                    }
                 }
+                let bytes = fs::read(&path)?;
+                return Ok((raw_key.to_string(), bytes));
             }
-            let bytes = fs::read(&path)?;
-            return Ok((raw_key.to_string(), bytes));
+            if !raw_key.contains('/')
+                && !raw_key.contains('\\')
+                && !raw_key.contains("..")
+                && fs::symlink_metadata(docs_dir.join(raw_key))
+                    .ok()
+                    .is_some_and(|m| m.file_type().is_symlink())
+            {
+                return Err(ErpError::Validation(
+                    "PDF file symlink escapes allowed docs directory".into(),
+                ));
+            }
         }
         return Err(ErpError::NotFound(format!(
             "PDF document '{kind}' not found"
         )));
+    }
+
+    if docs_dir_symlink_rejected {
+        return Err(ErpError::Validation(
+            "docs directory is symlinked or escapes workspace boundary".into(),
+        ));
     }
 
     // 3. On-the-fly pure-Rust PDF 1.7 / PDF/A-3b generation via `bomcad-docs-pdf` (actor-scoped).
@@ -2095,16 +2138,20 @@ fn generate_traveler_pdf_live_for_actor(
 }
 
 fn load_first_workspace_cad_mesh(workspace: &Path) -> Option<(String, Scene)> {
-    let cad_dir = workspace.join("cad");
+    let canon_ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let cad_dir = verify_confined_real_dir(&canon_ws.join("cad"), &canon_ws)?;
     let entries = fs::read_dir(&cad_dir).ok()?;
     let mut mesh_files: Vec<String> = entries
         .flatten()
         .filter_map(|e| {
             let p = e.path();
-            if p.is_file()
-                && p.extension()
-                    .and_then(|x| x.to_str())
-                    .is_some_and(|x| x.eq_ignore_ascii_case("mesh"))
+            let meta = fs::symlink_metadata(&p).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            if p.extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("mesh"))
             {
                 p.file_name().and_then(|n| n.to_str()).map(ToOwned::to_owned)
             } else {
@@ -2252,34 +2299,41 @@ pub fn collect_wire_samples(state: &AppState) -> WireSamplesResponse {
 /// Collects ONLY EDI X12 and SAP IDoc samples authorized for `actor` (failing closed on untagged
 /// or cross-tenant wire payloads).
 pub fn collect_wire_samples_for_actor(state: &AppState, actor: &Actor) -> WireSamplesResponse {
-    let wire_dir = state.inner.workspace.join("wire");
+    let canon_ws = fs::canonicalize(&state.inner.workspace)
+        .unwrap_or_else(|_| state.inner.workspace.clone());
+    let raw_wire_dir = canon_ws.join("wire");
+    let real_wire_dir = verify_confined_real_dir(&raw_wire_dir, &canon_ws);
+    let wire_dir_symlink_rejected =
+        real_wire_dir.is_none() && fs::symlink_metadata(&raw_wire_dir).is_ok();
     let mut samples = Vec::new();
     let had_workspace_files = !state.inner.phase2_snapshot.wire.files.is_empty();
 
-    for f in &state.inner.phase2_snapshot.wire.files {
-        let rel = normalize_rel_prefix(&f.filename, "wire/");
-        if let Some(p) = safe_join_under(&wire_dir, rel)
-            && let Ok(payload) = fs::read_to_string(&p)
-        {
-            if !wire_file_authorized_for_actor(state, actor, f, Some(&payload)) {
-                continue;
+    if let Some(ref wire_dir) = real_wire_dir {
+        for f in &state.inner.phase2_snapshot.wire.files {
+            let rel = normalize_rel_prefix(&f.filename, "wire/");
+            if let Some(p) = safe_join_under(wire_dir, rel)
+                && let Ok(payload) = fs::read_to_string(&p)
+            {
+                if !wire_file_authorized_for_actor(state, actor, f, Some(&payload)) {
+                    continue;
+                }
+                let (co_opt, pl_opt) = infer_wire_file_scope(state, f, Some(&payload));
+                samples.push(WireSampleView {
+                    protocol: f.protocol.clone(),
+                    message_type: f.message_type.clone(),
+                    filename: f.filename.clone(),
+                    bytes: payload.len(),
+                    company: co_opt,
+                    plant: pl_opt,
+                    roundtrip_verified: f.roundtrip_verified,
+                    summary: f.summary.clone(),
+                    payload,
+                });
             }
-            let (co_opt, pl_opt) = infer_wire_file_scope(state, f, Some(&payload));
-            samples.push(WireSampleView {
-                protocol: f.protocol.clone(),
-                message_type: f.message_type.clone(),
-                filename: f.filename.clone(),
-                bytes: payload.len(),
-                company: co_opt,
-                plant: pl_opt,
-                roundtrip_verified: f.roundtrip_verified,
-                summary: f.summary.clone(),
-                payload,
-            });
         }
     }
 
-    if !had_workspace_files && samples.is_empty() {
+    if !had_workspace_files && !wire_dir_symlink_rejected && samples.is_empty() {
         // Synthesize live roundtrip-verified X12 850/810 & IDoc ORDERS05/INVOIC02 samples
         // strictly from entities within `actor`'s company/plant scope.
         samples = synthesize_live_wire_samples_for_actor(state, actor);
@@ -2755,8 +2809,9 @@ fn resolve_real_3d_substitute_scenes(
     target_part_id: &PartId,
 ) -> Option<ResolvedSubstituteScenes> {
     // 1. Prefer real `.mesh` files from `<workspace>/cad/` (checking MES overlays, ECO meshes, and cad/*.mesh).
-    let cad_dir = state.inner.workspace.join("cad");
-    if cad_dir.is_dir() {
+    let canon_ws = fs::canonicalize(&state.inner.workspace)
+        .unwrap_or_else(|_| state.inner.workspace.clone());
+    if let Some(cad_dir) = verify_confined_real_dir(&canon_ws.join("cad"), &canon_ws) {
         let mut valid_mesh: Option<(Scene, Vec<SubstituteFitSpec>)> = None;
         let mut clash_mesh: Option<(Scene, Vec<SubstituteFitSpec>)> = None;
 
@@ -2812,10 +2867,13 @@ fn resolve_real_3d_substitute_scenes(
                 .flatten()
                 .filter_map(|e| {
                     let p = e.path();
-                    if p.is_file()
-                        && p.extension()
-                            .and_then(|x| x.to_str())
-                            .is_some_and(|x| x.eq_ignore_ascii_case("mesh"))
+                    let meta = fs::symlink_metadata(&p).ok()?;
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return None;
+                    }
+                    if p.extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| x.eq_ignore_ascii_case("mesh"))
                     {
                         p.file_name().and_then(|n| n.to_str()).map(ToOwned::to_owned)
                     } else {
@@ -3511,16 +3569,25 @@ pub fn run_invoice_match_copilot_live(
             )));
         }
 
+        let canon_ws = fs::canonicalize(&state.inner.workspace)
+            .unwrap_or_else(|_| state.inner.workspace.clone());
         let (path, from_compliance, sub_rel) = if let Some(sub) = norm_rel.strip_prefix("wire/") {
-            let p = safe_join_under(&state.inner.workspace.join("wire"), sub).ok_or_else(|| {
+            let real_wire = verify_confined_real_dir(&canon_ws.join("wire"), &canon_ws)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!("invalid wire sample_filename '{rel}'"))
+                })?;
+            let p = safe_join_under(&real_wire, sub).ok_or_else(|| {
                 ErpError::Validation(format!("invalid wire sample_filename '{rel}'"))
             })?;
             (p, false, sub.to_string())
         } else if let Some(sub) = norm_rel.strip_prefix("compliance/") {
-            let p =
-                safe_join_under(&state.inner.workspace.join("compliance"), sub).ok_or_else(|| {
+            let real_comp = verify_confined_real_dir(&canon_ws.join("compliance"), &canon_ws)
+                .ok_or_else(|| {
                     ErpError::Validation(format!("invalid compliance sample_filename '{rel}'"))
                 })?;
+            let p = safe_join_under(&real_comp, sub).ok_or_else(|| {
+                ErpError::Validation(format!("invalid compliance sample_filename '{rel}'"))
+            })?;
             (p, true, sub.to_string())
         } else {
             return Err(ErpError::Validation(format!(
@@ -3538,8 +3605,9 @@ pub fn run_invoice_match_copilot_live(
                 .and_then(|recs| {
                     recs.iter()
                         .find(|r| {
-                            normalize_compliance_rel(&r.filename) == sub_rel
-                                || r.filename == norm_rel
+                            r.filename == norm_rel
+                                || normalize_compliance_rel(&r.filename) == sub_rel
+                                || r.filename.strip_prefix("compliance/") == Some(sub_rel.as_str())
                         })
                         .cloned()
                 });

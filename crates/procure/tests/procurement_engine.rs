@@ -3967,3 +3967,802 @@ fn rt5_p2_p1_01_apply_prepared_receipt_rejects_duplicate_wrong_po_and_stale_base
     assert_eq!(po_stale.receipts.len(), 1);
     assert_eq!(po_stale.receipts[0].gr_id, "GR-STALE-A");
 }
+
+#[test]
+fn rt1_p0_01_and_rt5_p0_03_same_day_and_backdated_po_received_replay_and_monotonic_status() {
+    use bomcad_erp_core::{EventEnvelope, JsonlSqliteStore};
+    use chrono::TimeZone;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = JsonlSqliteStore::open(dir.path()).unwrap();
+    let admin = Actor::system_admin("proc-rt1-p0-01");
+    let us01 = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let today = Utc::now().date_naive();
+    let yesterday = today - chrono::Duration::days(1);
+
+    let mk_line = |qty: &str| PoLine {
+        line_no: 1,
+        part_id: PartId::new("PART-REPLAY-01"),
+        description: "Servo Actuator".into(),
+        ordered_qty: d(qty),
+        received_qty: Decimal::ZERO,
+        invoiced_qty: Decimal::ZERO,
+        unit: Unit::Ea,
+        unit_price: d("125.00"),
+        weight_kg_per_unit: None,
+        wbs_id: None,
+        expected_delivery: None,
+    };
+
+    // 1. Draft + approve PO at current wall-clock UTC time (e.g. today 21:30Z).
+    let mut po = PurchaseOrder::draft(
+        "PO-SQLITE-REPLAY",
+        us01.clone(),
+        plant.clone(),
+        VendorId::new("V-NORDKAPP"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![mk_line("10")],
+        &admin,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po.approve(&admin, &store, "w1").unwrap();
+
+    // 2. Receive GR-1 (4 of 10) with `occurred_at` set to today 00:00:00.000002Z (strictly BEFORE
+    //    `po.drafted.occurred_at` — reproducing MIGO same-day posting_date ordering in query_sqlite).
+    let prep_gr1 = po
+        .prepare_receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-SAMEDAY-1".into(),
+                receipt_date: today,
+                delivery_note: Some("DN-1".into()),
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("4"),
+                    lot_id: None,
+                    storage_location: Some("MAIN".into()),
+                }],
+            },
+            &admin,
+            &store,
+            "w1",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let mut ev_gr1 = prep_gr1.event.clone();
+    ev_gr1.occurred_at = today
+        .and_hms_micro_opt(0, 0, 0, 2)
+        .unwrap()
+        .and_utc();
+    store.append(&[ev_gr1]).unwrap();
+    po.apply_prepared_receipt(&prep_gr1).unwrap();
+
+    // Replay from SQLite MUST NOT drop `po.received` even though `occurred_at < po.drafted.occurred_at`!
+    let replayed_1 =
+        PurchaseOrder::replay_from_store_for_company(&store, &us01, "PO-SQLITE-REPLAY").unwrap();
+    assert_eq!(replayed_1.status, PoStatus::PartiallyReceived);
+    assert_eq!(replayed_1.receipts.len(), 1);
+    assert_eq!(replayed_1.receipts[0].gr_id, "GR-SAMEDAY-1");
+    assert_eq!(replayed_1.lines[0].received_qty, d("4"));
+
+    // 3. Receive GR-2 (6 of 10) with an even EARLIER backdated `occurred_at` (yesterday 00:00:00.000002Z).
+    //    SQLite returns [GR-2 (Received), GR-1 (PartiallyReceived), Draft, Approved] by occurred_at ASC!
+    let prep_gr2 = po
+        .prepare_receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-BACKDATED-2".into(),
+                receipt_date: yesterday,
+                delivery_note: Some("DN-2".into()),
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("6"),
+                    lot_id: None,
+                    storage_location: Some("MAIN".into()),
+                }],
+            },
+            &admin,
+            &store,
+            "w1",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let mut ev_gr2 = prep_gr2.event.clone();
+    ev_gr2.occurred_at = yesterday
+        .and_hms_micro_opt(0, 0, 0, 2)
+        .unwrap()
+        .and_utc();
+    store.append(&[ev_gr2]).unwrap();
+    po.apply_prepared_receipt(&prep_gr2).unwrap();
+
+    // Replay MUST derive Received monotonically (never reverting Received -> PartiallyReceived!).
+    let mut replayed_2 =
+        PurchaseOrder::replay_from_store_for_company(&store, &us01, "PO-SQLITE-REPLAY").unwrap();
+    assert_eq!(replayed_2.status, PoStatus::Received);
+    assert_eq!(replayed_2.receipts.len(), 2);
+    assert_eq!(replayed_2.lines[0].received_qty, d("10"));
+
+    // 4. 3-Way match & close PO (also exercising `load_gr_ir_meta_from_store` causal sort on SQLite).
+    let inv = VendorInvoice {
+        invoice_id: "INV-SQLITE-1".into(),
+        company: us01.clone(),
+        vendor_id: VendorId::new("V-NORDKAPP"),
+        po_id: "PO-SQLITE-REPLAY".into(),
+        invoice_date: today,
+        posting_date: today,
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("PART-REPLAY-01"),
+            invoiced_qty: d("10"),
+            invoiced_unit_price: d("125.00"),
+            invoiced_amount: None,
+        }],
+    };
+    let match_res = match_and_post_vendor_invoice(
+        &mut replayed_2,
+        &inv,
+        &MatchTolerance::strict(),
+        &admin,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    assert!(matches!(match_res, ThreeWayMatchResult::Matched { .. }));
+    assert_eq!(replayed_2.status, PoStatus::Invoiced);
+
+    replayed_2.close(&admin, &store, "w1").unwrap();
+    assert_eq!(replayed_2.status, PoStatus::Closed);
+
+    // 5. Inject rogue raw events after Close (late `po.approved` + duplicate `po.received` with
+    //    `GR-SAMEDAY-1`): replay MUST keep status `Closed`, receipts len 2, received_qty 10!
+    let rogue_approved = EventEnvelope::new(
+        us01.clone(),
+        Some(plant.clone()),
+        &admin.id,
+        "w-rogue",
+        "po",
+        "PO-SQLITE-REPLAY",
+        "po.approved",
+        serde_json::json!({
+            "approved_by": "rogue",
+            "approved_at": Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+        }),
+    );
+    let mut rogue_dup_gr = prep_gr1.event.clone();
+    rogue_dup_gr.id = bomcad_erp_core::EventId::now();
+    rogue_dup_gr.seq = None;
+    rogue_dup_gr.recorded_at = Utc::now();
+    store.append(&[rogue_approved, rogue_dup_gr]).unwrap();
+
+    let replayed_closed =
+        PurchaseOrder::replay_from_store_for_company(&store, &us01, "PO-SQLITE-REPLAY").unwrap();
+    assert_eq!(replayed_closed.status, PoStatus::Closed);
+    assert_eq!(replayed_closed.receipts.len(), 2);
+    assert_eq!(replayed_closed.lines[0].received_qty, d("10"));
+    assert_eq!(replayed_closed.lines[0].invoiced_qty, d("10"));
+
+    // 6. Verify replay transition guards for raw invalid events across Draft / Cancelled / PartiallyReceived:
+    let mem = InMemoryEventStore::new();
+    let po_draft = PurchaseOrder::draft(
+        "PO-GUARD-DRAFT",
+        us01.clone(),
+        plant.clone(),
+        VendorId::new("V-NORDKAPP"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![mk_line("10")],
+        &admin,
+        &mem,
+        "w1",
+    )
+    .unwrap();
+    // Rogue `po.closed` on Draft + rogue `po.received` on Draft must be ignored.
+    let rogue_close_draft = EventEnvelope::new(
+        us01.clone(),
+        Some(plant.clone()),
+        &admin.id,
+        "w-rogue",
+        "po",
+        &po_draft.id,
+        "po.closed",
+        serde_json::json!({ "closed_by": "rogue", "closed_at": Utc::now() }),
+    );
+    let mut rogue_gr_draft = prep_gr1.event.clone();
+    rogue_gr_draft.id = bomcad_erp_core::EventId::now();
+    rogue_gr_draft.seq = None;
+    rogue_gr_draft.aggregate_id = po_draft.id.clone();
+    rogue_gr_draft.payload["receipt"]["po_id"] = serde_json::json!(po_draft.id);
+    rogue_gr_draft.payload["receipt"]["gr_id"] = serde_json::json!("GR-UNAPPROVED");
+    mem.append(&[rogue_close_draft, rogue_gr_draft]).unwrap();
+    let replayed_draft =
+        PurchaseOrder::replay_from_store_for_company(&mem, &us01, "PO-GUARD-DRAFT").unwrap();
+    assert_eq!(replayed_draft.status, PoStatus::Draft);
+    assert!(replayed_draft.receipts.is_empty());
+
+    // Cancelled PO ignores subsequent raw `po.received`.
+    let mut po_cancel = PurchaseOrder::draft(
+        "PO-GUARD-CANCEL",
+        us01.clone(),
+        plant.clone(),
+        VendorId::new("V-NORDKAPP"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![mk_line("10")],
+        &admin,
+        &mem,
+        "w1",
+    )
+    .unwrap();
+    po_cancel.approve(&admin, &mem, "w1").unwrap();
+    let prep_before_cancel = po_cancel
+        .prepare_receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-AFTER-CANCEL-RAW".into(),
+                receipt_date: today,
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("3"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &admin,
+            &mem,
+            "w1",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    po_cancel.cancel("cancelled", &admin, &mem, "w1").unwrap();
+    let mut post_cancel_gr = prep_before_cancel.event.clone();
+    post_cancel_gr.id = bomcad_erp_core::EventId::now();
+    post_cancel_gr.seq = None;
+    post_cancel_gr.recorded_at = Utc::now() + chrono::Duration::seconds(1);
+    mem.append(&[post_cancel_gr]).unwrap();
+    let replayed_cancel =
+        PurchaseOrder::replay_from_store_for_company(&mem, &us01, "PO-GUARD-CANCEL").unwrap();
+    assert_eq!(replayed_cancel.status, PoStatus::Cancelled);
+    assert!(replayed_cancel.receipts.is_empty());
+    assert_eq!(replayed_cancel.lines[0].received_qty, Decimal::ZERO);
+
+    // PartiallyReceived PO ignores rogue `po.cancelled`, duplicate `gr_id`, non-positive qty,
+    // unknown `po_line_no`, and over-receipt (`received_qty > ordered_qty`).
+    let mut po_part = PurchaseOrder::draft(
+        "PO-GUARD-PARTIAL",
+        us01.clone(),
+        plant.clone(),
+        VendorId::new("V-NORDKAPP"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![mk_line("10")],
+        &admin,
+        &mem,
+        "w1",
+    )
+    .unwrap();
+    po_part.approve(&admin, &mem, "w1").unwrap();
+    let valid_gr = po_part
+        .prepare_receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-VALID-6".into(),
+                receipt_date: today,
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("6"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &admin,
+            &mem,
+            "w1",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    mem.append(std::slice::from_ref(&valid_gr.event)).unwrap();
+    po_part.apply_prepared_receipt(&valid_gr).unwrap();
+
+    let rogue_cancel_after_gr = EventEnvelope::new(
+        us01.clone(),
+        Some(plant.clone()),
+        &admin.id,
+        "w-rogue",
+        "po",
+        &po_part.id,
+        "po.cancelled",
+        serde_json::json!({ "cancelled_by": "rogue", "reason": "late cancel" }),
+    );
+    let mut rogue_dup = valid_gr.event.clone();
+    rogue_dup.id = bomcad_erp_core::EventId::now();
+    rogue_dup.seq = None;
+    rogue_dup.recorded_at = Utc::now() + chrono::Duration::seconds(1);
+
+    let mut rogue_zero_qty = valid_gr.event.clone();
+    rogue_zero_qty.id = bomcad_erp_core::EventId::now();
+    rogue_zero_qty.seq = None;
+    rogue_zero_qty.recorded_at = Utc::now() + chrono::Duration::seconds(2);
+    rogue_zero_qty.payload["receipt"]["gr_id"] = serde_json::json!("GR-ZERO-QTY");
+    rogue_zero_qty.payload["receipt"]["lines"][0]["quantity_received"] = serde_json::json!("0");
+
+    let mut rogue_bad_line = valid_gr.event.clone();
+    rogue_bad_line.id = bomcad_erp_core::EventId::now();
+    rogue_bad_line.seq = None;
+    rogue_bad_line.recorded_at = Utc::now() + chrono::Duration::seconds(3);
+    rogue_bad_line.payload["receipt"]["gr_id"] = serde_json::json!("GR-BAD-LINE");
+    rogue_bad_line.payload["receipt"]["lines"][0]["po_line_no"] = serde_json::json!(99);
+
+    let mut rogue_over = valid_gr.event.clone();
+    rogue_over.id = bomcad_erp_core::EventId::now();
+    rogue_over.seq = None;
+    rogue_over.recorded_at = Utc::now() + chrono::Duration::seconds(4);
+    rogue_over.payload["receipt"]["gr_id"] = serde_json::json!("GR-OVER-5");
+    rogue_over.payload["receipt"]["lines"][0]["quantity_received"] = serde_json::json!("5");
+
+    mem.append(&[
+        rogue_cancel_after_gr,
+        rogue_dup,
+        rogue_zero_qty,
+        rogue_bad_line,
+        rogue_over,
+    ])
+    .unwrap();
+
+    let replayed_part =
+        PurchaseOrder::replay_from_store_for_company(&mem, &us01, "PO-GUARD-PARTIAL").unwrap();
+    assert_eq!(replayed_part.status, PoStatus::PartiallyReceived);
+    assert_eq!(replayed_part.receipts.len(), 1);
+    assert_eq!(replayed_part.receipts[0].gr_id, "GR-VALID-6");
+    assert_eq!(replayed_part.lines[0].received_qty, d("6"));
+}
+
+#[test]
+fn rt5_p0_03_stale_handle_prepare_and_receive_goods_fail_closed_against_store() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("proc-rt5-p0-03");
+    let us01 = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let today = sample_date();
+
+    let mk_line = |qty: &str| PoLine {
+        line_no: 1,
+        part_id: PartId::new("PART-STALE-STORE"),
+        description: "Hydraulic Valve".into(),
+        ordered_qty: d(qty),
+        received_qty: Decimal::ZERO,
+        invoiced_qty: Decimal::ZERO,
+        unit: Unit::Ea,
+        unit_price: d("80.00"),
+        weight_kg_per_unit: None,
+        wbs_id: None,
+        expected_delivery: None,
+    };
+
+    let mut po_live = PurchaseOrder::draft(
+        "PO-STALE-GUARD",
+        us01.clone(),
+        plant.clone(),
+        VendorId::new("V-STALE"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![mk_line("10")],
+        &admin,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po_live.approve(&admin, &store, "w1").unwrap();
+
+    // Clone stale handles while PO is still Approved with received_qty == 0.
+    let mut po_stale_dup = po_live.clone();
+    let mut po_stale_over = po_live.clone();
+    let mut po_stale_closed = po_live.clone();
+
+    // Live handle receives 6 of 10 under GR-LIVE-1.
+    po_live
+        .receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-LIVE-1".into(),
+                receipt_date: today,
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("6"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &admin,
+            &store,
+            "w1",
+        )
+        .unwrap();
+
+    // 1. Stale handle attempting duplicate `gr_id` MUST fail closed against store.
+    let dup_err = po_stale_dup
+        .receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-LIVE-1".into(),
+                receipt_date: today,
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("4"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &admin,
+            &store,
+            "w2",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(dup_err, ErpError::Validation(_)),
+        "expected Validation for duplicate gr_id on stale handle, got {dup_err:?}"
+    );
+
+    // 2. Stale handle attempting over-receipt (or any divergent received_qty baseline) MUST fail closed.
+    let over_err = po_stale_over
+        .receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-STALE-OVER".into(),
+                receipt_date: today,
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("6"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &admin,
+            &store,
+            "w2",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(over_err, ErpError::Validation(_)),
+        "expected Validation for stale-handle over-receipt, got {over_err:?}"
+    );
+    let small_stale_err = po_stale_over
+        .prepare_receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-STALE-SMALL".into(),
+                receipt_date: today,
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("2"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &admin,
+            &store,
+            "w2",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(small_stale_err, ErpError::Validation(_)),
+        "expected Validation for stale-handle received_qty divergence, got {small_stale_err:?}"
+    );
+
+    // 3. Complete receipt, invoice, and close via live handle -> stale handle MUST fail closed on Closed PO.
+    po_live
+        .receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-LIVE-2".into(),
+                receipt_date: today,
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("4"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &admin,
+            &store,
+            "w1",
+        )
+        .unwrap();
+    let inv = VendorInvoice {
+        invoice_id: "INV-STALE-CLOSE".into(),
+        company: us01.clone(),
+        vendor_id: VendorId::new("V-STALE"),
+        po_id: "PO-STALE-GUARD".into(),
+        invoice_date: today,
+        posting_date: today,
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("PART-STALE-STORE"),
+            invoiced_qty: d("10"),
+            invoiced_unit_price: d("80.00"),
+            invoiced_amount: None,
+        }],
+    };
+    let mres = match_and_post_vendor_invoice(
+        &mut po_live,
+        &inv,
+        &MatchTolerance::strict(),
+        &admin,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    assert!(matches!(mres, ThreeWayMatchResult::Matched { .. }));
+    po_live.close(&admin, &store, "w1").unwrap();
+
+    let closed_err = po_stale_closed
+        .receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-AFTER-CLOSE".into(),
+                receipt_date: today,
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("1"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &admin,
+            &store,
+            "w2",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(closed_err, ErpError::Validation(_)),
+        "expected Validation for stale-handle receipt against Closed PO, got {closed_err:?}"
+    );
+
+    // 4. Separate PO cancelled via live handle -> stale handle MUST fail closed on Cancelled PO.
+    let mut po_cancel_live = PurchaseOrder::draft(
+        "PO-STALE-CANCEL",
+        us01.clone(),
+        plant,
+        VendorId::new("V-STALE"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![mk_line("10")],
+        &admin,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po_cancel_live.approve(&admin, &store, "w1").unwrap();
+    let mut po_cancel_stale = po_cancel_live.clone();
+    po_cancel_live
+        .cancel("obsolete spec", &admin, &store, "w1")
+        .unwrap();
+
+    let cancel_err = po_cancel_stale
+        .receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-AFTER-CANCEL".into(),
+                receipt_date: today,
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("1"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &admin,
+            &store,
+            "w2",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(cancel_err, ErpError::Validation(_)),
+        "expected Validation for stale-handle receipt against Cancelled PO, got {cancel_err:?}"
+    );
+
+    let replayed_closed =
+        PurchaseOrder::replay_from_store_for_company(&store, &us01, "PO-STALE-GUARD").unwrap();
+    assert_eq!(replayed_closed.status, PoStatus::Closed);
+    assert_eq!(replayed_closed.lines[0].received_qty, d("10"));
+    assert_eq!(replayed_closed.receipts.len(), 2);
+
+    let replayed_cancelled =
+        PurchaseOrder::replay_from_store_for_company(&store, &us01, "PO-STALE-CANCEL").unwrap();
+    assert_eq!(replayed_cancelled.status, PoStatus::Cancelled);
+    assert_eq!(replayed_cancelled.lines[0].received_qty, Decimal::ZERO);
+    assert!(replayed_cancelled.receipts.is_empty());
+}
+
+#[test]
+fn rt5_p1_01_apply_prepared_receipt_rejects_receipt_tampering_and_po_attribute_divergence() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("proc-rt5-p1-01");
+    let us01 = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let today = sample_date();
+
+    let mut po = PurchaseOrder::draft(
+        "PO-TAMPER-01",
+        us01,
+        plant,
+        VendorId::new("V-ORIG"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::new("PART-ORIG"),
+            description: "Original Valve".into(),
+            ordered_qty: d("10"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: d("100.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: None,
+        }],
+        &admin,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po.approve(&admin, &store, "w1").unwrap();
+
+    let prepared = po
+        .prepare_receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-TAMPER-01".into(),
+                receipt_date: today,
+                delivery_note: Some("DN-ORIG".into()),
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("4"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &admin,
+            &store,
+            "w1",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // 1. Mutating ANY field on `prepared.receipt` (while keeping gr_id/po_id/company/plant intact)
+    //    MUST fail closed because `prepared.receipt != prepared.validated_receipt`.
+    let mut tamper_val = prepared.clone();
+    tamper_val.receipt.lines[0].extended_value = Money::new(d("1.00"), Currency::USD);
+    assert!(matches!(
+        po.apply_prepared_receipt(&tamper_val),
+        Err(ErpError::Validation(_))
+    ));
+
+    let mut tamper_qty = prepared.clone();
+    tamper_qty.receipt.lines[0].quantity_received = d("99");
+    assert!(matches!(
+        po.apply_prepared_receipt(&tamper_qty),
+        Err(ErpError::Validation(_))
+    ));
+
+    let mut tamper_note = prepared.clone();
+    tamper_note.receipt.delivery_note = Some("DN-FORGED".into());
+    assert!(matches!(
+        po.apply_prepared_receipt(&tamper_note),
+        Err(ErpError::Validation(_))
+    ));
+
+    let mut tamper_je = prepared.clone();
+    tamper_je.receipt.journal_entry_id = "JE-FORGED".into();
+    assert!(matches!(
+        po.apply_prepared_receipt(&tamper_je),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(po.receipts.is_empty());
+    assert_eq!(po.lines[0].received_qty, Decimal::ZERO);
+
+    // 2. Diverged PO attributes (`vendor_id`, `currency`, `part_id`, `unit_price`, `unit`, `wbs_id`)
+    //    MUST fail closed even when `id`/`company`/`plant` and line quantities match.
+    let mut po_diff_vendor = po.clone();
+    po_diff_vendor.vendor_id = VendorId::new("V-OTHER");
+    assert!(matches!(
+        po_diff_vendor.apply_prepared_receipt(&prepared),
+        Err(ErpError::Validation(_))
+    ));
+
+    let mut po_diff_ccy = po.clone();
+    po_diff_ccy.currency = Currency::EUR;
+    assert!(matches!(
+        po_diff_ccy.apply_prepared_receipt(&prepared),
+        Err(ErpError::Validation(_))
+    ));
+
+    let mut po_diff_part = po.clone();
+    po_diff_part.lines[0].part_id = PartId::new("PART-OTHER");
+    assert!(matches!(
+        po_diff_part.apply_prepared_receipt(&prepared),
+        Err(ErpError::Validation(_))
+    ));
+
+    let mut po_diff_price = po.clone();
+    po_diff_price.lines[0].unit_price = d("250.00");
+    assert!(matches!(
+        po_diff_price.apply_prepared_receipt(&prepared),
+        Err(ErpError::Validation(_))
+    ));
+
+    let mut po_diff_unit = po.clone();
+    po_diff_unit.lines[0].unit = Unit::Kg;
+    assert!(matches!(
+        po_diff_unit.apply_prepared_receipt(&prepared),
+        Err(ErpError::Validation(_))
+    ));
+
+    let mut po_diff_wbs = po.clone();
+    po_diff_wbs.lines[0].wbs_id = Some(WbsId::new("WBS-ETO-99"));
+    assert!(matches!(
+        po_diff_wbs.apply_prepared_receipt(&prepared),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 3. Unmodified valid `prepared` still applies cleanly to original `po`.
+    store.append(std::slice::from_ref(prepared.event())).unwrap();
+    po.apply_prepared_receipt(&prepared).unwrap();
+    assert_eq!(po.status, PoStatus::PartiallyReceived);
+    assert_eq!(po.receipts.len(), 1);
+    assert_eq!(po.lines[0].received_qty, d("4"));
+}

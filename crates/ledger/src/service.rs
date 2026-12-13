@@ -32,6 +32,7 @@ struct DepletionOutcome {
     reservation_deltas: Vec<ReservationDelta>,
     consumed_slices: Vec<(CostLayer, Decimal, Decimal)>,
     inventory_class: InventoryClass,
+    credit_by_account: BTreeMap<AccountCode, Decimal>,
 }
 
 const UOM_DUST_TOLERANCE: Decimal = Decimal::from_parts(1, 0, 0, false, 12); // 1e-12 base units
@@ -1824,7 +1825,6 @@ impl LedgerService {
             (dep.total_value, Decimal::ZERO)
         };
 
-        let src_inv_acct = source_key.bucket.inventory_account(dep.inventory_class);
         let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
         let order_id = m.order_id.clone().unwrap_or_else(|| m.reference.clone());
 
@@ -1864,11 +1864,28 @@ impl LedgerService {
             l.cost_center = m.cost_center.clone();
             lines.push(l);
         }
-        if !dep.total_value.is_zero() || lines.len() == 1 {
+        let mut emitted_inv_credit = false;
+        for (acct, amt) in &dep.credit_by_account {
+            if !amt.is_zero() {
+                lines.push(
+                    JournalLine::credit(
+                        acct.clone(),
+                        *amt,
+                        func_ccy,
+                        format!("Inventory issue 261 {order_id}"),
+                    )
+                    .with_wbs(eff_wbs.clone())
+                    .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+                );
+                emitted_inv_credit = true;
+            }
+        }
+        if !emitted_inv_credit && lines.len() == 1 {
+            let src_inv_acct = source_key.bucket.inventory_account(dep.inventory_class);
             lines.push(
                 JournalLine::credit(
                     src_inv_acct,
-                    dep.total_value,
+                    Decimal::ZERO,
                     func_ccy,
                     format!("Inventory issue 261 {order_id}"),
                 )
@@ -2845,7 +2862,6 @@ impl LedgerService {
             m.qty.unit != part_cfg.base_unit,
         )?;
 
-        let src_inv_acct = source_key.bucket.inventory_account(dep.inventory_class);
         let cogs_acct = if m.partner_company.is_some() {
             accounts::INTERCOMPANY_SELLER_COGS
         } else {
@@ -2853,7 +2869,7 @@ impl LedgerService {
         };
         let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
 
-        let lines = vec![
+        let mut lines = vec![
             JournalLine::debit(
                 cogs_acct,
                 dep.total_value,
@@ -2863,16 +2879,38 @@ impl LedgerService {
             .with_wbs(eff_wbs.clone())
             .with_partner(m.partner_company.clone())
             .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
-            JournalLine::credit(
-                src_inv_acct,
-                dep.total_value,
-                func_ccy,
-                format!("Inventory delivery 601 {}", m.reference),
-            )
-            .with_wbs(eff_wbs.clone())
-            .with_partner(m.partner_company.clone())
-            .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
         ];
+        let mut emitted_inv_credit = false;
+        for (acct, amt) in &dep.credit_by_account {
+            if !amt.is_zero() {
+                lines.push(
+                    JournalLine::credit(
+                        acct.clone(),
+                        *amt,
+                        func_ccy,
+                        format!("Inventory delivery 601 {}", m.reference),
+                    )
+                    .with_wbs(eff_wbs.clone())
+                    .with_partner(m.partner_company.clone())
+                    .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+                );
+                emitted_inv_credit = true;
+            }
+        }
+        if !emitted_inv_credit {
+            let src_inv_acct = source_key.bucket.inventory_account(dep.inventory_class);
+            lines.push(
+                JournalLine::credit(
+                    src_inv_acct,
+                    Decimal::ZERO,
+                    func_ccy,
+                    format!("Inventory delivery 601 {}", m.reference),
+                )
+                .with_wbs(eff_wbs.clone())
+                .with_partner(m.partner_company.clone())
+                .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+            );
+        }
 
         let je = make_journal_entry(
             &m.company,
@@ -2953,7 +2991,6 @@ impl LedgerService {
             m.qty.unit != part_cfg.base_unit,
         )?;
 
-        let src_inv_acct = source_key.bucket.inventory_account(dep.inventory_class);
         let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
 
         let mut dr = JournalLine::debit(
@@ -2966,14 +3003,36 @@ impl LedgerService {
         .with_part(Some(m.part_id.clone()), m.lot_id.clone());
         dr.cost_center = m.cost_center.clone();
 
-        let cr = JournalLine::credit(
-            src_inv_acct,
-            dep.total_value,
-            func_ccy,
-            format!("Inventory scrap 551 {}", m.reference),
-        )
-        .with_wbs(eff_wbs.clone())
-        .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+        let mut lines = vec![dr];
+        let mut emitted_inv_credit = false;
+        for (acct, amt) in &dep.credit_by_account {
+            if !amt.is_zero() {
+                lines.push(
+                    JournalLine::credit(
+                        acct.clone(),
+                        *amt,
+                        func_ccy,
+                        format!("Inventory scrap 551 {}", m.reference),
+                    )
+                    .with_wbs(eff_wbs.clone())
+                    .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+                );
+                emitted_inv_credit = true;
+            }
+        }
+        if !emitted_inv_credit {
+            let src_inv_acct = source_key.bucket.inventory_account(dep.inventory_class);
+            lines.push(
+                JournalLine::credit(
+                    src_inv_acct,
+                    Decimal::ZERO,
+                    func_ccy,
+                    format!("Inventory scrap 551 {}", m.reference),
+                )
+                .with_wbs(eff_wbs.clone())
+                .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+            );
+        }
 
         let je = make_journal_entry(
             &m.company,
@@ -2981,7 +3040,7 @@ impl LedgerService {
             &m.reference,
             stock_event_id,
             &actor.id,
-            vec![dr, cr],
+            lines,
         );
 
         let (var_acct, var_amt, var_out) =
@@ -3200,7 +3259,6 @@ impl LedgerService {
                 m.qty.unit != part_cfg.base_unit,
             )?;
 
-            let src_inv_acct = key.bucket.inventory_account(dep.inventory_class);
             let mut dr = JournalLine::debit(
                 accounts::SCRAP_CYCLE_VARIANCE,
                 dep.total_value,
@@ -3211,14 +3269,36 @@ impl LedgerService {
             .with_part(Some(m.part_id.clone()), m.lot_id.clone());
             dr.cost_center = m.cost_center.clone();
 
-            let cr = JournalLine::credit(
-                src_inv_acct,
-                dep.total_value,
-                func_ccy,
-                format!("Inventory shrinkage 702 {}", m.reference),
-            )
-            .with_wbs(eff_wbs.clone())
-            .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+            let mut lines = vec![dr];
+            let mut emitted_inv_credit = false;
+            for (acct, amt) in &dep.credit_by_account {
+                if !amt.is_zero() {
+                    lines.push(
+                        JournalLine::credit(
+                            acct.clone(),
+                            *amt,
+                            func_ccy,
+                            format!("Inventory shrinkage 702 {}", m.reference),
+                        )
+                        .with_wbs(eff_wbs.clone())
+                        .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+                    );
+                    emitted_inv_credit = true;
+                }
+            }
+            if !emitted_inv_credit {
+                let src_inv_acct = key.bucket.inventory_account(dep.inventory_class);
+                lines.push(
+                    JournalLine::credit(
+                        src_inv_acct,
+                        Decimal::ZERO,
+                        func_ccy,
+                        format!("Inventory shrinkage 702 {}", m.reference),
+                    )
+                    .with_wbs(eff_wbs.clone())
+                    .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+                );
+            }
 
             let je = make_journal_entry(
                 &m.company,
@@ -3226,7 +3306,7 @@ impl LedgerService {
                 &m.reference,
                 stock_event_id,
                 &actor.id,
-                vec![dr, cr],
+                lines,
             );
 
             let (var_acct, var_amt, var_out) =
@@ -3629,13 +3709,12 @@ impl LedgerService {
             }
         }
 
-        let src_inv_acct = source_key.bucket.inventory_account(dep.inventory_class);
         let dest_inv_acct = dest_key.bucket.inventory_account(dest_class);
         let src_wbs = source_key.bucket.wbs_id().cloned();
         let dest_wbs = dest_key.bucket.wbs_id().cloned();
         let eff_wbs = effective_wbs(&source_key.bucket, Some(&dest_key.bucket), m.wbs_id.as_ref());
 
-        let lines = vec![
+        let mut lines = vec![
             JournalLine::debit(
                 dest_inv_acct,
                 dep.total_value,
@@ -3645,16 +3724,38 @@ impl LedgerService {
             .with_wbs(dest_wbs)
             .with_partner(m.partner_company.clone())
             .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
-            JournalLine::credit(
-                src_inv_acct,
-                dep.total_value,
-                func_ccy,
-                format!("Transfer out ({sap_code}) {}", m.reference),
-            )
-            .with_wbs(src_wbs)
-            .with_partner(m.partner_company.clone())
-            .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
         ];
+        let mut emitted_inv_credit = false;
+        for (acct, amt) in &dep.credit_by_account {
+            if !amt.is_zero() {
+                lines.push(
+                    JournalLine::credit(
+                        acct.clone(),
+                        *amt,
+                        func_ccy,
+                        format!("Transfer out ({sap_code}) {}", m.reference),
+                    )
+                    .with_wbs(src_wbs.clone())
+                    .with_partner(m.partner_company.clone())
+                    .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+                );
+                emitted_inv_credit = true;
+            }
+        }
+        if !emitted_inv_credit {
+            let src_inv_acct = source_key.bucket.inventory_account(dep.inventory_class);
+            lines.push(
+                JournalLine::credit(
+                    src_inv_acct,
+                    Decimal::ZERO,
+                    func_ccy,
+                    format!("Transfer out ({sap_code}) {}", m.reference),
+                )
+                .with_wbs(src_wbs)
+                .with_partner(m.partner_company.clone())
+                .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+            );
+        }
 
         let je = make_journal_entry(
             &m.company,
@@ -4138,6 +4239,13 @@ fn deplete_stock(
         }
     }
 
+    let mut credit_by_account: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+    for delta in &layer_deltas {
+        let acct = source_key.bucket.inventory_account(delta.inventory_class);
+        let slot = credit_by_account.entry(acct).or_insert(Decimal::ZERO);
+        *slot = checked_add_dec(*slot, -delta.value_delta, "depletion credit_by_account")?;
+    }
+
     Ok(DepletionOutcome {
         depleted_qty: qty_base,
         total_value,
@@ -4145,6 +4253,7 @@ fn deplete_stock(
         reservation_deltas,
         consumed_slices,
         inventory_class: pos.inventory_class,
+        credit_by_account,
     })
 }
 
@@ -4221,6 +4330,104 @@ fn validate_reversal_feasibility(
                         "cannot reverse movement '{}' for part '{}' on {reversal_date}: subsequent standard-cost revaluation (MR21) '{}' is not reversed on or before {reversal_date}; reverse the MR21 revaluation on or before {reversal_date} first",
                         orig_event_id, payload.part_id, h_ev.id
                     )));
+                }
+            }
+        }
+    }
+
+    // Enforce valuation-method compatibility and pooled-layer (`MA:*`/`STD:*`) inventory-class
+    // consistency for every restored positive `LayerDelta`, both at HEAD and across `>= reversal_date`.
+    let mut restored_positive_deltas: Vec<&LayerDelta> = Vec::new();
+    for d in &payload.layer_deltas {
+        if -d.qty_delta > Decimal::ZERO {
+            let restored_method = d.valuation_method;
+            ensure_valuation_method_compatible(ledger, &payload.part_id, restored_method, true)?;
+            if let Some(pos) = ledger.position(&d.stock_key)
+                && let Some(existing) = pos.layers.iter().find(|l| l.layer_id == d.layer_id)
+                && existing.inventory_class.unwrap_or(pos.inventory_class) != d.inventory_class
+            {
+                return Err(ErpError::Validation(format!(
+                    "cannot reverse movement for part '{}': restored layer '{}' has inventory class {:?} which conflicts with active open layer inventory class {:?}",
+                    d.stock_key.part_id,
+                    d.layer_id,
+                    d.inventory_class,
+                    existing.inventory_class.unwrap_or(pos.inventory_class)
+                )));
+            }
+            restored_positive_deltas.push(d);
+        }
+    }
+
+    if !restored_positive_deltas.is_empty() {
+        let mut part_history_by_date: BTreeMap<NaiveDate, Vec<&LayerDelta>> = BTreeMap::new();
+        for (_h_ev, h_payload) in ledger.stock_history() {
+            if h_payload.part_id != payload.part_id {
+                continue;
+            }
+            for hd in &h_payload.layer_deltas {
+                part_history_by_date
+                    .entry(h_payload.posting_date)
+                    .or_default()
+                    .push(hd);
+            }
+        }
+        part_history_by_date.entry(reversal_date).or_default();
+
+        let mut active_layers: BTreeMap<
+            (&StockKey, &str),
+            (Decimal, ValuationMethod, InventoryClass),
+        > = BTreeMap::new();
+        for (date, deltas) in part_history_by_date {
+            for hd in deltas {
+                let entry = active_layers
+                    .entry((&hd.stock_key, hd.layer_id.as_str()))
+                    .or_insert((Decimal::ZERO, hd.valuation_method, hd.inventory_class));
+                let was_zero = entry.0.is_zero();
+                entry.0 = checked_add_dec(entry.0, hd.qty_delta, "part method timeline qty")?;
+                entry.1 = hd.valuation_method;
+                if was_zero && entry.0 > Decimal::ZERO {
+                    entry.2 = hd.inventory_class;
+                }
+            }
+            if date >= reversal_date {
+                for rd in &restored_positive_deltas {
+                    for ((k, lid), &(rq, r_method, r_class)) in &active_layers {
+                        if rq <= Decimal::ZERO {
+                            continue;
+                        }
+                        if std::mem::discriminant(&r_method)
+                            != std::mem::discriminant(&rd.valuation_method)
+                        {
+                            return Err(ErpError::Validation(format!(
+                                "cannot reverse movement for part '{}' on {reversal_date}: restored {:?} layer would mix with active {:?} stock as of {date}",
+                                payload.part_id, rd.valuation_method, r_method
+                            )));
+                        }
+                        if let (
+                            ValuationMethod::StandardCost {
+                                standard_unit_cost: existing_std,
+                            },
+                            ValuationMethod::StandardCost {
+                                standard_unit_cost: restored_std,
+                            },
+                        ) = (r_method, rd.valuation_method)
+                            && existing_std != restored_std
+                        {
+                            return Err(ErpError::Validation(format!(
+                                "cannot reverse movement for part '{}' on {reversal_date}: restored standard cost {} conflicts with active standard cost {} as of {date}",
+                                payload.part_id, restored_std, existing_std
+                            )));
+                        }
+                        if *k == &rd.stock_key
+                            && *lid == rd.layer_id.as_str()
+                            && r_class != rd.inventory_class
+                        {
+                            return Err(ErpError::Validation(format!(
+                                "cannot reverse movement for part '{}' on {reversal_date}: restored layer '{}' has inventory class {:?} which conflicts with active open layer inventory class {:?} as of {date}",
+                                payload.part_id, rd.layer_id, rd.inventory_class, r_class
+                            )));
+                        }
+                    }
                 }
             }
         }

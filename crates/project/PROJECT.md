@@ -72,6 +72,13 @@ dir = "changes"                 # default
 [rules]
 file = "bomcad.rules.toml"      # default
 
+[costs]                         # see Costs, labor and stock
+currency = "USD"                # ISO 4217 code of every price in the project
+labor_rate = 40                 # what an hour of work costs, in that currency
+
+[stock]
+file = "stock.json"             # balances on hand; default: stock.json at the root, when present
+
 [[fit]]                         # see Fits
 id = "spool-in-bore"
 a = "valve-spool"
@@ -82,8 +89,8 @@ An `id` is letters, digits, `-`, `_` and `.`; a folder's name becomes its defaul
 anything else turned to `-`. `[files] include` and `exclude` are globs over paths from the root
 (`*` stays within one folder, `**` crosses folders). A `[scenes]` entry's `units` and `up` apply
 wherever that file is read (parts, links, thumbnails, the stage, measuring); `[files] units` and
-`up` apply to every other file. A file named by `[parts] file`, `[prints] file` or `[rules] file`
-that does not exist is a problem.
+`up` apply to every other file. A file named by `[parts] file`, `[prints] file`, `[rules] file`
+or `[stock] file` that does not exist is a problem.
 
 glTF's standard unit is the metre, and many CAD tools write millimetres into a glTF without
 saying so. bomcad does not guess: a glTF whose units the project does not state and whose
@@ -148,10 +155,25 @@ path as its id.
 | `parts[].bom[]` | | What one of it is made of. |
 | `bom[].part` | id | Required; must exist. |
 | `bom[].quantity` | number | Required, above 0. |
-| `bom[].unit` | text | Default `ea`. |
+| `bom[].unit` | text | Default: its part's `unit`. A line stating another unit than the one its part states is a problem; no unit is converted to another. |
 | `bom[].solids` | globs | Which solids of this part's model are that child. |
 | `bom[].note` | text | |
 | `parts[].maker_number` | text | The maker's or seller's number for it. |
+| `parts[].unit` | text | What it is counted in (`ea`, `g`, `m`, …). Default: the one unit the `bom` lines naming it state, else `ea`. |
+| `parts[].buy[]` | | Where it is bought, preferred seller first; one object is read as a list of one. See Costs, labor and stock. |
+| `parts[].labor_minutes` | number | Hands-on minutes to make or put together one, not counting what its `bom` lists. |
+
+The usual layout, one assembly file plus one exported file per part, is written as the sample
+`examples/pump-mount` writes its bracket: the assembly's `models` names the assembly file, and
+each of its `bom` lines names the child's `solids` in that file; each child part's `models` names
+its own file (`{ "file": "cad/bracket.stl" }`). A part with no file of its own names the
+assembly file and its `solids` instead.
+
+The files under one part's `models` are the same part drawn again (another format, another
+export), not pieces of it: the first is the one shown, measured and compared with its print, and
+the others are listed with it in its details. A part made of several solids names them with one
+model's `solids`. Several identical parts are one part used `quantity` times: four screws are one
+`bought` part, and the assembly's bom line says `"quantity": 4, "solids": ["screw-*"]`.
 
 Project-specific fields stay available to tools through part details. The inspector presents
 named relationships and opens project documents. A part with no `id`, an `id` used twice, or no
@@ -175,31 +197,145 @@ A reader also accepts these spellings, and a writer never writes them:
 | `documents[].path` | `documents[].file` |
 | `models[].componentGroups[]` with `bodyPrefixes` | `groups[]`, each prefix `p` as the glob `p*` |
 | `manufacturer_number` | `maker_number` |
+| top-level `cost_root`: a part id | the product Materials plans when none is chosen, ahead of `roots` |
 
-## Materials
+## Costs, labor and stock
 
-Select a part with a bill of materials and open **Materials**. The list rolls quantities
-through every assembly and keeps shared parts on a single line. The optional `cost_root`
-catalog ID sets the default build. Without it, Bomcad selects a product with a parts list.
+Select a part with a bill of materials and open **Materials**, or ask `bom` with `plan: true`.
+For N of a product, the plan gives the parts it takes, what they cost, the work, what stock
+covers, what to buy and how many the stock on hand builds. The product planned when none is
+chosen is the catalog's top-level `cost_root`, else the first of `roots` with a `bom`, else
+the first product with one by name.
+
+### Prices and labor (`bomcad.toml` and `parts.json`)
+
+```toml
+# bomcad.toml
+[costs]
+currency = "USD"    # ISO 4217 code of every price. Not stated: amounts are plain numbers.
+labor_rate = 40     # what an hour of work costs. Not stated: labor is time only.
+```
+
+```json
+{
+  "schema": 1,
+  "roots": ["LS-0001"],
+  "parts": [
+    { "id": "LS-0001", "name": "Lamp stand", "kind": "assembly", "labor_minutes": 15,
+      "bom": [{ "part": "LS-0002", "quantity": 1 }, { "part": "LS-0003", "quantity": 4 }] },
+    { "id": "LS-0002", "name": "Shade", "kind": "made", "labor_minutes": 4,
+      "bom": [{ "part": "LS-0004", "quantity": 35 }] },
+    { "id": "LS-0003", "name": "Screw, M3 × 8", "kind": "bought",
+      "buy": [
+        { "from": "Fastener Depot", "number": "M3-8-100", "url": "https://example.com/m3-8",
+          "price": 3.5, "pack": 100, "lead_days": 3, "checked": "2026-12-01" },
+        { "from": "Corner Hardware", "price": 0.1, "note": "sold singly" }
+      ] },
+    { "id": "LS-0004", "name": "PLA filament", "kind": "bought", "unit": "g",
+      "buy": { "from": "Filament Shop", "price": 20, "pack": 1000 } }
+  ]
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `parts[].unit` | What the part is counted in. Default `ea` (see the catalog). Quantities, packs and stock of the part are in this unit. |
+| `parts[].buy` | A list, preferred seller first; one object is read as a list of one. |
+| `buy[].from`, `buy[].number`, `buy[].url` | The seller, the seller's number for it, its page. |
+| `buy[].price` | What one pack costs, in the project's currency. 0 or more. |
+| `buy[].pack` | How many of the part's `unit` one pack holds. Default 1; above 0. |
+| `buy[].lead_days` | Days from order to shelf. |
+| `buy[].checked` | The date the price was last seen. |
+| `buy[].note` | A note. |
+| `parts[].labor_minutes` | Hands-on minutes to make or put together one, not counting what its `bom` lists. |
+
+A part's unit cost is the `price` divided by the `pack` of its first `buy` entry that has a
+price. A part with none has an unknown cost, never 0: the plan's cost is the sum over the parts that
+have one, `unpriced` counts those that do not, and with no price at all the cost is unknown. Raw material is an ordinary part
+with a unit, such as filament counted in `g`, named by a `bom` line of the part made from it.
+Labor is each part's `labor_minutes` times how many of it the build takes, the product's own
+included; with a `labor_rate`, it is also money. A `buy` entry or `labor_minutes` that is
+not a number in range is reported with its line and left out.
+
+### Stock (`stock.json`)
+
+```json
+{
+  "schema": 1,
+  "stock": [
+    { "part": "LS-0003", "on_hand": 12, "on_order": 100, "reserved": 0,
+      "counted": "2026-12-08", "estimated": false, "location": "Drawer 3" },
+    { "part": "LS-0004", "location": "Dry box", "note": "not weighed" }
+  ]
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `schema` | Required: `1`. |
+| `stock[].part` | Required; a part id of the catalog, once. |
+| `stock[].on_hand` | How many are here, in the part's unit. Absent: unknown, which is not 0. |
+| `stock[].on_order` | Ordered and not yet here. Default 0. |
+| `stock[].reserved` | Here and promised elsewhere. Default 0. |
+| `stock[].counted` | The date it was last counted. |
+| `stock[].estimated` | `true` when the count is a guess. Default `false`. |
+| `stock[].location` | Where it is kept. |
+| `stock[].note` | A note. |
+
+The stock file is `[stock] file`, else `stock.json` at the root. A stock file that is not this
+shape is a problem that names the shape expected (except a ledger's `stock.json` of
+`resources` beside the catalog, below); so is a part listed twice or that is not in
+the catalog, an unknown key, and a number below 0, each with its line. An entry with a problem
+is left out; the first of a part listed twice stands.
+
+### The plan
+
+- **Parts**: each part's quantity rolled through every level of the product, shared parts on
+  one line, with its unit cost and its cost for the build. Stock does not change these.
+- **Stock**, with a stock file: each part the product reaches is netted against it, parents
+  before children. The product needs N and is not netted against its own stock. A part's
+  available is `on_hand − reserved` (an unknown balance counts as 0 here, and stays unknown in
+  the reply); its shortage is what it needs less what is available, and no less than 0. A
+  part with a `bom` that is not `bought` passes its shortage times each line's quantity down
+  to that line's part: what is short is made from its parts. Each row gives what is available,
+  what is on order, what reaches it (`needed`) and its shortage; a part in the stock file that
+  this product does not reach is listed with its balance only.
+- **To buy**: each part with no `bom`, or `bought`, that is short orders its shortage less
+  what is on order. With a priced `buy` entry that is whole packs of the first priced entry
+  (`ceil(order / pack)`), their cost, seller, number, page and lead time; with no price it is
+  still listed, its cost unknown.
+- **Buildable**: the most builds, up to 1,000,000, that the stock on hand covers without
+  buying anything, the bought parts that run short at one more, and how many of the parts it
+  would then need have an unknown balance (counted as 0).
+
+### A ledger kept as Markdown tables
+
+Another layout is also read: a ledger beside the catalog. Its tables are read only when no
+part of the catalog states `buy` or `labor_minutes`, and its stock only when there is no stock
+file of the shape above.
+
+`bom.md` and `labor.md` beside the catalog hold tables under numbered headings (`## 1. …`). A
+price row carries `<!--@category-->` and a dollar amount in its last cell; an amount written
+with `$` is read in US dollars unless `[costs] currency` says otherwise. Labor rows end in
+minutes. `<!--parts A B:2-->` allocates a row to A and B, weighted by their quantity in the
+`cost_root` product unless a weight follows the id. Amounts allocated to nothing stay on the
+`cost_root` product, which the ledger needs. A `[$60](LABOR_RATE)` entry supplies the hourly
+rate when `[costs] labor_rate` does not. Direct prices exclude the costs of child parts.
+
+A `stock.json` of `resources` beside the catalog gives the ledger's stock. Available stock
+excludes reservations and orders still in transit. Balances may come from reported counts,
+from purchase lots in `purchases.export.json` and `purchases.md`, and from recorded receipts,
+counts and completions. An allowance under `planning` gives the `root` and `perUnit` needed
+for a build. This stock gives no order lines and no buildable count. bomcad reads these files
+and never changes them.
+
+### Parts lists imported into a `bom`
 
 A `bom` object can also contain `imports` with a `source` JSON path relative to the parts
 base and mappings under `parts` and `hardware`. Each key matches a `name` in the corresponding
 source array. A mapping supplies a `material` ID and optional `bodies`. The source supplies
 `quantity` and `role`. A mapping with `relationship` links a related item such as a reusable
 tool and leaves it out of the build totals.
-
-For projects with a cost root, Bomcad reads sibling `bom.md` and `labor.md` tables under
-numbered headings. A price row carries `<!--@category-->` and a dollar amount in the last
-cell. Labor rows end in minutes. `<!--parts A B:2-->` allocates the row to A and B, weighted
-by the quantity in the cost root unless an explicit weight follows the ID. Unallocated
-amounts stay on the cost root. A `[$60](LABOR_RATE)` entry supplies an optional hourly rate.
-Direct prices exclude the costs of child parts. Missing prices stay unknown.
-
-A sibling `stock.json` supplies project resources. Available stock excludes reservations
-and orders still in transit. Balances may use reported counts, purchase lots from
-`purchases.export.json` and `purchases.md`, and recorded receipts, counts and completions.
-An allowance under `planning` gives the `root` and `perUnit` needed for a particular build.
-The app reads these records without changing them.
 
 ## Names
 
@@ -267,7 +403,7 @@ A check is anything that can pass or fail:
 
 | Check | Id | From |
 | --- | --- | --- |
-| Each `[[rule]]` | `rule:` and its name, lower-case words joined by `-` | `bomcad.rules.toml` (see [`COMMANDS.md`](../cli/COMMANDS.md), `check`) |
+| Each `[[rule]]` | `rule:` and its name, lower-case words joined by `-` | `bomcad.rules.toml`: [the rules file](../cli/COMMANDS.md#the-rules-file) |
 | Each `[[fit]]` | `fit:` and its id | above |
 | Catalog integrity | `catalog` | every `bom[].part` exists, no part contains itself, every file a part names exists (a model whose `X.mesh` is beside it counts) |
 | Print matches the current model | `print:` and the part's id | the sliced file against the part's model, below |
@@ -293,8 +429,9 @@ times alone say nothing after a clone or an unzip:
    model fails, a newer one passes.
 
 When none of these decides, the check is `unmeasured` and says why; it never fails on a guess.
-A failing print check ends with the next step: the model file to slice again, and the sliced
-file to save over.
+A print check says what it found in a plain sentence ("Sliced 11 days before the model last
+changed"); its evidence keeps the measures compared, and a failing one carries the next step as
+`next`: the model file to slice again, and the sliced file to save over.
 `bomcad print` and the `print` tool give the same verdict as `stale` and `slice`.
 
 The catalog check reads only names, and is measured whenever it is listed. The others load a

@@ -3031,7 +3031,8 @@ impl Edi810 {
         if self.invoice_number.trim().is_empty() {
             return Err(WireError::X12Parse("810 BIG02 invoice number is empty".into()));
         }
-        let is_credit_note = is_credit_note_code(&self.transaction_type);
+        let invoice_kind = classify_x12_810_transaction_type(&self.transaction_type)?;
+        let is_credit_note = invoice_kind == InvoiceKind::CreditNote;
         if self.lines.is_empty() {
             return Err(WireError::X12Parse(
                 "810 invoice must contain at least one IT1 line item".into(),
@@ -3077,12 +3078,12 @@ impl Edi810 {
             let regular_taxes: Vec<&X12TaxInfo> = l
                 .taxes
                 .iter()
-                .filter(|t| t.tax_type != "WT")
+                .filter(|t| !is_withholding_txi(t))
                 .collect();
             let wh_taxes: Vec<&X12TaxInfo> = l
                 .taxes
                 .iter()
-                .filter(|t| t.tax_type == "WT")
+                .filter(|t| is_withholding_txi(t))
                 .collect();
 
             let (tax_cat, tax_rate, tax_amount) = if !regular_taxes.is_empty() {
@@ -3242,18 +3243,18 @@ impl Edi810 {
         let summary_tax_total = self
             .summary_taxes
             .iter()
-            .filter(|t| t.tax_type != "WT")
+            .filter(|t| !is_withholding_txi(t))
             .try_fold(Decimal::ZERO, |acc, t| acc.checked_add(t.amount))
             .ok_or_else(|| WireError::X12Parse("810 summary tax sum overflow".into()))?
             .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
         let summary_wh_total = self
             .summary_taxes
             .iter()
-            .filter(|t| t.tax_type == "WT")
+            .filter(|t| is_withholding_txi(t))
             .try_fold(Decimal::ZERO, |acc, t| acc.checked_add(t.amount))
             .ok_or_else(|| WireError::X12Parse("810 summary withholding sum overflow".into()))?
             .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
-        let has_summary_wh = self.summary_taxes.iter().any(|t| t.tax_type == "WT");
+        let has_summary_wh = self.summary_taxes.iter().any(is_withholding_txi);
         if has_summary_wh && has_line_wh {
             let wh_diff = summary_wh_total
                 .checked_sub(line_wh_sum)
@@ -3281,7 +3282,7 @@ impl Edi810 {
             let wh_summary_taxes: Vec<&X12TaxInfo> = self
                 .summary_taxes
                 .iter()
-                .filter(|t| t.tax_type == "WT")
+                .filter(|t| is_withholding_txi(t))
                 .collect();
             if subtotal.is_zero() {
                 if tax_lines.len() == 1 {
@@ -3387,7 +3388,7 @@ impl Edi810 {
             }
         }
 
-        let has_summary_taxes = self.summary_taxes.iter().any(|t| t.tax_type != "WT");
+        let has_summary_taxes = self.summary_taxes.iter().any(|t| !is_withholding_txi(t));
         let tax_total = if has_summary_taxes {
             if has_line_taxes {
                 let tax_diff = summary_tax_total
@@ -3405,7 +3406,7 @@ impl Edi810 {
                 let regular_summary_taxes: Vec<&X12TaxInfo> = self
                     .summary_taxes
                     .iter()
-                    .filter(|t| t.tax_type != "WT")
+                    .filter(|t| !is_withholding_txi(t))
                     .collect();
                 let all_have_pct = !regular_summary_taxes.is_empty()
                     && regular_summary_taxes.iter().all(|t| t.percent.is_some());
@@ -3568,11 +3569,7 @@ impl Edi810 {
                 .invoice_date
                 .and_time(NaiveTime::from_hms_opt(0, 0, 0).expect("valid midnight")),
         );
-        let kind = if is_credit_note {
-            InvoiceKind::CreditNote
-        } else {
-            InvoiceKind::Standard
-        };
+        let kind = invoice_kind;
 
         let fx_rate_to_functional = match self.fx_rate {
             Some(r) if r <= Decimal::ZERO => {
@@ -3989,7 +3986,8 @@ impl Edi810 {
         }
         let total_amount = total_amount
             .ok_or_else(|| WireError::X12Parse("810 transaction missing mandatory TDS segment".into()))?;
-        let is_credit_note = is_credit_note_code(&transaction_type);
+        let is_credit_note =
+            classify_x12_810_transaction_type(&transaction_type)? == InvoiceKind::CreditNote;
         if !is_credit_note {
             for l in &lines {
                 if l.quantity <= Decimal::ZERO {
@@ -4208,8 +4206,19 @@ fn parse_x12_date(raw: &str) -> WireResult<NaiveDate> {
 
 const MAX_X12_NET_DAYS: u32 = 3650;
 
-fn is_credit_note_code(s: &str) -> bool {
-    matches!(s.trim().to_ascii_uppercase().as_str(), "CR" | "CN")
+fn classify_x12_810_transaction_type(raw: &str) -> WireResult<InvoiceKind> {
+    let code = raw.trim().to_ascii_uppercase();
+    match code.as_str() {
+        "CR" | "CN" | "CM" => Ok(InvoiceKind::CreditNote),
+        "" | "DI" | "IN" => Ok(InvoiceKind::Standard),
+        other => Err(WireError::X12Parse(format!(
+            "unsupported X12 810 BIG07 transaction type code '{other}' (expected DI/IN/empty for standard invoice or CR/CN/CM for credit note)"
+        ))),
+    }
+}
+
+fn is_withholding_txi(t: &X12TaxInfo) -> bool {
+    t.tax_type.trim().eq_ignore_ascii_case("WT")
 }
 
 fn format_x12_tds(val: Decimal, dp: u32) -> String {
@@ -4258,7 +4267,7 @@ fn emit_txi(tax: &X12TaxInfo) -> X12Segment {
 }
 
 fn parse_txi(seg: &X12Segment) -> WireResult<X12TaxInfo> {
-    let tax_type = seg.elem(1).to_string();
+    let tax_type = seg.elem(1).trim().to_ascii_uppercase();
     let amount = if seg.elem(2).is_empty() {
         Decimal::ZERO
     } else {

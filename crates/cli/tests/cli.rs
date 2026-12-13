@@ -930,7 +930,7 @@ fn the_second_agent_s_requests_answer_in_one_command() {
 
     let checks = lines(&["checks"]);
     assert!(checks.contains("pump at 10 positions along 20 0 0 mm against 5 solids: none came within reach"), "{checks}");
-    assert!(checks.contains("over 705 of 904 mm² of pump;") && checks.contains("free for at least 100.00 mm, as far as it was tested"), "{checks}");
+    assert!(checks.contains("over 705 of 904 mm² of pump;") && checks.contains("moves at least 100.00 mm with nothing in the way, as far as it was tested"), "{checks}");
     assert!(lines(&["reference", "requests"]).starts_with("# The engine's requests"));
 
     let picture = d.0.join("speed.png");

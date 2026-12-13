@@ -1,5 +1,5 @@
-// View 4: Double-Entry Stock Ledger, Procurement & Live homesodamachine.com Reconciliation
-// Live endpoints: GET /api/ledger/stock?company= + GET /api/procure/orders + GET /api/procure/homesodamachine
+// View 4: Double-Entry Stock Ledger, Procurement & Read-Only Hardware Ledger Reconciliation
+// Live endpoints: GET /api/ledger/stock?company= + GET /api/procure/orders
 
 import {
   accountLabel,
@@ -329,10 +329,8 @@ export async function renderLedger(stage, ctx, isStale) {
       stage.innerHTML = `
         <div class="view-header">
           <div>
-            <h1 class="view-title">Double-Entry Stock Ledger, Procurement &amp; Live <code>homesodamachine</code></h1>
-            <p class="view-subtitle">
-              7-dimensional MATDOC positions, FIFO cost layers, exact Subledger == GL inventory proof, 3-Way PO match, and live read-only HSM ledger
-            </p>
+            <h1 class="view-title">Inventory</h1>
+            <p class="view-subtitle">Trace stock movements, receive orders and compare inventory with the journal.</p>
           </div>
           <div class="view-actions">
             <div class="segmented" role="tablist" aria-label="Filter company">
@@ -759,7 +757,7 @@ export async function renderLedger(stage, ctx, isStale) {
           </div>
         </div>
 
-        <!-- Dedicated Live homesodamachine.com Read-Only Reconciliation Panel -->
+        <!-- Read-Only Hardware Ledger Reconciliation Panel -->
         ${renderHsmPanel(hsmRes, hsmData)}
       `;
 
@@ -963,12 +961,12 @@ export async function renderLedger(stage, ctx, isStale) {
     if (hsmRes.status === "rejected" || !hsmData || hsmData.available === false) {
       const note =
         hsmRes.status === "rejected"
-          ? hsmRes.reason?.message || "Optional homesodamachine dataset not mounted on this server."
-          : "The optional homesodamachine repository was not present on disk when bomcad serve scanned this workspace.";
+          ? hsmRes.reason?.message || "Optional hardware ledger dataset not mounted on this server."
+          : "No optional hardware ledger repository is mounted for this workspace.";
       return `
         <div class="card">
           <div class="card-header">
-            <h2 class="card-title">Live <code>homesodamachine.com</code> Read-Only Reconciliation</h2>
+            <h2 class="card-title">Hardware ledger reconciliation</h2>
             ${badge("Optional Dataset Absent", "neutral")}
           </div>
           <div class="card-body">
@@ -989,8 +987,8 @@ export async function renderLedger(stage, ctx, isStale) {
       <div class="card" style="border-color: ${isClean ? "var(--pass-border)" : "var(--danger-border)"};">
         <div class="card-header">
           <div>
-            <h2 class="card-title">Live <code>homesodamachine.com</code> Read-Only Reconciliation</h2>
-            <div class="card-subtitle mono">${esc(r.hsm_root || "Read-only reconciliation against hardware/ledger/")}</div>
+            <h2 class="card-title">Hardware ledger reconciliation</h2>
+            <div class="card-subtitle">Read-only hardware catalog and spend reconciliation.</div>
           </div>
           <div class="row">
             ${badge(r.bom_is_acyclic !== false ? "BOM Acyclic" : "BOM Cycle", r.bom_is_acyclic !== false ? "pass" : "danger")}

@@ -22,7 +22,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::xml_util::round_tax;
+use crate::xml_util::{checked_add_dec, checked_mul_dec, checked_sum_dec, round_tax};
 
 /// Built-in default US rate table CSV covering key industrial & commercial hubs.
 pub const DEFAULT_US_RATE_TABLE_CSV: &str = "\
@@ -907,12 +907,20 @@ impl CompliancePack for UsSalesTaxPack {
         if parsed.subtotal < Decimal::ZERO || parsed.tax_total < Decimal::ZERO {
             errors.push("subtotal and tax_total cannot be negative".into());
         }
-        let expected_grand = round_tax(parsed.subtotal + parsed.tax_total, 2);
-        if parsed.grand_total != expected_grand {
-            errors.push(format!(
-                "grand_total {} != subtotal ({}) + tax_total ({})",
-                parsed.grand_total, parsed.subtotal, parsed.tax_total
-            ));
+        if let Some(raw_grand) = checked_add_dec(
+            parsed.subtotal,
+            parsed.tax_total,
+            "US-Math",
+            "subtotal + tax_total",
+            &mut errors,
+        ) {
+            let expected_grand = round_tax(raw_grand, 2);
+            if parsed.grand_total != expected_grand {
+                errors.push(format!(
+                    "grand_total {} != subtotal ({}) + tax_total ({})",
+                    parsed.grand_total, parsed.subtotal, parsed.tax_total
+                ));
+            }
         }
 
         for (idx, line) in parsed.breakdown.iter().enumerate() {
@@ -934,17 +942,30 @@ impl CompliancePack for UsSalesTaxPack {
                     line.jurisdiction, line.amount
                 ));
             }
-            let expected_amt = round_tax(line.taxable_base * line.rate, 2);
-            if round_tax(line.amount, 2) != expected_amt {
-                errors.push(format!(
-                    "breakdown[{idx}] ({}) amount {} != round(taxable_base {} * rate {}, 2) = {}",
-                    line.jurisdiction, line.amount, line.taxable_base, line.rate, expected_amt
-                ));
+            if let Some(raw_amt) = checked_mul_dec(
+                line.taxable_base,
+                line.rate,
+                "US-Math",
+                &format!("breakdown[{idx}] ({}) taxable_base * rate", line.jurisdiction),
+                &mut errors,
+            ) {
+                let expected_amt = round_tax(raw_amt, 2);
+                if round_tax(line.amount, 2) != expected_amt {
+                    errors.push(format!(
+                        "breakdown[{idx}] ({}) amount {} != round(taxable_base {} * rate {}, 2) = {}",
+                        line.jurisdiction, line.amount, line.taxable_base, line.rate, expected_amt
+                    ));
+                }
             }
         }
 
-        let breakdown_sum: Decimal = parsed.breakdown.iter().map(|b| b.amount).sum();
-        if round_tax(breakdown_sum, 2) != round_tax(parsed.tax_total, 2) {
+        if let Some(breakdown_sum) = checked_sum_dec(
+            parsed.breakdown.iter().map(|b| b.amount),
+            "US-Math",
+            "sum(breakdown.amount)",
+            &mut errors,
+        ) && round_tax(breakdown_sum, 2) != round_tax(parsed.tax_total, 2)
+        {
             errors.push(format!(
                 "tax breakdown sum {} != tax_total {}",
                 breakdown_sum, parsed.tax_total

@@ -19,7 +19,8 @@ pub mod in_process_qa;
 pub mod station;
 
 pub use engine::{
-    CompleteUnitHandoffInput, CompletedUnitHandoff, CompletedUnitHandoffOutcome, MesEngine,
+    CompleteUnitHandoffInput, CompletedUnitHandoff, CompletedUnitHandoffOutcome, FrozenAsBuiltView,
+    MesEngine,
 };
 pub use execution::{
     ClearanceOverlayItem, ClearanceTrafficLight, CompleteOperationInput, ExecutionKey,

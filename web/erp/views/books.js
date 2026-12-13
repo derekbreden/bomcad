@@ -2,16 +2,43 @@
 // Backed 100% by portable per-customer private SQLite vaults via `/api/books/*` (`bomcad-books`).
 // Zero hardcoded case results; zero live bank, payment, or payroll credentials.
 
-import { esc, fmtMoney, fmtQty, toNum } from "../lib/format.js";
-import { badge, banner, emptyState, errorBanner, kpiCard, loadingState, statusTone } from "../lib/ui.js";
+import { esc, fmtMoney as formatMoney, fmtQty, toNum } from "../lib/format.js";
+import { badge, banner, errorBanner, loadingState, statusTone } from "../lib/ui.js";
 
 const TABS = [
-  { id: "review", label: "Review & Statements" },
-  { id: "money_out", label: "Money Out" },
-  { id: "money_in", label: "Money In" },
-  { id: "banking", label: "Bank & Reconcile" },
-  { id: "builds_close", label: "Builds, Margin & Close" },
+  { id: "review", label: "Review", icon: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z" },
+  { id: "money_out", label: "Money out", icon: "M5 19 19 5 M7 5h12v12" },
+  { id: "money_in", label: "Money in", icon: "M19 5 5 19 M17 19H5V7" },
+  { id: "banking", label: "Banking", icon: "M2 9 12 3l10 6H2z M5 12v6 M12 12v6 M19 12v6 M2 21h20" },
+  { id: "builds_close", label: "Builds & close", icon: "M3 7 12 2l9 5v10l-9 5-9-5z M3 7l9 5 9-5 M12 12v10 M7.5 4.5l9 5" },
 ];
+
+// Remember navigation and explicit date ranges across route changes. Drafts and
+// approvals belong only to the mounted view.
+const booksSessions = new WeakMap();
+
+function sessionFor(api, health) {
+  const workspace = health?.workspace || health?.workspace_name;
+  const key = workspace ? `bomcad.books.company.${workspace}` : null;
+  const previous = booksSessions.get(api);
+  if (previous?.key === key) return previous;
+  const session = { key, vault: "", tab: "review", dates: new Map() };
+  try {
+    if (key) session.vault = globalThis.sessionStorage?.getItem(key) || "";
+  } catch {
+    // Browsers can disable storage. In that case keep the selection in this page.
+  }
+  booksSessions.set(api, session);
+  return session;
+}
+
+function companyDetails(vault) {
+  const meta = vault?.summary?.meta || vault?.summary || {};
+  const file = vault?.slug === "." ? "Workspace" : vault?.slug || "";
+  const name = meta.legal_name || file;
+  const detail = [meta.company_code, meta.currency, file].filter(Boolean).join(" · ");
+  return { name, detail };
+}
 
 // Isolated fictional sample CSVs used ONLY when creating a separate fictional sample company.
 const SAMPLE_CHECKING_CSV = [
@@ -81,28 +108,21 @@ function createInitialState() {
   const cur = currentMonthRange();
   return {
     vault: "",
+    missingVault: "",
     tab: "review",
     basis: "accrual",
     from: cur.from,
     to: cur.to,
     bankAccount: "1100",
-    // Always false by default; must be explicitly checked per posting and resets on every post or vault switch.
-    confirmed: false,
-    manualDateVaults: new Set(),
     availableMonths: [],
     autoPeriodNote: "",
     lastNotice: null,
     lastError: null,
-    taxQuote: null,
     lastExport: null,
     lastPayroll: null,
-    showCreateVault: false,
-    walkthroughRunning: false,
     walkthroughLog: [],
   };
 }
-
-const viewState = createInitialState();
 
 function isZeroDec(val) {
   const n = toNum(val, NaN);
@@ -113,6 +133,10 @@ function fmtMarginPct(raw) {
   const s = String(raw || "").trim();
   if (!s) return "";
   return s.endsWith("%") ? s : `${s}%`;
+}
+
+function fmtMoney(val, ccy) {
+  return formatMoney(val, ccy).replace(/ (USD|EUR|GBP)$/, "");
 }
 
 function moneyCell(val, ccy = "USD") {
@@ -164,35 +188,75 @@ function humanStatusLabel(status) {
   return String(status || "—").replaceAll("_", " ");
 }
 
-function resetSignOff(container) {
-  viewState.confirmed = false;
-  const cb = container?.querySelector?.("#books-owner-confirm");
-  if (cb) cb.checked = false;
+function describeAction(op, p, currency) {
+  const money = (amount) => fmtMoney(amount, currency);
+  const summary = (...items) => items.filter(Boolean).join(" · ");
+  const line = p.lines?.[0];
+  switch (op) {
+    case "books.vault.create": return ["Create company", "Create and open a blank set of books in a new vault."];
+    case "books.opening.record": return ["Record opening cash", summary(p.entry_id, p.date, money(line.amount))];
+    case "books.transfer.record": return ["Post transfer", summary(p.date, `${p.from_account} → ${p.to_account}`, money(p.amount))];
+    case "books.accounts.create": return ["Add account", summary(p.code, p.name, p.account_type)];
+    case "books.accounts.deactivate": return [p.active ? "Reactivate account" : "Deactivate account", p.code];
+    case "books.po.create": return ["Create purchase order", summary(p.po_id, p.date, p.vendor_name, p.part_id, `${p.quantity} × ${money(p.unit_price)}`)];
+    case "books.po.receive": return ["Receive stock", summary(p.po_id, p.date, p.lot_id, `${p.quantity} units`)];
+    case "books.bills.record": return ["Record bill", summary(p.bill_id, p.date, p.vendor_name, money(p.amount))];
+    case "books.bills.pay": return ["Pay bill", summary(p.bill_id, p.date, `From ${p.pay_from_account}`, money(p.amount))];
+    case "books.receipts.ingest": return ["Import receipt", p.filename];
+    case "books.receipts.approve": return ["Approve receipt", summary(p.receipt_id, p.date, money(p.splits[0].amount))];
+    case "books.payroll.import": return ["Import payroll", summary(p.batch_id, p.posting_date, `Net pay ${money(line.net_pay)}`)];
+    case "books.payroll.reverse": return ["Reverse payroll", summary(p.batch_id, p.reversal_date)];
+    case "books.builds.record": return ["Record build", summary(p.work_order_id, p.date, p.finished_part, `${p.units} units`)];
+    case "books.shipments.record": return ["Record shipment", summary(p.shipment_id, p.date, p.work_order_id, `${p.units} units`)];
+    case "books.invoices.create": return ["Create invoice", summary(p.invoice_id, p.date, p.customer_name, `${line.quantity} × ${money(line.unit_price)}`, `Tax ${money(p.tax_amount)}`)];
+    case "books.payments.link": return ["Create test payment link", p.invoice_id];
+    case "books.payments.collect": return ["Record payment", summary(p.invoice_id, p.date, `To ${p.deposit_account}`, money(p.amount))];
+    case "books.payments.payout": return ["Record payout", summary(p.payout_id, p.date, `Net deposit ${money(p.net_deposit)}`)];
+    case "books.estimates.create": return ["Create estimate", summary(p.estimate_id, p.date, p.customer_name, money(line.unit_price))];
+    case "books.statements.import": return ["Import statement", summary(p.account_code, p.period_start, p.period_end, `Closing ${money(p.closing_balance)}`)];
+    case "books.statements.match": return ["Match statement line", summary(p.line_id, p.journal_entry_id)];
+    case "books.statements.create_and_match": return ["Post and match", summary(p.line_id, `Account ${p.category_account}`)];
+    case "books.reconcile.complete": return ["Lock reconciliation", summary(p.account_code, p.cutoff_date, `Closing ${money(p.statement_closing)}`)];
+    case "books.reconcile.reopen": return ["Reopen reconciliation", p.reconciliation_id];
+    case "books.quote.compare": return ["Compare quote", summary(p.baseline_work_order_id, p.date, p.proposed_part_id, money(p.proposed_unit_price))];
+    case "books.period.close": return ["Close month", `Block further postings for ${p.year}-${pad2(p.month)}.`];
+    case "books.export.accountant": return ["Export accountant package", `${p.from} to ${p.to}, including a backup of this vault.`];
+  }
 }
 
-function setInlineFeedback(container, html, { highlightSignOff = false } = {}) {
+function setInlineFeedback(container, html) {
   const slot = container?.querySelector?.("#books-inline-feedback");
   if (slot) {
     slot.innerHTML = html || "";
-  }
-  const bar = container?.querySelector?.("#books-signoff-bar");
-  if (bar && bar.classList) {
-    bar.classList.toggle("books-signoff-highlight", Boolean(highlightSignOff));
-  }
-  if (highlightSignOff) {
-    const cb = container?.querySelector?.("#books-owner-confirm");
-    cb?.focus?.();
+    slot.scrollIntoView?.({ block: "nearest" });
   }
 }
 
 export async function renderBooks(container, ctx, isStale = () => false) {
   const { api, toast } = ctx;
-  const getRole = () => ctx.role || "admin";
-  // Always require a fresh owner decision whenever Books is opened/mounted.
-  viewState.confirmed = false;
-  container.innerHTML = loadingState("Loading private SQLite Books workspace…");
+  const getRole = () => (ctx.role || "admin").toLowerCase();
+  const canPost = () => ["admin", "accountant"].includes(getRole());
+  const rail = ctx.booksRail || container;
+  const session = sessionFor(api, ctx.health);
+  const viewState = createInitialState();
+  viewState.vault = session.vault;
+  viewState.tab = TABS.find((tab) => tab.id === ctx.booksSection)?.id || session.tab;
+  let company = { name: "", detail: "" };
+  let pendingApproval = null;
+  let writing = false;
+  let revision = 0;
+  let disposed = false;
+  const stale = (ticket) => disposed || isStale() || ticket !== revision;
+  if (ctx.booksRail) {
+    rail.innerHTML = "";
+    rail.inert = false;
+  }
 
-  async function detectVaultActivePeriod(vaultSlug) {
+  function changeCompany(slug) {
+    Object.assign(viewState, createInitialState(), { vault: slug });
+  }
+
+  async function detectVaultActivePeriod(vaultSlug, ticket) {
     const [pos, builds, shipments, billsAll, invoicesAll, estimates, receipts, chkLines, cardLines] = await Promise.all([
       api.booksOp("books.po.list", { vault: vaultSlug }).catch(() => []),
       api.booksOp("books.builds.list", { vault: vaultSlug }).catch(() => []),
@@ -204,6 +268,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
       api.booksOp("books.statements.list", { vault: vaultSlug, account_code: "1100" }).catch(() => []),
       api.booksOp("books.statements.list", { vault: vaultSlug, account_code: "2050" }).catch(() => []),
     ]);
+    if (stale(ticket)) return;
     const months = extractActivityMonths({
       pos: Array.isArray(pos) ? pos : [],
       builds: Array.isArray(builds) ? builds : [],
@@ -219,7 +284,10 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     });
     viewState.availableMonths = months;
 
-    if (!viewState.manualDateVaults.has(vaultSlug)) {
+    const saved = session.dates.get(vaultSlug);
+    if (saved) {
+      Object.assign(viewState, saved, { autoPeriodNote: "" });
+    } else {
       if (months.length > 0) {
         const latestYm = months[months.length - 1];
         const [y, m] = latestYm.split("-").map(Number);
@@ -240,35 +308,43 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     }
   }
 
-  async function refresh() {
-    if (isStale()) return;
+  async function refresh(knownVaults = null) {
+    if (disposed || isStale()) return;
+    const ticket = ++revision;
+    dismissApproval();
+    viewState.lastError = null;
+    container.innerHTML = loadingState("Loading books…");
+    if (knownVaults && ctx.booksRail) {
+      publishContext(knownVaults);
+      rail.innerHTML = navigation(knownVaults);
+      bindNavigation(knownVaults, null);
+    }
     let vaultsData;
     try {
       vaultsData = await api.booksListVaults();
     } catch (err) {
-      if (isStale()) return;
-      container.innerHTML = errorBanner(err, { context: "Could not load Books vaults" });
+      if (stale(ticket)) return;
+      container.innerHTML = errorBanner(err, { context: "Could not load companies" }) + retryButton();
+      container.querySelector("#books-retry")?.addEventListener("click", () => refresh());
       return;
     }
-    if (isStale()) return;
+    if (stale(ticket)) return;
 
     const vaults = Array.isArray(vaultsData?.vaults) ? vaultsData.vaults : [];
-    const prevVault = viewState.vault;
-    if (!viewState.vault || !vaults.some((v) => v.slug === viewState.vault)) {
-      viewState.vault = vaults[0]?.slug || "";
-      if (viewState.vault !== prevVault) {
-        viewState.confirmed = false;
-        viewState.taxQuote = null;
-        viewState.lastExport = null;
-        viewState.lastPayroll = null;
-      }
+    const requested = viewState.vault || viewState.missingVault;
+    if (requested && !vaults.some((v) => v.slug === requested)) {
+      changeCompany("");
+      viewState.missingVault = requested;
+    } else {
+      viewState.vault = requested || vaults[0]?.slug || "";
+      viewState.missingVault = "";
     }
 
     let snapshot = null;
     if (viewState.vault) {
       try {
-        await detectVaultActivePeriod(viewState.vault);
-        if (isStale()) return;
+        await detectVaultActivePeriod(viewState.vault, ticket);
+        if (stale(ticket)) return;
 
         const [
           summary,
@@ -330,82 +406,64 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           reconcile,
         };
       } catch (err) {
+        if (stale(ticket)) return;
         viewState.lastError = err;
       }
     }
 
-    if (isStale()) return;
+    if (stale(ticket)) return;
     renderShell(vaults, snapshot);
     bindEvents(vaults, snapshot);
   }
 
-  async function runMutation(op, payload, successMsg, { resetVaultAfter = false, onSuccess = null } = {}) {
-    viewState.lastError = null;
-    if (!viewState.confirmed) {
-      // Preserve every typed form value in the DOM — update inline feedback in place without re-rendering!
-      const msg =
-        "Review your entries below, check Owner Sign-Off to confirm this single posting, and submit again. Your typed inputs have been preserved.";
-      viewState.lastNotice = {
-        tone: "warn",
-        title: "Fresh Owner Sign-Off Required",
-        message: msg,
-      };
-      setInlineFeedback(container, banner(viewState.lastNotice), { highlightSignOff: true });
-      toast?.("Check Owner Sign-Off to confirm this posting", "warn");
-      return null;
+  function dismissApproval() {
+    pendingApproval = null;
+    const dialog = container.querySelector("#books-signoff-bar");
+    if (dialog?.open) dialog.close();
+    const checkbox = container.querySelector("#books-owner-confirm");
+    if (checkbox) checkbox.checked = false;
+    const confirm = container.querySelector("#books-confirm-action");
+    if (confirm) confirm.disabled = true;
+  }
+
+  async function confirmAction() {
+    const approval = pendingApproval;
+    if (!approval || writing || stale(approval.ticket)) return;
+    if (!canPost() || approval.role !== getRole()) {
+      dismissApproval();
+      return;
     }
+    if (!container.querySelector("#books-owner-confirm")?.checked) return;
+    dismissApproval();
+    writing = true;
+    const shell = container.querySelector(".books-shell");
+    if (shell) shell.inert = true;
+    if (ctx.booksRail) rail.inert = true;
+    setInlineFeedback(container, loadingState(`${approval.title}…`));
     try {
-      const data = await api.booksOp(op, {
-        ...payload,
-        confirmed: true,
-      });
-      // Immediately reset sign-off after every completed posting so the next action requires a fresh owner decision!
-      resetSignOff(container);
-      viewState.lastNotice = {
-        tone: "pass",
-        title: successMsg || `${op} completed`,
-        message: "Committed to private SQLite company vault. Owner Sign-Off has been reset for the next action.",
-      };
-      if (resetVaultAfter && payload.vault) {
-        viewState.vault = payload.vault;
-      }
-      if (typeof onSuccess === "function") {
-        onSuccess(data);
-      }
-      toast?.(successMsg || `${op} saved`, "pass");
-      await refresh();
-      return data;
+      await approval.commit();
     } catch (err) {
-      // Preserve typed form inputs on rejection so the owner can correct the value and retry cleanly!
-      viewState.lastError = err;
-      resetSignOff(container);
-      setInlineFeedback(container, errorBanner(err, { context: "Books Operation Rejected" }), {
-        highlightSignOff: false,
-      });
-      toast?.(err?.message || `Failed: ${op}`, "danger");
-      return null;
+      if (stale(approval.ticket)) return;
+      setInlineFeedback(container, errorBanner(err, { context: `Could not complete “${approval.title}”` }));
+      toast?.(err?.message || "Could not save changes", "danger");
+    } finally {
+      writing = false;
+      if (shell) shell.inert = false;
+      if (ctx.booksRail && !disposed && !isStale()) rail.inert = false;
     }
   }
 
-  async function runSeparateFictionalSampleCompany() {
-    if (!viewState.confirmed) {
-      viewState.lastNotice = {
-        tone: "warn",
-        title: "Fresh Owner Sign-Off Required",
-        message:
-          "Check Owner Sign-Off to create a separate fictional sample company vault (your existing real vaults are never modified).",
-      };
-      setInlineFeedback(container, banner(viewState.lastNotice), { highlightSignOff: true });
-      toast?.("Check Owner Sign-Off first", "warn");
-      return;
-    }
-    viewState.walkthroughRunning = true;
-    viewState.walkthroughLog = [];
-    viewState.lastError = null;
-    const slug = `sample-workshop-${Date.now().toString(36).slice(-5)}`;
+  async function runSeparateFictionalSampleCompany(slug) {
+    const log = [];
+    const ticket = revision;
+    const role = getRole();
+    const run = (op, payload) => {
+      if (stale(ticket) || getRole() !== role) throw new Error("The active view or role changed.");
+      return api.booksOp(op, payload);
+    };
     const step = async (label, op, payload) => {
-      const res = await api.booksOp(op, { ...payload, confirmed: true });
-      viewState.walkthroughLog.push(`${label} ✓`);
+      const res = await run(op, { ...payload, confirmed: true });
+      log.push(`${label} ✓`);
       return res;
     };
 
@@ -419,8 +477,6 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         linked_cad_project: "examples/pump-mount",
         country_iso2: "US",
       });
-      viewState.vault = slug;
-      viewState.manualDateVaults.delete(slug);
 
       await step("2. Opening checking balance ($1,000)", "books.opening.record", {
         vault: slug,
@@ -574,13 +630,13 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         closing_balance: "0.00",
       });
 
-      const chkLines = await api.booksOp("books.statements.list", { vault: slug, account_code: "1100" });
+      const chkLines = await run("books.statements.list", { vault: slug, account_code: "1100" });
       let b3Id = null;
       for (const l of chkLines || []) {
         if (l.external_id === "B3") {
           b3Id = l.line_id;
         } else if (l.suggested_matches?.[0]?.journal_entry_id) {
-          await api.booksOp("books.statements.match", {
+          await run("books.statements.match", {
             vault: slug,
             line_id: l.line_id,
             journal_entry_id: l.suggested_matches[0].journal_entry_id,
@@ -588,10 +644,10 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           });
         }
       }
-      const cardLines = await api.booksOp("books.statements.list", { vault: slug, account_code: "2050" });
+      const cardLines = await run("books.statements.list", { vault: slug, account_code: "2050" });
       for (const l of cardLines || []) {
         if (l.suggested_matches?.[0]?.journal_entry_id) {
-          await api.booksOp("books.statements.match", {
+          await run("books.statements.match", {
             vault: slug,
             line_id: l.line_id,
             journal_entry_id: l.suggested_matches[0].journal_entry_id,
@@ -599,7 +655,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           });
         }
       }
-      viewState.walkthroughLog.push(
+      log.push(
         `16. Matched checking & card lines (repeat skipped ${dupChk.duplicate_skipped_count}) ✓`,
       );
 
@@ -619,7 +675,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         statement_opening: "1000.00",
         statement_closing: "1325.00",
       });
-      await api.booksOp("books.reconcile.complete", {
+      await run("books.reconcile.complete", {
         vault: slug,
         reconciliation_id: "REC-2050-2026-06",
         account_code: "2050",
@@ -634,243 +690,205 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         month: 6,
       });
 
-      viewState.confirmed = false;
-      viewState.lastNotice = {
-        tone: "pass",
-        title: `Created separate fictional sample company '${slug}'`,
-        message: "Every number below is computed live from its isolated SQLite vault. Owner Sign-Off has been reset.",
-      };
-      toast?.(`Fictional sample company '${slug}' ready`, "pass");
-    } catch (err) {
-      viewState.confirmed = false;
-      viewState.lastError = err;
-      toast?.(err?.message || "Sample company run failed", "danger");
-    } finally {
-      viewState.walkthroughRunning = false;
+      if (disposed || isStale()) return;
+      changeCompany(slug);
+      viewState.walkthroughLog = log;
+      toast?.("Sample company created", "pass");
       await refresh();
+    } catch (err) {
+      throw new Error(`Sample company ${slug} stopped after ${log.length} steps. ${err.message}`);
     }
   }
 
+  function retryButton() {
+    return '<button class="btn" type="button" id="books-retry">Try again</button>';
+  }
+
+  function companyOptions(vaults) {
+    const prompt = viewState.vault ? "" : '<option value="" disabled selected>Choose a company</option>';
+    return prompt + vaults.map((v) => {
+      const { name, detail } = companyDetails(v);
+      return `<option value="${esc(v.slug)}" ${v.slug === viewState.vault ? "selected" : ""}>${esc(name)} · ${esc(detail)}</option>`;
+    }).join("");
+  }
+
+  function navigation(vaults) {
+    const canSwitch = vaults.length > 1;
+    const companyScope = !vaults.length
+      ? '<span class="muted">No companies yet</span>'
+      : canSwitch
+        ? `<label class="books-picker">
+            <strong class="source-name">${esc(company.name || "Choose a company")}</strong>
+            <span class="source-detail">${esc(company.detail)}</span>
+            <select id="books-vault-select" aria-label="Company" title="${esc(company.name || "Choose a company")}">${companyOptions(vaults)}</select>
+          </label>`
+        : `<div class="books-company-static" data-vault="${esc(viewState.vault || vaults[0]?.slug || "")}">
+            <strong class="source-name">${esc(company.name || "Choose a company")}</strong>
+            <span class="source-detail">${esc(company.detail)}</span>
+          </div>`;
+    return `
+      <div class="books-company source-block">
+        <div class="source-label">Company</div>
+        ${companyScope}
+      </div>
+      ${viewState.vault ? `<div class="nav-group books-sections" role="group" aria-label="Books sections">
+        ${TABS.map((tab) => {
+          const selected = tab.id === viewState.tab;
+          return `<button type="button" id="books-tab-${tab.id}" class="nav-item${selected ? " active" : ""}"
+                    data-books-tab="${tab.id}" ${selected ? 'aria-current="page"' : ""} aria-label="${esc(tab.label)}" title="${esc(tab.label)}">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${tab.icon}"/></svg>
+                    <span class="nav-label">${esc(tab.label)}</span>
+                  </button>`;
+        }).join("")}
+      </div>` : ""}`;
+  }
+
+  function periodControls({ activeYm, periodStatus, isPeriodClosed }) {
+    const current = currentMonthRange();
+    const [year, month] = activeYm.split("-").map(Number);
+    const full = monthRange(year, month);
+    const custom = viewState.from !== full.from || viewState.to !== full.to;
+    const months = [...new Set([...viewState.availableMonths, current.ym, activeYm])].sort().reverse();
+    const options = months.map((ym) => {
+      const [y, m] = ym.split("-").map(Number);
+      const label = new Date(y, m - 1, 1).toLocaleDateString("en-US", { month: "long", year: "numeric" });
+      return `<option value="${esc(ym)}" ${!custom && ym === activeYm ? "selected" : ""}>${esc(label)}</option>`;
+    }).join("");
+    return `
+      <div class="books-period">
+        <select id="books-period-jump" aria-label="Reporting month" title="${esc(viewState.autoPeriodNote || "Reporting month")}">
+          ${custom ? '<option value="" disabled selected>Custom range</option>' : ""}${options}
+        </select>
+        <label>From <input id="books-from" type="date" value="${esc(viewState.from)}" required></label>
+        <label>To <input id="books-to" type="date" value="${esc(viewState.to)}" required></label>
+        <span class="books-period-status" title="Period ${esc(activeYm)}: ${esc(humanStatusLabel(periodStatus))}">
+          ${badge(humanStatusLabel(periodStatus), isPeriodClosed ? "neutral" : booksTone(periodStatus))}
+        </span>
+      </div>`;
+  }
+
+  function companyActions() {
+    return `
+      <details class="books-tools">
+        <summary class="btn">Company tools</summary>
+        <div class="books-tool-list">
+          <a href="${esc(api.booksVaultDownloadUrl(viewState.vault))}" download>Download backup (.tar.gz)</a>
+          <button type="button" data-books-write id="books-toggle-create" aria-controls="books-create-company" aria-expanded="false">Create blank company</button>
+          <button type="button" data-books-write id="books-run-sample">Create separate sample company</button>
+        </div>
+      </details>`;
+  }
+
+  function createCompanyForm(first) {
+    return `
+      <section class="card books-create" id="books-create-company" ${first ? "" : "hidden"}>
+        <div class="card-header">
+          <strong>Create a blank company</strong>
+          ${first ? "" : '<button class="btn btn-sm" type="button" id="books-cancel-create">Cancel</button>'}
+        </div>
+        <div class="card-body">
+          <form id="books-create-vault-form">
+            <label>Legal name<input name="legal_name" type="text" class="input" required></label>
+            <label>Company code<input name="company_code" type="text" class="input" required placeholder="e.g. SHOP01"></label>
+            <label>Currency
+              <select name="currency" class="input">
+                <option>USD</option><option>EUR</option><option>GBP</option><option>CAD</option><option>MXN</option>
+              </select>
+            </label>
+            <label>Vault name<input name="vault" type="text" class="input" required placeholder="e.g. workshop-2026"></label>
+            <label>CAD project (optional)<input name="linked_cad_project" type="text" class="input" placeholder="Project path"></label>
+            <button type="submit" class="btn btn-primary">Create company</button>
+          </form>
+        </div>
+      </section>
+      ${first ? `<div class="books-sample">
+        <div><strong>Explore with sample data</strong>
+          <p class="muted">Try a fictional workshop in a separate company with its own books.</p>
+        </div>
+        <button type="button" data-books-write id="books-run-sample" class="btn">Create sample company</button>
+      </div>` : ""}`;
+  }
+
+  let lastContext;
+  function publishContext(vaults) {
+    const tab = TABS.find((t) => t.id === viewState.tab);
+    company = companyDetails(vaults.find((v) => v.slug === viewState.vault));
+    if (viewState.vault) {
+      session.vault = viewState.vault;
+      try {
+        if (session.key) globalThis.sessionStorage?.setItem(session.key, session.vault);
+      } catch {
+        // The in-memory session still holds the selected company.
+      }
+    }
+    session.tab = viewState.tab;
+    if (!lastContext || lastContext.slug !== viewState.vault || lastContext.id !== tab.id || lastContext.company !== company.name) {
+      lastContext = { company: company.name, section: tab.label, id: tab.id, slug: viewState.vault };
+      ctx.setBooksContext?.(lastContext);
+    }
+    return tab;
+  }
+
   function renderShell(vaults, snap) {
-    const role = (getRole?.() || "admin").toLowerCase();
-    const isAgent = role === "agent" || role === "auditor";
+    const first = !vaults.length;
+    const tab = publishContext(vaults);
+    const railHtml = navigation(vaults);
+    if (ctx.booksRail) rail.innerHTML = railHtml;
+
+    if (viewState.missingVault && !first) {
+      container.innerHTML = `<div class="books-shell">
+        ${ctx.booksRail ? "" : railHtml}
+        <h1 class="view-title">Choose a company</h1>
+        <p role="alert">The vault “${esc(viewState.missingVault)}” is unavailable. Choose another company to continue.</p>
+        <select id="books-choose-company" aria-label="Choose another company">${companyOptions(vaults)}</select>
+      </div>`;
+      return;
+    }
+
     const ccy = snap?.summary?.meta?.currency || snap?.summary?.currency || "USD";
     const periodStatus = String(snap?.dashboard?.period_status || "open").toLowerCase();
     const isPeriodClosed = periodStatus === "closed" || periodStatus === "soft_closed";
-    const activeYm = String(viewState.to || "").slice(0, 7);
-
-    const vaultOptions = vaults
-      .map((v) => {
-        const m = v.summary?.meta || v.summary || {};
-        return `<option value="${esc(v.slug)}" ${v.slug === viewState.vault ? "selected" : ""}>${esc(m.legal_name || v.slug)} (${esc(m.company_code || v.slug)} · ${esc(m.currency || "USD")})</option>`;
-      })
-      .join("");
-
-    const tabsHtml = TABS.map(
-      (t) =>
-        `<button type="button" class="btn btn-sm ${viewState.tab === t.id ? "btn-primary" : "btn-subtle"}" data-books-tab="${esc(t.id)}">${esc(t.label)}</button>`,
-    ).join("");
-
-    const curRange = currentMonthRange();
-    const periodJumpOptions = [
-      ...viewState.availableMonths.map(
-        (ym) => `<option value="${esc(ym)}" ${ym === activeYm ? "selected" : ""}>Recorded: ${esc(ym)}</option>`,
-      ),
-      ...(viewState.availableMonths.includes(curRange.ym)
-        ? []
-        : [`<option value="${esc(curRange.ym)}" ${curRange.ym === activeYm ? "selected" : ""}>Current: ${esc(curRange.ym)}</option>`]),
-    ].join("");
-
-    const providerBannerHtml = `
-      <div class="card" style="margin-bottom: var(--card-gap);">
-        <div class="card-header" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;">
-          <div>
-            <h2 style="margin:0;font-size:1.15rem;">Small-Business Books</h2>
-            <div class="muted" style="font-size:0.85rem;">
-              One portable private SQLite vault per customer — real double-entry GL, FIFO stock &amp; attachments, zero live credentials.
+    const activeYm = viewState.to.slice(0, 7);
+    const period = { activeYm, periodStatus, isPeriodClosed };
+    const message = viewState.lastError
+      ? errorBanner(viewState.lastError, { context: snap ? "Could not save changes" : "Could not load books" })
+      : viewState.lastNotice ? banner(viewState.lastNotice) : "";
+    container.innerHTML = `
+      <div class="books-shell">
+        ${ctx.booksRail ? "" : `<div class="books-inline-nav">${railHtml}</div>`}
+        <header class="books-heading">
+          <h1 class="view-title" tabindex="-1">${first ? "Set up your books" : esc(tab.label)}</h1>
+          ${snap ? periodControls(period) : ""}
+          ${!first ? companyActions() : ""}
+        </header>
+        ${!canPost() ? banner({
+          tone: "info",
+          title: `Read-Only Role (${getRole()})`,
+          message: "You can review the books. An admin or accountant can record changes.",
+        }) : ""}
+        <div id="books-inline-feedback" aria-live="polite">${message}</div>
+        ${!first && !snap ? retryButton() : ""}
+        ${createCompanyForm(first)}
+        ${snap && isPeriodClosed ? `<p class="books-closed-note">Posting is blocked for ${esc(activeYm)}. Choose an open month to record changes.</p>` : ""}
+        ${snap ? renderTabBody(snap, ccy, period) : ""}
+        ${viewState.walkthroughLog.length ? `
+          <details class="card books-log">
+            <summary class="card-header">Sample company activity · ${viewState.walkthroughLog.length} steps</summary>
+            <div class="card-body">${viewState.walkthroughLog.map((line) => `<div>${esc(line)}</div>`).join("")}</div>
+          </details>` : ""}
+        <dialog id="books-signoff-bar" aria-labelledby="books-action-title">
+          <div class="books-approval">
+            <div class="control-label">Owner Sign-Off</div>
+            <h2 id="books-action-title" class="view-title"></h2>
+            <div id="books-action-details"></div>
+            <label><input type="checkbox" id="books-owner-confirm" ${canPost() ? "" : "disabled"}> I approve this action.</label>
+            <div class="view-actions">
+              <button type="button" class="btn" id="books-cancel-action" autofocus>Cancel</button>
+              <button type="button" class="btn btn-primary" id="books-confirm-action" disabled>Confirm</button>
             </div>
           </div>
-          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
-            ${
-              vaults.length
-                ? `<select id="books-vault-select" class="top-select" aria-label="Active private company vault">${vaultOptions}</select>`
-                : `<span class="badge badge-info">No vaults yet</span>`
-            }
-            <button type="button" id="books-toggle-create" class="btn btn-sm btn-primary">+ Blank Company Vault</button>
-            ${
-              viewState.vault
-                ? `<a class="btn btn-sm btn-subtle" href="${esc(api.booksVaultDownloadUrl(viewState.vault))}" download>Download .tar.gz Backup</a>`
-                : ""
-            }
-          </div>
-        </div>
-        <div id="books-signoff-bar" class="card-body" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding-top:10px;padding-bottom:10px;">
-          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
-            ${badge("SQLite Vault + Attachments: Local", "pass")}
-            ${badge("CSV / OFX / OCR / PDF: Local", "pass")}
-            ${badge("Bank Feeds / Stripe / Payroll / Tax Filing: Sandbox & Import Boundary", "info")}
-            <button type="button" id="books-run-sample" class="btn btn-sm btn-subtle" title="Creates a separate fictional sample company vault without modifying any existing company" ${viewState.walkthroughRunning ? "disabled" : ""}>
-              ${viewState.walkthroughRunning ? "Creating Sample Company…" : "Sandbox: Separate Sample Company"}
-            </button>
-          </div>
-          <label style="display:inline-flex;flex-direction:row;align-items:center;gap:6px;font-size:0.85rem;cursor:pointer;color:var(--fg);">
-            <input type="checkbox" id="books-owner-confirm" ${viewState.confirmed ? "checked" : ""} ${isAgent ? "disabled" : ""}>
-            <span><strong>Owner Sign-Off</strong> (fresh confirmation required per posting)</span>
-          </label>
-        </div>
-      </div>
-    `;
-
-    const rbacWarn = isAgent
-      ? banner({
-          tone: "warn",
-          title: `Read-Only Role (${role})`,
-          message:
-            "Agents and Auditors can inspect books and draft previews, but cannot post accounting changes. Switch RBAC Role to Admin or Accountant in the header to post.",
-        })
-      : "";
-
-    const noticeHtml = viewState.lastNotice ? banner(viewState.lastNotice) : "";
-    const errHtml = viewState.lastError
-      ? errorBanner(viewState.lastError, { context: "Books Operation Rejected" })
-      : "";
-
-    const createVaultHtml =
-      viewState.showCreateVault || !vaults.length
-        ? `
-      <div class="card" style="margin-bottom: var(--card-gap);">
-        <div class="card-header"><strong>Create Blank Private Company Vault</strong></div>
-        <div class="card-body">
-          <form id="books-create-vault-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;align-items:end;">
-            <label>Vault Slug<input name="vault" type="text" class="input" required placeholder="e.g. workshop-2026" value=""></label>
-            <label>Company Code<input name="company_code" type="text" class="input" required placeholder="e.g. SHOP01" value=""></label>
-            <label>Legal Name<input name="legal_name" type="text" class="input" required placeholder="Company legal name" value=""></label>
-            <label>Currency
-              <select name="currency" class="input">
-                <option value="USD" selected>USD</option>
-                <option value="EUR">EUR</option>
-                <option value="GBP">GBP</option>
-                <option value="CAD">CAD</option>
-                <option value="MXN">MXN</option>
-              </select>
-            </label>
-            <label>Linked CAD Project (optional)<input name="linked_cad_project" type="text" class="input" placeholder="Optional CAD project path" value=""></label>
-            <button type="submit" class="btn btn-primary">Create Blank Vault</button>
-          </form>
-        </div>
-      </div>`
-        : "";
-
-    const walkthroughHtml = viewState.walkthroughLog.length
-      ? `<details class="card" style="margin-bottom: var(--card-gap);">
-           <summary class="card-header" style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;list-style:none;">
-             <strong>Isolated Fictional Sample Company Log</strong>
-             <span style="display:inline-flex;gap:8px;align-items:center;">${badge(`${viewState.walkthroughLog.length} steps`, "pass")} <span class="muted" style="font-size:0.78rem;">click to expand</span></span>
-           </summary>
-           <div class="card-body mono" style="font-size:0.8rem;display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:4px;">
-             ${viewState.walkthroughLog.map((line) => `<div>${esc(line)}</div>`).join("")}
-           </div>
-         </details>`
-      : "";
-
-    let bodyHtml = "";
-    if (!snap) {
-      bodyHtml = emptyState(
-        "Start a Private Company Vault",
-        "Create a blank SQLite company above (requiring Owner Sign-Off) or spin up a separate fictional sample company from the Sandbox button.",
-      );
-    } else {
-      const closedBanner = isPeriodClosed
-        ? banner({
-            tone: "info",
-            title: `Period ${activeYm} is ${humanStatusLabel(periodStatus)}`,
-            message:
-              "Historical postings into a closed month are blocked. You can inspect statements, PDFs, margin traces, backups, or compare non-GL future quotes — or switch the period above to an open month for new transactions.",
-          })
-        : "";
-
-      bodyHtml = `
-        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:var(--card-gap);">
-          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
-            ${tabsHtml}
-            ${badge(`Period ${activeYm}: ${humanStatusLabel(periodStatus)}`, booksTone(periodStatus))}
-          </div>
-          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:0.85rem;">
-            ${
-              periodJumpOptions
-                ? `<select id="books-period-jump" class="input" style="width:auto;" aria-label="Jump to recorded month">${periodJumpOptions}</select>`
-                : ""
-            }
-            <label style="display:inline-flex;flex-direction:row;align-items:center;gap:4px;">From <input id="books-from" type="date" class="input" style="width:auto;" value="${esc(viewState.from)}"></label>
-            <label style="display:inline-flex;flex-direction:row;align-items:center;gap:4px;">To <input id="books-to" type="date" class="input" style="width:auto;" value="${esc(viewState.to)}"></label>
-            <select id="books-basis" class="input" style="width:auto;" aria-label="Statement focus">
-              <option value="accrual" ${viewState.basis === "accrual" ? "selected" : ""}>Accrual Profit &amp; Loss</option>
-              <option value="cash" ${viewState.basis === "cash" ? "selected" : ""}>Bank Activity Focus</option>
-            </select>
-          </div>
-        </div>
-        ${
-          viewState.autoPeriodNote
-            ? `<div class="muted" style="font-size:0.8rem;margin-top:-10px;margin-bottom:10px;">${esc(viewState.autoPeriodNote)}</div>`
-            : ""
-        }
-        ${closedBanner}
-        ${renderTabBody(snap, ccy, { isPeriodClosed, periodStatus, activeYm })}
-      `;
-    }
-
-    container.innerHTML = `
-      <style>
-        .books-shell form label {
-          display: flex;
-          flex-direction: column;
-          gap: 4px;
-          font-size: 11px;
-          font-weight: 600;
-          color: var(--fg-2);
-          min-width: 0;
-        }
-        .books-shell .input {
-          width: 100%;
-          min-height: var(--input-h);
-          background: var(--input-bg);
-          color: var(--fg);
-          border: 1px solid var(--line-strong);
-          border-radius: var(--radius-sm);
-          padding: 5px 8px;
-          font-size: var(--table-fs);
-          box-sizing: border-box;
-        }
-        .books-shell textarea.input {
-          min-height: 76px;
-          resize: vertical;
-        }
-        .books-shell .kpi-grid {
-          grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-        }
-        .books-shell .kpi-grid.books-kpi-6 {
-          grid-template-columns: repeat(3, minmax(0, 1fr));
-        }
-        .books-signoff-highlight {
-          outline: 2px solid var(--warn);
-          background: var(--warn-bg);
-          border-radius: var(--radius-sm);
-        }
-        @media (max-width: 960px) {
-          .books-shell .kpi-grid.books-kpi-6 {
-            grid-template-columns: repeat(2, minmax(0, 1fr));
-          }
-        }
-      </style>
-      <div class="books-shell">
-        ${providerBannerHtml}
-        ${rbacWarn}
-        <div id="books-inline-feedback">${noticeHtml}${errHtml}</div>
-        ${createVaultHtml}
-        ${walkthroughHtml}
-        ${bodyHtml}
-      </div>
-    `;
+        </dialog>
+      </div>`;
   }
 
   function renderTabBody(snap, ccy, periodCtx) {
@@ -925,79 +943,87 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     const bankCardOpts = activeAccountOptions(accounts, ["Bank", "CreditCard"], "Select bank/card…");
 
     return `
-      <div class="kpi-grid books-kpi-6" style="margin-bottom: var(--card-gap);">
-        ${kpiCard({ label: "Checking Cash (1100)", value: fmtMoney(st.checking_balance, ccy), meta: `All bank accounts: ${fmtMoney(cf.ending_bank_cash, ccy)}` })}
-        ${kpiCard({ label: "Inventory Value", value: fmtMoney(stockVal, ccy), meta: `${fmtQty(stockUnits, "units")} · GL ${snap.stock?.reconciles_to_gl ? "reconciled" : "mismatch"}`, badgeText: snap.stock?.reconciles_to_gl ? "GL tied" : "mismatch", badgeTone: snap.stock?.reconciles_to_gl ? "pass" : "danger" })}
-        ${kpiCard({ label: "Sales Revenue", value: fmtMoney(is.total_revenue, ccy), meta: `COGS ${fmtMoney(is.total_cogs, ccy)} · Gross ${fmtMoney(is.gross_margin, ccy)}` })}
-        ${kpiCard({ label: "Accrual Net Income", value: fmtMoney(is.net_income, ccy), meta: `Proc fees ${fmtMoney(st.processor_fees, ccy)} · Bank fees ${fmtMoney(st.bank_fees, ccy)}`, tone: toNum(is.net_income, 0) >= 0 ? "pass" : "danger" })}
-        ${kpiCard({ label: "Total Assets", value: fmtMoney(bs.total_assets, ccy), meta: `Opening equity ${fmtMoney(st.opening_equity_balance, ccy)} · Tax payable ${fmtMoney(st.tax_payable_balance, ccy)}` })}
-        ${kpiCard({ label: "Ledger Integrity", value: fmtMoney(st.ledger_imbalance, ccy), meta: `AP ${fmtMoney(openAp, ccy)} · AR ${fmtMoney(openAr, ccy)} · Card ${fmtMoney(st.card_balance, ccy)}`, badgeText: imbalZero ? "balanced" : "unbalanced", badgeTone: imbalZero ? "pass" : "danger" })}
-      </div>
+      <section class="card books-overview" aria-label="Period summary">
+        <dl class="books-totals">
+          <div><dt>Bank cash</dt><dd>${esc(fmtMoney(cf.ending_bank_cash, ccy))}</dd></div>
+          <div><dt>Inventory value</dt><dd>${esc(fmtMoney(stockVal, ccy))}</dd></div>
+          <div><dt>Sales revenue</dt><dd>${esc(fmtMoney(is.total_revenue, ccy))}</dd></div>
+          <div><dt>Net income (accrual)</dt><dd class="${toNum(is.net_income, 0) < 0 ? "text-danger" : ""}">${esc(fmtMoney(is.net_income, ccy))}</dd></div>
+        </dl>
+      </section>
 
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:var(--card-gap);margin-bottom:var(--card-gap);">
+      <div class="books-columns">
         <div class="card">
-          <div class="card-header"><strong>Accrual Income Statement (${esc(viewState.from)} → ${esc(viewState.to)})</strong> ${badge("Accrual", "info")}</div>
-          <div class="card-body">
+          <div class="card-header">
+            <strong>Income and cash movement</strong>
+            <select id="books-basis" aria-label="Show first">
+              <option value="accrual" ${viewState.basis === "accrual" ? "selected" : ""}>Profit and loss first</option>
+              <option value="cash" ${viewState.basis === "cash" ? "selected" : ""}>Bank activity first</option>
+            </select>
+          </div>
+          <div class="card-body books-statements ${viewState.basis === "cash" ? "books-cash-first" : ""}">
             <table class="data-table">
+              <caption>Accrual income statement</caption>
               <thead><tr><th>Line</th><th class="num">Amount</th></tr></thead>
               <tbody>
-                <tr><td>Product &amp; Service Revenue</td><td class="num">${moneyCell(is.total_revenue, ccy)}</td></tr>
-                <tr><td>Cost of Goods Sold (FIFO)</td><td class="num">${moneyCell(is.total_cogs, ccy)}</td></tr>
-                <tr><td><strong>Gross Profit</strong></td><td class="num"><strong>${moneyCell(is.gross_margin, ccy)}</strong></td></tr>
-                <tr><td>Payment Processing Fees (6200)</td><td class="num">${moneyCell(st.processor_fees, ccy)}</td></tr>
-                <tr><td>Bank Service Fees (6210)</td><td class="num">${moneyCell(st.bank_fees, ccy)}</td></tr>
-                <tr><td>Total Operating Expenses</td><td class="num">${moneyCell(is.total_operating_expenses, ccy)}</td></tr>
-                <tr><td><strong>Accrual Net Income</strong></td><td class="num"><strong>${moneyCell(is.net_income, ccy)}</strong></td></tr>
+                <tr><td>Product and service revenue</td><td class="num">${moneyCell(is.total_revenue, ccy)}</td></tr>
+                <tr><td>Cost of goods sold</td><td class="num">${moneyCell(is.total_cogs, ccy)}</td></tr>
+                <tr><td><strong>Gross profit</strong></td><td class="num"><strong>${moneyCell(is.gross_margin, ccy)}</strong></td></tr>
+                <tr><td>Payment processing fees</td><td class="num">${moneyCell(st.processor_fees, ccy)}</td></tr>
+                <tr><td>Bank fees</td><td class="num">${moneyCell(st.bank_fees, ccy)}</td></tr>
+                <tr><td>Operating expenses</td><td class="num">${moneyCell(is.total_operating_expenses, ccy)}</td></tr>
+                <tr><td><strong>Net income (accrual)</strong></td><td class="num"><strong>${moneyCell(is.net_income, ccy)}</strong></td></tr>
               </tbody>
             </table>
-            <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line);">
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-                <strong style="font-size:0.86rem;">Bank Activity (Excludes Opening Funding)</strong>
-                ${badge("Cash Movement Only", "neutral")}
-              </div>
+            <div>
               <table class="data-table">
+                <caption>Bank activity excluding opening funding</caption>
                 <tbody>
-                  <tr><td>Bank Receipts</td><td class="num">${moneyCell(bankAct.cash_receipts_revenue, ccy)}</td></tr>
-                  <tr><td>Bank Disbursements</td><td class="num">${moneyCell(bankAct.cash_disbursements_expense, ccy)}</td></tr>
-                  <tr><td><strong>Net Cash Movement</strong></td><td class="num"><strong>${moneyCell(bankAct.net_cash_income, ccy)}</strong></td></tr>
+                  <tr><td>Bank receipts</td><td class="num">${moneyCell(bankAct.cash_receipts_revenue, ccy)}</td></tr>
+                  <tr><td>Bank payments</td><td class="num">${moneyCell(bankAct.cash_disbursements_expense, ccy)}</td></tr>
+                  <tr><td><strong>Net cash movement</strong></td><td class="num"><strong>${moneyCell(bankAct.net_cash_income, ccy)}</strong></td></tr>
                 </tbody>
               </table>
-              <div class="muted" style="font-size:0.78rem;margin-top:6px;">
-                Bank activity tracks settled bank cash inflows minus outflows (excluding opening owner funding). It is not accrual profit or taxable cash earnings — differences include unsold stock (${moneyCell(stockVal, ccy)}) and unremitted sales tax (${moneyCell(st.tax_payable_balance, ccy)}).
-              </div>
+              <p class="muted">Settled cash can differ from profit because of inventory and unpaid sales tax.</p>
             </div>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-header"><strong>Balance Sheet &amp; Multi-Bank Cash Flow</strong> ${badge(bs.is_balanced ? "balanced" : "unbalanced", bs.is_balanced ? "pass" : "danger")}</div>
-          <div class="card-body">
+          <div class="card-header">
+            <strong>Balance sheet</strong>
+            ${!imbalZero ? badge(`Ledger difference ${fmtMoney(st.ledger_imbalance, ccy)}`, "danger")
+              : badge(bs.is_balanced ? "Ledger balanced" : "Balance sheet mismatch", bs.is_balanced ? "pass" : "danger")}
+          </div>
+          <div class="card-body books-statements">
             <table class="data-table">
-              <thead><tr><th>Account / Bucket</th><th class="num">Balance</th></tr></thead>
+              <caption>Assets, liabilities and equity</caption>
+              <thead><tr><th>Account</th><th class="num">Balance</th></tr></thead>
               <tbody>
-                <tr><td>Checking (1100)</td><td class="num">${moneyCell(st.checking_balance, ccy)}</td></tr>
-                <tr><td>Processor Clearing (1150)</td><td class="num">${moneyCell(st.processor_balance, ccy)}</td></tr>
-                <tr><td>Accounts Receivable (1200)</td><td class="num">${moneyCell(openAr, ccy)}</td></tr>
-                <tr><td>Inventory (1300–1320)</td><td class="num">${moneyCell(stockVal, ccy)}</td></tr>
-                <tr><td><strong>Total Assets</strong></td><td class="num"><strong>${moneyCell(bs.total_assets, ccy)}</strong></td></tr>
-                <tr><td>Credit Card (2050)</td><td class="num">${moneyCell(st.card_balance, ccy)}</td></tr>
-                <tr><td>Accounts Payable (2100) / Receipt Clearing (2110)</td><td class="num">${moneyCell(openAp, ccy)} / ${moneyCell(st.receipt_clearing_balance, ccy)}</td></tr>
-                <tr><td>Sales Tax Payable (2200)</td><td class="num">${moneyCell(st.tax_payable_balance, ccy)}</td></tr>
-                <tr><td>Opening Equity (3000)</td><td class="num">${moneyCell(st.opening_equity_balance, ccy)}</td></tr>
+                <tr><td>Checking</td><td class="num">${moneyCell(st.checking_balance, ccy)}</td></tr>
+                <tr><td>Processor clearing</td><td class="num">${moneyCell(st.processor_balance, ccy)}</td></tr>
+                <tr><td>Accounts receivable</td><td class="num">${moneyCell(openAr, ccy)}</td></tr>
+                <tr><td>Inventory · ${esc(fmtQty(stockUnits, "units"))} ${snap.stock?.reconciles_to_gl ? "" : badge("Mismatch", "danger")}</td><td class="num">${moneyCell(stockVal, ccy)}</td></tr>
+                <tr><td><strong>Total assets</strong></td><td class="num"><strong>${moneyCell(bs.total_assets, ccy)}</strong></td></tr>
+                <tr><td>Credit card</td><td class="num">${moneyCell(st.card_balance, ccy)}</td></tr>
+                <tr><td>Accounts payable</td><td class="num">${moneyCell(openAp, ccy)}</td></tr>
+                <tr><td>Receipt clearing</td><td class="num">${moneyCell(st.receipt_clearing_balance, ccy)}</td></tr>
+                <tr><td>Sales tax payable</td><td class="num">${moneyCell(st.tax_payable_balance, ccy)}</td></tr>
+                <tr><td>Opening equity</td><td class="num">${moneyCell(st.opening_equity_balance, ccy)}</td></tr>
               </tbody>
             </table>
-            <div style="margin-top:12px;">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
-                <strong style="font-size:0.85rem;">Multi-Bank Cash Flow</strong>
-                ${badge(cf.reconciles_to_gl ? "Cash == GL" : "Cash mismatch", cf.reconciles_to_gl ? "pass" : "danger")}
+            <div>
+              <div class="row-between">
+                <strong>Bank balances</strong>
+                ${badge(cf.reconciles_to_gl ? "Reconciled" : "Cash mismatch", cf.reconciles_to_gl ? "pass" : "danger")}
               </div>
               <div class="muted" style="font-size:0.8rem;margin:4px 0;">
-                Beginning ${moneyCell(cf.beginning_bank_cash, ccy)} · Net Change ${moneyCell(cf.net_change_in_cash, ccy)} · Ending ${moneyCell(cf.ending_bank_cash, ccy)}
+                Beginning ${moneyCell(cf.beginning_bank_cash, ccy)} · Net change ${moneyCell(cf.net_change_in_cash, ccy)} · Ending ${moneyCell(cf.ending_bank_cash, ccy)}
               </div>
               ${
                 bankEntries.length
                   ? `<table class="data-table" style="margin-top:4px;">
-                       <thead><tr><th>Bank Account</th><th class="num">Ending Balance</th></tr></thead>
+                       <thead><tr><th>Bank account</th><th class="num">Ending balance</th></tr></thead>
                        <tbody>
                          ${bankEntries
                            .map(
@@ -1016,31 +1042,31 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         </div>
       </div>
 
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:var(--card-gap);">
+      <div class="books-columns">
         <div class="card">
-          <div class="card-header"><strong>Opening Balances &amp; Bank / Card Transfers</strong></div>
+          <div class="card-header"><strong>Opening balance and transfers</strong></div>
           <div class="card-body" style="display:flex;flex-direction:column;gap:14px;">
             <form id="books-opening-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;align-items:end;">
               <label>Entry ID<input name="entry_id" type="text" class="input mono" placeholder="e.g. OPEN-1" value="" required></label>
               <label>Date<input name="date" type="date" class="input" value="${esc(viewState.from)}" required></label>
-              <label>Checking Cash (1100)<input name="amount" type="text" class="input mono" placeholder="0.00" value="" required></label>
-              <button type="submit" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled title=\"Period is closed\"" : ""}>Record Opening Cash</button>
+              <label>Checking cash<input name="amount" type="text" class="input mono" placeholder="0.00" value="" required></label>
+              <button type="submit" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled title=\"Period is closed\"" : ""}>Record opening cash</button>
             </form>
             <form id="books-transfer-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:8px;align-items:end;">
               <label>Transfer ID<input name="transfer_id" type="text" class="input mono" placeholder="e.g. XFER-1" value="" required></label>
               <label>Date<input name="date" type="date" class="input" value="${esc(viewState.to)}" required></label>
-              <label>From Account<select name="from_account" class="input" required>${bankCardOpts}</select></label>
-              <label>To Account<select name="to_account" class="input" required>${bankCardOpts}</select></label>
+              <label>From account<select name="from_account" class="input" required>${bankCardOpts}</select></label>
+              <label>To account<select name="to_account" class="input" required>${bankCardOpts}</select></label>
               <label>Amount<input name="amount" type="text" class="input mono" placeholder="0.00" value="" required></label>
-              <button type="submit" class="btn btn-subtle btn-sm" ${isPeriodClosed ? "disabled title=\"Period is closed\"" : ""}>Post Transfer</button>
+              <button type="submit" class="btn btn-subtle btn-sm" ${isPeriodClosed ? "disabled title=\"Period is closed\"" : ""}>Post transfer</button>
             </form>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-header"><strong>Custom Chart of Accounts</strong> ${badge(`${accounts.length} accounts`, "neutral")}</div>
+          <div class="card-header"><strong>Chart of accounts</strong> ${badge(`${accounts.length} accounts`, "neutral")}</div>
           <div class="card-body">
-            <form id="books-create-account-form" style="display:grid;grid-template-columns:90px 1fr 110px 110px auto;gap:8px;align-items:end;margin-bottom:10px;">
+            <form id="books-create-account-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:8px;align-items:end;margin-bottom:10px;">
               <label>Code<input name="code" type="text" class="input mono" placeholder="e.g. 6450" value="" required></label>
               <label>Name<input name="name" type="text" class="input" placeholder="Account name" value="" required></label>
               <label>Type
@@ -1063,7 +1089,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
               </label>
               <button type="submit" class="btn btn-primary btn-sm">Add</button>
             </form>
-            <div style="max-height:220px;overflow:auto;">
+            <div class="table-wrap" style="max-height:220px;overflow:auto;">
               <table class="data-table">
                 <thead><tr><th>Code</th><th>Name</th><th>Type</th><th>Status</th><th></th></tr></thead>
                 <tbody>
@@ -1075,7 +1101,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                         <td>${esc(a.account_type)}</td>
                         <td>${badge(a.active ? "active" : "inactive", a.active ? "pass" : "warn")}</td>
                         <td>
-                          <button type="button" class="btn btn-subtle btn-sm" data-toggle-acct="${esc(a.code)}" data-active="${a.active ? "false" : "true"}">
+                          <button type="button" data-books-write class="btn btn-subtle btn-sm" data-toggle-acct="${esc(a.code)}" data-active="${a.active ? "false" : "true"}">
                             ${a.active ? "Deactivate" : "Reactivate"}
                           </button>
                         </td>
@@ -1105,9 +1131,9 @@ export async function renderBooks(container, ctx, isStale = () => false) {
       : `<input name="po_id" type="text" class="input mono" placeholder="PO ID" value="" required>`;
 
     return `
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:var(--card-gap);margin-bottom:var(--card-gap);">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:var(--card-gap);margin-bottom:var(--card-gap);">
         <div class="card">
-          <div class="card-header"><strong>Purchase Orders &amp; FIFO Receiving</strong></div>
+          <div class="card-header"><strong>Purchase orders and receiving</strong></div>
           <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
             <form id="books-po-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;align-items:end;">
               <label>PO ID<input name="po_id" type="text" class="input mono" placeholder="e.g. PO-1001" value="" required></label>
@@ -1127,7 +1153,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
               <label>Qty<input name="quantity" type="text" class="input mono" placeholder="0" value="" required></label>
               <button type="submit" class="btn btn-subtle btn-sm" ${isPeriodClosed ? "disabled" : ""}>Receive Stock</button>
             </form>
-            <table class="data-table">
+            <div class="table-wrap"><table class="data-table">
               <thead><tr><th>PO</th><th>Vendor</th><th>Part</th><th class="num">Recv / Ord</th><th class="num">Total</th><th>Status</th></tr></thead>
               <tbody>
                 ${
@@ -1140,21 +1166,21 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                             <td class="mono">${esc(p.part_id)}</td>
                             <td class="num mono">${esc(fmtQty(p.received_qty))} / ${esc(fmtQty(p.quantity))}</td>
                             <td class="num">${moneyCell(p.total_amount, ccy)}</td>
-                            <td>${badge(p.status, booksTone(p.status))}</td>
+                            <td>${badge(humanStatusLabel(p.status), booksTone(p.status))}</td>
                           </tr>`,
                         )
                         .join("")
                     : `<tr><td colspan="6" class="muted">No purchase orders yet.</td></tr>`
                 }
               </tbody>
-            </table>
+            </table></div>
           </div>
         </div>
 
         <div class="card">
           <div class="card-header">
-            <strong>Vendor Bills (AP 2100)</strong>
-            ${badge(billsReport.reconciles_to_gl ? "AP == GL 2100" : "AP mismatch", billsReport.reconciles_to_gl ? "pass" : "danger")}
+            <strong>Vendor bills</strong>
+            ${badge(billsReport.reconciles_to_gl ? "Reconciled" : "Payables mismatch", billsReport.reconciles_to_gl ? "pass" : "danger")}
           </div>
           <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
             <form id="books-bill-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;align-items:end;">
@@ -1167,11 +1193,11 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                 <input name="receipt_id" type="text" class="input mono" list="books-goods-receipts" placeholder="PO receipt ID" value="">
                 <datalist id="books-goods-receipts">${(snap.dashboard?.goods_receipts || []).map((gr) => `<option value="${esc(gr.receipt_id)}"></option>`).join("")}</datalist>
               </label>
-              <label>Expense Acct (if no rec)<input name="offset_account" type="text" class="input mono" placeholder="e.g. 6320" value=""></label>
+              <label>Expense account (no receipt)<input name="offset_account" type="text" class="input mono" placeholder="e.g. 6320" value=""></label>
               <label>Amount<input name="amount" type="text" class="input mono" placeholder="0.00" value="" required></label>
               <button type="submit" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled" : ""}>Record Bill</button>
             </form>
-            <table class="data-table">
+            <div class="table-wrap"><table class="data-table">
               <thead><tr><th>Ref / Vendor</th><th class="num">Total</th><th class="num">Open</th><th>Status</th><th>Pay</th></tr></thead>
               <tbody>
                 ${
@@ -1182,12 +1208,12 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                             <td><div class="mono">${esc(b.printed_reference || b.bill_id)}</div><div class="muted" style="font-size:0.78rem;">${esc(b.vendor_name)} (${esc(b.vendor_id)})</div></td>
                             <td class="num">${moneyCell(b.amount, ccy)}</td>
                             <td class="num">${moneyCell(b.open_amount, ccy)}</td>
-                            <td>${badge(b.status, booksTone(b.status))}</td>
+                            <td>${badge(humanStatusLabel(b.status), booksTone(b.status))}</td>
                             <td>
                               ${
                                 toNum(b.open_amount, 0) > 1e-6 && !isPeriodClosed
-                                  ? `<button type="button" class="btn btn-subtle btn-sm" data-pay-bill="${esc(b.internal_bill_id || b.bill_id)}" data-vendor="${esc(b.vendor_id)}" data-amount="${esc(b.open_amount)}" data-acct="1100">Bank</button>
-                                     <button type="button" class="btn btn-subtle btn-sm" data-pay-bill="${esc(b.internal_bill_id || b.bill_id)}" data-vendor="${esc(b.vendor_id)}" data-amount="${esc(b.open_amount)}" data-acct="2050">Card</button>`
+                                  ? `<button type="button" data-books-write class="btn btn-subtle btn-sm" data-pay-bill="${esc(b.internal_bill_id || b.bill_id)}" data-vendor="${esc(b.vendor_id)}" data-amount="${esc(b.open_amount)}" data-acct="1100">Bank</button>
+                                     <button type="button" data-books-write class="btn btn-subtle btn-sm" data-pay-bill="${esc(b.internal_bill_id || b.bill_id)}" data-vendor="${esc(b.vendor_id)}" data-amount="${esc(b.open_amount)}" data-acct="2050">Card</button>`
                                   : `<span class="muted">${toNum(b.open_amount, 0) <= 1e-6 ? "Paid" : "Closed period"}</span>`
                               }
                             </td>
@@ -1197,14 +1223,14 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                     : `<tr><td colspan="5" class="muted">No vendor bills recorded.</td></tr>`
                 }
               </tbody>
-            </table>
+            </table></div>
           </div>
         </div>
       </div>
 
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:var(--card-gap);">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:var(--card-gap);">
         <div class="card">
-          <div class="card-header"><strong>Receipt Capture &amp; Local OCR Review</strong> ${badge("Local Extractor", "pass")}</div>
+          <div class="card-header"><strong>Receipts</strong></div>
           <div class="card-body" style="display:flex;flex-direction:column;gap:10px;">
             <form id="books-receipt-form" style="display:flex;flex-direction:column;gap:8px;">
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
@@ -1216,7 +1242,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
               </label>
               <div><button type="submit" class="btn btn-primary btn-sm">Capture &amp; Extract Receipt</button></div>
             </form>
-            <table class="data-table">
+            <div class="table-wrap"><table class="data-table">
               <thead><tr><th>Receipt</th><th>Extracted</th><th>Suggested</th><th>Status</th><th>Action</th></tr></thead>
               <tbody>
                 ${
@@ -1226,15 +1252,15 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                           (r) => `<tr>
                             <td>
                               <a class="mono" target="_blank" rel="noopener" href="${esc(api.booksAttachmentUrl(viewState.vault, r.attachment_id))}">${esc(r.filename)}</a>
-                              ${r.duplicate_of_receipt_id ? badge("dup sha256", "warn") : ""}
+                              ${r.duplicate_of_receipt_id ? badge("Duplicate", "warn") : ""}
                             </td>
                             <td>${esc(r.extracted?.vendor || "—")} · ${moneyCell(r.extracted?.total, ccy)}</td>
                             <td class="mono">${esc(r.extracted?.suggested_category || "6320")}</td>
-                            <td>${badge(r.status, booksTone(r.status))}</td>
+                            <td>${badge(humanStatusLabel(r.status), booksTone(r.status))}</td>
                             <td>
                               ${
                                 r.status !== "approved" && !isPeriodClosed
-                                  ? `<button type="button" class="btn btn-primary btn-sm" data-approve-receipt="${esc(r.receipt_id)}" data-cat="${esc(r.extracted?.suggested_category || "6320")}" data-amt="${esc(r.extracted?.total || "")}">Approve &amp; Post</button>`
+                                  ? `<button type="button" data-books-write class="btn btn-primary btn-sm" data-approve-receipt="${esc(r.receipt_id)}" data-cat="${esc(r.extracted?.suggested_category || "6320")}" data-amt="${esc(r.extracted?.total || "")}">Approve &amp; Post</button>`
                                   : `<span class="mono muted">${esc(r.linked_journal_id || (isPeriodClosed ? "Closed period" : "linked"))}</span>`
                               }
                             </td>
@@ -1244,15 +1270,15 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                     : `<tr><td colspan="5" class="muted">No receipts captured yet.</td></tr>`
                 }
               </tbody>
-            </table>
+            </table></div>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-header"><strong>External Payroll Register Import</strong> ${badge("External Provider Boundary", "info")}</div>
+          <div class="card-header"><strong>Payroll register</strong></div>
           <div class="card-body">
             <p class="muted" style="font-size:0.84rem;margin-top:0;">
-              Gross wages, employer taxes, and withholdings are imported from your external payroll provider register (no live tax filings or direct-deposit runs).
+              Enter totals from your payroll provider. This records payroll without sending payments or filing taxes.
             </p>
             <form id="books-payroll-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;align-items:end;">
               <label>Batch ID<input name="batch_id" type="text" class="input mono" placeholder="e.g. PR-001" value="" required></label>
@@ -1266,7 +1292,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
               viewState.lastPayroll
                 ? `<div class="banner banner-info" style="margin-top:10px;">
                      <div>Payroll <strong>${esc(viewState.lastPayroll.batch_id)}</strong> (${esc(viewState.lastPayroll.provider_name)}): Net Pay ${moneyCell(viewState.lastPayroll.total_net_pay, ccy)} · Tax Remittance ${moneyCell(viewState.lastPayroll.total_tax_remittance, ccy)}</div>
-                     <button type="button" class="btn btn-subtle btn-sm" data-reverse-payroll="${esc(viewState.lastPayroll.batch_id)}" ${isPeriodClosed ? "disabled" : ""}>Reverse Batch</button>
+                     <button type="button" data-books-write class="btn btn-subtle btn-sm" data-reverse-payroll="${esc(viewState.lastPayroll.batch_id)}" ${isPeriodClosed ? "disabled" : ""}>Reverse Batch</button>
                    </div>`
                 : ""
             }
@@ -1307,7 +1333,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
 
     return `
       <div class="card" style="margin-bottom: var(--card-gap);">
-        <div class="card-header"><strong>Ship Built Goods (FIFO COGS)</strong> ${badge(`${shipments.length} shipment${shipments.length === 1 ? "" : "s"}`, "neutral")}</div>
+        <div class="card-header"><strong>Shipments</strong> ${badge(`${shipments.length} shipment${shipments.length === 1 ? "" : "s"}`, "neutral")}</div>
         <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
           <form id="books-shipment-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px;align-items:end;">
             <label>Shipment ID<input name="shipment_id" type="text" class="input mono" placeholder="e.g. SHIP-001" value="" required></label>
@@ -1317,7 +1343,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
             <label>Serials (optional CSV)<input name="serials" type="text" class="input mono" placeholder="Optional, e.g. S01, S02" value=""></label>
             <button type="submit" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled" : ""}>Record Shipment</button>
           </form>
-          <table class="data-table">
+          <div class="table-wrap"><table class="data-table">
             <thead><tr><th>Shipment</th><th>Work Order</th><th>Date</th><th>Part / Rev</th><th class="num">Units</th><th class="num">COGS</th><th>Serials</th></tr></thead>
             <tbody>
               ${
@@ -1335,18 +1361,18 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                         </tr>`,
                       )
                       .join("")
-                  : `<tr><td colspan="7" class="muted">No shipments recorded yet. Build finished units first, then ship them here to post FIFO COGS and link to an invoice.</td></tr>`
+                  : `<tr><td colspan="7" class="muted">Record a build, then ship the finished units to link them to an invoice.</td></tr>`
               }
             </tbody>
-          </table>
+          </table></div>
         </div>
       </div>
 
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:var(--card-gap);margin-bottom:var(--card-gap);">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:var(--card-gap);margin-bottom:var(--card-gap);">
         <div class="card">
           <div class="card-header">
-            <strong>Customer Invoices &amp; Domestic PDF</strong>
-            ${badge(invReport.reconciles_to_gl ? "AR == GL 1200" : "AR mismatch", invReport.reconciles_to_gl ? "pass" : "danger")}
+            <strong>Customer invoices</strong>
+            ${badge(invReport.reconciles_to_gl ? "Reconciled" : "Receivables mismatch", invReport.reconciles_to_gl ? "pass" : "danger")}
           </div>
           <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
             <form id="books-invoice-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:8px;align-items:end;">
@@ -1363,7 +1389,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
               <label style="display:inline-flex;flex-direction:row;align-items:center;gap:6px;"><input type="checkbox" name="is_service"> Service Line</label>
               <button type="submit" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled" : ""}>Create Invoice</button>
             </form>
-            <table class="data-table">
+            <div class="table-wrap"><table class="data-table">
               <thead><tr><th>Invoice / Customer</th><th class="num">Total</th><th class="num">Open</th><th>Status</th><th>Actions</th></tr></thead>
               <tbody>
                 ${
@@ -1383,14 +1409,14 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                             </td>
                             <td class="num">${moneyCell(inv.grand_total, ccy)}</td>
                             <td class="num">${moneyCell(inv.open_amount, ccy)}</td>
-                            <td>${badge(inv.status, booksTone(inv.status))}</td>
+                            <td>${badge(humanStatusLabel(inv.status), booksTone(inv.status))}</td>
                             <td style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;">
                               <a class="btn btn-subtle btn-sm" target="_blank" rel="noopener" href="${esc(api.booksInvoicePdfUrl(viewState.vault, inv.invoice_id))}">PDF</a>
                               ${
                                 isUnpaid && !isPeriodClosed
-                                  ? `<button type="button" class="btn btn-subtle btn-sm" data-pay-link="${esc(inv.invoice_id)}">Test Link</button>
-                                     <button type="button" class="btn btn-primary btn-sm" data-collect-inv="${esc(inv.invoice_id)}" data-amount="${esc(inv.open_amount)}" data-deposit="1150">Collect (1150)</button>
-                                     <button type="button" class="btn btn-subtle btn-sm" data-collect-inv="${esc(inv.invoice_id)}" data-amount="${esc(inv.open_amount)}" data-deposit="1100">Deposit (1100)</button>`
+                                  ? `<button type="button" data-books-write class="btn btn-subtle btn-sm" data-pay-link="${esc(inv.invoice_id)}">Test Link</button>
+                                     <button type="button" data-books-write class="btn btn-primary btn-sm" data-collect-inv="${esc(inv.invoice_id)}" data-amount="${esc(inv.open_amount)}" data-deposit="1150">Collect via processor</button>
+                                     <button type="button" data-books-write class="btn btn-subtle btn-sm" data-collect-inv="${esc(inv.invoice_id)}" data-amount="${esc(inv.open_amount)}" data-deposit="1100">Deposit to bank</button>`
                                   : `<span class="muted" style="font-size:0.78rem;">${isUnpaid ? "Closed period" : "Paid"}</span>`
                               }
                             </td>
@@ -1400,26 +1426,26 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                     : `<tr><td colspan="5" class="muted">No customer invoices yet.</td></tr>`
                 }
               </tbody>
-            </table>
+            </table></div>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-header"><strong>Processor Payouts &amp; Storefront Settlement</strong> ${badge("Sandbox / Local", "info")}</div>
+          <div class="card-header"><strong>Processor payouts</strong></div>
           <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
             <form id="books-payout-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;align-items:end;">
               <label>Payout ID<input name="payout_id" type="text" class="input mono" placeholder="e.g. DEP-001" value="" required></label>
               <label>Date<input name="date" type="date" class="input" value="${esc(viewState.to)}" required></label>
-              <label>Gross (if single)<input name="gross_collected" type="text" class="input mono" placeholder="0.00" value=""></label>
-              <label>Fee (6200)<input name="fee_amount" type="text" class="input mono" placeholder="0.00" value="" required></label>
-              <label>Net Deposit (1100)<input name="net_deposit" type="text" class="input mono" placeholder="0.00" value="" required></label>
-              <label style="grid-column:1 / -1;">Optional Grouped Charges/Refunds JSON
+              <label>Gross (single charge)<input name="gross_collected" type="text" class="input mono" placeholder="0.00" value=""></label>
+              <label>Processing fee<input name="fee_amount" type="text" class="input mono" placeholder="0.00" value="" required></label>
+              <label>Net deposit<input name="net_deposit" type="text" class="input mono" placeholder="0.00" value="" required></label>
+              <label style="grid-column:1 / -1;">Grouped charges and refunds (optional JSON)
                 <textarea name="items_json" class="input mono" rows="2" placeholder='Optional: [{"item_id":"ch_1","kind":"charge","amount":"0.00","description":"Order"}]'></textarea>
               </label>
               <button type="submit" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled" : ""}>Record Payout</button>
             </form>
             <div style="border-top:1px solid var(--line);padding-top:10px;">
-              <strong style="font-size:0.86rem;">Bounded US Sales Tax Estimator</strong>
+              <strong style="font-size:0.86rem;">US sales tax estimate</strong>
               <form id="books-tax-quote-form" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;align-items:end;">
                 <label>State<input name="ship_to_state" type="text" class="input mono" style="width:68px;" placeholder="e.g. NE" value="" required></label>
                 <label>City<input name="ship_to_city" type="text" class="input" style="width:110px;" placeholder="City" value="" required></label>
@@ -1427,23 +1453,14 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                 <label>Subtotal<input name="subtotal" type="text" class="input mono" style="width:95px;" placeholder="0.00" value="" required></label>
                 <button type="submit" class="btn btn-subtle btn-sm">Estimate Tax</button>
               </form>
-              ${
-                viewState.taxQuote
-                  ? `<div style="margin-top:8px;font-size:0.83rem;">
-                       ${badge(viewState.taxQuote.supported ? "supported" : "unsupported", viewState.taxQuote.supported ? "pass" : "warn")}
-                       ${esc(viewState.taxQuote.jurisdiction)}: Tax <strong>${moneyCell(viewState.taxQuote.tax_total, ccy)}</strong>
-                       (${esc(viewState.taxQuote.filing_status)})
-                       ${viewState.taxQuote.exempt_or_unsupported_reason ? ` — <span class="muted">${esc(viewState.taxQuote.exempt_or_unsupported_reason)}</span>` : ""}
-                     </div>`
-                  : ""
-              }
+              <div id="books-tax-result" aria-live="polite"></div>
             </div>
           </div>
         </div>
       </div>
 
       <div class="card">
-        <div class="card-header"><strong>Estimates &amp; Non-Inventory Services</strong></div>
+        <div class="card-header"><strong>Service estimates</strong></div>
         <div class="card-body">
           <form id="books-estimate-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:8px;align-items:end;margin-bottom:10px;">
             <label>Estimate ID<input name="estimate_id" type="text" class="input mono" placeholder="e.g. EST-1001" value="" required></label>
@@ -1453,7 +1470,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
             <label>Amount<input name="unit_price" type="text" class="input mono" placeholder="0.00" value="" required></label>
             <button type="submit" class="btn btn-primary btn-sm">Create Estimate</button>
           </form>
-          <table class="data-table">
+          <div class="table-wrap"><table class="data-table">
             <thead><tr><th>Estimate</th><th>Customer</th><th class="num">Total</th><th>Status</th></tr></thead>
             <tbody>
               ${
@@ -1464,14 +1481,14 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                           <td class="mono">${esc(e.estimate_id)}</td>
                           <td>${esc(e.customer_name)}</td>
                           <td class="num">${moneyCell(e.total, ccy)}</td>
-                          <td>${badge(e.status, booksTone(e.status))}</td>
+                          <td>${badge(humanStatusLabel(e.status), booksTone(e.status))}</td>
                         </tr>`,
                       )
                       .join("")
                   : `<tr><td colspan="4" class="muted">No customer estimates yet.</td></tr>`
               }
             </tbody>
-          </table>
+          </table></div>
         </div>
       </div>
     `;
@@ -1490,17 +1507,17 @@ export async function renderBooks(container, ctx, isStale = () => false) {
       rec.status === "missing_statement"
         ? banner({
             tone: "warn",
-            title: "Incomplete — Statement Missing for This Period",
-            message: `No bank or card statement covering cutoff ${viewState.to} has been imported for account ${viewState.bankAccount} yet. Import a CSV, OFX, or sandbox statement below so every book entry can be verified against independent bank evidence before locking or closing.`,
+            title: "Statement needed",
+            message: `Import a statement for account ${viewState.bankAccount} through ${viewState.to} to finish reconciliation.`,
           })
         : "";
 
     return `
       <div class="card" style="margin-bottom: var(--card-gap);">
         <div class="card-header" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;">
-          <div style="display:flex;gap:8px;align-items:center;">
-            <strong>Account Reconciliation</strong>
-            <select id="books-bank-account" class="input" style="width:auto;">
+          <div class="row">
+            <strong>Reconciliation</strong>
+            <select id="books-bank-account" class="input" style="width:auto;max-width:100%;" aria-label="Bank or card account">
               ${bankAccounts
                 .map(
                   (a) =>
@@ -1513,39 +1530,33 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           <div style="display:flex;gap:6px;">
             ${
               rec.is_reconciled && !rec.closed_reconciliation_id && !isPeriodClosed
-                ? `<button type="button" id="books-lock-reconcile" class="btn btn-primary btn-sm">Complete &amp; Lock Reconciliation</button>`
+                ? `<button type="button" data-books-write id="books-lock-reconcile" class="btn btn-primary btn-sm">Complete &amp; Lock Reconciliation</button>`
                 : ""
             }
             ${
               rec.closed_reconciliation_id
-                ? `<button type="button" id="books-reopen-reconcile" class="btn btn-subtle btn-sm" data-rec-id="${esc(rec.closed_reconciliation_id)}">Reopen (Audited)</button>`
+                ? `<button type="button" data-books-write id="books-reopen-reconcile" class="btn btn-subtle btn-sm" data-rec-id="${esc(rec.closed_reconciliation_id)}">Reopen (Audited)</button>`
                 : ""
             }
           </div>
         </div>
         <div class="card-body">
           ${missingStmtExplanation}
-          <div class="kpi-grid" style="${missingStmtExplanation ? "margin-top:10px;" : ""}">
-            ${kpiCard({ label: "Statement Opening", value: fmtMoney(rec.statement_opening, ccy) })}
-            ${kpiCard({ label: "Statement Closing", value: fmtMoney(rec.statement_closing, ccy) })}
-            ${kpiCard({ label: "Books Balance", value: fmtMoney(rec.books_balance, ccy), meta: `Cleared: ${fmtMoney(rec.cleared_balance, ccy)}` })}
-            ${kpiCard({
-              label: "Books − Statement",
-              value: fmtMoney(rec.books_minus_statement, ccy),
-              badgeText:
-                rec.status === "missing_statement"
-                  ? "awaiting statement"
-                  : isZeroDec(rec.reconciliation_difference)
-                    ? "0.00 diff"
-                    : `diff ${fmtMoney(rec.reconciliation_difference, ccy)}`,
-              badgeTone:
-                rec.status === "missing_statement"
-                  ? "warn"
-                  : isZeroDec(rec.reconciliation_difference)
-                    ? "pass"
-                    : "danger",
-            })}
-          </div>
+          <dl class="books-totals books-bank-totals">
+            <div><dt>Statement opening</dt><dd>${esc(fmtMoney(rec.statement_opening, ccy))}</dd></div>
+            <div><dt>Statement closing</dt><dd>${esc(fmtMoney(rec.statement_closing, ccy))}</dd></div>
+            <div>
+              <dt>Books balance</dt><dd>${esc(fmtMoney(rec.books_balance, ccy))}</dd>
+              <dd>Cleared ${esc(fmtMoney(rec.cleared_balance, ccy))}</dd>
+            </div>
+            <div>
+              <dt>Books less statement</dt>
+              <dd>${rec.status === "missing_statement" ? "—" : esc(fmtMoney(rec.books_minus_statement, ccy))}</dd>
+              ${rec.status === "missing_statement" ? "" : `<dd class="${isZeroDec(rec.reconciliation_difference) ? "text-pass" : "text-danger"}">
+                Difference after clearing ${esc(fmtMoney(rec.reconciliation_difference, ccy))}
+              </dd>`}
+            </div>
+          </dl>
           ${
             Array.isArray(rec.modified_cleared_warnings) && rec.modified_cleared_warnings.length
               ? `<div style="margin-top:10px;">${banner({ tone: "danger", title: "Modified Cleared Item Warning", message: rec.modified_cleared_warnings.join(" · ") })}</div>`
@@ -1554,11 +1565,11 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           ${
             outstanding.length
               ? `<div style="margin-top:12px;">
-                   <strong style="font-size:0.85rem;">Outstanding Book Entries Not Yet Matched on Statement (${outstanding.length})</strong>
+                   <strong style="font-size:0.85rem;">Unmatched entries (${outstanding.length})</strong>
                    <div class="muted" style="font-size:0.78rem;margin-bottom:6px;">
-                     These entries are recorded in your books on or before ${esc(viewState.to)} but have not yet matched an imported statement line (e.g. in-transit deposit/payment or awaiting statement import).
+                     Check for deposits or payments still in transit as of ${esc(viewState.to)}.
                    </div>
-                   <table class="data-table">
+                   <div class="table-wrap"><table class="data-table">
                      <thead><tr><th>Date</th><th>Journal</th><th>Reference / Memo</th><th class="num">Account Impact</th></tr></thead>
                      <tbody>
                        ${outstanding
@@ -1572,16 +1583,16 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                          )
                          .join("")}
                      </tbody>
-                   </table>
+                   </table></div>
                  </div>`
               : ""
           }
         </div>
       </div>
 
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:var(--card-gap);">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:var(--card-gap);">
         <div class="card">
-          <div class="card-header"><strong>Import Statement / Feed (CSV, OFX, Plaid-Sandbox)</strong> ${badge("Idempotent", "pass")}</div>
+          <div class="card-header"><strong>Import a statement</strong></div>
           <div class="card-body">
             <form id="books-import-stmt-form" style="display:flex;flex-direction:column;gap:8px;">
               <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px;">
@@ -1597,7 +1608,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                 <label>Period End<input name="period_end" type="date" class="input" value="${esc(viewState.to)}" required></label>
               </div>
               <label>Upload Statement File (optional)<input id="books-stmt-file" type="file" class="input"></label>
-              <label>Statement Content (re-importing exact file safely skips duplicates)
+              <label>Statement text (duplicates are skipped)
                 <textarea name="raw_content" class="input mono" rows="4" placeholder="date,id,description,amount&#10;YYYY-MM-DD,REF1,Description,-10.00"></textarea>
               </label>
               <div><button type="submit" class="btn btn-primary btn-sm">Import Statement</button></div>
@@ -1606,9 +1617,9 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         </div>
 
         <div class="card">
-          <div class="card-header"><strong>Imported Statement Lines (${lines.length})</strong></div>
+          <div class="card-header"><strong>Statement lines (${lines.length})</strong></div>
           <div class="card-body">
-            <table class="data-table">
+            <div class="table-wrap"><table class="data-table">
               <thead><tr><th>Date / Ref</th><th>Description</th><th class="num">Amount</th><th>Status</th><th>Match / Post</th></tr></thead>
               <tbody>
                 ${
@@ -1633,10 +1644,10 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                                 )
                                 .join("");
                               actionHtml = cand
-                                ? `<button type="button" class="btn btn-primary btn-sm" data-match-line="${esc(l.line_id)}" data-je="${esc(cand.journal_entry_id)}">Match ${esc(cand.reference || cand.journal_entry_id)}</button>`
+                                ? `<button type="button" data-books-write class="btn btn-primary btn-sm" data-match-line="${esc(l.line_id)}" data-je="${esc(cand.journal_entry_id)}">Match ${esc(cand.reference || cand.journal_entry_id)}</button>`
                                 : `<div style="display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap;">
                                      <select class="input" style="width:auto;min-height:28px;padding:2px 6px;" data-line-cat-select="${esc(l.line_id)}">${catOptions || '<option value="6210">6210 · Bank Fees</option>'}</select>
-                                     <button type="button" class="btn btn-subtle btn-sm" data-post-line="${esc(l.line_id)}">Post &amp; Match</button>
+                                     <button type="button" data-books-write class="btn btn-subtle btn-sm" data-post-line="${esc(l.line_id)}">Post &amp; Match</button>
                                    </div>`;
                             }
                           }
@@ -1647,7 +1658,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                               ${attId ? ` <a style="font-size:0.75rem;" target="_blank" rel="noopener" href="${esc(api.booksAttachmentUrl(viewState.vault, attId))}">source</a>` : ""}
                             </td>
                             <td class="num">${moneyCell(l.amount, ccy)}</td>
-                            <td>${badge(l.status, booksTone(l.status))}</td>
+                            <td>${badge(humanStatusLabel(l.status), booksTone(l.status))}</td>
                             <td>${actionHtml}</td>
                           </tr>`;
                         })
@@ -1655,7 +1666,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                     : `<tr><td colspan="5" class="muted">Import a CSV, OFX, or Plaid-sandbox feed to match lines against your books.</td></tr>`
                 }
               </tbody>
-            </table>
+            </table></div>
           </div>
         </div>
       </div>
@@ -1681,7 +1692,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
 
     return `
       <div class="card" style="margin-bottom: var(--card-gap);">
-        <div class="card-header"><strong>Record Production Build (Issue Raw Lot → Serialized Finished Goods)</strong></div>
+        <div class="card-header"><strong>Record a build</strong></div>
         <div class="card-body">
           <form id="books-build-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:8px;align-items:end;">
             <label>Work Order ID<input name="work_order_id" type="text" class="input mono" placeholder="e.g. WO-001" value="" required></label>
@@ -1706,11 +1717,11 @@ export async function renderBooks(container, ctx, isStale = () => false) {
 
       <div class="card" style="margin-bottom: var(--card-gap);">
         <div class="card-header">
-          <strong>Per-Build Revenue, Cost &amp; Gross Profit (Margin Traces)</strong>
+          <strong>Revenue, cost and gross profit by build</strong>
           ${badge(`${marginTraces.length} build${marginTraces.length === 1 ? "" : "s"}`, "info")}
         </div>
         <div class="card-body">
-          <table class="data-table">
+          <div class="table-wrap"><table class="data-table">
             <thead>
               <tr>
                 <th>Work Order / Rev</th>
@@ -1719,7 +1730,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                 <th class="num">Unit Cost</th>
                 <th class="num">Actual COGS</th>
                 <th class="num">Invoiced Revenue</th>
-                <th class="num">Gross Profit</th>
+                <th class="num">Gross profit</th>
                 <th class="num">Margin</th>
               </tr>
             </thead>
@@ -1755,18 +1766,18 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                         </tr>`;
                       })
                       .join("")
-                  : `<tr><td colspan="8" class="muted">No build-to-sale margin traces recorded in this vault yet.</td></tr>`
+                  : `<tr><td colspan="8" class="muted">No build margins to report yet.</td></tr>`
               }
             </tbody>
-          </table>
+          </table></div>
         </div>
       </div>
 
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:var(--card-gap);margin-bottom:var(--card-gap);">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:var(--card-gap);margin-bottom:var(--card-gap);">
         <div class="card">
-          <div class="card-header"><strong>On-Hand Inventory &amp; FIFO Valuation</strong> ${badge(snap.stock?.reconciles_to_gl ? "Stock == GL" : "mismatch", snap.stock?.reconciles_to_gl ? "pass" : "danger")}</div>
+          <div class="card-header"><strong>Inventory on hand</strong> ${badge(snap.stock?.reconciles_to_gl ? "Reconciled" : "mismatch", snap.stock?.reconciles_to_gl ? "pass" : "danger")}</div>
           <div class="card-body">
-            <table class="data-table">
+            <div class="table-wrap"><table class="data-table">
               <thead><tr><th>On-Hand Part</th><th>Class / Lot</th><th class="num">Qty</th><th class="num">FIFO Value</th></tr></thead>
               <tbody>
                 ${
@@ -1781,15 +1792,15 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                           </tr>`,
                         )
                         .join("")
-                    : `<tr><td colspan="4" class="muted">Zero stock on hand as of ${esc(viewState.to)}.</td></tr>`
+                    : `<tr><td colspan="4" class="muted">No stock on hand as of ${esc(viewState.to)}.</td></tr>`
                 }
               </tbody>
-            </table>
+            </table></div>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-header"><strong>Isolated Future Supplier Quote (Non-GL)</strong> ${badge("Zero Prior-Month Change", "pass")}</div>
+          <div class="card-header"><strong>Compare a supplier quote</strong></div>
           <div class="card-body">
             <form id="books-quote-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;align-items:end;margin-bottom:10px;">
               <label>Quote Date<input name="date" type="date" class="input" value="${esc(nextMonthFirstDay(viewState.to))}" required></label>
@@ -1815,7 +1826,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                       </div>`,
                     )
                     .join("")
-                : `<div class="muted" style="font-size:0.85rem;">Compare a candidate revision quote against actual build costs without touching historical GL profit.</div>`
+                : `<div class="muted" style="font-size:0.85rem;">Compare the quote with actual build costs. Existing transactions stay unchanged.</div>`
             }
           </div>
         </div>
@@ -1823,17 +1834,17 @@ export async function renderBooks(container, ctx, isStale = () => false) {
 
       <div class="card">
         <div class="card-header">
-          <strong>Month Close, Accountant Package &amp; Portable Vault Restore</strong>
+          <strong>Month end</strong>
           ${badge(`Period ${activeYm}: ${humanStatusLabel(periodStatus)}`, booksTone(periodStatus))}
         </div>
         <div class="card-body" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;">
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
-            <button type="button" id="books-close-month-btn" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled" : ""}>
+            <button type="button" data-books-write id="books-close-month-btn" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled" : ""}>
               ${isPeriodClosed ? `Month Closed (${esc(activeYm)})` : `Close Month (${esc(activeYm)})`}
             </button>
-            <button type="button" id="books-export-acct-btn" class="btn btn-subtle btn-sm">Export Accountant Package</button>
-            <button type="button" id="books-export-restore-btn" class="btn btn-subtle btn-sm">Backup &amp; Verify Restore in Fresh Vault</button>
-            <a class="btn btn-subtle btn-sm" href="${esc(api.booksVaultDownloadUrl(viewState.vault))}" download>Download .tar.gz Backup</a>
+            <button type="button" data-books-write id="books-export-acct-btn" class="btn btn-subtle btn-sm">Export accountant package</button>
+            <button type="button" data-books-write id="books-export-restore-btn" class="btn btn-subtle btn-sm">Back up and verify a copy</button>
+            <a class="btn btn-subtle btn-sm" href="${esc(api.booksVaultDownloadUrl(viewState.vault))}" download>Download backup (.tar.gz)</a>
           </div>
           ${
             viewState.lastExport
@@ -1845,70 +1856,146 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     `;
   }
 
-  function bindEvents(vaults, snap) {
-    container.querySelector("#books-vault-select")?.addEventListener("change", (e) => {
-      viewState.vault = e.target.value;
-      // Require fresh owner confirmation after every company switch.
-      viewState.confirmed = false;
-      viewState.lastError = null;
-      viewState.lastNotice = null;
-      viewState.taxQuote = null;
-      viewState.lastExport = null;
-      viewState.lastPayroll = null;
-      refresh();
-    });
-    container.querySelector("#books-toggle-create")?.addEventListener("click", () => {
-      viewState.showCreateVault = !viewState.showCreateVault;
-      renderShell(vaults, snap);
-      bindEvents(vaults, snap);
-    });
-    container.querySelector("#books-owner-confirm")?.addEventListener("change", (e) => {
-      viewState.confirmed = Boolean(e.target.checked);
-      if (viewState.confirmed) {
-        const bar = container.querySelector("#books-signoff-bar");
-        bar?.classList?.remove("books-signoff-highlight");
-      }
-    });
-    container.querySelector("#books-run-sample")?.addEventListener("click", () => {
-      runSeparateFictionalSampleCompany();
-    });
-    container.querySelectorAll("[data-books-tab]").forEach((btn) => {
+  function bindNavigation(vaults, snap) {
+    const ticket = revision;
+    const choose = (e) => {
+      if (writing || stale(ticket)) return;
+      const slug = e.target.value;
+      if (slug === viewState.vault || !vaults.some((v) => v.slug === slug)) return;
+      changeCompany(slug);
+      ctx.closeNavigation?.();
+      container.scrollTop = 0;
+      return refresh(vaults);
+    };
+    rail.querySelector("#books-vault-select")?.addEventListener("change", choose);
+    container.querySelector("#books-choose-company")?.addEventListener("change", choose);
+    rail.querySelectorAll("[data-books-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        viewState.tab = btn.dataset.booksTab;
-        refresh();
+        if (writing || stale(ticket)) return;
+        ctx.closeNavigation?.();
+        const tab = btn.dataset.booksTab;
+        if (viewState.tab === tab) return;
+        dismissApproval();
+        viewState.tab = tab;
+        viewState.lastNotice = null;
+        container.scrollTop = 0;
+        if (!snap) return refresh(vaults);
+        revision++;
+        renderShell(vaults, snap);
+        bindEvents(vaults, snap);
+        container.querySelector(".books-heading h1")?.focus();
       });
     });
-    container.querySelector("#books-period-jump")?.addEventListener("change", (e) => {
-      const ym = String(e.target.value || "");
-      if (/^\d{4}-\d{2}$/.test(ym)) {
-        const [y, m] = ym.split("-").map(Number);
-        const r = monthRange(y, m);
-        viewState.from = r.from;
-        viewState.to = r.to;
-        viewState.autoPeriodNote = "";
-        if (viewState.vault) viewState.manualDateVaults.add(viewState.vault);
-        refresh();
+  }
+
+  function bindEvents(vaults, snap) {
+    const ticket = revision;
+    const ccy = snap?.summary?.meta?.currency || snap?.summary?.currency || "USD";
+    bindNavigation(vaults, snap);
+    if (viewState.missingVault && vaults.length) return;
+    container.querySelector("#books-retry")?.addEventListener("click", () => refresh());
+    const details = container.querySelector(".books-tools");
+    const toggle = container.querySelector("#books-toggle-create");
+    const create = container.querySelector("#books-create-company");
+    function showCreate(show) {
+      if (details) details.open = false;
+      create.hidden = !show;
+      toggle?.setAttribute?.("aria-expanded", String(show));
+      if (show) create.querySelector("input")?.focus();
+      else details?.querySelector("summary")?.focus();
+    }
+    toggle?.addEventListener("click", () => showCreate(create.hidden));
+    container.querySelector("#books-cancel-create")?.addEventListener("click", () => showCreate(false));
+    details?.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        details.open = false;
+        details.querySelector("summary")?.focus();
       }
     });
-    container.querySelector("#books-from")?.addEventListener("change", (e) => {
-      viewState.from = e.target.value;
-      viewState.autoPeriodNote = "";
-      if (viewState.vault) viewState.manualDateVaults.add(viewState.vault);
-      refresh();
+    details?.addEventListener("focusout", (e) => {
+      if (!details.contains(e.relatedTarget)) details.open = false;
     });
-    container.querySelector("#books-to")?.addEventListener("change", (e) => {
-      viewState.to = e.target.value;
-      viewState.autoPeriodNote = "";
-      if (viewState.vault) viewState.manualDateVaults.add(viewState.vault);
-      refresh();
+
+    const dialog = container.querySelector("#books-signoff-bar");
+    const confirm = container.querySelector("#books-confirm-action");
+    function askOwner(title, description, commit, target = company) {
+      if (stale(ticket) || writing || pendingApproval || !canPost()) return;
+      pendingApproval = { title, commit, ticket, role: getRole() };
+      container.querySelector("#books-owner-confirm").checked = false;
+      container.querySelector("#books-action-title").textContent = title;
+      container.querySelector("#books-action-details").innerHTML = `
+        <strong>${esc(target.name)}</strong>
+        <div class="muted">${esc(target.detail)}</div>
+        <p>${esc(description)}</p>`;
+      confirm.textContent = title;
+      confirm.disabled = true;
+      if (details) details.open = false;
+      dialog.showModal();
+    }
+    dialog.addEventListener("cancel", dismissApproval);
+    container.querySelector("#books-cancel-action")?.addEventListener("click", dismissApproval);
+    container.querySelector("#books-owner-confirm")?.addEventListener("change", (e) => {
+      confirm.disabled = !pendingApproval || !canPost() || !e.target.checked;
     });
+    confirm.addEventListener("click", () => !stale(ticket) && confirmAction());
+    if (!canPost()) {
+      container.querySelectorAll(".books-shell form:not(#books-tax-quote-form) button[type=submit], [data-books-write]")
+        .forEach((button) => { button.disabled = true; });
+    }
+
+    function runMutation(op, payload, successMsg, { onSuccess } = {}) {
+      const creating = op === "books.vault.create";
+      if (!creating && payload.vault !== viewState.vault) return;
+      const target = creating ? companyDetails({ summary: payload, slug: payload.vault }) : company;
+      const [title, description] = describeAction(op, payload, ccy);
+      askOwner(title, description, async () => {
+        const data = await api.booksOp(op, { ...payload, confirmed: true });
+        if (stale(ticket)) return;
+        if (creating) changeCompany(payload.vault);
+        onSuccess?.(data);
+        toast?.(successMsg, "pass");
+        await refresh();
+      }, target);
+    }
+
+    container.querySelector("#books-run-sample")?.addEventListener("click", () => {
+      const slug = `sample-workshop-${Date.now().toString(36)}`;
+      askOwner("Create sample company", "Create a separate company with fictional entries, reconcile its accounts and close June 2026.",
+        () => runSeparateFictionalSampleCompany(slug),
+        { name: "Fictional Pump Shop LLC (Sample)", detail: `PUMP01 · USD · ${slug}` });
+    });
+
+    function setPeriod(from, to) {
+      if (writing || stale(ticket)) return;
+      dismissApproval();
+      if (!from || !to || from > to) {
+        container.querySelector("#books-from").value = viewState.from;
+        container.querySelector("#books-to").value = viewState.to;
+        setInlineFeedback(container, banner({ tone: "warn", title: "Choose a valid date range", message: "The start date must be on or before the end date." }));
+        return;
+      }
+      session.dates.set(viewState.vault, { from, to });
+      viewState.lastNotice = null;
+      return refresh(vaults);
+    }
+    container.querySelector("#books-period-jump")?.addEventListener("change", (e) => {
+      const ym = String(e.target.value || "");
+      if (!/^\d{4}-\d{2}$/.test(ym)) return;
+      const [y, m] = ym.split("-").map(Number);
+      const range = monthRange(y, m);
+      return setPeriod(range.from, range.to);
+    });
+    container.querySelector("#books-from")?.addEventListener("change", (e) => setPeriod(e.target.value, viewState.to));
+    container.querySelector("#books-to")?.addEventListener("change", (e) => setPeriod(viewState.from, e.target.value));
     container.querySelector("#books-basis")?.addEventListener("change", (e) => {
+      if (writing || stale(ticket)) return;
       viewState.basis = e.target.value;
-      refresh();
+      return refresh(vaults);
     });
     container.querySelector("#books-bank-account")?.addEventListener("change", (e) => {
+      if (writing || stale(ticket)) return;
       viewState.bankAccount = e.target.value;
-      refresh();
+      return refresh(vaults);
     });
 
     // Create Blank Vault
@@ -1928,14 +2015,6 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           country_iso2: "US",
         },
         `Created private vault '${slug}'`,
-        {
-          resetVaultAfter: true,
-          onSuccess: () => {
-            viewState.vault = slug;
-            viewState.showCreateVault = false;
-            viewState.manualDateVaults.delete(slug);
-          },
-        },
       );
     });
 
@@ -2340,12 +2419,21 @@ export async function renderBooks(container, ctx, isStale = () => false) {
       }
       await runMutation("books.payments.payout", payload, "Recorded processor payout");
     });
-    container.querySelector("#books-tax-quote-form")?.addEventListener("submit", async (e) => {
+    const taxResult = container.querySelector("#books-tax-result");
+    let taxRequest = 0;
+    const taxForm = container.querySelector("#books-tax-quote-form");
+    taxForm?.addEventListener("input", () => {
+      taxRequest++;
+      taxResult.innerHTML = "";
+    });
+    taxForm?.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (stale(ticket) || writing || pendingApproval) return;
+      const current = ++taxRequest;
       const fd = new FormData(e.target);
       const stCode = String(fd.get("ship_to_state") || "").trim().toUpperCase();
       try {
-        viewState.taxQuote = await api.booksOp("books.tax.quote", {
+        const quote = await api.booksOp("books.tax.quote", {
           vault: viewState.vault,
           date: viewState.to,
           ship_to_state: stCode,
@@ -2355,9 +2443,15 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           subtotal: String(fd.get("subtotal") || "").trim(),
           nexus_states: [stCode],
         });
-        await refresh();
+        if (stale(ticket) || current !== taxRequest) return;
+        taxResult.innerHTML = `
+          ${badge(quote.supported ? "supported" : "unsupported", quote.supported ? "pass" : "warn")}
+          ${esc(quote.jurisdiction)} · Tax <strong>${moneyCell(quote.tax_total, ccy)}</strong>
+          (${esc(humanStatusLabel(quote.filing_status))})
+          ${quote.exempt_or_unsupported_reason ? `<span class="muted">${esc(quote.exempt_or_unsupported_reason)}</span>` : ""}`;
       } catch (err) {
-        setInlineFeedback(container, errorBanner(err, { context: "Tax Quote Error" }));
+        if (stale(ticket) || current !== taxRequest) return;
+        taxResult.innerHTML = errorBanner(err, { context: "Could not estimate tax" });
       }
     });
     container.querySelector("#books-estimate-form")?.addEventListener("submit", async (e) => {
@@ -2529,48 +2623,33 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         },
       );
     });
-    container.querySelector("#books-export-restore-btn")?.addEventListener("click", async () => {
-      if (!viewState.confirmed) {
-        viewState.lastNotice = {
-          tone: "warn",
-          title: "Fresh Owner Sign-Off Required",
-          message: "Check Owner Sign-Off to export and verify a restored copy in a fresh vault.",
-        };
-        setInlineFeedback(container, banner(viewState.lastNotice), { highlightSignOff: true });
-        return;
-      }
-      const archiveName = `${viewState.vault}-verify.tar.gz`;
-      const destVault = `${viewState.vault}-restored-${Date.now().toString(36).slice(-4)}`;
-      try {
-        await api.booksOp("books.vault.export", {
-          vault: viewState.vault,
-          archive_name: archiveName,
-          confirmed: true,
-        });
-        const rest = await api.booksOp("books.vault.restore", {
-          archive_name: archiveName,
-          dest_vault: destVault,
-          confirmed: true,
-        });
-        resetSignOff(container);
-        if (rest) {
-          viewState.vault = destVault;
-          viewState.manualDateVaults.delete(destVault);
-          viewState.lastNotice = {
-            tone: "pass",
-            title: `Restored and verified in fresh vault '${destVault}'`,
-            message: "SHA-256 manifest and Trial Balance verified. Owner Sign-Off has been reset.",
-          };
-          toast?.(`Verified restore in '${destVault}'`, "pass");
-          await refresh();
+    container.querySelector("#books-export-restore-btn")?.addEventListener("click", () => {
+      const vault = viewState.vault;
+      const base = vault === "." ? "workspace" : vault;
+      const archiveName = `${base}-verify.tar.gz`;
+      const destVault = `${base}-restored-${Date.now().toString(36)}`;
+      askOwner("Back up and restore", `Create and open a verified copy in a new vault named ${destVault}.`, async () => {
+        await api.booksOp("books.vault.export", { vault, archive_name: archiveName, confirmed: true });
+        if (stale(ticket)) return;
+        const result = await api.booksOp("books.vault.restore", { archive_name: archiveName, dest_vault: destVault, confirmed: true });
+        if (stale(ticket)) return;
+        if (!result?.trial_balance_balanced) {
+          throw new Error(`The copy in ${destVault} failed the trial balance check. Your original company is still open.`);
         }
-      } catch (err) {
-        resetSignOff(container);
-        setInlineFeedback(container, errorBanner(err, { context: "Backup / Restore Failed" }));
-      }
+        changeCompany(destVault);
+        toast?.(`Verified restore in '${destVault}'`, "pass");
+        await refresh();
+      });
     });
   }
 
   await refresh();
-  return () => {};
+  return () => {
+    disposed = true;
+    pendingApproval = null;
+    if (ctx.booksRail) {
+      rail.inert = false;
+      rail.innerHTML = "";
+    }
+  };
 }

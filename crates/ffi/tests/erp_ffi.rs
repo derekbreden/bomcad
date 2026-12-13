@@ -2843,10 +2843,10 @@ fn rt2_p1_03_04_tampered_unprefixed_us_tax_json_and_raw_compliance_path_matching
     )
     .unwrap();
 
-    // 2. RT2-P1-04: Generate a real DE XRechnung XML and put it ONLY inside `compliance/nested/`
-    //    (NOT at `compliance/de-xrechnung-001.xml`), while `erp_state.json` declares:
-    //    (a) `compliance/de-xrechnung-001.xml` (has dir separator -> MUST fail missing, NEVER matched by nested copy!)
-    //    (b) `bare-legacy-xrechnung.xml` (no dir separator -> MAY match `compliance/nested/bare-legacy-xrechnung.xml`!)
+    // 2. RT2-P1-04 & RT2-P1-06: Generate a real DE XRechnung XML and put it ONLY inside
+    //    `compliance/nested/` (NOT at `compliance/` root), while `erp_state.json` declares:
+    //    (a) `compliance/de-xrechnung-001.xml` -> MUST fail missing, NEVER matched by nested copy!
+    //    (b) `bare-legacy-xrechnung.xml` -> ALSO MUST fail missing, NEVER masked or hijacked by nested copy!
     let de_pack = DeEuCompliancePack::default();
     let mut de_inv = TaxInvoice {
         invoice_id: "INV-DE-RT2-001".into(),
@@ -3027,19 +3027,378 @@ fn rt2_p1_03_04_tampered_unprefixed_us_tax_json_and_raw_compliance_path_matching
         .unwrap_or_else(|| panic!("nested decoy should be scanned independently: {artifacts:?}"));
     assert_ne!(nested_decoy["id"], "COMP-DE-ROOT-REQUIRED");
 
-    // Meanwhile, a truly bare filename record (no `/` or `\` in raw filename) still resolves via basename!
-    let bare_legacy = artifacts
+    // RT2-P1-06: Bare root filename record (`bare-legacy-xrechnung.xml`) MUST ALSO fail missing
+    // when only `nested/bare-legacy-xrechnung.xml` exists, and nested file must NOT hijack its ID!
+    let bare_missing = artifacts
         .iter()
         .find(|a| a["id"] == "COMP-DE-BARE-LEGACY")
-        .unwrap_or_else(|| panic!("bare legacy record should match nested file: {artifacts:?}"));
-    assert_eq!(bare_legacy["valid"], true, "{bare_legacy}");
-    assert_eq!(bare_legacy["filename"], "nested/bare-legacy-xrechnung.xml");
+        .unwrap_or_else(|| panic!("bare root record should be reported as missing: {artifacts:?}"));
+    assert_eq!(
+        bare_missing["valid"], false,
+        "deleted root record bare-legacy-xrechnung.xml must never be masked by nested file: {bare_missing}"
+    );
+    assert_eq!(bare_missing["filename"], "bare-legacy-xrechnung.xml");
+    let nested_bare = artifacts
+        .iter()
+        .find(|a| a["filename"] == "nested/bare-legacy-xrechnung.xml")
+        .unwrap_or_else(|| panic!("nested file should still be scanned independently: {artifacts:?}"));
+    assert_ne!(
+        nested_bare["id"], "COMP-DE-BARE-LEGACY",
+        "untracked nested file must never hijack missing root record metadata: {nested_bare}"
+    );
 
     assert!(
-        audit["result"]["compliance"]["failed_count"].as_u64().unwrap() >= 2,
-        "both tampered US JSON and missing root DE XML must count as failures: {}",
+        audit["result"]["compliance"]["failed_count"].as_u64().unwrap() >= 3,
+        "tampered US JSON and both missing root DE records must count as failures: {}",
         audit["result"]["compliance"]
     );
+
+    unsafe { bc_engine_free(engine) };
+}
+
+#[test]
+fn rt3_pass3_compliance_confinement_exact_match_gst_fec_overflow_and_pdf_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws-rt3-pass3");
+    let cache = tmp.path().join("cache");
+    build_enterprise_workspace(&ws);
+
+    let comp_dir = ws.join("compliance");
+    let gobd_dir = comp_dir.join("gobd");
+    fs::create_dir_all(&gobd_dir).unwrap();
+
+    // Remove existing compliance files from helper so our assertions are exact and deterministic.
+    for entry in fs::read_dir(&comp_dir).unwrap().flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    // 1. RT2-P1-06: Untracked `compliance/gobd/index.xml` while root `compliance/index.xml` is deleted.
+    fs::write(
+        gobd_dir.join("index.xml"),
+        "<?xml version=\"1.0\"?><DataSet><Version>1.0</Version></DataSet>",
+    )
+    .unwrap();
+
+    // 2. RT2-P1-06: `looks_like_in_gst` alignment with `in_gst.rs` (unprefixed JSON with SignedInvoice
+    //    only, SignedQRCode only, or ValDtls only -> must route to IN, NOT US!).
+    fs::write(
+        comp_dir.join("irp-no-invoice.json"),
+        r#"{"SignedInvoice":"eyJhbGciOiJSUzI1NiJ9.e30.sig"}"#,
+    )
+    .unwrap();
+    fs::write(
+        comp_dir.join("irp-qr-only.json"),
+        r#"{"SignedQRCode":"eyJhbGciOiJSUzI1NiJ9.e30.sig"}"#,
+    )
+    .unwrap();
+    fs::write(
+        comp_dir.join("gst-valdtls-only.json"),
+        r#"{"ValDtls":{"AssVal":100}}"#,
+    )
+    .unwrap();
+
+    // 3. RT2-P1-06: `fec` token splitting (`fr_fec_txt`, `fec-export`) routes to FrFec.
+    fs::write(comp_dir.join("ledger-export-a.dat.xml"), "not valid fec").unwrap();
+    fs::write(comp_dir.join("ledger-export-b.xml"), "not valid fec").unwrap();
+
+    // 4. RT2-P1-07: US sales tax return with Decimal::MAX must fail validation cleanly (never panic!).
+    let max_dec = Decimal::MAX.to_string();
+    let overflow_us_return = json!({
+        "company": "US01",
+        "period": "2026-Q1",
+        "currency": "USD",
+        "total_gross_sales": max_dec,
+        "total_exempt_sales": max_dec,
+        "total_out_of_nexus_sales": "10.00",
+        "total_taxable_sales": max_dec,
+        "total_tax_due": max_dec,
+        "lines": [
+            {
+                "state": "CA",
+                "county": "LA",
+                "city": "Los Angeles",
+                "gross_sales": max_dec,
+                "exempt_sales": max_dec,
+                "taxable_sales": "10.00",
+                "state_tax": max_dec,
+                "county_tax": "10.00",
+                "city_tax": "0.00",
+                "special_tax": "0.00",
+                "total_tax_due": max_dec,
+                "invoice_count": 1
+            }
+        ]
+    });
+    fs::write(
+        comp_dir.join("us-sales-tax-return-overflow.json"),
+        serde_json::to_string(&overflow_us_return).unwrap(),
+    )
+    .unwrap();
+
+    // 5. RT3-P0-1: Symlinked file & symlinked directory inside `compliance/` pointing outside workspace
+    //    must NEVER be read or included in compliance results.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside_dir = tmp.path().join("outside-secrets");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("secret-tax.json");
+        fs::write(&outside_file, r#"{"total_tax_due":"0"}"#).unwrap();
+        symlink(&outside_file, comp_dir.join("sym-secret.json")).unwrap();
+        symlink(&outside_dir, comp_dir.join("sym-dir")).unwrap();
+    }
+
+    // 6. RT3-P0-1: `phase2_docs` filename confinement under canonical `<ws>/docs`.
+    let docs_dir = ws.join("docs");
+    fs::create_dir_all(&docs_dir).unwrap();
+    fs::write(docs_dir.join("legit-po.pdf"), b"%PDF-1.7\n%%EOF\n").unwrap();
+    let outside_pdf = tmp.path().join("outside-secret.pdf");
+    fs::write(&outside_pdf, b"%PDF-1.7\nsecret\n%%EOF\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_pdf, docs_dir.join("sym-escape.pdf")).unwrap();
+
+    let phase2_json = json!({
+        "docs": [
+            { "kind": "po", "filename": "docs/legit-po.pdf", "title": "Legit PO" },
+            { "kind": "packing-slip", "filename": "../outside-secret.pdf", "title": "Traversal" },
+            { "kind": "commercial-invoice", "filename": outside_pdf.to_string_lossy(), "title": "Absolute" },
+            { "kind": "coc", "filename": "server.sqlite", "title": "Root Escape" },
+            { "kind": "hybrid-facturx", "filename": "docs/sym-escape.pdf", "title": "Symlink Escape" }
+        ]
+    });
+    fs::write(
+        ws.join("state/phase2_state.json"),
+        serde_json::to_string_pretty(&phase2_json).unwrap(),
+    )
+    .unwrap();
+
+    let state_json = json!({
+        "workspace_name": "RT3Pass3Workspace",
+        "fiscal_year": 2026,
+        "companies": [
+            {
+                "code": "US01",
+                "legal_name": "VoltTrack US Inc.",
+                "country_iso2": "US",
+                "functional_currency": "USD",
+                "tax_id": "84-2190441",
+                "fiscal_year_start_month": 1,
+                "erp_origin": "native"
+            }
+        ],
+        "plants": [],
+        "compliance_records": [
+            {
+                "id": "COMP-ROOT-INDEX-DELETED",
+                "jurisdiction": "DE",
+                "format": "GoBD",
+                "filename": "index.xml",
+                "invoice_id": "GOBD-ROOT",
+                "company": "DE01",
+                "valid": true,
+                "validator": "xmllint",
+                "errors": [],
+                "warnings": [],
+                "summary": "Root index.xml deleted"
+            },
+            {
+                "id": "COMP-FR-FEC-UNDERSCORE",
+                "jurisdiction": "",
+                "format": "fr_fec_txt",
+                "filename": "ledger-export-a.dat.xml",
+                "invoice_id": "FEC-A",
+                "company": "FR01",
+                "valid": true,
+                "validator": "dgfip-fec",
+                "errors": [],
+                "warnings": [],
+                "summary": "Underscore FEC"
+            },
+            {
+                "id": "COMP-FR-FEC-PREFIX",
+                "jurisdiction": "FR",
+                "format": "fec-export",
+                "filename": "ledger-export-b.xml",
+                "invoice_id": "FEC-B",
+                "company": "FR01",
+                "valid": true,
+                "validator": "dgfip-fec",
+                "errors": [],
+                "warnings": [],
+                "summary": "Prefix FEC"
+            }
+        ]
+    });
+    fs::write(
+        ws.join("state/erp_state.json"),
+        serde_json::to_string_pretty(&state_json).unwrap(),
+    )
+    .unwrap();
+
+    let engine = new_engine(&cache);
+
+    // Verify compliance audit findings
+    let audit = call(engine, json!({ "op": "erp.audit", "workspace": ws }));
+    assert_eq!(audit["ok"], true, "{audit}");
+    let artifacts = audit["result"]["compliance"]["artifacts"].as_array().unwrap();
+
+    // Symlinked compliance file/dir MUST NEVER appear!
+    assert!(
+        !artifacts.iter().any(|a| {
+            let f = a["filename"].as_str().unwrap_or("");
+            f.contains("sym-secret") || f.contains("sym-dir") || f.contains("secret-tax")
+        }),
+        "symlinked compliance artifacts must never be scanned: {artifacts:?}"
+    );
+
+    // Deleted root `index.xml` MUST fail missing, and untracked `gobd/index.xml` MUST NOT hijack its ID!
+    let missing_root = artifacts
+        .iter()
+        .find(|a| a["id"] == "COMP-ROOT-INDEX-DELETED")
+        .expect("missing root index.xml record must be emitted");
+    assert_eq!(missing_root["valid"], false, "{missing_root}");
+    assert_eq!(missing_root["filename"], "index.xml");
+    let subdir_gobd = artifacts
+        .iter()
+        .find(|a| a["filename"] == "gobd/index.xml")
+        .expect("gobd/index.xml scanned independently");
+    assert_ne!(subdir_gobd["id"], "COMP-ROOT-INDEX-DELETED");
+
+    // IN GST routing alignment: all 3 unprefixed files route to IN and fail closed
+    for fname in ["irp-no-invoice.json", "irp-qr-only.json", "gst-valdtls-only.json"] {
+        let art = artifacts
+            .iter()
+            .find(|a| a["filename"] == fname)
+            .unwrap_or_else(|| panic!("missing {fname} in {artifacts:?}"));
+        assert_eq!(art["jurisdiction"], "IN", "{fname} must route to IN: {art}");
+        assert_eq!(art["valid"], false, "{fname} must fail closed: {art}");
+    }
+
+    // FR FEC token matching (`fr_fec_txt` and `fec-export`) routes to FEC validator, not CII XML
+    for id in ["COMP-FR-FEC-UNDERSCORE", "COMP-FR-FEC-PREFIX"] {
+        let art = artifacts
+            .iter()
+            .find(|a| a["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id} in {artifacts:?}"));
+        assert_eq!(art["jurisdiction"], "FR", "{art}");
+        assert!(
+            art["validator"].as_str().unwrap_or("").contains("fec")
+                || art["format"].as_str().unwrap_or("").contains("fec"),
+            "{id} should route to FR FEC validator: {art}"
+        );
+        assert_eq!(art["valid"], false, "{art}");
+    }
+
+    // US sales tax Decimal overflow returns clean validation error (no panic)
+    let overflow_art = artifacts
+        .iter()
+        .find(|a| a["filename"] == "us-sales-tax-return-overflow.json")
+        .expect("overflow return must be audited");
+    assert_eq!(overflow_art["valid"], false, "{overflow_art}");
+    assert!(
+        overflow_art["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap_or("").contains("decimal overflow")),
+        "expected decimal overflow error: {overflow_art}"
+    );
+
+    // Verify `phase2_docs` confinement in `erp.copilots`
+    let cop = call(engine, json!({ "op": "erp.copilots", "workspace": ws }));
+    assert_eq!(cop["ok"], true, "{cop}");
+    let docs = cop["result"]["documents"].as_array().unwrap();
+    let doc_by_kind = |k: &str| docs.iter().find(|d| d["kind"] == k).unwrap();
+    assert!(
+        doc_by_kind("po")["existing_path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("legit-po.pdf")),
+        "legit doc inside ws/docs must resolve: {}",
+        doc_by_kind("po")
+    );
+    for blocked_kind in ["packing-slip", "commercial-invoice", "coc", "hybrid-facturx"] {
+        assert!(
+            doc_by_kind(blocked_kind)["existing_path"].is_null(),
+            "{blocked_kind} escape path must be rejected: {}",
+            doc_by_kind(blocked_kind)
+        );
+    }
+
+    // 7. RT3-P1-2: `confine_pdf_output_path` rejects symlinks across BOTH existing & non-existing branches!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let real_exports = ws.join("real_exports");
+        fs::create_dir_all(&real_exports).unwrap();
+        let existing_pdf = real_exports.join("existing.pdf");
+        fs::write(&existing_pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
+
+        let sym_internal = ws.join("sym_internal");
+        symlink(&real_exports, &sym_internal).unwrap();
+        let sym_dangling = ws.join("sym_dangling");
+        symlink(tmp.path().join("does-not-exist"), &sym_dangling).unwrap();
+        let sym_leaf = real_exports.join("sym_leaf.pdf");
+        symlink(&existing_pdf, &sym_leaf).unwrap();
+
+        for bad_out in [
+            sym_internal.join("existing.pdf"),
+            sym_internal.join("new-file.pdf"),
+            PathBuf::from("sym_internal/existing.pdf"),
+            PathBuf::from("sym_internal/new-file.pdf"),
+            sym_dangling.join("new-file.pdf"),
+            sym_leaf,
+        ] {
+            let res = call(
+                engine,
+                json!({
+                    "op": "erp.export_pdf",
+                    "workspace": ws,
+                    "kind": "po",
+                    "out_path": bad_out,
+                }),
+            );
+            assert_eq!(
+                res["ok"], false,
+                "symlink PDF output path {} must be rejected: {res}",
+                bad_out.display()
+            );
+            assert_eq!(res["error"]["code"], "bad_request", "{res}");
+        }
+
+        // 8. RT3-P1-1: Private 0700 workspace PDF export tightens newly created dirs & output .pdf!
+        fs::set_permissions(&ws, fs::Permissions::from_mode(0o700)).unwrap();
+        let priv_out = ws.join("priv_exports").join("nested").join("invoice.pdf");
+        let ok_res = call(
+            engine,
+            json!({
+                "op": "erp.export_pdf",
+                "workspace": ws,
+                "kind": "po",
+                "out_path": priv_out,
+            }),
+        );
+        assert_eq!(ok_res["ok"], true, "{ok_res}");
+        for check_path in [
+            ws.join("priv_exports"),
+            ws.join("priv_exports").join("nested"),
+            priv_out,
+        ] {
+            let mode = fs::symlink_metadata(&check_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "private workspace PDF output {} leaked group/other bits: {mode:o}",
+                check_path.display()
+            );
+        }
+    }
 
     unsafe { bc_engine_free(engine) };
 }

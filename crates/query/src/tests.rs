@@ -398,3 +398,69 @@ fn a_partial_scene_names_solids_by_their_place_in_the_file() -> Result<()> {
     assert!(Prepared::partial(scene, &[1, 0], names).is_err());
     Ok(())
 }
+
+#[test]
+fn overlap_over_globs_lists_every_pair_that_cuts_in_worst_first() -> Result<()> {
+    let p = scene(vec![
+        cube("plate", 4.0, [0.0; 3]),
+        cube("pin_1", 2.0, [2.0, 0.0, 0.0]),
+        cube("pin_2", 2.0, [-1.5, 0.0, 0.0]),
+        cube("far", 2.0, [50.0, 0.0, 0.0]),
+    ]);
+    let d = &ask(&p, json!({"op": "overlap", "a": "*", "b": "*"}))?["data"];
+    assert_eq!(d["pairs_named"], 6);
+    assert_eq!(d["pairs_measured"], 2);
+    let found = d["overlaps"].as_array().unwrap();
+    assert_eq!(found.len(), 2, "{d}");
+    assert_eq!((found[0]["a"]["name"].as_str(), found[0]["b"]["name"].as_str()), (Some("plate"), Some("pin_2")));
+    near(&found[0]["volume_mm3"], 6.0);
+    near(&found[1]["volume_mm3"], 4.0);
+    let one_side = &ask(&p, json!({"op": "overlap", "a": "pin_?", "b": "plate"}))?["data"];
+    assert_eq!(one_side["pairs_named"], 2);
+    let none = ask(&p, json!({"op": "overlap", "a": "bolt*", "b": "*"})).unwrap_err();
+    assert!(format!("{none:#}").contains("no solid matches \"bolt*\"; use bomcad where"), "{none:#}");
+    Ok(())
+}
+
+#[test]
+fn gap_over_globs_finds_the_least_clearance_and_its_pair() -> Result<()> {
+    let p = scene(vec![
+        cube("base", 2.0, [0.0; 3]),
+        cube("near", 2.0, [0.0, 0.0, 2.5]),
+        cube("nearer", 2.0, [2.25, 0.0, 0.0]),
+        cube("far", 2.0, [40.0, 0.0, 0.0]),
+    ]);
+    let d = &ask(&p, json!({"op": "gap", "a": "base", "b": "*"}))?["data"];
+    assert_eq!(d["pairs_named"], 3);
+    assert_eq!(d["b"]["name"], "nearer");
+    near(&d["gap"]["clearance_mm"], 0.25);
+    assert_eq!(d["pairs_at_least"], 1);
+    Ok(())
+}
+
+#[test]
+fn touching_solids_say_where_and_which_way_the_faces_meet() -> Result<()> {
+    let p = scene(vec![cube("lid", 2.0, [0.0, 0.0, 2.0]), cube("box", 2.0, [0.5, 0.0, 0.0])]);
+    let g = &ask(&p, json!({"op": "gap", "a": "lid", "b": "box"}))?["data"]["gap"];
+    near(&g["clearance_mm"], 0.0);
+    near(&g["intersection_volume_mm3"], 0.0);
+    let (a, b) = (g["point_a"].as_array().unwrap(), g["point_b"].as_array().unwrap());
+    near(&a[2], 1.0);
+    near(&b[2], 1.0);
+    assert!(a[0].as_f64().unwrap() >= -0.5 - 1e-9 && a[0].as_f64().unwrap() <= 1.0 + 1e-9, "{g}");
+    assert_eq!(g["normal_a"], json!([0.0, 0.0, -1.0]));
+    Ok(())
+}
+
+#[test]
+fn a_ray_from_inside_a_solid_leaves_through_a_face_whose_outward_normal_it_names() -> Result<()> {
+    let p = scene(vec![cube("lid", 2.0, [0.0; 3])]);
+    let c = &ask(&p, json!({"op": "ray", "origin": [0.0, 0.0, 0.5], "direction": [0.0, 0.0, -1.0]}))?["data"]["closest"];
+    near(&c["hit"]["distance_mm"], 1.5);
+    assert_eq!(c["hit"]["normal"], json!([0.0, 0.0, -1.0]));
+    assert_eq!(c["hit"]["leaving"], true);
+    let from_above = &ask(&p, json!({"op": "ray", "origin": [0.0, 0.0, 5.0], "direction": [0.0, 0.0, -1.0]}))?["data"]["closest"];
+    assert_eq!(from_above["hit"]["normal"], json!([0.0, 0.0, 1.0]));
+    assert_eq!(from_above["hit"]["leaving"], false);
+    Ok(())
+}

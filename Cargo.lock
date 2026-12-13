@@ -567,6 +567,7 @@ name = "bomcad-ffi"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "base64 0.22.1",
  "bomcad-books",
  "bomcad-compliance",
@@ -589,6 +590,7 @@ dependencies = [
  "bomcad-render",
  "bomcad-sap-bridge",
  "bomcad-scene",
+ "bomcad-server",
  "bomcad-service",
  "bomcad-stage-fit",
  "bomcad-stage-print",
@@ -600,6 +602,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
+ "tower",
  "zip",
 ]
 
@@ -848,11 +852,14 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
+ "axum",
  "base64 0.22.1",
+ "bomcad-books",
  "bomcad-io",
  "bomcad-link",
  "bomcad-render",
  "bomcad-scene",
+ "bomcad-server",
  "bomcad-service",
  "bomcad-tools",
  "flate2",
@@ -865,6 +872,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-tungstenite",
+ "tower",
 ]
 
 [[package]]
@@ -954,8 +962,11 @@ dependencies = [
  "bomcad-mes",
  "bomcad-mrp",
  "bomcad-ops",
+ "bomcad-print",
  "bomcad-procure",
+ "bomcad-project",
  "bomcad-quality",
+ "bomcad-query",
  "bomcad-sales",
  "bomcad-sap-bridge",
  "bomcad-scene",
@@ -966,11 +977,14 @@ dependencies = [
  "flate2",
  "futures-util",
  "quick-xml",
+ "rusqlite",
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
+ "tower",
  "tower-http",
  "uuid",
 ]

@@ -5196,3 +5196,661 @@ fn rt1_p1_02_prepare_sto_rescue_batch_is_single_transaction_atomic() {
     assert_eq!(us_after.part_summary(&PartId::from("RESCUE-PART")).unrestricted, dec(2, 0));
     assert_eq!(de_after.part_summary(&PartId::from("RESCUE-PART")).unrestricted, dec(5, 0));
 }
+
+#[test]
+fn rt1_p0_02_path_a_reversal_rejects_valuation_method_switch_and_drifted_standard_cost() {
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::from("US01");
+
+    // (a) Fifo -> drain -> switch to MovingAverage -> reverse old Fifo issue MUST fail closed!
+    let store_fam = InMemoryEventStore::new();
+    let fifo_policy = LedgerPolicy::new(Currency::USD)
+        .with_company_currency("US01", Currency::USD)
+        .with_part(PartValuationConfig::new(
+            "SW-FAM",
+            Unit::Ea,
+            ValuationMethod::Fifo,
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+    let ma_policy = LedgerPolicy::new(Currency::USD)
+        .with_company_currency("US01", Currency::USD)
+        .with_part(PartValuationConfig::new(
+            "SW-FAM",
+            Unit::Ea,
+            ValuationMethod::MovingAverage,
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+    LedgerService::post_movement(
+        &store_fam,
+        &admin,
+        &fifo_policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "MAIN",
+            "SW-FAM",
+            Qty::each(10),
+            dec(1000, 2),
+            d(2026, 1, 5),
+            "PO-FIFO-1",
+        ),
+    )
+    .unwrap();
+    let fifo_issue = LedgerService::post_movement(
+        &store_fam,
+        &admin,
+        &fifo_policy,
+        MovementRequest::goods_issue_to_order(
+            "US01",
+            "US-01",
+            "MAIN",
+            "SW-FAM",
+            Qty::each(10),
+            d(2026, 1, 6),
+            "WO-FIFO-1",
+        ),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store_fam,
+        &admin,
+        &ma_policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "MAIN",
+            "SW-FAM",
+            Qty::each(5),
+            dec(3000, 2),
+            d(2026, 1, 7),
+            "PO-MA-1",
+        ),
+    )
+    .unwrap();
+
+    let err_fam = LedgerService::reverse_movement(
+        &store_fam,
+        &admin,
+        fifo_issue.stock_event_id,
+        "attempt mixed valuation family via reversal",
+        d(2026, 1, 8),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_fam, ErpError::Validation(_)),
+        "reversing old Fifo issue into live MA stock must fail closed, got {err_fam:?}"
+    );
+    let led_fam = StockLedger::project(&store_fam, &us01).unwrap();
+    assert_fully_reconciled(&led_fam);
+    assert_eq!(led_fam.total_stock_value(), dec(15000, 2));
+
+    // (b) Drifted StandardCost ($10 -> drain -> $20) -> reverse old $10 issue MUST fail closed
+    //     so subsequent $20 depletions can never create negative-value zombie layers!
+    let store_std = InMemoryEventStore::new();
+    let std10_policy = LedgerPolicy::new(Currency::USD)
+        .with_company_currency("US01", Currency::USD)
+        .with_part(PartValuationConfig::new(
+            "SW-STD",
+            Unit::Ea,
+            ValuationMethod::StandardCost {
+                standard_unit_cost: dec(1000, 2),
+            },
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+    let std20_policy = LedgerPolicy::new(Currency::USD)
+        .with_company_currency("US01", Currency::USD)
+        .with_part(PartValuationConfig::new(
+            "SW-STD",
+            Unit::Ea,
+            ValuationMethod::StandardCost {
+                standard_unit_cost: dec(2000, 2),
+            },
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+    LedgerService::post_movement(
+        &store_std,
+        &admin,
+        &std10_policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "MAIN",
+            "SW-STD",
+            Qty::each(10),
+            dec(1000, 2),
+            d(2026, 1, 5),
+            "PO-STD10",
+        ),
+    )
+    .unwrap();
+    let std10_issue = LedgerService::post_movement(
+        &store_std,
+        &admin,
+        &std10_policy,
+        MovementRequest::goods_issue_to_order(
+            "US01",
+            "US-01",
+            "MAIN",
+            "SW-STD",
+            Qty::each(10),
+            d(2026, 1, 6),
+            "WO-STD10",
+        ),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store_std,
+        &admin,
+        &std20_policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "MAIN",
+            "SW-STD",
+            Qty::each(5),
+            dec(2000, 2),
+            d(2026, 1, 7),
+            "PO-STD20",
+        ),
+    )
+    .unwrap();
+
+    let err_std = LedgerService::reverse_movement(
+        &store_std,
+        &admin,
+        std10_issue.stock_event_id,
+        "attempt drifted standard cost reversal",
+        d(2026, 1, 8),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_std, ErpError::Validation(_)),
+        "reversing old $10 StandardCost issue into live $20 StandardCost stock must fail closed, got {err_std:?}"
+    );
+    let led_std = StockLedger::project(&store_std, &us01).unwrap();
+    assert_fully_reconciled(&led_std);
+    assert_eq!(led_std.total_stock_value(), dec(10000, 2));
+
+    // (c) Backdated timeline collision: MA stock was subsequently drained on Jan 8 (HEAD on_hand=0),
+    //     but backdating reversal of Jan 6's Fifo issue to Jan 7 would overlap live MA stock on Jan 7!
+    LedgerService::post_movement(
+        &store_fam,
+        &admin,
+        &ma_policy,
+        MovementRequest::goods_issue_to_order(
+            "US01",
+            "US-01",
+            "MAIN",
+            "SW-FAM",
+            Qty::each(5),
+            d(2026, 1, 8),
+            "WO-MA-1",
+        ),
+    )
+    .unwrap();
+    let err_timeline = LedgerService::reverse_movement(
+        &store_fam,
+        &admin,
+        fifo_issue.stock_event_id,
+        "backdated reversal overlapping MA window",
+        d(2026, 1, 7),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_timeline, ErpError::Validation(_)),
+        "backdated reversal overlapping incompatible valuation method window must fail closed, got {err_timeline:?}"
+    );
+    let led_fam_after = StockLedger::project(&store_fam, &us01).unwrap();
+    assert_fully_reconciled(&led_fam_after);
+}
+
+#[test]
+fn rt1_p0_02_path_c_reversal_rejects_pooled_layer_inventory_class_collision() {
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::from("US01");
+
+    for (label, method) in [
+        ("MA", ValuationMethod::MovingAverage),
+        (
+            "STD",
+            ValuationMethod::StandardCost {
+                standard_unit_cost: dec(1000, 2),
+            },
+        ),
+    ] {
+        let store = InMemoryEventStore::new();
+        let part_id = format!("POOL-CLS-{label}");
+        let raw_policy = LedgerPolicy::new(Currency::USD)
+            .with_company_currency("US01", Currency::USD)
+            .with_part(PartValuationConfig::new(
+                part_id.clone(),
+                Unit::Ea,
+                method,
+                InventoryClass::Raw,
+                Currency::USD,
+            ));
+        let fg_policy = LedgerPolicy::new(Currency::USD)
+            .with_company_currency("US01", Currency::USD)
+            .with_part(PartValuationConfig::new(
+                part_id.clone(),
+                Unit::Ea,
+                method,
+                InventoryClass::FinishedGoods,
+                Currency::USD,
+            ));
+
+        // 1. Receive 10 Ea Raw ($100 in 1300) and drain to 0 via WO issue.
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &raw_policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "US-01",
+                "MAIN",
+                part_id.clone(),
+                Qty::each(10),
+                dec(1000, 2),
+                d(2026, 1, 5),
+                format!("PO-RAW-{label}"),
+            ),
+        )
+        .unwrap();
+        let raw_issue = LedgerService::post_movement(
+            &store,
+            &admin,
+            &raw_policy,
+            MovementRequest::goods_issue_to_order(
+                "US01",
+                "US-01",
+                "MAIN",
+                part_id.clone(),
+                Qty::each(10),
+                d(2026, 1, 6),
+                format!("WO-RAW-{label}"),
+            ),
+        )
+        .unwrap();
+
+        // 2. Receive 5 Ea FinishedGoods ($50 in 1320) into the SAME StockKey -> opens MA:*/STD:* as FG!
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &fg_policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "US-01",
+                "MAIN",
+                part_id.clone(),
+                Qty::each(5),
+                dec(1000, 2),
+                d(2026, 1, 7),
+                format!("PO-FG-{label}"),
+            ),
+        )
+        .unwrap();
+
+        // 3. Reversing the old Raw issue into an already-open FG pooled layer MUST fail closed!
+        let err = LedgerService::reverse_movement(
+            &store,
+            &admin,
+            raw_issue.stock_event_id,
+            "attempt raw restoration into open FG pooled layer",
+            d(2026, 1, 8),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ErpError::Validation(_)),
+            "{label}: restoring Raw delta into open FG pooled layer must fail closed, got {err:?}"
+        );
+
+        let ledger = StockLedger::project(&store, &us01).unwrap();
+        assert_fully_reconciled(&ledger);
+        assert_eq!(ledger.gl_balance(accounts::INVENTORY_RAW), Decimal::ZERO);
+        assert_eq!(ledger.gl_balance(accounts::INVENTORY_FG), dec(5000, 2));
+    }
+}
+
+#[test]
+fn rt1_p0_02_path_b_multi_class_fifo_depletion_reconciles_across_all_5_callers() {
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::from("US01");
+
+    let raw_policy = LedgerPolicy::new(Currency::USD)
+        .with_company_currency("US01", Currency::USD)
+        .with_part(PartValuationConfig::new(
+            "MIX-DEP",
+            Unit::Ea,
+            ValuationMethod::Fifo,
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+    let fg_policy = LedgerPolicy::new(Currency::USD)
+        .with_company_currency("US01", Currency::USD)
+        .with_part(PartValuationConfig::new(
+            "MIX-DEP",
+            Unit::Ea,
+            ValuationMethod::Fifo,
+            InventoryClass::FinishedGoods,
+            Currency::USD,
+        ));
+
+    // Helper that creates a fresh reconciled store where ONE StockKey (US-01/MAIN/MIX-DEP/Unrestricted)
+    // holds two open FIFO layers of DIFFERENT InventoryClass:
+    //   - Layer 1 (Jan 5): 10 Ea Raw @ $10 = $100.00 in GL 1300
+    //   - Layer 2 (Jan 7): 5 Ea FinishedGoods @ $30 = $150.00 in GL 1320
+    let seed_mixed_fifo = || -> InMemoryEventStore {
+        let store = InMemoryEventStore::new();
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &raw_policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "US-01",
+                "MAIN",
+                "MIX-DEP",
+                Qty::each(10),
+                dec(1000, 2),
+                d(2026, 1, 5),
+                "PO-RAW-SEED",
+            ),
+        )
+        .unwrap();
+        let raw_issue = LedgerService::post_movement(
+            &store,
+            &admin,
+            &raw_policy,
+            MovementRequest::goods_issue_to_order(
+                "US01",
+                "US-01",
+                "MAIN",
+                "MIX-DEP",
+                Qty::each(10),
+                d(2026, 1, 6),
+                "WO-SEED",
+            ),
+        )
+        .unwrap();
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &fg_policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "US-01",
+                "MAIN",
+                "MIX-DEP",
+                Qty::each(5),
+                dec(3000, 2),
+                d(2026, 1, 7),
+                "PO-FG-SEED",
+            ),
+        )
+        .unwrap();
+        LedgerService::reverse_movement(
+            &store,
+            &admin,
+            raw_issue.stock_event_id,
+            "restore raw FIFO layer alongside FG layer",
+            d(2026, 1, 8),
+        )
+        .unwrap();
+        let led = StockLedger::project(&store, &us01).unwrap();
+        assert_fully_reconciled(&led);
+        assert_eq!(led.gl_balance(accounts::INVENTORY_RAW), dec(10000, 2));
+        assert_eq!(led.gl_balance(accounts::INVENTORY_FG), dec(15000, 2));
+        store
+    };
+
+    let assert_split_credits = |je: &bomcad_erp_core::JournalEntry, label: &str| {
+        assert!(
+            je.lines
+                .iter()
+                .any(|l| l.account.as_str() == accounts::INVENTORY_RAW && l.credit == dec(10000, 2)),
+            "{label}: must credit 1300 Raw for $100.00: {je:?}"
+        );
+        assert!(
+            je.lines
+                .iter()
+                .any(|l| l.account.as_str() == accounts::INVENTORY_FG && l.credit == dec(6000, 2)),
+            "{label}: must credit 1320 FG for $60.00: {je:?}"
+        );
+    };
+
+    // 1. GoodsIssueToOrder (261): depletes 12 Ea -> 10 Ea Raw ($100) + 2 Ea FG ($60)
+    {
+        let store = seed_mixed_fifo();
+        let res = LedgerService::post_movement(
+            &store,
+            &admin,
+            &fg_policy,
+            MovementRequest::goods_issue_to_order(
+                "US01",
+                "US-01",
+                "MAIN",
+                "MIX-DEP",
+                Qty::each(12),
+                d(2026, 1, 9),
+                "WO-MIX-261",
+            ),
+        )
+        .unwrap();
+        assert_split_credits(res.journal_entry.as_ref().unwrap(), "261");
+        let led = StockLedger::project(&store, &us01).unwrap();
+        assert_fully_reconciled(&led);
+        assert_eq!(led.gl_balance(accounts::INVENTORY_RAW), Decimal::ZERO);
+        assert_eq!(led.gl_balance(accounts::INVENTORY_FG), dec(9000, 2));
+        assert_eq!(led.gl_balance(accounts::INVENTORY_WIP), dec(16000, 2));
+
+        // Reversing the multi-class depletion ALSO preserves exact per-account reconciliation!
+        LedgerService::reverse_movement(
+            &store,
+            &admin,
+            res.stock_event_id,
+            "reverse multi-class 261",
+            d(2026, 1, 10),
+        )
+        .unwrap();
+        let led_rev = StockLedger::project(&store, &us01).unwrap();
+        assert_fully_reconciled(&led_rev);
+        assert_eq!(led_rev.gl_balance(accounts::INVENTORY_RAW), dec(10000, 2));
+        assert_eq!(led_rev.gl_balance(accounts::INVENTORY_FG), dec(15000, 2));
+        assert_eq!(led_rev.gl_balance(accounts::INVENTORY_WIP), Decimal::ZERO);
+    }
+
+    // 2. SalesDelivery (601): depletes 12 Ea -> 10 Ea Raw ($100) + 2 Ea FG ($60)
+    {
+        let store = seed_mixed_fifo();
+        let res = LedgerService::post_movement(
+            &store,
+            &admin,
+            &fg_policy,
+            MovementRequest::sales_delivery(
+                "US01",
+                "US-01",
+                "MAIN",
+                "MIX-DEP",
+                Qty::each(12),
+                d(2026, 1, 9),
+                "SO-MIX-601",
+            ),
+        )
+        .unwrap();
+        assert_split_credits(res.journal_entry.as_ref().unwrap(), "601");
+        let led = StockLedger::project(&store, &us01).unwrap();
+        assert_fully_reconciled(&led);
+        assert_eq!(led.gl_balance(accounts::INVENTORY_RAW), Decimal::ZERO);
+        assert_eq!(led.gl_balance(accounts::INVENTORY_FG), dec(9000, 2));
+        assert_eq!(led.gl_balance(accounts::COGS), dec(16000, 2));
+    }
+
+    // 3. Scrap (551): depletes 12 Ea -> 10 Ea Raw ($100) + 2 Ea FG ($60)
+    {
+        let store = seed_mixed_fifo();
+        let res = LedgerService::post_movement(
+            &store,
+            &admin,
+            &fg_policy,
+            MovementRequest::scrap(
+                "US01",
+                "US-01",
+                "MAIN",
+                "MIX-DEP",
+                Qty::each(12),
+                d(2026, 1, 9),
+                "SCRAP-MIX-551",
+            ),
+        )
+        .unwrap();
+        assert_split_credits(res.journal_entry.as_ref().unwrap(), "551");
+        let led = StockLedger::project(&store, &us01).unwrap();
+        assert_fully_reconciled(&led);
+        assert_eq!(led.gl_balance(accounts::INVENTORY_RAW), Decimal::ZERO);
+        assert_eq!(led.gl_balance(accounts::INVENTORY_FG), dec(9000, 2));
+    }
+
+    // 4. CycleCountAdjustment shrinkage (702): depletes 12 Ea -> 10 Ea Raw ($100) + 2 Ea FG ($60)
+    {
+        let store = seed_mixed_fifo();
+        let res = LedgerService::post_movement(
+            &store,
+            &admin,
+            &fg_policy,
+            MovementRequest::cycle_count(
+                "US01",
+                "US-01",
+                "MAIN",
+                "MIX-DEP",
+                Qty::new(dec(-12, 0), Unit::Ea),
+                d(2026, 1, 9),
+                "CC-MIX-702",
+            ),
+        )
+        .unwrap();
+        assert_split_credits(res.journal_entry.as_ref().unwrap(), "702");
+        let led = StockLedger::project(&store, &us01).unwrap();
+        assert_fully_reconciled(&led);
+        assert_eq!(led.gl_balance(accounts::INVENTORY_RAW), Decimal::ZERO);
+        assert_eq!(led.gl_balance(accounts::INVENTORY_FG), dec(9000, 2));
+    }
+
+    // 5. Value-preserving transfer (StorageTransfer 311): depletes 12 Ea -> 10 Ea Raw ($100) + 2 Ea FG ($60)
+    {
+        let store = seed_mixed_fifo();
+        let res = LedgerService::post_movement(
+            &store,
+            &admin,
+            &fg_policy,
+            MovementRequest::storage_transfer(
+                "US01",
+                "US-01",
+                "MAIN",
+                "FG-BIN",
+                "MIX-DEP",
+                Qty::each(12),
+                d(2026, 1, 9),
+                "XFER-MIX-311",
+            ),
+        )
+        .unwrap();
+        assert_split_credits(res.journal_entry.as_ref().unwrap(), "311");
+        let led = StockLedger::project(&store, &us01).unwrap();
+        assert_fully_reconciled(&led);
+        assert_eq!(led.gl_balance(accounts::INVENTORY_RAW), Decimal::ZERO);
+        assert_eq!(led.gl_balance(accounts::INVENTORY_FG), dec(25000, 2));
+    }
+}
+
+#[test]
+fn rt1_p1_01_part_config_for_adapts_unregistered_default_standard_cost_across_currencies() {
+    let part = PartId::from("UNREG-STD-DEFAULT");
+    let us01 = CompanyCode::from("US01");
+    let mx01 = CompanyCode::from("MX01");
+    let jp01 = CompanyCode::from("JP01");
+
+    let mut policy = LedgerPolicy::new(Currency::USD)
+        .with_company_currency("US01", Currency::USD)
+        .with_company_currency("MX01", Currency::MXN)
+        .with_company_currency("JP01", Currency::JPY);
+    policy.default_valuation = ValuationMethod::StandardCost {
+        standard_unit_cost: dec(10000, 2), // $100.00 USD default
+    };
+    policy
+        .fx_table
+        .add_rate(Currency::USD, Currency::MXN, dec(1850, 2), d(2026, 1, 1), "BANXICO")
+        .unwrap();
+
+    // Same currency as default_currency (USD): preserves exact $100.00 StandardCost.
+    let us_cfg = policy.part_config_for(&us01, &part);
+    assert_eq!(us_cfg.currency, Currency::USD);
+    assert_eq!(
+        us_cfg.valuation_method,
+        ValuationMethod::StandardCost {
+            standard_unit_cost: dec(10000, 2),
+        }
+    );
+
+    // Different currency with FX rate (MXN): converts via FX ($100 * 18.50 = 1850 MXN).
+    let mx_cfg = policy.part_config_for(&mx01, &part);
+    assert_eq!(mx_cfg.currency, Currency::MXN);
+    assert_eq!(
+        mx_cfg.valuation_method,
+        ValuationMethod::StandardCost {
+            standard_unit_cost: dec(1850, 0),
+        }
+    );
+
+    // Different currency WITHOUT FX rate (JPY): falls back to Fifo (never copies 100 USD as 100 JPY!).
+    let jp_cfg = policy.part_config_for(&jp01, &part);
+    assert_eq!(jp_cfg.currency, Currency::JPY);
+    assert_eq!(jp_cfg.valuation_method, ValuationMethod::Fifo);
+
+    // Posting real movements for the unregistered part in MX01 & JP01 reconciles cleanly.
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("admin");
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "MX01",
+            "MX-01",
+            "MAIN",
+            part.clone(),
+            Qty::each(2),
+            dec(190000, 2),
+            d(2026, 1, 10),
+            "PO-MX-UNREG",
+        ),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "JP01",
+            "JP-01",
+            "MAIN",
+            part,
+            Qty::each(2),
+            dec(15000, 0),
+            d(2026, 1, 10),
+            "PO-JP-UNREG",
+        ),
+    )
+    .unwrap();
+
+    let mx_led = StockLedger::project(&store, &mx01).unwrap();
+    assert_fully_reconciled(&mx_led);
+    assert_eq!(mx_led.total_stock_value(), dec(370000, 2)); // 2 * 1850 MXN standard cost
+
+    let jp_led = StockLedger::project(&store, &jp01).unwrap();
+    assert_fully_reconciled(&jp_led);
+    assert_eq!(jp_led.total_stock_value(), dec(30000, 0)); // 2 * 15000 JPY FIFO actual cost
+}

@@ -34,7 +34,7 @@ Traditional ERPs treat a part number (`MARA` / `OITM`) as an opaque string detac
 | `TCURR` / `OB08` (Exchange Rates) | `ORTT` (Exchange Rates & Indexes) | `⌘K → OB08` · `#finance` · `Bomcad.app` Overview · `GET /api/finance/consolidation` · `bomcad-erp-core` (`FxTable`, `FxRate`) | Exact `Decimal` date-effective FX table with 4-decimal precision, period-average rate helpers, and zero IEEE-754 rounding drift. |
 | `T006` / `CUNI` (Units of Measure) | `OUOM` / `UGP1` (UoM Groups) | `⌘K → CUNI` · `bomcad-erp-core` (`Qty`, `Unit`, `Dimension`) | Strongly-typed dimensional arithmetic (`Count`, `Length`, `Mass`, `Volume`, `Time`) with UN/CEFACT codes (`EA`/`H87`, `M`/`MTR`, `KG`/`KGM`); refuses cross-dimension mixing (`M` vs `EA`) at compile/validation time. |
 | `PFCG` (Role Maintenance) | Authorization Groups | `⌘K → PFCG` · Topbar RBAC Role Selector · `X-Bomcad-Role` header · `bomcad-erp-core` (`Role`, `Permission`, `Authorizer`) | 11 canonical roles (`Admin` through `Agent`) and 13 granular permissions enforced uniformly on REST, OData v4, FFI, and copilot approvals; `Role::Agent` is strictly blocked (`HTTP 403`) from self-approving postings. |
-| `SU01` (User Maintenance) | `OUSR` (Users) | `⌘K → SU01` · Topbar Actor Badge + 6-Persona Cockpit · `X-Bomcad-Actor` header · `bomcad-erp-core` (`Actor`) | Scoped `Actor` identities with `allowed_companies` and `allowed_plants` isolation, plus 1-click 6-Persona Cockpit switching (`Engineer`, `Buyer`, `Planner`, `Shop Floor`, `CFO`, `MX Sales`). |
+| `SU01` (User Maintenance) | `OUSR` (Users) | `⌘K → SU01` · Topbar Access Menu (Test role & role presets) · `X-Bomcad-Actor` header · `bomcad-erp-core` (`Actor`) | Scoped `Actor` identities with `allowed_companies` and `allowed_plants` isolation, plus 1-click role-preset switching (`Engineer`, `Buyer`, `Planner`, `Shop Floor`, `CFO`, `MX Sales`) inside the topbar Access menu. |
 | `CDHDR` / `CDPOS` / `SCU3` (Change Documents) | `ADOC` / `AITM` (History Log) | `⌘K → CDHDR` · Live SSE Ticker + Event Log Drawer · `GET /api/events`, `GET /api/stream` · `bomcad-erp-core` (`EventEnvelope`) | Full append-only event sourcing (`v: 1`, UUIDv7 `EventId`, `actor`, `git_commit`, `reverses`); operational history IS the immutable audit log with zero unlogged direct table overwrites. |
 | `SCAL` (Factory Calendar) | Holiday Dates (`OHLD`) | `⌘K → SCAL` · `#mrp` · `bomcad-erp-core` (`BusinessCalendar`) | Country-aware working-day calendars (`for_country`) driving deterministic MRP lead-time offsets and finite-capacity APS scheduling. |
 
@@ -58,8 +58,8 @@ Traditional ERPs treat a part number (`MARA` / `OITM`) as an opaque string detac
 
 | SAP S/4HANA T-Code / Table | SAP Business One | BOMCAD Surface (`⌘K` / UI / API / Crate) | Architectural Upgrade |
 | --- | --- | --- | --- |
-| `CU41` (Configuration Profile) | External CPQ add-on | `⌘K → CU41` · `#configurator` · `Bomcad.app` 3D CPQ · `GET /api/configurator/families` · `bomcad erp families` · `bomcad-configurator` | Declarative product-family models (`VT-MCR` motorized cable reel, `HSM-CFG` soda dispenser) pairing characteristic domains with live parametric 3D solid builders. |
-| `CT04` / `CL02` (Characteristics & Classes) | User-Defined Fields (UDFs) | `⌘K → CL02` · `#configurator` · `bomcad-configurator` (`volttrack_family`, `soda_dispenser_family`) | Strongly-typed characteristic domains with explicit allowed values, units, and real-time UI/API/MCP constraint validation. |
+| `CU41` (Configuration Profile) | External CPQ add-on | `⌘K → CU41` · `#configurator` · `Bomcad.app` Operations · `GET /api/configurator/families` · `bomcad erp families` · `bomcad-configurator` | Declarative product-family models (such as the `VT-MCR` motorized cable reel) pairing characteristic domains with live parametric 3D solid builders. |
+| `CT04` / `CL02` (Characteristics & Classes) | User-Defined Fields (UDFs) | `⌘K → CL02` · `#configurator` · `bomcad-configurator` (`volttrack_family` and custom workspace families) | Strongly-typed characteristic domains with explicit allowed values, units, and real-time UI/API/MCP constraint validation. |
 | `CU01` / `AVC` (Object Dependencies & Advanced Variant Config) | External configurator scripts | `⌘K → AVC` · `#configurator` · `POST /api/configurator/configure` · MCP `erp_configure` · `bomcad-configurator` | Fixed-point declarative constraint solver eliminating SAP procedural dependency loops and opaque ABAP user exits. |
 | `CU50` (Configuration Simulation) | No native simulator | `⌘K → CU50` · `#configurator` · `bomcad erp configure <family> KEY=VAL` · `bomcad-configurator` + `bomcad-fit` | Live parametric `.mesh` synthesis + **quote-time `bomcad-fit` physical clash blocking** (`QuoteStatus::BlockedByGeometry`) so physically interfering hardware cannot be quoted. |
 | Super-BOM (`CS01` + Selection Conditions) | Manual variant BOM cloning | `⌘K → CS01` · `#configurator` · `POST /api/configurator/configure` · `bomcad-configurator` | Exact configured BOM explosion with parametric cost, selling price, margin floor verification, and lead-time rollup from a single model definition. |
@@ -97,7 +97,7 @@ Traditional ERPs treat a part number (`MARA` / `OITM`) as an opaque string detac
 | `ME21N` / `ME22N` / `ME23N` & `EKKO` / `EKPO` (Purchase Orders) | Purchase Order (`OPOR` / `POR1`) | `⌘K → ME21N` · `#ledger` · `GET /api/procure/orders` · `GET /sap/opu/odata4/bomcad/API_PURCHASEORDER_PROCESS_SRV/PurchaseOrder` · `bomcad-procure` | Draft-to-approved PO lifecycle (`Permission::ApprovePo`), partial Goods Receipts, WBS Q-stock account assignment, and pure-Rust PDF PO output (`GET /api/docs/pdf/po`). |
 | `MIRO` (Logistics Invoice Verification — 3-Way Match) | A/P Invoice (`OPCH` / `PCH1`) matched to GRPO (`OPDN`) | `⌘K → MIRO` · `#ledger` · `#copilots` · `POST /api/copilots/run/invoice-match` · `bomcad-procure` (`ThreeWayMatchResult`) | Automated PO ↔ GR ↔ Invoice 3-way match enforcing strict quantity/price `MatchTolerance` rules, blocking overbills (`MatchBlockReason`), clearing GR/IR (`2110`), and booking PPV (`5100`). |
 | `MIGO` / `MIRO` Delivery Costs (Landed Cost) | Landed Costs (`OIPF`) | `⌘K → MIRO` · `#ledger` · `bomcad-procure` (`allocate_landed_cost`, `LandedCostCharge`) | Deterministic freight, duty, and brokerage allocation across receipt lines by value, weight, or quantity—capitalizing landed cost straight into inventory valuation layers. |
-| Tier 1 Studio Procurement & Spend Reconciliation | Spreadsheets / QuickBooks | `⌘K → ME23N` · `#ledger` · `GET /api/procure/homesodamachine` · `bomcad erp reconcile-hsm` · MCP `erp_reconcile_hsm` · `bomcad-procure` | Verified read-only multi-year hardware-studio BOM/ledger reconciliation verified to `$0.00` variance and acyclic BOM integrity with zero manual re-keying. |
+| Tier 1 Studio Procurement & Spend Reconciliation | Spreadsheets / QuickBooks | `⌘K → ME23N` · `#ledger` · `bomcad erp reconcile-hsm` · MCP `erp_reconcile_hsm` · `bomcad-procure` | Verified read-only multi-year hardware-studio BOM/ledger reconciliation verified to `$0.00` variance and acyclic BOM integrity with zero manual re-keying. |
 
 ---
 
@@ -240,7 +240,7 @@ Traditional ERPs treat a part number (`MARA` / `OITM`) as an opaque string detac
 | `/IWFND/MAINT_SERVICE` & `/IWFND/V4_ADMIN` (SAP Gateway OData v4) | B1 Service Layer | `⌘K → ODATA` · `#sap-atp` · `GET /sap/opu/odata4/bomcad/$metadata` + 5 S/4 API entity sets · `bomcad-wire` + `bomcad-server` | Drop-in mounted S/4HANA OData v4 router (`API_PRODUCT_SRV`, `API_BILL_OF_MATERIAL_SRV`, `API_SALES_ORDER_SRV`, `API_PURCHASEORDER_PROCESS_SRV`, `API_MATERIAL_DOCUMENT_SRV`) with EDMX `$metadata`, recursive-descent `$filter`/`$orderby`/`$top`/`$expand`, and RBAC enforcement. |
 | `B1if` / Intercompany Integration Hub | SAP Business One Integration Framework (`B1if`) | `⌘K → B1IF` · `#sap-atp` · `GET /api/sap/audit` · `bomcad-sap-bridge` (`run_shadow_audit`, `UnifiedEntityGraph`) | Non-invasive **Dual-SAP Shadow-Diff Federation** catching all 6 enterprise failure classes (`DirtyMasterData`, `DriftedOrBrokenBom`, `CadErpDrift`, `IntercompanyRekeyBreak`, `GrIrAndInventoryGlBreak`, `BlindRegionalAtpGap`) and auto-computing exact cross-plant `RescueTransferPlan` STOs. |
 | `SAP Joule` / `BTP Build Process Automation` | External RPA / Scripts | `⌘K → JOULE` · `#copilots` · `Bomcad.app` Copilots & Docs · `GET /api/copilots/queue`, `POST /api/copilots/run/*` · `bomcad-copilots` | 3 live Rust/MCP Copilots (**Shortage + 3D Substitute Fit**, **XML/EDI Invoice 3-Way Match**, **SAP S/4+B1 Dirty-Data Repair**) gated by an event-sourced RBAC Human Approval Queue (`Role::Agent` refused with `HTTP 403`; idempotent execution blocks double-posting). |
-| SAP Fiori Launchpad (`/UI2/FLP`) & Agent Tooling | B1 Web Client | `bomcad serve --workspace <dir>` · `web/erp/` (12 views) · `Bomcad.app` (5 native SwiftUI ERP workspaces) · 10 `erp_*` MCP tools | Zero-build Browser ERP Workbench + native Metal/SwiftUI macOS app + 10 read-only MCP agent tools (`erp_overview`, `erp_configure`, `erp_what_if`, `erp_atp`, `erp_pick_spare`, `erp_reconcile_hsm`, `erp_copilot_shortage`, `erp_copilot_invoice_match`, `erp_copilot_sap_repair`, `erp_approval_queue`). |
+| SAP Fiori Launchpad (`/UI2/FLP`) & Agent Tooling | B1 Web Client | `bomcad serve --workspace <dir>` · `web/erp/` (3 Areas: 5 Engineering, 12 Operations, 5 Books) · `web/remote/` · `Bomcad.app` · `mobile/ios/` · 10 `erp_*` MCP tools · `bomcad-revisions` CLI | Unified 3-Area (`Engineering | Operations | Books`) experience across Web Desktop/Phone, Paired Remote PWA, native Metal/SwiftUI macOS, and native iOS/iPadOS + 10 read-only MCP agent tools (`erp_overview`, `erp_configure`, `erp_what_if`, `erp_atp`, `erp_pick_spare`, `erp_reconcile_hsm`, `erp_copilot_shortage`, `erp_copilot_invoice_match`, `erp_copilot_sap_repair`, `erp_approval_queue`) and the local `bomcad-revisions` CLI. |
 
 ---
 
@@ -264,7 +264,7 @@ Every `MATDOC`, `MIRO`, `CO11N`, `VA01`/`VF01`, `CJ20N`, `FAGL_FCV`, and `Group 
 # 1. Generate the deterministic 3-plant (US01/DE01/MX01) FY2026 VoltTrack digital twin
 cargo run -p bomcad-volttrack-sim -- --out ./volttrack
 
-# 2. Boot the live Axum HTTP + SSE + S/4 OData v4 server & 12-view Browser ERP Workbench
+# 2. Boot the live Axum HTTP + SSE + S/4 OData v4 server & unified 3-Area Browser Workbench
 bomcad serve --workspace ./volttrack --port 3480
 
 # 3. Run the 100k-SKU / 1M-BOM MRP scale benchmark (~67 ms explosion)
@@ -274,5 +274,5 @@ cargo test --release -p bomcad-mrp --test scale_benchmark -- --nocapture
 bomcad erp configure VT-MCR drum_diameter_mm=600 motor_frame=IEC132
 
 # 5. Reconcile a Tier 1 hardware studio ledger read-only ($0.00 spend delta)
-bomcad erp reconcile-hsm
+bomcad erp reconcile-hsm /path/to/ledger
 ```

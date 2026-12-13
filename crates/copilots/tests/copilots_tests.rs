@@ -7429,6 +7429,297 @@ fn rt4_p2_p1_01_ubl_payable_allowlist_and_ubl_x12_idoc_withholding_block_ap() {
     );
 }
 
+#[test]
+fn rt4_p3_p0_01_ubl_line_subtotal_withholding_empty_tags_and_sub_invoice_line_block_ap() {
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let tol = MatchTolerance::strict();
+
+    let po_de = build_received_po(
+        "PO-P3-UBL-1",
+        "DE01",
+        "DE-01",
+        "V-ANTRIEB-DE",
+        Currency::EUR,
+        "VT-SLIPRING-8P",
+        dec("10"),
+        dec("100.00"),
+        &store,
+    );
+    let tax_inv_de = sample_de_tax_invoice(
+        "INV-P3-UBL-1",
+        "PO-P3-UBL-1",
+        "VT-SLIPRING-8P",
+        dec("10"),
+        dec("100.00"),
+    );
+    let base_ubl = String::from_utf8(
+        DeEuCompliancePack::default()
+            .generate_einvoice(&tax_inv_de)
+            .expect("generate baseline valid UBL 2.1 invoice")
+            .content,
+    )
+    .expect("utf8");
+    let tax_map_de = BTreeMap::from([("DE123456789".into(), VendorId::new("V-ANTRIEB-DE"))]);
+
+    let run_ubl = |xml: String, queue: &mut ApprovalQueue| {
+        run_invoice_match_copilot(
+            &InvoiceMatchRequest {
+                company: CompanyCode::new("DE01"),
+                plant: Some(PlantId::new("DE-01")),
+                functional_currency: Currency::EUR,
+                posting_date: d(2026, 4, 15),
+                tolerance: tol.clone(),
+                payload: IncomingInvoicePayload::XRechnungUblXml(xml.into_bytes()),
+                purchase_orders: vec![po_de.clone()],
+                po_id_hint: None,
+                vendor_id_override: None,
+                vendor_tax_id_map: tax_map_de.clone(),
+                fx_rate_override: None,
+            },
+            queue,
+            &store,
+            &agent,
+        )
+        .expect("run UBL copilot check")
+    };
+
+    // 1. Line-level WithholdingTaxTotal/TaxAmount inside <cac:InvoiceLine>
+    let line_wh = base_ubl.replacen(
+        "</cac:InvoiceLine>",
+        "    <cac:WithholdingTaxTotal>\n      <cbc:TaxAmount currencyID=\"EUR\">25.00</cbc:TaxAmount>\n    </cac:WithholdingTaxTotal>\n  </cac:InvoiceLine>",
+        1,
+    );
+    assert_ne!(line_wh, base_ubl);
+    let rep_line_wh = run_ubl(line_wh, &mut queue);
+    assert!(!rep_line_wh.approved_for_posting_proposal);
+    assert!(
+        matches!(
+            rep_line_wh.proposal.action_payload,
+            ProposalAction::BlockInvoiceException {
+                ref match_block_reasons,
+                ..
+            } if match_block_reasons
+                .iter()
+                .any(|r| r.contains("InvoiceLine/WithholdingTaxTotal/TaxAmount"))
+        ),
+        "expected line-level WithholdingTaxTotal block, got {:?}",
+        rep_line_wh.proposal.action_payload
+    );
+
+    // 2. Document-level WithholdingTaxTotal/TaxSubtotal/TaxAmount non-zero (even when outer TaxAmount=0.00)
+    let subtotal_wh = base_ubl.replacen(
+        "  <cac:LegalMonetaryTotal>",
+        "  <cac:WithholdingTaxTotal>\n    <cbc:TaxAmount currencyID=\"EUR\">0.00</cbc:TaxAmount>\n    <cac:TaxSubtotal>\n      <cbc:TaxAmount currencyID=\"EUR\">30.00</cbc:TaxAmount>\n    </cac:TaxSubtotal>\n  </cac:WithholdingTaxTotal>\n  <cac:LegalMonetaryTotal>",
+        1,
+    );
+    let rep_sub_wh = run_ubl(subtotal_wh, &mut queue);
+    assert!(!rep_sub_wh.approved_for_posting_proposal);
+    assert!(
+        matches!(
+            rep_sub_wh.proposal.action_payload,
+            ProposalAction::BlockInvoiceException {
+                ref match_block_reasons,
+                ..
+            } if match_block_reasons
+                .iter()
+                .any(|r| r.contains("WithholdingTaxTotal/TaxSubtotal/TaxAmount"))
+        ),
+        "expected TaxSubtotal WithholdingTaxTotal block, got {:?}",
+        rep_sub_wh.proposal.action_payload
+    );
+
+    // 3. Empty / self-closing WithholdingTaxTotal and TaxAmount elements
+    for empty_snippet in [
+        "  <cac:WithholdingTaxTotal/>\n",
+        "  <cac:WithholdingTaxTotal></cac:WithholdingTaxTotal>\n",
+        "  <cac:WithholdingTaxTotal><cbc:TaxAmount currencyID=\"EUR\"/></cac:WithholdingTaxTotal>\n",
+        "  <cac:WithholdingTaxTotal><cac:TaxSubtotal><cbc:TaxAmount currencyID=\"EUR\"/></cac:TaxSubtotal></cac:WithholdingTaxTotal>\n",
+    ] {
+        let xml = base_ubl.replacen(
+            "  <cac:LegalMonetaryTotal>",
+            &format!("{empty_snippet}  <cac:LegalMonetaryTotal>"),
+            1,
+        );
+        let rep = run_ubl(xml, &mut queue);
+        assert!(
+            !rep.approved_for_posting_proposal,
+            "empty withholding snippet {empty_snippet:?} must block AP"
+        );
+        assert!(
+            matches!(
+                rep.proposal.action_payload,
+                ProposalAction::BlockInvoiceException {
+                    ref match_block_reasons,
+                    ..
+                } if match_block_reasons.iter().any(|r| r.contains("WithholdingTaxTotal"))
+            ),
+            "expected WithholdingTaxTotal block for {empty_snippet:?}, got {:?}",
+            rep.proposal.action_payload
+        );
+    }
+
+    // 4. Nested <cac:SubInvoiceLine> (both open/close and self-closing) inside <cac:InvoiceLine>
+    for sub_line_snippet in [
+        "    <cac:SubInvoiceLine><cbc:ID>1.1</cbc:ID></cac:SubInvoiceLine>\n",
+        "    <cac:SubInvoiceLine/>\n",
+    ] {
+        let xml = base_ubl.replacen(
+            "</cac:InvoiceLine>",
+            &format!("{sub_line_snippet}  </cac:InvoiceLine>"),
+            1,
+        );
+        let rep = run_ubl(xml, &mut queue);
+        assert!(
+            !rep.approved_for_posting_proposal,
+            "SubInvoiceLine snippet {sub_line_snippet:?} must block AP"
+        );
+        assert!(
+            matches!(
+                rep.proposal.action_payload,
+                ProposalAction::BlockInvoiceException {
+                    ref match_block_reasons,
+                    ..
+                } if match_block_reasons.iter().any(|r| r.contains("SubInvoiceLine"))
+            ),
+            "expected SubInvoiceLine block for {sub_line_snippet:?}, got {:?}",
+            rep.proposal.action_payload
+        );
+    }
+}
+
+#[test]
+fn rt4_p3_p0_03_x12_and_idoc_preserve_invoice_company_and_fire_company_mismatch() {
+    use bomcad_copilots::run_invoice_match_copilot_x12_batch;
+    use bomcad_procure::{MatchBlockReason, ThreeWayMatchResult};
+
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let tol = MatchTolerance::strict();
+
+    let po_us = build_received_po(
+        "PO-P3-CO-US-1",
+        "US01",
+        "US-01",
+        "V-BEARINGS-US",
+        Currency::USD,
+        "VT-BEARING-6205",
+        dec("10"),
+        dec("50.00"),
+        &store,
+    );
+    let tax_map = BTreeMap::from([("DE123456789".into(), VendorId::new("V-BEARINGS-US"))]);
+
+    // Build an invoice whose wire payload carries legal entity DE01 (NOT US01!)
+    let mut cross_co_inv = sample_de_tax_invoice(
+        "INV-CROSS-CO-1",
+        "PO-P3-CO-US-1",
+        "VT-BEARING-6205",
+        dec("10"),
+        dec("50.00"),
+    );
+    cross_co_inv.company = CompanyCode::new("DE01");
+    cross_co_inv.currency = Currency::USD;
+    cross_co_inv.lines[0].tax_rate = Decimal::ZERO;
+    cross_co_inv.lines[0].tax_amount = Decimal::ZERO;
+    cross_co_inv.subtotal = dec("500.00");
+    cross_co_inv.tax_total = Decimal::ZERO;
+    cross_co_inv.withholding_total = Decimal::ZERO;
+    cross_co_inv.grand_total = dec("500.00");
+
+    // 1. X12 810 carrying REF*CO*DE01 against US01 PO -> CompanyMismatch!
+    let x12_payload = Edi810::from_tax_invoice(&cross_co_inv, None)
+        .serialize(&X12EnvelopeConfig::default())
+        .expect("serialize cross-company X12 810");
+    assert!(
+        x12_payload.contains("REF*CO*DE01*COMPANY~"),
+        "expected REF*CO*DE01*COMPANY~ in X12 810 payload"
+    );
+
+    let x12_req = InvoiceMatchRequest {
+        company: CompanyCode::new("US01"),
+        plant: Some(PlantId::new("US-01")),
+        functional_currency: Currency::USD,
+        posting_date: d(2026, 4, 15),
+        tolerance: tol.clone(),
+        payload: IncomingInvoicePayload::EdiX12_810(x12_payload),
+        purchase_orders: vec![po_us.clone()],
+        po_id_hint: None,
+        vendor_id_override: None,
+        vendor_tax_id_map: tax_map.clone(),
+        fx_rate_override: None,
+    };
+    let rep_x12 = run_invoice_match_copilot(&x12_req, &mut queue, &store, &agent)
+        .expect("run cross-company X12 810");
+    assert!(!rep_x12.approved_for_posting_proposal);
+    assert!(
+        matches!(
+            rep_x12.match_result,
+            Some(ThreeWayMatchResult::Blocked { ref reasons, .. })
+                if reasons.iter().any(|r| matches!(
+                    r,
+                    MatchBlockReason::CompanyMismatch { po_company, invoice_company }
+                        if po_company == &CompanyCode::new("US01")
+                            && invoice_company == &CompanyCode::new("DE01")
+                ))
+        ),
+        "X12 810 must fire CompanyMismatch(US01 vs DE01), got {:?}",
+        rep_x12.match_result
+    );
+
+    let batch_reports =
+        run_invoice_match_copilot_x12_batch(&x12_req, &mut queue, &store, &agent).unwrap();
+    assert_eq!(batch_reports.len(), 1);
+    assert!(!batch_reports[0].approved_for_posting_proposal);
+
+    // 2. SAP IDoc INVOIC02 carrying E1EDKA1(PARVW=BK, PARTN=DE01) against US01 PO -> CompanyMismatch!
+    let idoc_payload = Invoic02Idoc::from_tax_invoice(
+        &cross_co_inv,
+        EdiDc40::new("900123", "INVOIC02", "INVOIC", d(2026, 4, 14)),
+    )
+    .to_flat()
+    .expect("serialize cross-company IDoc INVOIC02");
+    assert!(idoc_payload.contains("PARVW=BK|PARTN=DE01"));
+
+    let rep_idoc = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("US01"),
+            plant: Some(PlantId::new("US-01")),
+            functional_currency: Currency::USD,
+            posting_date: d(2026, 4, 15),
+            tolerance: tol,
+            payload: IncomingInvoicePayload::SapIdocInvoic02(idoc_payload),
+            purchase_orders: vec![po_us],
+            po_id_hint: None,
+            vendor_id_override: None,
+            vendor_tax_id_map: tax_map,
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .expect("run cross-company IDoc INVOIC02");
+    assert!(!rep_idoc.approved_for_posting_proposal);
+    assert!(
+        matches!(
+            rep_idoc.match_result,
+            Some(ThreeWayMatchResult::Blocked { ref reasons, .. })
+                if reasons.iter().any(|r| matches!(
+                    r,
+                    MatchBlockReason::CompanyMismatch { po_company, invoice_company }
+                        if po_company == &CompanyCode::new("US01")
+                            && invoice_company == &CompanyCode::new("DE01")
+                ))
+        ),
+        "SAP IDoc INVOIC02 must fire CompanyMismatch(US01 vs DE01), got {:?}",
+        rep_idoc.match_result
+    );
+}
+
+
 
 
 

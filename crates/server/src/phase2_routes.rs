@@ -8,8 +8,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bomcad_copilots::ApprovalQueue;
 use bomcad_erp_core::{
-    Actor, CompanyCode, CostCenter, Currency, ErpError, EventFilter, LotId, PartId, Permission,
-    PlantId, Qty, SerialNo, StorageLocation, Unit, WbsId,
+    Actor, CompanyCode, CostCenter, Currency, ErpError, EventFilter, EventStore, LotId, PartId,
+    Permission, PlantId, Qty, SerialNo, StorageLocation, Unit, WbsId,
 };
 use bomcad_ledger::StockBucket;
 use bomcad_maintenance::{
@@ -587,15 +587,43 @@ async fn api_wms_scan(
 ) -> ApiResult {
     let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
+    let default_co = state.inner.snapshot.default_company(&*store);
 
-    let plant = body
+    let explicit_plant = body
         .get("plant")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PlantId::new)
-        .or_else(|| discover_wms_plants(&state).into_iter().next())
-        .unwrap_or_else(|| PlantId::new("US-01"));
+        .map(PlantId::new);
+    let supplied_company = body
+        .get("company")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompanyCode::new);
+
+    let opt_cmd_norm = body
+        .get("command")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase().replace(['-', '_'], ""));
+    let required_perm = if opt_cmd_norm.as_deref() == Some("parsebarcode") {
+        Permission::ReadAll
+    } else {
+        Permission::PostStock
+    };
+
+    // Enforce base permission + company/plant scope BEFORE field validation (400).
+    authorize_any_company(&actor, required_perm, &known, &default_co).map_err(map_rbac_err)?;
+    if let Some(ref co) = supplied_company {
+        authorize(&actor, required_perm, co, explicit_plant.as_ref()).map_err(map_rbac_err)?;
+    }
+    if let Some(ref pl) = explicit_plant {
+        let owner = state
+            .company_for_plant(pl)
+            .unwrap_or_else(|| default_co.clone());
+        authorize(&actor, required_perm, &owner, Some(pl)).map_err(map_rbac_err)?;
+    }
 
     let raw_cmd = body
         .get("command")
@@ -607,24 +635,18 @@ async fn api_wms_scan(
             )
         })?;
     let cmd_norm = raw_cmd.trim().to_ascii_lowercase().replace(['-', '_'], "");
-    let required_perm = if cmd_norm == "parsebarcode" {
-        Permission::ReadAll
-    } else {
-        Permission::PostStock
-    };
+
+    let plant = explicit_plant
+        .or_else(|| discover_wms_plants(&state).into_iter().next())
+        .unwrap_or_else(|| PlantId::new("US-01"));
 
     // Derive owning company authoritatively from `plant` so callers cannot spoof `company: "US01"`
     // while targeting a foreign plant (e.g. `plant: "DE-01"`).
-    let supplied_company = body
-        .get("company")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(CompanyCode::new);
     let authoritative_company = state.company_for_plant(&plant);
     let company = match (supplied_company, authoritative_company) {
         (Some(supplied), Some(owner)) => {
             authorize(&actor, required_perm, &owner, Some(&plant)).map_err(map_rbac_err)?;
+            authorize(&actor, required_perm, &supplied, None).map_err(map_rbac_err)?;
             if supplied != owner {
                 return Err(err_json(
                     StatusCode::BAD_REQUEST,
@@ -645,9 +667,8 @@ async fn api_wms_scan(
             supplied
         }
         (None, None) => {
-            let def = state.inner.snapshot.default_company(&*store);
-            authorize(&actor, required_perm, &def, Some(&plant)).map_err(map_rbac_err)?;
-            def
+            authorize(&actor, required_perm, &default_co, Some(&plant)).map_err(map_rbac_err)?;
+            default_co
         }
     };
 
@@ -680,6 +701,7 @@ async fn api_wms_scan(
     )
     .with_writer_id("bomcad-server-wms");
 
+    let _perm_guard = state.private_perm_guard();
     let before_seq = store.latest_seq().unwrap_or(0);
 
     let outcome = match cmd_norm.as_str() {
@@ -1125,6 +1147,32 @@ struct MesOperationHttpRequest {
     timestamp: Option<DateTime<Utc>>,
 }
 
+fn ensure_mes_base_write_access(
+    state: &AppState,
+    store: &dyn EventStore,
+    actor: &Actor,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let known = state.inner.snapshot.known_companies(store);
+    let default_co = state.inner.snapshot.default_company(store);
+    let perm = if actor.has_permission(Permission::ReleaseProduction) {
+        Permission::ReleaseProduction
+    } else if actor.has_permission(Permission::PostStock) {
+        Permission::PostStock
+    } else {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            ErpError::Unauthorized {
+                actor: actor.id.clone(),
+                permission: "release_production|post_stock".into(),
+                company: default_co.to_string(),
+            }
+            .to_string(),
+        ));
+    };
+    authorize_any_company(actor, perm, &known, &default_co).map_err(map_rbac_err)?;
+    Ok(())
+}
+
 fn ensure_mes_write_scope(
     actor: &Actor,
     company: &CompanyCode,
@@ -1202,9 +1250,16 @@ async fn api_mes_operation(
 ) -> ApiResult {
     let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
-    let mut mes = replay_live_mes(&state)?;
+    // 1. Enforce base write permission + company scope BEFORE field validation (400/404).
+    ensure_mes_base_write_access(&state, &*store, &actor)?;
 
-    // 1. Validate `action` BEFORE any store reads/writes so invalid actions never leave side effects.
+    let mut mes = replay_live_mes(&state)?;
+    let station_id = StationId::new(req.station_id);
+    if let Some(st) = mes.station(&station_id) {
+        ensure_mes_write_scope(&actor, &st.company, &st.plant)?;
+    }
+
+    // 2. Validate `action` BEFORE any store reads/writes so invalid actions never leave side effects.
     let action_norm = req.action.trim().to_ascii_lowercase();
     if !matches!(action_norm.as_str(), "start" | "pause" | "resume" | "complete") {
         return Err(err_json(
@@ -1216,7 +1271,6 @@ async fn api_mes_operation(
         ));
     }
 
-    let station_id = StationId::new(req.station_id);
     let wo_id = WorkOrderId::new(req.work_order_id);
     let parent_serial = req
         .parent_serial
@@ -1226,31 +1280,12 @@ async fn api_mes_operation(
         .map(SerialNo::new);
     let ts = req.timestamp.unwrap_or_else(Utc::now);
 
-    // 2. Authorize station and work order and require matching company/plant scope BEFORE any mutation.
-    let known = state.inner.snapshot.known_companies(&*store);
-    let default_co = state.inner.snapshot.default_company(&*store);
-    let station = match mes.station(&station_id).cloned() {
-        Some(st) => st,
-        None => {
-            if !actor.has_permission(Permission::ReleaseProduction)
-                && !actor.has_permission(Permission::PostStock)
-            {
-                return Err(err_json(
-                    StatusCode::FORBIDDEN,
-                    ErpError::Unauthorized {
-                        actor: actor.id.clone(),
-                        permission: "release_production|post_stock".into(),
-                        company: default_co.to_string(),
-                    }
-                    .to_string(),
-                ));
-            }
-            let _ = known;
-            return Err(err_json(
-                StatusCode::NOT_FOUND,
-                format!("MES station '{station_id}' not found"),
-            ));
-        }
+    // 3. Resolve station and authorize work order + matching company/plant scope BEFORE any mutation.
+    let Some(station) = mes.station(&station_id).cloned() else {
+        return Err(err_json(
+            StatusCode::NOT_FOUND,
+            format!("MES station '{station_id}' not found"),
+        ));
     };
     ensure_mes_write_scope(&actor, &station.company, &station.plant)?;
 
@@ -1490,6 +1525,7 @@ async fn api_mes_operation(
         _ => unreachable!(),
     }
 
+    let _perm_guard = state.private_perm_guard();
     let before_seq = store.latest_seq().unwrap_or(0);
 
     // 4. All preconditions succeeded; now lazily register snapshot WO / login touch kiosk if needed.
@@ -1641,10 +1677,31 @@ async fn api_mes_genealogy(
 ) -> ApiResult {
     let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
+    // 1. Enforce base write permission + company scope BEFORE field validation (400/404).
+    ensure_mes_base_write_access(&state, &*store, &actor)?;
+
     let mut mes = replay_live_mes(&state)?;
     let wo_id = WorkOrderId::new(req.work_order_id);
 
-    // 1. Validate request inputs and parse child_lot_or_serial BEFORE any store mutation!
+    let pending_snapshot_wo = if mes.work_order(&wo_id).is_none() {
+        state
+            .inner
+            .snapshot
+            .work_orders
+            .iter()
+            .find(|w| w.id == wo_id)
+            .cloned()
+    } else {
+        None
+    };
+
+    if let Some(existing) = mes.work_order(&wo_id) {
+        ensure_mes_write_scope(&actor, &existing.company, &existing.plant)?;
+    } else if let Some(ref snap_wo) = pending_snapshot_wo {
+        ensure_mes_write_scope(&actor, &snap_wo.company, &snap_wo.plant)?;
+    }
+
+    // 2. Validate request inputs and parse child_lot_or_serial BEFORE any store mutation!
     let child = parse_child_lot_or_serial(&req.child_lot_or_serial)?;
     let parent_serial_str = req.parent_serial.trim();
     if parent_serial_str.is_empty() {
@@ -1677,39 +1734,12 @@ async fn api_mes_genealogy(
     let qty = Qty::new(qty_val, parse_unit_flex(req.unit.as_deref()));
     let parent_serial = SerialNo::new(parent_serial_str);
 
-    // 2. Resolve work order and enforce RBAC & preconditions BEFORE lazily registering snapshot WO!
-    let pending_snapshot_wo = if mes.work_order(&wo_id).is_none() {
-        state
-            .inner
-            .snapshot
-            .work_orders
-            .iter()
-            .find(|w| w.id == wo_id)
-            .cloned()
-    } else {
-        None
-    };
-
+    // 3. Resolve work order scope BEFORE lazily registering snapshot WO!
     let (wo_company, wo_plant) = if let Some(existing) = mes.work_order(&wo_id) {
         (existing.company.clone(), existing.plant.clone())
     } else if let Some(ref snap_wo) = pending_snapshot_wo {
         (snap_wo.company.clone(), snap_wo.plant.clone())
     } else {
-        let known = state.inner.snapshot.known_companies(&*store);
-        let default_co = state.inner.snapshot.default_company(&*store);
-        if !actor.has_permission(Permission::ReleaseProduction)
-            && !actor.has_permission(Permission::PostStock)
-        {
-            return Err(err_json(
-                StatusCode::FORBIDDEN,
-                format!(
-                    "unauthorized: actor '{}' lacks release_production or post_stock permission",
-                    actor.id
-                ),
-            ));
-        }
-        authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
-            .map_err(map_rbac_err)?;
         return Err(err_json(
             StatusCode::NOT_FOUND,
             format!("work order '{wo_id}' not found in MES"),
@@ -1750,6 +1780,7 @@ async fn api_mes_genealogy(
 
     check_mes_gate_not_blocked(&mes, &wo_id, Some(&parent_serial), req.routing_step_seq)?;
 
+    let _perm_guard = state.private_perm_guard();
     let before_seq = store.latest_seq().unwrap_or(0);
 
     // 4. All preconditions succeeded; now lazily register snapshot WO if needed.
@@ -2044,6 +2075,7 @@ async fn api_mes_qa(
     };
 
     // Ensure WO is registered in MES now that all RBAC, scope, and plan checks passed.
+    let _perm_guard = state.private_perm_guard();
     if let Some(wo) = pending_snapshot_wo {
         let rtg = state
             .inner
@@ -2423,6 +2455,7 @@ async fn api_maintenance_meter(
             .unwrap_or(today)
     });
 
+    let _perm_guard = state.private_perm_guard();
     let before_seq = store.latest_seq().unwrap_or(0);
     let outcome = reg
         .record_meter_reading(
@@ -2600,6 +2633,7 @@ async fn api_maintenance_breakdown(
             .unwrap_or(Currency::USD),
     };
 
+    let _perm_guard = state.private_perm_guard();
     let before_seq = store.latest_seq().unwrap_or(0);
     let outcome = reg
         .report_breakdown(
@@ -2771,6 +2805,7 @@ async fn api_copilots_run_shortage(
         && let Some(owner_co) = state.company_for_plant(pl)
     {
         authorize(&actor, Permission::WriteDraft, &owner_co, Some(pl)).map_err(map_rbac_err)?;
+        authorize(&actor, Permission::WriteDraft, co, None).map_err(map_rbac_err)?;
         if &owner_co != co {
             return Err(err_json(
                 StatusCode::BAD_REQUEST,
@@ -2801,6 +2836,7 @@ async fn api_copilots_run_shortage(
     authorize(&actor, Permission::WriteDraft, &scope_co, scope_plant.as_ref())
         .map_err(map_rbac_err)?;
 
+    let _perm_guard = state.private_perm_guard();
     let before_seq = store.latest_seq().unwrap_or(0);
     let report =
         run_shortage_copilot_live(&state, &*store, &actor, &input).map_err(map_erp_err)?;
@@ -2870,6 +2906,7 @@ async fn api_copilots_run_invoice_match(
     authorize(&actor, Permission::WriteDraft, &scope_co, scope_plant.as_ref())
         .map_err(map_rbac_err)?;
 
+    let _perm_guard = state.private_perm_guard();
     let before_seq = store.latest_seq().unwrap_or(0);
     let report =
         run_invoice_match_copilot_live(&state, &*store, &actor, &input).map_err(map_erp_err)?;
@@ -2896,6 +2933,7 @@ async fn api_copilots_run_sap_repair(
     authorize_any_company(&actor, Permission::WriteDraft, &known, &default_co)
         .map_err(map_rbac_err)?;
 
+    let _perm_guard = state.private_perm_guard();
     let before_seq = store.latest_seq().unwrap_or(0);
     let report = run_sap_repair_copilot_live(&state, &*store, &actor).map_err(map_erp_err)?;
     state.preserve_private_permissions();
@@ -2926,6 +2964,7 @@ async fn api_copilots_proposal_approve(
     let store = state.store();
     let note = body.and_then(|b| b.0.note);
 
+    let _perm_guard = state.private_perm_guard();
     let before_seq = store.latest_seq().unwrap_or(0);
     let mut queue = ApprovalQueue::replay(&*store).map_err(map_erp_err)?;
     // Strictly enforces human RBAC: Role::Agent receives ErpError::Unauthorized -> HTTP 403!
@@ -2960,6 +2999,7 @@ async fn api_copilots_proposal_reject(
         .and_then(|b| b.0.reason)
         .unwrap_or_else(|| "Rejected by human reviewer".into());
 
+    let _perm_guard = state.private_perm_guard();
     let before_seq = store.latest_seq().unwrap_or(0);
     let mut queue = ApprovalQueue::replay(&*store).map_err(map_erp_err)?;
     // Strictly enforces human RBAC: Role::Agent receives ErpError::Unauthorized -> HTTP 403!
@@ -2983,6 +3023,7 @@ async fn api_copilots_proposal_execute(
 ) -> ApiResult {
     let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let _write_guard = state.inner.write_lock.lock().await;
+    let _perm_guard = state.private_perm_guard();
     let store = state.store();
 
     let before_seq = store.latest_seq().unwrap_or(0);

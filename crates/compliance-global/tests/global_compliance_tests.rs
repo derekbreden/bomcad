@@ -3079,3 +3079,111 @@ fn rt2_p1_02_br_nfe_reconciles_all_9_det_adjustment_fields_against_icmstot() {
         .expect("MockSefazTransport::submit must authorize balanced 9-adjustment NF-e");
     assert!(pack.validate_artifact(&authorized).unwrap().valid);
 }
+
+#[test]
+fn rt3_p1_07_rt4_p1_6_hostile_decimal_overflow_br_nfe_and_in_gst() {
+    // 1. India GST (`in_gst`): hostile AssAmt = Decimal::MAX * GstRt = 100000 (intra & inter)
+    //    AND multi-item Decimal::MAX + Decimal::MAX sum overflow MUST return valid=false with ZERO panic!
+    let in_pack = InGstPack::new();
+    let base_intra_art = in_pack
+        .generate_einvoice(&make_in_invoice(
+            "INV-IN-OVF-1",
+            "8801",
+            "INR",
+            in_ka_buyer(),
+            None,
+        ))
+        .unwrap();
+    let base_inter_art = in_pack
+        .generate_einvoice(&make_in_invoice(
+            "INV-IN-OVF-2",
+            "8802",
+            "INR",
+            in_mh_buyer(),
+            None,
+        ))
+        .unwrap();
+
+    for (label, base_art) in [
+        ("intra-state", &base_intra_art),
+        ("inter-state", &base_inter_art),
+    ] {
+        let mut doc: Value = serde_json::from_slice(&base_art.content).unwrap();
+        let max_str = Decimal::MAX.to_string();
+        doc["ItemList"][0]["AssAmt"] = Value::String(max_str.clone());
+        doc["ItemList"][0]["TotAmt"] = Value::String(max_str.clone());
+        doc["ItemList"][0]["GstRt"] = serde_json::json!(100000);
+        doc["ItemList"][0]["TotItemVal"] = Value::String(max_str.clone());
+        doc["ValDtls"]["AssVal"] = Value::String(max_str.clone());
+        doc["ValDtls"]["TotInvVal"] = Value::String(max_str.clone());
+        // Add a second item with AssAmt = Decimal::MAX to trigger checked summation overflow too.
+        let mut item2 = doc["ItemList"][0].clone();
+        item2["SlNo"] = Value::String("2".into());
+        doc["ItemList"].as_array_mut().unwrap().push(item2);
+
+        let hostile_art = ComplianceArtifact {
+            content: serde_json::to_vec(&doc).unwrap(),
+            ..base_art.clone()
+        };
+        let rep = in_pack
+            .validate_artifact(&hostile_art)
+            .expect("hostile India GST overflow must return Ok(ValidationReport) without panic");
+        assert!(
+            !rep.valid,
+            "hostile India GST ({label}) Decimal overflow MUST return valid=false"
+        );
+        assert!(
+            rep.errors.iter().any(|e| e.contains("numeric overflow")),
+            "expected numeric overflow error for India GST ({label}), got {:?}",
+            rep.errors
+        );
+    }
+
+    // 2. Brazil NF-e (`br_nfe`): hostile 10^20 * 10^20 (qCom * vUnCom), 10^28 * 18 (vBC * pICMS),
+    //    and Decimal::MAX + Decimal::MAX sums MUST return valid=false with ZERO panic!
+    let br_pack = BrNfePack::new();
+    let br_art = br_pack
+        .generate_einvoice(&make_br_invoice("BR-OVF-001", "8801", br_sp_buyer(), None))
+        .unwrap();
+    let br_xml = String::from_utf8(br_art.content.clone()).unwrap();
+    let max_str = Decimal::MAX.to_string();
+    let hostile_br_xml = br_xml
+        .replacen("<qCom>4.0000</qCom>", "<qCom>100000000000000000000</qCom>", 1)
+        .replacen(
+            "<vUnCom>2500.0000</vUnCom>",
+            "<vUnCom>100000000000000000000</vUnCom>",
+            1,
+        )
+        .replacen(
+            "<vBC>10000.00</vBC>",
+            "<vBC>10000000000000000000000000000</vBC>",
+            1,
+        )
+        .replacen(
+            "<vProd>10000.00</vProd>",
+            &format!("<vProd>{max_str}</vProd>"),
+            1,
+        )
+        .replacen(
+            "<vProd>4500.00</vProd>",
+            &format!("<vProd>{max_str}</vProd>"),
+            1,
+        );
+    assert_ne!(hostile_br_xml, br_xml, "BR hostile XML substitution must apply");
+    let hostile_br_art = ComplianceArtifact {
+        content: hostile_br_xml.into_bytes(),
+        ..br_art
+    };
+    let br_rep = br_pack
+        .validate_artifact(&hostile_br_art)
+        .expect("hostile Brazil NF-e overflow must return Ok(ValidationReport) without panic");
+    assert!(
+        !br_rep.valid,
+        "hostile Brazil NF-e Decimal overflow MUST return valid=false"
+    );
+    assert!(
+        br_rep.errors.iter().any(|e| e.contains("numeric overflow")),
+        "expected numeric overflow error for Brazil NF-e, got {:?}",
+        br_rep.errors
+    );
+}

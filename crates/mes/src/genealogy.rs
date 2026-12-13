@@ -157,12 +157,79 @@ pub(crate) struct GenealogyBoundPayload {
     pub link: GenealogyLink,
 }
 
+mod scoped_serial_map_serde {
+    use std::collections::BTreeMap;
+
+    use bomcad_erp_core::{CompanyCode, PlantId, SerialNo};
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    use serde::ser::{SerializeMap, Serializer};
+    use serde::{Deserialize, Serialize};
+
+    pub fn serialize<S, V>(
+        map: &BTreeMap<(CompanyCode, PlantId, SerialNo), V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        V: Serialize,
+    {
+        let mut s_map = serializer.serialize_map(Some(map.len()))?;
+        for ((company, plant, serial), value) in map {
+            let key = serde_json::to_string(&(company.as_str(), plant.as_str(), serial.as_str()))
+                .map_err(serde::ser::Error::custom)?;
+            s_map.serialize_entry(&key, value)?;
+        }
+        s_map.end()
+    }
+
+    pub fn deserialize<'de, D, V>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(CompanyCode, PlantId, SerialNo), V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        V: Deserialize<'de>,
+    {
+        struct ScopedSerialMapVisitor<V>(std::marker::PhantomData<V>);
+
+        impl<'de, V> Visitor<'de> for ScopedSerialMapVisitor<V>
+        where
+            V: Deserialize<'de>,
+        {
+            type Value = BTreeMap<(CompanyCode, PlantId, SerialNo), V>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map keyed by serialized (company, plant, serial) tuples")
+            }
+
+            fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut out = BTreeMap::new();
+                while let Some((raw_key, value)) = access.next_entry::<String, V>()? {
+                    let (c, p, s): (String, String, String) =
+                        serde_json::from_str(&raw_key).map_err(serde::de::Error::custom)?;
+                    out.insert(
+                        (CompanyCode::new(c), PlantId::new(p), SerialNo::new(s)),
+                        value,
+                    );
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_map(ScopedSerialMapVisitor(std::marker::PhantomData))
+    }
+}
+
 /// In-memory genealogy projection tracking parent-child birth certificates and enforcing
-/// global uniqueness of bound serialized components.
+/// tenant-scoped uniqueness of bound serialized components per `(company, plant)`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GenealogyRegistry {
-    links_by_parent: BTreeMap<SerialNo, Vec<GenealogyLink>>,
-    bound_serials: BTreeMap<SerialNo, SerialBindingOwner>,
+    #[serde(with = "scoped_serial_map_serde")]
+    links_by_parent: BTreeMap<(CompanyCode, PlantId, SerialNo), Vec<GenealogyLink>>,
+    #[serde(with = "scoped_serial_map_serde")]
+    bound_serials: BTreeMap<(CompanyCode, PlantId, SerialNo), SerialBindingOwner>,
 }
 
 impl GenealogyRegistry {
@@ -175,11 +242,24 @@ impl GenealogyRegistry {
         self.bound_serials.clear();
     }
 
-    pub fn links_for_parent(&self, parent_serial: &SerialNo) -> &[GenealogyLink] {
+    pub fn links_for_parent_in(
+        &self,
+        company: &CompanyCode,
+        plant: &PlantId,
+        parent_serial: &SerialNo,
+    ) -> &[GenealogyLink] {
         self.links_by_parent
-            .get(parent_serial)
+            .get(&(company.clone(), plant.clone(), parent_serial.clone()))
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    pub fn links_for_parent(&self, parent_serial: &SerialNo) -> Vec<GenealogyLink> {
+        self.links_by_parent
+            .iter()
+            .filter(|((_, _, sn), _)| sn == parent_serial)
+            .flat_map(|(_, links)| links.iter().cloned())
+            .collect()
     }
 
     pub fn links_for_work_order(&self, wo_id: &WorkOrderId) -> Vec<&GenealogyLink> {
@@ -190,12 +270,37 @@ impl GenealogyRegistry {
             .collect()
     }
 
+    pub fn owner_of_serial_in(
+        &self,
+        company: &CompanyCode,
+        plant: &PlantId,
+        child_serial: &SerialNo,
+    ) -> Option<&SerialBindingOwner> {
+        self.bound_serials
+            .get(&(company.clone(), plant.clone(), child_serial.clone()))
+    }
+
     pub fn owner_of_serial(&self, child_serial: &SerialNo) -> Option<&SerialBindingOwner> {
-        self.bound_serials.get(child_serial)
+        self.bound_serials
+            .iter()
+            .find(|((_, _, sn), _)| sn == child_serial)
+            .map(|(_, owner)| owner)
+    }
+
+    pub fn is_serial_bound_in(
+        &self,
+        company: &CompanyCode,
+        plant: &PlantId,
+        child_serial: &SerialNo,
+    ) -> bool {
+        self.bound_serials
+            .contains_key(&(company.clone(), plant.clone(), child_serial.clone()))
     }
 
     pub fn is_serial_bound(&self, child_serial: &SerialNo) -> bool {
-        self.bound_serials.contains_key(child_serial)
+        self.bound_serials
+            .keys()
+            .any(|(_, _, sn)| sn == child_serial)
     }
 
     /// Validates a component barcode scan against `order`'s BOM and global serial uniqueness,
@@ -277,7 +382,7 @@ impl GenealogyRegistry {
             })?;
         let _converted = qty.convert_to(reservation.required_qty.unit)?;
 
-        // 2. Prevent self-binding and duplicate serial double-binding across any parent unit.
+        // 2. Prevent self-binding and duplicate serial double-binding within `(company, plant)`.
         if let Some(child_sn) = child_lot_or_serial.serial_no() {
             if child_sn == parent_serial {
                 return Err(ErpError::Validation(format!(
@@ -285,7 +390,8 @@ impl GenealogyRegistry {
                     child_sn
                 )));
             }
-            if let Some(existing) = self.bound_serials.get(child_sn) {
+            let child_key = (order.company.clone(), order.plant.clone(), child_sn.clone());
+            if let Some(existing) = self.bound_serials.get(&child_key) {
                 return Err(ErpError::Validation(format!(
                     "duplicate serial '{}': already bound to parent '{}' on work order '{}' (part '{}', solid '{}')",
                     child_sn,
@@ -324,7 +430,10 @@ impl GenealogyRegistry {
         let (stream_id, expected_ver) = match expected_plant_stream {
             Some((ps, ver)) => (ps.to_string(), Some(ver)),
             None => match link.child_lot_or_serial.serial_no() {
-                Some(child_sn) => (format!("serial:{child_sn}"), Some(0u64)),
+                Some(child_sn) => (
+                    format!("serial:{}:{}:{child_sn}", order.company, order.plant),
+                    Some(0u64),
+                ),
                 None => (order.id.as_str().to_string(), None),
             },
         };
@@ -358,11 +467,12 @@ impl GenealogyRegistry {
 
     pub(crate) fn apply_replayed_link(&mut self, link: GenealogyLink) {
         if let Some(child_sn) = link.child_lot_or_serial.serial_no() {
-            if self.bound_serials.contains_key(child_sn) {
+            let child_key = (link.company.clone(), link.plant.clone(), child_sn.clone());
+            if self.bound_serials.contains_key(&child_key) {
                 return;
             }
             self.bound_serials.insert(
-                child_sn.clone(),
+                child_key,
                 SerialBindingOwner {
                     work_order_id: link.work_order_id.clone(),
                     parent_serial: link.parent_serial.clone(),
@@ -371,18 +481,23 @@ impl GenealogyRegistry {
                 },
             );
         }
-        self.links_by_parent
-            .entry(link.parent_serial.clone())
-            .or_default()
-            .push(link);
+        let parent_key = (
+            link.company.clone(),
+            link.plant.clone(),
+            link.parent_serial.clone(),
+        );
+        self.links_by_parent.entry(parent_key).or_default().push(link);
     }
 
     /// Recursively constructs a frozen, validated [`bomcad_field::AsBuiltComponent`] tree
-    /// for `parent_serial`, automatically expanding nested serialized sub-assemblies and
-    /// preserving exact 3D `solid_names` for Field Digital Twin handoff.
+    /// for `(company, plant, parent_serial)`, automatically expanding nested serialized
+    /// sub-assemblies strictly within the same `(company, plant)` tenant and preserving
+    /// exact 3D `solid_names` for Field Digital Twin handoff.
     #[allow(clippy::too_many_arguments)]
     pub fn build_as_built_tree(
         &self,
+        company: &CompanyCode,
+        plant: &PlantId,
         root_node_id: impl Into<String>,
         root_solid_names: Vec<String>,
         parent_part_id: PartId,
@@ -395,7 +510,13 @@ impl GenealogyRegistry {
         let mut visited = BTreeSet::new();
         visited.insert(parent_serial.clone());
 
-        let children = self.build_children_recursive(&root_node_id, parent_serial, &mut visited);
+        let children = self.build_children_recursive(
+            company,
+            plant,
+            &root_node_id,
+            parent_serial,
+            &mut visited,
+        );
 
         let root = AsBuiltComponent::new(
             root_node_id,
@@ -414,11 +535,16 @@ impl GenealogyRegistry {
 
     fn build_children_recursive(
         &self,
+        company: &CompanyCode,
+        plant: &PlantId,
         parent_path: &str,
         parent_serial: &SerialNo,
         visited: &mut BTreeSet<SerialNo>,
     ) -> Vec<AsBuiltComponent> {
-        let Some(links) = self.links_by_parent.get(parent_serial) else {
+        let Some(links) =
+            self.links_by_parent
+                .get(&(company.clone(), plant.clone(), parent_serial.clone()))
+        else {
             return Vec::new();
         };
 
@@ -437,7 +563,8 @@ impl GenealogyRegistry {
 
             let nested_children = match link.child_lot_or_serial.serial_no() {
                 Some(child_sn) if visited.insert(child_sn.clone()) => {
-                    let kids = self.build_children_recursive(&node_id, child_sn, visited);
+                    let kids =
+                        self.build_children_recursive(company, plant, &node_id, child_sn, visited);
                     visited.remove(child_sn);
                     kids
                 }

@@ -190,7 +190,13 @@ pub fn need(request: &Value) -> Option<Need> {
                 Ok(bomcad_query::features_bodies(names, &pattern))
             }));
         }
-        "gap" | "overlap" => vec![text("a")?, text("b")?],
+        "gap" | "overlap" => {
+            let sides = vec![text("a")?, text("b")?];
+            if sides.iter().any(|s| bomcad_query::words::is_glob(s)) {
+                return None;
+            }
+            sides
+        }
         "section" => vec![text("part")?],
         "ray" => vec![text("part")?],
         "move" => vec![text("part")?, text("against")?],

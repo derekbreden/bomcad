@@ -282,13 +282,38 @@ struct AsBuiltFrozenPayload {
     handoff: CompletedUnitHandoff,
 }
 
+/// Borrowed view over tenant-scoped frozen As-Built handoff records preserving `.iter()` / `.values()`
+/// ergonomics for multi-tenant callers.
+#[derive(Debug, Clone, Copy)]
+pub struct FrozenAsBuiltView<'a> {
+    entries: &'a BTreeMap<(CompanyCode, PlantId, SerialNo), CompletedUnitHandoff>,
+}
+
+impl<'a> FrozenAsBuiltView<'a> {
+    pub fn iter(&self) -> impl Iterator<Item = (&'a SerialNo, &'a CompletedUnitHandoff)> {
+        self.entries.iter().map(|((_, _, sn), h)| (sn, h))
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &'a CompletedUnitHandoff> {
+        self.entries.values()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Shop-Floor 3D Manufacturing Execution System Engine.
 #[derive(Debug, Default)]
 pub struct MesEngine {
     pub writer_id: String,
     stations: BTreeMap<StationId, MesStation>,
     work_orders: BTreeMap<WorkOrderId, WorkOrder>,
-    routings: BTreeMap<RoutingId, Routing>,
+    routings: BTreeMap<(CompanyCode, PlantId, RoutingId), Routing>,
     dispatch_queue: DispatchQueue,
     executions: BTreeMap<ExecutionKey, OperationExecution>,
     gates: BTreeMap<ExecutionKey, OperationGate>,
@@ -296,7 +321,7 @@ pub struct MesEngine {
     pre_lock_statuses: BTreeMap<ExecutionKey, OperationExecutionStatus>,
     quarantine_intents: Vec<QuarantineMovementIntent>,
     genealogy: GenealogyRegistry,
-    frozen_as_built: BTreeMap<SerialNo, CompletedUnitHandoff>,
+    frozen_as_built: BTreeMap<(CompanyCode, PlantId, SerialNo), CompletedUnitHandoff>,
     ncr_seq: u64,
     last_event_ts: Option<DateTime<Utc>>,
     stream_versions: BTreeMap<String, u64>,
@@ -387,7 +412,20 @@ impl MesEngine {
     }
 
     pub fn routing(&self, id: &RoutingId) -> Option<&Routing> {
-        self.routings.get(id)
+        self.routings
+            .iter()
+            .find(|((_, _, rid), _)| rid == id)
+            .map(|(_, r)| r)
+    }
+
+    pub fn routing_for(
+        &self,
+        company: &CompanyCode,
+        plant: &PlantId,
+        id: &RoutingId,
+    ) -> Option<&Routing> {
+        self.routings
+            .get(&(company.clone(), plant.clone(), id.clone()))
     }
 
     pub fn dispatch_queue(&self) -> &DispatchQueue {
@@ -422,15 +460,46 @@ impl MesEngine {
         &self.genealogy
     }
 
-    pub fn genealogy_links_for_parent(&self, parent_serial: &SerialNo) -> &[GenealogyLink] {
+    pub fn genealogy_links_for_parent(&self, parent_serial: &SerialNo) -> Vec<GenealogyLink> {
         self.genealogy.links_for_parent(parent_serial)
     }
 
-    pub fn frozen_as_built(&self, parent_serial: &SerialNo) -> Option<&CompletedUnitHandoff> {
-        self.frozen_as_built.get(parent_serial)
+    pub fn genealogy_links_for_parent_in(
+        &self,
+        company: &CompanyCode,
+        plant: &PlantId,
+        parent_serial: &SerialNo,
+    ) -> &[GenealogyLink] {
+        self.genealogy
+            .links_for_parent_in(company, plant, parent_serial)
     }
 
-    pub fn all_frozen_as_built(&self) -> &BTreeMap<SerialNo, CompletedUnitHandoff> {
+    pub fn frozen_as_built(&self, parent_serial: &SerialNo) -> Option<&CompletedUnitHandoff> {
+        self.frozen_as_built
+            .iter()
+            .find(|((_, _, sn), _)| sn == parent_serial)
+            .map(|(_, h)| h)
+    }
+
+    pub fn frozen_as_built_for(
+        &self,
+        company: &CompanyCode,
+        plant: &PlantId,
+        parent_serial: &SerialNo,
+    ) -> Option<&CompletedUnitHandoff> {
+        self.frozen_as_built
+            .get(&(company.clone(), plant.clone(), parent_serial.clone()))
+    }
+
+    pub fn all_frozen_as_built(&self) -> FrozenAsBuiltView<'_> {
+        FrozenAsBuiltView {
+            entries: &self.frozen_as_built,
+        }
+    }
+
+    pub fn all_frozen_as_built_scoped(
+        &self,
+    ) -> &BTreeMap<(CompanyCode, PlantId, SerialNo), CompletedUnitHandoff> {
         &self.frozen_as_built
     }
 
@@ -567,7 +636,10 @@ impl MesEngine {
         );
         let appended = self.append_mes_expected(store, &plant_stream, &[ev])?;
         if let Some(rtg) = routing {
-            self.routings.insert(rtg.id.clone(), rtg);
+            self.routings.insert(
+                (order.company.clone(), order.plant.clone(), rtg.id.clone()),
+                rtg,
+            );
         }
         self.work_orders.insert(order.id.clone(), order);
         appended
@@ -860,12 +932,19 @@ impl MesEngine {
                     input.work_order_id, input.station_id
                 ))
             })?;
-            let routing = self.routings.get(&order.routing_id).ok_or_else(|| {
-                ErpError::NotFound(format!(
-                    "routing '{}' for work order '{}' not found",
-                    order.routing_id, order.id
+            let routing = self
+                .routings
+                .get(&(
+                    order.company.clone(),
+                    order.plant.clone(),
+                    order.routing_id.clone(),
                 ))
-            })?;
+                .ok_or_else(|| {
+                    ErpError::NotFound(format!(
+                        "routing '{}' for work order '{}' not found",
+                        order.routing_id, order.id
+                    ))
+                })?;
             let op = routing.operation(input.routing_step_seq).ok_or_else(|| {
                 ErpError::NotFound(format!(
                     "routing '{}' has no operation seq {}",
@@ -1473,7 +1552,12 @@ impl MesEngine {
             .cloned()
             .ok_or_else(|| ErpError::NotFound(format!("work order '{wo_id}' not registered in MES")))?;
         require_mes_permission(actor, &order.company, &order.plant)?;
-        if self.frozen_as_built.contains_key(parent_serial) {
+        let freeze_key = (
+            order.company.clone(),
+            order.plant.clone(),
+            parent_serial.clone(),
+        );
+        if self.frozen_as_built.contains_key(&freeze_key) {
             return Err(ErpError::Validation(format!(
                 "as-built birth certificate for parent serial '{}' is already frozen; cannot bind additional component '{}'",
                 parent_serial, component_part
@@ -1574,12 +1658,18 @@ impl MesEngine {
         )?;
 
         let resolved_next_step = input.next_step_seq.or_else(|| {
-            self.routings.get(&order.routing_id).and_then(|rtg| {
-                rtg.operations
-                    .iter()
-                    .find(|op| op.seq > input.routing_step_seq)
-                    .map(|op| op.seq)
-            })
+            self.routings
+                .get(&(
+                    order.company.clone(),
+                    order.plant.clone(),
+                    order.routing_id.clone(),
+                ))
+                .and_then(|rtg| {
+                    rtg.operations
+                        .iter()
+                        .find(|op| op.seq > input.routing_step_seq)
+                        .map(|op| op.seq)
+                })
         });
 
         let next_seq = self.ncr_seq + 1;
@@ -1904,7 +1994,12 @@ impl MesEngine {
                 ))
             })?;
         require_mes_permission(actor, &order.company, &order.plant)?;
-        if self.frozen_as_built.contains_key(&input.parent_serial) {
+        let freeze_key = (
+            order.company.clone(),
+            order.plant.clone(),
+            input.parent_serial.clone(),
+        );
+        if self.frozen_as_built.contains_key(&freeze_key) {
             return Err(ErpError::Validation(format!(
                 "as-built birth certificate for parent serial '{}' is already frozen and cannot be overwritten",
                 input.parent_serial
@@ -1941,6 +2036,8 @@ impl MesEngine {
         }
 
         let as_built_root = self.genealogy.build_as_built_tree(
+            &order.company,
+            &order.plant,
             input.root_node_id,
             input.root_solid_names,
             order.part_id.clone(),
@@ -1956,9 +2053,37 @@ impl MesEngine {
         let mut completed_steps = Vec::new();
 
         for ex in &unit_execs {
-            total_labor += ex.actual_labor_minutes;
-            total_machine += ex.actual_machine_minutes;
-            total_target += ex.target_total_minutes();
+            total_labor = total_labor
+                .checked_add(ex.actual_labor_minutes)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "total_actual_labor_minutes decimal overflow for '{}'",
+                        input.parent_serial
+                    ))
+                })?;
+            total_machine = total_machine
+                .checked_add(ex.actual_machine_minutes)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "total_actual_machine_minutes decimal overflow for '{}'",
+                        input.parent_serial
+                    ))
+                })?;
+            let step_target = ex
+                .setup_target_minutes
+                .checked_add(ex.run_target_minutes)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "step {} target_total_minutes decimal overflow for '{}'",
+                        ex.routing_step_seq, input.parent_serial
+                    ))
+                })?;
+            total_target = total_target.checked_add(step_target).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "total_target_minutes decimal overflow for '{}'",
+                    input.parent_serial
+                ))
+            })?;
             completed_steps.push(ex.routing_step_seq);
         }
         completed_steps.sort_unstable();
@@ -2029,8 +2154,7 @@ impl MesEngine {
             order.git_commit.clone(),
         );
         let appended = self.append_mes_expected(store, &plant_stream, &[ev])?;
-        self.frozen_as_built
-            .insert(input.parent_serial, handoff.clone());
+        self.frozen_as_built.insert(freeze_key, handoff.clone());
 
         Ok(CompletedUnitHandoffOutcome {
             handoff,
@@ -2133,7 +2257,14 @@ impl MesEngine {
                         continue;
                     }
                     if let Some(rtg) = p.routing {
-                        self.routings.insert(rtg.id.clone(), rtg);
+                        self.routings.insert(
+                            (
+                                p.order.company.clone(),
+                                p.order.plant.clone(),
+                                rtg.id.clone(),
+                            ),
+                            rtg,
+                        );
                     }
                     self.work_orders.insert(p.order.id.clone(), p.order);
                 }
@@ -2222,12 +2353,18 @@ impl MesEngine {
                     let station_ok = self.stations.get(&p.station_id).is_some_and(|st| {
                         st.company == ev.company && st.plant == *plant
                     });
-                    let can_pause = self.executions.get(&p.key).is_some_and(|ex| {
-                        ex.company == ev.company
-                            && ex.plant == *plant
-                            && ex.station_id == p.station_id
-                            && ex.status == OperationExecutionStatus::Running
-                    });
+                    let can_pause = !p.reason.trim().is_empty()
+                        && p.actual_labor_minutes >= Decimal::ZERO
+                        && p.actual_machine_minutes >= Decimal::ZERO
+                        && self.executions.get(&p.key).is_some_and(|ex| {
+                            ex.company == ev.company
+                                && ex.plant == *plant
+                                && ex.station_id == p.station_id
+                                && ex.status == OperationExecutionStatus::Running
+                                && ex.intervals.last().is_some_and(|active| {
+                                    active.ended_at.is_none() && p.paused_at >= active.started_at
+                                })
+                        });
                     if !order_ok || !station_ok || !can_pause {
                         continue;
                     }
@@ -2276,6 +2413,10 @@ impl MesEngine {
                             && ex.station_id == p.station_id
                             && ex.completed_at.is_none()
                             && ex.status == OperationExecutionStatus::Paused
+                            && ex
+                                .pauses
+                                .last()
+                                .is_none_or(|last_pause| p.resumed_at >= last_pause.paused_at)
                     });
                     if !order_ok || !station_ok || !can_resume {
                         continue;
@@ -2338,24 +2479,44 @@ impl MesEngine {
                         continue;
                     }
                     // Require an existing Running or Paused execution with matching tenant & station,
-                    // and never allow completion while blocked by an active NCR / MRB rejection.
-                    let can_complete = self.executions.get(&key).is_some_and(|ex| {
-                        ex.company == ev.company
-                            && ex.plant == *plant
-                            && ex.station_id == p.execution.station_id
-                            && ex.completed_at.is_none()
-                            && matches!(
-                                ex.status,
-                                OperationExecutionStatus::Running
-                                    | OperationExecutionStatus::Paused
+                    // valid completed payload fields/intervals, and no active NCR / MRB rejection.
+                    let payload_valid = p.execution.status == OperationExecutionStatus::Completed
+                        && p.execution
+                            .completed_at
+                            .is_some_and(|c| c >= p.execution.started_at)
+                        && p.execution.good_qty >= Decimal::ZERO
+                        && p.execution.scrap_qty >= Decimal::ZERO
+                        && p.execution
+                            .good_qty
+                            .checked_add(p.execution.scrap_qty)
+                            .is_some()
+                        && p.execution.actual_setup_minutes >= Decimal::ZERO
+                        && p.execution.actual_run_minutes >= Decimal::ZERO
+                        && p.execution.actual_labor_minutes >= Decimal::ZERO
+                        && p.execution.actual_machine_minutes >= Decimal::ZERO
+                        && !p.execution.intervals.is_empty()
+                        && p.execution.intervals.iter().all(|i| i.ended_at.is_some())
+                        && p.execution.elapsed_active_minutes(None).is_ok()
+                        && p.execution.elapsed_paused_minutes(None).is_ok();
+                    let can_complete = payload_valid
+                        && self.executions.get(&key).is_some_and(|ex| {
+                            ex.company == ev.company
+                                && ex.plant == *plant
+                                && ex.station_id == p.execution.station_id
+                                && ex.completed_at.is_none()
+                                && matches!(
+                                    ex.status,
+                                    OperationExecutionStatus::Running
+                                        | OperationExecutionStatus::Paused
+                                )
+                        })
+                        && self
+                            .ensure_not_blocked_by_ncr(
+                                &key.work_order_id,
+                                key.parent_serial.as_ref(),
+                                Some(key.routing_step_seq),
                             )
-                    }) && self
-                        .ensure_not_blocked_by_ncr(
-                            &key.work_order_id,
-                            key.parent_serial.as_ref(),
-                            Some(key.routing_step_seq),
-                        )
-                        .is_ok();
+                            .is_ok();
                     if can_complete {
                         if let Some(st) = self.stations.get_mut(&p.execution.station_id)
                             && st.active_work_order.as_ref() == Some(&p.execution.work_order_id)
@@ -2392,10 +2553,12 @@ impl MesEngine {
                             p.link.routing_step_seq,
                         )
                         .is_ok();
-                    if !order_ok
-                        || !ncr_ok
-                        || self.frozen_as_built.contains_key(&p.link.parent_serial)
-                    {
+                    let freeze_key = (
+                        p.link.company.clone(),
+                        p.link.plant.clone(),
+                        p.link.parent_serial.clone(),
+                    );
+                    if !order_ok || !ncr_ok || self.frozen_as_built.contains_key(&freeze_key) {
                         continue;
                     }
                     self.genealogy.apply_replayed_link(p.link);
@@ -2411,7 +2574,10 @@ impl MesEngine {
                     let station_ok = self.stations.get(&p.station_id).is_some_and(|st| {
                         st.company == ev.company && st.plant == *plant
                     });
-                    if !order_ok || !station_ok {
+                    if !order_ok
+                        || !station_ok
+                        || !matches!(p.gate, OperationGate::Unlocked { .. })
+                    {
                         continue;
                     }
                     // Never allow a replayed `mes.qa_passed` event to bypass an active WO-level,
@@ -2453,7 +2619,10 @@ impl MesEngine {
                     let station_ok = self.stations.get(&p.station_id).is_some_and(|st| {
                         st.company == ev.company && st.plant == *plant
                     });
-                    if !order_ok || !station_ok {
+                    if !order_ok
+                        || !station_ok
+                        || p.gate != OperationGate::BlockedByNcr(p.ncr_id.clone())
+                    {
                         continue;
                     }
                     if self
@@ -2473,12 +2642,19 @@ impl MesEngine {
                     {
                         continue;
                     }
-                    if let Some(ref exec) = p.updated_execution
-                        && (exec.company != ev.company
+                    if let Some(ref exec) = p.updated_execution {
+                        let existing_matches = self.executions.get(&p.key).is_some_and(|cur| {
+                            cur.company == ev.company && cur.plant == *plant
+                        });
+                        if !existing_matches
+                            || exec.company != ev.company
                             || exec.plant != *plant
-                            || exec.key() != p.key)
-                    {
-                        continue;
+                            || exec.key() != p.key
+                            || exec.status != OperationExecutionStatus::BlockedByNcr
+                            || exec.gate != p.gate
+                        {
+                            continue;
+                        }
                     }
                     self.ncr_seq += 1;
                     self.gates.insert(p.key.clone(), p.gate.clone());
@@ -2564,12 +2740,30 @@ impl MesEngine {
                             None,
                         )
                         .is_ok();
-                    if !order_ok || !ncr_ok {
+                    let unit_execs: Vec<&OperationExecution> = self
+                        .executions
+                        .values()
+                        .filter(|ex| {
+                            ex.work_order_id == p.handoff.work_order_id
+                                && ex.company == ev.company
+                                && ex.plant == p.handoff.plant
+                                && (ex.parent_serial.as_ref() == Some(&p.handoff.parent_serial)
+                                    || ex.parent_serial.is_none())
+                        })
+                        .collect();
+                    let execs_ok = !unit_execs.is_empty()
+                        && unit_execs
+                            .iter()
+                            .all(|ex| ex.status == OperationExecutionStatus::Completed);
+                    if !order_ok || !ncr_ok || !execs_ok {
                         continue;
                     }
-                    self.frozen_as_built
-                        .entry(p.handoff.parent_serial.clone())
-                        .or_insert(p.handoff);
+                    let freeze_key = (
+                        p.handoff.company.clone(),
+                        p.handoff.plant.clone(),
+                        p.handoff.parent_serial.clone(),
+                    );
+                    self.frozen_as_built.entry(freeze_key).or_insert(p.handoff);
                 }
                 _ => {}
             }

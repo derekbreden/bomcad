@@ -5,6 +5,7 @@
 //! another file. A value that could not be measured is `null` and its field is listed under
 //! `unknown`; nothing is estimated in its place.
 pub mod geometry;
+pub mod words;
 
 use anyhow::{Result, anyhow, ensure};
 use bomcad_scene::Scene;
@@ -637,6 +638,122 @@ fn ray(
     Ok(json!({"closest": closest}))
 }
 
+/// The solids a side of `gap` or `overlap` names: every solid a glob matches, else the one
+/// solid a name or `#index` names.
+fn side(prepared: &Prepared, selector: &str) -> Result<Vec<usize>> {
+    if !words::is_glob(selector) {
+        return Ok(vec![prepared.one(selector)?]);
+    }
+    ensure!(!selector.contains("::"), "a glob selects solids, not features: {selector:?}");
+    let found: Vec<usize> = (0..prepared.names.len()).filter(|&i| words::glob(selector, &prepared.names[i])).collect();
+    ensure!(!found.is_empty(), "no solid matches {selector:?}; use bomcad where to list names");
+    Ok(found)
+}
+
+/// Every pair of different solids the two sides name, each once, in file order.
+fn pairs(prepared: &Prepared, a: &str, b: &str) -> Result<Vec<(usize, usize)>> {
+    prepared.require_whole("a glob")?;
+    let (left, right) = (side(prepared, a)?, side(prepared, b)?);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for &x in &left {
+        for &y in &right {
+            if x != y && seen.insert((x.min(y), x.max(y))) {
+                out.push((x, y));
+            }
+        }
+    }
+    ensure!(!out.is_empty(), "{a:?} and {b:?} name only one solid, so there is no pair to measure");
+    Ok(out)
+}
+
+/// How far apart two solids' boxes are; 0 when they touch, `None` when a solid has no positions.
+fn boxes_apart(prepared: &Prepared, x: usize, y: usize) -> Option<f64> {
+    Some(box_distance(prepared.bounds(x)?, prepared.bounds(y)?, [0.0; 3]))
+}
+
+/// `overlap` with a glob on a side: every pair of the solids named that cuts in, worst first.
+/// Only pairs whose boxes touch are measured; the rest share nothing.
+fn overlaps(prepared: &Prepared, a: &str, b: &str) -> Result<Value> {
+    let named_pairs = pairs(prepared, a, b)?;
+    let mut found = Vec::new();
+    let mut unknown = Vec::new();
+    let mut measured = 0;
+    for &(x, y) in &named_pairs {
+        if boxes_apart(prepared, x, y).is_some_and(|d| d > 0.0) {
+            continue;
+        }
+        measured += 1;
+        let pair = |m: &Mesh, n: &Mesh| json!({"a": named(m), "b": named(n)});
+        let (m, n) = (prepared.mesh(x)?, prepared.mesh(y)?);
+        match geometry::overlap(&m, &n, [0.0; 3]) {
+            Ok(v) if v > geometry::CONTACT_RESIDUE_MM3 => {
+                let mut row = pair(&m, &n);
+                row["volume_mm3"] = json!(v);
+                found.push(row);
+            }
+            Ok(_) => (),
+            Err(e) => {
+                let mut row = pair(&m, &n);
+                row["error"] = json!(format!("{e:#}"));
+                unknown.push(row);
+            }
+        }
+    }
+    found.sort_by(|p, q| q["volume_mm3"].as_f64().unwrap_or(0.0).total_cmp(&p["volume_mm3"].as_f64().unwrap_or(0.0)));
+    Ok(json!({"patterns": [a, b], "pairs_named": named_pairs.len(), "pairs_measured": measured,
+        "overlaps": found, "unknown": unknown, "complete": unknown.is_empty()}))
+}
+
+/// `gap` with a glob on a side: the least solid clearance among the pairs named, and which pair.
+/// Pairs are measured nearest box first; a pair whose boxes lie farther apart than the least
+/// clearance found cannot be nearer.
+fn least_gap(prepared: &Prepared, a: &str, b: &str) -> Result<Value> {
+    let mut named_pairs: Vec<(f64, usize, usize)> = pairs(prepared, a, b)?
+        .into_iter()
+        .map(|(x, y)| (boxes_apart(prepared, x, y).unwrap_or(0.0), x, y))
+        .collect();
+    let count = named_pairs.len();
+    named_pairs.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let mut least: Option<(f64, Value)> = None;
+    let mut at_least = 0;
+    let mut unknown = Vec::new();
+    let mut measured = 0;
+    for (apart, x, y) in named_pairs {
+        if least.as_ref().is_some_and(|(l, _)| apart > *l + 1e-9) {
+            break;
+        }
+        measured += 1;
+        let (m, n) = (prepared.mesh(x)?, prepared.mesh(y)?);
+        let gap = match geometry::gap(&m, &n, [0.0; 3]) {
+            Ok(gap) => gap,
+            Err(e) => {
+                unknown.push(json!({"a": named(&m), "b": named(&n), "error": format!("{e:#}")}));
+                continue;
+            }
+        };
+        let Some(clearance) = gap.clearance_mm else {
+            unknown.push(json!({"a": named(&m), "b": named(&n), "error": gap.volume_error.clone().unwrap_or_else(|| "clearance is unknown".into())}));
+            continue;
+        };
+        let row = json!({"a": named(&m), "b": named(&n), "gap": gap});
+        match &least {
+            Some((l, _)) if (clearance - l).abs() <= 1e-9 => at_least += 1,
+            Some((l, _)) if clearance > *l => (),
+            _ => {
+                least = Some((clearance, row));
+                at_least = 1;
+            }
+        }
+    }
+    let (a_named, b_named, gap) = match &least {
+        Some((_, row)) => (row["a"].clone(), row["b"].clone(), row["gap"].clone()),
+        None => (Value::Null, Value::Null, Value::Null),
+    };
+    Ok(json!({"patterns": [a, b], "pairs_named": count, "pairs_measured": measured, "pairs_at_least": at_least,
+        "a": a_named, "b": b_named, "gap": gap, "unknown": unknown, "complete": unknown.is_empty()}))
+}
+
 /// Answer one question about a prepared scene.
 pub fn answer(prepared: &Prepared, query: &Query) -> Result<Value> {
     let data = match query {
@@ -649,10 +766,12 @@ pub fn answer(prepared: &Prepared, query: &Query) -> Result<Value> {
         }
         Query::Features { pattern } => features_data(prepared, pattern)?,
         Query::Around { part, within } => around(prepared, part, *within)?,
+        Query::Gap { a, b } if words::is_glob(a) || words::is_glob(b) => least_gap(prepared, a, b)?,
         Query::Gap { a, b } => {
             let (a, b) = (prepared.select(a)?, prepared.select(b)?);
             json!({"a": named(&a), "b": named(&b), "gap": geometry::gap(&a, &b, [0.0; 3])?})
         }
+        Query::Overlap { a, b } if words::is_glob(a) || words::is_glob(b) => overlaps(prepared, a, b)?,
         Query::Overlap { a, b } => {
             let (a, b) = (prepared.select(a)?, prepared.select(b)?);
             match geometry::overlap(&a, &b, [0.0; 3]) {

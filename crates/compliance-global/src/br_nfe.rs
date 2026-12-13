@@ -21,8 +21,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::util::{
-    DigestAlgorithm, RsaX509Credentials, canonicalize_xml_c14n, digest_base64, escape_xml,
-    format_tax_fixed, round_tax, schemas_dir, validate_xsd, verify_with_cert_der_b64,
+    DigestAlgorithm, RsaX509Credentials, canonicalize_xml_c14n, checked_div_dec, checked_mul_dec,
+    checked_sub_dec, checked_sum_dec, digest_base64, escape_xml, format_tax_fixed, round_tax,
+    schemas_dir, validate_xsd, verify_with_cert_der_b64,
 };
 
 pub const NFE_NAMESPACE: &str = "http://www.portalfiscal.inf.br/nfe";
@@ -1997,8 +1998,16 @@ fn validate_nfe_semantics_and_math(
         } else {
             det.n_item.clone()
         };
-        if let (Some(q), Some(vu), Some(vp)) = (det.q_com, det.v_un_com, det.v_prod) {
-            let expected_vp = round_tax(q * vu, 2);
+        if let (Some(q), Some(vu), Some(vp)) = (det.q_com, det.v_un_com, det.v_prod)
+            && let Some(prod) = checked_mul_dec(
+                q,
+                vu,
+                "NFe-Math",
+                &format!("det[nItem={item_lbl}] qCom * vUnCom"),
+                errors,
+            )
+        {
+            let expected_vp = round_tax(prod, 2);
             if round_tax(vp, 2) != expected_vp {
                 errors.push(format!(
                     "[NFe-Math] det[nItem={item_lbl}] prod/vProd ({vp}) != round(qCom ({q}) * vUnCom ({vu}), 2) = {expected_vp}"
@@ -2007,24 +2016,68 @@ fn validate_nfe_semantics_and_math(
         }
         if let (Some(vbc), Some(picms), Some(vicms)) =
             (det.icms_vbc, det.icms_picms, det.icms_vicms)
+            && let Some(prod) = checked_mul_dec(
+                vbc,
+                picms,
+                "NFe-Math",
+                &format!("det[nItem={item_lbl}] ICMS vBC * pICMS"),
+                errors,
+            )
+            && let Some(quot) = checked_div_dec(
+                prod,
+                Decimal::from(100),
+                "NFe-Math",
+                &format!("det[nItem={item_lbl}] ICMS / 100"),
+                errors,
+            )
         {
-            let expected = round_tax(vbc * picms / Decimal::from(100), 2);
+            let expected = round_tax(quot, 2);
             if round_tax(vicms, 2) != expected {
                 errors.push(format!(
                     "[NFe-Math] det[nItem={item_lbl}] ICMS vICMS ({vicms}) != round(vBC ({vbc}) * pICMS ({picms}%) / 100, 2) = {expected}"
                 ));
             }
         }
-        if let (Some(vbc), Some(pipi), Some(vipi)) = (det.ipi_vbc, det.ipi_pipi, det.ipi_vipi) {
-            let expected = round_tax(vbc * pipi / Decimal::from(100), 2);
+        if let (Some(vbc), Some(pipi), Some(vipi)) = (det.ipi_vbc, det.ipi_pipi, det.ipi_vipi)
+            && let Some(prod) = checked_mul_dec(
+                vbc,
+                pipi,
+                "NFe-Math",
+                &format!("det[nItem={item_lbl}] IPI vBC * pIPI"),
+                errors,
+            )
+            && let Some(quot) = checked_div_dec(
+                prod,
+                Decimal::from(100),
+                "NFe-Math",
+                &format!("det[nItem={item_lbl}] IPI / 100"),
+                errors,
+            )
+        {
+            let expected = round_tax(quot, 2);
             if round_tax(vipi, 2) != expected {
                 errors.push(format!(
                     "[NFe-Math] det[nItem={item_lbl}] IPI vIPI ({vipi}) != round(vBC ({vbc}) * pIPI ({pipi}%) / 100, 2) = {expected}"
                 ));
             }
         }
-        if let (Some(vbc), Some(ppis), Some(vpis)) = (det.pis_vbc, det.pis_ppis, det.pis_vpis) {
-            let expected = round_tax(vbc * ppis / Decimal::from(100), 2);
+        if let (Some(vbc), Some(ppis), Some(vpis)) = (det.pis_vbc, det.pis_ppis, det.pis_vpis)
+            && let Some(prod) = checked_mul_dec(
+                vbc,
+                ppis,
+                "NFe-Math",
+                &format!("det[nItem={item_lbl}] PIS vBC * pPIS"),
+                errors,
+            )
+            && let Some(quot) = checked_div_dec(
+                prod,
+                Decimal::from(100),
+                "NFe-Math",
+                &format!("det[nItem={item_lbl}] PIS / 100"),
+                errors,
+            )
+        {
+            let expected = round_tax(quot, 2);
             if round_tax(vpis, 2) != expected {
                 errors.push(format!(
                     "[NFe-Math] det[nItem={item_lbl}] PIS vPIS ({vpis}) != round(vBC ({vbc}) * pPIS ({ppis}%) / 100, 2) = {expected}"
@@ -2033,8 +2086,22 @@ fn validate_nfe_semantics_and_math(
         }
         if let (Some(vbc), Some(pcof), Some(vcof)) =
             (det.cofins_vbc, det.cofins_pcofins, det.cofins_vcofins)
+            && let Some(prod) = checked_mul_dec(
+                vbc,
+                pcof,
+                "NFe-Math",
+                &format!("det[nItem={item_lbl}] COFINS vBC * pCOFINS"),
+                errors,
+            )
+            && let Some(quot) = checked_div_dec(
+                prod,
+                Decimal::from(100),
+                "NFe-Math",
+                &format!("det[nItem={item_lbl}] COFINS / 100"),
+                errors,
+            )
         {
-            let expected = round_tax(vbc * pcof / Decimal::from(100), 2);
+            let expected = round_tax(quot, 2);
             if round_tax(vcof, 2) != expected {
                 errors.push(format!(
                     "[NFe-Math] det[nItem={item_lbl}] COFINS vCOFINS ({vcof}) != round(vBC ({vbc}) * pCOFINS ({pcof}%) / 100, 2) = {expected}"
@@ -2049,138 +2116,214 @@ fn validate_nfe_semantics_and_math(
     // W09-10/W10-10/W15-10, and summing tax/devol adjustments per W04a-10/W06-10/W06a-10/W11-10/
     // W12a-10) and verify full SEFAZ 4.00 vNF formula (W16-10):
     //   vNF = vProd - vDesc - vICMSDeson + vST + vFCPST + vFrete + vSeg + vOutro + vII + vIPI + vIPIDevol.
-    let sum_vprod: Decimal = summary
-        .dets
-        .iter()
-        .filter(|det| det.ind_tot.as_deref() != Some("0"))
-        .filter_map(|det| det.v_prod)
-        .sum();
-    if round_tax(sum_vprod, 2) != round_tax(summary.tot_vprod, 2) {
+    if let Some(sum_vprod) = checked_sum_dec(
+        summary
+            .dets
+            .iter()
+            .filter(|det| det.ind_tot.as_deref() != Some("0"))
+            .filter_map(|det| det.v_prod),
+        "NFe-Math",
+        "sum(det/prod/vProd)",
+        errors,
+    ) && round_tax(sum_vprod, 2) != round_tax(summary.tot_vprod, 2)
+    {
         errors.push(format!(
             "[NFe-Math] ICMSTot/vProd ({}) != sum(det/prod/vProd where indTot!=0) ({})",
             summary.tot_vprod, sum_vprod
         ));
     }
-    let sum_vfrete: Decimal = summary
-        .dets
-        .iter()
-        .filter(|det| det.ind_tot.as_deref() != Some("0"))
-        .map(|det| det.v_frete)
-        .sum();
-    if round_tax(sum_vfrete, 2) != round_tax(summary.tot_vfrete, 2) {
+    if let Some(sum_vfrete) = checked_sum_dec(
+        summary
+            .dets
+            .iter()
+            .filter(|det| det.ind_tot.as_deref() != Some("0"))
+            .map(|det| det.v_frete),
+        "NFe-Math",
+        "sum(det/prod/vFrete)",
+        errors,
+    ) && round_tax(sum_vfrete, 2) != round_tax(summary.tot_vfrete, 2)
+    {
         errors.push(format!(
             "[NFe-Math] ICMSTot/vFrete ({}) != sum(det/prod/vFrete where indTot!=0) ({})",
             summary.tot_vfrete, sum_vfrete
         ));
     }
-    let sum_vseg: Decimal = summary
-        .dets
-        .iter()
-        .filter(|det| det.ind_tot.as_deref() != Some("0"))
-        .map(|det| det.v_seg)
-        .sum();
-    if round_tax(sum_vseg, 2) != round_tax(summary.tot_vseg, 2) {
+    if let Some(sum_vseg) = checked_sum_dec(
+        summary
+            .dets
+            .iter()
+            .filter(|det| det.ind_tot.as_deref() != Some("0"))
+            .map(|det| det.v_seg),
+        "NFe-Math",
+        "sum(det/prod/vSeg)",
+        errors,
+    ) && round_tax(sum_vseg, 2) != round_tax(summary.tot_vseg, 2)
+    {
         errors.push(format!(
             "[NFe-Math] ICMSTot/vSeg ({}) != sum(det/prod/vSeg where indTot!=0) ({})",
             summary.tot_vseg, sum_vseg
         ));
     }
-    let sum_vdesc: Decimal = summary
-        .dets
-        .iter()
-        .filter(|det| det.ind_tot.as_deref() != Some("0"))
-        .map(|det| det.v_desc)
-        .sum();
-    if round_tax(sum_vdesc, 2) != round_tax(summary.tot_vdesc, 2) {
+    if let Some(sum_vdesc) = checked_sum_dec(
+        summary
+            .dets
+            .iter()
+            .filter(|det| det.ind_tot.as_deref() != Some("0"))
+            .map(|det| det.v_desc),
+        "NFe-Math",
+        "sum(det/prod/vDesc)",
+        errors,
+    ) && round_tax(sum_vdesc, 2) != round_tax(summary.tot_vdesc, 2)
+    {
         errors.push(format!(
             "[NFe-Math] ICMSTot/vDesc ({}) != sum(det/prod/vDesc where indTot!=0) ({})",
             summary.tot_vdesc, sum_vdesc
         ));
     }
-    let sum_voutro: Decimal = summary
-        .dets
-        .iter()
-        .filter(|det| det.ind_tot.as_deref() != Some("0"))
-        .map(|det| det.v_outro)
-        .sum();
-    if round_tax(sum_voutro, 2) != round_tax(summary.tot_voutro, 2) {
+    if let Some(sum_voutro) = checked_sum_dec(
+        summary
+            .dets
+            .iter()
+            .filter(|det| det.ind_tot.as_deref() != Some("0"))
+            .map(|det| det.v_outro),
+        "NFe-Math",
+        "sum(det/prod/vOutro)",
+        errors,
+    ) && round_tax(sum_voutro, 2) != round_tax(summary.tot_voutro, 2)
+    {
         errors.push(format!(
             "[NFe-Math] ICMSTot/vOutro ({}) != sum(det/prod/vOutro where indTot!=0) ({})",
             summary.tot_voutro, sum_voutro
         ));
     }
-    let sum_vbc: Decimal = summary.det_vbcs.iter().copied().sum();
-    if round_tax(sum_vbc, 2) != round_tax(summary.tot_vbc, 2) {
+    if let Some(sum_vbc) = checked_sum_dec(
+        summary.det_vbcs.iter().copied(),
+        "NFe-Math",
+        "sum(det/imposto/ICMS/*/vBC)",
+        errors,
+    ) && round_tax(sum_vbc, 2) != round_tax(summary.tot_vbc, 2)
+    {
         errors.push(format!(
             "[NFe-Math] ICMSTot/vBC ({}) != sum(det/imposto/ICMS/*/vBC) ({})",
             summary.tot_vbc, sum_vbc
         ));
     }
-    let sum_vicms: Decimal = summary.det_vicms.iter().copied().sum();
-    if round_tax(sum_vicms, 2) != round_tax(summary.tot_vicms, 2) {
+    if let Some(sum_vicms) = checked_sum_dec(
+        summary.det_vicms.iter().copied(),
+        "NFe-Math",
+        "sum(det/imposto/ICMS/*/vICMS)",
+        errors,
+    ) && round_tax(sum_vicms, 2) != round_tax(summary.tot_vicms, 2)
+    {
         errors.push(format!(
             "[NFe-Math] ICMSTot/vICMS ({}) != sum(det/imposto/ICMS/*/vICMS) ({})",
             summary.tot_vicms, sum_vicms
         ));
     }
-    let sum_vicms_deson: Decimal = summary.dets.iter().map(|det| det.icms_vicms_deson).sum();
-    if round_tax(sum_vicms_deson, 2) != round_tax(summary.tot_vicms_deson, 2) {
+    if let Some(sum_vicms_deson) = checked_sum_dec(
+        summary.dets.iter().map(|det| det.icms_vicms_deson),
+        "NFe-Math",
+        "sum(det/imposto/ICMS/*/vICMSDeson)",
+        errors,
+    ) && round_tax(sum_vicms_deson, 2) != round_tax(summary.tot_vicms_deson, 2)
+    {
         errors.push(format!(
             "[NFe-Math] ICMSTot/vICMSDeson ({}) != sum(det/imposto/ICMS/*/vICMSDeson) ({})",
             summary.tot_vicms_deson, sum_vicms_deson
         ));
     }
-    let sum_vst: Decimal = summary.dets.iter().map(|det| det.icms_vicms_st).sum();
-    if round_tax(sum_vst, 2) != round_tax(summary.tot_vst, 2) {
+    if let Some(sum_vst) = checked_sum_dec(
+        summary.dets.iter().map(|det| det.icms_vicms_st),
+        "NFe-Math",
+        "sum(det/imposto/ICMS/*/vICMSST)",
+        errors,
+    ) && round_tax(sum_vst, 2) != round_tax(summary.tot_vst, 2)
+    {
         errors.push(format!(
             "[NFe-Math] ICMSTot/vST ({}) != sum(det/imposto/ICMS/*/vICMSST) ({})",
             summary.tot_vst, sum_vst
         ));
     }
-    let sum_vfcpst: Decimal = summary.dets.iter().map(|det| det.icms_vfcpst).sum();
-    if round_tax(sum_vfcpst, 2) != round_tax(summary.tot_vfcpst, 2) {
+    if let Some(sum_vfcpst) = checked_sum_dec(
+        summary.dets.iter().map(|det| det.icms_vfcpst),
+        "NFe-Math",
+        "sum(det/imposto/ICMS/*/vFCPST)",
+        errors,
+    ) && round_tax(sum_vfcpst, 2) != round_tax(summary.tot_vfcpst, 2)
+    {
         errors.push(format!(
             "[NFe-Math] ICMSTot/vFCPST ({}) != sum(det/imposto/ICMS/*/vFCPST) ({})",
             summary.tot_vfcpst, sum_vfcpst
         ));
     }
-    let sum_vii: Decimal = summary.dets.iter().map(|det| det.ii_vii).sum();
-    if round_tax(sum_vii, 2) != round_tax(summary.tot_vii, 2) {
+    if let Some(sum_vii) = checked_sum_dec(
+        summary.dets.iter().map(|det| det.ii_vii),
+        "NFe-Math",
+        "sum(det/imposto/II/vII)",
+        errors,
+    ) && round_tax(sum_vii, 2) != round_tax(summary.tot_vii, 2)
+    {
         errors.push(format!(
             "[NFe-Math] ICMSTot/vII ({}) != sum(det/imposto/II/vII) ({})",
             summary.tot_vii, sum_vii
         ));
     }
-    let sum_vipi: Decimal = summary.det_vipis.iter().copied().sum();
-    if round_tax(sum_vipi, 2) != round_tax(summary.tot_vipi, 2) {
+    if let Some(sum_vipi) = checked_sum_dec(
+        summary.det_vipis.iter().copied(),
+        "NFe-Math",
+        "sum(det/imposto/IPI/*/vIPI)",
+        errors,
+    ) && round_tax(sum_vipi, 2) != round_tax(summary.tot_vipi, 2)
+    {
         errors.push(format!(
             "[NFe-Math] ICMSTot/vIPI ({}) != sum(det/imposto/IPI/*/vIPI) ({})",
             summary.tot_vipi, sum_vipi
         ));
     }
-    let sum_vipi_devol: Decimal = summary.dets.iter().map(|det| det.ipi_devol).sum();
-    if round_tax(sum_vipi_devol, 2) != round_tax(summary.tot_vipi_devol, 2) {
+    if let Some(sum_vipi_devol) = checked_sum_dec(
+        summary.dets.iter().map(|det| det.ipi_devol),
+        "NFe-Math",
+        "sum(det/impostoDevol/IPI/vIPIDevol)",
+        errors,
+    ) && round_tax(sum_vipi_devol, 2) != round_tax(summary.tot_vipi_devol, 2)
+    {
         errors.push(format!(
             "[NFe-Math] ICMSTot/vIPIDevol ({}) != sum(det/impostoDevol/IPI/vIPIDevol) ({})",
             summary.tot_vipi_devol, sum_vipi_devol
         ));
     }
-    let sum_vpis: Decimal = summary.det_vpis.iter().copied().sum();
-    if round_tax(sum_vpis, 2) != round_tax(summary.tot_vpis, 2) {
+    if let Some(sum_vpis) = checked_sum_dec(
+        summary.det_vpis.iter().copied(),
+        "NFe-Math",
+        "sum(det/imposto/PIS/*/vPIS)",
+        errors,
+    ) && round_tax(sum_vpis, 2) != round_tax(summary.tot_vpis, 2)
+    {
         errors.push(format!(
             "[NFe-Math] ICMSTot/vPIS ({}) != sum(det/imposto/PIS/*/vPIS) ({})",
             summary.tot_vpis, sum_vpis
         ));
     }
-    let sum_vcofins: Decimal = summary.det_vcofins.iter().copied().sum();
-    if round_tax(sum_vcofins, 2) != round_tax(summary.tot_vcofins, 2) {
+    if let Some(sum_vcofins) = checked_sum_dec(
+        summary.det_vcofins.iter().copied(),
+        "NFe-Math",
+        "sum(det/imposto/COFINS/*/vCOFINS)",
+        errors,
+    ) && round_tax(sum_vcofins, 2) != round_tax(summary.tot_vcofins, 2)
+    {
         errors.push(format!(
             "[NFe-Math] ICMSTot/vCOFINS ({}) != sum(det/imposto/COFINS/*/vCOFINS) ({})",
             summary.tot_vcofins, sum_vcofins
         ));
     }
-    if summary.tot_vtrib.is_some() || !summary.det_vtribs.is_empty() {
-        let sum_vtrib: Decimal = summary.det_vtribs.iter().copied().sum();
+    if (summary.tot_vtrib.is_some() || !summary.det_vtribs.is_empty())
+        && let Some(sum_vtrib) = checked_sum_dec(
+            summary.det_vtribs.iter().copied(),
+            "NFe-Math",
+            "sum(det/imposto/vTotTrib)",
+            errors,
+        )
+    {
         let tot_vtrib = summary.tot_vtrib.unwrap_or(Decimal::ZERO);
         if round_tax(sum_vtrib, 2) != round_tax(tot_vtrib, 2) {
             errors.push(format!(
@@ -2188,23 +2331,47 @@ fn validate_nfe_semantics_and_math(
             ));
         }
     }
-    let expected_vnf = round_tax(
-        summary.tot_vprod - summary.tot_vdesc - summary.tot_vicms_deson
-            + summary.tot_vst
-            + summary.tot_vfcpst
-            + summary.tot_vfrete
-            + summary.tot_vseg
-            + summary.tot_voutro
-            + summary.tot_vii
-            + summary.tot_vipi
-            + summary.tot_vipi_devol,
-        2,
-    );
-    if round_tax(summary.tot_vnf, 2) != expected_vnf {
-        errors.push(format!(
-            "[NFe-Math] ICMSTot/vNF ({}) != expected ({expected_vnf})",
-            summary.tot_vnf
-        ));
+    if let Some(raw_vnf) = checked_sub_dec(
+        summary.tot_vprod,
+        summary.tot_vdesc,
+        "NFe-Math",
+        "ICMSTot/vNF",
+        errors,
+    )
+    .and_then(|v| {
+        checked_sub_dec(
+            v,
+            summary.tot_vicms_deson,
+            "NFe-Math",
+            "ICMSTot/vNF",
+            errors,
+        )
+    })
+    .and_then(|v| {
+        checked_sum_dec(
+            [
+                v,
+                summary.tot_vst,
+                summary.tot_vfcpst,
+                summary.tot_vfrete,
+                summary.tot_vseg,
+                summary.tot_voutro,
+                summary.tot_vii,
+                summary.tot_vipi,
+                summary.tot_vipi_devol,
+            ],
+            "NFe-Math",
+            "ICMSTot/vNF",
+            errors,
+        )
+    }) {
+        let expected_vnf = round_tax(raw_vnf, 2);
+        if round_tax(summary.tot_vnf, 2) != expected_vnf {
+            errors.push(format!(
+                "[NFe-Math] ICMSTot/vNF ({}) != expected ({expected_vnf})",
+                summary.tot_vnf
+            ));
+        }
     }
 
     // Payment reconciliation per SEFAZ NT 2016.002 (YA02-20 / YA03-10):
@@ -2240,16 +2407,31 @@ fn validate_nfe_semantics_and_math(
             ));
         }
     }
-    let sum_vpag: Decimal = summary.det_pags.iter().filter_map(|p| p.v_pag).sum();
+    let sum_vpag_opt = checked_sum_dec(
+        summary.det_pags.iter().filter_map(|p| p.v_pag),
+        "NFe-Math",
+        "sum(pag/detPag/vPag)",
+        errors,
+    );
     if is_adj_or_return && all_sem_pagamento {
         // vPag == 0.00 and vTroco == 0.00 already enforced above.
     } else if !summary.det_pags.is_empty() {
-        let net_pag = round_tax(sum_vpag - summary.v_troco, 2);
-        if net_pag != round_tax(summary.tot_vnf, 2) {
-            errors.push(format!(
-                "[NFe-Math] sum(pag/detPag/vPag) ({sum_vpag}) - vTroco ({}) = {net_pag} != ICMSTot/vNF ({})",
-                summary.v_troco, summary.tot_vnf
-            ));
+        if let Some(sum_vpag) = sum_vpag_opt
+            && let Some(raw_net) = checked_sub_dec(
+                sum_vpag,
+                summary.v_troco,
+                "NFe-Math",
+                "sum(pag/detPag/vPag) - vTroco",
+                errors,
+            )
+        {
+            let net_pag = round_tax(raw_net, 2);
+            if net_pag != round_tax(summary.tot_vnf, 2) {
+                errors.push(format!(
+                    "[NFe-Math] sum(pag/detPag/vPag) ({sum_vpag}) - vTroco ({}) = {net_pag} != ICMSTot/vNF ({})",
+                    summary.v_troco, summary.tot_vnf
+                ));
+            }
         }
     } else if !is_adj_or_return && !round_tax(summary.tot_vnf, 2).is_zero() {
         errors.push(format!(
@@ -2584,25 +2766,43 @@ fn parse_nfe_summary_from_structure(structure: &NfeStructure<'_>) -> ErpResult<P
                                 "vFrete" => {
                                     let d = parse_nfe_decimal(&path, &val)?;
                                     if let Some(det) = current_det.as_mut() {
-                                        det.v_frete += d;
+                                        det.v_frete = det.v_frete.checked_add(d).ok_or_else(|| {
+                                            ErpError::Validation(
+                                                "[NFe-Math] det/prod/vFrete numeric overflow"
+                                                    .into(),
+                                            )
+                                        })?;
                                     }
                                 }
                                 "vSeg" => {
                                     let d = parse_nfe_decimal(&path, &val)?;
                                     if let Some(det) = current_det.as_mut() {
-                                        det.v_seg += d;
+                                        det.v_seg = det.v_seg.checked_add(d).ok_or_else(|| {
+                                            ErpError::Validation(
+                                                "[NFe-Math] det/prod/vSeg numeric overflow".into(),
+                                            )
+                                        })?;
                                     }
                                 }
                                 "vDesc" => {
                                     let d = parse_nfe_decimal(&path, &val)?;
                                     if let Some(det) = current_det.as_mut() {
-                                        det.v_desc += d;
+                                        det.v_desc = det.v_desc.checked_add(d).ok_or_else(|| {
+                                            ErpError::Validation(
+                                                "[NFe-Math] det/prod/vDesc numeric overflow".into(),
+                                            )
+                                        })?;
                                     }
                                 }
                                 "vOutro" => {
                                     let d = parse_nfe_decimal(&path, &val)?;
                                     if let Some(det) = current_det.as_mut() {
-                                        det.v_outro += d;
+                                        det.v_outro = det.v_outro.checked_add(d).ok_or_else(|| {
+                                            ErpError::Validation(
+                                                "[NFe-Math] det/prod/vOutro numeric overflow"
+                                                    .into(),
+                                            )
+                                        })?;
                                     }
                                 }
                                 "indTot" => {
@@ -2649,25 +2849,54 @@ fn parse_nfe_summary_from_structure(structure: &NfeStructure<'_>) -> ErpResult<P
                                     ("ICMS", "vICMSDeson") if path.len() == 6 => {
                                         let d = parse_nfe_decimal(&path, &val)?;
                                         if let Some(det) = current_det.as_mut() {
-                                            det.icms_vicms_deson += d;
+                                            det.icms_vicms_deson = det
+                                                .icms_vicms_deson
+                                                .checked_add(d)
+                                                .ok_or_else(|| {
+                                                    ErpError::Validation(
+                                                        "[NFe-Math] det/imposto/ICMS vICMSDeson numeric overflow"
+                                                            .into(),
+                                                    )
+                                                })?;
                                         }
                                     }
                                     ("ICMS", "vICMSST") if path.len() == 6 => {
                                         let d = parse_nfe_decimal(&path, &val)?;
                                         if let Some(det) = current_det.as_mut() {
-                                            det.icms_vicms_st += d;
+                                            det.icms_vicms_st = det
+                                                .icms_vicms_st
+                                                .checked_add(d)
+                                                .ok_or_else(|| {
+                                                    ErpError::Validation(
+                                                        "[NFe-Math] det/imposto/ICMS vICMSST numeric overflow"
+                                                            .into(),
+                                                    )
+                                                })?;
                                         }
                                     }
                                     ("ICMS", "vFCPST") if path.len() == 6 => {
                                         let d = parse_nfe_decimal(&path, &val)?;
                                         if let Some(det) = current_det.as_mut() {
-                                            det.icms_vfcpst += d;
+                                            det.icms_vfcpst = det
+                                                .icms_vfcpst
+                                                .checked_add(d)
+                                                .ok_or_else(|| {
+                                                    ErpError::Validation(
+                                                        "[NFe-Math] det/imposto/ICMS vFCPST numeric overflow"
+                                                            .into(),
+                                                    )
+                                                })?;
                                         }
                                     }
                                     ("II", "vII") if path.len() == 5 => {
                                         let d = parse_nfe_decimal(&path, &val)?;
                                         if let Some(det) = current_det.as_mut() {
-                                            det.ii_vii += d;
+                                            det.ii_vii = det.ii_vii.checked_add(d).ok_or_else(|| {
+                                                ErpError::Validation(
+                                                    "[NFe-Math] det/imposto/II/vII numeric overflow"
+                                                        .into(),
+                                                )
+                                            })?;
                                         }
                                     }
                                     ("IPI", "vBC") => {
@@ -2739,7 +2968,12 @@ fn parse_nfe_summary_from_structure(structure: &NfeStructure<'_>) -> ErpResult<P
                         {
                             let d = parse_nfe_decimal(&path, &val)?;
                             if let Some(det) = current_det.as_mut() {
-                                det.ipi_devol += d;
+                                det.ipi_devol = det.ipi_devol.checked_add(d).ok_or_else(|| {
+                                    ErpError::Validation(
+                                        "[NFe-Math] det/impostoDevol/IPI/vIPIDevol numeric overflow"
+                                            .into(),
+                                    )
+                                })?;
                             }
                         } else if path.len() == 4
                             && path[0] == "infNFe"

@@ -4277,3 +4277,741 @@ fn regression_rt3_p4_p0_04_cross_station_occ_and_atomic_qa_failure_commit() {
     );
     assert!(quality4.inspections().is_empty() && quality4.ncrs().is_empty());
 }
+
+#[test]
+fn rt4_p3_p0_05_cross_tenant_genealogy_as_built_and_routing_isolation() {
+    let store = InMemoryEventStore::new();
+    let admin_us = Actor {
+        id: "op-us".into(),
+        display_name: "US Operator".into(),
+        roles: vec![Role::ShopFloorOperator],
+        allowed_companies: vec![CompanyCode::new("US01")],
+        allowed_plants: vec![PlantId::new("US-01")],
+    };
+    let admin_de = Actor {
+        id: "op-de".into(),
+        display_name: "DE Operator".into(),
+        roles: vec![Role::ShopFloorOperator],
+        allowed_companies: vec![CompanyCode::new("DE01")],
+        allowed_plants: vec![PlantId::new("DE-01")],
+    };
+
+    let mut mes = MesEngine::new("mes-p3-tenant-iso");
+    let stn_us = StationId::new("STN-US-ISO");
+    let stn_de = StationId::new("STN-DE-ISO");
+    mes.register_station(
+        &store,
+        &admin_us,
+        MesStation::new(stn_us.clone(), "US01", "US-01", "WC-US-1", "US Cell", true),
+    )
+    .unwrap();
+    mes.register_station(
+        &store,
+        &admin_de,
+        MesStation::new(stn_de.clone(), "DE01", "DE-01", "WC-DE-1", "DE Cell", true),
+    )
+    .unwrap();
+    mes.station_login(&store, &admin_us, &stn_us, ts(2026, 5, 1, 8, 0, 0))
+        .unwrap();
+    mes.station_login(&store, &admin_de, &stn_de, ts(2026, 5, 1, 8, 0, 0))
+        .unwrap();
+
+    // Both tenants use the SAME RoutingId ("RTG-SHARED") with distinct work centers/steps!
+    let shared_rtg_id = RoutingId::new("RTG-SHARED");
+    let rtg_us = Routing {
+        id: shared_rtg_id.clone(),
+        part_id: PartId::new("ASSY-US"),
+        revision: Revision::new("A"),
+        plant: PlantId::new("US-01"),
+        operations: vec![RoutingOperation {
+            seq: 10,
+            work_center_id: WorkCenterId::new("WC-US-1"),
+            description: "US Step 10".into(),
+            setup_minutes: Decimal::from(5),
+            run_minutes_per_unit: Decimal::from(10),
+            queue_minutes: Decimal::ZERO,
+            linked_plate_or_guide: None,
+        }],
+    };
+    let rtg_de = Routing {
+        id: shared_rtg_id.clone(),
+        part_id: PartId::new("ASSY-DE"),
+        revision: Revision::new("A"),
+        plant: PlantId::new("DE-01"),
+        operations: vec![RoutingOperation {
+            seq: 20,
+            work_center_id: WorkCenterId::new("WC-DE-1"),
+            description: "DE Step 20".into(),
+            setup_minutes: Decimal::from(7),
+            run_minutes_per_unit: Decimal::from(15),
+            queue_minutes: Decimal::ZERO,
+            linked_plate_or_guide: None,
+        }],
+    };
+
+    let make_wo = |id: &str, co: &str, pl: &str, part: &str, comp_parts: &[&str]| {
+        bomcad_ops::WorkOrder {
+            id: WorkOrderId::new(id),
+            company: CompanyCode::new(co),
+            plant: PlantId::new(pl),
+            part_id: PartId::new(part),
+            revision: Revision::new("A"),
+            planned_qty: Qty::each(1),
+            completed_qty: Decimal::ZERO,
+            scrapped_qty: Decimal::ZERO,
+            status: bomcad_ops::WorkOrderStatus::Released,
+            routing_id: shared_rtg_id.clone(),
+            wbs_id: None,
+            currency: Currency::USD,
+            functional_currency: Currency::USD,
+            fx_rate: Decimal::ONE,
+            standard_unit_cost: Decimal::from(100),
+            planned_start: d(2026, 5, 1),
+            planned_due: d(2026, 5, 5),
+            actual_start: None,
+            actual_finish: None,
+            git_commit: None,
+            reservations: comp_parts
+                .iter()
+                .map(|p| ComponentReservation {
+                    part_id: PartId::new(*p),
+                    required_qty: Qty::each(1),
+                    issued_qty: Decimal::ZERO,
+                    unit_standard_cost: Decimal::from(10),
+                    storage_location: StorageLocation::new("WIP"),
+                    backflush: false,
+                })
+                .collect(),
+            confirmations: Vec::new(),
+            wip_material_cost: Decimal::ZERO,
+            wip_labor_cost: Decimal::ZERO,
+            wip_machine_cost: Decimal::ZERO,
+            wip_scrapped_cost: Decimal::ZERO,
+            wip_completed_fg_cost: Decimal::ZERO,
+            variance_posted: Decimal::ZERO,
+            wip_functional_balance: Decimal::ZERO,
+        }
+    };
+
+    let wo_us_sub = make_wo("WO-US-SUB", "US01", "US-01", "SUB-ASSY", &["SECRET-CHIP-US"]);
+    let wo_us_top = make_wo("WO-US-TOP", "US01", "US-01", "ASSY-US", &["SUB-ASSY"]);
+    let wo_de_top = make_wo("WO-DE-TOP", "DE01", "DE-01", "ASSY-DE", &["SUB-ASSY", "SECRET-CHIP-US"]);
+
+    mes.register_work_order(&store, &admin_us, wo_us_sub, Some(rtg_us.clone()))
+        .unwrap();
+    mes.register_work_order(&store, &admin_us, wo_us_top, Some(rtg_us))
+        .unwrap();
+    // Tenant B registers its WO with the SAME RoutingId -> MUST NOT overwrite Tenant A's routing!
+    mes.register_work_order(&store, &admin_de, wo_de_top, Some(rtg_de))
+        .unwrap();
+
+    // Verify Tenant A's routing is intact by starting US step 10 after DE registered RTG-SHARED.
+    let shared_parent_sn = SerialNo::new("SN-SHARED-001");
+    let shared_sub_sn = SerialNo::new("SUB-SHARED-001");
+    let shared_chip_sn = SerialNo::new("CHIP-SHARED-001");
+
+    mes.start_operation(
+        &store,
+        &admin_us,
+        StartOperationInput {
+            station_id: stn_us.clone(),
+            work_order_id: WorkOrderId::new("WO-US-TOP"),
+            routing_step_seq: 10,
+            parent_serial: Some(shared_parent_sn.clone()),
+            started_at: ts(2026, 5, 1, 8, 5, 0),
+            machine_ratio: None,
+        },
+    )
+    .expect("Tenant A routing must remain isolated after Tenant B registers same RoutingId");
+
+    // Tenant A binds sub-assembly tree: SN-SHARED-001 -> SUB-SHARED-001 -> CHIP-SHARED-001
+    mes.bind_component_scan(
+        &store,
+        &admin_us,
+        &WorkOrderId::new("WO-US-SUB"),
+        &shared_sub_sn,
+        &PartId::new("SECRET-CHIP-US"),
+        ChildLotOrSerial::serial(shared_chip_sn.clone()),
+        Qty::each(1),
+        "US_SECRET_CHIP",
+    )
+    .unwrap();
+    mes.bind_component_scan(
+        &store,
+        &admin_us,
+        &WorkOrderId::new("WO-US-TOP"),
+        &shared_parent_sn,
+        &PartId::new("SUB-ASSY"),
+        ChildLotOrSerial::serial(shared_sub_sn.clone()),
+        Qty::each(1),
+        "US_SUB_MODULE",
+    )
+    .unwrap();
+
+    mes.complete_operation(
+        &store,
+        &admin_us,
+        CompleteOperationInput {
+            work_order_id: WorkOrderId::new("WO-US-TOP"),
+            routing_step_seq: 10,
+            parent_serial: Some(shared_parent_sn.clone()),
+            completed_at: ts(2026, 5, 1, 8, 20, 0),
+            good_qty: Decimal::ONE,
+            scrap_qty: Decimal::ZERO,
+            actual_setup_minutes_override: None,
+            actual_machine_minutes_override: None,
+        },
+    )
+    .unwrap();
+
+    let us_handoff = mes
+        .complete_unit_and_export_as_built(
+            &store,
+            &admin_us,
+            CompleteUnitHandoffInput {
+                work_order_id: WorkOrderId::new("WO-US-TOP"),
+                parent_serial: shared_parent_sn.clone(),
+                parent_lot_id: None,
+                root_node_id: "US_ROOT".into(),
+                root_solid_names: vec!["US_HOUSING".into()],
+                assembly_description: "US Assembly".into(),
+                completed_at: ts(2026, 5, 1, 8, 25, 0),
+            },
+        )
+        .unwrap()
+        .handoff;
+    assert_eq!(us_handoff.as_built_root.children.len(), 1);
+    assert_eq!(us_handoff.as_built_root.children[0].children.len(), 1);
+    assert_eq!(
+        us_handoff.as_built_root.children[0].children[0].solid_names,
+        vec!["US_SECRET_CHIP".to_string()]
+    );
+
+    // Now Tenant B operates on the EXACT SAME parent serial, sub-assembly serial, and child serial!
+    mes.start_operation(
+        &store,
+        &admin_de,
+        StartOperationInput {
+            station_id: stn_de.clone(),
+            work_order_id: WorkOrderId::new("WO-DE-TOP"),
+            routing_step_seq: 20,
+            parent_serial: Some(shared_parent_sn.clone()),
+            started_at: ts(2026, 5, 1, 9, 0, 0),
+            machine_ratio: None,
+        },
+    )
+    .unwrap();
+
+    // Must NOT fail with "already frozen" OR "duplicate serial" leaking Tenant A's metadata!
+    mes.bind_component_scan(
+        &store,
+        &admin_de,
+        &WorkOrderId::new("WO-DE-TOP"),
+        &shared_parent_sn,
+        &PartId::new("SUB-ASSY"),
+        ChildLotOrSerial::serial(shared_sub_sn.clone()),
+        Qty::each(1),
+        "DE_SUB_MODULE",
+    )
+    .expect("Tenant B must not be blocked by Tenant A's frozen serial or bound child serial");
+    mes.bind_component_scan(
+        &store,
+        &admin_de,
+        &WorkOrderId::new("WO-DE-TOP"),
+        &shared_parent_sn,
+        &PartId::new("SECRET-CHIP-US"),
+        ChildLotOrSerial::serial(shared_chip_sn.clone()),
+        Qty::each(1),
+        "DE_OWN_CHIP",
+    )
+    .expect("Tenant B can bind same child serial in its own tenant");
+
+    mes.complete_operation(
+        &store,
+        &admin_de,
+        CompleteOperationInput {
+            work_order_id: WorkOrderId::new("WO-DE-TOP"),
+            routing_step_seq: 20,
+            parent_serial: Some(shared_parent_sn.clone()),
+            completed_at: ts(2026, 5, 1, 9, 20, 0),
+            good_qty: Decimal::ONE,
+            scrap_qty: Decimal::ZERO,
+            actual_setup_minutes_override: None,
+            actual_machine_minutes_override: None,
+        },
+    )
+    .unwrap();
+
+    let de_handoff = mes
+        .complete_unit_and_export_as_built(
+            &store,
+            &admin_de,
+            CompleteUnitHandoffInput {
+                work_order_id: WorkOrderId::new("WO-DE-TOP"),
+                parent_serial: shared_parent_sn.clone(),
+                parent_lot_id: None,
+                root_node_id: "DE_ROOT".into(),
+                root_solid_names: vec!["DE_HOUSING".into()],
+                assembly_description: "DE Assembly".into(),
+                completed_at: ts(2026, 5, 1, 9, 25, 0),
+            },
+        )
+        .expect("Tenant B can freeze same parent serial independently")
+        .handoff;
+
+    // Tenant B's As-Built tree MUST NOT expand Tenant A's sub-assembly children!
+    assert_eq!(de_handoff.as_built_root.children.len(), 2);
+    let de_sub = de_handoff
+        .as_built_root
+        .children
+        .iter()
+        .find(|c| c.solid_names == vec!["DE_SUB_MODULE".to_string()])
+        .expect("DE sub-module present");
+    assert!(
+        de_sub.children.is_empty(),
+        "Tenant B sub-assembly MUST NOT pull in Tenant A's US_SECRET_CHIP children: {de_sub:?}"
+    );
+
+    // Deterministic replay preserves BOTH tenants' frozen handoffs and routings cleanly.
+    let mut replayed = MesEngine::new("mes-p3-tenant-replay");
+    replayed.replay_from_store(&store, None).unwrap();
+    assert_eq!(
+        replayed
+            .frozen_as_built_for(&CompanyCode::new("US01"), &PlantId::new("US-01"), &shared_parent_sn)
+            .unwrap()
+            .as_built_root
+            .node_id,
+        "US_ROOT"
+    );
+    assert_eq!(
+        replayed
+            .frozen_as_built_for(&CompanyCode::new("DE01"), &PlantId::new("DE-01"), &shared_parent_sn)
+            .unwrap()
+            .as_built_root
+            .node_id,
+        "DE_ROOT"
+    );
+    assert_eq!(replayed.all_frozen_as_built().len(), 2);
+    assert_eq!(
+        replayed
+            .routing_for(&CompanyCode::new("US01"), &PlantId::new("US-01"), &shared_rtg_id)
+            .unwrap()
+            .operations[0]
+            .seq,
+        10
+    );
+    assert_eq!(
+        replayed
+            .routing_for(&CompanyCode::new("DE01"), &PlantId::new("DE-01"), &shared_rtg_id)
+            .unwrap()
+            .operations[0]
+            .seq,
+        20
+    );
+}
+
+#[test]
+fn rt4_p3_p1_01_replay_guard_parity_and_checked_handoff_totals() {
+    use bomcad_erp_core::EventEnvelope;
+    use bomcad_quality::NcrId;
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("admin");
+    let mut mes = MesEngine::new("mes-p3-replay");
+    let stn = StationId::new("STN-RPL-P3");
+    mes.register_station(
+        &store,
+        &admin,
+        MesStation::new(stn.clone(), "US01", "US-01", "WC-RPL", "Replay Cell", true),
+    )
+    .unwrap();
+    mes.station_login(&store, &admin, &stn, ts(2026, 5, 2, 8, 0, 0))
+        .unwrap();
+
+    let rtg = Routing {
+        id: RoutingId::new("RTG-RPL-P3"),
+        part_id: PartId::new("PART-RPL"),
+        revision: Revision::new("A"),
+        plant: PlantId::new("US-01"),
+        operations: vec![
+            RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-RPL"),
+                description: "Op 10".into(),
+                setup_minutes: Decimal::from(5),
+                run_minutes_per_unit: Decimal::from(10),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+            RoutingOperation {
+                seq: 20,
+                work_center_id: WorkCenterId::new("WC-RPL"),
+                description: "Op 20".into(),
+                setup_minutes: Decimal::from(5),
+                run_minutes_per_unit: Decimal::from(10),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+        ],
+    };
+    let wo = bomcad_ops::WorkOrder {
+        id: WorkOrderId::new("WO-RPL-P3"),
+        company: CompanyCode::new("US01"),
+        plant: PlantId::new("US-01"),
+        part_id: PartId::new("PART-RPL"),
+        revision: Revision::new("A"),
+        planned_qty: Qty::each(1),
+        completed_qty: Decimal::ZERO,
+        scrapped_qty: Decimal::ZERO,
+        status: bomcad_ops::WorkOrderStatus::Released,
+        routing_id: rtg.id.clone(),
+        wbs_id: None,
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate: Decimal::ONE,
+        standard_unit_cost: Decimal::from(100),
+        planned_start: d(2026, 5, 2),
+        planned_due: d(2026, 5, 5),
+        actual_start: None,
+        actual_finish: None,
+        git_commit: None,
+        reservations: vec![],
+        confirmations: vec![],
+        wip_material_cost: Decimal::ZERO,
+        wip_labor_cost: Decimal::ZERO,
+        wip_machine_cost: Decimal::ZERO,
+        wip_scrapped_cost: Decimal::ZERO,
+        wip_completed_fg_cost: Decimal::ZERO,
+        variance_posted: Decimal::ZERO,
+        wip_functional_balance: Decimal::ZERO,
+    };
+    mes.register_work_order(&store, &admin, wo, Some(rtg))
+        .unwrap();
+
+    let sn = SerialNo::new("SN-RPL-P3");
+    let start_out = mes
+        .start_operation(
+            &store,
+            &admin,
+            StartOperationInput {
+                station_id: stn.clone(),
+                work_order_id: WorkOrderId::new("WO-RPL-P3"),
+                routing_step_seq: 10,
+                parent_serial: Some(sn.clone()),
+                started_at: ts(2026, 5, 2, 8, 10, 0),
+                machine_ratio: None,
+            },
+        )
+        .unwrap();
+    let key10 = ExecutionKey::new(WorkOrderId::new("WO-RPL-P3"), Some(sn.clone()), 10);
+    let key20 = ExecutionKey::new(WorkOrderId::new("WO-RPL-P3"), Some(sn.clone()), 20);
+
+    let inject = |event_type: &str, payload: serde_json::Value, sec: u32| {
+        let ev = EventEnvelope::new(
+            CompanyCode::new("US01"),
+            Some(PlantId::new("US-01")),
+            "attacker",
+            "forged",
+            "mes",
+            "mes_plant:US01:US-01",
+            event_type,
+            payload,
+        )
+        .with_occurred_at(ts(2026, 5, 2, 9, 0, sec));
+        store.append(&[ev]).unwrap();
+    };
+
+    // 1. Tampered mes.operation_paused: paused_at < started_at AND negative minutes -> ignored!
+    inject(
+        "mes.operation_paused",
+        serde_json::json!({
+            "key": key10,
+            "station_id": stn,
+            "paused_at": ts(2026, 5, 2, 8, 5, 0),
+            "reason": "backdated",
+            "actual_labor_minutes": "5",
+            "actual_machine_minutes": "5"
+        }),
+        1,
+    );
+    inject(
+        "mes.operation_paused",
+        serde_json::json!({
+            "key": key10,
+            "station_id": stn,
+            "paused_at": ts(2026, 5, 2, 8, 15, 0),
+            "reason": "negative minutes",
+            "actual_labor_minutes": "-5",
+            "actual_machine_minutes": "5"
+        }),
+        2,
+    );
+
+    // 2. Tampered mes.operation_completed: negative good_qty, wrong status, missing completed_at -> ignored!
+    let mut bad_comp = start_out.execution.clone();
+    bad_comp.status = OperationExecutionStatus::Completed;
+    bad_comp.completed_at = Some(ts(2026, 5, 2, 8, 20, 0));
+    bad_comp.good_qty = Decimal::from(-1);
+    bad_comp.intervals[0].ended_at = Some(ts(2026, 5, 2, 8, 20, 0));
+    inject("mes.operation_completed", serde_json::json!({ "execution": bad_comp }), 3);
+
+    let mut bad_comp_interval = start_out.execution.clone();
+    bad_comp_interval.status = OperationExecutionStatus::Completed;
+    bad_comp_interval.completed_at = Some(ts(2026, 5, 2, 8, 20, 0));
+    bad_comp_interval.good_qty = Decimal::ONE;
+    bad_comp_interval.intervals[0].ended_at = Some(ts(2026, 5, 2, 8, 1, 0)); // ends before started_at
+    inject("mes.operation_completed", serde_json::json!({ "execution": bad_comp_interval }), 4);
+
+    // 3. Tampered mes.qa_passed with Pending gate (not Unlocked) -> ignored!
+    inject(
+        "mes.qa_passed",
+        serde_json::json!({
+            "key": key10,
+            "station_id": stn,
+            "inspection_record_id": "INSP-FORGED",
+            "gate": OperationGate::Pending,
+            "measured_at": ts(2026, 5, 2, 8, 21, 0)
+        }),
+        5,
+    );
+
+    // 4. Tampered mes.qa_failed_ncr_locked: mismatched gate AND updated_execution for nonexistent key20 -> ignored!
+    let forged_ncr = NcrId::new("NCR-FORGED-1");
+    inject(
+        "mes.qa_failed_ncr_locked",
+        serde_json::json!({
+            "key": key20,
+            "station_id": stn,
+            "inspection_record_id": "INSP-FORGED-2",
+            "ncr_id": forged_ncr,
+            "gate": OperationGate::Pending,
+            "quarantine_intent": {
+                "sap_movement_code": "322",
+                "movement_type": "move_to_quarantine",
+                "company": "US01",
+                "plant": "US-01",
+                "storage_location": "WIP",
+                "part_id": "PART-RPL",
+                "revision": "A",
+                "qty": { "value": "1", "unit": "ea" },
+                "work_order_id": "WO-RPL-P3",
+                "routing_step_seq": 20,
+                "ncr_id": "NCR-FORGED-1",
+                "reason": "forged",
+                "posting_date": "2026-05-02",
+                "movement_request": MovementRequest::move_to_quarantine(
+                    CompanyCode::new("US01"),
+                    PlantId::new("US-01"),
+                    StorageLocation::new("WIP"),
+                    PartId::new("PART-RPL"),
+                    Qty::each(1),
+                    d(2026, 5, 2),
+                    "NCR-FORGED-1",
+                )
+            },
+            "measured_at": ts(2026, 5, 2, 8, 22, 0),
+            "updated_execution": null,
+            "pre_lock_status": null
+        }),
+        6,
+    );
+
+    // 5. Tampered mes.as_built_frozen while step 10 is still Running -> ignored!
+    inject(
+        "mes.as_built_frozen",
+        serde_json::json!({
+            "handoff": {
+                "work_order_id": "WO-RPL-P3",
+                "company": "US01",
+                "plant": "US-01",
+                "parent_serial": "SN-RPL-P3",
+                "part_id": "PART-RPL",
+                "revision": "A",
+                "as_built_root": {
+                    "node_id": "ROOT",
+                    "solid_names": ["BODY"],
+                    "part_id": "PART-RPL",
+                    "revision": "A",
+                    "description": "Forged",
+                    "qty": { "value": "1", "unit": "ea" },
+                    "is_wear_part": false,
+                    "children": []
+                },
+                "total_actual_labor_minutes": "10",
+                "total_actual_machine_minutes": "10",
+                "total_target_minutes": "15",
+                "completed_steps": [10],
+                "passed_inspection_ids": [],
+                "resolved_ncr_ids": [],
+                "completed_at": ts(2026, 5, 2, 8, 25, 0),
+                "completed_by": "attacker"
+            }
+        }),
+        7,
+    );
+
+    // Legitimately pause step 10, then inject backdated mes.operation_resumed (resumed_at < paused_at) -> ignored!
+    inject(
+        "mes.operation_paused",
+        serde_json::json!({
+            "key": key10,
+            "station_id": stn,
+            "paused_at": ts(2026, 5, 2, 8, 20, 0),
+            "reason": "legit pause",
+            "actual_labor_minutes": "10",
+            "actual_machine_minutes": "10"
+        }),
+        8,
+    );
+    inject(
+        "mes.operation_resumed",
+        serde_json::json!({
+            "key": key10,
+            "station_id": stn,
+            "operator_id": "admin",
+            "resumed_at": ts(2026, 5, 2, 8, 19, 0)
+        }),
+        9,
+    );
+
+    let mut replayed = MesEngine::new("mes-p3-verify");
+    replayed.replay_from_store(&store, None).unwrap();
+    let ex10 = replayed.execution(&key10).unwrap();
+    assert_eq!(
+        ex10.status,
+        OperationExecutionStatus::Paused,
+        "backdated pause/resume and invalid completion must all be ignored"
+    );
+    assert!(replayed.operation_gate(&key10).is_none());
+    assert!(replayed.operation_gate(&key20).is_none());
+    assert!(
+        replayed
+            .frozen_as_built_for(&CompanyCode::new("US01"), &PlantId::new("US-01"), &sn)
+            .is_none(),
+        "mes.as_built_frozen must be rejected while operations are not Completed"
+    );
+
+    // 6. Decimal overflow in complete_unit_and_export_as_built returns Validation error (zero panics!)
+    let store_ovf = InMemoryEventStore::new();
+    let mut mes_ovf = MesEngine::new("mes-p3-ovf");
+    mes_ovf
+        .register_station(
+            &store_ovf,
+            &admin,
+            MesStation::new(stn.clone(), "US01", "US-01", "WC-RPL", "Ovf Cell", true),
+        )
+        .unwrap();
+    mes_ovf
+        .station_login(&store_ovf, &admin, &stn, ts(2026, 5, 2, 8, 0, 0))
+        .unwrap();
+    let rtg_ovf = Routing {
+        id: RoutingId::new("RTG-OVF"),
+        part_id: PartId::new("PART-OVF"),
+        revision: Revision::new("A"),
+        plant: PlantId::new("US-01"),
+        operations: vec![
+            RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-RPL"),
+                description: "Op 10".into(),
+                setup_minutes: Decimal::from(1),
+                run_minutes_per_unit: Decimal::from(1),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+            RoutingOperation {
+                seq: 20,
+                work_center_id: WorkCenterId::new("WC-RPL"),
+                description: "Op 20".into(),
+                setup_minutes: Decimal::from(1),
+                run_minutes_per_unit: Decimal::from(1),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+        ],
+    };
+    let wo_ovf = bomcad_ops::WorkOrder {
+        id: WorkOrderId::new("WO-OVF-P3"),
+        company: CompanyCode::new("US01"),
+        plant: PlantId::new("US-01"),
+        part_id: PartId::new("PART-OVF"),
+        revision: Revision::new("A"),
+        planned_qty: Qty::each(1),
+        completed_qty: Decimal::ZERO,
+        scrapped_qty: Decimal::ZERO,
+        status: bomcad_ops::WorkOrderStatus::Released,
+        routing_id: rtg_ovf.id.clone(),
+        wbs_id: None,
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate: Decimal::ONE,
+        standard_unit_cost: Decimal::from(100),
+        planned_start: d(2026, 5, 2),
+        planned_due: d(2026, 5, 5),
+        actual_start: None,
+        actual_finish: None,
+        git_commit: None,
+        reservations: vec![],
+        confirmations: vec![],
+        wip_material_cost: Decimal::ZERO,
+        wip_labor_cost: Decimal::ZERO,
+        wip_machine_cost: Decimal::ZERO,
+        wip_scrapped_cost: Decimal::ZERO,
+        wip_completed_fg_cost: Decimal::ZERO,
+        variance_posted: Decimal::ZERO,
+        wip_functional_balance: Decimal::ZERO,
+    };
+    mes_ovf
+        .register_work_order(&store_ovf, &admin, wo_ovf, Some(rtg_ovf))
+        .unwrap();
+    let sn_ovf = SerialNo::new("SN-OVF-1");
+    for seq in [10u32, 20u32] {
+        mes_ovf
+            .start_operation(
+                &store_ovf,
+                &admin,
+                StartOperationInput {
+                    station_id: stn.clone(),
+                    work_order_id: WorkOrderId::new("WO-OVF-P3"),
+                    routing_step_seq: seq,
+                    parent_serial: Some(sn_ovf.clone()),
+                    started_at: ts(2026, 5, 2, 8, seq, 0),
+                    machine_ratio: None,
+                },
+            )
+            .unwrap();
+        mes_ovf
+            .complete_operation(
+                &store_ovf,
+                &admin,
+                CompleteOperationInput {
+                    work_order_id: WorkOrderId::new("WO-OVF-P3"),
+                    routing_step_seq: seq,
+                    parent_serial: Some(sn_ovf.clone()),
+                    completed_at: ts(2026, 5, 2, 8, seq + 5, 0),
+                    good_qty: Decimal::ONE,
+                    scrap_qty: Decimal::ZERO,
+                    actual_setup_minutes_override: None,
+                    actual_machine_minutes_override: Some(Decimal::MAX),
+                },
+            )
+            .unwrap();
+    }
+    let ovf_err = mes_ovf
+        .complete_unit_and_export_as_built(
+            &store_ovf,
+            &admin,
+            CompleteUnitHandoffInput {
+                work_order_id: WorkOrderId::new("WO-OVF-P3"),
+                parent_serial: sn_ovf,
+                parent_lot_id: None,
+                root_node_id: "ROOT".into(),
+                root_solid_names: vec!["BODY".into()],
+                assembly_description: "Ovf".into(),
+                completed_at: ts(2026, 5, 2, 9, 0, 0),
+            },
+        )
+        .expect_err("Decimal::MAX + Decimal::MAX machine minutes must return Validation error");
+    assert!(matches!(ovf_err, ErpError::Validation(_)));
+}
+

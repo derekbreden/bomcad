@@ -14,6 +14,7 @@
       "gap": {
         "clearance_mm": 0.20000076293944602,
         "intersection_volume_mm3": 0.0,
+        "normal_a": null,
         "point_a": [
           50.200000762939446,
           40.60660171508789,

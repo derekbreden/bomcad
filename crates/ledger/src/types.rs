@@ -442,14 +442,15 @@ impl LedgerPolicy {
         if let Some(cfg) = self.parts.get(part_id) {
             return self.adapt_part_config_currency(cfg.clone(), target_ccy);
         }
-        PartValuationConfig {
+        let default_cfg = PartValuationConfig {
             part_id: part_id.clone(),
             base_unit: self.default_base_unit,
             valuation_method: self.default_valuation,
             inventory_class: self.default_inventory_class,
-            currency: target_ccy,
+            currency: self.default_currency,
             unit_factors: BTreeMap::new(),
-        }
+        };
+        self.adapt_part_config_currency(default_cfg, target_ccy)
     }
 
     pub fn part_config(&self, company: &CompanyCode, part_id: &PartId) -> PartValuationConfig {

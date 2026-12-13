@@ -60,6 +60,8 @@ fn picks_are_solid_names_in_the_open_assembly() {
     ] {
         assert!(resolve(invalid).is_err());
     }
+    // Work the service started in the background (model history, checks) may still be writing
+    // to the cache as it winds down, so the folder is removed as far as it can be.
     drop(service);
-    fs::remove_dir_all(cache).unwrap();
+    let _ = fs::remove_dir_all(cache);
 }

@@ -69,6 +69,8 @@ pub struct PendingPair {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeviceSummary {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
     pub prefix: String,
     pub label: String,
     pub status: String,
@@ -438,6 +440,7 @@ impl DeviceStore {
             let status = if connected_device_ids.contains(&d.id) { "connected" } else { "paired" };
             out.push(DeviceSummary {
                 id: d.id.clone(),
+                connection_id: None,
                 prefix: d.prefix.clone(),
                 label: d.label.clone(),
                 status: status.to_owned(),
@@ -452,6 +455,7 @@ impl DeviceStore {
         for p in &self.pending {
             out.push(DeviceSummary {
                 id: p.id.clone(),
+                connection_id: None,
                 prefix: p.prefix.clone(),
                 label: p.label.clone(),
                 status: "pending".to_owned(),
@@ -469,6 +473,7 @@ impl DeviceStore {
     pub fn summary_for(&self, device: &DeviceRecord, connected: bool) -> DeviceSummary {
         DeviceSummary {
             id: device.id.clone(),
+            connection_id: None,
             prefix: device.prefix.clone(),
             label: device.label.clone(),
             status: if connected { "connected" } else { "paired" }.to_owned(),

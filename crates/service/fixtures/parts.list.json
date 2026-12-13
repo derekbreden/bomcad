@@ -42,6 +42,7 @@
           {
             "kind": "made",
             "marks": {
+              "assembly": true,
               "failing": false,
               "print": true
             },
@@ -96,6 +97,17 @@
             "name": "PM-0005",
             "subtitle": "PM-0005",
             "title": "Screw, M4 × 10, socket head",
+            "views": []
+          },
+          {
+            "kind": "bought",
+            "marks": {
+              "failing": false,
+              "print": false
+            },
+            "name": "PM-0008",
+            "subtitle": "PM-0008",
+            "title": "PETG filament",
             "views": []
           }
         ],

@@ -1,257 +1,652 @@
-// BOMCAD ERP Workbench — Universal ⌘K Command Palette & SAP T-Code Muscle-Memory Launcher
+// BOMCAD Command Palette — Area-Aware Navigation, Deep Links, Filters, Test Role Presets & Display
 // Pure catalog + fuzzy/prefix search engine (Node-testable) paired with accessible browser modal UI.
 
 import { esc } from "./format.js";
 
-export const SAP_TCODES = [
-  // MRP & Production Planning (#mrp)
-  { code: "MD04", title: "Stock/Requirements List", description: "Time-phased MRP horizon, pegging & exception messages", route: "mrp", system: "S/4HANA", keywords: "mrp planning requirements pegging shortage" },
-  { code: "MD01N", title: "MRP Live Planning Run", description: "Execute MRP net requirements & What-If demand surge simulation", route: "mrp", system: "S/4HANA", keywords: "mrp live what-if simulation" },
-  { code: "MD05", title: "Individual Display of MRP List", description: "Review planned orders, expedite & defer exception queue", route: "mrp", system: "S/4HANA", keywords: "mrp list exceptions expedite" },
-  { code: "CM25", title: "Finite Capacity Leveling", description: "Work center load histograms & APS finite capacity dispatch", route: "mrp", system: "S/4HANA", keywords: "aps capacity work center overload" },
-  { code: "OMRP", title: "MRP Scenarios & Recommendations", description: "SAP Business One MRP order recommendation wizard", route: "mrp", system: "SAP B1", keywords: "b1 mrp wizard planned orders" },
-
-  // Stock Ledger, Inventory & Procurement (#ledger)
-  { code: "MB51", title: "Material Document List", description: "Stock movement audit log, FIFO layers & lot history", route: "ledger", system: "S/4HANA", keywords: "stock movement goods receipt issue" },
-  { code: "MMBE", title: "Stock Overview", description: "Multi-plant inventory across unrestricted, Q-stock & quarantine", route: "ledger", system: "S/4HANA", keywords: "inventory balance stock on hand" },
-  { code: "MIGO", title: "Goods Movement", description: "Post goods receipts, issues, transfers & subledger valuation", route: "ledger", system: "S/4HANA", keywords: "goods receipt issue transfer" },
-  { code: "MATDOC", title: "Material Documents Table", description: "S/4HANA inventory subledger with 0.00 GL tie-out proof", route: "ledger", system: "S/4HANA", keywords: "matdoc subledger reconciliation valuation" },
-  { code: "MI01", title: "Create Physical Inventory Doc", description: "Cycle count adjustments & stock valuation variance review", route: "ledger", system: "S/4HANA", keywords: "cycle count physical inventory" },
-  { code: "OITW", title: "Items by Warehouse", description: "SAP B1 warehouse inventory stock balances & cost layers", route: "ledger", system: "SAP B1", keywords: "b1 warehouse stock" },
-  { code: "ME21N", title: "Create Purchase Order", description: "Procurement orders, vendor pricing & receiving pipeline", route: "ledger", system: "S/4HANA", keywords: "purchase order po procurement vendor" },
-  { code: "ME23N", title: "Display Purchase Order", description: "Inspect open PO lines, received qty & invoiced status", route: "ledger", system: "S/4HANA", keywords: "po display purchasing" },
-  { code: "ME41", title: "Create Request for Quotation", description: "Vendor sourcing & HomeSodaMachine real procurement audit", route: "ledger", system: "S/4HANA", keywords: "rfq sourcing hsm homesodamachine" },
-  { code: "MIRO", title: "Enter Incoming Invoice", description: "Supplier 3-way match, GR/IR clearing & PPV posting", route: "ledger", system: "S/4HANA", keywords: "invoice verification gr/ir ap ppv" },
-  { code: "OPOR", title: "SAP B1 Purchase Orders", description: "Business One purchasing header & line status", route: "ledger", system: "SAP B1", keywords: "b1 po procurement" },
-
-  // Universal Journal & Financials (#finance)
-  { code: "ACDOCA", title: "Universal Journal Ledger", description: "Append-only multi-entity double-entry accounting ledger", route: "finance", system: "S/4HANA", keywords: "universal journal gl accounting" },
-  { code: "FB01", title: "Post Document", description: "Post balanced G/L journal entries with RBAC enforcement", route: "finance", system: "S/4HANA", keywords: "journal entry post debit credit" },
-  { code: "FB50", title: "Enter G/L Account Document", description: "Multi-line G/L posting & account balance verification", route: "finance", system: "S/4HANA", keywords: "gl document journal entry" },
-  { code: "FB03", title: "Display Accounting Document", description: "Inspect posted journal vouchers & immutable audit trail", route: "finance", system: "S/4HANA", keywords: "display document voucher" },
-  { code: "FB08", title: "Reverse Document", description: "Reversing journal entry & period-safe audit correction", route: "finance", system: "S/4HANA", keywords: "reverse journal entry" },
-  { code: "FAGLL03", title: "G/L Account Line Items", description: "Trial balance & account-level debit/credit drilldown", route: "finance", system: "S/4HANA", keywords: "trial balance gl line items" },
-  { code: "F.01", title: "Financial Statements", description: "Income Statement, Balance Sheet & Cash Flow Statement", route: "finance", system: "S/4HANA", keywords: "p&l balance sheet cash flow" },
-  { code: "OB52", title: "Open & Close Posting Periods", description: "Fiscal period controls & entity closing governance", route: "finance", system: "S/4HANA", keywords: "posting period close fiscal" },
-  { code: "FAGL_FCV", title: "Foreign Currency Valuation", description: "Multi-currency consolidation, IC eliminations & CTA FX", route: "finance", system: "S/4HANA", keywords: "fx consolidation cta currency eliminations" },
-  { code: "OJDT", title: "SAP B1 Journal Entries", description: "Business One journal ledger federated into Universal Journal", route: "finance", system: "SAP B1", keywords: "b1 journal gl" },
-
-  // 3D Variant CPQ (#configurator)
-  { code: "CU50", title: "Variant Configuration Simulation", description: "Live 3D CPQ configurator with real-time clash & fit verification", route: "configurator", system: "S/4HANA", keywords: "cpq variant configurator 3d clash fit quote" },
-  { code: "CU41", title: "Configuration Profile", description: "Configurable product families, rules & characteristic domains", route: "configurator", system: "S/4HANA", keywords: "variant profile characteristics rules" },
-  { code: "AVC", title: "Advanced Variant Configuration", description: "Geometry-verified BOM, routing & margin calculation engine", route: "configurator", system: "S/4HANA", keywords: "avc variant cpq pricing bom" },
-
-  // ETO Projects & 3D ECO (#eto-ecm)
-  { code: "CC01", title: "Create Engineering Change Master", description: "3D ECO blast radius: geometry volume delta & cost exposure", route: "eto-ecm", system: "S/4HANA", keywords: "eco ecm engineering change blast radius" },
-  { code: "CS03", title: "Display Material BOM", description: "Multi-level progressive BOM & revision comparison", route: "eto-ecm", system: "S/4HANA", keywords: "bom bill of material diff" },
-  { code: "CS15", title: "Material Where-Used List", description: "Affected stock, open POs & work orders impacted by an ECO", route: "eto-ecm", system: "S/4HANA", keywords: "where used impact analysis" },
-  { code: "CJ20N", title: "Project Builder (WBS)", description: "Engineer-to-Order WBS hierarchy, Q-Stock & Earned Value CPI/SPI", route: "eto-ecm", system: "S/4HANA", keywords: "eto project wbs evm cpi spi q-stock" },
-  { code: "AENR", title: "Change Master Header Table", description: "ECO revision effectivity & interchangeability classification", route: "eto-ecm", system: "S/4HANA", keywords: "eco table revision" },
-
-  // SAP Federation, Multi-ATP & Wire Protocols (#sap-atp)
-  { code: "VA01", title: "Create Sales Order", description: "Sales order availability & cross-plant global ATP allocation", route: "sap-atp", system: "S/4HANA", keywords: "sales order atp promise delivery" },
-  { code: "CO09", title: "Availability Overview (ATP)", description: "Multi-plant ATP check & regional stockout STO rescue plans", route: "sap-atp", system: "S/4HANA", keywords: "atp availability stockout rescue sto" },
-  { code: "LTMC", title: "Migration Cockpit & Data Audit", description: "SAP S/4HANA + B1 dirty-data anomaly detector & graduation", route: "sap-atp", system: "S/4HANA", keywords: "migration audit anomalies federation" },
-  { code: "WE02", title: "Display IDoc List", description: "Inspect MATMAS05, BOMMAT04, ORDERS05 & INVOIC02 IDoc payloads", route: "sap-atp", system: "S/4HANA", keywords: "idoc wire matmas orders invoic" },
-  { code: "BD87", title: "EDI / IDoc Status Monitor", description: "Parse & validate ANSI X12 EDI 850/855/856/810 & SAP IDocs", route: "sap-atp", system: "S/4HANA", keywords: "edi x12 idoc wire parser" },
-  { code: "OITM", title: "SAP B1 Item Master Table", description: "Federated B1 item master cross-walk & UoM anomaly audit", route: "sap-atp", system: "SAP B1", keywords: "b1 item master federation audit" },
-  { code: "ORDR", title: "SAP B1 Sales Orders Table", description: "Monterrey B1 sales order demand & blind ATP rescue", route: "sap-atp", system: "SAP B1", keywords: "b1 sales order monterrey rescue" },
-  { code: "ODATA", title: "S/4HANA OData v4 Explorer", description: "Query live /sap/opu/odata4/bomcad enterprise API endpoints", route: "sap-atp", system: "S/4HANA", keywords: "odata v4 api metadata wire" },
-
-  // Compliance & Printable PDFs (#compliance)
-  { code: "EDOC", title: "eDocument Cockpit", description: "7-country statutory e-invoicing validation & XML inspection", route: "compliance", system: "SAP DRC", keywords: "einvoice xml compliance statutory" },
-  { code: "DRC", title: "Document & Reporting Compliance", description: "Live schema & cryptographic signature validator across 7 countries", route: "compliance", system: "SAP DRC", keywords: "drc compliance tax validation" },
-  { code: "CFDI", title: "Mexico SAT CFDI 4.0", description: "Signed CFDI 4.0 XML, fiscal UUID & OpenSSL verification", route: "compliance", system: "MX SAT", keywords: "mexico cfdi xml sat tax" },
-  { code: "XRECHNUNG", title: "Germany XRechnung 3.0", description: "UBL 2.1 XSD & EN 16931 Schematron compliant e-invoice", route: "compliance", system: "DE UBL", keywords: "germany xrechnung ubl en16931" },
-  { code: "FACTURX", title: "France Factur-X 1.07", description: "CII D16B XML & Hybrid PDF/A-3b embedded invoice", route: "compliance", system: "FR CII", keywords: "france facturx pdf/a-3b hybrid" },
-  { code: "NFE", title: "Brazil NF-e 4.00", description: "SEFAZ NF-e 4.00 XML validation & access key verification", route: "compliance", system: "BR SEFAZ", keywords: "brazil nfe sefaz xml" },
-  { code: "GST", title: "India GST e-Invoice v1.1", description: "NIC JSON Schema v1.1 & RS256 signed IRN verification", route: "compliance", system: "IN NIC", keywords: "india gst irn json" },
-
-  // As-Built 3D Field Digital Twin (#field)
-  { code: "IE01", title: "Equipment Master (Field Twin)", description: "Inspect serialized installed assets & immutable as-built BOM", route: "field", system: "S/4HANA", keywords: "equipment serialized asset twin" },
-  { code: "IB51", title: "Installed Base (IBase)", description: "3D click-to-quote spare parts & multi-hop ECO supersession", route: "field", system: "S/4HANA", keywords: "ibase spare parts supersession 3d pick" },
-  { code: "EQUI", title: "Equipment Master Table", description: "Field serial registry, warranty status & service certificates", route: "field", system: "S/4HANA", keywords: "equi serial field warranty" },
-  { code: "OINS", title: "SAP B1 Customer Equipment Card", description: "Installed equipment cards & aftermarket service history", route: "field", system: "SAP B1", keywords: "b1 equipment service card" },
-
-  // 3D Shop-Floor MES Kiosk (#mes)
-  { code: "CO01", title: "Create / Dispatch Production Order", description: "Shop-floor work order dispatch queue & routing steps", route: "mes", system: "S/4HANA", keywords: "work order production dispatch" },
-  { code: "CO11N", title: "Time Ticket Confirmation", description: "Glove-safe MES timer, labor efficiency, genealogy & QA gate", route: "mes", system: "S/4HANA", keywords: "confirmation mes timer labor qa ncr" },
-  { code: "MES", title: "3D Shop-Floor MES Kiosk", description: "Touch kiosk with 3D clearance overlays & QR traveler PDF", route: "mes", system: "MES", keywords: "shop floor kiosk 3d clearance overlay" },
-  { code: "OWOR", title: "SAP B1 Production Orders", description: "Business One shop-floor production order execution", route: "mes", system: "SAP B1", keywords: "b1 production order" },
-
-  // WMS & Plant Maintenance (#wms-pm)
-  { code: "LT01", title: "Create Transfer Order (Putaway)", description: "WMS directed putaway scoring & bin occupancy heatmap", route: "wms-pm", system: "S/4 EWM", keywords: "wms putaway transfer order bin" },
-  { code: "VL06P", title: "Outbound Delivery Wave Picking", description: "Pick waves, SSCC-18 Handling Units & barcode scanner", route: "wms-pm", system: "S/4 EWM", keywords: "wave picking sscc18 handling unit scan" },
-  { code: "EWM", title: "Extended Warehouse Management", description: "Live warehouse bin slotting, conservation proof & barcode scan", route: "wms-pm", system: "S/4 EWM", keywords: "ewm warehouse heatmap barcode" },
-  { code: "IP01", title: "Create Maintenance Plan", description: "Preventive maintenance plans triggered by hours or cycles", route: "wms-pm", system: "S/4 PM", keywords: "preventive maintenance pm meter plan" },
-  { code: "IW31", title: "Create Maintenance Order", description: "Equipment breakdown simulation & APS delivery slip impact", route: "wms-pm", system: "S/4 PM", keywords: "maintenance order breakdown downtime aps" },
-  { code: "PM", title: "Plant Maintenance Console", description: "CNC/3D printer runtime meters, overdue PMs & outage sim", route: "wms-pm", system: "S/4 PM", keywords: "plant maintenance equipment meters" },
-
-  // Agentic Copilots (#copilots)
-  { code: "JOULE", title: "Agentic ERP Copilots", description: "Autonomous Shortage+3D Fit, 3-Way Match & SAP Repair copilots", route: "copilots", system: "Copilot", keywords: "ai agent copilot joule autonomous" },
-  { code: "COPILOT", title: "Launch Agentic Analysis", description: "Run live evidence-backed AI proposals with 3D clearance proofs", route: "copilots", system: "Copilot", keywords: "copilot shortage invoice repair" },
-  { code: "APPROVAL", title: "Human-in-the-Loop Approval Queue", description: "RBAC-enforced review, approve, reject & execute queue", route: "copilots", system: "Governance", keywords: "approval queue human rbac proposals" },
-
-  // Part 360° Lookup (opens Part 360° Drawer)
-  { code: "MM03", title: "Display Material Master (Part 360°)", description: "Open live Part 360° inspector: stock, MRP, cost & metadata", action: "part360", system: "S/4HANA", keywords: "material master part 360 lookup item" },
-  { code: "MARA", title: "General Material Data (Part 360°)", description: "Search workspace material master & open Part 360° dossier", action: "part360", system: "S/4HANA", keywords: "mara material part lookup" },
+export const BOOKS_SECTIONS = [
+  {
+    code: "BOOKS",
+    route: "books/review",
+    title: "Review",
+    description: "Profit & loss, balance sheet, cash position & company vault overview",
+    keywords: "books review statements profit loss p&l balance sheet cash vault summary quickbooks",
+  },
+  {
+    code: "BOOKS",
+    route: "books/money_out",
+    title: "Money out",
+    description: "Purchase orders, vendor bills, receipt capture, card expenses & payroll",
+    keywords: "books money out money_out bills vendors purchase orders po receipts expenses payroll ap",
+  },
+  {
+    code: "BOOKS",
+    route: "books/money_in",
+    title: "Money in",
+    description: "Shipments, customer invoices, payments, processor payouts, sales tax & estimates",
+    keywords: "books money in money_in invoices customers shipments payments payouts sales tax estimates ar",
+  },
+  {
+    code: "BOOKS",
+    route: "books/banking",
+    title: "Banking",
+    description: "Import bank or card statements, match transactions & reconcile balances",
+    keywords: "books banking bank statements csv ofx match reconcile checking credit card transfer",
+  },
+  {
+    code: "BOOKS",
+    route: "books/builds_close",
+    title: "Builds & close",
+    description: "Production build margins, future job quotes, month-end close & vault backups",
+    keywords: "books builds close builds_close margin production quote month close backup export restore",
+  },
 ];
 
 export const WORKBENCH_MODULES = [
-  { code: "01", route: "overview", title: "Executive Overview", description: "Workspace KPIs, reconciliation & multi-entity health", keywords: "dashboard home executive summary" },
-  { code: "02", route: "configurator", title: "3D Variant CPQ", description: "Real-time 3D parametric fit verification, BOM & margin quote", keywords: "cpq configurator 3d cad quote" },
-  { code: "03", route: "mrp", title: "MRP (MD04) & What-If", description: "Time-phased net requirements, pegging & capacity leveling", keywords: "mrp md04 planning what-if aps" },
-  { code: "04", route: "ledger", title: "Stock Ledger & HSM", description: "MATDOC inventory subledger, POs & HomeSodaMachine audit", keywords: "stock inventory ledger procurement hsm" },
-  { code: "05", route: "eto-ecm", title: "ETO Projects & 3D ECO", description: "WBS earned value, progressive BOM & 3D ECO blast radius", keywords: "eto wbs eco ecm change" },
-  { code: "06", route: "finance", title: "Journal & Financials", description: "Universal Journal, Trial Balance, Statements & Consolidation", keywords: "finance accounting gl statements" },
-  { code: "07", route: "compliance", title: "Compliance & PDFs", description: "7-country statutory e-invoicing & printable PDF/A-3b docs", keywords: "compliance tax xml pdf facturx" },
-  { code: "08", route: "sap-atp", title: "SAP Audit, ATP & Wire", description: "S/4HANA + B1 federation audit, global ATP, EDI, IDoc & OData v4", keywords: "sap audit atp edi idoc odata" },
-  { code: "09", route: "field", title: "3D Field Digital Twin", description: "Serialized as-built 3D twin & click-to-quote spare supersession", keywords: "field twin spare parts supersession" },
-  { code: "10", route: "mes", title: "3D MES Kiosk", description: "Glove-safe shop-floor timer, 3D clearances, genealogy & QA gate", keywords: "mes shop floor kiosk timer qa" },
-  { code: "11", route: "wms-pm", title: "WMS & Plant Maint", description: "Warehouse bin heatmap, barcode scanner, meters & breakdown sim", keywords: "wms warehouse pm maintenance" },
-  { code: "12", route: "copilots", title: "Agentic Copilots", description: "Shortage, Invoice Match & SAP Repair agents with RBAC approval", keywords: "copilots ai agents approvals" },
+  {
+    code: "01",
+    route: "overview",
+    title: "Overview",
+    description: "Workspace summary, key metrics & multi-entity reconciliation health",
+    keywords: "overview dashboard home executive summary kpi reconciliation operations",
+  },
+  {
+    code: "02",
+    route: "configurator",
+    title: "Configurator",
+    description: "Interactive 3D product options, fit verification, BOM & quote margin",
+    keywords: "configurator cpq variant 3d cad quote cu50 avc",
+  },
+  {
+    code: "03",
+    route: "mrp",
+    title: "Planning",
+    description: "Time-phased material requirements, pegging, shortages & capacity leveling",
+    keywords: "planning mrp md04 md01n cm25 what-if aps capacity",
+  },
+  {
+    code: "04",
+    route: "ledger",
+    title: "Inventory",
+    description: "Stock balances, goods movements, purchase orders & vendor sourcing",
+    keywords: "inventory stock ledger procurement po matdoc mb51 migo miro hardware reconciliation",
+  },
+  {
+    code: "05",
+    route: "eto-ecm",
+    title: "Engineering changes",
+    description: "Change impact analysis, revision BOM diffs & engineer-to-order projects",
+    keywords: "engineering changes eco ecm eto wbs cc01 cs03 cs15 cj20n blast radius",
+  },
+  {
+    code: "06",
+    route: "finance",
+    title: "Journal",
+    description: "General ledger entries, trial balance, financial statements & consolidation",
+    keywords: "journal finance accounting gl statements trial balance acdoca fb01 f.01 consolidation",
+  },
+  {
+    code: "07",
+    route: "compliance",
+    title: "Compliance",
+    description: "Country e-invoicing validation, tax schemas & printable PDF documents",
+    keywords: "compliance tax xml pdf einvoice drc edoc cfdi xrechnung facturx nfe gst",
+  },
+  {
+    code: "08",
+    route: "sap-atp",
+    title: "Sales & availability",
+    description: "Cross-plant delivery promises, stockout transfers, data audits & ERP links",
+    keywords: "sales availability atp sap audit federation edi idoc odata va01 co09 oitm ltmc we02",
+  },
+  {
+    code: "09",
+    route: "field",
+    title: "Field service",
+    description: "Serialized equipment twins, as-built records & spare parts replacement",
+    keywords: "field service twin equipment serialized spare parts supersession ie01 ib51 equi",
+  },
+  {
+    code: "10",
+    route: "mes",
+    title: "Shop floor",
+    description: "Work order dispatch, operator timer, 3D clearances, genealogy & QA checks",
+    keywords: "shop floor mes kiosk timer work order production co01 co11n qa traveler",
+  },
+  {
+    code: "11",
+    route: "wms-pm",
+    title: "Warehouse",
+    description: "Bin storage heatmap, wave picking, barcode scans & equipment maintenance",
+    keywords: "warehouse wms pm maintenance putaway picking bins meters breakdown lt01 vl06p ip01 iw31",
+  },
+  {
+    code: "12",
+    route: "copilots",
+    title: "Approvals",
+    description: "Review, approve or reject automated shortage, invoice & data proposals",
+    keywords: "approvals copilots ai agents proposals queue review rbac joule",
+  },
+];
+
+export const SAP_TCODES = [
+  // Planning (#mrp)
+  { code: "MD04", title: "Stock & requirements list", description: "Time-phased supply horizon, pegging & shortage alerts", route: "mrp", system: "S/4HANA", keywords: "mrp planning requirements pegging shortage s4hana" },
+  { code: "MD01N", title: "Live planning run", description: "Run net requirements calculation & demand surge simulation", route: "mrp", system: "S/4HANA", keywords: "mrp live what-if simulation planning s4hana" },
+  { code: "MD05", title: "Planning exception list", description: "Review planned orders, expedite & defer exception queue", route: "mrp", system: "S/4HANA", keywords: "mrp list exceptions expedite planning s4hana" },
+  { code: "CM25", title: "Finite capacity leveling", description: "Work center load histograms & finite capacity dispatch", route: "mrp", system: "S/4HANA", keywords: "aps capacity work center overload planning s4hana" },
+  { code: "OMRP", title: "Planning order recommendations", description: "Order recommendation wizard & planned replenishment", route: "mrp", system: "SAP B1", keywords: "sap b1 mrp wizard planned orders planning" },
+
+  // Inventory & Procurement (#ledger)
+  { code: "MB51", title: "Material movement list", description: "Stock movement audit log, FIFO layers & lot history", route: "ledger", system: "S/4HANA", keywords: "stock movement goods receipt issue inventory s4hana" },
+  { code: "MMBE", title: "Multi-plant stock overview", description: "Inventory across unrestricted, project stock & quarantine", route: "ledger", system: "S/4HANA", keywords: "inventory balance stock on hand q-stock s4hana" },
+  { code: "MIGO", title: "Post goods movement", description: "Post goods receipts, issues, transfers & inventory valuation", route: "ledger", system: "S/4HANA", keywords: "goods receipt issue transfer subledger inventory s4hana" },
+  { code: "MATDOC", title: "Inventory movement subledger", description: "Material movement ledger with general ledger tie-out proof", route: "ledger", system: "S/4HANA", keywords: "matdoc subledger reconciliation valuation inventory s4hana" },
+  { code: "MI01", title: "Physical inventory count", description: "Cycle count adjustments & stock valuation variance review", route: "ledger", system: "S/4HANA", keywords: "cycle count physical inventory s4hana" },
+  { code: "OITW", title: "Items by warehouse", description: "Warehouse stock balances & unit cost layers", route: "ledger", system: "SAP B1", keywords: "sap b1 warehouse stock inventory" },
+  { code: "ME21N", title: "Create purchase order", description: "Procurement orders, vendor pricing & receiving pipeline", route: "ledger", system: "S/4HANA", keywords: "purchase order po procurement vendor inventory s4hana" },
+  { code: "ME23N", title: "Display purchase order", description: "Inspect open PO lines, received quantity & billed status", route: "ledger", system: "S/4HANA", keywords: "po display purchasing inventory s4hana" },
+  { code: "ME41", title: "Vendor request for quotation", description: "Vendor sourcing & hardware procurement reconciliation", route: "ledger", system: "S/4HANA", keywords: "rfq sourcing hardware ledger inventory s4hana" },
+  { code: "MIRO", title: "Incoming supplier invoice match", description: "Supplier 3-way match, receipt clearing & price variance posting", route: "ledger", system: "S/4HANA", keywords: "invoice verification gr/ir ap ppv inventory s4hana" },
+  { code: "OPOR", title: "Purchase orders list", description: "Purchasing header & line receiving status", route: "ledger", system: "SAP B1", keywords: "sap b1 po procurement inventory" },
+
+  // Journal & Financials (#finance)
+  { code: "ACDOCA", title: "Universal journal ledger", description: "Append-only multi-entity double-entry accounting ledger", route: "finance", system: "S/4HANA", keywords: "universal journal gl accounting finance s4hana" },
+  { code: "FB01", title: "Post journal document", description: "Post balanced journal entries with role permission checks", route: "finance", system: "S/4HANA", keywords: "journal entry post debit credit rbac finance s4hana" },
+  { code: "FB50", title: "Enter general ledger document", description: "Multi-line journal posting & account balance verification", route: "finance", system: "S/4HANA", keywords: "gl document journal entry finance s4hana" },
+  { code: "FB03", title: "Display accounting document", description: "Inspect posted journal vouchers & immutable audit trail", route: "finance", system: "S/4HANA", keywords: "display document voucher journal finance s4hana" },
+  { code: "FB08", title: "Reverse accounting document", description: "Reversing journal entry & period-safe audit correction", route: "finance", system: "S/4HANA", keywords: "reverse journal entry finance s4hana" },
+  { code: "FAGLL03", title: "Account line items & trial balance", description: "Trial balance & account-level debit and credit drilldown", route: "finance", system: "S/4HANA", keywords: "trial balance gl line items journal finance s4hana" },
+  { code: "F.01", title: "Financial statements", description: "Income statement, balance sheet & cash flow statement", route: "finance", system: "S/4HANA", keywords: "p&l balance sheet cash flow journal finance s4hana" },
+  { code: "OB52", title: "Open & close posting periods", description: "Fiscal period controls & entity closing governance", route: "finance", system: "S/4HANA", keywords: "posting period close fiscal journal finance s4hana" },
+  { code: "FAGL_FCV", title: "Foreign currency valuation", description: "Multi-currency consolidation, eliminations & currency translation", route: "finance", system: "S/4HANA", keywords: "fx consolidation cta currency eliminations ic journal finance s4hana" },
+  { code: "OJDT", title: "Federated journal entries", description: "External business journal entries federated into Universal Journal", route: "finance", system: "SAP B1", keywords: "sap b1 journal gl finance" },
+
+  // Configurator (#configurator)
+  { code: "CU50", title: "Variant configuration simulation", description: "Live 3D product configurator with clash & fit verification", route: "configurator", system: "S/4HANA", keywords: "cpq variant configurator 3d clash fit quote s4hana" },
+  { code: "CU41", title: "Configuration profile & rules", description: "Configurable product families, rules & option domains", route: "configurator", system: "S/4HANA", keywords: "variant profile characteristics rules configurator s4hana" },
+  { code: "AVC", title: "Advanced variant configuration", description: "Geometry-verified BOM, routing & margin quote engine", route: "configurator", system: "S/4HANA", keywords: "avc variant cpq pricing bom configurator s4hana" },
+
+  // Engineering changes (#eto-ecm)
+  { code: "CC01", title: "Engineering change impact", description: "3D change blast radius, geometry volume delta & cost exposure", route: "eto-ecm", system: "S/4HANA", keywords: "eco ecm engineering change blast radius s4hana" },
+  { code: "CS03", title: "Material BOM comparison", description: "Multi-level progressive BOM & revision diff comparison", route: "eto-ecm", system: "S/4HANA", keywords: "bom bill of material diff engineering changes s4hana" },
+  { code: "CS15", title: "Where-used impact list", description: "Affected stock, open purchase orders & work orders for a change", route: "eto-ecm", system: "S/4HANA", keywords: "where used impact analysis eco engineering changes s4hana" },
+  { code: "CJ20N", title: "Project builder & WBS", description: "Engineer-to-order hierarchy, project stock & earned value metrics", route: "eto-ecm", system: "S/4HANA", keywords: "eto project wbs evm cpi spi q-stock engineering changes s4hana" },
+  { code: "AENR", title: "Change revision effectivity", description: "Revision effectivity dates & part interchangeability rules", route: "eto-ecm", system: "S/4HANA", keywords: "eco table revision engineering changes s4hana" },
+
+  // Sales & availability (#sap-atp)
+  { code: "VA01", title: "Sales order & delivery promise", description: "Sales order availability & cross-plant delivery allocation", route: "sap-atp", system: "S/4HANA", keywords: "sales order atp promise delivery availability s4hana" },
+  { code: "CO09", title: "Multi-plant availability check", description: "Global availability check & regional stockout transfer plans", route: "sap-atp", system: "S/4HANA", keywords: "atp availability stockout rescue sto sales s4hana" },
+  { code: "LTMC", title: "Migration & data anomaly audit", description: "Cross-system dirty-data anomaly detector & migration checks", route: "sap-atp", system: "S/4HANA", keywords: "migration audit anomalies federation sap b1 s4hana" },
+  { code: "WE02", title: "Outbound & inbound IDoc payloads", description: "Inspect material, BOM, order & invoice message payloads", route: "sap-atp", system: "S/4HANA", keywords: "idoc wire matmas05 bommat04 orders05 invoic02 s4hana" },
+  { code: "BD87", title: "EDI & IDoc message monitor", description: "Parse & validate X12 EDI transactions and IDoc status", route: "sap-atp", system: "S/4HANA", keywords: "edi x12 850 855 856 810 idoc wire parser s4hana" },
+  { code: "OITM", title: "Federated item master cross-walk", description: "Item master mapping & unit-of-measure anomaly audit", route: "sap-atp", system: "SAP B1", keywords: "sap b1 item master federation audit uom" },
+  { code: "ORDR", title: "Regional sales order demand", description: "Regional sales order demand & cross-plant stockout rescue", route: "sap-atp", system: "SAP B1", keywords: "sap b1 sales order monterrey rescue atp" },
+  { code: "ODATA", title: "Enterprise OData v4 explorer", description: "Query live enterprise API endpoints & service metadata", route: "sap-atp", system: "S/4HANA", keywords: "odata v4 api metadata wire s4hana" },
+
+  // Compliance (#compliance)
+  { code: "EDOC", title: "Electronic document cockpit", description: "7-country statutory e-invoicing validation & XML inspection", route: "compliance", system: "SAP DRC", keywords: "einvoice xml compliance statutory drc" },
+  { code: "DRC", title: "Statutory reporting compliance", description: "Live schema & cryptographic signature validator across 7 countries", route: "compliance", system: "SAP DRC", keywords: "drc compliance tax validation sap" },
+  { code: "CFDI", title: "Mexico CFDI 4.0 e-invoice", description: "Signed CFDI 4.0 XML, fiscal UUID & signature verification", route: "compliance", system: "MX SAT", keywords: "mexico cfdi xml sat tax compliance" },
+  { code: "XRECHNUNG", title: "Germany XRechnung 3.0 e-invoice", description: "UBL 2.1 schema & EN 16931 rules compliant e-invoice", route: "compliance", system: "DE UBL", keywords: "germany xrechnung ubl en16931 schematron compliance" },
+  { code: "FACTURX", title: "France Factur-X 1.07 hybrid PDF", description: "CII XML & embedded PDF/A-3b hybrid invoice document", route: "compliance", system: "FR CII", keywords: "france facturx pdf/a-3b hybrid cii compliance" },
+  { code: "NFE", title: "Brazil NF-e 4.00 e-invoice", description: "SEFAZ NF-e 4.00 XML validation & access key verification", route: "compliance", system: "BR SEFAZ", keywords: "brazil nfe sefaz xml compliance" },
+  { code: "GST", title: "India GST e-invoice v1.1", description: "NIC JSON schema v1.1 & signed IRN verification", route: "compliance", system: "IN NIC", keywords: "india gst irn json rs256 compliance" },
+
+  // Field service (#field)
+  { code: "IE01", title: "Serialized equipment master", description: "Inspect serialized installed assets & immutable as-built BOM", route: "field", system: "S/4HANA", keywords: "equipment serialized asset twin field service s4hana" },
+  { code: "IB51", title: "Installed base & spare parts", description: "3D click-to-quote spare parts & multi-hop revision replacement", route: "field", system: "S/4HANA", keywords: "ibase spare parts supersession 3d pick field service s4hana" },
+  { code: "EQUI", title: "Field serial & warranty registry", description: "Installed serial registry, warranty status & service certificates", route: "field", system: "S/4HANA", keywords: "equi serial field warranty service s4hana" },
+  { code: "OINS", title: "Customer equipment service card", description: "Installed equipment cards & aftermarket service history", route: "field", system: "SAP B1", keywords: "sap b1 equipment service card field" },
+
+  // Shop floor (#mes)
+  { code: "CO01", title: "Production order dispatch", description: "Shop-floor work order dispatch queue & routing steps", route: "mes", system: "S/4HANA", keywords: "work order production dispatch shop floor mes s4hana" },
+  { code: "CO11N", title: "Shop-floor time confirmation", description: "Glove-safe timer, labor efficiency, genealogy & QA gate", route: "mes", system: "S/4HANA", keywords: "confirmation mes timer labor qa ncr shop floor s4hana" },
+  { code: "MES", title: "3D shop-floor execution kiosk", description: "Touch kiosk with 3D clearance overlays & QR traveler PDF", route: "mes", system: "MES", keywords: "shop floor kiosk 3d clearance overlay mes" },
+  { code: "OWOR", title: "Shop-floor production orders", description: "Shop-floor production order tracking & completion", route: "mes", system: "SAP B1", keywords: "sap b1 production order shop floor mes" },
+
+  // Warehouse (#wms-pm)
+  { code: "LT01", title: "Directed putaway transfer order", description: "Directed bin putaway scoring & warehouse occupancy heatmap", route: "wms-pm", system: "S/4 EWM", keywords: "wms ewm putaway transfer order bin warehouse" },
+  { code: "VL06P", title: "Outbound wave picking", description: "Pick waves, shipping handling units & barcode scanner", route: "wms-pm", system: "S/4 EWM", keywords: "wave picking sscc18 handling unit scan wms warehouse" },
+  { code: "EWM", title: "Warehouse bin slotting & scan", description: "Live warehouse bin slotting, inventory conservation & scan", route: "wms-pm", system: "S/4 EWM", keywords: "ewm wms warehouse heatmap barcode" },
+  { code: "IP01", title: "Preventive maintenance plans", description: "Scheduled maintenance plans triggered by runtime hours or cycles", route: "wms-pm", system: "S/4 PM", keywords: "preventive maintenance pm meter plan warehouse" },
+  { code: "IW31", title: "Maintenance order & outage sim", description: "Equipment breakdown simulation & delivery schedule impact", route: "wms-pm", system: "S/4 PM", keywords: "maintenance order breakdown downtime aps pm warehouse" },
+  { code: "PM", title: "Equipment meters & maintenance", description: "Machine runtime meters, overdue service & outage simulation", route: "wms-pm", system: "S/4 PM", keywords: "plant maintenance equipment meters cnc warehouse" },
+
+  // Approvals (#copilots)
+  { code: "JOULE", title: "Automated proposal copilots", description: "Shortage fit, invoice match & data repair proposal agents", route: "copilots", system: "Copilot", keywords: "ai agent copilot joule autonomous approvals" },
+  { code: "COPILOT", title: "Run automated analysis proposals", description: "Generate evidence-backed proposals with 3D clearance proofs", route: "copilots", system: "Copilot", keywords: "copilot shortage invoice repair approvals" },
+  { code: "APPROVAL", title: "Human-in-the-loop approval queue", description: "Role-checked review, approve, reject & execute queue", route: "copilots", system: "Governance", keywords: "approval queue human rbac proposals copilots" },
+
+  // Part 360° Inspector (Operations only — opens Material Master drawer)
+  { code: "MM03", title: "Material master inspector", description: "Open live Part 360° inspector for stock, planning, cost & specs", action: "part360", system: "S/4HANA", keywords: "material master part 360 lookup item mm03 s4hana" },
+  { code: "MARA", title: "General material directory", description: "Search workspace materials and open Part 360° inspector", action: "part360", system: "S/4HANA", keywords: "mara material part 360 lookup s4hana" },
 ];
 
 export const PERSONA_COMMANDS = [
-  { id: "engineer", code: "ROLE", title: "Switch Persona: Engineer", description: "Role: Engineer · Focus: 3D CPQ, ETO/ECO, Field Twin", keywords: "persona engineer cad eco" },
-  { id: "buyer", code: "ROLE", title: "Switch Persona: Buyer", description: "Role: Buyer · Focus: Stock Ledger, POs, Copilots", keywords: "persona buyer procurement purchasing" },
-  { id: "planner", code: "ROLE", title: "Switch Persona: Planner", description: "Role: Planner · Focus: MRP MD04, WMS/PM, SAP ATP", keywords: "persona planner mrp aps" },
-  { id: "shop_floor", code: "ROLE", title: "Switch Persona: Shop Floor", description: "Role: Shop Floor · Focus: 3D MES Kiosk, WMS", keywords: "persona operator shop floor mes" },
-  { id: "cfo", code: "ROLE", title: "Switch Persona: CFO", description: "Role: Accountant · Focus: Financials, Compliance, Overview", keywords: "persona cfo accountant finance" },
-  { id: "mx_sales", code: "ROLE", title: "Switch Persona: MX Sales", description: "Role: Sales · Entity: MX01 · Focus: SAP ATP, Field, CPQ", keywords: "persona sales mx01 monterrey" },
+  {
+    id: "engineer",
+    code: "TEST",
+    title: "Test role preset: Engineer",
+    description: "Simulate Engineer permissions · Focuses Configurator, Engineering changes, Field service",
+    keywords: "test role preset persona switch engineer cad eco rbac",
+  },
+  {
+    id: "buyer",
+    code: "TEST",
+    title: "Test role preset: Buyer",
+    description: "Simulate Buyer permissions · Focuses Inventory, purchase orders, Approvals",
+    keywords: "test role preset persona switch buyer procurement purchasing rbac",
+  },
+  {
+    id: "planner",
+    code: "TEST",
+    title: "Test role preset: Planner",
+    description: "Simulate Planner permissions · Focuses Planning, Warehouse, Sales & availability",
+    keywords: "test role preset persona switch planner mrp md04 aps rbac",
+  },
+  {
+    id: "shop_floor",
+    code: "TEST",
+    title: "Test role preset: Shop Floor",
+    description: "Simulate Shop Floor permissions · Focuses Shop floor, Warehouse",
+    keywords: "test role preset persona switch operator shop floor mes rbac",
+  },
+  {
+    id: "cfo",
+    code: "TEST",
+    title: "Test role preset: CFO",
+    description: "Simulate Accountant permissions · Focuses Journal, Compliance, Overview",
+    keywords: "test role preset persona switch cfo accountant finance rbac",
+  },
+  {
+    id: "mx_sales",
+    code: "TEST",
+    title: "Test role preset: MX Sales",
+    description: "Simulate Sales permissions · Filters entity MX01 · Focuses Sales & availability, Field service, Configurator",
+    keywords: "test role preset persona switch sales mx01 monterrey rbac",
+  },
 ];
 
 export const DISPLAY_COMMANDS = [
-  { id: "density:comfortable", code: "D", title: "Density: Comfortable", description: "Eyes-first calm reading · 45px table rows & airy cards", keywords: "density comfortable relaxed reading spacing" },
-  { id: "density:dense", code: "D", title: "Density: Dense", description: "Veteran SAP GUI / Bloomberg power mode · 27px zebra rows & compact KPI ribbon", keywords: "density dense compact power factory table" },
-  { id: "theme:light", code: "☀", title: "Theme: Light", description: "Studio precision daylight palette", keywords: "theme light day bright mode" },
-  { id: "theme:dark", code: "☾", title: "Theme: Dark", description: "Calibrated multi-elevation dark studio palette", keywords: "theme dark night mode" },
-  { id: "theme:system", code: "◐", title: "Theme: System", description: "Automatically follow OS light/dark appearance live", keywords: "theme system auto os appearance" },
-  { id: "sidebar:toggle", code: "[", title: "Toggle Sidebar Rail", description: "Collapse or expand sidebar to 56px numbered rail for wide tables", keywords: "sidebar rail collapse expand wide table" },
+  {
+    id: "density:comfortable",
+    code: "D",
+    title: "Density: Comfortable",
+    description: "Roomy row spacing and 45px table rows for calm reading",
+    keywords: "display density row spacing comfortable relaxed reading ui",
+  },
+  {
+    id: "density:dense",
+    code: "D",
+    title: "Density: Dense",
+    description: "Compact row spacing with 27px zebra rows & tight KPI strip",
+    keywords: "display density row spacing dense compact power factory table sap gui bloomberg ui",
+  },
+  {
+    id: "theme:light",
+    code: "☀",
+    title: "Theme: Light",
+    description: "Switch appearance to daylight color palette",
+    keywords: "display theme appearance light day bright mode ui",
+  },
+  {
+    id: "theme:dark",
+    code: "☾",
+    title: "Theme: Dark",
+    description: "Switch appearance to dark studio color palette",
+    keywords: "display theme appearance dark night mode ui",
+  },
+  {
+    id: "theme:system",
+    code: "◐",
+    title: "Theme: System",
+    description: "Automatically follow your operating system light or dark appearance",
+    keywords: "display theme appearance system auto os ui",
+  },
+  {
+    id: "sidebar:toggle",
+    code: "[",
+    title: "Toggle sidebar rail",
+    description: "Hide or show the left navigation sidebar for wider tables",
+    keywords: "display sidebar rail hide show collapse expand wide table layout ui",
+  },
 ];
 
-const DEFAULT_ENTITIES = [
-  { code: "", title: "All Entities", description: "Consolidated multi-entity view across all legal companies", keywords: "entity all consolidated" },
-  { code: "US01", title: "Entity: US01", description: "Filter workbench to US01 (USD · SAP S/4HANA)", keywords: "entity us01 usa omaha usd" },
-  { code: "DE01", title: "Entity: DE01", description: "Filter workbench to DE01 (EUR · SAP S/4HANA)", keywords: "entity de01 germany eur" },
-  { code: "MX01", title: "Entity: MX01", description: "Filter workbench to MX01 (MXN · SAP Business One)", keywords: "entity mx01 mexico monterrey mxn" },
+const DEFAULT_ENTITIES = [{
+  code: "",
+  title: "Event history · All companies",
+  description: "Show events for all companies in Overview",
+  keywords: "filter data scope entity entities company companies all consolidated",
+}];
+
+const ENGINEERING = [
+  ["parts", "Parts", "Inspect a project part or assembly"],
+  ["parts?mode=3d", "3D", "Inspect CAD geometry and select bodies"],
+  ["parts?mode=print", "Print", "Explore toolpaths in a sliced print"],
+  ["parts?mode=fit", "Fit", "Measure clearance between two bodies"],
+  ["materials", "Materials", "Plan a build and review stock and costs"],
+  ["checks", "Checks", "Review project checks"],
+  ["changes", "Changes", "Inspect design revisions"],
+  ["guides", "Guides", "Read project documents"],
 ];
+
+const ROUTE_LABELS = new Map([
+  ...WORKBENCH_MODULES.map((m) => [m.route, m.title]),
+  ...BOOKS_SECTIONS.map((b) => [b.route, b.title]),
+]);
+
+const OPERATIONS_CATEGORY_ORDER = [
+  "Navigation · Operations",
+  "Navigation · Books",
+  "Navigation · Engineering",
+  "Navigation · SAP shortcuts",
+  "Data filters",
+  "Test role presets",
+  "Display",
+  "Inspect · Parts",
+];
+
+const BOOKS_CATEGORY_ORDER = [
+  "Navigation · Books",
+  "Navigation · Engineering",
+  "Display",
+  "Operations (leaves Books)",
+  "SAP shortcuts (leaves Books)",
+];
+
+const FEATURED_TCODES = new Set([
+  "MD04",
+  "ACDOCA",
+  "CU50",
+  "MM03",
+  "MB51",
+  "VA01",
+  "CO11N",
+  "JOULE",
+]);
+
+export function normalizeArea(area) {
+  const name = String(area || "").trim().toLowerCase();
+  return ["engineering", "books"].includes(name) ? name : "operations";
+}
+
+function categoryOrderForArea(area) {
+  if (normalizeArea(area) === "engineering") {
+    return ["Navigation · Engineering", "Display", "Navigation · Operations", "Navigation · Books", "Navigation · SAP shortcuts"];
+  }
+  return normalizeArea(area) === "books" ? BOOKS_CATEGORY_ORDER : OPERATIONS_CATEGORY_ORDER;
+}
 
 /**
- * Builds the full searchable command catalog from static SAP T-codes, modules, personas,
- * display toggles, live legal entities, and optional dynamic workspace parts.
+ * Builds the area-aware searchable command catalog.
+ * - In `"operations"` (default): includes all 12 Operations views, 5 Books sections, all SAP T-code deep links,
+ *   Operations entity data filters, explicit test role presets, display preferences, and live workspace parts.
+ * - In `"books"`: prioritizes the 5 Books sections and display preferences, labels every Operations view and
+ *   route-based SAP deep link as leaving Books for Operations, and omits Operations entity filters, ERP parts,
+ *   and persona test role actions.
  */
-export function buildPaletteCatalog({ companies = [], parts = [] } = {}) {
+export function buildPaletteCatalog({ companies = [], parts = [], area = "operations" } = {}) {
+  const activeArea = normalizeArea(area);
+  const inBooks = activeArea === "books";
   const items = [];
+  let order = 0;
 
-  for (const t of SAP_TCODES) {
+  const inEngineering = activeArea === "engineering";
+  for (const [key, title, description] of ENGINEERING) {
+    const route = "engineering/" + key;
+    const label = inEngineering ? "Engineering" : "Opens Engineering";
     items.push({
-      id: `tcode:${t.code}`,
-      category: "SAP T-Codes",
-      kind: t.action === "part360" ? "part360" : "route",
-      code: t.code,
-      badge: t.system,
-      title: t.title,
-      description: t.description,
-      route: t.route || "",
-      keywords: t.keywords || "",
+      id: "engineering:" + key, area: activeArea, targetArea: "engineering", route,
+      leavesArea: !inEngineering, leavesBooks: inBooks, areaTransition: inEngineering ? "" : label,
+      actionType: "navigate", actionLabel: label, category: "Navigation · Engineering",
+      kind: "route", code: title, title, description, routeLabel: title, badge: label,
+      badgeIsMono: false, secondaryMeta: "", metaLabel: "Engineering",
+      keywords: "engineering project " + title + " " + description, _order: order++,
+    });
+  }
+  // 1. Books sections (5 routes: books/review, books/money_out, books/money_in, books/banking, books/builds_close)
+  for (const b of BOOKS_SECTIONS) {
+    const leavesArea = !inBooks;
+    items.push({
+      id: `books:${b.route}`,
+      area: activeArea,
+      targetArea: "books",
+      leavesArea,
+      leavesBooks: false,
+      areaTransition: leavesArea ? "Opens Books" : "",
+      actionType: "navigate",
+      actionLabel: leavesArea ? "Opens Books" : "Navigate",
+      category: "Navigation · Books",
+      kind: "route",
+      code: b.code,
+      badge: leavesArea ? "Opens Books" : "Books",
+      badgeIsMono: false,
+      secondaryMeta: `#${b.route}`,
+      metaLabel: "Navigation · Books",
+      title: b.title,
+      description: b.description,
+      route: b.route,
+      routeLabel: b.title,
+      keywords: `${b.keywords} ${b.route}`,
+      _order: order++,
     });
   }
 
+  // 2. Public Operations views (exact 12 labels in order)
   for (const m of WORKBENCH_MODULES) {
+    const leavesBooks = inBooks;
     items.push({
       id: `module:${m.route}`,
-      category: "Modules",
+      area: activeArea,
+      targetArea: "operations",
+      leavesArea: leavesBooks,
+      leavesBooks,
+      areaTransition: leavesBooks ? "Leaves Books → Operations" : "",
+      actionType: "navigate",
+      actionLabel: leavesBooks ? "Leaves Books → Operations" : "Navigate",
+      category: leavesBooks ? "Operations (leaves Books)" : "Navigation · Operations",
       kind: "route",
       code: m.code,
-      badge: `#${m.route}`,
+      badge: leavesBooks ? "Leaves Books → Operations" : "Navigate",
+      badgeIsMono: false,
+      secondaryMeta: `#${m.route}`,
+      metaLabel: `Operations · #${m.route}`,
       title: m.title,
       description: m.description,
       route: m.route,
-      keywords: m.keywords || "",
+      routeLabel: m.title,
+      keywords: `${m.keywords} ${m.route} operations`,
+      _order: order++,
     });
   }
 
-  for (const p of PERSONA_COMMANDS) {
+  // 3. SAP T-code deep links (jargon preserved in secondary metadata & searchable keywords)
+  for (const t of SAP_TCODES) {
+    const isPartAction = t.action === "part360";
+    // Inside Books, omit ERP parts / Part 360° drawer actions
+    if ((inBooks || inEngineering) && isPartAction) continue;
+
+    const targetLabel = t.route ? (ROUTE_LABELS.get(t.route) || t.route) : "Part 360°";
+    const leavesBooks = inBooks;
+    const secondary = t.route
+      ? `${t.system} · ${targetLabel} · #${t.route}`
+      : `${t.system} · Part 360°`;
+
     items.push({
-      id: `persona:${p.id}`,
-      category: "Personas",
-      kind: "persona",
-      code: p.code,
-      badge: "Cockpit",
-      title: p.title,
-      description: p.description,
-      personaId: p.id,
-      keywords: p.keywords || "",
+      id: `tcode:${t.code}`,
+      area: activeArea,
+      targetArea: "operations",
+      leavesArea: leavesBooks,
+      leavesBooks,
+      areaTransition: leavesBooks ? "Leaves Books → Operations" : "",
+      actionType: isPartAction ? "inspect" : "navigate",
+      actionLabel: leavesBooks
+        ? "Leaves Books → Operations"
+        : isPartAction
+          ? "Inspect part"
+          : "Navigate",
+      category: leavesBooks
+        ? "SAP shortcuts (leaves Books)"
+        : isPartAction
+          ? "Inspect · Parts"
+          : "Navigation · SAP shortcuts",
+      kind: isPartAction ? "part360" : "route",
+      isSapTcode: true,
+      system: t.system,
+      code: t.code,
+      badge: leavesBooks ? "Leaves Books → Operations" : `${t.system} · ${targetLabel}`,
+      badgeIsMono: !leavesBooks,
+      secondaryMeta: secondary,
+      metaLabel: leavesBooks
+        ? `SAP · ${t.system} · ${targetLabel}`
+        : isPartAction
+          ? "Inspect · SAP shortcut"
+          : "Navigate · SAP shortcut",
+      title: t.title,
+      description: t.description,
+      route: t.route || "",
+      routeLabel: targetLabel,
+      keywords: `${t.keywords || ""} ${t.system} ${targetLabel} ${t.route || ""} sap tcode`,
+      _order: order++,
     });
   }
 
-  // Merge default entities with any live companies returned by /api/health
-  const entityMap = new Map();
-  for (const def of DEFAULT_ENTITIES) {
-    entityMap.set(def.code, { ...def });
-  }
-  for (const c of Array.isArray(companies) ? companies : []) {
-    const code = typeof c === "string" ? c : (c?.code || c?.company || c?.id || "");
-    if (!code) continue;
-    const ccy = typeof c === "object" ? (c.functional_currency || c.currency || "") : "";
-    const name = typeof c === "object" ? (c.legal_name || c.name || "") : "";
-    const origin = typeof c === "object" ? (c.erp_origin || "") : "";
-    entityMap.set(code, {
-      code,
-      title: `Entity: ${code}`,
-      description: [name, ccy, origin].filter(Boolean).join(" · ") || `Filter workbench to ${code}`,
-      keywords: `entity company ${code} ${ccy} ${name}`.toLowerCase(),
-    });
-  }
-  for (const ent of entityMap.values()) {
-    items.push({
-      id: `entity:${ent.code || "ALL"}`,
-      category: "Entities",
-      kind: "entity",
-      code: ent.code || "ALL",
-      badge: "Scope",
-      title: ent.title,
-      description: ent.description,
-      entityCode: ent.code,
-      keywords: ent.keywords || "",
-    });
+  // 4. Operations-only commands: Data filters (entities), Test role presets (personas), and ERP parts
+  if (activeArea === "operations") {
+    const entityMap = new Map();
+    for (const def of DEFAULT_ENTITIES) {
+      entityMap.set(def.code, { ...def });
+    }
+    for (const c of Array.isArray(companies) ? companies : []) {
+      const code = typeof c === "string" ? c : (c?.code || c?.company || c?.id || "");
+      if (!code) continue;
+      const ccy = typeof c === "object" ? (c.functional_currency || c.currency || "") : "";
+      const name = typeof c === "object" ? (c.legal_name || c.name || "") : "";
+      const origin = typeof c === "object" ? (c.erp_origin || "") : "";
+      const detail = [name, ccy, origin].filter(Boolean).join(" · ");
+      entityMap.set(code, {
+        code,
+        title: `Event history · ${code}`,
+        description: `Show events for ${detail || code} in Overview`,
+        keywords: `filter data scope entity company ${code} ${ccy} ${name} ${origin}`.toLowerCase(),
+      });
+    }
+    for (const ent of entityMap.values()) {
+      items.push({
+        id: `entity:${ent.code || "ALL"}`,
+        area: activeArea,
+        targetArea: "operations",
+        leavesArea: false,
+        leavesBooks: false,
+        areaTransition: "",
+        actionType: "filter",
+        actionLabel: "Data filter",
+        category: "Data filters",
+        kind: "entity",
+        code: ent.code || "ALL",
+        badge: "Data filter",
+        badgeIsMono: false,
+        secondaryMeta: ent.code ? `Scope ${ent.code}` : "All entities",
+        metaLabel: "Filters event history",
+        title: ent.title,
+        description: ent.description,
+        entityCode: ent.code,
+        keywords: ent.keywords || "",
+        _order: order++,
+      });
+    }
+
+    for (const p of PERSONA_COMMANDS) {
+      items.push({
+        id: `persona:${p.id}`,
+        area: activeArea,
+        targetArea: "operations",
+        leavesArea: false,
+        leavesBooks: false,
+        areaTransition: "",
+        actionType: "test_role",
+        actionLabel: "Test role preset",
+        category: "Test role presets",
+        kind: "persona",
+        code: p.code,
+        badge: "Test role preset",
+        badgeIsMono: false,
+        secondaryMeta: `Role preset · ${p.id}`,
+        metaLabel: "Testing · Role preset",
+        title: p.title,
+        description: p.description,
+        personaId: p.id,
+        keywords: p.keywords || "",
+        _order: order++,
+      });
+    }
+
+    for (const part of Array.isArray(parts) ? parts : []) {
+      if (!part) continue;
+      const partId = typeof part === "string" ? part : (part.part_id || part.id || part.code || "");
+      if (!partId) continue;
+      const desc = typeof part === "object" ? (part.description || part.name || part.title || "") : "";
+      const rev = typeof part === "object" && part.revision ? `Rev ${part.revision}` : "";
+      const cat = typeof part === "object" ? (part.category || part.kind || "") : "";
+      items.push({
+        id: `part:${partId}`,
+        area: activeArea,
+        targetArea: "operations",
+        leavesArea: false,
+        leavesBooks: false,
+        areaTransition: "",
+        actionType: "inspect",
+        actionLabel: "Inspect part",
+        category: "Inspect · Parts",
+        kind: "part360",
+        code: partId,
+        badge: rev ? `Part 360° · ${rev}` : "Part 360°",
+        badgeIsMono: false,
+        secondaryMeta: [cat, rev].filter(Boolean).join(" · ") || "Part 360°",
+        metaLabel: "Inspect · Part",
+        title: desc || partId,
+        description: [cat, rev, "Open live Part 360° inspector"].filter(Boolean).join(" · "),
+        partId,
+        keywords: `part material mm03 mara inspect ${partId} ${desc} ${cat}`.toLowerCase(),
+        _order: order++,
+      });
+    }
   }
 
+  // 5. Display preferences (available in both Books and Operations)
   for (const d of DISPLAY_COMMANDS) {
     items.push({
       id: `display:${d.id}`,
+      area: activeArea,
+      targetArea: null,
+      leavesArea: false,
+      leavesBooks: false,
+      areaTransition: "",
+      actionType: "display",
+      actionLabel: "Display",
       category: "Display",
       kind: "display",
       code: d.code,
-      badge: "UX",
+      badge: "Display",
+      badgeIsMono: false,
+      secondaryMeta: "Interface setting",
+      metaLabel: "Interface setting",
       title: d.title,
       description: d.description,
       commandId: d.id,
       keywords: d.keywords || "",
+      _order: order++,
     });
   }
 
-  for (const part of Array.isArray(parts) ? parts : []) {
-    if (!part) continue;
-    const partId = typeof part === "string" ? part : (part.part_id || part.id || part.code || "");
-    if (!partId) continue;
-    const desc = typeof part === "object" ? (part.description || part.name || part.title || "") : "";
-    const rev = typeof part === "object" && part.revision ? `Rev ${part.revision}` : "";
-    const cat = typeof part === "object" ? (part.category || part.kind || "") : "";
-    items.push({
-      id: `part:${partId}`,
-      category: "Workspace Parts",
-      kind: "part360",
-      code: partId,
-      badge: rev || "Part 360°",
-      title: desc || partId,
-      description: [cat, rev, "Open Part 360° live inspector"].filter(Boolean).join(" · "),
-      partId,
-      keywords: `part material mm03 mara ${partId} ${desc} ${cat}`.toLowerCase(),
-    });
+  if (inEngineering) {
+    for (const item of items) {
+      if (item.targetArea !== "operations") continue;
+      item.leavesArea = true;
+      item.badge = item.areaTransition = item.actionLabel = "Opens Operations";
+      item.badgeIsMono = false;
+    }
   }
-
   return items;
 }
 
@@ -291,20 +686,28 @@ export function scorePaletteItem(item, rawQuery) {
   const route = String(item.route || "").toLowerCase();
   const keywords = String(item.keywords || "").toLowerCase();
   const badge = String(item.badge || "").toLowerCase();
+  const secondaryMeta = String(item.secondaryMeta || "").toLowerCase();
+  const category = String(item.category || "").toLowerCase();
+  const actionLabel = String(item.actionLabel || "").toLowerCase();
 
-  // Highest priority: exact T-code / part ID match
+  // Highest priority: exact T-code / part ID / entity code match
   if (code === q) return 1200;
   if (code && code.startsWith(q)) return 960 - Math.min(80, (code.length - q.length) * 4);
 
-  // Multi-token AND match (e.g., "density dense", "sap b1", "mx sales")
+  // Exact public title or exact route match (supports multi-word titles like "Money out" or "Engineering changes")
+  if (title === q) return 860;
+  if (route && route === q) return 780;
+
+  // Multi-token AND match (e.g., "density dense", "sap b1", "mx sales", "books banking", "test role")
   const tokens = q.split(/\s+/).filter(Boolean);
-  const haystack = `${code} ${title} ${desc} ${route} ${badge} ${keywords}`;
+  const haystack = `${code} ${title} ${desc} ${route} ${badge} ${secondaryMeta} ${category} ${actionLabel} ${keywords}`;
 
   if (tokens.length > 1) {
     let total = 0;
     for (const tok of tokens) {
       if (code === tok) total += 320;
       else if (code.startsWith(tok)) total += 240;
+      else if (route === tok) total += 220;
       else if (title.includes(tok)) total += 180;
       else if (haystack.includes(tok)) total += 110;
       else {
@@ -316,15 +719,13 @@ export function scorePaletteItem(item, rawQuery) {
     return total;
   }
 
-  if (title === q) return 840;
   if (title.startsWith(q)) return 760;
-  if (route === q) return 720;
   if (code.includes(q)) return 680;
   if (title.includes(q)) return 620;
   if (route && route.includes(q)) return 560;
   if (keywords.includes(q)) return 480;
   if (desc.includes(q)) return 420;
-  if (badge.includes(q)) return 360;
+  if (secondaryMeta.includes(q) || badge.includes(q) || category.includes(q)) return 360;
 
   // Fuzzy subsequence fallback on code first, then title, then combined
   const fzCode = fuzzySubsequenceScore(q, code);
@@ -335,29 +736,35 @@ export function scorePaletteItem(item, rawQuery) {
   return fzAll > 0 ? Math.floor(fzAll * 0.7) : 0;
 }
 
-const DEFAULT_CATEGORY_ORDER = [
-  "SAP T-Codes",
-  "Modules",
-  "Personas",
-  "Entities",
-  "Display",
-  "Workspace Parts",
-];
+function isDisallowedInBooks(item) {
+  return item.kind === "entity" || item.kind === "persona" || item.kind === "part360";
+}
 
 /**
  * Filters and ranks palette items for a query.
- * With an empty query, returns a balanced curated overview across all categories
- * ordered strictly in DEFAULT_CATEGORY_ORDER so keyboard navigation matches visual order.
+ * With an empty query, returns a balanced curated overview ordered strictly in the active area's
+ * category order so keyboard navigation matches visual order.
  */
-export function searchPaletteItems(items, query = "", { limit = 48 } = {}) {
+export function searchPaletteItems(items, query = "", { limit = 48, area } = {}) {
+  const activeArea = area != null
+    ? normalizeArea(area)
+    : normalizeArea(items[0]?.area || "operations");
+  const inBooks = activeArea === "books";
+  const categoryOrder = categoryOrderForArea(activeArea);
+  const eligible = inBooks || activeArea === "engineering" ? items.filter((it) => !isDisallowedInBooks(it)) : items;
+
   const q = String(query || "").trim();
   if (!q) {
-    const featuredTcodes = new Set(["MD04", "ACDOCA", "CU50", "MM03", "MB51", "VA01", "CO11N", "EDOC", "JOULE", "OITM"]);
     const curated = [];
-    for (const cat of DEFAULT_CATEGORY_ORDER) {
-      for (const it of items) {
+    for (const cat of categoryOrder) {
+      let partCount = 0;
+      for (const it of eligible) {
         if (it.category !== cat) continue;
-        if (it.category === "SAP T-Codes" && !featuredTcodes.has(it.code)) continue;
+        if (it.isSapTcode && !FEATURED_TCODES.has(it.code)) continue;
+        if (it.category === "Inspect · Parts" && !it.isSapTcode) {
+          if (partCount >= 6) continue;
+          partCount++;
+        }
         curated.push({ ...it, _score: 1 });
       }
     }
@@ -365,18 +772,25 @@ export function searchPaletteItems(items, query = "", { limit = 48 } = {}) {
   }
 
   const scored = [];
-  for (const item of items) {
-    const score = scorePaletteItem(item, q);
-    if (score > 0) {
-      scored.push({ ...item, _score: score });
+  for (const item of eligible) {
+    const baseScore = scorePaletteItem(item, q);
+    if (baseScore > 0) {
+      // Gently favor current-area matches on keyword/description ties without overriding exact codes/titles
+      const areaBonus = item.targetArea === activeArea ? 40 : 0;
+      scored.push({ ...item, _score: baseScore + areaBonus });
     }
   }
 
   scored.sort((a, b) => {
     if (b._score !== a._score) return b._score - a._score;
-    const ca = DEFAULT_CATEGORY_ORDER.indexOf(a.category);
-    const cb = DEFAULT_CATEGORY_ORDER.indexOf(b.category);
-    if (ca !== cb) return ca - cb;
+    const ca = categoryOrder.indexOf(a.category);
+    const cb = categoryOrder.indexOf(b.category);
+    const normA = ca === -1 ? categoryOrder.length : ca;
+    const normB = cb === -1 ? categoryOrder.length : cb;
+    if (normA !== normB) return normA - normB;
+    if (typeof a._order === "number" && typeof b._order === "number" && a._order !== b._order) {
+      return a._order - b._order;
+    }
     return String(a.code || a.title).localeCompare(String(b.code || b.title));
   });
 
@@ -387,6 +801,8 @@ export function searchPaletteItems(items, query = "", { limit = 48 } = {}) {
  * Mounts the interactive browser Command Palette modal onto `#command-palette` & `#command-palette-backdrop`.
  */
 export function createCommandPalette({
+  getArea = () => "operations",
+  access = null,
   getCompanies = () => [],
   fetchParts = null,
   onNavigate,
@@ -410,7 +826,32 @@ export function createCommandPalette({
   let partsLoaded = false;
   let partsFetching = false;
 
+  function currentArea() {
+    return normalizeArea(typeof getArea === "function" ? getArea() : getArea);
+  }
+
+  function syncInputCopy(area) {
+    if (!input) return;
+    if (area === "engineering") {
+      input.placeholder = "Search Engineering, Operations, Books and display…";
+      input.setAttribute("aria-label", "Search Engineering, Operations, Books and display");
+    } else if (area === "books") {
+      input.placeholder = "Search Books, Engineering, Operations views, SAP shortcuts, or display…";
+      input.setAttribute(
+        "aria-label",
+        "Search Books, Engineering, Operations views, SAP shortcuts, and display settings",
+      );
+    } else {
+      input.placeholder = "Search Operations, Engineering, Books, SAP shortcuts (MD04, ACDOCA), filters, test roles, or parts…";
+      input.setAttribute(
+        "aria-label",
+        "Search Operations, Engineering, Books sections, SAP shortcuts, data filters, test role presets, display settings, and parts",
+      );
+    }
+  }
+
   async function ensurePartsLoaded() {
+    if (currentArea() !== "operations") return;
     if (partsLoaded || partsFetching || typeof fetchParts !== "function") return;
     partsFetching = true;
     try {
@@ -419,7 +860,7 @@ export function createCommandPalette({
       if (Array.isArray(list)) {
         cachedParts = list;
         partsLoaded = true;
-        if (isOpen) renderList(input?.value || "");
+        if (isOpen && currentArea() === "operations") renderList(input?.value || "");
       }
     } catch {
       // Optional endpoint: fail silently if workspace does not expose /api/parts yet.
@@ -431,36 +872,57 @@ export function createCommandPalette({
 
   function renderList(query) {
     if (!listEl) return;
+    const area = currentArea();
+    const inBooks = area === "books";
+    syncInputCopy(area);
+
     const catalog = buildPaletteCatalog({
-      companies: getCompanies(),
-      parts: cachedParts,
+      companies: inBooks ? [] : getCompanies(),
+      parts: inBooks ? [] : cachedParts,
+      area,
     });
-    visibleItems = searchPaletteItems(catalog, query, { limit: 48 });
+    const allowed = !access ? catalog : catalog.filter(item =>
+      item.kind !== "persona" && (!item.targetArea || item.targetArea === "engineering" || access[item.targetArea])
+    );
+    visibleItems = searchPaletteItems(allowed, query, { limit: 48, area });
     if (activeIndex >= visibleItems.length) activeIndex = 0;
     if (activeIndex < 0) activeIndex = 0;
 
     if (countEl) {
-      countEl.textContent = query.trim()
-        ? `${visibleItems.length} match${visibleItems.length === 1 ? "" : "es"}`
-        : `${catalog.length} commands · ${SAP_TCODES.length} SAP T-codes`;
+      if (String(query || "").trim()) {
+        countEl.textContent = `${visibleItems.length} match${visibleItems.length === 1 ? "" : "es"}`;
+      } else if (area === "engineering") {
+        countEl.textContent = `Engineering · ${allowed.length} commands`;
+      } else if (inBooks) {
+        countEl.textContent = `Books · ${BOOKS_SECTIONS.length} sections · ${allowed.length} commands`;
+      } else {
+        countEl.textContent = `Operations · ${WORKBENCH_MODULES.length} views · ${allowed.length} commands`;
+      }
     }
 
     if (!visibleItems.length) {
-      listEl.innerHTML = `
-        <div class="palette-empty">
-          <strong>No matching SAP T-code, module, or part</strong>
-          <div class="muted">Try <code>MD04</code>, <code>ACDOCA</code>, <code>CU50</code>, <code>MM03</code>, <code>CO11N</code>, <code>OITM</code>, or <code>dense</code>.</div>
-        </div>
-      `;
+      listEl.innerHTML = inBooks
+        ? `
+          <div class="palette-empty">
+            <strong>No matching Books section, Operations view, or display setting</strong>
+            <div class="muted">Try <code>Review</code>, <code>Money out</code>, <code>Money in</code>, <code>Banking</code>, <code>Builds &amp; close</code>, <code>Planning</code>, <code>MD04</code>, or <code>dark</code>.</div>
+          </div>
+        `
+        : `
+          <div class="palette-empty">
+            <strong>No matching view, shortcut, filter, test role, or part</strong>
+            <div class="muted">Try <code>Planning</code>, <code>Journal</code>, <code>Books</code>, <code>MD04</code>, <code>ACDOCA</code>, <code>US01</code>, <code>CFO</code>, or <code>dense</code>.</div>
+          </div>
+        `;
       return;
     }
 
     const q = String(query || "").trim();
+    const categoryOrder = categoryOrderForArea(area);
     if (!q) {
-      // Group cleanly by category on empty query
       let html = "";
       let flatIdx = 0;
-      for (const cat of DEFAULT_CATEGORY_ORDER) {
+      for (const cat of categoryOrder) {
         const group = visibleItems.filter((it) => it.category === cat);
         if (!group.length) continue;
         html += `<div class="palette-group-label">${esc(cat)}</div>`;
@@ -482,14 +944,16 @@ export function createCommandPalette({
   }
 
   function renderItemRow(item, idx, isSelected) {
-    const codeTone =
-      item.category === "SAP T-Codes"
-        ? "palette-code-sap"
-        : item.category === "Workspace Parts"
-          ? "palette-code-part"
-          : item.category === "Display"
-            ? "palette-code-ux"
-            : "";
+    const codeTone = item.isSapTcode
+      ? "palette-code-sap"
+      : item.targetArea === "books" || item.kind === "part360"
+        ? "palette-code-part"
+        : item.kind === "display" || item.kind === "entity" || item.kind === "persona"
+          ? "palette-code-ux"
+          : "";
+    const tagClass = item.badgeIsMono ? "palette-tag mono" : "palette-tag";
+    const metaLabel = item.metaLabel || item.category;
+
     return `
       <button
         type="button"
@@ -497,6 +961,10 @@ export function createCommandPalette({
         role="option"
         aria-selected="${isSelected ? "true" : "false"}"
         data-palette-idx="${idx}"
+        data-kind="${esc(item.kind || "")}"
+        data-action-type="${esc(item.actionType || "")}"
+        data-target-area="${esc(item.targetArea || "")}"
+        data-leaves-books="${item.leavesBooks ? "true" : "false"}"
       >
         <span class="palette-code mono ${codeTone}">${esc(item.code)}</span>
         <span class="palette-item-main">
@@ -504,8 +972,8 @@ export function createCommandPalette({
           <span class="palette-item-desc">${esc(item.description)}</span>
         </span>
         <span class="palette-item-meta">
-          ${item.badge ? `<span class="palette-tag mono">${esc(item.badge)}</span>` : ""}
-          <span class="palette-cat">${esc(item.category)}</span>
+          ${item.badge ? `<span class="${tagClass}">${esc(item.badge)}</span>` : ""}
+          <span class="palette-cat">${esc(metaLabel)}</span>
         </span>
       </button>
     `;
@@ -555,14 +1023,18 @@ export function createCommandPalette({
     if (input) {
       input.value = String(initialQuery || "");
       renderList(input.value);
-      requestAnimationFrame(() => {
-        input.focus();
-        input.select();
-      });
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          input.focus?.();
+          input.select?.();
+        });
+      }
     } else {
       renderList("");
     }
-    ensurePartsLoaded();
+    if (currentArea() === "operations") {
+      ensurePartsLoaded();
+    }
   }
 
   function close() {
@@ -636,9 +1108,13 @@ export function createCommandPalette({
     close,
     toggle,
     isOpen: () => isOpen,
+    getArea: currentArea,
+    refresh() {
+      if (isOpen) renderList(input?.value || "");
+    },
     refreshParts() {
       partsLoaded = false;
-      return ensurePartsLoaded();
+      return currentArea() === "operations" ? ensurePartsLoaded() : Promise.resolve();
     },
   };
 }

@@ -142,7 +142,7 @@ pub unsafe extern "C" fn bc_call(engine: *mut BCEngine, request_json: *const c_c
         if let Some(reply) = engine.agents.answer(engine, request) {
             return reply_text(reply);
         }
-        if let Some(reply) = engine.remote.answer(request) {
+        if let Some(reply) = engine.remote.answer(request, &engine.erp) {
             return reply_text(reply);
         }
         if let Some(reply) = engine.books.answer(request) {

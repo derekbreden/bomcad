@@ -98,6 +98,7 @@ impl EdiDc40 {
                 seg.name
             )));
         }
+        reject_unexpected_children(seg)?;
         let tabnam = seg.get("TABNAM").unwrap_or("EDI_DC40").to_string();
         if tabnam != "EDI_DC40" {
             return Err(WireError::IdocParse(format!(
@@ -1665,7 +1666,7 @@ impl Orders05Idoc {
                             "ORDERS05 IDoc contains duplicate E1EDK01 header segment".into(),
                         ));
                     }
-                    header = Some(parse_e1edk01(seg)?);
+                    header = Some(parse_e1edk01(seg, "NB")?);
                 }
                 "E1EDK02" => refs.push(parse_e1edk02(seg)?),
                 "E1EDK03" => dates.push(parse_e1edk03(seg)?),
@@ -2012,13 +2013,33 @@ impl Invoic02Idoc {
             }
         }
 
+        // Validate monetary E1EDS01 currency SUNIT (when present) matches header CURCY.
+        for t in &self.totals {
+            if t.sumid.trim() != "001"
+                && let Some(raw_unit) = t
+                    .sunit
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let summary_ccy = Currency::new(raw_unit)?;
+                if summary_ccy != self.header.curcy {
+                    return Err(WireError::IdocParse(format!(
+                        "INVOIC02 E1EDS01(SUMID={}) currency SUNIT='{}' conflicts with header CURCY='{}'",
+                        t.sumid, summary_ccy, self.header.curcy
+                    )));
+                }
+            }
+        }
+
         if self.items.is_empty() {
             return Err(WireError::IdocParse(
                 "INVOIC02 invoice must contain at least one E1EDP01 line item".into(),
             ));
         }
 
-        let is_credit_note = self.header.bsart.trim().eq_ignore_ascii_case("CRME");
+        let invoice_kind = classify_invoic02_kind(&self.header)?;
+        let is_credit_note = invoice_kind == InvoiceKind::CreditNote;
         let recon_tol = Decimal::new(1, dp);
         let mut subtotal = Decimal::ZERO;
         let mut line_tax_sum = Decimal::ZERO;
@@ -2714,11 +2735,7 @@ impl Invoic02Idoc {
         let issue_datetime = Utc.from_utc_datetime(
             &invoice_date.and_time(NaiveTime::from_hms_opt(0, 0, 0).expect("valid midnight")),
         );
-        let kind = if is_credit_note {
-            InvoiceKind::CreditNote
-        } else {
-            InvoiceKind::Standard
-        };
+        let kind = invoice_kind;
 
         let fx_rate_to_functional = match self.header.wkurs {
             Some(w) if w <= Decimal::ZERO => {
@@ -2838,20 +2855,39 @@ impl Invoic02Idoc {
                             "INVOIC02 IDoc contains duplicate E1EDK01 header segment".into(),
                         ));
                     }
-                    header = Some(parse_e1edk01(seg)?);
+                    reject_unexpected_children(seg)?;
+                    header = Some(parse_e1edk01(seg, "")?);
                 }
-                "E1EDK02" => refs.push(parse_e1edk02(seg)?),
-                "E1EDK03" => dates.push(parse_e1edk03(seg)?),
-                "E1EDK04" => taxes.push(parse_e1edk04(seg)?),
-                "E1EDK05" | "E1EDP05" => reject_nonzero_idoc_condition(seg)?,
-                "E1EDKA1" => partners.push(parse_e1edka1(seg)?),
+                "E1EDK02" => {
+                    reject_unexpected_children(seg)?;
+                    refs.push(parse_e1edk02(seg)?);
+                }
+                "E1EDK03" => {
+                    reject_unexpected_children(seg)?;
+                    dates.push(parse_e1edk03(seg)?);
+                }
+                "E1EDK04" => {
+                    reject_unexpected_children(seg)?;
+                    taxes.push(parse_e1edk04(seg)?);
+                }
+                "E1EDK05" | "E1EDP05" => {
+                    reject_nonzero_idoc_condition(seg)?;
+                    reject_unexpected_children(seg)?;
+                }
+                "E1EDKA1" => {
+                    reject_unexpected_children(seg)?;
+                    partners.push(parse_e1edka1(seg)?);
+                }
                 "E1EDP01" => items.push(parse_e1edp01(seg)?),
-                "E1EDS01" => totals.push(E1Eds01 {
-                    sumid: seg.req("SUMID")?.to_string(),
-                    summe: parse_dec_opt(seg.get("SUMME"))?,
-                    sunit: seg.get("SUNIT").map(ToOwned::to_owned),
-                }),
-                _ => {}
+                "E1EDS01" => {
+                    reject_unexpected_children(seg)?;
+                    totals.push(E1Eds01 {
+                        sumid: seg.req("SUMID")?.to_string(),
+                        summe: parse_dec_opt(seg.get("SUMME"))?,
+                        sunit: seg.get("SUNIT").map(ToOwned::to_owned),
+                    });
+                }
+                _ => reject_smuggled_idoc_descendants(seg)?,
             }
         }
 
@@ -3389,7 +3425,7 @@ fn emit_e1edk01(h: &E1Edk01) -> RawSegment {
     s
 }
 
-fn parse_e1edk01(seg: &RawSegment) -> WireResult<E1Edk01> {
+fn parse_e1edk01(seg: &RawSegment, default_bsart: &str) -> WireResult<E1Edk01> {
     let wkurs = match seg.get("WKURS").and_then(non_empty) {
         Some(raw) => {
             let val: Decimal = raw.parse()?;
@@ -3408,7 +3444,7 @@ fn parse_e1edk01(seg: &RawSegment) -> WireResult<E1Edk01> {
         wkurs,
         zterm: seg.get("ZTERM").unwrap_or("").to_string(),
         belnr: seg.req("BELNR")?.to_string(),
-        bsart: seg.get("BSART").unwrap_or("NB").to_string(),
+        bsart: seg.get("BSART").unwrap_or(default_bsart).to_string(),
         recipnt_no: seg.get("RECIPNT_NO").and_then(non_empty),
         empst: seg.get("EMPST").and_then(non_empty),
         kundeuinr: seg.get("KUNDEUINR").and_then(non_empty),
@@ -3560,22 +3596,43 @@ fn parse_e1edp01(seg: &RawSegment) -> WireResult<E1Edp01> {
 
     for ch in &seg.children {
         match ch.name.as_str() {
-            "E1EDP19" => object_ids.push(E1Edp19 {
-                qualf: ch.get("QUALF").unwrap_or("001").to_string(),
-                idtnr: ch.req("IDTNR")?.to_string(),
-                ktext: ch.get("KTEXT").unwrap_or("").to_string(),
-            }),
-            "E1EDP20" => schedules.push(E1Edp20 {
-                wmeng: parse_dec_opt(ch.get("WMENG"))?,
-                edatu: parse_sap_date(ch.req("EDATU")?)?,
-            }),
-            "E1EDP26" => amounts.push(E1Edp26 {
-                qualf: ch.req("QUALF")?.to_string(),
-                betrg: parse_dec_opt(ch.get("BETRG"))?,
-            }),
-            "E1EDP04" => taxes.push(parse_e1edk04(ch)?),
-            "E1EDP05" => reject_nonzero_idoc_condition(ch)?,
-            _ => {}
+            "E1EDP19" => {
+                reject_unexpected_children(ch)?;
+                object_ids.push(E1Edp19 {
+                    qualf: ch.get("QUALF").unwrap_or("001").to_string(),
+                    idtnr: ch.req("IDTNR")?.to_string(),
+                    ktext: ch.get("KTEXT").unwrap_or("").to_string(),
+                });
+            }
+            "E1EDP20" => {
+                reject_unexpected_children(ch)?;
+                schedules.push(E1Edp20 {
+                    wmeng: parse_dec_opt(ch.get("WMENG"))?,
+                    edatu: parse_sap_date(ch.req("EDATU")?)?,
+                });
+            }
+            "E1EDP26" => {
+                reject_unexpected_children(ch)?;
+                amounts.push(E1Edp26 {
+                    qualf: ch.req("QUALF")?.to_string(),
+                    betrg: parse_dec_opt(ch.get("BETRG"))?,
+                });
+            }
+            "E1EDP04" => {
+                reject_unexpected_children(ch)?;
+                taxes.push(parse_e1edk04(ch)?);
+            }
+            "E1EDP05" => {
+                reject_nonzero_idoc_condition(ch)?;
+                reject_unexpected_children(ch)?;
+            }
+            "E1EDK05" | "E1EDS01" | "E1EDK01" | "E1EDK04" | "E1EDP01" => {
+                return Err(WireError::IdocParse(format!(
+                    "unexpected nested segment '{}' inside 'E1EDP01'",
+                    ch.name
+                )));
+            }
+            _ => reject_smuggled_idoc_descendants(ch)?,
         }
     }
 
@@ -3704,6 +3761,51 @@ fn parse_u32_opt(raw: Option<&str>) -> WireResult<u32> {
             .parse::<u32>()
             .map_err(|_| WireError::IdocParse(format!("invalid integer '{s}'"))),
     }
+}
+
+fn classify_invoic02_kind(header: &E1Edk01) -> WireResult<InvoiceKind> {
+    if header.action.trim() == "003" {
+        return Err(WireError::IdocParse(
+            "INVOIC02 E1EDK01 ACTION='003' (cancel/delete) cannot be imported as a payable invoice"
+                .into(),
+        ));
+    }
+    let bsart = header.bsart.trim().to_ascii_uppercase();
+    match bsart.as_str() {
+        "CRME" | "G2" | "GS" | "RE" | "CR" | "CN" | "CM" => Ok(InvoiceKind::CreditNote),
+        "" | "INVO" | "F2" | "IV" => Ok(InvoiceKind::Standard),
+        other => Err(WireError::IdocParse(format!(
+            "unsupported INVOIC02 E1EDK01 BSART document type '{other}' (expected INVO/F2/IV/empty for standard invoice or CRME/G2/GS/RE/CR/CN/CM for credit memo)"
+        ))),
+    }
+}
+
+fn reject_unexpected_children(seg: &RawSegment) -> WireResult<()> {
+    if let Some(child) = seg.children.first() {
+        return Err(WireError::IdocParse(format!(
+            "unexpected nested child segment '{}' inside '{}'",
+            child.name, seg.name
+        )));
+    }
+    Ok(())
+}
+
+fn reject_smuggled_idoc_descendants(seg: &RawSegment) -> WireResult<()> {
+    let mut stack: Vec<&RawSegment> = seg.children.iter().collect();
+    while let Some(cur) = stack.pop() {
+        match cur.name.as_str() {
+            "E1EDK05" | "E1EDP05" => reject_nonzero_idoc_condition(cur)?,
+            "E1EDS01" | "E1EDK01" | "E1EDK04" | "E1EDP01" | "E1EDP04" | "E1EDP26" => {
+                return Err(WireError::IdocParse(format!(
+                    "unexpected nested financial segment '{}' inside '{}'",
+                    cur.name, seg.name
+                )));
+            }
+            _ => {}
+        }
+        stack.extend(cur.children.iter());
+    }
+    Ok(())
 }
 
 fn reject_nonzero_idoc_condition(seg: &RawSegment) -> WireResult<()> {

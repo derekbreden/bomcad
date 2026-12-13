@@ -80,7 +80,7 @@ class BomcadViewer extends HTMLElement {
           <button data-mode="select" title="Click a body to select it">Select</button>
           <button data-mode="pick" title="Click a face or edge to copy its geometry">Pick</button>
         </div>
-        <div class="btn"><button data-act="fit" title="Frame everything (F)">Fit</button></div>
+        <div class="btn"><button data-act="fit" title="Frame everything (F)">Frame</button></div>
       </div>
       <div class="info" part="info"></div>
       <div class="tip"></div>

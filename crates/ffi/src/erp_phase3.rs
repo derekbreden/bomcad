@@ -742,9 +742,7 @@ impl Erp {
             ));
         }
 
-        let _perm_guard = PrivateWorkspacePermissionGuard {
-            ws_path: ws_path.clone(),
-        };
+        let _perm_guard = PrivateWorkspacePermissionGuard::new(ws_path.clone());
         let ctx = self.open_workspace(&ws_path, false, false)?;
         preserve_private_workspace_permissions(&ws_path);
         let store = ctx.store.as_ref();
@@ -844,13 +842,30 @@ impl Erp {
 // Private Workspace Unix Permission Preservation (Owner-Only Workspaces)
 // ============================================================================
 
-struct PrivateWorkspacePermissionGuard {
+pub(super) struct PrivateWorkspacePermissionGuard {
     ws_path: PathBuf,
+    extra_confined_paths: Vec<PathBuf>,
+}
+
+impl PrivateWorkspacePermissionGuard {
+    pub(super) fn new(ws_path: PathBuf) -> Self {
+        Self {
+            ws_path,
+            extra_confined_paths: Vec::new(),
+        }
+    }
+
+    pub(super) fn track_confined_path(&mut self, path: PathBuf) {
+        self.extra_confined_paths.push(path);
+    }
 }
 
 impl Drop for PrivateWorkspacePermissionGuard {
     fn drop(&mut self) {
         preserve_private_workspace_permissions(&self.ws_path);
+        for extra in &self.extra_confined_paths {
+            preserve_private_workspace_confined_path(&self.ws_path, extra);
+        }
     }
 }
 
@@ -863,6 +878,78 @@ fn is_owner_only_path(path: &Path) -> bool {
 }
 
 #[cfg(unix)]
+fn verify_confined_real_dir(dir: &Path, canon_ws: &Path) -> bool {
+    let Ok(rel) = dir.strip_prefix(canon_ws) else {
+        return false;
+    };
+    if !fs::symlink_metadata(canon_ws)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
+        return false;
+    }
+    let mut cur = canon_ws.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => cur.push(seg),
+            std::path::Component::CurDir => continue,
+            _ => return false,
+        }
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+    }
+    fs::canonicalize(&cur).is_ok_and(|canon| canon.starts_with(canon_ws))
+}
+
+#[cfg(unix)]
+fn verify_confined_real_file(path: &Path, canon_ws: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(canon_ws) else {
+        return false;
+    };
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if !verify_confined_real_dir(parent, canon_ws) {
+        return false;
+    }
+    if rel.components().any(|c| {
+        !matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    }) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    fs::canonicalize(path).is_ok_and(|canon| canon.starts_with(canon_ws))
+}
+
+#[cfg(unix)]
+fn is_private_workspace_root(canon_ws: &Path) -> bool {
+    if !fs::symlink_metadata(canon_ws)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
+        return false;
+    }
+    let db_path = canon_ws.join("server.sqlite");
+    let dot_bomcad = canon_ws.join(".bomcad");
+    let tier1_db = dot_bomcad.join("ledger.sqlite");
+    is_owner_only_path(canon_ws)
+        || (verify_confined_real_file(&db_path, canon_ws) && is_owner_only_path(&db_path))
+        || (verify_confined_real_dir(&dot_bomcad, canon_ws)
+            && verify_confined_real_file(&tier1_db, canon_ws)
+            && is_owner_only_path(&tier1_db))
+}
+
+#[cfg(unix)]
 fn strip_group_other_bits_if_regular(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let Ok(meta) = fs::symlink_metadata(path) else {
@@ -871,7 +958,7 @@ fn strip_group_other_bits_if_regular(path: &Path) {
     if meta.file_type().is_symlink() || (!meta.is_dir() && !meta.is_file()) {
         return;
     }
-    let cur = meta.permissions().mode() & 0o777;
+    let cur = meta.permissions().mode() & 0o7777;
     let target = cur & !0o077;
     if cur != target {
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(target));
@@ -879,59 +966,75 @@ fn strip_group_other_bits_if_regular(path: &Path) {
 }
 
 #[cfg(unix)]
-fn tighten_sqlite_and_sidecars(db_path: &Path) {
-    strip_group_other_bits_if_regular(db_path);
+fn tighten_sqlite_and_sidecars(db_path: &Path, canon_ws: &Path) {
+    if verify_confined_real_file(db_path, canon_ws) {
+        strip_group_other_bits_if_regular(db_path);
+    }
     if let Some(name) = db_path.file_name().and_then(|n| n.to_str())
         && let Some(parent) = db_path.parent()
+        && verify_confined_real_dir(parent, canon_ws)
     {
         for suffix in ["-wal", "-shm", "-journal"] {
-            strip_group_other_bits_if_regular(&parent.join(format!("{name}{suffix}")));
+            let sidecar = parent.join(format!("{name}{suffix}"));
+            if verify_confined_real_file(&sidecar, canon_ws) {
+                strip_group_other_bits_if_regular(&sidecar);
+            }
         }
     }
 }
 
-fn preserve_private_workspace_permissions(workspace: &Path) {
+#[cfg(unix)]
+fn tighten_confined_dir_tree(dir: &Path, canon_ws: &Path, max_depth: usize) {
+    if !verify_confined_real_dir(dir, canon_ws) {
+        return;
+    }
+    strip_group_other_bits_if_regular(dir);
+    if max_depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if verify_confined_real_dir(&p, canon_ws) {
+            tighten_confined_dir_tree(&p, canon_ws, max_depth - 1);
+        } else if verify_confined_real_file(&p, canon_ws) {
+            strip_group_other_bits_if_regular(&p);
+        }
+    }
+}
+
+pub(super) fn preserve_private_workspace_permissions(workspace: &Path) {
     #[cfg(unix)]
     {
-        let canon_ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-        let db_path = canon_ws.join("server.sqlite");
-        let dot_bomcad = canon_ws.join(".bomcad");
-        let tier1_db = dot_bomcad.join("ledger.sqlite");
-        let is_private_ws = is_owner_only_path(&canon_ws)
-            || is_owner_only_path(&db_path)
-            || is_owner_only_path(&tier1_db);
-        if !is_private_ws {
+        let Ok(canon_ws) = fs::canonicalize(workspace) else {
+            return;
+        };
+        if !is_private_workspace_root(&canon_ws) {
             return;
         }
 
-        tighten_sqlite_and_sidecars(&db_path);
-        strip_group_other_bits_if_regular(&dot_bomcad);
-        strip_group_other_bits_if_regular(&dot_bomcad.join("cpq-cache"));
-        tighten_sqlite_and_sidecars(&tier1_db);
+        let db_path = canon_ws.join("server.sqlite");
+        tighten_sqlite_and_sidecars(&db_path, &canon_ws);
+
+        let dot_bomcad = canon_ws.join(".bomcad");
+        if verify_confined_real_dir(&dot_bomcad, &canon_ws) {
+            strip_group_other_bits_if_regular(&dot_bomcad);
+            tighten_sqlite_and_sidecars(&dot_bomcad.join("ledger.sqlite"), &canon_ws);
+            let cpq_cache = dot_bomcad.join("cpq-cache");
+            if verify_confined_real_dir(&cpq_cache, &canon_ws) {
+                tighten_confined_dir_tree(&cpq_cache, &canon_ws, 2);
+            }
+        }
 
         let ledger_dir = canon_ws.join("ledger");
-        strip_group_other_bits_if_regular(&ledger_dir);
-        for sub in ["events", "checkpoints"] {
-            let sub_dir = ledger_dir.join(sub);
-            strip_group_other_bits_if_regular(&sub_dir);
-            let sub_is_real_dir = fs::symlink_metadata(&sub_dir)
-                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
-            if !sub_is_real_dir {
-                continue;
-            }
-            if let Ok(entries) = fs::read_dir(&sub_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    strip_group_other_bits_if_regular(&p);
-                    let is_real_dir = fs::symlink_metadata(&p)
-                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
-                    if is_real_dir
-                        && let Ok(inner) = fs::read_dir(&p)
-                    {
-                        for child in inner.flatten() {
-                            strip_group_other_bits_if_regular(&child.path());
-                        }
-                    }
+        if verify_confined_real_dir(&ledger_dir, &canon_ws) {
+            strip_group_other_bits_if_regular(&ledger_dir);
+            for sub in ["events", "checkpoints"] {
+                let sub_dir = ledger_dir.join(sub);
+                if verify_confined_real_dir(&sub_dir, &canon_ws) {
+                    tighten_confined_dir_tree(&sub_dir, &canon_ws, 3);
                 }
             }
         }
@@ -939,6 +1042,46 @@ fn preserve_private_workspace_permissions(workspace: &Path) {
     #[cfg(not(unix))]
     {
         let _ = workspace;
+    }
+}
+
+pub(super) fn preserve_private_workspace_confined_path(workspace: &Path, target: &Path) {
+    #[cfg(unix)]
+    {
+        let Ok(canon_ws) = fs::canonicalize(workspace) else {
+            return;
+        };
+        if !is_private_workspace_root(&canon_ws) {
+            return;
+        }
+        let Ok(rel) = target.strip_prefix(&canon_ws) else {
+            return;
+        };
+        let mut cur = canon_ws.clone();
+        let comps: Vec<_> = rel.components().collect();
+        for (idx, comp) in comps.iter().enumerate() {
+            match comp {
+                std::path::Component::Normal(seg) => cur.push(seg),
+                std::path::Component::CurDir => continue,
+                _ => return,
+            }
+            let is_last = idx + 1 == comps.len();
+            if is_last {
+                if verify_confined_real_file(&cur, &canon_ws)
+                    || verify_confined_real_dir(&cur, &canon_ws)
+                {
+                    strip_group_other_bits_if_regular(&cur);
+                }
+            } else if verify_confined_real_dir(&cur, &canon_ws) {
+                strip_group_other_bits_if_regular(&cur);
+            } else {
+                return;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (workspace, target);
     }
 }
 

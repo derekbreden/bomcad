@@ -323,6 +323,16 @@ export class BomcadApiClient {
 
   executeStoRescue(body) { return this.post("/api/sales/sto-rescue", body); }
 
+  // --- Engineering Agent Revisions (`/api/engineering/revisions`) ---
+  engineeringRevisions(part = "", options = {}) {
+    const partId = typeof part === "object" && part !== null ? part.id : part;
+    const trimmed = partId != null ? String(partId).trim() : "";
+    return this.get("/api/engineering/revisions", trimmed ? { part: trimmed } : null, options);
+  }
+  postEngineeringRevision(body = {}, options = {}) {
+    return this.post("/api/engineering/revisions", body, options);
+  }
+
   // --- Portable Per-Customer Small-Business Books (`/api/books/*`) ---
   booksListVaults() { return this.get("/api/books/vaults"); }
   booksOp(op, body = {}) { return this.post(`/api/books/op/${encodeURIComponent(op)}`, body); }

@@ -17,6 +17,7 @@ files![
     "bomcad.toml",
     "bomcad.rules.toml",
     "parts.json",
+    "stock.json",
     "pump_mount.py",
     "cad/pump-mount.mesh",
     "cad/bracket.stl",

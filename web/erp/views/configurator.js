@@ -709,10 +709,8 @@ export async function renderConfigurator(stage, ctx, isStale) {
     stage.innerHTML = `
       <div class="view-header">
         <div>
-          <h1 class="view-title">3D Variant CPQ Configurator</h1>
-          <p class="view-subtitle">
-            Declarative constraint solver + live parametric 3D solid builder + real <code>bomcad-fit</code> collision blocking
-          </p>
+          <h1 class="view-title">Configurator</h1>
+          <p class="view-subtitle">Choose a product variant, check clearance and prepare a quote.</p>
         </div>
         <div class="view-actions">
           <div class="segmented" role="tablist" aria-label="Product family">

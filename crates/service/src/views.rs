@@ -80,9 +80,12 @@ fn side_part<'a>(project: &'a Project, side: &[String]) -> Option<(&'a Part, Opt
 
 /// The solids a fit's side stands for in `scene`: a part's, when it names one, else its globs.
 /// A side is also solid globs, so a part found by its name or a file name (which a solid's name
-/// may share) stands for its solids only when it has solids in the scene.
+/// may share) stands for its solids only when it has solids in the scene. A part that is the
+/// whole scene cannot be one side of a fit in it, so its name is read as a solid's.
 pub(crate) fn side(project: &Project, side: &[String], scene: &str) -> Result<Vec<String>, Failure> {
+    let whole = |part: &Part| part.models.iter().any(|m| (m.file == scene || m.read == scene) && m.solids.is_empty());
     match side_part(project, side) {
+        Some((part, _)) if whole(part) => Ok(side.to_vec()),
         Some((part, Some(Rule::Id | Rule::Path | Rule::Scene))) => part_solids(project, part, scene),
         Some((part, _)) => Ok(part_solids(project, part, scene).unwrap_or_else(|_| side.to_vec())),
         None => Ok(side.to_vec()),

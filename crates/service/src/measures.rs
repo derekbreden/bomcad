@@ -249,7 +249,7 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
     let r = &measured.report;
     let finite = |v: f64| if v.is_finite() { json!(v) } else { Value::Null };
     let summary = if let Some(model) = model {
-        let gap = r.least.as_ref().map(|l| format!("Minimum clearance {:.3} mm.", l.mm)).unwrap_or_else(|| "Clearance unavailable.".into());
+        let gap = r.least.as_ref().map(|l| format!("Minimum clearance {} mm.", bomcad_query::words::fixed(l.mm, 3))).unwrap_or_else(|| "Clearance unavailable.".into());
         format!("{} against {} in {model}. {gap} No target clearance specified.", measured.a, measured.b)
     } else {
         r.summary_of(&measured.a, &measured.b)
@@ -259,7 +259,7 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
         "least": r.least.as_ref().map(|l| json!({ "mm": l.mm, "at": l.on_a, "on_b": l.on_b })),
         "meant": model.is_none().then(|| json!([r.meant[0], finite(r.meant[1])])),
         "interference_mm3": r.interference_mm3,
-        "travel": r.travel.as_ref().map(|t| json!({ "free_mm": t.free_mm, "meant_mm": t.meant_mm })),
+        "travel": r.travel.as_ref().map(|t| json!({ "free_mm": t.free_mm, "meant_mm": t.meant_mm, "meets": t.meets })),
         "pull": r.pull.direction,
         "summary": summary,
         "a": measured.a,

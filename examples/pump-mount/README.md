@@ -4,7 +4,30 @@
 
 Choose **File → Open the Sample** in bomcad. In **Checks**, open **Pump bolted to the bracket**
 to see the 0.20 mm gap. In **Changes**, compare the 3 mm and 4 mm bracket feet. The
-[illustrated assembly guide](docs/assembly.pdf) shows how the parts go together.
+[illustrated assembly guide](docs/assembly.pdf) shows how the parts go together. In
+**Materials**, see what a pump mount costs and what the stock covers.
+
+## Costs and stock
+
+The sellers, part numbers and links are invented for the sample; every link goes to
+`example.com`. Prices are in US dollars and an hour of work costs $40.
+
+| Part | Bought as | Unit cost | Labor | On hand |
+| --- | --- | --- | --- | --- |
+| Pump mount | Put together here | | 12 min | |
+| Base plate | Machined to order, $18.50 | $18.50 | 3 min | 3 |
+| Bracket | Printed here from 9 g of PETG | | 5 min | 1 |
+| Pump | $24.00 | $24.00 | | 2 |
+| Screw, M4 × 10 | Box of 50, $4.20 | $0.084 | | 3, an estimate |
+| Cover | Cut and bent to order, $9.75 | $9.75 | 2 min | 1, and 4 on order |
+| PETG filament | 1 kg spool, $22.00 | $0.022 a gram | | not weighed |
+
+One pump mount costs $52.62 in parts and takes 22 minutes ($14.67 of work). The stock covers
+one build: the bracket on the shelf means no filament is needed. Set the build to 2 and the
+plan prints a second bracket from 9 g of filament whose spool was never weighed, so it orders
+a spool; it needs one more screw than the 3 counted, so it orders a box of 50; and it needs
+one more cover, which the 4 on order cover. **Copy order list** in the inspector gives the
+two order lines, $26.20, by seller.
 
 ## Measurements
 
@@ -37,8 +60,9 @@ back to `4.0` and rerun the script to restore the original model.
 
 | File | Contents |
 | --- | --- |
-| [`bomcad.toml`](bomcad.toml) | Project name, ID, default scene, guide paths and two fits |
-| [`parts.json`](parts.json) | One assembly, three made parts, two bought parts and one tool, with bill of materials and solid names |
+| [`bomcad.toml`](bomcad.toml) | Project name, ID, default scene, guide paths, currency and labor rate, and two fits |
+| [`parts.json`](parts.json) | One assembly, three made parts, three bought parts and one tool, with bill of materials, solid names, sellers and prices, and minutes of work |
+| [`stock.json`](stock.json) | What is on hand, on order and where it is kept |
 | [`cad/pump-mount.mesh`](cad/pump-mount.mesh) | Six coloured solids named `base`, `bracket`, `pump`, `screw-1`, `screw-2` and `cover` |
 | [`cad/bracket.stl`](cad/bracket.stl) | The bracket alone |
 | [`prints/bracket.gcode.3mf`](prints/bracket.gcode.3mf) | PETG bracket sliced upright on its foot with 0.28 mm layers and 15% infill |

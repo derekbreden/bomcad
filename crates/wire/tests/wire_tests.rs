@@ -68,7 +68,7 @@ fn x12_850_roundtrip_bidirectional_purchase_order() {
         "PO-2026-8501",
         CompanyCode::new("US01"),
         PlantId::new("US-01"),
-        VendorId::new("VEND-SIEMENS"),
+        VendorId::new("VEND-NORDSTROM"),
         Currency::USD,
         Currency::USD,
         Decimal::ONE,
@@ -193,19 +193,19 @@ fn x12_855_roundtrip_all_ack_statuses() {
         currency: Some(Currency::USD),
         references: vec![X12Reference {
             qualifier: "VN".to_string(),
-            value: "VEND-SIEMENS".to_string(),
+            value: "VEND-NORDSTROM".to_string(),
             description: None,
         }],
         parties: vec![X12Party {
             role: "SE".to_string(),
-            name: "Siemens Power Electronics".to_string(),
+            name: "Nordstrom Power Electronics GmbH".to_string(),
             id_qualifier: Some("92".to_string()),
-            id_code: Some("VEND-SIEMENS".to_string()),
+            id_code: Some("VEND-NORDSTROM".to_string()),
             street: None,
             street2: None,
-            city: Some("Munich".to_string()),
+            city: Some("Musterstadt".to_string()),
             state: None,
-            postal_code: Some("80333".to_string()),
+            postal_code: Some("40999".to_string()),
             country_iso2: Some("DE".to_string()),
         }],
         lines: vec![
@@ -339,14 +339,14 @@ fn x12_856_asn_sopi_hierarchy_roundtrip_and_parent_validation() {
             parties: vec![
                 X12Party {
                     role: "SF".to_string(),
-                    name: "Siemens Power Hub".to_string(),
+                    name: "Nordstrom Power Hub".to_string(),
                     id_qualifier: Some("92".to_string()),
                     id_code: Some("WH-DE-02".to_string()),
-                    street: Some("Werner-von-Siemens-Str 1".to_string()),
+                    street: Some("Werkstrasse 14".to_string()),
                     street2: None,
-                    city: Some("Munich".to_string()),
-                    state: Some("BY".to_string()),
-                    postal_code: Some("80333".to_string()),
+                    city: Some("Musterstadt".to_string()),
+                    state: Some("NW".to_string()),
+                    postal_code: Some("40999".to_string()),
                     country_iso2: Some("DE".to_string()),
                 },
                 X12Party {
@@ -1088,7 +1088,7 @@ fn idoc_invoic02_to_canonical_tax_invoice_xml_and_flat_roundtrip() {
         currency: Currency::EUR,
         fx_rate_to_functional: Decimal::ONE,
         seller: sample_party("BOMCAD GmbH", "DE123456789", "DE", "Munich", "BY"),
-        buyer: sample_party("EuroDrive AG", "DE987654321", "DE", "Stuttgart", "BW"),
+        buyer: sample_party("Kestrel Motion Systems AG", "DE987654321", "DE", "Stuttgart", "BW"),
         payment_terms: "NET30".to_string(),
         payment_method: "IDOC_INVOIC02".to_string(),
         payment_form: "30".to_string(),
@@ -6473,5 +6473,255 @@ E1EDS01|SUMID=011|SUMME=100.00";
         Err(WireError::IdocParse(_))
     ));
 }
+
+#[test]
+fn rt4_p3_p0_02_x12_big07_and_idoc_bsart_action_allowlist() {
+    let cfg = X12EnvelopeConfig::default();
+
+    let build_810 = |big07: &str| {
+        X12Interchange::single_transaction(
+            &cfg,
+            "IN",
+            "810",
+            vec![
+                bomcad_wire::X12Segment::new(
+                    "BIG",
+                    vec![
+                        "20260601".into(),
+                        "INV-BIG07".into(),
+                        "20260525".into(),
+                        "PO-1".into(),
+                        String::new(),
+                        String::new(),
+                        big07.into(),
+                    ],
+                ),
+                bomcad_wire::X12Segment::new("CUR", vec!["SE".into(), "USD".into()]),
+                bomcad_wire::X12Segment::new(
+                    "IT1",
+                    vec![
+                        "1".into(),
+                        "2".into(),
+                        "EA".into(),
+                        "50.00".into(),
+                        "PE".into(),
+                        "BP".into(),
+                        "P1".into(),
+                    ],
+                ),
+                bomcad_wire::X12Segment::new("TDS", vec!["10000".into()]),
+            ],
+        )
+        .serialize()
+        .unwrap()
+    };
+
+    // 1. X12 810 BIG07 credit notes: CR, CN, CM (trimmed, case-insensitive)
+    for code in ["CR", "CN", "CM", " cm ", "cr"] {
+        let (_, docs) = Edi810::parse(&build_810(code)).expect("credit note BIG07 parses");
+        let inv = docs[0].to_tax_invoice(CompanyCode::new("US01")).unwrap();
+        assert_eq!(inv.kind, InvoiceKind::CreditNote, "BIG07='{code}'");
+    }
+
+    // 2. X12 810 BIG07 standard invoices: empty, DI, IN
+    for code in ["", "DI", "IN", " in "] {
+        let (_, docs) = Edi810::parse(&build_810(code)).expect("standard BIG07 parses");
+        let inv = docs[0].to_tax_invoice(CompanyCode::new("US01")).unwrap();
+        assert_eq!(inv.kind, InvoiceKind::Standard, "BIG07='{code}'");
+    }
+
+    // 3. Unsupported X12 810 BIG07 codes MUST be rejected on parse AND on to_tax_invoice
+    for bad in ["PR", "ME", "CO", "DR", "XX"] {
+        assert!(
+            matches!(Edi810::parse(&build_810(bad)), Err(WireError::X12Parse(_))),
+            "unsupported BIG07='{bad}' must fail on parse"
+        );
+    }
+    let (_, mut docs) = Edi810::parse(&build_810("DI")).unwrap();
+    docs[0].transaction_type = "PR".to_string();
+    assert!(matches!(
+        docs[0].to_tax_invoice(CompanyCode::new("US01")),
+        Err(WireError::X12Parse(_))
+    ));
+
+    // 4. SAP IDoc INVOIC02 ACTION=003 (cancel/delete) MUST be rejected
+    let cancel_flat = "\
+EDI_DC40|DOCNUM=0000000000930001|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=V|RCVPRN=US01|CREDAT=20260601|CRETIM=120000
+E1EDK01|ACTION=003|CURCY=USD|BELNR=INV-CANCEL|BSART=INVO
+E1EDP01|POSEX=1|MENGE=1|MENEE=EA|VPREI=100.00|NETWR=100.00
+E1EDP19|QUALF=001|IDTNR=P1|KTEXT=Item
+E1EDS01|SUMID=011|SUMME=100.00";
+    let cancel_doc = Invoic02Idoc::parse_flat(cancel_flat).unwrap();
+    assert!(matches!(
+        cancel_doc.to_tax_invoice(CompanyCode::new("US01")),
+        Err(WireError::IdocParse(_))
+    ));
+
+    // 5. SAP IDoc INVOIC02 BSART credit memos & standard allowlist & rejections
+    let build_invoic_bsart = |bsart_field: &str| {
+        format!(
+            "\
+EDI_DC40|DOCNUM=0000000000930002|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=V|RCVPRN=US01|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=INV-BSART{bsart_field}
+E1EDP01|POSEX=1|MENGE=1|MENEE=EA|VPREI=100.00|NETWR=100.00
+E1EDP19|QUALF=001|IDTNR=P1|KTEXT=Item
+E1EDS01|SUMID=011|SUMME=100.00"
+        )
+    };
+
+    for code in ["CRME", "G2", "GS", "RE", "CR", "CN", "CM", " g2 "] {
+        let doc = Invoic02Idoc::parse_flat(&build_invoic_bsart(&format!("|BSART={code}"))).unwrap();
+        let inv = doc.to_tax_invoice(CompanyCode::new("US01")).unwrap();
+        assert_eq!(inv.kind, InvoiceKind::CreditNote, "BSART='{code}'");
+    }
+    for bsart_field in ["", "|BSART=", "|BSART=INVO", "|BSART=F2", "|BSART=IV"] {
+        let doc = Invoic02Idoc::parse_flat(&build_invoic_bsart(bsart_field)).unwrap();
+        let inv = doc.to_tax_invoice(CompanyCode::new("US01")).unwrap();
+        assert_eq!(inv.kind, InvoiceKind::Standard, "bsart_field='{bsart_field}'");
+    }
+    for bad in ["S1", "S2", "F5", "F8", "NB", "OR"] {
+        let doc = Invoic02Idoc::parse_flat(&build_invoic_bsart(&format!("|BSART={bad}"))).unwrap();
+        assert!(
+            matches!(
+                doc.to_tax_invoice(CompanyCode::new("US01")),
+                Err(WireError::IdocParse(_))
+            ),
+            "unsupported INVOIC02 BSART='{bad}' must be rejected"
+        );
+    }
+
+    // 6. Omitted BSART on ORDERS05 still defaults to "NB"
+    let orders_no_bsart = "\
+EDI_DC40|DOCNUM=0000000000930003|IDOCTYP=ORDERS05|MESTYP=ORDERS|SNDPRN=V|RCVPRN=US01|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=PO-DEF-BSART
+E1EDP01|POSEX=1|MENGE=2|MENEE=EA|VPREI=50.00|NETWR=100.00
+E1EDP19|QUALF=001|IDTNR=P1|KTEXT=Item";
+    let orders_doc = Orders05Idoc::parse_flat(orders_no_bsart).unwrap();
+    assert_eq!(orders_doc.header.bsart, "NB");
+}
+
+#[test]
+fn rt4_p3_p0_04_idoc_rejects_nested_segment_smuggling_and_e1eds01_sunit_mismatch() {
+    let base_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<INVOIC02>
+  <IDOC BEGIN="1">
+    <EDI_DC40 SEGMENT="1"><DOCNUM>0000000000930010</DOCNUM><IDOCTYP>INVOIC02</IDOCTYP><MESTYP>INVOIC</MESTYP><SNDPRN>V</SNDPRN><RCVPRN>DE01</RCVPRN><CREDAT>20260601</CREDAT><CRETIM>120000</CRETIM></EDI_DC40>
+    <E1EDK01 SEGMENT="1"><CURCY>EUR</CURCY><BELNR>INV-SMUGGLE</BELNR><BSART>INVO</BSART></E1EDK01>
+    <E1EDK02 SEGMENT="1"><QUALF>001</QUALF><BELNR>PO-1</BELNR></E1EDK02>
+    <E1EDK03 SEGMENT="1"><IDDAT>012</IDDAT><DATUM>20260601</DATUM></E1EDK03>
+    <E1EDK04 SEGMENT="1"><MWSKZ>S</MWSKZ><MSATZ>0</MSATZ><MWSBT>0</MWSBT></E1EDK04>
+    <E1EDKA1 SEGMENT="1"><PARVW>RS</PARVW><PARTN>DE123</PARTN><NAME1>Supplier</NAME1></E1EDKA1>
+    <E1EDP01 SEGMENT="1">
+      <POSEX>1</POSEX><MENGE>1</MENGE><MENEE>EA</MENEE><VPREI>100.00</VPREI><NETWR>100.00</NETWR>
+      <E1EDP19 SEGMENT="1"><QUALF>001</QUALF><IDTNR>P1</IDTNR><KTEXT>Item</KTEXT></E1EDP19>
+    </E1EDP01>
+    <E1EDS01 SEGMENT="1"><SUMID>001</SUMID><SUMME>1</SUMME><SUNIT>EA</SUNIT></E1EDS01>
+    <E1EDS01 SEGMENT="1"><SUMID>011</SUMID><SUMME>100.00</SUMME><SUNIT>EUR</SUNIT></E1EDS01>
+  </IDOC>
+</INVOIC02>"#;
+
+    // Baseline valid XML parses and converts cleanly (SUMID=001 SUNIT=EA is non-monetary count).
+    let ok_doc = Invoic02Idoc::parse_xml(base_xml).expect("valid baseline XML parses");
+    ok_doc
+        .to_tax_invoice(CompanyCode::new("DE01"))
+        .expect("matching EUR SUNIT passes");
+
+    // 1. Nested E1EDK05/E1EDP05/E1EDS01 smuggling inside every header/summary/leaf segment MUST fail!
+    let smuggled_k05 = r#"<E1EDK05 SEGMENT="1"><ALCKZ>+</ALCKZ><KSCHL>ZF00</KSCHL><BETRG>50.00</BETRG></E1EDK05>"#;
+    for closing_tag in [
+        "</E1EDK01>",
+        "</E1EDK02>",
+        "</E1EDK03>",
+        "</E1EDK04>",
+        "</E1EDKA1>",
+        "</E1EDP19>",
+        "</E1EDS01>",
+    ] {
+        let tampered = base_xml.replacen(closing_tag, &format!("{smuggled_k05}{closing_tag}"), 1);
+        assert!(
+            matches!(Invoic02Idoc::parse_xml(&tampered), Err(WireError::IdocParse(_))),
+            "smuggled E1EDK05 inside {closing_tag} must be rejected"
+        );
+    }
+
+    let smuggled_s01 = r#"<E1EDS01 SEGMENT="1"><SUMID>011</SUMID><SUMME>999.00</SUMME></E1EDS01>"#;
+    let tampered_s01 = base_xml.replacen("</E1EDK01>", &format!("{smuggled_s01}</E1EDK01>"), 1);
+    assert!(matches!(
+        Invoic02Idoc::parse_xml(&tampered_s01),
+        Err(WireError::IdocParse(_))
+    ));
+
+    let smuggled_k05_in_p01 = base_xml.replacen("</E1EDP01>", &format!("{smuggled_k05}</E1EDP01>"), 1);
+    assert!(matches!(
+        Invoic02Idoc::parse_xml(&smuggled_k05_in_p01),
+        Err(WireError::IdocParse(_))
+    ));
+
+    // 2. Monetary E1EDS01 SUNIT mismatch or invalid currency MUST fail!
+    let bad_sunit_usd = base_xml.replace(
+        "<SUMID>011</SUMID><SUMME>100.00</SUMME><SUNIT>EUR</SUNIT>",
+        "<SUMID>011</SUMID><SUMME>100.00</SUMME><SUNIT>USD</SUNIT>",
+    );
+    let doc_usd = Invoic02Idoc::parse_xml(&bad_sunit_usd).unwrap();
+    assert!(matches!(
+        doc_usd.to_tax_invoice(CompanyCode::new("DE01")),
+        Err(WireError::IdocParse(_))
+    ));
+
+    let bad_sunit_invalid = base_xml.replace(
+        "<SUMID>011</SUMID><SUMME>100.00</SUMME><SUNIT>EUR</SUNIT>",
+        "<SUMID>011</SUMID><SUMME>100.00</SUMME><SUNIT>INVALID</SUNIT>",
+    );
+    let doc_invalid = Invoic02Idoc::parse_xml(&bad_sunit_invalid).unwrap();
+    assert!(doc_invalid.to_tax_invoice(CompanyCode::new("DE01")).is_err());
+}
+
+#[test]
+fn rt4_p3_p1_05_x12_810_txi_wt_case_and_whitespace_normalization() {
+    let cfg = X12EnvelopeConfig::default();
+
+    // 1. Lowercase/whitespace TXI* wt *50.00*5~ at line level is normalized to "WT" and counted as withholding
+    let raw_line_wt = X12Interchange::single_transaction(
+        &cfg,
+        "IN",
+        "810",
+        vec![
+            bomcad_wire::X12Segment::new(
+                "BIG",
+                vec!["20260601".into(), "INV-WT-CASE-1".into(), "20260525".into(), "PO-WT".into(), String::new(), String::new(), "DI".into()],
+            ),
+            bomcad_wire::X12Segment::new("CUR", vec!["SE".into(), "USD".into()]),
+            bomcad_wire::X12Segment::new(
+                "IT1",
+                vec!["1".into(), "10".into(), "EA".into(), "100.00".into(), "PE".into(), "BP".into(), "PART-1".into()],
+            ),
+            bomcad_wire::X12Segment::new("TXI", vec![" wt ".into(), "50.00".into(), "5".into()]),
+            bomcad_wire::X12Segment::new("TDS", vec!["95000".into()]),
+        ],
+    )
+    .serialize()
+    .unwrap();
+    let (_, docs) = Edi810::parse(&raw_line_wt).unwrap();
+    assert_eq!(docs[0].lines[0].taxes[0].tax_type, "WT");
+    let inv = docs[0].to_tax_invoice(CompanyCode::new("US01")).unwrap();
+    assert_eq!(inv.withholding_total, dec("50.00"));
+    assert_eq!(inv.tax_total, Decimal::ZERO);
+    assert_eq!(inv.grand_total, dec("950.00"));
+
+    // 2. Direct Edi810 struct with unnormalized summary TXI " wT " still classifies as withholding
+    let mut manual = docs[0].clone();
+    manual.lines[0].taxes.clear();
+    manual.summary_taxes = vec![bomcad_wire::X12TaxInfo {
+        tax_type: " wT ".to_string(),
+        amount: dec("50.00"),
+        percent: Some(dec("5")),
+        tax_category: None,
+    }];
+    let inv2 = manual.to_tax_invoice(CompanyCode::new("US01")).unwrap();
+    assert_eq!(inv2.withholding_total, dec("50.00"));
+    assert_eq!(inv2.tax_total, Decimal::ZERO);
+    assert_eq!(inv2.grand_total, dec("950.00"));
+}
+
 
 

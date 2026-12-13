@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "stock": [
+    { "part": "PM-0002", "on_hand": 3, "counted": "2026-12-08", "location": "Shelf B" },
+    { "part": "PM-0003", "on_hand": 1, "counted": "2026-12-08", "location": "Print shelf" },
+    { "part": "PM-0004", "on_hand": 2, "counted": "2026-12-08", "location": "Shelf B" },
+    { "part": "PM-0005", "on_hand": 3, "estimated": true, "counted": "2026-12-08", "location": "Drawer 3", "note": "Counted by eye" },
+    { "part": "PM-0006", "on_hand": 1, "on_order": 4, "counted": "2026-12-08", "location": "Shelf B" },
+    { "part": "PM-0008", "location": "Dry box", "note": "Part of a spool; not weighed" }
+  ]
+}

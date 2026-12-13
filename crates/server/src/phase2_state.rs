@@ -230,10 +230,11 @@ impl Phase2StateSnapshot {
 }
 
 fn discover_workspace_docs(workspace: &Path, docs: &mut Vec<GeneratedPdfDoc>) {
-    let docs_dir = workspace.join("docs");
-    if !docs_dir.is_dir() {
+    let canon_ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let Some(docs_dir) = crate::state::verify_confined_real_dir(&canon_ws.join("docs"), &canon_ws)
+    else {
         return;
-    }
+    };
     let known: BTreeSet<String> = docs
         .iter()
         .map(|d| normalize_rel_prefix(&d.filename, "docs/").to_string())
@@ -245,10 +246,17 @@ fn discover_workspace_docs(workspace: &Path, docs: &mut Vec<GeneratedPdfDoc>) {
         .flatten()
         .filter_map(|e| {
             let p = e.path();
-            if p.is_file()
-                && p.extension()
-                    .and_then(|x| x.to_str())
-                    .is_some_and(|x| x.eq_ignore_ascii_case("pdf"))
+            let meta = fs::symlink_metadata(&p).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            let canon = fs::canonicalize(&p).ok()?;
+            if !canon.starts_with(&canon_ws) || !canon.starts_with(&docs_dir) {
+                return None;
+            }
+            if p.extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("pdf"))
             {
                 p.file_name().and_then(|n| n.to_str()).map(ToOwned::to_owned)
             } else {
@@ -301,10 +309,11 @@ fn discover_workspace_docs(workspace: &Path, docs: &mut Vec<GeneratedPdfDoc>) {
 }
 
 fn discover_workspace_wire_files(workspace: &Path, files: &mut Vec<GeneratedWireFile>) {
-    let wire_dir = workspace.join("wire");
-    if !wire_dir.is_dir() {
+    let canon_ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let Some(wire_dir) = crate::state::verify_confined_real_dir(&canon_ws.join("wire"), &canon_ws)
+    else {
         return;
-    }
+    };
     let known: BTreeSet<String> = files
         .iter()
         .map(|f| normalize_rel_prefix(&f.filename, "wire/").to_string())
@@ -316,11 +325,15 @@ fn discover_workspace_wire_files(workspace: &Path, files: &mut Vec<GeneratedWire
         .flatten()
         .filter_map(|e| {
             let p = e.path();
-            if p.is_file() {
-                p.file_name().and_then(|n| n.to_str()).map(ToOwned::to_owned)
-            } else {
-                None
+            let meta = fs::symlink_metadata(&p).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
             }
+            let canon = fs::canonicalize(&p).ok()?;
+            if !canon.starts_with(&canon_ws) || !canon.starts_with(&wire_dir) {
+                return None;
+            }
+            p.file_name().and_then(|n| n.to_str()).map(ToOwned::to_owned)
         })
         .collect();
     filenames.sort();

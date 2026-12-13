@@ -396,7 +396,10 @@ impl BinStockSlot {
 
     /// Quantity free for new wave allocation (`on_hand - reserved`, floored at 0).
     pub fn available_qty(&self) -> Decimal {
-        (self.qty - self.reserved_qty).max(Decimal::ZERO)
+        self.qty
+            .checked_sub(self.reserved_qty)
+            .unwrap_or(Decimal::ZERO)
+            .max(Decimal::ZERO)
     }
 
     /// Returns `true` if the lot has an expiry date strictly earlier than `as_of`.
@@ -433,9 +436,9 @@ impl BinOccupancy {
 
         for s in slots {
             if s.qty > Decimal::ZERO {
-                used_weight_kg += s.weight_kg;
-                used_volume_m3 += s.volume_m3;
-                total_qty += s.qty;
+                used_weight_kg = used_weight_kg.saturating_add(s.weight_kg);
+                used_volume_m3 = used_volume_m3.saturating_add(s.volume_m3);
+                total_qty = total_qty.saturating_add(s.qty);
                 active_slot_count += 1;
                 distinct_parts.insert(s.key.part_id.clone());
             }
@@ -444,9 +447,17 @@ impl BinOccupancy {
         Self {
             bin_id: bin.bin_id.clone(),
             used_weight_kg,
-            remaining_weight_kg: (bin.max_weight_kg - used_weight_kg).max(Decimal::ZERO),
+            remaining_weight_kg: bin
+                .max_weight_kg
+                .checked_sub(used_weight_kg)
+                .unwrap_or(Decimal::ZERO)
+                .max(Decimal::ZERO),
             used_volume_m3,
-            remaining_volume_m3: (bin.max_volume_m3 - used_volume_m3).max(Decimal::ZERO),
+            remaining_volume_m3: bin
+                .max_volume_m3
+                .checked_sub(used_volume_m3)
+                .unwrap_or(Decimal::ZERO)
+                .max(Decimal::ZERO),
             total_qty,
             active_slot_count,
             distinct_parts,

@@ -9,6 +9,10 @@ assembly = "cad/pump-mount.mesh"
 [guides]
 include = ["docs/**/*.pdf"]
 
+[costs]
+currency = "USD"
+labor_rate = 40
+
 [[fit]]
 id = "pump-on-bracket"
 name = "Pump bolted to the bracket"

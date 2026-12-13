@@ -31,7 +31,11 @@ flate2 = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
+axum.workspace = true
+tower = { version = "0.5", features = ["util"] }
 
+bomcad-books.workspace = true
+bomcad-server.workspace = true
 bomcad-service.workspace = true
 bomcad-render.workspace = true
 bomcad-io.workspace = true

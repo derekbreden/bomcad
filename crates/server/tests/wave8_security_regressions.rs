@@ -5783,7 +5783,7 @@ async fn regression_rt4_p3_p0_02_http_invoice_match_blocks_vendor_override_and_b
     let mut snap = make_multi_company_snapshot("RT4-P3-P0-02 Invoice Vendor Spoof Test");
     snap.vendors = vec![Vendor {
         id: VendorId::new("V-LEGIT-BOSCH"),
-        name: "Legit Bosch GmbH".into(),
+        name: "Legit Nordwerk GmbH".into(),
         country: "DE".into(),
         tax_id: Some("DE111111111".into()),
         default_currency: Currency::USD,
@@ -8343,24 +8343,30 @@ async fn regression_rt3_p5_p1_03_plant_only_headers_enforce_company_rbac_and_fai
         ("X-Bomcad-Plants", "US-01"),
     ];
 
-    // 1. Finance endpoints: US-01 plant-only MUST get 403 on DE01 & consolidation (200 on US01).
+    // 1. Finance endpoints: US-01 partial-plant MUST get 403 on DE01, consolidation, AND 2-plant US01
+    //    company-wide statements/TB (RT-3 P0-3); full-company plant scope (`US-01,US-02`) gets 200 on US01.
     for uri in [
         "/api/finance/trial-balance?company=DE01",
         "/api/finance/statements?company=DE01",
+        "/api/finance/trial-balance?company=US01",
+        "/api/finance/statements?company=US01",
         "/api/finance/consolidation",
     ] {
         let (st, body) = http_json(addr, "GET", uri, &us1_only_admin, None).await;
-        assert_eq!(st, 403, "plant-only US-01 must get 403 on {uri}: {body}");
+        assert_eq!(st, 403, "partial-plant US-01 must get 403 on {uri}: {body}");
     }
     let (st_us_tb, body_us_tb) = http_json(
         addr,
         "GET",
         "/api/finance/trial-balance?company=US01",
-        &us1_only_admin,
+        &us_all_plants_acct,
         None,
     )
     .await;
-    assert_eq!(st_us_tb, 200, "plant-only US-01 may read own company US01 TB: {body_us_tb}");
+    assert_eq!(
+        st_us_tb, 200,
+        "all-plants US-01,US-02 actor may read own company US01 TB: {body_us_tb}"
+    );
 
     // 2. Period close & Journal post: DE01 -> 403; US01 partial-plant -> 403; US01 all-plants -> 200.
     let de_period_body = json!({

@@ -893,10 +893,8 @@ export async function renderMes(stage, ctx, isStale) {
   stage.innerHTML = `
     <div class="view-header">
       <div>
-        <h1 class="view-title">3D Shop-Floor MES Kiosk</h1>
-        <p class="view-subtitle">
-          Glove-friendly touch terminal · Live 3D assembly, clearance overlays, labor timers, genealogy &amp; QA gates
-        </p>
+        <h1 class="view-title">Shop floor</h1>
+        <p class="view-subtitle">Follow assembly steps, record time and check quality.</p>
       </div>
       <div class="view-actions">
         <button type="button" class="btn btn-subtle btn-sm" style="min-height: 38px;" id="mes-preview-traveler">

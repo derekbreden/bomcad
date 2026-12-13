@@ -28,7 +28,10 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::de_eu::{is_eu_member_state, validate_eu_vat_id};
-use crate::xml_util::{escape_xml, format_tax_fixed, round_tax, schemas_dir, validate_xsd};
+use crate::xml_util::{
+    checked_add_assign_opt, checked_add_dec, checked_div_dec, checked_mul_dec, checked_sub_dec,
+    checked_sum_dec, escape_xml, format_tax_fixed, round_tax, schemas_dir, validate_xsd,
+};
 
 pub const FATTURAPA_NAMESPACE: &str =
     "http://ivaservizi.agenziaentrate.gov.it/docs/xsd/fatture/v1.2";
@@ -1578,11 +1581,18 @@ fn validate_fatturapa_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(
         };
 
         // Group lines by (AliquotaIVA, Natura) to cross-check against DatiRiepilogo
-        let mut line_groups: BTreeMap<(Decimal, Option<String>), Decimal> = BTreeMap::new();
+        let mut line_groups: BTreeMap<(Decimal, Option<String>), Option<Decimal>> = BTreeMap::new();
         for (idx, l) in body.lines.iter().enumerate() {
             if let (Some(q), Some(pu), Some(pt)) = (l.quantita, l.prezzo_unitario, l.prezzo_totale)
+                && let Some(prod) = checked_mul_dec(
+                    q,
+                    pu,
+                    "SDI-Math",
+                    &format!("{body_tag}DettaglioLinee[{}] Quantita * PrezzoUnitario", idx + 1),
+                    errors,
+                )
             {
-                let expected = round_tax(q * pu, 2);
+                let expected = round_tax(prod, 2);
                 if round_tax(pt, 2) != expected {
                     errors.push(format!(
                         "[SDI-00423] {body_tag}DettaglioLinee[{}] PrezzoTotale ({pt}) != Quantita ({q}) * PrezzoUnitario ({pu}) = {expected}",
@@ -1611,31 +1621,70 @@ fn validate_fatturapa_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(
             }
 
             if let Some(pt) = l.prezzo_totale {
-                *line_groups
+                let slot = line_groups
                     .entry((round_tax(rate, 2), l.natura.clone()))
-                    .or_insert(Decimal::ZERO) += round_tax(pt, 2);
+                    .or_insert(Some(Decimal::ZERO));
+                checked_add_assign_opt(
+                    slot,
+                    round_tax(pt, 2),
+                    "SDI-Math",
+                    &format!("{body_tag}DettaglioLinee group sum"),
+                    errors,
+                );
             }
         }
 
-        let mut sum_imponibile = Decimal::ZERO;
-        let mut sum_imposta = Decimal::ZERO;
-        let mut split_payment_iva = Decimal::ZERO;
-        let mut riep_groups: BTreeMap<(Decimal, Option<String>), Decimal> = BTreeMap::new();
+        let mut sum_imponibile = Some(Decimal::ZERO);
+        let mut sum_imposta = Some(Decimal::ZERO);
+        let mut split_payment_iva = Some(Decimal::ZERO);
+        let mut riep_groups: BTreeMap<(Decimal, Option<String>), Option<Decimal>> = BTreeMap::new();
         for (idx, r) in body.riepiloghi.iter().enumerate() {
             let rate = r.aliquota_iva.unwrap_or(Decimal::ZERO);
             let imp = r.imponibile.unwrap_or(Decimal::ZERO);
             let tax = r.imposta.unwrap_or(Decimal::ZERO);
-            sum_imponibile += imp;
-            sum_imposta += tax;
+            checked_add_assign_opt(
+                &mut sum_imponibile,
+                imp,
+                "SDI-Math",
+                &format!("{body_tag}sum(DatiRiepilogo/ImponibileImporto)"),
+                errors,
+            );
+            checked_add_assign_opt(
+                &mut sum_imposta,
+                tax,
+                "SDI-Math",
+                &format!("{body_tag}sum(DatiRiepilogo/Imposta)"),
+                errors,
+            );
             if r.esigibilita_iva.as_deref() == Some("S") {
-                split_payment_iva += tax;
+                checked_add_assign_opt(
+                    &mut split_payment_iva,
+                    tax,
+                    "SDI-Math",
+                    &format!("{body_tag}sum(split-payment Imposta)"),
+                    errors,
+                );
             }
 
-            let expected_tax = round_tax(imp * (rate / Decimal::from(100)), 2);
-            if round_tax(tax, 2) != expected_tax {
-                errors.push(format!(
-                    "[SDI-00421] {body_tag}DatiRiepilogo[{idx}] Imposta ({tax}) != ImponibileImporto ({imp}) * AliquotaIVA ({rate}%) = {expected_tax}"
-                ));
+            if let Some(rate_frac) = checked_div_dec(
+                rate,
+                Decimal::from(100),
+                "SDI-Math",
+                &format!("{body_tag}DatiRiepilogo[{idx}] AliquotaIVA / 100"),
+                errors,
+            ) && let Some(raw_tax) = checked_mul_dec(
+                imp,
+                rate_frac,
+                "SDI-Math",
+                &format!("{body_tag}DatiRiepilogo[{idx}] ImponibileImporto * AliquotaIVA"),
+                errors,
+            ) {
+                let expected_tax = round_tax(raw_tax, 2);
+                if round_tax(tax, 2) != expected_tax {
+                    errors.push(format!(
+                        "[SDI-00421] {body_tag}DatiRiepilogo[{idx}] Imposta ({tax}) != ImponibileImporto ({imp}) * AliquotaIVA ({rate}%) = {expected_tax}"
+                    ));
+                }
             }
 
             if rate.is_zero() {
@@ -1662,29 +1711,65 @@ fn validate_fatturapa_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(
                 ));
             }
 
-            *riep_groups
+            let slot = riep_groups
                 .entry((round_tax(rate, 2), r.natura.clone()))
-                .or_insert(Decimal::ZERO) += round_tax(imp, 2);
+                .or_insert(Some(Decimal::ZERO));
+            checked_add_assign_opt(
+                slot,
+                round_tax(imp, 2),
+                "SDI-Math",
+                &format!("{body_tag}DatiRiepilogo group sum"),
+                errors,
+            );
         }
 
-        if line_groups != riep_groups {
+        let groups_overflowed = line_groups.values().any(Option::is_none)
+            || riep_groups.values().any(Option::is_none);
+        if !groups_overflowed && line_groups != riep_groups {
             errors.push(format!(
                 "[SDI-00422] {body_tag}DatiRiepilogo ImponibileImporto breakdown does not match DettaglioLinee sum"
             ));
         }
 
-        let expected_total = round_tax(sum_imponibile + sum_imposta, 2);
-        if let Some(doc_total) = body.importo_totale_doc {
-            if round_tax(doc_total, 2) != expected_total {
-                errors.push(format!(
-                    "[SDI-Math] {body_tag}ImportoTotaleDocumento ({doc_total}) != sum(ImponibileImporto) ({sum_imponibile}) + sum(Imposta) ({sum_imposta}) = {expected_total}"
-                ));
-            }
+        let expected_total_opt = match (sum_imponibile, sum_imposta) {
+            (Some(si), Some(st)) => checked_add_dec(
+                si,
+                st,
+                "SDI-Math",
+                &format!("{body_tag}sum(ImponibileImporto) + sum(Imposta)"),
+                errors,
+            )
+            .map(|v| round_tax(v, 2)),
+            _ => None,
+        };
+        if let (Some(doc_total), Some(expected_total)) =
+            (body.importo_totale_doc, expected_total_opt)
+            && round_tax(doc_total, 2) != expected_total
+        {
+            errors.push(format!(
+                "[SDI-Math] {body_tag}ImportoTotaleDocumento ({doc_total}) != sum(ImponibileImporto) ({}) + sum(Imposta) ({}) = {expected_total}",
+                sum_imponibile.unwrap_or(Decimal::ZERO),
+                sum_imposta.unwrap_or(Decimal::ZERO),
+            ));
         }
-        if !body.payment_amounts.is_empty() {
-            let target_total = body.importo_totale_doc.unwrap_or(expected_total);
-            let expected_payable = round_tax(target_total - split_payment_iva, 2);
-            let pay_sum: Decimal = body.payment_amounts.iter().copied().sum();
+        if !body.payment_amounts.is_empty()
+            && let Some(target_total) = body.importo_totale_doc.or(expected_total_opt)
+            && let Some(sp_iva) = split_payment_iva
+            && let Some(raw_payable) = checked_sub_dec(
+                target_total,
+                sp_iva,
+                "SDI-Math",
+                &format!("{body_tag}payable total - split_payment_iva"),
+                errors,
+            )
+            && let Some(pay_sum) = checked_sum_dec(
+                body.payment_amounts.iter().copied(),
+                "SDI-Math",
+                &format!("{body_tag}sum(ImportoPagamento)"),
+                errors,
+            )
+        {
+            let expected_payable = round_tax(raw_payable, 2);
             if round_tax(pay_sum, 2) != expected_payable {
                 errors.push(format!(
                     "[SDI-Math] {body_tag}sum(ImportoPagamento) ({pay_sum}) != expected payable total ({expected_payable})"

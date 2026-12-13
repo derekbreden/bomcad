@@ -1,0 +1,269 @@
+{
+  "elapsed_ms": 1.0,
+  "ok": true,
+  "result": {
+    "assemblies": [
+      {
+        "id": "PM-0001",
+        "model": true,
+        "name": "Pump mount"
+      },
+      {
+        "id": "PM-0003",
+        "model": true,
+        "name": "Bracket"
+      }
+    ],
+    "buildable": {
+      "limitedBy": [
+        {
+          "id": "PM-0006",
+          "name": "Cover"
+        },
+        {
+          "id": "PM-0008",
+          "name": "PETG filament"
+        },
+        {
+          "id": "PM-0005",
+          "name": "Screw, M4 × 10, socket head"
+        }
+      ],
+      "quantity": 1,
+      "unknown": 1
+    },
+    "cost": 105.232,
+    "costRoot": null,
+    "currency": "USD",
+    "hourlyRate": 40.0,
+    "id": "PM-0001",
+    "minutes": 44.0,
+    "missing": 0,
+    "name": "Pump mount",
+    "partial": false,
+    "quantity": 2,
+    "rows": [
+      {
+        "assembly": false,
+        "cost": 37.0,
+        "id": "PM-0002",
+        "kind": "made",
+        "minutes": 6.0,
+        "name": "Base plate",
+        "printable": false,
+        "quantity": 2.0,
+        "unit": "ea",
+        "unitCost": 18.5,
+        "usedIn": [
+          "Pump mount"
+        ],
+        "view": {
+          "name": "PM-0002",
+          "view": "3d"
+        }
+      },
+      {
+        "assembly": true,
+        "cost": null,
+        "id": "PM-0003",
+        "kind": "made",
+        "minutes": 10.0,
+        "name": "Bracket",
+        "printable": true,
+        "quantity": 2.0,
+        "unit": "ea",
+        "unitCost": null,
+        "usedIn": [
+          "Pump mount"
+        ],
+        "view": {
+          "name": "PM-0003",
+          "view": "3d"
+        }
+      },
+      {
+        "assembly": false,
+        "cost": 19.5,
+        "id": "PM-0006",
+        "kind": "made",
+        "minutes": 4.0,
+        "name": "Cover",
+        "printable": false,
+        "quantity": 2.0,
+        "unit": "ea",
+        "unitCost": 9.75,
+        "usedIn": [
+          "Pump mount"
+        ],
+        "view": {
+          "name": "PM-0006",
+          "view": "3d"
+        }
+      },
+      {
+        "assembly": false,
+        "cost": 0.39599999999999996,
+        "id": "PM-0008",
+        "kind": "bought",
+        "minutes": null,
+        "name": "PETG filament",
+        "printable": false,
+        "quantity": 18.0,
+        "unit": "g",
+        "unitCost": 0.022,
+        "usedIn": [
+          "Bracket"
+        ],
+        "view": {
+          "name": "PM-0008",
+          "view": "parts"
+        }
+      },
+      {
+        "assembly": false,
+        "cost": 48.0,
+        "id": "PM-0004",
+        "kind": "bought",
+        "minutes": null,
+        "name": "Pump",
+        "printable": false,
+        "quantity": 2.0,
+        "unit": "ea",
+        "unitCost": 24.0,
+        "usedIn": [
+          "Pump mount"
+        ],
+        "view": {
+          "name": "PM-0004",
+          "view": "3d"
+        }
+      },
+      {
+        "assembly": false,
+        "cost": 0.336,
+        "id": "PM-0005",
+        "kind": "bought",
+        "minutes": null,
+        "name": "Screw, M4 × 10, socket head",
+        "printable": false,
+        "quantity": 4.0,
+        "unit": "ea",
+        "unitCost": 0.084,
+        "usedIn": [
+          "Pump mount"
+        ],
+        "view": {
+          "name": "PM-0005",
+          "view": "parts"
+        }
+      }
+    ],
+    "stock": [
+      {
+        "available": 3.0,
+        "counted": "2026-12-08",
+        "estimated": false,
+        "id": "PM-0002",
+        "incoming": 0.0,
+        "location": "Shelf B",
+        "name": "Base plate",
+        "needed": 2.0,
+        "shortage": 0.0,
+        "unit": "ea"
+      },
+      {
+        "available": 1.0,
+        "counted": "2026-12-08",
+        "estimated": false,
+        "id": "PM-0003",
+        "incoming": 0.0,
+        "location": "Print shelf",
+        "name": "Bracket",
+        "needed": 2.0,
+        "shortage": 1.0,
+        "unit": "ea"
+      },
+      {
+        "available": 1.0,
+        "counted": "2026-12-08",
+        "estimated": false,
+        "id": "PM-0006",
+        "incoming": 4.0,
+        "location": "Shelf B",
+        "name": "Cover",
+        "needed": 2.0,
+        "shortage": 1.0,
+        "unit": "ea"
+      },
+      {
+        "available": null,
+        "counted": null,
+        "estimated": false,
+        "id": "PM-0008",
+        "incoming": 0.0,
+        "location": "Dry box",
+        "name": "PETG filament",
+        "needed": 9.0,
+        "order": {
+          "cost": 22.0,
+          "from": "Filament Shop",
+          "leadDays": 4.0,
+          "number": "PETG-175-BLK-1KG",
+          "pack": 1000.0,
+          "packs": 1.0,
+          "quantity": 1000.0,
+          "url": "https://example.com/filament-shop/petg-black"
+        },
+        "shortage": 9.0,
+        "unit": "g"
+      },
+      {
+        "available": 2.0,
+        "counted": "2026-12-08",
+        "estimated": false,
+        "id": "PM-0004",
+        "incoming": 0.0,
+        "location": "Shelf B",
+        "name": "Pump",
+        "needed": 2.0,
+        "shortage": 0.0,
+        "unit": "ea"
+      },
+      {
+        "available": 3.0,
+        "counted": "2026-12-08",
+        "estimated": true,
+        "id": "PM-0005",
+        "incoming": 0.0,
+        "location": "Drawer 3",
+        "name": "Screw, M4 × 10, socket head",
+        "needed": 4.0,
+        "order": {
+          "cost": 4.2,
+          "from": "Fastener Depot",
+          "leadDays": 3.0,
+          "number": "SHCS-M4-10-50",
+          "pack": 50.0,
+          "packs": 1.0,
+          "quantity": 50.0,
+          "url": "https://example.com/fastener-depot/shcs-m4-10"
+        },
+        "shortage": 1.0,
+        "unit": "ea"
+      }
+    ],
+    "toBuy": {
+      "cost": 26.2,
+      "lines": 2,
+      "sellers": 2,
+      "unpriced": 0
+    },
+    "unpriced": 0,
+    "unpricedLines": 0,
+    "view": {
+      "name": "PM-0001",
+      "quantity": 2,
+      "view": "build"
+    }
+  }
+}

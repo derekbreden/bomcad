@@ -3,12 +3,14 @@ node_modules/
 .DS_Store
 *.swp
 *.tmp
+result.json
 /.cache/
 /tmp/
 /.local/
 .bomcad-cache/
 **/.bomcad/books-vaults/
 **/.bomcad/books-exports/
+**/.bomcad/revisions.sqlite*
 app/build/
 app/DerivedData/
 app/*.xcodeproj/

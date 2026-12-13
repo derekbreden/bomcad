@@ -166,6 +166,7 @@ impl ParsedDocumentKind {
 #[derive(Debug, Clone)]
 struct ParsedInvoiceData {
     invoice_id: String,
+    company: Option<CompanyCode>,
     document_kind: ParsedDocumentKind,
     po_id: Option<String>,
     invoice_date: NaiveDate,
@@ -372,7 +373,10 @@ fn run_invoice_match_with_parsed(
                     } else {
                         let vi = VendorInvoice {
                             invoice_id: parsed.invoice_id.clone(),
-                            company: req.company.clone(),
+                            company: parsed
+                                .company
+                                .clone()
+                                .unwrap_or_else(|| req.company.clone()),
                             vendor_id,
                             po_id: po.id.clone(),
                             invoice_date: parsed.invoice_date,
@@ -944,6 +948,7 @@ fn parsed_from_tax_invoice(inv: &TaxInvoice, explicit_fx: Option<Decimal>) -> Pa
     }
     ParsedInvoiceData {
         invoice_id: inv.invoice_id.clone(),
+        company: Some(inv.company.clone()),
         document_kind,
         po_id: inv.reference_po.clone(),
         invoice_date: inv.issue_datetime.date_naive(),
@@ -1182,6 +1187,7 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
     let mut lmt_prepaid: Option<Decimal> = None;
     let mut lmt_payable_rounding: Option<Decimal> = None;
     let mut lmt_payable: Option<Decimal> = None;
+    let mut withholding_has_amount_stack: Vec<bool> = Vec::new();
     let mut adjustment_block_reasons: Vec<String> = Vec::new();
 
     loop {
@@ -1237,8 +1243,46 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
                         }
                         current_tax_amount_ccy = ccy_attr;
                     }
+                    [.., "SubInvoiceLine"] => {
+                        adjustment_block_reasons.push(
+                            "UBL invoice contains SubInvoiceLine element; nested sub-lines cannot be auto-posted via 3-way match and require manual AP review".into(),
+                        );
+                    }
+                    [.., "WithholdingTaxTotal"] => {
+                        withholding_has_amount_stack.push(false);
+                    }
                     _ => {}
                 }
+            }
+            Ok(Event::Empty(e)) => {
+                let name = local_name(e.name().as_ref());
+                path.push(name);
+                let p: Vec<&str> = path.iter().map(String::as_str).collect();
+                match p.as_slice() {
+                    [.., "SubInvoiceLine"] => {
+                        adjustment_block_reasons.push(
+                            "UBL invoice contains SubInvoiceLine element; nested sub-lines cannot be auto-posted via 3-way match and require manual AP review".into(),
+                        );
+                    }
+                    [.., "WithholdingTaxTotal"] => {
+                        adjustment_block_reasons.push(format!(
+                            "UBL {} element is empty; requires manual AP review",
+                            p.join("/")
+                        ));
+                    }
+                    [.., "WithholdingTaxTotal", "TaxAmount"]
+                    | [.., "WithholdingTaxTotal", "TaxSubtotal", "TaxAmount"] => {
+                        if let Some(seen) = withholding_has_amount_stack.last_mut() {
+                            *seen = true;
+                        }
+                        adjustment_block_reasons.push(format!(
+                            "UBL {} is empty; requires manual AP review",
+                            p.join("/")
+                        ));
+                    }
+                    _ => {}
+                }
+                path.pop();
             }
             Ok(Event::Text(e)) => {
                 let chunk = e.unescape().map_err(|err| err.to_string())?;
@@ -1319,16 +1363,22 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
                                 )),
                             }
                         }
-                        ["Invoice", "WithholdingTaxTotal", "TaxAmount"] => {
+                        [.., "WithholdingTaxTotal", "TaxAmount"]
+                        | [.., "WithholdingTaxTotal", "TaxSubtotal", "TaxAmount"] => {
+                            if let Some(seen) = withholding_has_amount_stack.last_mut() {
+                                *seen = true;
+                            }
                             match text.parse::<Decimal>() {
                                 Ok(d) if !d.is_zero() => {
                                     adjustment_block_reasons.push(format!(
-                                        "non-zero UBL WithholdingTaxTotal/TaxAmount ({d}) withholding adjustment cannot be auto-posted via 3-way match; requires manual AP review"
+                                        "non-zero UBL {} ({d}) withholding adjustment cannot be auto-posted via 3-way match; requires manual AP review",
+                                        p.join("/")
                                     ));
                                 }
                                 Ok(_) => {}
                                 Err(_) => adjustment_block_reasons.push(format!(
-                                    "UBL WithholdingTaxTotal/TaxAmount '{text}' is not a valid decimal"
+                                    "UBL {} '{text}' is not a valid decimal",
+                                    p.join("/")
                                 )),
                             }
                         }
@@ -1485,11 +1535,27 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
                     }
                 } else if matches!(p.as_slice(), [_root, "TaxTotal", "TaxAmount"]) {
                     current_tax_amount_ccy = None;
-                } else if matches!(p.as_slice(), ["Invoice", "WithholdingTaxTotal", "TaxAmount"]) {
-                    adjustment_block_reasons.push(
-                        "UBL WithholdingTaxTotal/TaxAmount is empty; requires manual AP review"
-                            .into(),
-                    );
+                } else if matches!(
+                    p.as_slice(),
+                    [.., "WithholdingTaxTotal", "TaxAmount"]
+                        | [.., "WithholdingTaxTotal", "TaxSubtotal", "TaxAmount"]
+                ) {
+                    if let Some(seen) = withholding_has_amount_stack.last_mut() {
+                        *seen = true;
+                    }
+                    adjustment_block_reasons.push(format!(
+                        "UBL {} is empty; requires manual AP review",
+                        p.join("/")
+                    ));
+                }
+
+                if matches!(p.as_slice(), [.., "WithholdingTaxTotal"])
+                    && withholding_has_amount_stack.pop() == Some(false)
+                {
+                    adjustment_block_reasons.push(format!(
+                        "UBL {} missing TaxAmount; requires manual AP review",
+                        p.join("/")
+                    ));
                 }
 
                 // Finalize structured containers on closing tag.
@@ -1746,6 +1812,7 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
 
     Ok(ParsedInvoiceData {
         invoice_id,
+        company: None,
         document_kind,
         po_id,
         invoice_date: issue_date,
@@ -2084,6 +2151,7 @@ fn parse_cfdi_invoice_xml(
 
     Ok(ParsedInvoiceData {
         invoice_id,
+        company: None,
         document_kind,
         po_id: None,
         due_date: None,

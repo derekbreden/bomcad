@@ -586,10 +586,8 @@ export async function renderEtoEcm(stage, ctx, isStale) {
     stage.innerHTML = `
       <div class="view-header">
         <div>
-          <h1 class="view-title">ETO Projects (PS / WBS) &amp; 3D ECO Blast Radius</h1>
-          <p class="view-subtitle">
-            Engineer-to-Order WBS execution with progressive Q-Stock BOMs, ANSI/EIA-748 EVM, and live <code>bomcad-compare</code> 3D ECO financial impact
-          </p>
+          <h1 class="view-title">Engineering changes</h1>
+          <p class="view-subtitle">Check which parts, orders and costs a design change affects.</p>
         </div>
         <div class="view-actions">
           <div class="segmented" role="tablist">

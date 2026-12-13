@@ -289,6 +289,11 @@ impl PdfDocument {
                 "PDF/A-3b attachment filename must not be empty".into(),
             ));
         }
+        if attachment.filename.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return Err(PdfError::InvalidInput(
+                "PDF/A-3b attachment filename must not contain ASCII control characters".into(),
+            ));
+        }
         if attachment.xml_bytes.is_empty() {
             return Err(PdfError::InvalidInput(
                 "PDF/A-3b attachment XML payload must not be empty".into(),
@@ -1873,19 +1878,55 @@ pub fn extract_embedded_xml(pdf_bytes: &[u8]) -> PdfResult<(String, Vec<u8>)> {
     verify_pdfa3_facturx_container_inner(pdf_bytes)
 }
 
+/// Maximum indirect reference chain length chased during strict object resolution.
+const MAX_INDIRECT_REF_CHAIN: usize = 16;
+
+/// Role tag for visited-object cycle prevention during recursive PDF verification so visiting
+/// an object in one role never skips verifying the same object when referenced in another role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PdfObjRole {
+    Resources,
+    FontMap,
+    XObjectMap,
+    XObject,
+    PatternMap,
+    Pattern,
+    AnnotsArray,
+    Annot,
+    AppearanceDict,
+    AppearanceEntry,
+    ExtGStateMap,
+    ExtGState,
+    SoftMask,
+    AcroForm,
+}
+
 fn verify_pdfa3_facturx_container_inner(pdf_bytes: &[u8]) -> PdfResult<(String, Vec<u8>)> {
     if !pdf_bytes.starts_with(b"%PDF-") {
         return Err(PdfError::Parse("input does not start with %PDF- header".into()));
     }
 
     // 1. Parse `startxref` -> `xref` table walking full trailer `/Prev` chain.
-    let (xref_offsets, trailer_dict) = parse_xref_and_trailer(pdf_bytes)?;
+    let (xref_offsets, trailer_dict, all_trailers) = parse_xref_and_trailer(pdf_bytes)?;
+
+    // Reject encrypted PDFs (ISO 19005-3 §6.1.4 forbids any non-null `/Encrypt` trailer entry).
+    for tr in &all_trailers {
+        if let Some(enc_val) = find_dict_entry_unique(tr, b"/Encrypt", "PDF trailer")?
+            && !resolves_to_pdf_null(&enc_val, &xref_offsets, pdf_bytes)?
+        {
+            return Err(PdfError::Parse(
+                "PDF/A-3b forbids encrypted PDFs (non-null trailer /Encrypt entry; ISO 19005-3 §6.1.4)"
+                    .into(),
+            ));
+        }
+    }
 
     // 2. Resolve Catalog via trailer `/Root`.
-    let root_obj_num = parse_indirect_ref_after_key(&trailer_dict, b"/Root")
+    let root_obj_num = parse_indirect_ref_after_key_unique(&trailer_dict, b"/Root", "PDF trailer")?
         .ok_or_else(|| PdfError::Parse("PDF trailer missing /Root Catalog reference".into()))?;
     let catalog_body = slice_indirect_object(pdf_bytes, &xref_offsets, root_obj_num)?;
-    if let Some(cat_type) = parse_name_after_key(&catalog_body, b"/Type")
+    let _ = parse_dict_entries_unique(&catalog_body, "PDF Catalog")?;
+    if let Some(cat_type) = parse_name_after_key_unique(&catalog_body, b"/Type", "PDF Catalog")?
         && cat_type != "Catalog"
     {
         return Err(PdfError::Parse(format!(
@@ -1894,9 +1935,13 @@ fn verify_pdfa3_facturx_container_inner(pdf_bytes: &[u8]) -> PdfResult<(String, 
     }
 
     // 3. Collect Catalog `/AF` and `/Names -> /EmbeddedFiles` references (NO orphan fallback!).
-    let mut af_visited = BTreeSet::from([root_obj_num]);
-    let af_refs =
-        resolve_array_refs_after_key(&catalog_body, b"/AF", &xref_offsets, pdf_bytes, &mut af_visited);
+    let af_refs = resolve_array_refs_after_key_unique(
+        &catalog_body,
+        b"/AF",
+        &xref_offsets,
+        pdf_bytes,
+        "Catalog /AF",
+    )?;
 
     let mut ef_visited = BTreeSet::from([root_obj_num]);
     let ef_entries = collect_embedded_files_with_names_from_catalog(
@@ -1904,7 +1949,7 @@ fn verify_pdfa3_facturx_container_inner(pdf_bytes: &[u8]) -> PdfResult<(String, 
         &xref_offsets,
         pdf_bytes,
         &mut ef_visited,
-    );
+    )?;
 
     if af_refs.is_empty() && ef_entries.is_empty() {
         return Err(PdfError::EmbeddedXmlNotFound(
@@ -1928,44 +1973,70 @@ fn verify_pdfa3_facturx_container_inner(pdf_bytes: &[u8]) -> PdfResult<(String, 
     let xmp_doc_filename = verify_pdfa3_xmp_metadata(&catalog_body, &xref_offsets, pdf_bytes)?;
 
     // 5. Verify `/OutputIntents` contains `/GTS_PDFA1` with a valid ICC `/DestOutputProfile`.
-    verify_pdfa3_output_intents(&catalog_body, &xref_offsets, pdf_bytes, root_obj_num)?;
+    verify_pdfa3_output_intents(&catalog_body, &xref_offsets, pdf_bytes)?;
 
-    // 6. Verify every page font embeds its font program (`/FontFile`, `/FontFile2`, `/FontFile3`).
+    // 6. Verify every page font (plus XObject, Pattern, Type3, Annot /AP, ExtGState /SMask /G,
+    //    and Catalog /AcroForm /DR) embeds its font program (`/FontFile`, `/FontFile2`, `/FontFile3`).
     verify_pdfa3_page_fonts(&catalog_body, &xref_offsets, pdf_bytes, root_obj_num)?;
 
-    // 7. Locate the Factur-X XML `/Filespec` linked in BOTH Catalog `/AF` AND `/Names -> /EmbeddedFiles`.
+    // 7. Audit ALL Catalog `/AF` and `/Names -> /EmbeddedFiles` entries without early return so
+    //    duplicate matching XMLs, invalid `/AFRelationship` or MIME `/Subtype`, and unlinked XMLs
+    //    are always caught.
     let af_set: BTreeSet<usize> = af_refs.iter().copied().collect();
     let ef_obj_set: BTreeSet<usize> = ef_entries.iter().map(|(_, obj)| *obj).collect();
-    let mut checked = BTreeSet::new();
     let mut first_err: Option<PdfError> = None;
+    let mut matched_xml: Option<(String, Vec<u8>)> = None;
 
-    for (tree_name_opt, fs_obj_num) in &ef_entries {
-        if !checked.insert(*fs_obj_num) {
-            continue;
-        }
+    for (tree_name, fs_obj_num) in &ef_entries {
         if !af_set.contains(fs_obj_num) {
-            if let Ok(fs_body) = slice_indirect_object(pdf_bytes, &xref_offsets, *fs_obj_num) {
-                let fname = extract_pdf_string_value(&fs_body, b"/UF")
-                    .or_else(|| extract_pdf_string_value(&fs_body, b"/F"))
-                    .unwrap_or_default();
-                if fname.to_ascii_lowercase().ends_with(".xml") || fname == xmp_doc_filename {
-                    if first_err.is_none() {
-                        first_err = Some(PdfError::Parse(format!(
-                            "XML /Filespec object {fs_obj_num} ('{fname}') is listed in /Names /EmbeddedFiles but not linked in Catalog /AF"
-                        )));
-                    }
+            let fs_body = slice_indirect_object(pdf_bytes, &xref_offsets, *fs_obj_num)?;
+            let _ = parse_dict_entries_unique(
+                &fs_body,
+                &format!("/Filespec object {fs_obj_num}"),
+            )?;
+            let (uf_name, f_name) =
+                extract_filespec_filenames(&fs_body, *fs_obj_num, &xref_offsets, pdf_bytes)?;
+            let fname = uf_name.or(f_name).unwrap_or_default();
+            if fname.to_ascii_lowercase().ends_with(".xml")
+                || fname == xmp_doc_filename
+                || tree_name.to_ascii_lowercase().ends_with(".xml")
+                || tree_name == &xmp_doc_filename
+            {
+                if first_err.is_none() {
+                    first_err = Some(PdfError::Parse(format!(
+                        "XML /Filespec object {fs_obj_num} ('{fname}') is listed in /Names /EmbeddedFiles but not linked in Catalog /AF"
+                    )));
+                }
+            } else {
+                // Still validate companion PDF/A-3b Filespec requirements (/AFRelationship & MIME /Subtype).
+                if let Err(e) = try_extract_verified_xml_filespec(
+                    *fs_obj_num,
+                    Some(tree_name.as_str()),
+                    &xmp_doc_filename,
+                    pdf_bytes,
+                    &xref_offsets,
+                ) && first_err.is_none()
+                {
+                    first_err = Some(e);
                 }
             }
             continue;
         }
         match try_extract_verified_xml_filespec(
             *fs_obj_num,
-            tree_name_opt.as_deref(),
+            Some(tree_name.as_str()),
             &xmp_doc_filename,
             pdf_bytes,
             &xref_offsets,
         ) {
-            Ok(Some(found)) => return Ok(found),
+            Ok(Some(found)) => {
+                if matched_xml.is_some() {
+                    return Err(PdfError::Parse(format!(
+                        "PDF/A-3b container has multiple XML /Filespec attachments matching '{xmp_doc_filename}'"
+                    )));
+                }
+                matched_xml = Some(found);
+            }
             Ok(None) => {}
             Err(e @ PdfError::Compression(_)) => return Err(e),
             Err(e) => {
@@ -1976,25 +2047,31 @@ fn verify_pdfa3_facturx_container_inner(pdf_bytes: &[u8]) -> PdfResult<(String, 
         }
     }
 
-    // Check if an XML Filespec appeared in `/AF` without being listed in `/Names -> /EmbeddedFiles`.
+    // Check every Catalog `/AF` entry not listed in `/Names -> /EmbeddedFiles`.
     for fs_obj_num in &af_refs {
         if ef_obj_set.contains(fs_obj_num) {
             continue;
         }
-        if let Ok(fs_body) = slice_indirect_object(pdf_bytes, &xref_offsets, *fs_obj_num) {
-            let fname = extract_pdf_string_value(&fs_body, b"/UF")
-                .or_else(|| extract_pdf_string_value(&fs_body, b"/F"))
-                .unwrap_or_default();
-            if fname.to_ascii_lowercase().ends_with(".xml") || fname == xmp_doc_filename {
-                return Err(PdfError::Parse(format!(
-                    "XML /Filespec object {fs_obj_num} ('{fname}') is listed in Catalog /AF but not linked in Catalog /Names -> /EmbeddedFiles"
-                )));
-            }
+        let fs_body = slice_indirect_object(pdf_bytes, &xref_offsets, *fs_obj_num)?;
+        let _ = parse_dict_entries_unique(&fs_body, &format!("/Filespec object {fs_obj_num}"))?;
+        let (uf_name, f_name) =
+            extract_filespec_filenames(&fs_body, *fs_obj_num, &xref_offsets, pdf_bytes)?;
+        let fname = uf_name.or(f_name).unwrap_or_default();
+        if fname.to_ascii_lowercase().ends_with(".xml") || fname == xmp_doc_filename {
+            return Err(PdfError::Parse(format!(
+                "XML /Filespec object {fs_obj_num} ('{fname}') is listed in Catalog /AF but not linked in Catalog /Names -> /EmbeddedFiles"
+            )));
         }
+        // Validate non-XML companion `/AF` entry still complies with PDF/A-3b `/AFRelationship` & MIME `/Subtype`.
+        verify_non_xml_companion_filespec(&fs_body, *fs_obj_num, &xref_offsets, pdf_bytes)?;
     }
 
     if let Some(err) = first_err {
         return Err(err);
+    }
+
+    if let Some(found) = matched_xml {
+        return Ok(found);
     }
 
     Err(PdfError::Parse(format!(
@@ -2007,13 +2084,16 @@ fn verify_pdfa3_xmp_metadata(
     xref_offsets: &BTreeMap<usize, usize>,
     pdf_bytes: &[u8],
 ) -> PdfResult<String> {
-    let meta_obj_num = parse_indirect_ref_after_key(catalog_body, b"/Metadata").ok_or_else(|| {
-        PdfError::Parse("PDF/A-3b container missing Catalog /Metadata XMP stream".into())
-    })?;
+    let meta_obj_num =
+        parse_indirect_ref_after_key_unique(catalog_body, b"/Metadata", "PDF Catalog")?
+            .ok_or_else(|| {
+                PdfError::Parse("PDF/A-3b container missing Catalog /Metadata XMP stream".into())
+            })?;
     let meta_body = slice_indirect_object(pdf_bytes, xref_offsets, meta_obj_num)?;
     let meta_dict = extract_stream_dict_slice(&meta_body)?;
+    let _ = parse_dict_entries_unique(meta_dict, &format!("/Metadata object {meta_obj_num}"))?;
 
-    match parse_name_after_key(meta_dict, b"/Type").as_deref() {
+    match parse_name_after_key_unique(meta_dict, b"/Type", "/Metadata")?.as_deref() {
         Some("Metadata") => {}
         other => {
             return Err(PdfError::Parse(format!(
@@ -2021,7 +2101,7 @@ fn verify_pdfa3_xmp_metadata(
             )));
         }
     }
-    match parse_name_after_key(meta_dict, b"/Subtype").as_deref() {
+    match parse_name_after_key_unique(meta_dict, b"/Subtype", "/Metadata")?.as_deref() {
         Some("XML") => {}
         other => {
             return Err(PdfError::Parse(format!(
@@ -2029,7 +2109,7 @@ fn verify_pdfa3_xmp_metadata(
             )));
         }
     }
-    if !find_dict_entries(meta_dict, b"/Filter").is_empty() {
+    if !find_dict_entries_unique(meta_dict, b"/Filter", "/Metadata")?.is_empty() {
         return Err(PdfError::Parse(
             "PDF/A-3b forbids compressed /Metadata XMP stream (ISO 19005-3 §6.6.2.1)".into(),
         ));
@@ -2045,29 +2125,39 @@ fn verify_pdfa3_output_intents(
     catalog_body: &[u8],
     xref_offsets: &BTreeMap<usize, usize>,
     pdf_bytes: &[u8],
-    root_obj_num: usize,
 ) -> PdfResult<()> {
-    let mut visited = BTreeSet::from([root_obj_num]);
-    let arr_bytes =
-        resolve_array_bytes_after_key(catalog_body, b"/OutputIntents", xref_offsets, pdf_bytes, &mut visited)
-            .ok_or_else(|| {
-                PdfError::Parse(
-                    "PDF/A-3b container missing Catalog /OutputIntents array (ISO 19005-3 §6.2.4)"
-                        .into(),
-                )
-            })?;
+    let arr_bytes = resolve_array_bytes_after_key_unique(
+        catalog_body,
+        b"/OutputIntents",
+        xref_offsets,
+        pdf_bytes,
+        "Catalog /OutputIntents",
+    )?
+    .ok_or_else(|| {
+        PdfError::Parse(
+            "PDF/A-3b container missing Catalog /OutputIntents array (ISO 19005-3 §6.2.4)".into(),
+        )
+    })?;
 
     let intents = extract_dicts_or_refs_from_bracket_array(&arr_bytes, xref_offsets, pdf_bytes)?;
+    let mut found_valid_pdfa_intent = false;
     for intent_dict in intents {
-        if let Some(ty) = parse_name_after_key(&intent_dict, b"/Type")
+        let _ = parse_dict_entries_unique(&intent_dict, "Catalog /OutputIntent")?;
+        if let Some(ty) = parse_name_after_key_unique(&intent_dict, b"/Type", "/OutputIntent")?
             && ty != "OutputIntent"
         {
             continue;
         }
-        if parse_name_after_key(&intent_dict, b"/S").as_deref() != Some("GTS_PDFA1") {
+        if parse_name_after_key_unique(&intent_dict, b"/S", "/OutputIntent")?.as_deref()
+            != Some("GTS_PDFA1")
+        {
             continue;
         }
-        let Some(icc_obj_num) = parse_indirect_ref_after_key(&intent_dict, b"/DestOutputProfile")
+        let Some(icc_obj_num) = parse_indirect_ref_after_key_unique(
+            &intent_dict,
+            b"/DestOutputProfile",
+            "/OutputIntent",
+        )?
         else {
             return Err(PdfError::Parse(
                 "PDF/A-3b /OutputIntent /GTS_PDFA1 missing /DestOutputProfile ICC profile stream"
@@ -2081,13 +2171,17 @@ fn verify_pdfa3_output_intents(
                 "PDF/A-3b /DestOutputProfile object {icc_obj_num} is not a valid ICC profile (missing 'acsp' header)"
             )));
         }
-        return Ok(());
+        found_valid_pdfa_intent = true;
     }
 
-    Err(PdfError::Parse(
-        "PDF/A-3b container missing /OutputIntents entry with /S /GTS_PDFA1 and valid ICC profile"
-            .into(),
-    ))
+    if found_valid_pdfa_intent {
+        Ok(())
+    } else {
+        Err(PdfError::Parse(
+            "PDF/A-3b container missing /OutputIntents entry with /S /GTS_PDFA1 and valid ICC profile"
+                .into(),
+        ))
+    }
 }
 
 const MAX_PDF_RESOURCE_DEPTH: usize = 64;
@@ -2098,11 +2192,13 @@ fn verify_pdfa3_page_fonts(
     pdf_bytes: &[u8],
     root_obj_num: usize,
 ) -> PdfResult<()> {
-    let pages_obj_num = parse_indirect_ref_after_key(catalog_body, b"/Pages").ok_or_else(|| {
-        PdfError::Parse("PDF/A-3b Catalog missing /Pages page tree reference".into())
-    })?;
+    let pages_obj_num =
+        parse_indirect_ref_after_key_unique(catalog_body, b"/Pages", "PDF Catalog")?
+            .ok_or_else(|| {
+                PdfError::Parse("PDF/A-3b Catalog missing /Pages page tree reference".into())
+            })?;
     let mut visited_nodes = BTreeSet::from([root_obj_num]);
-    let mut visited_objs = BTreeSet::new();
+    let mut visited_objs: BTreeSet<(PdfObjRole, usize)> = BTreeSet::new();
     let mut verified_fonts = BTreeSet::new();
     let mut page_count = 0usize;
     verify_page_tree_node(
@@ -2120,17 +2216,50 @@ fn verify_pdfa3_page_fonts(
             "PDF/A-3b container has zero /Page objects".into(),
         ));
     }
+
+    // Also audit Catalog `/AcroForm -> /DR` default resources (ISO 32000-1 §12.7.2).
+    for acro_val in find_dict_entries_unique(catalog_body, b"/AcroForm", "PDF Catalog")? {
+        if let Some((acro_dict, _)) = resolve_dict_value_strict(
+            &acro_val,
+            xref_offsets,
+            pdf_bytes,
+            &mut visited_objs,
+            PdfObjRole::AcroForm,
+            "Catalog /AcroForm",
+        )? {
+            for dr_val in find_dict_entries_unique(&acro_dict, b"/DR", "Catalog /AcroForm")? {
+                if let Some((dr_dict, _)) = resolve_dict_value_strict(
+                    &dr_val,
+                    xref_offsets,
+                    pdf_bytes,
+                    &mut visited_objs,
+                    PdfObjRole::Resources,
+                    "Catalog /AcroForm /DR",
+                )? {
+                    verify_resources_dict(
+                        &dr_dict,
+                        xref_offsets,
+                        pdf_bytes,
+                        &mut visited_objs,
+                        &mut verified_fonts,
+                        0,
+                    )?;
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn verify_page_tree_node(
     node_obj_num: usize,
-    inherited_resources: &[Vec<u8>],
+    inherited_resources: &[(Vec<u8>, Option<usize>)],
     xref_offsets: &BTreeMap<usize, usize>,
     pdf_bytes: &[u8],
     visited_nodes: &mut BTreeSet<usize>,
-    visited_objs: &mut BTreeSet<usize>,
+    visited_objs: &mut BTreeSet<(PdfObjRole, usize)>,
     verified_fonts: &mut BTreeSet<usize>,
     page_count: &mut usize,
 ) -> PdfResult<()> {
@@ -2140,30 +2269,50 @@ fn verify_page_tree_node(
         )));
     }
     let node_body = slice_indirect_object(pdf_bytes, xref_offsets, node_obj_num)?;
-    let own_res_vals: Vec<Vec<u8>> = find_dict_entries(&node_body, b"/Resources")
-        .into_iter()
-        .filter(|v| !is_pdf_null(v))
-        .collect();
-    let effective_res_vals: &[Vec<u8>] = if own_res_vals.is_empty() {
+    let _ = parse_dict_entries_unique(&node_body, &format!("page tree node {node_obj_num}"))?;
+
+    // Resolve each own `/Resources` entry (chasing indirect refs) BEFORE deciding whether it
+    // overrides `inherited_resources`; if all own entries resolve to `null`, inherit per ISO 32000-1 §7.3.9.
+    let mut own_resolved_res: Vec<(Vec<u8>, Option<usize>)> = Vec::new();
+    for raw_res in find_dict_entries_unique(
+        &node_body,
+        b"/Resources",
+        &format!("page tree node {node_obj_num}"),
+    )? {
+        if let Some(resolved) = resolve_dict_chain_unmarked(
+            &raw_res,
+            xref_offsets,
+            pdf_bytes,
+            "page tree /Resources",
+        )? {
+            own_resolved_res.push(resolved);
+        }
+    }
+    let effective_res: &[(Vec<u8>, Option<usize>)] = if own_resolved_res.is_empty() {
         inherited_resources
     } else {
-        &own_res_vals
+        &own_resolved_res
     };
 
-    match parse_name_after_key(&node_body, b"/Type").as_deref() {
+    match parse_name_after_key_unique(
+        &node_body,
+        b"/Type",
+        &format!("page tree node {node_obj_num}"),
+    )?
+    .as_deref()
+    {
         Some("Pages") => {
-            let mut kids_visited = BTreeSet::from([node_obj_num]);
-            let kids = resolve_array_refs_after_key(
+            let kids = resolve_array_refs_after_key_unique(
                 &node_body,
                 b"/Kids",
                 xref_offsets,
                 pdf_bytes,
-                &mut kids_visited,
-            );
+                &format!("/Pages object {node_obj_num} /Kids"),
+            )?;
             for kid_obj in kids {
                 verify_page_tree_node(
                     kid_obj,
-                    effective_res_vals,
+                    effective_res,
                     xref_offsets,
                     pdf_bytes,
                     visited_nodes,
@@ -2175,23 +2324,20 @@ fn verify_page_tree_node(
         }
         Some("Page") => {
             *page_count += 1;
-            for res_val in effective_res_vals {
-                if let Some((res_dict, _)) = resolve_dict_value_strict(
-                    res_val,
+            for (res_dict, res_obj_opt) in effective_res {
+                if let Some(obj_id) = res_obj_opt
+                    && !visited_objs.insert((PdfObjRole::Resources, *obj_id))
+                {
+                    continue;
+                }
+                verify_resources_dict(
+                    res_dict,
                     xref_offsets,
                     pdf_bytes,
                     visited_objs,
-                    "Page /Resources",
-                )? {
-                    verify_resources_dict(
-                        &res_dict,
-                        xref_offsets,
-                        pdf_bytes,
-                        visited_objs,
-                        verified_fonts,
-                        0,
-                    )?;
-                }
+                    verified_fonts,
+                    0,
+                )?;
             }
             verify_page_annotations(
                 &node_body,
@@ -2225,38 +2371,136 @@ fn is_stream_body(body: &[u8]) -> bool {
     }
 }
 
+/// Chases an optional chain of indirect references (up to [`MAX_INDIRECT_REF_CHAIN`] hops, with
+/// per-call cycle detection) without mutating a global visited set, validating that any non-null
+/// resolved target is a well-formed PDF dictionary with unique keys.
+fn resolve_dict_chain_unmarked(
+    val: &[u8],
+    xref_offsets: &BTreeMap<usize, usize>,
+    pdf_bytes: &[u8],
+    context: &str,
+) -> PdfResult<Option<(Vec<u8>, Option<usize>)>> {
+    let mut current = val.to_vec();
+    let mut chain_visited: BTreeSet<usize> = BTreeSet::new();
+    let mut resolved_obj: Option<usize> = None;
+
+    for _ in 0..=MAX_INDIRECT_REF_CHAIN {
+        let start = skip_pdf_ws_and_comments(&current, 0);
+        let trimmed = &current[start..];
+        if trimmed.is_empty() || is_pdf_null(trimmed) {
+            return Ok(None);
+        }
+        if let Some((obj_num, consumed)) = parse_leading_indirect_ref(trimmed)
+            && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
+        {
+            if !chain_visited.insert(obj_num) {
+                return Err(PdfError::Parse(format!(
+                    "cyclic indirect reference chain involving object {obj_num} in {context}"
+                )));
+            }
+            if chain_visited.len() > MAX_INDIRECT_REF_CHAIN {
+                return Err(PdfError::Parse(format!(
+                    "indirect reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN}) in {context}"
+                )));
+            }
+            current = slice_indirect_object(pdf_bytes, xref_offsets, obj_num)?;
+            resolved_obj = Some(obj_num);
+            continue;
+        }
+        if trimmed.starts_with(b"<<") {
+            let end = find_dict_end(trimmed, 0)
+                .ok_or_else(|| PdfError::Parse(format!("unclosed dictionary in {context}")))?;
+            if resolved_obj.is_none()
+                && skip_pdf_ws_and_comments(trimmed, end) != trimmed.len()
+            {
+                return Err(PdfError::Parse(format!(
+                    "trailing tokens after inline dictionary in {context}"
+                )));
+            }
+            let _ = parse_dict_entries_unique(&trimmed[..end], context)?;
+            let out = if resolved_obj.is_some() {
+                current
+            } else {
+                trimmed[..end].to_vec()
+            };
+            return Ok(Some((out, resolved_obj)));
+        }
+        return Err(PdfError::Parse(format!(
+            "expected dictionary or indirect reference in {context}"
+        )));
+    }
+
+    Err(PdfError::Parse(format!(
+        "indirect reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN}) in {context}"
+    )))
+}
+
 fn resolve_dict_value_strict(
     val: &[u8],
     xref_offsets: &BTreeMap<usize, usize>,
     pdf_bytes: &[u8],
-    visited_objs: &mut BTreeSet<usize>,
+    visited_objs: &mut BTreeSet<(PdfObjRole, usize)>,
+    role: PdfObjRole,
     context: &str,
 ) -> PdfResult<Option<(Vec<u8>, Option<usize>)>> {
-    let start = skip_pdf_ws_and_comments(val, 0);
-    let trimmed = &val[start..];
-    if trimmed.is_empty() || is_pdf_null(trimmed) {
-        return Ok(None);
-    }
-    if let Some((obj_num, consumed)) = parse_leading_indirect_ref(trimmed)
-        && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
-    {
-        if !visited_objs.insert(obj_num) {
+    let mut current = val.to_vec();
+    let mut chain_visited: BTreeSet<usize> = BTreeSet::new();
+    let mut resolved_obj: Option<usize> = None;
+
+    for _ in 0..=MAX_INDIRECT_REF_CHAIN {
+        let start = skip_pdf_ws_and_comments(&current, 0);
+        let trimmed = &current[start..];
+        if trimmed.is_empty() || is_pdf_null(trimmed) {
             return Ok(None);
         }
-        let body = slice_indirect_object(pdf_bytes, xref_offsets, obj_num)?;
-        let b_start = skip_pdf_ws_and_comments(&body, 0);
-        if is_pdf_null(&body[b_start..]) {
-            return Ok(None);
+        if let Some((obj_num, consumed)) = parse_leading_indirect_ref(trimmed)
+            && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
+        {
+            if !chain_visited.insert(obj_num) {
+                return Err(PdfError::Parse(format!(
+                    "cyclic indirect reference chain involving object {obj_num} in {context}"
+                )));
+            }
+            if chain_visited.len() > MAX_INDIRECT_REF_CHAIN {
+                return Err(PdfError::Parse(format!(
+                    "indirect reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN}) in {context}"
+                )));
+            }
+            if visited_objs.contains(&(role, obj_num)) {
+                return Ok(None);
+            }
+            current = slice_indirect_object(pdf_bytes, xref_offsets, obj_num)?;
+            resolved_obj = Some(obj_num);
+            continue;
         }
-        return Ok(Some((body, Some(obj_num))));
+        if trimmed.starts_with(b"<<") {
+            let end = find_dict_end(trimmed, 0)
+                .ok_or_else(|| PdfError::Parse(format!("unclosed dictionary in {context}")))?;
+            if resolved_obj.is_none()
+                && skip_pdf_ws_and_comments(trimmed, end) != trimmed.len()
+            {
+                return Err(PdfError::Parse(format!(
+                    "trailing tokens after inline dictionary in {context}"
+                )));
+            }
+            let _ = parse_dict_entries_unique(&trimmed[..end], context)?;
+            for id in chain_visited {
+                visited_objs.insert((role, id));
+            }
+            let out = if resolved_obj.is_some() {
+                current
+            } else {
+                trimmed[..end].to_vec()
+            };
+            return Ok(Some((out, resolved_obj)));
+        }
+        return Err(PdfError::Parse(format!(
+            "expected dictionary or indirect reference in {context}"
+        )));
     }
-    if trimmed.starts_with(b"<<") {
-        let end = find_dict_end(trimmed, 0)
-            .ok_or_else(|| PdfError::Parse(format!("unclosed inline dictionary in {context}")))?;
-        return Ok(Some((trimmed[..end].to_vec(), None)));
-    }
+
     Err(PdfError::Parse(format!(
-        "expected dictionary or indirect reference in {context}"
+        "indirect reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN}) in {context}"
     )))
 }
 
@@ -2264,7 +2508,7 @@ fn verify_resources_dict(
     res_dict: &[u8],
     xref_offsets: &BTreeMap<usize, usize>,
     pdf_bytes: &[u8],
-    visited_objs: &mut BTreeSet<usize>,
+    visited_objs: &mut BTreeSet<(PdfObjRole, usize)>,
     verified_fonts: &mut BTreeSet<usize>,
     depth: usize,
 ) -> PdfResult<()> {
@@ -2273,17 +2517,21 @@ fn verify_resources_dict(
             "PDF /Resources nesting exceeds maximum depth ({MAX_PDF_RESOURCE_DEPTH})"
         )));
     }
+    let _ = parse_dict_entries_unique(res_dict, "/Resources")?;
 
     // 1. Verify every font in `/Resources /Font`.
-    for font_res_val in find_dict_entries(res_dict, b"/Font") {
+    for font_res_val in find_dict_entries_unique(res_dict, b"/Font", "/Resources")? {
         if let Some((font_res_dict, _)) = resolve_dict_value_strict(
             &font_res_val,
             xref_offsets,
             pdf_bytes,
             visited_objs,
+            PdfObjRole::FontMap,
             "/Resources /Font",
         )? {
-            for (font_alias, font_val) in iter_dict_entries(&font_res_dict) {
+            for (font_alias, font_val) in
+                parse_dict_entries_unique(&font_res_dict, "/Resources /Font")?
+            {
                 verify_single_page_font(
                     &font_alias,
                     &font_val,
@@ -2298,32 +2546,41 @@ fn verify_resources_dict(
     }
 
     // 2. Recurse into Form XObjects (`/Resources /XObject` where `/Subtype /Form`) -> `/Resources`.
-    for xobj_res_val in find_dict_entries(res_dict, b"/XObject") {
+    for xobj_res_val in find_dict_entries_unique(res_dict, b"/XObject", "/Resources")? {
         if let Some((xobj_res_dict, _)) = resolve_dict_value_strict(
             &xobj_res_val,
             xref_offsets,
             pdf_bytes,
             visited_objs,
+            PdfObjRole::XObjectMap,
             "/Resources /XObject",
         )? {
-            for (_xobj_alias, xobj_val) in iter_dict_entries(&xobj_res_dict) {
+            for (_xobj_alias, xobj_val) in
+                parse_dict_entries_unique(&xobj_res_dict, "/Resources /XObject")?
+            {
                 let Some((xobj_body, _)) = resolve_dict_value_strict(
                     &xobj_val,
                     xref_offsets,
                     pdf_bytes,
                     visited_objs,
+                    PdfObjRole::XObject,
                     "/Resources /XObject entry",
                 )?
                 else {
                     continue;
                 };
-                if parse_name_after_key(&xobj_body, b"/Subtype").as_deref() == Some("Form") {
-                    for child_res_val in find_dict_entries(&xobj_body, b"/Resources") {
+                if parse_name_after_key_unique(&xobj_body, b"/Subtype", "/XObject")?.as_deref()
+                    == Some("Form")
+                {
+                    for child_res_val in
+                        find_dict_entries_unique(&xobj_body, b"/Resources", "Form XObject")?
+                    {
                         if let Some((child_res_dict, _)) = resolve_dict_value_strict(
                             &child_res_val,
                             xref_offsets,
                             pdf_bytes,
                             visited_objs,
+                            PdfObjRole::Resources,
                             "Form XObject /Resources",
                         )? {
                             verify_resources_dict(
@@ -2342,34 +2599,41 @@ fn verify_resources_dict(
     }
 
     // 3. Recurse into Tiling Patterns (`/Resources /Pattern` with `/PatternType 1`) -> `/Resources`.
-    for pat_res_val in find_dict_entries(res_dict, b"/Pattern") {
+    for pat_res_val in find_dict_entries_unique(res_dict, b"/Pattern", "/Resources")? {
         if let Some((pat_res_dict, _)) = resolve_dict_value_strict(
             &pat_res_val,
             xref_offsets,
             pdf_bytes,
             visited_objs,
+            PdfObjRole::PatternMap,
             "/Resources /Pattern",
         )? {
-            for (_pat_alias, pat_val) in iter_dict_entries(&pat_res_dict) {
+            for (_pat_alias, pat_val) in
+                parse_dict_entries_unique(&pat_res_dict, "/Resources /Pattern")?
+            {
                 let Some((pat_body, _)) = resolve_dict_value_strict(
                     &pat_val,
                     xref_offsets,
                     pdf_bytes,
                     visited_objs,
+                    PdfObjRole::Pattern,
                     "/Resources /Pattern entry",
                 )?
                 else {
                     continue;
                 };
-                if parse_usize_after_key(&pat_body, b"/PatternType") == Some(1)
-                    || find_dict_entry(&pat_body, b"/Resources").is_some()
+                if parse_usize_after_key_unique(&pat_body, b"/PatternType", "/Pattern")? == Some(1)
+                    || find_dict_entry_unique(&pat_body, b"/Resources", "/Pattern")?.is_some()
                 {
-                    for child_res_val in find_dict_entries(&pat_body, b"/Resources") {
+                    for child_res_val in
+                        find_dict_entries_unique(&pat_body, b"/Resources", "Tiling Pattern")?
+                    {
                         if let Some((child_res_dict, _)) = resolve_dict_value_strict(
                             &child_res_val,
                             xref_offsets,
                             pdf_bytes,
                             visited_objs,
+                            PdfObjRole::Resources,
                             "Tiling Pattern /Resources",
                         )? {
                             verify_resources_dict(
@@ -2387,6 +2651,84 @@ fn verify_resources_dict(
         }
     }
 
+    // 4. Recurse into ExtGState soft masks (`/Resources /ExtGState` -> `/SMask` -> `/G` Form XObject -> `/Resources`).
+    for gs_res_val in find_dict_entries_unique(res_dict, b"/ExtGState", "/Resources")? {
+        if let Some((gs_res_dict, _)) = resolve_dict_value_strict(
+            &gs_res_val,
+            xref_offsets,
+            pdf_bytes,
+            visited_objs,
+            PdfObjRole::ExtGStateMap,
+            "/Resources /ExtGState",
+        )? {
+            for (_gs_alias, gs_val) in
+                parse_dict_entries_unique(&gs_res_dict, "/Resources /ExtGState")?
+            {
+                let Some((gs_body, _)) = resolve_dict_value_strict(
+                    &gs_val,
+                    xref_offsets,
+                    pdf_bytes,
+                    visited_objs,
+                    PdfObjRole::ExtGState,
+                    "/Resources /ExtGState entry",
+                )?
+                else {
+                    continue;
+                };
+                for smask_val in find_dict_entries_unique(&gs_body, b"/SMask", "/ExtGState")? {
+                    if resolves_to_null_or_name(&smask_val, "None", xref_offsets, pdf_bytes)? {
+                        continue;
+                    }
+                    if let Some((smask_dict, _)) = resolve_dict_value_strict(
+                        &smask_val,
+                        xref_offsets,
+                        pdf_bytes,
+                        visited_objs,
+                        PdfObjRole::SoftMask,
+                        "/ExtGState /SMask",
+                    )? {
+                        for g_val in
+                            find_dict_entries_unique(&smask_dict, b"/G", "/ExtGState /SMask")?
+                        {
+                            if let Some((g_body, _)) = resolve_dict_value_strict(
+                                &g_val,
+                                xref_offsets,
+                                pdf_bytes,
+                                visited_objs,
+                                PdfObjRole::XObject,
+                                "/ExtGState /SMask /G",
+                            )? {
+                                for child_res_val in find_dict_entries_unique(
+                                    &g_body,
+                                    b"/Resources",
+                                    "/ExtGState /SMask /G",
+                                )? {
+                                    if let Some((child_res_dict, _)) = resolve_dict_value_strict(
+                                        &child_res_val,
+                                        xref_offsets,
+                                        pdf_bytes,
+                                        visited_objs,
+                                        PdfObjRole::Resources,
+                                        "/ExtGState /SMask /G /Resources",
+                                    )? {
+                                        verify_resources_dict(
+                                            &child_res_dict,
+                                            xref_offsets,
+                                            pdf_bytes,
+                                            visited_objs,
+                                            verified_fonts,
+                                            depth + 1,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -2394,34 +2736,26 @@ fn verify_page_annotations(
     page_dict: &[u8],
     xref_offsets: &BTreeMap<usize, usize>,
     pdf_bytes: &[u8],
-    visited_objs: &mut BTreeSet<usize>,
+    visited_objs: &mut BTreeSet<(PdfObjRole, usize)>,
     verified_fonts: &mut BTreeSet<usize>,
 ) -> PdfResult<()> {
-    for annots_val in find_dict_entries(page_dict, b"/Annots") {
-        let start = skip_pdf_ws_and_comments(&annots_val, 0);
-        let trimmed = &annots_val[start..];
-        if trimmed.is_empty() || is_pdf_null(trimmed) {
+    for annots_val in find_dict_entries_unique(page_dict, b"/Annots", "Page")? {
+        let Some(arr_bytes) = resolve_array_value_strict(
+            &annots_val,
+            xref_offsets,
+            pdf_bytes,
+            visited_objs,
+            PdfObjRole::AnnotsArray,
+            "Page /Annots",
+        )?
+        else {
             continue;
-        }
-        let arr_bytes = if trimmed.starts_with(b"[") {
-            let end = find_bracket_array_end(trimmed, 0)
-                .ok_or_else(|| PdfError::Parse("unclosed Page /Annots array".into()))?;
-            trimmed[..end].to_vec()
-        } else if let Some((arr_obj, consumed)) = parse_leading_indirect_ref(trimmed)
-            && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
-        {
-            if !visited_objs.insert(arr_obj) {
-                continue;
-            }
-            slice_indirect_object(pdf_bytes, xref_offsets, arr_obj)?
-        } else {
-            return Err(PdfError::Parse(
-                "invalid Page /Annots entry (expected array or indirect ref)".into(),
-            ));
         };
 
         let Some(arr_start) = find_byte_outside_strings(&arr_bytes, b'[') else {
-            continue;
+            return Err(PdfError::Parse(
+                "invalid Page /Annots entry (expected array)".into(),
+            ));
         };
         let Some(arr_end) = find_bracket_array_end(&arr_bytes, arr_start) else {
             return Err(PdfError::Parse("unclosed Page /Annots array".into()));
@@ -2438,42 +2772,57 @@ fn verify_page_annotations(
                     PdfError::Parse("unclosed inline annotation dict in /Annots".into())
                 })?;
                 let body = inner[i..d_end].to_vec();
+                let _ = parse_dict_entries_unique(&body, "Page /Annots inline annotation")?;
                 i = d_end;
                 Some(body)
-            } else if let Some((annot_obj, consumed)) = parse_leading_indirect_ref(&inner[i..]) {
+            } else if let Some((_, consumed)) = parse_leading_indirect_ref(&inner[i..]) {
+                let ref_slice = &inner[i..i + consumed];
                 i += consumed;
-                if visited_objs.insert(annot_obj) {
-                    Some(slice_indirect_object(pdf_bytes, xref_offsets, annot_obj)?)
-                } else {
-                    None
-                }
+                resolve_dict_value_strict(
+                    ref_slice,
+                    xref_offsets,
+                    pdf_bytes,
+                    visited_objs,
+                    PdfObjRole::Annot,
+                    "Page /Annots entry",
+                )?
+                .map(|(body, _)| body)
             } else if inner[i] == b'(' {
                 i = skip_pdf_literal_string(inner, i);
                 None
             } else if inner[i] == b'<' {
                 i = skip_pdf_hex_string(inner, i);
                 None
+            } else if inner[i] == b'/' {
+                i = skip_pdf_name_token(inner, i);
+                None
+            } else if inner[i] == b'[' {
+                i = find_bracket_array_end(inner, i).unwrap_or(inner.len());
+                None
             } else {
-                i += 1;
+                i = skip_pdf_regular_or_single(inner, i);
                 None
             };
 
             let Some(annot_dict) = annot_body else {
                 continue;
             };
-            for ap_val in find_dict_entries(&annot_dict, b"/AP") {
+            for ap_val in find_dict_entries_unique(&annot_dict, b"/AP", "Annotation")? {
                 let Some((ap_dict, _)) = resolve_dict_value_strict(
                     &ap_val,
                     xref_offsets,
                     pdf_bytes,
                     visited_objs,
+                    PdfObjRole::AppearanceDict,
                     "Annotation /AP",
                 )?
                 else {
                     continue;
                 };
                 for ap_key in [b"/N".as_slice(), b"/R".as_slice(), b"/D".as_slice()] {
-                    for entry_val in find_dict_entries(&ap_dict, ap_key) {
+                    for entry_val in
+                        find_dict_entries_unique(&ap_dict, ap_key, "Annotation /AP")?
+                    {
                         verify_appearance_entry(
                             &entry_val,
                             xref_offsets,
@@ -2495,7 +2844,7 @@ fn verify_appearance_entry(
     val: &[u8],
     xref_offsets: &BTreeMap<usize, usize>,
     pdf_bytes: &[u8],
-    visited_objs: &mut BTreeSet<usize>,
+    visited_objs: &mut BTreeSet<(PdfObjRole, usize)>,
     verified_fonts: &mut BTreeSet<usize>,
     depth: usize,
     allow_subdict: bool,
@@ -2510,6 +2859,7 @@ fn verify_appearance_entry(
         xref_offsets,
         pdf_bytes,
         visited_objs,
+        PdfObjRole::AppearanceEntry,
         "Annotation /AP appearance",
     )?
     else {
@@ -2517,14 +2867,18 @@ fn verify_appearance_entry(
     };
 
     let is_stream = is_stream_body(&body);
-    let is_form = parse_name_after_key(&body, b"/Subtype").as_deref() == Some("Form");
+    let is_form = parse_name_after_key_unique(&body, b"/Subtype", "Annotation /AP")?.as_deref()
+        == Some("Form");
     if is_stream || is_form {
-        for child_res_val in find_dict_entries(&body, b"/Resources") {
+        for child_res_val in
+            find_dict_entries_unique(&body, b"/Resources", "Annotation /AP stream")?
+        {
             if let Some((child_res_dict, _)) = resolve_dict_value_strict(
                 &child_res_val,
                 xref_offsets,
                 pdf_bytes,
                 visited_objs,
+                PdfObjRole::Resources,
                 "Annotation /AP stream /Resources",
             )? {
                 verify_resources_dict(
@@ -2538,7 +2892,7 @@ fn verify_appearance_entry(
             }
         }
     } else if allow_subdict {
-        for (_state, state_val) in iter_dict_entries(&body) {
+        for (_state, state_val) in parse_dict_entries_unique(&body, "Annotation /AP subdict")? {
             verify_appearance_entry(
                 &state_val,
                 xref_offsets,
@@ -2558,46 +2912,58 @@ fn verify_single_page_font(
     font_val: &[u8],
     xref_offsets: &BTreeMap<usize, usize>,
     pdf_bytes: &[u8],
-    visited_objs: &mut BTreeSet<usize>,
+    visited_objs: &mut BTreeSet<(PdfObjRole, usize)>,
     verified_fonts: &mut BTreeSet<usize>,
     depth: usize,
 ) -> PdfResult<()> {
-    let start = skip_pdf_ws_and_comments(font_val, 0);
-    let trimmed = &font_val[start..];
-    let (font_dict, font_obj_id) = if let Some((obj_num, consumed)) =
-        parse_leading_indirect_ref(trimmed)
-        && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
-    {
-        if !verified_fonts.insert(obj_num) {
-            return Ok(());
-        }
-        let body = slice_indirect_object(pdf_bytes, xref_offsets, obj_num)?;
-        (body, Some(obj_num))
-    } else if trimmed.starts_with(b"<<") {
-        (trimmed.to_vec(), None)
-    } else {
+    let Some((font_dict, font_obj_id)) = resolve_dict_chain_unmarked(
+        font_val,
+        xref_offsets,
+        pdf_bytes,
+        &format!("page font /{font_alias}"),
+    )?
+    else {
         return Err(PdfError::Parse(format!(
-            "page font /{font_alias} has invalid font dictionary entry"
+            "page font /{font_alias} has null or invalid font dictionary entry"
         )));
     };
+    if let Some(obj_num) = font_obj_id
+        && !verified_fonts.insert(obj_num)
+    {
+        return Ok(());
+    }
 
-    let subtype = parse_name_after_key(&font_dict, b"/Subtype").ok_or_else(|| {
-        PdfError::Parse(format!("page font /{font_alias} missing /Subtype"))
-    })?;
+    let subtype = parse_name_after_key_unique(
+        &font_dict,
+        b"/Subtype",
+        &format!("page font /{font_alias}"),
+    )?
+    .ok_or_else(|| PdfError::Parse(format!("page font /{font_alias} missing /Subtype")))?;
 
     match subtype.as_str() {
         "Type3" => {
-            if find_dict_entry(&font_dict, b"/CharProcs").is_none() {
+            if find_dict_entry_unique(
+                &font_dict,
+                b"/CharProcs",
+                &format!("Type3 font /{font_alias}"),
+            )?
+            .is_none()
+            {
                 return Err(PdfError::Parse(format!(
                     "page Type3 font /{font_alias} missing /CharProcs glyph definitions"
                 )));
             }
-            for t3_res_val in find_dict_entries(&font_dict, b"/Resources") {
+            for t3_res_val in find_dict_entries_unique(
+                &font_dict,
+                b"/Resources",
+                &format!("Type3 font /{font_alias}"),
+            )? {
                 if let Some((t3_res_dict, _)) = resolve_dict_value_strict(
                     &t3_res_val,
                     xref_offsets,
                     pdf_bytes,
                     visited_objs,
+                    PdfObjRole::Resources,
                     "Type3 font /Resources",
                 )? {
                     verify_resources_dict(
@@ -2612,14 +2978,13 @@ fn verify_single_page_font(
             }
         }
         "Type0" => {
-            let mut desc_visited = font_obj_id.into_iter().collect::<BTreeSet<_>>();
-            let arr_bytes = resolve_array_bytes_after_key(
+            let arr_bytes = resolve_array_bytes_after_key_unique(
                 &font_dict,
                 b"/DescendantFonts",
                 xref_offsets,
                 pdf_bytes,
-                &mut desc_visited,
-            )
+                &format!("Type0 font /{font_alias} /DescendantFonts"),
+            )?
             .ok_or_else(|| {
                 PdfError::Parse(format!(
                     "page Type0 font /{font_alias} missing /DescendantFonts"
@@ -2633,6 +2998,10 @@ fn verify_single_page_font(
                 )));
             }
             for cid_font in descendants {
+                let _ = parse_dict_entries_unique(
+                    &cid_font,
+                    &format!("Type0 font /{font_alias} CIDFont"),
+                )?;
                 verify_font_descriptor_program(font_alias, &cid_font, xref_offsets, pdf_bytes)?;
             }
         }
@@ -2650,27 +3019,36 @@ fn verify_font_descriptor_program(
     xref_offsets: &BTreeMap<usize, usize>,
     pdf_bytes: &[u8],
 ) -> PdfResult<()> {
-    let mut fd_visited = BTreeSet::new();
-    let fd_dict = resolve_dict_after_key(
+    let fd_dict = resolve_dict_after_key_unique(
         font_dict,
         b"/FontDescriptor",
         xref_offsets,
         pdf_bytes,
-        &mut fd_visited,
-    )
+        &format!("font /{font_alias} /FontDescriptor"),
+    )?
     .ok_or_else(|| {
         PdfError::Parse(format!(
             "PDF/A-3b violation: page font /{font_alias} is not embedded (missing /FontDescriptor; ISO 19005-3 §6.2.11.4.1)"
         ))
     })?;
 
-    let (program_key, stream_obj_num) = if let Some(id) =
-        parse_indirect_ref_after_key(&fd_dict, b"/FontFile2")
-    {
+    let (program_key, stream_obj_num) = if let Some(id) = parse_indirect_ref_after_key_unique(
+        &fd_dict,
+        b"/FontFile2",
+        &format!("font /{font_alias} /FontDescriptor"),
+    )? {
         ("/FontFile2", id)
-    } else if let Some(id) = parse_indirect_ref_after_key(&fd_dict, b"/FontFile") {
+    } else if let Some(id) = parse_indirect_ref_after_key_unique(
+        &fd_dict,
+        b"/FontFile",
+        &format!("font /{font_alias} /FontDescriptor"),
+    )? {
         ("/FontFile", id)
-    } else if let Some(id) = parse_indirect_ref_after_key(&fd_dict, b"/FontFile3") {
+    } else if let Some(id) = parse_indirect_ref_after_key_unique(
+        &fd_dict,
+        b"/FontFile3",
+        &format!("font /{font_alias} /FontDescriptor"),
+    )? {
         ("/FontFile3", id)
     } else {
         return Err(PdfError::Parse(format!(
@@ -2700,15 +3078,46 @@ fn verify_font_descriptor_program(
     Ok(())
 }
 
-fn try_extract_verified_xml_filespec(
+fn extract_filespec_filenames(
+    fs_body: &[u8],
     fs_obj_num: usize,
-    tree_name_opt: Option<&str>,
-    xmp_doc_filename: &str,
-    pdf_bytes: &[u8],
     xref_offsets: &BTreeMap<usize, usize>,
-) -> PdfResult<Option<(String, Vec<u8>)>> {
-    let fs_body = slice_indirect_object(pdf_bytes, xref_offsets, fs_obj_num)?;
-    match parse_name_after_key(&fs_body, b"/Type").as_deref() {
+    pdf_bytes: &[u8],
+) -> PdfResult<(Option<String>, Option<String>)> {
+    let uf_name = extract_pdf_string_value_strict(
+        fs_body,
+        b"/UF",
+        xref_offsets,
+        pdf_bytes,
+        &format!("/Filespec object {fs_obj_num} /UF"),
+    )?;
+    let f_name = extract_pdf_string_value_strict(
+        fs_body,
+        b"/F",
+        xref_offsets,
+        pdf_bytes,
+        &format!("/Filespec object {fs_obj_num} /F"),
+    )?;
+    if let (Some(uf), Some(f)) = (uf_name.as_deref(), f_name.as_deref())
+        && uf.is_ascii()
+        && f != uf
+    {
+        return Err(PdfError::Parse(format!(
+            "/Filespec object {fs_obj_num} has mismatched ASCII /UF ('{uf}') and /F ('{f}') filenames"
+        )));
+    }
+    Ok((uf_name, f_name))
+}
+
+fn verify_filespec_common(
+    fs_body: &[u8],
+    fs_obj_num: usize,
+    xref_offsets: &BTreeMap<usize, usize>,
+    pdf_bytes: &[u8],
+) -> PdfResult<(String, usize, String, Vec<u8>)> {
+    let ctx = format!("/Filespec object {fs_obj_num}");
+    let _ = parse_dict_entries_unique(fs_body, &ctx)?;
+    match parse_name_after_key_unique(fs_body, b"/Type", &ctx)?.as_deref() {
         Some("Filespec") => {}
         other => {
             return Err(PdfError::Parse(format!(
@@ -2717,15 +3126,122 @@ fn try_extract_verified_xml_filespec(
         }
     }
 
-    let filename = extract_pdf_string_value(&fs_body, b"/UF")
-        .or_else(|| extract_pdf_string_value(&fs_body, b"/F"))
+    let (uf_name, f_name) = extract_filespec_filenames(fs_body, fs_obj_num, xref_offsets, pdf_bytes)?;
+    let filename = uf_name.or(f_name).ok_or_else(|| {
+        PdfError::Parse(format!(
+            "/Filespec object {fs_obj_num} missing /UF and /F filename"
+        ))
+    })?;
+
+    let af_rel = parse_name_after_key_unique(fs_body, b"/AFRelationship", &ctx)?.ok_or_else(
+        || {
+            PdfError::Parse(format!(
+                "PDF/A-3b /Filespec object {fs_obj_num} ('{filename}') missing mandatory /AFRelationship (ISO 19005-3 §6.8)"
+            ))
+        },
+    )?;
+    if !matches!(
+        af_rel.as_str(),
+        "Alternative" | "Data" | "Source" | "Supplement" | "Unspecified"
+    ) {
+        return Err(PdfError::Parse(format!(
+            "PDF/A-3b /Filespec object {fs_obj_num} has invalid /AFRelationship '/{af_rel}'"
+        )));
+    }
+
+    let ef_dict = resolve_dict_after_key_unique(
+        fs_body,
+        b"/EF",
+        xref_offsets,
+        pdf_bytes,
+        &format!("/Filespec object {fs_obj_num} /EF"),
+    )?
+    .ok_or_else(|| PdfError::Parse(format!("/Filespec object {fs_obj_num} missing /EF entry")))?;
+
+    let uf_stream_id = parse_indirect_ref_after_key_strict(
+        &ef_dict,
+        b"/UF",
+        &format!("/Filespec object {fs_obj_num} /EF /UF"),
+    )?;
+    let f_stream_id = parse_indirect_ref_after_key_strict(
+        &ef_dict,
+        b"/F",
+        &format!("/Filespec object {fs_obj_num} /EF /F"),
+    )?;
+    if let (Some(uf_id), Some(f_id)) = (uf_stream_id, f_stream_id)
+        && uf_id != f_id
+    {
+        return Err(PdfError::Parse(format!(
+            "/Filespec object {fs_obj_num} /EF has mismatched /UF ({uf_id} 0 R) and /F ({f_id} 0 R) stream references"
+        )));
+    }
+    let stream_obj_num = uf_stream_id.or(f_stream_id).ok_or_else(|| {
+        PdfError::Parse(format!(
+            "/Filespec object {fs_obj_num} /EF missing stream reference"
+        ))
+    })?;
+
+    let ef_body = slice_indirect_object(pdf_bytes, xref_offsets, stream_obj_num)?;
+    let ef_dict_slice = extract_stream_dict_slice(&ef_body)?;
+    let ef_ctx = format!("/EmbeddedFile object {stream_obj_num}");
+    let _ = parse_dict_entries_unique(ef_dict_slice, &ef_ctx)?;
+    if let Some(ty) = parse_name_after_key_unique(ef_dict_slice, b"/Type", &ef_ctx)?
+        && ty != "EmbeddedFile"
+    {
+        return Err(PdfError::Parse(format!(
+            "embedded file stream object {stream_obj_num} has /Type /{ty}, expected /EmbeddedFile"
+        )));
+    }
+    let subtype = parse_name_after_key_unique(ef_dict_slice, b"/Subtype", &ef_ctx)?
+        .map(|s| s.to_ascii_lowercase())
         .ok_or_else(|| {
             PdfError::Parse(format!(
-                "/Filespec object {fs_obj_num} missing /UF and /F filename"
+                "PDF/A-3b /EmbeddedFile object {stream_obj_num} missing MIME /Subtype (ISO 19005-3 §6.8)"
             ))
         })?;
+    let valid_mime = subtype
+        .split_once('/')
+        .is_some_and(|(major, minor)| !major.is_empty() && !minor.is_empty() && !minor.contains('/'));
+    if !valid_mime {
+        return Err(PdfError::Parse(format!(
+            "PDF/A-3b /EmbeddedFile object {stream_obj_num} has invalid MIME /Subtype '{subtype}'"
+        )));
+    }
 
-    // Skip non-XML companion attachments (e.g. readme.txt) unless they claim to be the Factur-X target.
+    Ok((filename, stream_obj_num, subtype, ef_body))
+}
+
+fn verify_non_xml_companion_filespec(
+    fs_body: &[u8],
+    fs_obj_num: usize,
+    xref_offsets: &BTreeMap<usize, usize>,
+    pdf_bytes: &[u8],
+) -> PdfResult<()> {
+    let (_filename, _stream_obj_num, _subtype, _ef_body) =
+        verify_filespec_common(fs_body, fs_obj_num, xref_offsets, pdf_bytes)?;
+    Ok(())
+}
+
+fn try_extract_verified_xml_filespec(
+    fs_obj_num: usize,
+    tree_name_opt: Option<&str>,
+    xmp_doc_filename: &str,
+    pdf_bytes: &[u8],
+    xref_offsets: &BTreeMap<usize, usize>,
+) -> PdfResult<Option<(String, Vec<u8>)>> {
+    let fs_body = slice_indirect_object(pdf_bytes, xref_offsets, fs_obj_num)?;
+    let (filename, stream_obj_num, subtype, ef_body) =
+        verify_filespec_common(&fs_body, fs_obj_num, xref_offsets, pdf_bytes)?;
+
+    if tree_name_opt != Some(filename.as_str()) {
+        return Err(PdfError::Parse(format!(
+            "/Names /EmbeddedFiles key {tree_name_opt:?} does not match /Filespec filename '{filename}'"
+        )));
+    }
+
+    // Non-XML companion attachments (e.g. readme.txt) have already been verified for /Type,
+    // /AFRelationship, /EF consistency, and MIME /Subtype; skip extracting them unless they claim
+    // to be the Factur-X target.
     let lower = filename.to_ascii_lowercase();
     if !lower.ends_with(".xml") && filename != xmp_doc_filename {
         return Ok(None);
@@ -2741,57 +3257,6 @@ fn try_extract_verified_xml_filespec(
             "/Filespec object {fs_obj_num} filename '{filename}' does not match XMP fx:DocumentFileName '{xmp_doc_filename}'"
         )));
     }
-    if let Some(tree_name) = tree_name_opt
-        && tree_name != filename
-    {
-        return Err(PdfError::Parse(format!(
-            "/Names /EmbeddedFiles key '{tree_name}' does not match /Filespec filename '{filename}'"
-        )));
-    }
-
-    let af_rel = parse_name_after_key(&fs_body, b"/AFRelationship").ok_or_else(|| {
-        PdfError::Parse(format!(
-            "PDF/A-3b /Filespec object {fs_obj_num} ('{filename}') missing mandatory /AFRelationship (ISO 19005-3 §6.8)"
-        ))
-    })?;
-    if !matches!(
-        af_rel.as_str(),
-        "Alternative" | "Data" | "Source" | "Supplement" | "Unspecified"
-    ) {
-        return Err(PdfError::Parse(format!(
-            "PDF/A-3b /Filespec object {fs_obj_num} has invalid /AFRelationship '/{af_rel}'"
-        )));
-    }
-
-    let mut ef_visited = BTreeSet::from([fs_obj_num]);
-    let ef_dict = resolve_dict_after_key(&fs_body, b"/EF", xref_offsets, pdf_bytes, &mut ef_visited)
-        .ok_or_else(|| {
-            PdfError::Parse(format!("/Filespec object {fs_obj_num} missing /EF entry"))
-        })?;
-    let stream_obj_num = parse_indirect_ref_after_key(&ef_dict, b"/UF")
-        .or_else(|| parse_indirect_ref_after_key(&ef_dict, b"/F"))
-        .ok_or_else(|| {
-            PdfError::Parse(format!(
-                "/Filespec object {fs_obj_num} /EF missing stream reference"
-            ))
-        })?;
-
-    let ef_body = slice_indirect_object(pdf_bytes, xref_offsets, stream_obj_num)?;
-    let ef_dict_slice = extract_stream_dict_slice(&ef_body)?;
-    if let Some(ty) = parse_name_after_key(ef_dict_slice, b"/Type")
-        && ty != "EmbeddedFile"
-    {
-        return Err(PdfError::Parse(format!(
-            "embedded file stream object {stream_obj_num} has /Type /{ty}, expected /EmbeddedFile"
-        )));
-    }
-    let subtype = parse_name_after_key(ef_dict_slice, b"/Subtype")
-        .map(|s| s.to_ascii_lowercase())
-        .ok_or_else(|| {
-            PdfError::Parse(format!(
-                "PDF/A-3b /EmbeddedFile object {stream_obj_num} missing MIME /Subtype (ISO 19005-3 §6.8)"
-            ))
-        })?;
     if subtype != "text/xml" && subtype != "application/xml" {
         return Err(PdfError::Parse(format!(
             "PDF/A-3b /EmbeddedFile object {stream_obj_num} has non-XML /Subtype '{subtype}'"
@@ -2807,7 +3272,9 @@ fn try_extract_verified_xml_filespec(
     Ok(Some((filename, raw_stream)))
 }
 
-fn parse_xref_and_trailer(pdf: &[u8]) -> PdfResult<(BTreeMap<usize, usize>, Vec<u8>)> {
+fn parse_xref_and_trailer(
+    pdf: &[u8],
+) -> PdfResult<(BTreeMap<usize, usize>, Vec<u8>, Vec<Vec<u8>>)> {
     let startxref_pos = rfind_subslice(pdf, b"startxref")
         .ok_or_else(|| PdfError::Parse("missing startxref keyword".into()))?;
     let after = &pdf[startxref_pos + b"startxref".len()..];
@@ -2818,6 +3285,7 @@ fn parse_xref_and_trailer(pdf: &[u8]) -> PdfResult<(BTreeMap<usize, usize>, Vec<
     let mut seen_objs: BTreeSet<usize> = BTreeSet::new();
     let mut visited_xrefs: BTreeSet<usize> = BTreeSet::new();
     let mut latest_trailer_dict: Option<Vec<u8>> = None;
+    let mut all_trailers: Vec<Vec<u8>> = Vec::new();
 
     let mut current_offset = latest_xref_offset;
     let mut is_latest = true;
@@ -2900,13 +3368,21 @@ fn parse_xref_and_trailer(pdf: &[u8]) -> PdfResult<(BTreeMap<usize, usize>, Vec<
         let dict_end = find_dict_end(pdf, after_trailer)
             .ok_or_else(|| PdfError::Parse("unclosed trailer dictionary".into()))?;
         let trailer_dict = &pdf[after_trailer..dict_end];
+        let _ = parse_dict_entries_unique(trailer_dict, "PDF trailer")?;
+        all_trailers.push(trailer_dict.to_vec());
 
         if is_latest {
             latest_trailer_dict = Some(trailer_dict.to_vec());
             is_latest = false;
         }
 
-        if let Some(prev_off) = parse_usize_after_key(trailer_dict, b"/Prev") {
+        if let Some(prev_off) = resolve_optional_usize_after_key(
+            trailer_dict,
+            b"/Prev",
+            &offsets,
+            pdf,
+            "trailer /Prev",
+        )? {
             current_offset = prev_off;
         } else {
             break;
@@ -2916,6 +3392,7 @@ fn parse_xref_and_trailer(pdf: &[u8]) -> PdfResult<(BTreeMap<usize, usize>, Vec<
     Ok((
         offsets,
         latest_trailer_dict.ok_or_else(|| PdfError::Parse("missing trailer dictionary".into()))?,
+        all_trailers,
     ))
 }
 
@@ -2984,6 +3461,7 @@ fn slice_indirect_object_inner(
                 )));
             }
             let dict_part = &body_slice[..dict_end];
+            let _ = parse_dict_entries_unique(dict_part, &format!("stream object {obj_num}"))?;
             let mut after_stream = body_start + stream_rel + b"stream".len();
             if pdf.get(after_stream) == Some(&b'\r') && pdf.get(after_stream + 1) == Some(&b'\n') {
                 after_stream += 2;
@@ -3052,6 +3530,21 @@ fn extract_stream_bytes(
         (&obj_body[..stream_rel], stream_rel)
     };
 
+    let stream_ctx = format!("stream object {obj_num}");
+    let _ = parse_dict_entries_unique(dict, &stream_ctx)?;
+
+    // ISO 19005-3 §6.1.7.1 forbids external streams (`/F`, `/FFilter`, `/FDecodeParms`).
+    for ext_key in [b"/F".as_slice(), b"/FFilter".as_slice(), b"/FDecodeParms".as_slice()] {
+        if let Some(val) = find_dict_entry_unique(dict, ext_key, &stream_ctx)?
+            && !resolves_to_pdf_null(&val, xref, pdf)?
+        {
+            let key_str = std::str::from_utf8(ext_key).unwrap_or("/F");
+            return Err(PdfError::Parse(format!(
+                "PDF/A-3b forbids external stream key {key_str} in stream object {obj_num} (ISO 19005-3 §6.1.7.1)"
+            )));
+        }
+    }
+
     let mut visited = BTreeSet::from([obj_num]);
     let declared_len = resolve_stream_length(dict, xref, pdf, &mut visited)?;
 
@@ -3067,17 +3560,34 @@ fn extract_stream_bytes(
         .ok_or_else(|| PdfError::Parse("stream truncated relative to /Length".into()))?;
     let raw = &obj_body[data_start..data_end];
 
-    // Pre-check declared `/Params /Size` before allocating or decompressing.
-    let mut params_visited = BTreeSet::from([obj_num]);
-    let params_dict = resolve_dict_after_key(dict, b"/Params", xref, pdf, &mut params_visited);
-    if let Some(ref pdict) = params_dict
-        && let Some(expected_size) = parse_usize_after_key(pdict, b"/Size")
-        && expected_size > MAX_EMBEDDED_XML_BYTES
-    {
-        return Err(PdfError::Compression(format!(
-            "embedded stream declared /Params /Size ({expected_size}) exceeds maximum allowed size ({MAX_EMBEDDED_XML_BYTES} bytes)"
-        )));
-    }
+    // Pre-check declared `/Params /Size` (including signed `+N` and indirect integer refs;
+    // fail closed if present and non-null yet malformed) before allocating or decompressing.
+    let params_dict = resolve_dict_after_key_unique(
+        dict,
+        b"/Params",
+        xref,
+        pdf,
+        &format!("stream object {obj_num} /Params"),
+    )?;
+    let expected_size = if let Some(ref pdict) = params_dict {
+        let size_opt = resolve_optional_usize_after_key(
+            pdict,
+            b"/Size",
+            xref,
+            pdf,
+            &format!("stream object {obj_num} /Params /Size"),
+        )?;
+        if let Some(sz) = size_opt
+            && sz > MAX_EMBEDDED_XML_BYTES
+        {
+            return Err(PdfError::Compression(format!(
+                "embedded stream declared /Params /Size ({sz}) exceeds maximum allowed size ({MAX_EMBEDDED_XML_BYTES} bytes)"
+            )));
+        }
+        size_opt
+    } else {
+        None
+    };
 
     // Parse the actual `/Filter` entry (single name, array of names, or indirect reference)
     // and apply each supported filter in order, returning an explicit error on unsupported filters.
@@ -3125,8 +3635,7 @@ fn extract_stream_bytes(
     }
 
     // Cross-check `/Params << ... /Size N ... >>` if declared.
-    if let Some(ref pdict) = params_dict
-        && let Some(expected_size) = parse_usize_after_key(pdict, b"/Size")
+    if let Some(expected_size) = expected_size
         && data.len() != expected_size
     {
         return Err(PdfError::Parse(format!(
@@ -3149,21 +3658,20 @@ fn verify_flate_decode_parms(
     if !filters.iter().any(|f| f == "FlateDecode" || f == "Fl") {
         return Ok(());
     }
-    for dp_val in find_dict_entries(dict, b"/DecodeParms") {
+    let stream_ctx = format!("stream object {obj_num}");
+    for dp_val in find_dict_entries_unique(dict, b"/DecodeParms", &stream_ctx)? {
         let mut dp_visited = BTreeSet::from([obj_num]);
         let dp_dicts = collect_decode_parms_dicts(&dp_val, xref, pdf, &mut dp_visited)?;
         for dp_dict in dp_dicts {
-            let pred = if let Some(pred_obj) =
-                parse_indirect_ref_after_key(&dp_dict, b"/Predictor")
-            {
-                let mut pv = BTreeSet::from([obj_num]);
-                let body = slice_indirect_object_inner(pdf, xref, pred_obj, &mut pv, false)?;
-                parse_first_usize(&body)
-            } else {
-                parse_usize_after_key(&dp_dict, b"/Predictor")
-            };
-            if let Some(pred) = pred
-                && pred != 1
+            let dp_ctx = format!("stream object {obj_num} /DecodeParms");
+            let _ = parse_dict_entries_unique(&dp_dict, &dp_ctx)?;
+            if let Some(pred) = resolve_optional_usize_after_key(
+                &dp_dict,
+                b"/Predictor",
+                xref,
+                pdf,
+                &format!("{dp_ctx} /Predictor"),
+            )? && pred != 1
             {
                 return Err(PdfError::Parse(format!(
                     "unsupported /FlateDecode /DecodeParms /Predictor {pred} in stream object {obj_num}"
@@ -3201,6 +3709,7 @@ fn collect_decode_parms_dicts(
     if trimmed.starts_with(b"<<") {
         let end = find_dict_end(trimmed, 0)
             .ok_or_else(|| PdfError::Parse("unclosed /DecodeParms dictionary".into()))?;
+        let _ = parse_dict_entries_unique(&trimmed[..end], "/DecodeParms")?;
         return Ok(vec![trimmed[..end].to_vec()]);
     }
     if trimmed.starts_with(b"[") {
@@ -3222,31 +3731,18 @@ fn collect_decode_parms_dicts(
                 let d_end = find_dict_end(inner, i).ok_or_else(|| {
                     PdfError::Parse("unclosed dictionary inside /DecodeParms array".into())
                 })?;
+                let _ = parse_dict_entries_unique(&inner[i..d_end], "/DecodeParms array entry")?;
                 out.push(inner[i..d_end].to_vec());
                 i = d_end;
-            } else if let Some((ref_obj, consumed)) = parse_leading_indirect_ref(&inner[i..]) {
-                if !visited.insert(ref_obj) {
-                    return Err(PdfError::Parse(format!(
-                        "cyclic indirect /DecodeParms entry involving object {ref_obj}"
-                    )));
-                }
-                let mut slice_visited = visited.clone();
-                slice_visited.remove(&ref_obj);
-                let body =
-                    slice_indirect_object_inner(pdf, xref, ref_obj, &mut slice_visited, false)?;
-                let b_start = skip_pdf_ws_and_comments(&body, 0);
-                let b_trimmed = &body[b_start..];
-                if !b_trimmed.is_empty() && !is_pdf_null(b_trimmed) {
-                    if b_trimmed.starts_with(b"<<") {
-                        let d_end = find_dict_end(b_trimmed, 0).ok_or_else(|| {
-                            PdfError::Parse("unclosed indirect /DecodeParms dictionary".into())
-                        })?;
-                        out.push(b_trimmed[..d_end].to_vec());
-                    } else {
-                        return Err(PdfError::Parse(
-                            "non-dictionary indirect entry inside /DecodeParms array".into(),
-                        ));
-                    }
+            } else if let Some((_, consumed)) = parse_leading_indirect_ref(&inner[i..]) {
+                let ref_slice = &inner[i..i + consumed];
+                if let Some((dict_bytes, _)) = resolve_dict_chain_unmarked(
+                    ref_slice,
+                    xref,
+                    pdf,
+                    "/DecodeParms array entry",
+                )? {
+                    out.push(dict_bytes);
                 }
                 i += consumed;
             } else {
@@ -3268,17 +3764,12 @@ fn parse_stream_filters(
     pdf: &[u8],
     visited: &mut BTreeSet<usize>,
 ) -> PdfResult<Vec<String>> {
-    let entries: Vec<Vec<u8>> = find_dict_entries(dict, b"/Filter")
+    let entries: Vec<Vec<u8>> = find_dict_entries_unique(dict, b"/Filter", "stream dictionary")?
         .into_iter()
         .filter(|v| !is_pdf_null(v))
         .collect();
     if entries.is_empty() {
         return Ok(Vec::new());
-    }
-    if entries.len() > 1 {
-        return Err(PdfError::Parse(
-            "duplicate /Filter key in stream dictionary".into(),
-        ));
     }
     parse_filter_value(&entries[0], xref, pdf, visited)
 }
@@ -3400,15 +3891,30 @@ fn resolve_stream_length(
     pdf: &[u8],
     visited: &mut BTreeSet<usize>,
 ) -> PdfResult<usize> {
-    // Handle both direct `/Length 1234` and indirect `/Length 9 0 R` (which must resolve to a
-    // non-stream integer object; disallow cycles and indirect stream targets).
-    if let Some(indirect_obj) = parse_indirect_ref_after_key(dict, b"/Length") {
-        let len_body = slice_indirect_object_inner(pdf, xref, indirect_obj, visited, false)?;
-        return parse_first_usize(&len_body)
-            .ok_or_else(|| PdfError::Parse("invalid indirect /Length integer".into()));
+    // Handle direct `/Length 1234` (including `+1234`) and indirect `/Length 9 0 R` chains
+    // (must resolve to a non-stream integer object; disallow cycles and indirect stream targets).
+    let val = find_dict_entry_unique(dict, b"/Length", "stream dictionary")?
+        .ok_or_else(|| PdfError::Parse("stream dictionary missing /Length".into()))?;
+    let mut current = val;
+    let mut hops = 0usize;
+    loop {
+        let start = skip_pdf_ws_and_comments(&current, 0);
+        let trimmed = &current[start..];
+        if let Some((indirect_obj, consumed)) = parse_leading_indirect_ref(trimmed)
+            && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
+        {
+            hops += 1;
+            if hops > MAX_INDIRECT_REF_CHAIN {
+                return Err(PdfError::Parse(format!(
+                    "indirect /Length reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN})"
+                )));
+            }
+            current = slice_indirect_object_inner(pdf, xref, indirect_obj, visited, false)?;
+            continue;
+        }
+        return parse_exact_usize(trimmed)
+            .ok_or_else(|| PdfError::Parse("invalid stream /Length integer".into()));
     }
-    parse_usize_after_key(dict, b"/Length")
-        .ok_or_else(|| PdfError::Parse("stream dictionary missing /Length".into()))
 }
 
 fn is_pdf_word_byte(b: u8) -> bool {
@@ -3624,12 +4130,30 @@ fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn parse_first_usize(buf: &[u8]) -> Option<usize> {
-    let start = skip_pdf_ws_and_comments(buf, 0);
+    let mut start = skip_pdf_ws_and_comments(buf, 0);
+    if buf.get(start) == Some(&b'+') {
+        start += 1;
+    }
     let mut end = start;
     while end < buf.len() && buf[end].is_ascii_digit() {
         end += 1;
     }
     if end == start || buf.get(end).copied().is_some_and(is_pdf_name_char) {
+        return None;
+    }
+    std::str::from_utf8(&buf[start..end]).ok()?.parse().ok()
+}
+
+fn parse_exact_usize(buf: &[u8]) -> Option<usize> {
+    let mut start = skip_pdf_ws_and_comments(buf, 0);
+    if buf.get(start) == Some(&b'+') {
+        start += 1;
+    }
+    let mut end = start;
+    while end < buf.len() && buf[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == start || skip_pdf_ws_and_comments(buf, end) != buf.len() {
         return None;
     }
     std::str::from_utf8(&buf[start..end]).ok()?.parse().ok()
@@ -3642,27 +4166,55 @@ fn is_pdf_null(buf: &[u8]) -> bool {
         && skip_pdf_ws_and_comments(buf, start + 4) == buf.len()
 }
 
-fn decode_pdf_name_bytes(bytes: &[u8]) -> String {
+fn skip_pdf_name_token(buf: &[u8], start: usize) -> usize {
+    if buf.get(start) != Some(&b'/') {
+        return start;
+    }
+    let mut end = start + 1;
+    while end < buf.len() && is_pdf_name_char(buf[end]) {
+        end += 1;
+    }
+    end
+}
+
+fn skip_pdf_regular_or_single(buf: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < buf.len() && is_pdf_name_char(buf[end]) {
+        end += 1;
+    }
+    if end == start {
+        (start + 1).min(buf.len())
+    } else {
+        end
+    }
+}
+
+fn decode_pdf_name_bytes(bytes: &[u8]) -> Option<String> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'#'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex, 16)
-        {
-            out.push(val);
-            i += 3;
-            continue;
+        if bytes[i] == b'#' {
+            if i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit()
+                && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(val) = u8::from_str_radix(hex, 16)
+                && val != 0
+            {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+            return None;
         }
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Parses a leading PDF Name token (`/...`), skipping whitespace and `%...` comments, and
-/// decoding ISO 32000-1 §7.3.5 `#XX` hex escapes.
+/// strictly decoding ISO 32000-1 §7.3.5 `#XX` hex escapes (rejecting non-hex escapes like `#+5`).
 fn parse_leading_pdf_name(buf: &[u8]) -> Option<(String, usize)> {
     let start = skip_pdf_ws_and_comments(buf, 0);
     if buf.get(start) != Some(&b'/') {
@@ -3672,7 +4224,7 @@ fn parse_leading_pdf_name(buf: &[u8]) -> Option<(String, usize)> {
     while end < buf.len() && is_pdf_name_char(buf[end]) {
         end += 1;
     }
-    let name = decode_pdf_name_bytes(&buf[start + 1..end]);
+    let name = decode_pdf_name_bytes(&buf[start + 1..end])?;
     Some((name, end))
 }
 
@@ -3680,46 +4232,20 @@ fn normalize_dict_key(key: &[u8]) -> Option<&str> {
     std::str::from_utf8(key.strip_prefix(b"/").unwrap_or(key)).ok()
 }
 
-fn find_dict_entries(dict: &[u8], key: &[u8]) -> Vec<Vec<u8>> {
-    let Some(target) = normalize_dict_key(key) else {
-        return Vec::new();
-    };
-    iter_dict_entries(dict)
-        .into_iter()
-        .filter_map(|(k, v)| (k == target).then_some(v))
-        .collect()
-}
-
-fn find_dict_entry(dict: &[u8], key: &[u8]) -> Option<Vec<u8>> {
-    let target = normalize_dict_key(key)?;
-    iter_dict_entries(dict)
-        .into_iter()
-        .find(|(k, v)| k == target && !is_pdf_null(v))
-        .map(|(_, v)| v)
-}
-
-fn parse_name_after_key(dict: &[u8], key: &[u8]) -> Option<String> {
-    let val = find_dict_entry(dict, key)?;
-    let (name, consumed) = parse_leading_pdf_name(&val)?;
-    if skip_pdf_ws_and_comments(&val, consumed) == val.len() {
-        Some(name)
-    } else {
-        None
-    }
-}
-
 /// Walks top-level `(decoded_key_name, value_bytes)` pairs inside a PDF dictionary `<< ... >>`,
-/// skipping PDF whitespace and `%...` comments between every token and decoding ISO 32000-1
-/// §7.3.5 `#XX` Name hex escapes on keys.
-fn iter_dict_entries(dict: &[u8]) -> Vec<(String, Vec<u8>)> {
+/// skipping PDF whitespace and `%...` comments between every token, decoding ISO 32000-1 §7.3.5
+/// `#XX` Name hex escapes on keys, and enforcing ISO 32000-1 §7.3.7 unique-key rejection.
+fn parse_dict_entries_unique(dict: &[u8], context: &str) -> PdfResult<Vec<(String, Vec<u8>)>> {
     let mut entries = Vec::new();
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     let start = skip_pdf_ws_and_comments(dict, 0);
     if !dict[start..].starts_with(b"<<") {
-        return entries;
+        return Err(PdfError::Parse(format!(
+            "expected PDF dictionary << ... >> in {context}"
+        )));
     }
-    let Some(dict_end) = find_dict_end(dict, start) else {
-        return entries;
-    };
+    let dict_end = find_dict_end(dict, start)
+        .ok_or_else(|| PdfError::Parse(format!("unclosed PDF dictionary in {context}")))?;
     let inner = &dict[start + 2..dict_end - 2];
     let mut i = 0;
     while i < inner.len() {
@@ -3727,26 +4253,38 @@ fn iter_dict_entries(dict: &[u8]) -> Vec<(String, Vec<u8>)> {
         if i >= inner.len() {
             break;
         }
-        let Some((key, key_consumed)) = parse_leading_pdf_name(&inner[i..]) else {
-            i += 1;
-            continue;
-        };
+        let (key, key_consumed) = parse_leading_pdf_name(&inner[i..]).ok_or_else(|| {
+            PdfError::Parse(format!("invalid PDF Name key in dictionary ({context})"))
+        })?;
+        if !seen_keys.insert(key.clone()) {
+            return Err(PdfError::Parse(format!(
+                "duplicate PDF dictionary key '/{key}' in {context} (ISO 32000-1 §7.3.7)"
+            )));
+        }
         i += key_consumed;
         i = skip_pdf_ws_and_comments(inner, i);
         if i >= inner.len() {
-            break;
+            return Err(PdfError::Parse(format!(
+                "dictionary key '/{key}' missing value in {context}"
+            )));
         }
         let val_start = i;
         let val_end = if inner[i..].starts_with(b"<<") {
-            find_dict_end(inner, i).unwrap_or(inner.len())
+            find_dict_end(inner, i).ok_or_else(|| {
+                PdfError::Parse(format!("unclosed nested dictionary under '/{key}' in {context}"))
+            })?
         } else if inner[i] == b'[' {
-            find_bracket_array_end(inner, i).unwrap_or(inner.len())
+            find_bracket_array_end(inner, i).ok_or_else(|| {
+                PdfError::Parse(format!("unclosed array under '/{key}' in {context}"))
+            })?
         } else if inner[i] == b'(' {
             skip_pdf_literal_string(inner, i)
         } else if inner[i] == b'<' {
             skip_pdf_hex_string(inner, i)
         } else if inner[i] == b'/' {
-            let (_, c) = parse_leading_pdf_name(&inner[i..]).unwrap_or((String::new(), 1));
+            let (_, c) = parse_leading_pdf_name(&inner[i..]).ok_or_else(|| {
+                PdfError::Parse(format!("invalid PDF Name value under '/{key}' in {context}"))
+            })?;
             i + c
         } else if let Some((_, c)) = parse_leading_indirect_ref(&inner[i..]) {
             i + c
@@ -3767,30 +4305,221 @@ fn iter_dict_entries(dict: &[u8]) -> Vec<(String, Vec<u8>)> {
         entries.push((key, inner[val_start..val_end].to_vec()));
         i = val_end;
     }
-    entries
+    Ok(entries)
 }
 
-fn parse_usize_after_key(dict: &[u8], key: &[u8]) -> Option<usize> {
-    let val = find_dict_entry(dict, key)?;
-    let start = skip_pdf_ws_and_comments(&val, 0);
-    let mut end = start;
-    while end < val.len() && val[end].is_ascii_digit() {
-        end += 1;
-    }
-    if end == start || skip_pdf_ws_and_comments(&val, end) != val.len() {
-        return None;
-    }
-    std::str::from_utf8(&val[start..end]).ok()?.parse().ok()
+fn find_dict_entries_unique(dict: &[u8], key: &[u8], context: &str) -> PdfResult<Vec<Vec<u8>>> {
+    let Some(target) = normalize_dict_key(key) else {
+        return Ok(Vec::new());
+    };
+    Ok(parse_dict_entries_unique(dict, context)?
+        .into_iter()
+        .filter_map(|(k, v)| (k == target).then_some(v))
+        .collect())
 }
 
-fn parse_indirect_ref_after_key(dict: &[u8], key: &[u8]) -> Option<usize> {
-    let val = find_dict_entry(dict, key)?;
-    let (obj, consumed) = parse_leading_indirect_ref(&val)?;
+fn find_dict_entry_unique(dict: &[u8], key: &[u8], context: &str) -> PdfResult<Option<Vec<u8>>> {
+    let Some(target) = normalize_dict_key(key) else {
+        return Ok(None);
+    };
+    Ok(parse_dict_entries_unique(dict, context)?
+        .into_iter()
+        .find(|(k, v)| k == target && !is_pdf_null(v))
+        .map(|(_, v)| v))
+}
+
+fn parse_name_after_key_unique(dict: &[u8], key: &[u8], context: &str) -> PdfResult<Option<String>> {
+    let Some(val) = find_dict_entry_unique(dict, key, context)? else {
+        return Ok(None);
+    };
+    let Some((name, consumed)) = parse_leading_pdf_name(&val) else {
+        return Ok(None);
+    };
     if skip_pdf_ws_and_comments(&val, consumed) == val.len() {
-        Some(obj)
+        Ok(Some(name))
     } else {
-        None
+        Ok(None)
     }
+}
+
+fn parse_usize_after_key_unique(
+    dict: &[u8],
+    key: &[u8],
+    context: &str,
+) -> PdfResult<Option<usize>> {
+    let Some(val) = find_dict_entry_unique(dict, key, context)? else {
+        return Ok(None);
+    };
+    Ok(parse_exact_usize(&val))
+}
+
+fn parse_indirect_ref_after_key_unique(
+    dict: &[u8],
+    key: &[u8],
+    context: &str,
+) -> PdfResult<Option<usize>> {
+    let Some(val) = find_dict_entry_unique(dict, key, context)? else {
+        return Ok(None);
+    };
+    let Some((obj, consumed)) = parse_leading_indirect_ref(&val) else {
+        return Ok(None);
+    };
+    if skip_pdf_ws_and_comments(&val, consumed) == val.len() {
+        Ok(Some(obj))
+    } else {
+        Ok(None)
+    }
+}
+
+fn parse_indirect_ref_after_key_strict(
+    dict: &[u8],
+    key: &[u8],
+    context: &str,
+) -> PdfResult<Option<usize>> {
+    let Some(val) = find_dict_entry_unique(dict, key, context)? else {
+        return Ok(None);
+    };
+    let Some((obj, consumed)) = parse_leading_indirect_ref(&val) else {
+        return Err(PdfError::Parse(format!(
+            "expected indirect reference in {context}"
+        )));
+    };
+    if skip_pdf_ws_and_comments(&val, consumed) == val.len() {
+        Ok(Some(obj))
+    } else {
+        Err(PdfError::Parse(format!(
+            "trailing tokens after indirect reference in {context}"
+        )))
+    }
+}
+
+/// Checks whether a PDF value is `null` or an indirect reference chain resolving to `null`.
+fn resolves_to_pdf_null(
+    val: &[u8],
+    xref: &BTreeMap<usize, usize>,
+    pdf: &[u8],
+) -> PdfResult<bool> {
+    let mut current = val.to_vec();
+    let mut chain_visited: BTreeSet<usize> = BTreeSet::new();
+    for _ in 0..=MAX_INDIRECT_REF_CHAIN {
+        let start = skip_pdf_ws_and_comments(&current, 0);
+        let trimmed = &current[start..];
+        if trimmed.is_empty() || is_pdf_null(trimmed) {
+            return Ok(true);
+        }
+        if let Some((obj_num, consumed)) = parse_leading_indirect_ref(trimmed)
+            && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
+        {
+            if !chain_visited.insert(obj_num) {
+                return Err(PdfError::Parse(format!(
+                    "cyclic indirect reference involving object {obj_num}"
+                )));
+            }
+            if chain_visited.len() > MAX_INDIRECT_REF_CHAIN {
+                return Err(PdfError::Parse(format!(
+                    "indirect reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN})"
+                )));
+            }
+            current = slice_indirect_object(pdf, xref, obj_num)?;
+            continue;
+        }
+        return Ok(false);
+    }
+    Err(PdfError::Parse(format!(
+        "indirect reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN})"
+    )))
+}
+
+/// Checks whether a PDF value resolves (possibly through indirect refs) to `null` or the exact PDF Name `/expected_name`.
+fn resolves_to_null_or_name(
+    val: &[u8],
+    expected_name: &str,
+    xref: &BTreeMap<usize, usize>,
+    pdf: &[u8],
+) -> PdfResult<bool> {
+    let mut current = val.to_vec();
+    let mut chain_visited: BTreeSet<usize> = BTreeSet::new();
+    for _ in 0..=MAX_INDIRECT_REF_CHAIN {
+        let start = skip_pdf_ws_and_comments(&current, 0);
+        let trimmed = &current[start..];
+        if trimmed.is_empty() || is_pdf_null(trimmed) {
+            return Ok(true);
+        }
+        if let Some((obj_num, consumed)) = parse_leading_indirect_ref(trimmed)
+            && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
+        {
+            if !chain_visited.insert(obj_num) {
+                return Err(PdfError::Parse(format!(
+                    "cyclic indirect reference involving object {obj_num}"
+                )));
+            }
+            if chain_visited.len() > MAX_INDIRECT_REF_CHAIN {
+                return Err(PdfError::Parse(format!(
+                    "indirect reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN})"
+                )));
+            }
+            current = slice_indirect_object(pdf, xref, obj_num)?;
+            continue;
+        }
+        if let Some((name, consumed)) = parse_leading_pdf_name(trimmed)
+            && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
+            && name == expected_name
+        {
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    Err(PdfError::Parse(format!(
+        "indirect reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN})"
+    )))
+}
+
+/// Resolves an optional non-negative integer dictionary entry (supporting signed `+N` and
+/// indirect reference chains). Returns `Ok(None)` if absent or resolving to `null`, and fails
+/// closed with `Err(PdfError::Parse(...))` if present and non-null yet fails integer parsing.
+fn resolve_optional_usize_after_key(
+    dict: &[u8],
+    key: &[u8],
+    xref: &BTreeMap<usize, usize>,
+    pdf: &[u8],
+    context: &str,
+) -> PdfResult<Option<usize>> {
+    let Some(val) = find_dict_entry_unique(dict, key, context)? else {
+        return Ok(None);
+    };
+    let mut current = val;
+    let mut chain_visited: BTreeSet<usize> = BTreeSet::new();
+    for _ in 0..=MAX_INDIRECT_REF_CHAIN {
+        let start = skip_pdf_ws_and_comments(&current, 0);
+        let trimmed = &current[start..];
+        if trimmed.is_empty() || is_pdf_null(trimmed) {
+            return Ok(None);
+        }
+        if let Some((obj_num, consumed)) = parse_leading_indirect_ref(trimmed)
+            && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
+        {
+            if !chain_visited.insert(obj_num) {
+                return Err(PdfError::Parse(format!(
+                    "cyclic indirect integer reference involving object {obj_num} in {context}"
+                )));
+            }
+            if chain_visited.len() > MAX_INDIRECT_REF_CHAIN {
+                return Err(PdfError::Parse(format!(
+                    "indirect integer reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN}) in {context}"
+                )));
+            }
+            let mut slice_visited = BTreeSet::new();
+            current = slice_indirect_object_inner(pdf, xref, obj_num, &mut slice_visited, false)?;
+            continue;
+        }
+        let n = parse_exact_usize(trimmed).ok_or_else(|| {
+            PdfError::Parse(format!("malformed integer value for {context}"))
+        })?;
+        return Ok(Some(n));
+    }
+    Err(PdfError::Parse(format!(
+        "indirect integer reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN}) in {context}"
+    )))
 }
 
 fn parse_leading_indirect_ref(buf: &[u8]) -> Option<(usize, usize)> {
@@ -3848,11 +4577,15 @@ fn extract_refs_from_bracket_array(buf: &[u8]) -> Vec<usize> {
             i = find_dict_end(inner, i).unwrap_or(inner.len());
         } else if inner[i] == b'<' {
             i = skip_pdf_hex_string(inner, i);
+        } else if inner[i] == b'/' {
+            i = skip_pdf_name_token(inner, i);
+        } else if inner[i] == b'[' {
+            i = find_bracket_array_end(inner, i).unwrap_or(inner.len());
         } else if let Some((obj, consumed)) = parse_leading_indirect_ref(&inner[i..]) {
             refs.push(obj);
             i += consumed;
         } else {
-            i += 1;
+            i = skip_pdf_regular_or_single(inner, i);
         }
     }
     refs
@@ -3880,119 +4613,315 @@ fn extract_dicts_or_refs_from_bracket_array(
         if inner[i..].starts_with(b"<<") {
             let end = find_dict_end(inner, i)
                 .ok_or_else(|| PdfError::Parse("unclosed inline dict inside PDF array".into()))?;
+            let _ = parse_dict_entries_unique(&inner[i..end], "inline dict inside PDF array")?;
             out.push(inner[i..end].to_vec());
             i = end;
-        } else if let Some((obj_num, consumed)) = parse_leading_indirect_ref(&inner[i..]) {
-            out.push(slice_indirect_object(pdf, xref, obj_num)?);
+        } else if let Some((_, consumed)) = parse_leading_indirect_ref(&inner[i..]) {
+            let ref_slice = &inner[i..i + consumed];
+            if let Some((dict_bytes, _)) =
+                resolve_dict_chain_unmarked(ref_slice, xref, pdf, "indirect entry in PDF array")?
+            {
+                out.push(dict_bytes);
+            }
             i += consumed;
         } else if inner[i] == b'(' {
             i = skip_pdf_literal_string(inner, i);
         } else if inner[i] == b'<' {
             i = skip_pdf_hex_string(inner, i);
+        } else if inner[i] == b'/' {
+            i = skip_pdf_name_token(inner, i);
+        } else if inner[i] == b'[' {
+            i = find_bracket_array_end(inner, i).unwrap_or(inner.len());
         } else {
-            i += 1;
+            i = skip_pdf_regular_or_single(inner, i);
         }
     }
     Ok(out)
 }
 
-fn resolve_dict_after_key(
+fn resolve_dict_after_key_unique(
     parent_dict: &[u8],
     key: &[u8],
     xref: &BTreeMap<usize, usize>,
     pdf: &[u8],
-    visited: &mut BTreeSet<usize>,
-) -> Option<Vec<u8>> {
-    let val = find_dict_entry(parent_dict, key)?;
-    let start = skip_pdf_ws_and_comments(&val, 0);
-    let after = &val[start..];
-    if after.starts_with(b"<<") {
-        let end = find_dict_end(after, 0)?;
-        Some(after[..end].to_vec())
-    } else if let Some((obj_num, consumed)) = parse_leading_indirect_ref(after)
-        && skip_pdf_ws_and_comments(after, consumed) == after.len()
-    {
-        if !visited.insert(obj_num) {
-            return None;
+    context: &str,
+) -> PdfResult<Option<Vec<u8>>> {
+    let Some(val) = find_dict_entry_unique(parent_dict, key, context)? else {
+        return Ok(None);
+    };
+    Ok(resolve_dict_chain_unmarked(&val, xref, pdf, context)?.map(|(bytes, _)| bytes))
+}
+
+fn resolve_array_value_strict(
+    val: &[u8],
+    xref: &BTreeMap<usize, usize>,
+    pdf: &[u8],
+    visited_objs: &mut BTreeSet<(PdfObjRole, usize)>,
+    role: PdfObjRole,
+    context: &str,
+) -> PdfResult<Option<Vec<u8>>> {
+    let mut current = val.to_vec();
+    let mut chain_visited: BTreeSet<usize> = BTreeSet::new();
+    let mut resolved_obj: Option<usize> = None;
+
+    for _ in 0..=MAX_INDIRECT_REF_CHAIN {
+        let start = skip_pdf_ws_and_comments(&current, 0);
+        let trimmed = &current[start..];
+        if trimmed.is_empty() || is_pdf_null(trimmed) {
+            return Ok(None);
         }
-        slice_indirect_object(pdf, xref, obj_num).ok()
-    } else {
-        None
-    }
-}
-
-fn resolve_array_bytes_after_key(
-    parent_dict: &[u8],
-    key: &[u8],
-    xref: &BTreeMap<usize, usize>,
-    pdf: &[u8],
-    visited: &mut BTreeSet<usize>,
-) -> Option<Vec<u8>> {
-    let val = find_dict_entry(parent_dict, key)?;
-    let start = skip_pdf_ws_and_comments(&val, 0);
-    let after = &val[start..];
-    if after.starts_with(b"[") {
-        let end = find_bracket_array_end(after, 0)?;
-        Some(after[..end].to_vec())
-    } else if let Some((obj_num, consumed)) = parse_leading_indirect_ref(after)
-        && skip_pdf_ws_and_comments(after, consumed) == after.len()
-    {
-        if !visited.insert(obj_num) {
-            return None;
+        if let Some((obj_num, consumed)) = parse_leading_indirect_ref(trimmed)
+            && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
+        {
+            if !chain_visited.insert(obj_num) {
+                return Err(PdfError::Parse(format!(
+                    "cyclic indirect array reference involving object {obj_num} in {context}"
+                )));
+            }
+            if chain_visited.len() > MAX_INDIRECT_REF_CHAIN {
+                return Err(PdfError::Parse(format!(
+                    "indirect array reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN}) in {context}"
+                )));
+            }
+            if visited_objs.contains(&(role, obj_num)) {
+                return Ok(None);
+            }
+            let mut slice_visited = BTreeSet::new();
+            current = slice_indirect_object_inner(pdf, xref, obj_num, &mut slice_visited, false)?;
+            resolved_obj = Some(obj_num);
+            continue;
         }
-        slice_indirect_object(pdf, xref, obj_num).ok()
-    } else {
-        None
+        if trimmed.starts_with(b"[") {
+            let end = find_bracket_array_end(trimmed, 0)
+                .ok_or_else(|| PdfError::Parse(format!("unclosed PDF array in {context}")))?;
+            if resolved_obj.is_none()
+                && skip_pdf_ws_and_comments(trimmed, end) != trimmed.len()
+            {
+                return Err(PdfError::Parse(format!(
+                    "trailing tokens after inline array in {context}"
+                )));
+            }
+            for id in chain_visited {
+                visited_objs.insert((role, id));
+            }
+            return Ok(Some(trimmed[..end].to_vec()));
+        }
+        return Err(PdfError::Parse(format!(
+            "expected PDF array or indirect reference in {context}"
+        )));
     }
+    Err(PdfError::Parse(format!(
+        "indirect array reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN}) in {context}"
+    )))
 }
 
-fn resolve_array_refs_after_key(
+fn resolve_array_bytes_after_key_unique(
     parent_dict: &[u8],
     key: &[u8],
     xref: &BTreeMap<usize, usize>,
     pdf: &[u8],
-    visited: &mut BTreeSet<usize>,
-) -> Vec<usize> {
-    let Some(arr) = resolve_array_bytes_after_key(parent_dict, key, xref, pdf, visited) else {
-        return Vec::new();
+    context: &str,
+) -> PdfResult<Option<Vec<u8>>> {
+    let Some(val) = find_dict_entry_unique(parent_dict, key, context)? else {
+        return Ok(None);
     };
-    extract_refs_from_bracket_array(&arr)
+    let mut current = val;
+    let mut chain_visited: BTreeSet<usize> = BTreeSet::new();
+    for _ in 0..=MAX_INDIRECT_REF_CHAIN {
+        let start = skip_pdf_ws_and_comments(&current, 0);
+        let trimmed = &current[start..];
+        if trimmed.is_empty() || is_pdf_null(trimmed) {
+            return Ok(None);
+        }
+        if let Some((obj_num, consumed)) = parse_leading_indirect_ref(trimmed)
+            && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
+        {
+            if !chain_visited.insert(obj_num) {
+                return Err(PdfError::Parse(format!(
+                    "cyclic indirect array reference involving object {obj_num} in {context}"
+                )));
+            }
+            if chain_visited.len() > MAX_INDIRECT_REF_CHAIN {
+                return Err(PdfError::Parse(format!(
+                    "indirect array reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN}) in {context}"
+                )));
+            }
+            let mut slice_visited = BTreeSet::new();
+            current = slice_indirect_object_inner(pdf, xref, obj_num, &mut slice_visited, false)?;
+            continue;
+        }
+        if trimmed.starts_with(b"[") {
+            let end = find_bracket_array_end(trimmed, 0)
+                .ok_or_else(|| PdfError::Parse(format!("unclosed PDF array in {context}")))?;
+            if skip_pdf_ws_and_comments(trimmed, end) != trimmed.len() {
+                return Err(PdfError::Parse(format!(
+                    "trailing tokens after array in {context}"
+                )));
+            }
+            return Ok(Some(trimmed[..end].to_vec()));
+        }
+        return Err(PdfError::Parse(format!(
+            "expected PDF array or indirect reference in {context}"
+        )));
+    }
+    Err(PdfError::Parse(format!(
+        "indirect array reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN}) in {context}"
+    )))
 }
 
-fn extract_name_tree_pairs_from_bracket_array(buf: &[u8]) -> Vec<(Option<String>, usize)> {
-    let Some(arr_start) = find_byte_outside_strings(buf, b'[') else {
-        return Vec::new();
+fn resolve_array_refs_after_key_unique(
+    parent_dict: &[u8],
+    key: &[u8],
+    xref: &BTreeMap<usize, usize>,
+    pdf: &[u8],
+    context: &str,
+) -> PdfResult<Vec<usize>> {
+    let Some(arr) = resolve_array_bytes_after_key_unique(parent_dict, key, xref, pdf, context)?
+    else {
+        return Ok(Vec::new());
     };
-    let Some(arr_end) = find_bracket_array_end(buf, arr_start) else {
-        return Vec::new();
+    Ok(extract_refs_from_bracket_array(&arr))
+}
+
+fn resolve_pdf_string_value_strict(
+    val: &[u8],
+    xref: &BTreeMap<usize, usize>,
+    pdf: &[u8],
+    context: &str,
+) -> PdfResult<Option<String>> {
+    let mut current = val.to_vec();
+    let mut chain_visited: BTreeSet<usize> = BTreeSet::new();
+    for _ in 0..=MAX_INDIRECT_REF_CHAIN {
+        let start = skip_pdf_ws_and_comments(&current, 0);
+        let trimmed = &current[start..];
+        if trimmed.is_empty() || is_pdf_null(trimmed) {
+            return Ok(None);
+        }
+        if let Some((obj_num, consumed)) = parse_leading_indirect_ref(trimmed)
+            && skip_pdf_ws_and_comments(trimmed, consumed) == trimmed.len()
+        {
+            if !chain_visited.insert(obj_num) {
+                return Err(PdfError::Parse(format!(
+                    "cyclic indirect string reference involving object {obj_num} in {context}"
+                )));
+            }
+            if chain_visited.len() > MAX_INDIRECT_REF_CHAIN {
+                return Err(PdfError::Parse(format!(
+                    "indirect string reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN}) in {context}"
+                )));
+            }
+            let mut slice_visited = BTreeSet::new();
+            current = slice_indirect_object_inner(pdf, xref, obj_num, &mut slice_visited, false)?;
+            continue;
+        }
+        let Some((s, consumed)) = parse_leading_pdf_string(trimmed) else {
+            return Err(PdfError::Parse(format!(
+                "expected PDF string in {context}"
+            )));
+        };
+        if skip_pdf_ws_and_comments(trimmed, consumed) != trimmed.len() {
+            return Err(PdfError::Parse(format!(
+                "trailing tokens after PDF string in {context}"
+            )));
+        }
+        return Ok(Some(s));
+    }
+    Err(PdfError::Parse(format!(
+        "indirect string reference chain exceeds maximum depth ({MAX_INDIRECT_REF_CHAIN}) in {context}"
+    )))
+}
+
+fn extract_pdf_string_value_strict(
+    dict: &[u8],
+    key: &[u8],
+    xref: &BTreeMap<usize, usize>,
+    pdf: &[u8],
+    context: &str,
+) -> PdfResult<Option<String>> {
+    let Some(val) = find_dict_entry_unique(dict, key, context)? else {
+        return Ok(None);
     };
+    resolve_pdf_string_value_strict(&val, xref, pdf, context)
+}
+
+/// Strictly parses a `/Names` name-tree leaf array as alternating `(PDFString, IndirectRef)`
+/// pairs (resolving indirect string keys if referenced), failing closed on PDF Names, non-string
+/// keys, missing values (odd element count), or non-reference values.
+fn extract_name_tree_pairs_from_bracket_array(
+    buf: &[u8],
+    xref: &BTreeMap<usize, usize>,
+    pdf: &[u8],
+) -> PdfResult<Vec<(String, usize)>> {
+    let arr_start = skip_pdf_ws_and_comments(buf, 0);
+    if buf.get(arr_start) != Some(&b'[') {
+        return Err(PdfError::Parse(
+            "expected bracket array in /Names /EmbeddedFiles leaf".into(),
+        ));
+    }
+    let arr_end = find_bracket_array_end(buf, arr_start)
+        .ok_or_else(|| PdfError::Parse("unclosed /Names /EmbeddedFiles leaf array".into()))?;
     let inner = &buf[arr_start + 1..arr_end - 1];
     let mut pairs = Vec::new();
     let mut i = 0;
-    let mut pending_key: Option<String> = None;
     while i < inner.len() {
         i = skip_pdf_ws_and_comments(inner, i);
         if i >= inner.len() {
             break;
         }
-        if inner[i] == b'(' || (inner[i] == b'<' && inner.get(i + 1) != Some(&b'<')) {
-            if let Some((decoded, consumed)) = parse_leading_pdf_string(&inner[i..]) {
-                pending_key = Some(decoded);
-                i += consumed;
-            } else {
-                i += 1;
-            }
-        } else if let Some((obj, consumed)) = parse_leading_indirect_ref(&inner[i..]) {
-            pairs.push((pending_key.take(), obj));
+        // 1. Key element MUST be a PDF string (literal or hex) or an indirect ref resolving to a PDF string.
+        let key_str = if inner[i] == b'(' || (inner[i] == b'<' && inner.get(i + 1) != Some(&b'<')) {
+            let (decoded, consumed) = parse_leading_pdf_string(&inner[i..]).ok_or_else(|| {
+                PdfError::Parse("malformed PDF string key in /Names /EmbeddedFiles array".into())
+            })?;
             i += consumed;
-        } else if inner[i..].starts_with(b"<<") {
-            i = find_dict_end(inner, i).unwrap_or(inner.len());
-            pending_key = None;
+            decoded
+        } else if let Some((_, consumed)) = parse_leading_indirect_ref(&inner[i..]) {
+            let ref_slice = &inner[i..i + consumed];
+            i += consumed;
+            resolve_pdf_string_value_strict(
+                ref_slice,
+                xref,
+                pdf,
+                "/Names /EmbeddedFiles indirect key",
+            )?
+            .ok_or_else(|| {
+                PdfError::Parse(
+                    "null or missing string key in /Names /EmbeddedFiles leaf array".into(),
+                )
+            })?
+        } else if inner[i] == b'/' {
+            let _ = parse_leading_pdf_name(&inner[i..]);
+            return Err(PdfError::Parse(
+                "non-string PDF Name key in /Names /EmbeddedFiles leaf array".into(),
+            ));
         } else {
-            i += 1;
+            return Err(PdfError::Parse(
+                "missing or non-string key in /Names /EmbeddedFiles leaf array".into(),
+            ));
+        };
+
+        // 2. Value element MUST be present (even element count) and MUST be an indirect reference.
+        i = skip_pdf_ws_and_comments(inner, i);
+        if i >= inner.len() {
+            return Err(PdfError::Parse(format!(
+                "odd element count in /Names /EmbeddedFiles leaf array (missing value for key '{key_str}')"
+            )));
         }
+        if inner[i] == b'/' {
+            let _ = parse_leading_pdf_name(&inner[i..]);
+            return Err(PdfError::Parse(format!(
+                "non-reference PDF Name value for key '{key_str}' in /Names /EmbeddedFiles leaf array"
+            )));
+        }
+        let Some((val_obj, consumed)) = parse_leading_indirect_ref(&inner[i..]) else {
+            return Err(PdfError::Parse(format!(
+                "expected indirect reference value for key '{key_str}' in /Names /EmbeddedFiles leaf array"
+            )));
+        };
+        pairs.push((key_str, val_obj));
+        i += consumed;
     }
-    pairs
+    Ok(pairs)
 }
 
 fn collect_name_tree_entries(
@@ -4000,24 +4929,44 @@ fn collect_name_tree_entries(
     xref: &BTreeMap<usize, usize>,
     pdf: &[u8],
     visited: &mut BTreeSet<usize>,
-    out: &mut Vec<(Option<String>, usize)>,
-) {
-    if let Some(names_arr) =
-        resolve_array_bytes_after_key(node_dict, b"/Names", xref, pdf, visited)
-    {
-        for (name_opt, obj_ref) in extract_name_tree_pairs_from_bracket_array(&names_arr) {
-            if !out.iter().any(|(_, existing)| *existing == obj_ref) {
-                out.push((name_opt, obj_ref));
-            }
-        }
-    }
-    for kid in resolve_array_refs_after_key(node_dict, b"/Kids", xref, pdf, visited) {
-        if visited.insert(kid)
-            && let Ok(kid_body) = slice_indirect_object(pdf, xref, kid)
+    seen_tree_keys: &mut BTreeSet<String>,
+    out: &mut Vec<(String, usize)>,
+) -> PdfResult<()> {
+    let _ = parse_dict_entries_unique(node_dict, "/Names /EmbeddedFiles tree node")?;
+    if let Some(names_arr) = resolve_array_bytes_after_key_unique(
+        node_dict,
+        b"/Names",
+        xref,
+        pdf,
+        "/Names /EmbeddedFiles /Names",
+    )? {
+        for (name_key, obj_ref) in
+            extract_name_tree_pairs_from_bracket_array(&names_arr, xref, pdf)?
         {
-            collect_name_tree_entries(&kid_body, xref, pdf, visited, out);
+            if !seen_tree_keys.insert(name_key.clone()) {
+                return Err(PdfError::Parse(format!(
+                    "duplicate key '{name_key}' in /Names /EmbeddedFiles name tree"
+                )));
+            }
+            out.push((name_key, obj_ref));
         }
     }
+    for kid in resolve_array_refs_after_key_unique(
+        node_dict,
+        b"/Kids",
+        xref,
+        pdf,
+        "/Names /EmbeddedFiles /Kids",
+    )? {
+        if !visited.insert(kid) {
+            return Err(PdfError::Parse(format!(
+                "cyclic /Names /EmbeddedFiles /Kids reference involving object {kid}"
+            )));
+        }
+        let kid_body = slice_indirect_object(pdf, xref, kid)?;
+        collect_name_tree_entries(&kid_body, xref, pdf, visited, seen_tree_keys, out)?;
+    }
+    Ok(())
 }
 
 fn collect_embedded_files_with_names_from_catalog(
@@ -4025,15 +4974,29 @@ fn collect_embedded_files_with_names_from_catalog(
     xref: &BTreeMap<usize, usize>,
     pdf: &[u8],
     visited: &mut BTreeSet<usize>,
-) -> Vec<(Option<String>, usize)> {
+) -> PdfResult<Vec<(String, usize)>> {
     let mut entries = Vec::new();
-    if let Some(names_dict) = resolve_dict_after_key(catalog, b"/Names", xref, pdf, visited)
-        && let Some(ef_dict) =
-            resolve_dict_after_key(&names_dict, b"/EmbeddedFiles", xref, pdf, visited)
+    let mut seen_tree_keys = BTreeSet::new();
+    if let Some(names_dict) =
+        resolve_dict_after_key_unique(catalog, b"/Names", xref, pdf, "Catalog /Names")?
+        && let Some(ef_dict) = resolve_dict_after_key_unique(
+            &names_dict,
+            b"/EmbeddedFiles",
+            xref,
+            pdf,
+            "Catalog /Names /EmbeddedFiles",
+        )?
     {
-        collect_name_tree_entries(&ef_dict, xref, pdf, visited, &mut entries);
+        collect_name_tree_entries(
+            &ef_dict,
+            xref,
+            pdf,
+            visited,
+            &mut seen_tree_keys,
+            &mut entries,
+        )?;
     }
-    entries
+    Ok(entries)
 }
 
 const XMP_NS_META: &str = "adobe:ns:meta/";
@@ -4313,7 +5276,7 @@ fn parse_and_verify_pdfa3_xmp(raw_xmp: &str) -> PdfResult<String> {
                             "duplicate XML attribute '{attr_name}' in XMP"
                         )));
                     }
-                    attrs.push((attr_name, xml_unescape(raw_val)));
+                    attrs.push((attr_name, xml_unescape(raw_val)?));
                 }
                 i = j;
 
@@ -4360,11 +5323,18 @@ fn parse_and_verify_pdfa3_xmp(raw_xmp: &str) -> PdfResult<String> {
 
                 let mut resolved_attrs: Vec<(Option<String>, String, String)> =
                     Vec::with_capacity(attrs.len());
+                let mut seen_expanded_attrs: BTreeSet<(Option<String>, String)> = BTreeSet::new();
                 for (aname, aval) in attrs {
                     if aname == "xmlns" || aname.starts_with("xmlns:") {
                         continue;
                     }
                     let (ans, alocal) = resolve_xml_qname(aname, &ns_bindings, true)?;
+                    if !seen_expanded_attrs.insert((ans.clone(), alocal.clone())) {
+                        return Err(PdfError::Parse(format!(
+                            "duplicate expanded XML attribute '{{{}}}{alocal}' in XMP (XML Namespaces 1.0 §6.3)",
+                            ans.as_deref().unwrap_or("")
+                        )));
+                    }
                     resolved_attrs.push((ans, alocal, aval));
                 }
 
@@ -4390,12 +5360,20 @@ fn parse_and_verify_pdfa3_xmp(raw_xmp: &str) -> PdfResult<String> {
                     && elem_ns.as_deref() == Some(XMP_NS_RDF)
                     && elem_local == "Description";
 
-                let is_doc_description = is_top_description
-                    && !resolved_attrs.iter().any(|(ans, alocal, aval)| {
-                        ans.as_deref() == Some(XMP_NS_RDF)
-                            && alocal == "about"
-                            && !aval.trim().is_empty()
-                    });
+                let has_empty_rdf_about = resolved_attrs.iter().any(|(ans, alocal, aval)| {
+                    ans.as_deref() == Some(XMP_NS_RDF) && alocal == "about" && aval.is_empty()
+                });
+                let has_rdf_id_or_node_id = resolved_attrs.iter().any(|(ans, alocal, _)| {
+                    ans.as_deref() == Some(XMP_NS_RDF)
+                        && (alocal == "ID" || alocal == "nodeID")
+                });
+                if is_top_description && has_rdf_id_or_node_id {
+                    return Err(PdfError::Parse(
+                        "XMP document-level <rdf:Description> forbids rdf:ID and rdf:nodeID attributes"
+                            .into(),
+                    ));
+                }
+                let is_doc_description = is_top_description && has_empty_rdf_about;
 
                 // Attribute shorthand properties on a document-level `<rdf:Description>`.
                 if is_doc_description {
@@ -4445,7 +5423,7 @@ fn parse_and_verify_pdfa3_xmp(raw_xmp: &str) -> PdfResult<String> {
                 return Err(PdfError::Parse("illegal ']]>' in XML text in XMP".into()));
             }
             if let Some(top) = stack.last_mut() {
-                top.text.push_str(&xml_unescape(chunk));
+                top.text.push_str(&xml_unescape(chunk)?);
             } else if !chunk.bytes().all(is_xml_ws) {
                 return Err(PdfError::Parse(
                     "unexpected character data outside root XML element in XMP".into(),
@@ -4493,48 +5471,84 @@ fn parse_and_verify_pdfa3_xmp(raw_xmp: &str) -> PdfResult<String> {
     Ok(doc_filename)
 }
 
-fn xml_unescape(s: &str) -> String {
+fn validate_xml10_char_ref(cp: u32, entity: &str) -> PdfResult<char> {
+    if matches!(
+        cp,
+        0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0xD800..=0xDFFF | 0xFFFE | 0xFFFF
+    ) {
+        return Err(PdfError::Parse(format!(
+            "illegal XML 1.0 character reference '&{entity};' (U+{cp:04X}) in XMP"
+        )));
+    }
+    char::from_u32(cp).ok_or_else(|| {
+        PdfError::Parse(format!(
+            "invalid Unicode codepoint in XML character reference '&{entity};' in XMP"
+        ))
+    })
+}
+
+fn xml_unescape(s: &str) -> PdfResult<String> {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let tail = &rest[amp + 1..];
-        if let Some(semi) = tail.find(';') {
-            let entity = &tail[..semi];
-            match entity {
-                "amp" => out.push('&'),
-                "lt" => out.push('<'),
-                "gt" => out.push('>'),
-                "quot" => out.push('"'),
-                "apos" => out.push('\''),
-                num if num.starts_with("#x") || num.starts_with("#X") => {
-                    if let Ok(cp) = u32::from_str_radix(&num[2..], 16)
-                        && let Some(ch) = char::from_u32(cp)
-                    {
-                        out.push(ch);
-                    }
-                }
-                num if num.starts_with('#') => {
-                    if let Ok(cp) = num[1..].parse::<u32>()
-                        && let Some(ch) = char::from_u32(cp)
-                    {
-                        out.push(ch);
-                    }
-                }
-                _ => {
-                    out.push('&');
-                    out.push_str(entity);
-                    out.push(';');
-                }
-            }
-            rest = &tail[semi + 1..];
-        } else {
-            out.push('&');
-            rest = tail;
+        let Some(semi) = tail.find(';') else {
+            return Err(PdfError::Parse("unescaped bare '&' in XMP XML".into()));
+        };
+        let entity = &tail[..semi];
+        if entity.contains('&') {
+            return Err(PdfError::Parse("unescaped bare '&' in XMP XML".into()));
         }
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            num if num.starts_with("#x") => {
+                let digits = &num[2..];
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(PdfError::Parse(format!(
+                        "invalid hex XML character reference '&{entity};' in XMP"
+                    )));
+                }
+                let cp = u32::from_str_radix(digits, 16).map_err(|_| {
+                    PdfError::Parse(format!(
+                        "out-of-range hex XML character reference '&{entity};' in XMP"
+                    ))
+                })?;
+                out.push(validate_xml10_char_ref(cp, entity)?);
+            }
+            num if num.starts_with("#X") => {
+                return Err(PdfError::Parse(format!(
+                    "illegal uppercase '#X' XML character reference '&{entity};' in XMP (XML 1.0 §4.1)"
+                )));
+            }
+            num if num.starts_with('#') => {
+                let digits = &num[1..];
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(PdfError::Parse(format!(
+                        "invalid decimal XML character reference '&{entity};' in XMP"
+                    )));
+                }
+                let cp = digits.parse::<u32>().map_err(|_| {
+                    PdfError::Parse(format!(
+                        "out-of-range decimal XML character reference '&{entity};' in XMP"
+                    ))
+                })?;
+                out.push(validate_xml10_char_ref(cp, entity)?);
+            }
+            _ => {
+                return Err(PdfError::Parse(format!(
+                    "unknown XML entity reference '&{entity};' in XMP"
+                )));
+            }
+        }
+        rest = &tail[semi + 1..];
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 pub(crate) fn decode_winansi_byte(b: u8) -> char {
@@ -4640,25 +5654,22 @@ fn parse_leading_pdf_string(buf: &[u8]) -> Option<(String, usize)> {
         let close = after.iter().position(|&b| b == b'>')?;
         let hex_str = std::str::from_utf8(&after[1..close]).ok()?;
         let hex_clean: String = hex_str.chars().filter(|c| !c.is_whitespace()).collect();
-        let mut bytes = Vec::with_capacity(hex_clean.len() / 2);
         let chars: Vec<u8> = hex_clean.bytes().collect();
+        if !chars.iter().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(chars.len().div_ceil(2));
         let mut i = 0;
         while i + 1 < chars.len() {
             let pair = std::str::from_utf8(&chars[i..i + 2]).ok()?;
             bytes.push(u8::from_str_radix(pair, 16).ok()?);
             i += 2;
         }
+        if i < chars.len() {
+            let nibble = (chars[i] as char).to_digit(16)? as u8;
+            bytes.push(nibble << 4);
+        }
         Some((decode_pdf_text_bytes(&bytes), start + close + 1))
-    } else {
-        None
-    }
-}
-
-fn extract_pdf_string_value(dict: &[u8], key: &[u8]) -> Option<String> {
-    let val = find_dict_entry(dict, key)?;
-    let (s, consumed) = parse_leading_pdf_string(&val)?;
-    if skip_pdf_ws_and_comments(&val, consumed) == val.len() {
-        Some(s)
     } else {
         None
     }

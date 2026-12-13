@@ -1,7 +1,7 @@
 //! The catalog (`parts.json`): parts, their models, prints, documents and bills of materials,
 //! in the spellings PROJECT.md names.
 use crate::json::{self, Node};
-use crate::{BomItem, Document, Group, Kind, Model, Part, PrintRef, PrintSource, Problem, join, valid_id};
+use crate::{BomItem, Buy, Document, Group, Kind, Model, Part, PrintRef, PrintSource, Problem, join, valid_id};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -191,9 +191,10 @@ impl Reader<'_> {
                 }
             },
         };
+        // An unstated unit is left empty here and becomes its part's unit in `units`.
         let unit = match node.get("unit") {
             Some(u) => self.text(u, "unit", "unit").ok()?,
-            None => "ea".into(),
+            None => String::new(),
         };
         let solids = self.solids(node, "a bom entry");
         let note = node.get("note").and_then(|n| self.text(n, "note", "note").ok());
@@ -206,6 +207,38 @@ impl Reader<'_> {
             more: Self::more(node, &["part", "material", "quantity", "unit", "solids", "bodies", "note"]),
             line: Some(node.line),
         })
+    }
+
+    /// A number that may not be below `least`; `None` when absent or not one, the second
+    /// reported.
+    fn number(&mut self, node: &Node, key: &str, what: &str, least: f64, above: bool) -> Result<Option<f64>, ()> {
+        let Some(value) = node.get(key) else { return Ok(None) };
+        match value.as_f64() {
+            Some(n) if n.is_finite() && (n > least || (!above && n == least)) => Ok(Some(n)),
+            _ => {
+                let bound = if above { format!("above {least}") } else { format!("{least} or more") };
+                self.problem(value.line, key, format!("{what} must be a number {bound}"));
+                Err(())
+            }
+        }
+    }
+
+    fn optional_text(&mut self, node: &Node, key: &str, what: &str) -> Option<String> {
+        node.get(key).and_then(|n| self.text(n, key, what).ok())
+    }
+
+    fn buy(&mut self, node: &Node, id: &str) -> Option<Buy> {
+        let node = self.object(node, "buy", "each buy entry")?;
+        let from = self.optional_text(node, "from", "buy.from");
+        let number = self.optional_text(node, "number", "buy.number");
+        let url = self.optional_text(node, "url", "buy.url");
+        let checked = self.optional_text(node, "checked", "buy.checked");
+        let note = self.optional_text(node, "note", "buy.note");
+        let price = self.number(node, "price", &format!("the price of {id}"), 0.0, false);
+        let pack = self.number(node, "pack", &format!("the pack of {id}"), 0.0, true);
+        let lead_days = self.number(node, "lead_days", &format!("the lead_days of {id}"), 0.0, false);
+        let more = Self::more(node, &["from", "number", "url", "price", "pack", "lead_days", "checked", "note"]);
+        Some(Buy { from, number, url, price: price.ok()?, pack: pack.ok()?.unwrap_or(1.0), lead_days: lead_days.ok()?, checked, note, more })
     }
 
     fn part(&mut self, node: &Node) -> Option<Part> {
@@ -271,9 +304,17 @@ impl Reader<'_> {
             },
         };
         let maker_number = self.either(node, &["maker_number", "manufacturer_number"], &format!("part {id}")).and_then(|(n, key)| self.text(n, &key, &key).ok());
+        // An unstated unit is left empty here and is settled in `units`.
+        let unit = self.optional_text(node, "unit", "unit").unwrap_or_default();
+        let buy = match node.get("buy") {
+            None => Vec::new(),
+            Some(b) if b.as_object().is_some() => self.buy(b, &id).into_iter().collect(),
+            Some(b) => self.list(b, "buy", "buy").iter().filter_map(|entry| self.buy(entry, &id)).collect(),
+        };
+        let labor_minutes = self.number(node, "labor_minutes", &format!("the labor_minutes of {id}"), 0.0, false).unwrap_or(None);
         let known = [
             "id", "name", "shortName", "short_name", "description", "kind", "aliases", "models", "prints", "documents", "bom",
-            "maker_number", "manufacturer_number",
+            "maker_number", "manufacturer_number", "unit", "buy", "labor_minutes",
         ];
         Some(Part {
             id,
@@ -287,6 +328,9 @@ impl Reader<'_> {
             bom,
             bom_more,
             maker_number,
+            unit,
+            buy,
+            labor_minutes,
             more: Self::more(node, &known),
             line: Some(node.line),
             folder: None,
@@ -343,6 +387,47 @@ pub fn read(text: &str, file: &str, base: &str) -> (Option<Catalog>, Vec<Problem
         }
     }
     (Some(catalog), reader.problems)
+}
+
+/// Settles every unit the catalog leaves unstated. A part that states no `unit` is counted in
+/// the one unit the `bom` lines naming it state, else in `ea`; a `bom` line that states none
+/// counts in its part's unit. A line stating another unit than its part states is a problem,
+/// since no unit is converted to another.
+pub fn units(catalog: &mut Catalog, file: &str) -> Vec<Problem> {
+    let mut stated: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for item in catalog.parts.iter().flat_map(|p| &p.bom) {
+        if !item.unit.is_empty() {
+            stated.entry(item.part.clone()).or_default().insert(item.unit.clone());
+        }
+    }
+    let mut declared: BTreeMap<String, bool> = BTreeMap::new();
+    for part in &mut catalog.parts {
+        declared.insert(part.id.clone(), !part.unit.is_empty());
+        if part.unit.is_empty() {
+            part.unit = match stated.get(&part.id) {
+                Some(units) if units.len() == 1 => units.iter().next().cloned().unwrap_or_default(),
+                _ => "ea".into(),
+            };
+        }
+    }
+    let units: BTreeMap<String, String> = catalog.parts.iter().map(|p| (p.id.clone(), p.unit.clone())).collect();
+    let mut problems = Vec::new();
+    for part in &mut catalog.parts {
+        for item in &mut part.bom {
+            let counted = units.get(&item.part);
+            if item.unit.is_empty() {
+                item.unit = counted.cloned().unwrap_or_else(|| "ea".into());
+            } else if let Some(counted) = counted.filter(|u| declared.get(&item.part) == Some(&true) && **u != item.unit) {
+                problems.push(Problem {
+                    file: file.into(),
+                    line: item.line,
+                    key: Some("unit".into()),
+                    message: format!("part {} lists {} in {}, and {} is counted in {counted}; bomcad converts no units", part.id, item.part, item.unit, item.part),
+                });
+            }
+        }
+    }
+    problems
 }
 
 /// Problems of the catalog as a whole: bom entries and roots naming no part, and parts that
@@ -424,7 +509,9 @@ mod tests {
     fn one(text: &str) -> Catalog {
         let (catalog, problems) = read(text, "parts.json", ".");
         assert_eq!(problems, vec![], "{text}");
-        catalog.unwrap()
+        let mut catalog = catalog.unwrap();
+        assert_eq!(units(&mut catalog, "parts.json"), vec![], "{text}");
+        catalog
     }
 
     #[test]
@@ -556,5 +643,63 @@ mod tests {
                 (Some(5), "part self contains itself: self → self".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn units_prices_and_labor_read() {
+        let catalog = one(
+            r#"{"schema": 1, "parts": [
+  {"id": "kit", "name": "Kit", "kind": "assembly", "labor_minutes": 12,
+   "bom": [{"part": "shell", "quantity": 1}, {"part": "screw", "quantity": 4}, {"part": "wire", "quantity": 0.5, "unit": "m"}]},
+  {"id": "shell", "name": "Shell", "kind": "made", "labor_minutes": 2.5, "bom": [{"part": "resin", "quantity": 40}]},
+  {"id": "resin", "name": "Resin", "kind": "bought", "unit": "g",
+   "buy": {"from": "Resin Co", "price": 30, "pack": 1000, "lead_days": 5, "checked": "2026-12-01", "sku_family": "R"}},
+  {"id": "screw", "name": "Screw", "kind": "bought",
+   "buy": [{"from": "Fastener Depot", "number": "S-50", "url": "https://example.com/s", "price": 4.2, "pack": 50, "note": "box"}, {"from": "Corner Hardware"}]},
+  {"id": "wire", "name": "Wire", "kind": "bought"}
+]}"#,
+        );
+        let [kit, shell, resin, screw, wire] = &catalog.parts[..] else { panic!() };
+        assert_eq!((kit.unit.as_str(), kit.labor_minutes), ("ea", Some(12.0)));
+        assert_eq!(shell.labor_minutes, Some(2.5));
+        assert_eq!(shell.bom[0].unit, "g", "a line that states no unit counts in its part's");
+        assert_eq!(resin.unit, "g");
+        assert_eq!(resin.buy.len(), 1, "one object is a list of one");
+        assert_eq!((resin.buy[0].price, resin.buy[0].pack, resin.buy[0].lead_days), (Some(30.0), 1000.0, Some(5.0)));
+        assert_eq!(resin.buy[0].checked.as_deref(), Some("2026-12-01"));
+        assert_eq!(resin.buy[0].more["sku_family"], "R");
+        assert!(!resin.more.contains_key("buy"));
+        assert_eq!(screw.buy.len(), 2);
+        assert_eq!((screw.buy[0].from.as_deref(), screw.buy[0].number.as_deref(), screw.buy[0].url.as_deref()), (Some("Fastener Depot"), Some("S-50"), Some("https://example.com/s")));
+        assert_eq!((screw.buy[1].price, screw.buy[1].pack), (None, 1.0));
+        assert_eq!(wire.unit, "m", "a part that states no unit takes the one its lines state");
+        assert_eq!(kit.bom[1].unit, "ea");
+    }
+
+    #[test]
+    fn unit_and_price_problems_name_their_lines() {
+        let text = r#"{
+  "schema": 1,
+  "parts": [
+    {"id": "kit", "name": "Kit", "kind": "assembly", "bom": [
+      {"part": "resin", "quantity": 1, "unit": "kg"},
+      {"part": "screw", "quantity": 2}
+    ]},
+    {"id": "resin", "name": "Resin", "kind": "bought", "unit": "g", "buy": {"price": -1}},
+    {"id": "screw", "name": "Screw", "kind": "bought", "labor_minutes": "five",
+      "buy": [{"price": 4, "pack": 0}, {"price": 2}]}
+  ]
+}"#;
+        let (catalog, mut problems) = read(text, "parts.json", ".");
+        let mut catalog = catalog.unwrap();
+        problems.extend(units(&mut catalog, "parts.json"));
+        let lines: Vec<(Option<u32>, &str)> = problems.iter().map(|p| (p.line, p.key.as_deref().unwrap_or(""))).collect();
+        assert_eq!(lines, [(Some(8), "price"), (Some(10), "pack"), (Some(9), "labor_minutes"), (Some(5), "unit")]);
+        assert!(problems[3].message.contains("converts no units"), "{}", problems[3].message);
+        let [_, resin, screw] = &catalog.parts[..] else { panic!() };
+        assert!(resin.buy.is_empty(), "a buy entry with a problem is left out");
+        assert_eq!(screw.labor_minutes, None);
+        assert_eq!(screw.buy.len(), 1);
+        assert_eq!(screw.buy[0].price, Some(2.0));
     }
 }
