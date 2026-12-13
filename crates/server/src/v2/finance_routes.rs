@@ -10,6 +10,7 @@
 //!   so Books, Finance, Master COA, and CQRS projections share one consistent ledger.
 //! - Host filesystem paths are never accepted from callers and never leaked in responses.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -27,14 +28,17 @@ use bomcad_books::{
     post_manual_journal, reopen_month, reverse_journal,
 };
 use bomcad_erp_core::{
-    AccountType, CompanyCode, Currency, EventFilter, EventStore, FiscalPeriod, Permission, PlantId,
-    Role,
+    AccountCode, AccountType, CompanyCode, Currency, ErpError, EventEnvelope, EventFilter,
+    EventId, EventStore, FiscalPeriod, FxTable, Permission, PlantId, Role, SqliteWalServerStore,
 };
+use bomcad_finance::{AccountDef, BalanceSheet, ChartOfAccounts, FinanceEngine, combine_balance_sheets};
 use bomcad_master::{CompanyRecord, ListQuery, MasterStore};
 use bomcad_platform_db::TenantDb;
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::v2::middleware::{
     ApiV2Err, ApiV2Result, authenticate_for_tenant, created_v2, map_erp_err_v2, ok_v2,
@@ -1046,4 +1050,296 @@ pub async fn post_cpa_adjustments(
     );
 
     created_v2(imported)
+}
+
+// ============================================================================
+// Multi-LLC Combined Balance Sheet Consolidation (Read-Only Attached Tenants)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct ConsolidationFxRateInput {
+    pub from: Currency,
+    pub to: Currency,
+    pub rate: String,
+    #[serde(default)]
+    pub as_of: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FinanceConsolidationRequest {
+    /// Authorized tenant slugs to consolidate (defaults to `[tenant]` if omitted or empty).
+    #[serde(default, alias = "tenants")]
+    pub tenant_slugs: Vec<String>,
+    /// As-of date (`YYYY-MM-DD`, defaults to today UTC).
+    #[serde(default)]
+    pub as_of: Option<String>,
+    /// Target reporting currency (defaults to primary tenant's functional currency).
+    #[serde(default)]
+    pub reporting_currency: Option<Currency>,
+    /// Optional explicit FX rates for multi-currency entity translation.
+    #[serde(default)]
+    pub fx_rates: Vec<ConsolidationFxRateInput>,
+    /// Optional company code overrides keyed by tenant slug.
+    #[serde(default)]
+    pub company_overrides: BTreeMap<String, String>,
+}
+
+fn parse_account_type_label(raw: &str) -> Option<AccountType> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "asset" => Some(AccountType::Asset),
+        "contra_asset" | "contraasset" => Some(AccountType::ContraAsset),
+        "liability" => Some(AccountType::Liability),
+        "clearing" => Some(AccountType::Clearing),
+        "equity" => Some(AccountType::Equity),
+        "revenue" | "income" => Some(AccountType::Revenue),
+        "expense" => Some(AccountType::Expense),
+        _ => None,
+    }
+}
+
+/// `POST /api/v2/tenants/{tenant}/finance/consolidation`
+///
+/// Computes a multi-LLC [`bomcad_finance::CombinedBalanceSheet`] across authorized tenant vaults
+/// using [`bomcad_platform_db::TenantRegistry::read_only_attached_query`] (`ATTACH DATABASE ...
+/// mode=ro` + `PRAGMA query_only = ON`) with automatic matched intercompany AR/AP (`1250`/`2300`)
+/// elimination. Fails closed with `403 FORBIDDEN` if the caller lacks access to any requested slug.
+pub async fn post_finance_consolidation(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let _primary_principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: FinanceConsolidationRequest = if body.is_empty() {
+        FinanceConsolidationRequest {
+            tenant_slugs: Vec::new(),
+            as_of: None,
+            reporting_currency: None,
+            fx_rates: Vec::new(),
+            company_overrides: BTreeMap::new(),
+        }
+    } else {
+        parse_json_body(&body)?
+    };
+
+    let as_of = parse_optional_date(req.as_of.as_deref(), "as_of")?.unwrap_or_else(today_utc);
+
+    let mut ordered_slugs: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    if req.tenant_slugs.is_empty() {
+        ordered_slugs.push(tenant.clone());
+        seen.insert(tenant.clone());
+    } else {
+        for raw_slug in &req.tenant_slugs {
+            let trimmed = raw_slug.trim().to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.clone()) {
+                ordered_slugs.push(trimmed);
+            }
+        }
+        if ordered_slugs.is_empty() {
+            ordered_slugs.push(tenant.clone());
+        }
+    }
+
+    // Fail-closed authorization for EVERY requested tenant slug & company before attaching.
+    let mut target_companies: BTreeMap<String, CompanyCode> = BTreeMap::new();
+    let mut primary_currency = Currency::USD;
+    for (idx, slug) in ordered_slugs.iter().enumerate() {
+        let p = authenticate_for_tenant(&state, &headers, slug)?;
+        let db = state.open_tenant_for_master(slug).map_err(map_erp_err_v2)?;
+        let requested_co = req.company_overrides.get(slug).map(String::as_str);
+        let co = resolve_company_code(&db, &p, requested_co)?;
+        enforce_tenant_read(&p, &co)?;
+        if idx == 0 {
+            if let Ok(Some(rec)) = db.with_reader(|conn| {
+                Ok(MasterStore::get::<CompanyRecord>(conn, co.as_str())?.map(|s| s.data))
+            }) {
+                primary_currency = rec.base_currency;
+            }
+        }
+        target_companies.insert(slug.clone(), co);
+    }
+
+    let reporting_currency = req.reporting_currency.unwrap_or(primary_currency);
+    let mut fx = FxTable::new();
+    for item in &req.fx_rates {
+        let rate_dec = item.rate.trim().parse::<Decimal>().map_err(|_| {
+            ApiV2Err::validation(format!("invalid FX rate '{}' for {}->{}", item.rate, item.from, item.to))
+        })?;
+        let eff_date = parse_optional_date(item.as_of.as_deref(), "fx_rates.as_of")?.unwrap_or(as_of);
+        fx.add_rate(item.from, item.to, rate_dec, eff_date, "request")
+            .map_err(map_erp_err_v2)?;
+    }
+
+    let slug_refs: Vec<&str> = ordered_slugs.iter().map(String::as_str).collect();
+    let entity_sheets: Vec<BalanceSheet> = state
+        .tenants
+        .read_only_attached_query(&slug_refs, |conn, attached| {
+            let mut sheets = Vec::with_capacity(attached.len());
+            for (slug, alias) in attached {
+                let company = target_companies
+                    .get(slug)
+                    .cloned()
+                    .unwrap_or_else(|| CompanyCode::new("US01"));
+
+                let mut coa = ChartOfAccounts::standard();
+                let has_master_accounts: bool = conn
+                    .query_row(
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM {alias}.sqlite_master WHERE type = 'table' AND name = 'master_accounts')"
+                        ),
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|v| v != 0)
+                    .unwrap_or(false);
+                if has_master_accounts {
+                    let mut stmt = conn.prepare(&format!(
+                        "SELECT code, name, account_type FROM {alias}.master_accounts WHERE company = ?1"
+                    ))?;
+                    let rows = stmt.query_map([company.as_str()], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?;
+                    for row in rows {
+                        let (code, name, acct_type_str) = row?;
+                        if let Some(at) = parse_account_type_label(&acct_type_str) {
+                            coa.register(AccountDef::new(AccountCode::from(code.as_str()), name, at));
+                        }
+                    }
+                }
+
+                let mut ev_stmt = conn.prepare(&format!(
+                    "SELECT seq, event_id, schema_version, occurred_at, recorded_at, company, plant, \
+                            actor_id, writer_id, aggregate_type, aggregate_id, correlation_id, \
+                            causation_id, reverses, git_commit, event_type, payload_json \
+                     FROM {alias}.events \
+                     WHERE company = ?1 AND event_type IN ('journal.posted', 'journal.reversed') \
+                     ORDER BY occurred_at ASC, event_id ASC, seq ASC"
+                ))?;
+                let ev_rows = ev_stmt.query_map([company.as_str()], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u32>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, String>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, Option<String>>(12)?,
+                        r.get::<_, Option<String>>(13)?,
+                        r.get::<_, Option<String>>(14)?,
+                        r.get::<_, String>(15)?,
+                        r.get::<_, String>(16)?,
+                    ))
+                })?;
+
+                let mut envelopes = Vec::new();
+                for row_res in ev_rows {
+                    let (
+                        seq,
+                        id_str,
+                        schema_version,
+                        occ_str,
+                        rec_str,
+                        co_str,
+                        plant_opt,
+                        actor_id,
+                        writer_id,
+                        aggregate_type,
+                        aggregate_id,
+                        correlation_id,
+                        causation_str,
+                        reverses_str,
+                        git_commit,
+                        event_type,
+                        payload_str,
+                    ) = row_res?;
+                    let id = Uuid::parse_str(&id_str)
+                        .map(EventId)
+                        .map_err(|e| ErpError::Storage(format!("invalid event UUID: {e}")))?;
+                    let occurred_at = DateTime::parse_from_rfc3339(&occ_str)
+                        .map(|dt| dt.with_timezone(&Utc))
+                        .map_err(|e| ErpError::Storage(format!("invalid occurred_at: {e}")))?;
+                    let recorded_at = DateTime::parse_from_rfc3339(&rec_str)
+                        .map(|dt| dt.with_timezone(&Utc))
+                        .map_err(|e| ErpError::Storage(format!("invalid recorded_at: {e}")))?;
+                    let causation_id = causation_str
+                        .as_deref()
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        .map(EventId);
+                    let reverses = reverses_str
+                        .as_deref()
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        .map(EventId);
+                    let payload: Value = serde_json::from_str(&payload_str)?;
+                    envelopes.push(EventEnvelope {
+                        id,
+                        seq: Some(seq as u64),
+                        schema_version,
+                        occurred_at,
+                        recorded_at,
+                        company: CompanyCode(co_str),
+                        plant: plant_opt.map(PlantId),
+                        actor_id,
+                        writer_id,
+                        aggregate_type,
+                        aggregate_id,
+                        correlation_id,
+                        causation_id,
+                        reverses,
+                        git_commit,
+                        event_type,
+                        payload,
+                    });
+                }
+
+                let mem_store = SqliteWalServerStore::open_in_memory()?;
+                if !envelopes.is_empty() {
+                    mem_store.append(&envelopes)?;
+                }
+
+                let engine = FinanceEngine::with_coa("v2-consolidation", coa);
+                let mut bs = engine.balance_sheet(&mem_store, &company, as_of)?;
+                // Preserve entity currency from `proj_companies` when entity has zero posted journals.
+                if envelopes.is_empty() {
+                    let ccy_opt: Option<String> = conn
+                        .query_row(
+                            &format!(
+                                "SELECT currency FROM {alias}.proj_companies WHERE company_code = ?1"
+                            ),
+                            [company.as_str()],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    if let Some(ccy_str) = ccy_opt
+                        && let Ok(ccy) = Currency::new(&ccy_str)
+                    {
+                        bs.functional_currency = ccy;
+                    }
+                }
+                sheets.push(bs);
+            }
+            Ok(sheets)
+        })
+        .map_err(map_erp_err_v2)?;
+
+    let combined = combine_balance_sheets(&entity_sheets, as_of, reporting_currency, &fx)
+        .map_err(map_erp_err_v2)?;
+
+    ok_v2(json!({
+        "tenant_slugs": ordered_slugs,
+        "combined_balance_sheet": combined,
+    }))
 }

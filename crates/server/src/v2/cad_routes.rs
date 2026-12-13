@@ -2,7 +2,6 @@
 //! Blast-Radius routes under `/api/v2/tenants/{tenant}/cad/*`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -126,6 +125,8 @@ impl InlineSceneInput {
 }
 
 fn resolve_scene(
+    state: &V2State,
+    tenant: &str,
     inline: Option<InlineSceneInput>,
     path_str: Option<&str>,
     label: &str,
@@ -141,7 +142,7 @@ fn resolve_scene(
                 "supply either inline '{label}' Scene JSON or '{label}_path'"
             ))
         })?;
-    let path = PathBuf::from(raw_path);
+    let path = state.confine_tenant_host_path(tenant, raw_path)?;
     if !path.is_file() {
         return Err(ApiV2Err::not_found(format!(
             "CAD file for '{label}' not found"
@@ -193,7 +194,7 @@ pub async fn post_cad_sync(
     let plant = resolve_default_plant(&db, &company, req.plant.as_deref())?;
     enforce_tenant_write(&principal, &company, Some(&plant), Permission::WriteDraft)?;
 
-    let root = PathBuf::from(req.project_root.trim());
+    let root = state.confine_tenant_host_path(&tenant, &req.project_root)?;
     if !root.is_dir() {
         return Err(ApiV2Err::validation(
             "project_root must point to an existing CAD project directory",
@@ -267,7 +268,7 @@ pub async fn post_cad_cnc_analyze(
         })?,
     };
     let allowances = req.allowances.unwrap_or_default();
-    let scene = resolve_scene(req.scene, req.cad_path.as_deref(), "scene")?;
+    let scene = resolve_scene(&state, &tenant, req.scene, req.cad_path.as_deref(), "scene")?;
 
     let analysis = analyze_scene(&scene, units, &allowances);
     ok_v2(analysis)
@@ -315,7 +316,7 @@ pub async fn post_cad_nc_analyze(
     let source = match (req.source, req.nc_path.as_deref()) {
         (Some(s), _) if !s.trim().is_empty() => s,
         (_, Some(path_str)) if !path_str.trim().is_empty() => {
-            let p = PathBuf::from(path_str.trim());
+            let p = state.confine_tenant_host_path(&tenant, path_str)?;
             if !p.is_file() {
                 return Err(ApiV2Err::not_found("NC program file not found"));
             }
@@ -448,8 +449,20 @@ pub async fn post_cad_compare_eco(
     enforce_tenant_read(&principal, &company)?;
     let plant = resolve_default_plant(&db, &company, req.plant.as_deref())?;
 
-    let before_scene = resolve_scene(req.before_scene, req.before_path.as_deref(), "before_scene")?;
-    let after_scene = resolve_scene(req.after_scene, req.after_path.as_deref(), "after_scene")?;
+    let before_scene = resolve_scene(
+        &state,
+        &tenant,
+        req.before_scene,
+        req.before_path.as_deref(),
+        "before_scene",
+    )?;
+    let after_scene = resolve_scene(
+        &state,
+        &tenant,
+        req.after_scene,
+        req.after_path.as_deref(),
+        "after_scene",
+    )?;
 
     let comparison = compare_scenes_with_fallback(&before_scene, &after_scene)
         .map_err(|e| ApiV2Err::validation(format!("3D scene comparison failed: {e}")))?;

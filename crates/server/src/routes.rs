@@ -4,13 +4,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::middleware;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use bomcad_auth::CorsPolicy;
 use bomcad_erp_core::{
     AccountCode, Actor, CompanyCode, Currency, ErpError, ErpOrigin, EventEnvelope, EventFilter,
     FiscalPeriod, JournalEntry, PartId, Permission, PlantId, accounts,
@@ -29,7 +31,6 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
-use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::odata_rbac::odata_rbac_middleware;
@@ -157,7 +158,6 @@ pub fn build_router(state: AppState) -> Router {
     router = attach_phase3_routes(router);
     router = crate::books_routes::attach_books_routes(router);
     router = crate::engineering::attach(router);
-    router = crate::revisions::attach(router);
 
     let odata = bomcad_wire::odata_router(state.inner.odata_dataset.clone()).layer(
         middleware::from_fn_with_state(state.clone(), odata_rbac_middleware),
@@ -190,10 +190,152 @@ pub fn build_router(state: AppState) -> Router {
         }
     }
 
-    // Keep legacy CorsLayer::permissive() strictly scoped to legacy routes so `/api/v2/*`
-    // enforces its own exact-match CorsPolicy without ever emitting wildcard `*`.
-    let legacy_app = app.layer(CorsLayer::permissive());
+    // Enforce strict exact-origin CORS matching `bomcad_auth::CorsPolicy` across ALL routes
+    // (loopback origins, Tauri webview origins, and `BOMCAD_CORS_ORIGINS` — NEVER wildcard `*`).
+    let cors_policy = std::sync::Arc::new(v2_state.cors.clone());
+    let legacy_app = app.layer(middleware::from_fn_with_state(
+        cors_policy,
+        strict_cors_middleware,
+    ));
     legacy_app.nest("/api/v2", crate::v2::v2_nested_router(v2_state))
+}
+
+const STRICT_CORS_METHODS: &str = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
+const STRICT_CORS_HEADERS: &str = "Authorization, Content-Type, X-Request-Id, Idempotency-Key, X-Bomcad-Role, X-Bomcad-Actor, X-Bomcad-Companies, X-Bomcad-Plants";
+
+fn is_explicit_loopback_http_origin(origin: &str) -> bool {
+    let Some(authority) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    if authority == "127.0.0.1" || authority == "localhost" {
+        return true;
+    }
+    let Some((host, port_str)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    if host != "127.0.0.1" && host != "localhost" {
+        return false;
+    }
+    if let Ok(port) = port_str.parse::<u16>() {
+        port > 0 && port.to_string() == port_str
+    } else {
+        false
+    }
+}
+
+fn is_strict_origin_allowed(policy: &CorsPolicy, origin: &str) -> bool {
+    let Ok(canonical) = CorsPolicy::validate_origin(origin) else {
+        return false;
+    };
+    if canonical != origin {
+        return false;
+    }
+    policy.is_origin_allowed(origin) || is_explicit_loopback_http_origin(origin)
+}
+
+fn ensure_vary_origin_header(headers: &mut HeaderMap) {
+    let vary_name: HeaderName = header::VARY;
+    let existing = headers
+        .get(&vary_name)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    match existing {
+        Some(val)
+            if val
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("origin")) => {}
+        Some(val) if !val.trim().is_empty() => {
+            if let Ok(merged) = HeaderValue::from_str(&format!("{val}, Origin")) {
+                headers.insert(vary_name, merged);
+            }
+        }
+        _ => {
+            headers.insert(vary_name, HeaderValue::from_static("Origin"));
+        }
+    }
+}
+
+async fn strict_cors_middleware(
+    State(policy): State<std::sync::Arc<CorsPolicy>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let origin_raw = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+
+    let allowed_origin_header: Option<HeaderValue> = origin_raw.as_deref().and_then(|origin| {
+        if is_strict_origin_allowed(&policy, origin) {
+            HeaderValue::from_str(origin).ok()
+        } else {
+            None
+        }
+    });
+
+    if *req.method() == Method::OPTIONS {
+        if let Some(origin_val) = allowed_origin_header {
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            let headers = resp.headers_mut();
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
+            if policy.allow_credentials() {
+                headers.insert(
+                    header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                    HeaderValue::from_static("true"),
+                );
+            }
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static(STRICT_CORS_METHODS),
+            );
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static(STRICT_CORS_HEADERS),
+            );
+            headers.insert(
+                header::ACCESS_CONTROL_MAX_AGE,
+                HeaderValue::from_static("600"),
+            );
+            headers.insert(
+                header::VARY,
+                HeaderValue::from_static(
+                    "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+                ),
+            );
+            return resp;
+        }
+
+        if origin_raw.is_some() {
+            let mut resp = err_json(StatusCode::FORBIDDEN, "origin not allowed").into_response();
+            resp.headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Origin"));
+            return resp;
+        }
+
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        resp.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Origin"));
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+    headers.remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
+    ensure_vary_origin_header(headers);
+
+    if let Some(origin_val) = allowed_origin_header {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
+        if policy.allow_credentials() {
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                HeaderValue::from_static("true"),
+            );
+        }
+    }
+
+    resp
 }
 
 async fn fallback_status_page(State(state): State<AppState>) -> Html<String> {

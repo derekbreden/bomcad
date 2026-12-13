@@ -711,16 +711,43 @@ mod tests {
         )
         .unwrap();
 
-        // Create a local test sandbox link — it MUST NEVER appear on the rendered invoice PDF!
-        let sandbox_link = create_payment_link(
+        // Without a configured payment processor URL, create_payment_link MUST fail closed!
+        let unconfigured_err = create_payment_link(
             &ws,
             PaymentLinkRequest {
                 invoice_id: "INV-2026-501".into(),
-                sign_off: sign,
+                provider_checkout_url: None,
+                provider: None,
+                sign_off: sign.clone(),
             },
         )
-        .unwrap();
-        assert!(sandbox_link.checkout_url.contains("checkout.sandbox.local"));
+        .expect_err("unconfigured payment link must fail closed");
+        assert!(
+            unconfigured_err
+                .to_string()
+                .contains("INTEGRATION_NOT_CONFIGURED"),
+            "expected INTEGRATION_NOT_CONFIGURED, got: {unconfigured_err}"
+        );
+
+        // Fake sandbox URL MUST also be rejected fail-closed!
+        let fake_url_err = create_payment_link(
+            &ws,
+            PaymentLinkRequest {
+                invoice_id: "INV-2026-501".into(),
+                provider_checkout_url: Some(
+                    "https://checkout.sandbox.local/bomcad/pay/INV-2026-501".into(),
+                ),
+                provider: Some("sandbox".into()),
+                sign_off: sign.clone(),
+            },
+        )
+        .expect_err("sandbox placeholder URL must be rejected");
+        assert!(
+            fake_url_err
+                .to_string()
+                .contains("invalid provider_checkout_url"),
+            "unexpected error: {fake_url_err}"
+        );
 
         let mut line_traces = BTreeMap::new();
         line_traces.insert(

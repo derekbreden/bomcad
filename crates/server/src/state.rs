@@ -15,6 +15,7 @@ use bomcad_quality::{
 };
 use bomcad_wire::ODataDataset;
 use rust_decimal::Decimal;
+use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
 use crate::phase2_state::{Phase2StateSnapshot, build_live_odata_dataset};
@@ -267,31 +268,23 @@ impl AppState {
             (verified_dir, Some(td))
         };
 
-        let v2 = if use_workspace_cache {
-            Arc::new(
-                crate::v2::V2State::open(
-                    &workspace.join(".bomcad"),
-                    config.v2_auth_mode.clone(),
-                    config.v2_port,
-                )
+        let v2_root = resolve_durable_v2_root(
+            &workspace,
+            serve_assets,
+            is_hsm_checkout,
+            server_sqlite_path.is_file(),
+            tier1_events_dir.is_dir(),
+        )?;
+        let v2 = Arc::new(
+            crate::v2::V2State::open(&v2_root, config.v2_auth_mode.clone(), config.v2_port)
                 .with_context(|| {
                     format!(
-                        "initializing v2 platform state under {}",
-                        workspace.join(".bomcad").display()
+                        "initializing durable v2 platform state under {}",
+                        v2_root.display()
                     )
-                })?,
-            )
-        } else {
-            Arc::new(
-                crate::v2::V2State::open_in_temp_with_mode(
-                    config.v2_auth_mode.clone(),
-                    config.v2_port,
-                )
-                .context(
-                    "initializing temporary v2 platform state for bare/read-only workspace",
-                )?,
-            )
-        };
+                })?
+                .with_workspace_root(&workspace),
+        );
 
         let field_assets = hydrate_field_assets(&*active_store.store, &snapshot);
         let compliance_records = snapshot.compliance_records.clone();
@@ -898,7 +891,6 @@ fn preserve_private_permissions_at(workspace: &Path, extra_sqlite: Option<&Path>
         if let Some(real_dot_bomcad) = verify_confined_real_dir(&dot_bomcad, &canon_ws) {
             tighten_mode_if_regular(&real_dot_bomcad);
             tighten_sqlite_and_sidecars(&real_dot_bomcad.join("ledger.sqlite"));
-            tighten_sqlite_and_sidecars(&real_dot_bomcad.join("revisions.sqlite"));
             tighten_sqlite_and_sidecars(&real_dot_bomcad.join("auth.sqlite"));
             let cpq_cache = real_dot_bomcad.join("cpq-cache");
             if let Some(real_cpq) = verify_confined_real_dir(&cpq_cache, &canon_ws) {
@@ -1307,4 +1299,139 @@ fn hydrate_field_assets(
     }
 
     assets
+}
+
+/// Optional environment variable overriding the durable `/api/v2/*` platform data directory.
+pub const ENV_DATA_DIR: &str = "BOMCAD_DATA_DIR";
+
+/// Computes a deterministic, persistent per-workspace app data directory so read-only CAD Git
+/// repositories remain untouched while `/api/v2/*` tenants and auth data survive restarts.
+fn deterministic_v2_data_dir(canonical_workspace: &Path) -> PathBuf {
+    let digest = Sha256::digest(canonical_workspace.to_string_lossy().as_bytes());
+    let mut prefix = String::with_capacity(24);
+    for b in &digest[..12] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut prefix, "{b:02x}");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("bomcad")
+            .join("v2-workspaces")
+            .join(prefix)
+    } else {
+        std::env::temp_dir()
+            .join("bomcad-v2-workspaces")
+            .join(prefix)
+    }
+}
+
+/// Resolves the durable `/api/v2/*` storage root for `workspace`.
+///
+/// Never falls back to an ephemeral `tempfile::TempDir` that auto-deletes on `Drop`:
+/// 1. Honors `BOMCAD_DATA_DIR` when set and non-empty.
+/// 2. Uses `<workspace>/.bomcad` whenever `<workspace>/.bomcad/v2` already exists OR when
+///    opening a non-bare-CAD workspace with assets enabled (validating `.bomcad` is not a symlink).
+/// 3. Uses a deterministic per-workspace app data directory under `$HOME/.local/share/bomcad/v2-workspaces/<hash>`
+///    when opening a bare CAD Git repository read-only (keeping zero bytes written inside the CAD repo).
+fn resolve_durable_v2_root(
+    workspace: &Path,
+    serve_assets: bool,
+    is_hsm_checkout: bool,
+    has_server_sqlite: bool,
+    has_tier1_events: bool,
+) -> Result<PathBuf> {
+    if let Some(raw_dir) = std::env::var_os(ENV_DATA_DIR).filter(|v| !v.is_empty()) {
+        let dir = PathBuf::from(raw_dir);
+        if let Ok(meta) = fs::symlink_metadata(&dir)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            anyhow::bail!(
+                "refusing symlinked or non-directory {ENV_DATA_DIR} path {}",
+                dir.display()
+            );
+        }
+        return Ok(dir);
+    }
+
+    let dot_bomcad = workspace.join(".bomcad");
+    let has_existing_v2 = match fs::symlink_metadata(&dot_bomcad) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                anyhow::bail!(
+                    "refusing symlinked or non-directory workspace .bomcad dir {}",
+                    dot_bomcad.display()
+                );
+            }
+            let canon_dot = fs::canonicalize(&dot_bomcad).with_context(|| {
+                format!("canonicalizing workspace .bomcad dir {}", dot_bomcad.display())
+            })?;
+            if !canon_dot.starts_with(workspace) {
+                anyhow::bail!(
+                    "workspace .bomcad dir {} escapes workspace boundary",
+                    dot_bomcad.display()
+                );
+            }
+            let v2_sub = canon_dot.join("v2");
+            match fs::symlink_metadata(&v2_sub) {
+                Ok(v2_meta) => {
+                    if v2_meta.file_type().is_symlink() {
+                        anyhow::bail!(
+                            "refusing symlinked workspace .bomcad/v2 dir {}",
+                            v2_sub.display()
+                        );
+                    }
+                    v2_meta.is_dir()
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("inspecting {}", v2_sub.display()));
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting {}", dot_bomcad.display()));
+        }
+    };
+
+    let is_bare_cad_git_project = is_hsm_checkout
+        || (!has_server_sqlite
+            && !has_tier1_events
+            && !has_existing_v2
+            && (workspace.join(".git").exists()
+                || workspace.join("parts.json").is_file()
+                || workspace.join("bomcad.toml").is_file()
+                || workspace.join("project.toml").is_file()));
+
+    if has_existing_v2 || (serve_assets && !is_bare_cad_git_project) {
+        if !dot_bomcad.exists() {
+            match fs::create_dir(&dot_bomcad) {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
+                {
+                    return Ok(deterministic_v2_data_dir(workspace));
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("creating {}", dot_bomcad.display()));
+                }
+            }
+        }
+        let verified = verify_confined_real_dir(&dot_bomcad, workspace).ok_or_else(|| {
+            anyhow::anyhow!(
+                "workspace .bomcad dir {} is symlinked or escapes workspace boundary",
+                dot_bomcad.display()
+            )
+        })?;
+        return Ok(verified);
+    }
+
+    Ok(deterministic_v2_data_dir(workspace))
 }

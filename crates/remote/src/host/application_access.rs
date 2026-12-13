@@ -172,7 +172,6 @@ impl SharedState {
                 || {
                     let mut empty = json!(ApplicationScope::default());
                     empty["available_companies"] = json!([]);
-                    empty["revisions"] = json!(false);
                     empty
                 },
                 |g| g.access(),

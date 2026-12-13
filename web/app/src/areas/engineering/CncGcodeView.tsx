@@ -13,7 +13,15 @@ import { formatDualLength } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 
 export function CncGcodeView() {
-  const { activeTenant, unitDisplay, setUnitDisplay, inspect, pushToast } = useAppState();
+  const {
+    activeTenant,
+    isLiveServerConnected,
+    unitDisplay,
+    setUnitDisplay,
+    inspect,
+    pushToast,
+    reportApiError,
+  } = useAppState();
   const [selectedPartId, setSelectedPartId] = useState(DEMO_ENGINEERING_PARTS[0].id);
   const [ncSource, setNcSource] = useState(SAMPLE_HAAS_NC);
   const [tools, setTools] = useState<DemoNcTool[]>(DEMO_NC_TOOLS);
@@ -81,13 +89,17 @@ export function CncGcodeView() {
         setTools(parseLocalNc(ncSource));
       }
       pushToast({ tone: "ok", title: "Haas / Fanuc NC program analyzed via /cad/nc-analyze" });
-    } catch {
-      setTools(parseLocalNc(ncSource));
-      pushToast({
-        tone: "info",
-        title: "NC toolpath parsed locally",
-        detail: `${parseLocalNc(ncSource).length} tool changes extracted.`,
-      });
+    } catch (err) {
+      if (isLiveServerConnected) {
+        reportApiError("NC toolpath analysis", err);
+      } else {
+        setTools(parseLocalNc(ncSource));
+        pushToast({
+          tone: "info",
+          title: "NC toolpath parsed locally",
+          detail: `${parseLocalNc(ncSource).length} tool changes extracted.`,
+        });
+      }
     } finally {
       setAnalyzing(false);
     }
@@ -142,7 +154,7 @@ export function CncGcodeView() {
         <div>
           <h1 className="view-title">CNC & G-Code Analysis</h1>
           <p className="view-subtitle">
-            Live OBB/MRR/hole machinability metrics, bar billet sizing, and Haas/Fanuc `.nc` toolpath breakdown.
+            Live OBB/MRR/hole machinability metrics, bar billet sizing, and Haas/Fanuc .nc toolpath breakdown.
           </p>
         </div>
         <div className="view-actions">

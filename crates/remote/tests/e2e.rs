@@ -309,7 +309,7 @@ async fn end_to_end_live_tunnel_assets_api_and_instant_revocation() {
     assert_eq!(client.recv_event("app.changed").await["project"], project_handle);
     let access = client.api_call("app.access", json!({"project":project_handle})).await;
     assert_eq!(access["result"]["operations"], "auditor");
-    assert_eq!(access["result"]["revisions"], json!(false));
+    assert!(access["result"].get("revisions").is_none());
     let view = client.api_call("app.request", request.clone()).await;
     assert_eq!(view["result"]["body"]["data"]["project"], "Pump mount", "{view}");
     manager.revoke_application(&device_id, &connection, &project_handle).unwrap();
@@ -489,9 +489,9 @@ fn copy_dir_excluding_bomcad(src: &std::path::Path, dst: &std::path::Path) -> st
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn end_to_end_bare_pump_mount_revisions_and_multi_connection() {
+async fn end_to_end_bare_pump_mount_and_multi_connection() {
     let nonce = bomcad_remote::crypto::hex_encode(&bomcad_remote::crypto::random_bytes::<8>().unwrap());
-    let base = std::env::temp_dir().join(format!("bomcad-remote-revisions-e2e-{nonce}"));
+    let base = std::env::temp_dir().join(format!("bomcad-remote-bare-e2e-{nonce}"));
     let _ = std::fs::remove_dir_all(&base);
     let cache_dir = base.join("cache");
     let data_dir = base.join("remote-data");
@@ -562,41 +562,19 @@ async fn end_to_end_bare_pump_mount_revisions_and_multi_connection() {
     let device_token = paired["result"]["device_token"].as_str().unwrap().to_owned();
     let connection = manager.status().devices[0].connection_id.clone().unwrap();
 
-    // Ungranted access advertises revisions: false.
+    // Ungranted access has no legacy revisions capability.
     let no_grant_access = client
         .api_call("app.access", json!({ "project": project_handle }))
         .await;
     assert_eq!(no_grant_access["ok"], true, "{no_grant_access}");
-    assert_eq!(no_grant_access["result"]["revisions"], json!(false));
+    assert!(no_grant_access["result"].get("revisions").is_none());
 
     // Bare Pump Mount opens in BareReadOnly mode (no server.sqlite or ledger/events/).
     let state = bomcad_server::AppState::open_embedded(bomcad_server::ServerConfig::new(&project_dir)).unwrap();
     assert_eq!(state.mode(), bomcad_server::WorkspaceMode::BareReadOnly);
 
-    // Auditor grant cannot access revisions.
-    let auditor_scope = bomcad_remote::ApplicationScope {
-        operations: Some("auditor".into()),
-        ..Default::default()
-    };
-    manager
-        .grant_application(&device_id, &connection, &project_handle, state.clone(), auditor_scope)
-        .unwrap();
-    assert_eq!(client.recv_event("app.changed").await["project"], project_handle);
-    let auditor_access = client
-        .api_call("app.access", json!({ "project": project_handle }))
-        .await;
-    assert_eq!(auditor_access["result"]["revisions"], json!(false));
-    let rev_get = json!({
-        "project": project_handle,
-        "method": "GET",
-        "path": "/api/engineering/revisions?part=PM-0003",
-    });
-    assert_eq!(
-        client.api_call("app.request", rev_get.clone()).await["error"]["code"],
-        "forbidden"
-    );
-
-    // Engineer grant on bare Pump Mount advertises revisions: true and supports GET + POST revisions.
+    // Engineer grant on bare Pump Mount serves read-only engineering endpoints, rejects removed
+    // legacy revisions endpoints, and keeps ERP mutations blocked.
     let engineer_scope = bomcad_remote::ApplicationScope {
         operations: Some("engineer".into()),
         ..Default::default()
@@ -615,113 +593,31 @@ async fn end_to_end_bare_pump_mount_revisions_and_multi_connection() {
         .api_call("app.access", json!({ "project": project_handle }))
         .await;
     assert_eq!(eng_access["result"]["operations"], "engineer");
-    assert_eq!(eng_access["result"]["revisions"], json!(true));
+    assert!(eng_access["result"].get("revisions").is_none());
 
-    // Initial GET returns empty queue without creating .bomcad/revisions.sqlite.
-    let initial = client.api_call("app.request", rev_get.clone()).await;
+    let eng_get = json!({
+        "project": project_handle,
+        "method": "GET",
+        "path": "/api/engineering",
+    });
+    let initial = client.api_call("app.request", eng_get.clone()).await;
     assert_eq!(initial["ok"], true, "{initial}");
     assert_eq!(initial["result"]["status"], 200, "{initial}");
-    assert_eq!(initial["result"]["body"]["ok"], json!(true));
-    assert_eq!(initial["result"]["body"]["data"]["applies_changes"], json!(false));
-    assert_eq!(initial["result"]["body"]["data"]["part"]["id"], "PM-0003");
-    assert_eq!(initial["result"]["body"]["data"]["requests"], json!([]));
-    assert!(!project_dir.join(".bomcad/revisions.sqlite").exists());
+    assert_eq!(initial["result"]["body"]["data"]["project"], "Pump mount");
 
-    // POST action=request succeeds on bare Pump Mount and persists to .bomcad/revisions.sqlite.
-    let rev_post = json!({
-        "project": project_handle,
-        "method": "POST",
-        "path": "/api/engineering/revisions",
-        "request_id": "e2e-rev-req-01",
-        "body": {
-            "action": "request",
-            "part": "PM-0003",
-            "prompt": "Thicken bracket foot from 4 mm to 6 mm",
-            "constraints": "Keep 0.20 mm pump-on-bracket clearance",
-        }
-    });
-    let created_rev = client.api_call("app.request", rev_post.clone()).await;
-    assert_eq!(created_rev["ok"], true, "{created_rev}");
-    assert_eq!(created_rev["result"]["status"], 200, "{created_rev}");
-    assert_eq!(created_rev["result"]["body"]["ok"], json!(true));
-    assert_eq!(created_rev["result"]["body"]["data"]["applies_changes"], json!(false));
-    assert_eq!(created_rev["result"]["body"]["data"]["request"]["status"], "pending");
-    assert_eq!(created_rev["result"]["body"]["data"]["request"]["version"], 1);
-    assert!(project_dir.join(".bomcad/revisions.sqlite").is_file());
-    let req_id = created_rev["result"]["body"]["data"]["request"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    // Idempotent retry returns identical cached result.
-    let retried = client.api_call("app.request", rev_post).await;
-    assert_eq!(retried["result"], created_rev["result"]);
-
-    // POST action=update alias advances version 1 -> 2.
-    let updated = client
+    let removed_rev = client
         .api_call(
             "app.request",
             json!({
                 "project": project_handle,
-                "method": "POST",
-                "path": "/api/engineering/revisions",
-                "request_id": "e2e-rev-upd-02",
-                "body": {
-                    "action": "update",
-                    "part": "PM-0003",
-                    "id": req_id,
-                    "expected_version": 1,
-                    "prompt": "Thicken bracket foot from 4 mm to 6 mm with PETG slice check",
-                }
+                "method": "GET",
+                "path": "/api/engineering/revisions?part=PM-0003",
             }),
         )
         .await;
-    assert_eq!(updated["result"]["status"], 200, "{updated}");
-    assert_eq!(updated["result"]["body"]["data"]["request"]["version"], 2);
+    assert_eq!(removed_rev["error"]["code"], "forbidden");
 
-    // Failed 409 CAS conflict releases request_id so retrying with corrected version succeeds.
-    let stale_cas = client
-        .api_call(
-            "app.request",
-            json!({
-                "project": project_handle,
-                "method": "POST",
-                "path": "/api/engineering/revisions",
-                "request_id": "e2e-rev-wd-03",
-                "body": {
-                    "action": "withdraw",
-                    "part": "PM-0003",
-                    "id": req_id,
-                    "expected_version": 1,
-                    "reason": "Stale attempt",
-                }
-            }),
-        )
-        .await;
-    assert_eq!(stale_cas["result"]["status"], 409, "{stale_cas}");
-    let withdrawn = client
-        .api_call(
-            "app.request",
-            json!({
-                "project": project_handle,
-                "method": "POST",
-                "path": "/api/engineering/revisions",
-                "request_id": "e2e-rev-wd-03",
-                "body": {
-                    "action": "withdraw",
-                    "part": "PM-0003",
-                    "id": req_id,
-                    "expected_version": 2,
-                    "reason": "Withdrawn after test",
-                }
-            }),
-        )
-        .await;
-    assert_eq!(withdrawn["result"]["status"], 200, "{withdrawn}");
-    assert_eq!(withdrawn["result"]["body"]["data"]["request"]["status"], "withdrawn");
-    assert_eq!(withdrawn["result"]["body"]["data"]["request"]["version"], 3);
-
-    // Non-revision ERP mutations stay blocked on bare Pump Mount.
+    // ERP mutations stay blocked on bare Pump Mount.
     let blocked_erp = client
         .api_call(
             "app.request",
@@ -743,13 +639,8 @@ async fn end_to_end_bare_pump_mount_revisions_and_multi_connection() {
     assert_eq!(blocked_erp["ok"], false, "{blocked_erp}");
     assert_eq!(blocked_erp["error"]["code"], "forbidden");
 
-    // GET reflects persisted history and source CAD/catalog files stay byte-identical.
-    let after = client.api_call("app.request", rev_get.clone()).await;
-    assert_eq!(after["result"]["status"], 200, "{after}");
-    let requests = after["result"]["body"]["data"]["requests"].as_array().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["status"], "withdrawn");
-    assert_eq!(requests[0]["history"].as_array().unwrap().len(), 3);
+    // Source CAD/catalog files stay byte-identical and no `.bomcad` storage is created.
+    assert!(!project_dir.join(".bomcad").exists());
     assert_eq!(std::fs::read(project_dir.join("pump_mount.py")).unwrap(), pump_py_before);
     assert_eq!(std::fs::read(project_dir.join("parts.json")).unwrap(), parts_json_before);
 
@@ -766,7 +657,7 @@ async fn end_to_end_bare_pump_mount_revisions_and_multi_connection() {
             "id": pipe_ids[0],
             "op": "api.call",
             "method": "app.request",
-            "params": rev_get,
+            "params": eng_get,
         }))
         .await;
     client

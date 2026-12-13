@@ -385,33 +385,9 @@ impl Grant {
         self.open.strong_count() > 0
     }
 
-    fn has_all_companies(&self) -> bool {
-        let scope = &self.summary.scope;
-        if scope.companies.is_empty() {
-            return true;
-        }
-        let known = self
-            .state
-            .inner
-            .snapshot
-            .known_companies(&*self.state.store());
-        !known.is_empty()
-            && known
-                .iter()
-                .all(|company| scope.companies.contains(&company.to_string()))
-    }
-
-    fn allows_revisions(&self) -> bool {
-        let scope = &self.summary.scope;
-        scope.operations.as_deref() == Some("engineer")
-            && scope.plants.is_empty()
-            && self.has_all_companies()
-    }
-
     pub fn access(&self) -> Value {
         let mut access = json!(self.summary.scope);
         access["available_companies"] = json!(self.available_companies);
-        access["revisions"] = json!(self.allows_revisions());
         access
     }
 
@@ -498,35 +474,7 @@ impl Grant {
         } else {
             let role = scope.operations.as_deref().ok_or_else(denied)?;
             let edit = operations_permission(method, uri.path(), &body)?;
-            let is_revisions = uri.path() == "/api/engineering/revisions";
-            if is_revisions
-                && (!self.allows_revisions()
-                    || (method == "POST" && uri.query().is_some())
-                    || body.as_object().is_some_and(|object| {
-                        object.keys().any(|key| {
-                            !matches!(
-                                key.as_str(),
-                                "action"
-                                    | "part"
-                                    | "id"
-                                    | "expected_version"
-                                    | "prompt"
-                                    | "constraints"
-                                    | "note"
-                                    | "reason"
-                                    | "confirm"
-                                    | "proposal_id"
-                                    | "proposal_digest"
-                            )
-                        })
-                    }))
-            {
-                return Err(denied());
-            }
-            if edit
-                && (role == "auditor"
-                    || (self.state.mode() == WorkspaceMode::BareReadOnly && !is_revisions))
-            {
+            if edit && (role == "auditor" || self.state.mode() == WorkspaceMode::BareReadOnly) {
                 return Err(denied());
             }
             (role, edit)
@@ -746,22 +694,6 @@ fn scrub(value: &mut Value, root: &str) {
 /// True for durable edits. The router still checks the granted role and scope.
 fn operations_permission(method: &str, path: &str, body: &Value) -> Result<bool, ApiError> {
     match (method, path) {
-        ("POST", "/api/engineering/revisions")
-            if matches!(
-                body["action"].as_str(),
-                Some(
-                    "request"
-                        | "create"
-                        | "correct"
-                        | "update"
-                        | "withdraw"
-                        | "approve"
-                        | "reject"
-                )
-            ) =>
-        {
-            Ok(true)
-        }
         (
             "GET",
             "/api/docs/pdf/po"
@@ -778,7 +710,6 @@ fn operations_permission(method: &str, path: &str, body: &Value) -> Result<bool,
             | "/api/engineering/model"
             | "/api/engineering/print"
             | "/api/engineering/materials"
-            | "/api/engineering/revisions"
             | "/api/engineering/review"
             | "/api/overview"
             | "/api/parts"

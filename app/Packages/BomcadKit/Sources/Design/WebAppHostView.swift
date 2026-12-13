@@ -301,7 +301,7 @@ public final class WebAppBridge: NSObject, WKScriptMessageHandlerWithReply, WKUR
 
     public func makeWebView() -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
+        configuration.websiteDataStore = .default()
         configuration.setURLSchemeHandler(self, forURLScheme: Self.appScheme)
         configuration.setURLSchemeHandler(self, forURLScheme: Self.operationsScheme)
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: Self.primaryHandler)

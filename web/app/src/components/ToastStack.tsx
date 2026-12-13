@@ -6,18 +6,23 @@ export function ToastStack() {
   if (toasts.length === 0) return null;
 
   return (
-    <div className="toast-stack" role="status" aria-live="polite">
+    <div className="toast-stack" role="status" aria-live="polite" data-testid="toast-stack">
       {toasts.map((t) => (
-        <div key={t.id} className="toast">
+        <div
+          key={t.id}
+          className={`toast toast-${t.tone}`}
+          data-toast-tone={t.tone}
+          data-testid={`toast-${t.tone}`}
+        >
           <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
             {t.tone === "ok" ? (
-              <CheckCircle2 size={15} style={{ color: "var(--status-green)", marginTop: 2 }} />
+              <CheckCircle2 size={15} style={{ color: "var(--status-green)", marginTop: 2, flexShrink: 0 }} />
             ) : t.tone === "error" ? (
-              <XCircle size={15} style={{ color: "var(--status-red)", marginTop: 2 }} />
+              <XCircle size={15} style={{ color: "var(--status-red)", marginTop: 2, flexShrink: 0 }} />
             ) : t.tone === "warn" ? (
-              <TriangleAlert size={15} style={{ color: "var(--status-orange)", marginTop: 2 }} />
+              <TriangleAlert size={15} style={{ color: "var(--status-orange)", marginTop: 2, flexShrink: 0 }} />
             ) : (
-              <Info size={15} style={{ color: "var(--accent)", marginTop: 2 }} />
+              <Info size={15} style={{ color: "var(--accent)", marginTop: 2, flexShrink: 0 }} />
             )}
             <div>
               <div style={{ fontWeight: 600 }}>{t.title}</div>

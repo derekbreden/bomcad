@@ -1,0 +1,283 @@
+import { DESTINATIONS, type BomcadArea, type DestinationId } from "../types/domain";
+
+export interface ResolvedNavigation {
+  destination?: DestinationId;
+  area?: BomcadArea;
+  tenant?: string;
+  recordId?: string;
+  rawPath?: string;
+}
+
+const VALID_DESTINATIONS = new Set<string>(DESTINATIONS.map((d) => d.id));
+
+const DEFAULT_BY_AREA: Record<BomcadArea, DestinationId> = {
+  engineering: "eng.parts",
+  operations: "ops.overview",
+  books: "books.overview",
+};
+
+const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
+  // Engineering
+  "eng.parts": "eng.parts",
+  "engineering": "eng.parts",
+  "engineering/parts": "eng.parts",
+  "parts": "eng.parts",
+  "3d": "eng.parts",
+  "eng.cnc": "eng.cnc",
+  "engineering/cnc": "eng.cnc",
+  "cnc": "eng.cnc",
+  "gcode": "eng.cnc",
+  "eng.materials": "eng.materials",
+  "engineering/materials": "eng.materials",
+  "materials": "eng.materials",
+  "bom": "eng.materials",
+  "eng.fit": "eng.fit",
+  "engineering/fit": "eng.fit",
+  "fit": "eng.fit",
+  "checks": "eng.fit",
+  "eng.eco": "eng.eco",
+  "engineering/eco": "eng.eco",
+  "eco": "eng.eco",
+  "eto-ecm": "eng.eco",
+  "changes": "eng.eco",
+  "engineering/changes": "eng.eco",
+
+  // Operations (including native Mac ErpSection.route mappings)
+  "ops.overview": "ops.overview",
+  "operations": "ops.overview",
+  "operations/overview": "ops.overview",
+  "overview": "ops.overview",
+  "ops.review": "ops.review",
+  "operations/review": "ops.review",
+  "operations/approvals": "ops.review",
+  "approvals": "ops.review",
+  "review": "ops.review",
+  "proposals": "ops.review",
+  "ops.planning": "ops.planning",
+  "operations/planning": "ops.planning",
+  "operations/mrp": "ops.planning",
+  "planning": "ops.planning",
+  "mrp": "ops.planning",
+  "md04": "ops.planning",
+  "md07": "ops.planning",
+  "cm25": "ops.planning",
+  "ops.inventory": "ops.inventory",
+  "operations/inventory": "ops.inventory",
+  "operations/remnants": "ops.inventory",
+  "inventory": "ops.inventory",
+  "remnants": "ops.inventory",
+  "wms": "ops.inventory",
+  "warehouse": "ops.inventory",
+  "ops.mes": "ops.mes",
+  "operations/mes": "ops.mes",
+  "mes": "ops.mes",
+  "shop-floor": "ops.mes",
+  "shop_floor": "ops.mes",
+  "ops.quality": "ops.quality",
+  "operations/quality": "ops.quality",
+  "operations/compliance": "ops.quality",
+  "quality": "ops.quality",
+  "compliance": "ops.quality",
+  "certs": "ops.quality",
+  "ops.sales": "ops.sales",
+  "operations/sales": "ops.sales",
+  "sales": "ops.sales",
+  "cpq": "ops.sales",
+  "configurator": "ops.sales",
+  "ops.master": "ops.master",
+  "operations/master": "ops.master",
+  "master": "ops.master",
+  "ops.integrations": "ops.integrations",
+  "operations/integrations": "ops.integrations",
+  "integrations": "ops.integrations",
+  "migrations": "ops.integrations",
+
+  // Books (including native Mac BooksSection.route mappings)
+  "books.overview": "books.overview",
+  "books": "books.overview",
+  "books/overview": "books.overview",
+  "books.money-in": "books.money-in",
+  "books/money-in": "books.money-in",
+  "books/money_in": "books.money-in",
+  "books/invoices": "books.money-in",
+  "books/routes": "books.money-in",
+  "money-in": "books.money-in",
+  "money_in": "books.money-in",
+  "invoices": "books.money-in",
+  "field": "books.money-in",
+  "operations/field": "books.money-in",
+  "books.money-out": "books.money-out",
+  "books/money-out": "books.money-out",
+  "books/money_out": "books.money-out",
+  "books/bills": "books.money-out",
+  "money-out": "books.money-out",
+  "money_out": "books.money-out",
+  "bills": "books.money-out",
+  "books.banking": "books.banking",
+  "books/banking": "books.banking",
+  "books/reconcile": "books.banking",
+  "banking": "books.banking",
+  "reconcile": "books.banking",
+  "books.reports": "books.reports",
+  "books/reports": "books.reports",
+  "books/review": "books.reports",
+  "books/accounts": "books.reports",
+  "reports": "books.reports",
+  "finance": "books.reports",
+  "journal": "books.reports",
+  "books.assets-tax": "books.assets-tax",
+  "books/assets-tax": "books.assets-tax",
+  "books/assets_tax": "books.assets-tax",
+  "books/builds-close": "books.assets-tax",
+  "books/builds_close": "books.assets-tax",
+  "books/assets": "books.assets-tax",
+  "books/loans": "books.assets-tax",
+  "assets-tax": "books.assets-tax",
+  "builds-close": "books.assets-tax",
+};
+
+const KNOWN_TOP_AREAS = new Set(["engineering", "operations", "books"]);
+
+export function normalizeArea(raw?: string | null): BomcadArea | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().toLowerCase();
+  if (cleaned === "engineering" || cleaned === "eng") return "engineering";
+  if (cleaned === "operations" || cleaned === "ops" || cleaned === "erp") return "operations";
+  if (cleaned === "books" || cleaned === "finance") return "books";
+  return undefined;
+}
+
+/**
+ * Resolves a route string, URL hash, or Mac `WebAppHostConfig.route` into a canonical
+ * `DestinationId`, optional tenant slug, and optional record ID.
+ */
+export function resolveRouteTarget(
+  rawRoute?: string | null,
+  rawArea?: string | null,
+): ResolvedNavigation {
+  const areaHint = normalizeArea(rawArea);
+  const cleaned = (rawRoute ?? "")
+    .trim()
+    .replace(/^#/, "")
+    .replace(/^\/+/, "")
+    .split("?")[0]
+    .replace(/\/+$/, "");
+
+  if (!cleaned) {
+    return areaHint
+      ? { area: areaHint, destination: DEFAULT_BY_AREA[areaHint] }
+      : {};
+  }
+
+  const lower = cleaned.toLowerCase();
+  if (VALID_DESTINATIONS.has(lower)) {
+    const dest = lower as DestinationId;
+    const meta = DESTINATIONS.find((d) => d.id === dest);
+    return { destination: dest, area: meta?.area ?? areaHint, rawPath: cleaned };
+  }
+
+  // Exact alias match (e.g. `mrp`, `books/money-out`, `approvals`, `eto-ecm`)
+  const direct = ROUTE_ALIAS_MAP[lower];
+  if (direct) {
+    if (lower === "overview" && areaHint === "books") {
+      return { destination: "books.overview", area: "books", rawPath: cleaned };
+    }
+    const meta = DESTINATIONS.find((d) => d.id === direct);
+    return { destination: direct, area: meta?.area ?? areaHint, rawPath: cleaned };
+  }
+
+  // Area-prefixed alias match (e.g. area="books", route="review" -> books.reports)
+  if (areaHint) {
+    const combined = ROUTE_ALIAS_MAP[`${areaHint}/${lower}`];
+    if (combined) {
+      return { destination: combined, area: areaHint, rawPath: cleaned };
+    }
+  }
+
+  // Multi-segment path parsing:
+  // Supports `tenants/<slug>/<area>/<dest>/<record?>`, `<slug>/<area>/<dest>/<record?>`,
+  // and `<area>/<dest>/<record?>`.
+  const parts = cleaned.split("/").filter(Boolean);
+  let tenant: string | undefined;
+  let cursor = 0;
+
+  if (parts[0]?.toLowerCase() === "tenants" && parts.length >= 2) {
+    tenant = decodeURIComponent(parts[1]);
+    cursor = 2;
+  } else if (
+    parts.length >= 2 &&
+    !KNOWN_TOP_AREAS.has(parts[0].toLowerCase()) &&
+    !ROUTE_ALIAS_MAP[parts[0].toLowerCase()] &&
+    KNOWN_TOP_AREAS.has(parts[1].toLowerCase())
+  ) {
+    tenant = decodeURIComponent(parts[0]);
+    cursor = 1;
+  }
+
+  const rest = parts.slice(cursor);
+  if (rest.length >= 2) {
+    const twoSeg = `${rest[0].toLowerCase()}/${rest[1].toLowerCase()}`;
+    if (ROUTE_ALIAS_MAP[twoSeg]) {
+      const dest = ROUTE_ALIAS_MAP[twoSeg];
+      const meta = DESTINATIONS.find((d) => d.id === dest);
+      const recordId = rest.slice(2).join("/") || undefined;
+      return { destination: dest, area: meta?.area ?? areaHint, tenant, recordId, rawPath: cleaned };
+    }
+  }
+  if (rest.length >= 1) {
+    const oneSeg = rest[0].toLowerCase();
+    if (ROUTE_ALIAS_MAP[oneSeg]) {
+      const dest = ROUTE_ALIAS_MAP[oneSeg];
+      const meta = DESTINATIONS.find((d) => d.id === dest);
+      const recordId = rest.slice(1).join("/") || undefined;
+      return { destination: dest, area: meta?.area ?? areaHint, tenant, recordId, rawPath: cleaned };
+    }
+  }
+
+  if (areaHint) {
+    return { area: areaHint, destination: DEFAULT_BY_AREA[areaHint], tenant, rawPath: cleaned };
+  }
+  return { tenant, rawPath: cleaned };
+}
+
+/**
+ * Parses `bomcad://...` deep links emitted by Tauri (`bomcad://deep-link`), macOS, or Android.
+ *
+ * Examples:
+ * - `bomcad://tenants/acme/books/invoices/INV-1001`
+ * - `bomcad://acme/operations/planning/md04/PLO-5012`
+ * - `bomcad://open#books/money-out`
+ * - `bomcad://3d/PM-0003`
+ * - `bomcad://parts/PM-0001`
+ */
+export function parseBomcadDeepLink(rawUrl: string): ResolvedNavigation | null {
+  const trimmed = rawUrl.trim();
+  if (!/^bomcad:\/\//i.test(trimmed)) return null;
+
+  const afterScheme = trimmed.replace(/^bomcad:\/\//i, "");
+  const [beforeHash, hashPart = ""] = afterScheme.split("#", 2);
+  const [pathPart, queryPart = ""] = beforeHash.split("?", 2);
+  const queryParams = new URLSearchParams(queryPart);
+
+  // `bomcad://open#books/review` style
+  if (pathPart.toLowerCase() === "open" && hashPart) {
+    const fromHash = resolveRouteTarget(hashPart, queryParams.get("area"));
+    return {
+      ...fromHash,
+      tenant: fromHash.tenant ?? queryParams.get("tenant") ?? undefined,
+    };
+  }
+
+  const resolved = resolveRouteTarget(pathPart, queryParams.get("area"));
+  const recordFromQuery =
+    queryParams.get("part") ||
+    queryParams.get("account") ||
+    queryParams.get("id") ||
+    undefined;
+
+  return {
+    ...resolved,
+    tenant: resolved.tenant ?? queryParams.get("tenant") ?? undefined,
+    recordId: resolved.recordId ?? recordFromQuery,
+  };
+}

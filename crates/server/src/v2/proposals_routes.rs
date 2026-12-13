@@ -13,7 +13,6 @@
 //! - Every proposal write emits a per-tenant SSE notification via `V2State::publish_tenant_event`.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
@@ -187,6 +186,8 @@ impl CompactSceneInput {
 }
 
 pub(crate) fn parse_scene_value_or_path(
+    state: &V2State,
+    tenant: &str,
     scene_val: Option<&Value>,
     path_opt: Option<&str>,
     label: &str,
@@ -200,7 +201,7 @@ pub(crate) fn parse_scene_value_or_path(
         return Ok(Some(compact.into_scene()));
     }
     if let Some(raw_path) = path_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        let path = PathBuf::from(raw_path);
+        let path = state.confine_tenant_host_path(tenant, raw_path)?;
         let ext_ok = path
             .extension()
             .and_then(|e| e.to_str())
@@ -475,16 +476,22 @@ pub async fn post_stage_proposal(
     };
 
     let fit_scene_owned = parse_scene_value_or_path(
+        &state,
+        &tenant,
         req.fit_scene.as_ref(),
         req.fit_scene_path.as_deref(),
         "fit_scene",
     )?;
     let before_scene_owned = parse_scene_value_or_path(
+        &state,
+        &tenant,
         req.before_scene.as_ref(),
         req.before_path.as_deref(),
         "before_scene",
     )?;
     let after_scene_owned = parse_scene_value_or_path(
+        &state,
+        &tenant,
         req.after_scene.as_ref(),
         req.after_path.as_deref(),
         "after_scene",

@@ -79,7 +79,16 @@ function buildBoxFaces(
 }
 
 export function PartsStageView() {
-  const { activeTenant, unitDisplay, setUnitDisplay, inspected, inspect, pushToast } = useAppState();
+  const {
+    activeTenant,
+    isLiveServerConnected,
+    unitDisplay,
+    setUnitDisplay,
+    inspected,
+    inspect,
+    pushToast,
+    reportApiError,
+  } = useAppState();
   const [selectedPartId, setSelectedPartId] = useState<string>(DEMO_ENGINEERING_PARTS[0].id);
   const [yaw, setYaw] = useState(34);
   const [pitch, setPitch] = useState(26);
@@ -184,11 +193,15 @@ export function PartsStageView() {
         detail: `Items created: ${String(report.items_created ?? 0)}, updated: ${String(report.items_updated ?? 0)}.`,
       });
     } catch (err) {
-      pushToast({
-        tone: "warn",
-        title: "CAD sync preview mode",
-        detail: err instanceof Error ? err.message : "Start bomcad serve with a valid CAD project_root.",
-      });
+      if (isLiveServerConnected) {
+        reportApiError("CAD bridge sync", err);
+      } else {
+        pushToast({
+          tone: "warn",
+          title: "CAD sync preview mode",
+          detail: "Local Studio Preview — start bomcad serve with a valid CAD project_root.",
+        });
+      }
     } finally {
       setSyncing(false);
     }

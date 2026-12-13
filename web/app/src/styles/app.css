@@ -1179,6 +1179,20 @@ textarea {
   gap: 10px;
 }
 
+.toast-error {
+  background: var(--status-red-bg);
+  border-color: var(--status-red);
+  color: var(--text-primary);
+}
+
+.toast-warn {
+  border-color: var(--status-orange);
+}
+
+.toast-ok {
+  border-color: var(--status-green);
+}
+
 /* Responsive Breakpoints */
 @media (max-width: 1120px) {
   .app-shell {

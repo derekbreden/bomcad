@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import { Download, FileUp, Printer, Receipt, Truck } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
@@ -15,8 +16,53 @@ interface StagedReceipt {
   base64Prefix: string;
 }
 
+interface Vendor1099Row {
+  id: string;
+  vendor: string;
+  category: string;
+  amount: string;
+  boxLabel: string;
+}
+
+function extractLiveBills(raw: Record<string, unknown> | undefined): DemoVendorBill[] | null {
+  if (!raw || typeof raw !== "object") return null;
+  const list = Array.isArray(raw.bills) ? raw.bills : Array.isArray(raw) ? raw : null;
+  if (!list) return null;
+  return (list as Array<Record<string, unknown>>).map((b, idx) => {
+    const st = String(b.status ?? "open").toLowerCase();
+    return {
+      id: String(b.bill_id ?? b.internal_bill_id ?? `BILL-${idx + 1}`),
+      vendor: String(b.vendor_name ?? b.vendor_id ?? "Vendor"),
+      billDate: String(b.date ?? ""),
+      dueDate: String(b.due_date ?? ""),
+      amount: String(b.amount ?? "0.00"),
+      status: st.includes("paid") ? "Paid" : "Open",
+      poRef: String(b.receipt_id ?? b.printed_reference ?? "—"),
+      category: String(b.offset_account ?? "5000"),
+      is1099: Boolean(b.is_1099 ?? false),
+    };
+  });
+}
+
+function extractLive1099(raw: Record<string, unknown> | undefined): Vendor1099Row[] | null {
+  if (!raw || typeof raw !== "object") return null;
+  const nec = Array.isArray(raw.nec_vendors) ? (raw.nec_vendors as Array<Record<string, unknown>>) : [];
+  const misc = Array.isArray(raw.misc_rent_vendors)
+    ? (raw.misc_rent_vendors as Array<Record<string, unknown>>)
+    : [];
+  return [...nec, ...misc].map((v, idx) => ({
+    id: String(v.vendor_id ?? `V1099-${idx + 1}`),
+    vendor: String(v.legal_name ?? v.vendor_id ?? "Contractor"),
+    category: String(v.box_label ?? v.form_1099_type ?? "1099-NEC"),
+    amount: String(v.reportable_amount ?? "0.00"),
+    boxLabel: String(v.box_label ?? "1099-NEC Required"),
+  }));
+}
+
 export function MoneyOutView() {
-  const { activeTenant, inspect, pushToast } = useAppState();
+  const { activeTenant, isLiveServerConnected, authUser, inspect, pushToast, reportApiError } =
+    useAppState();
+  const queryClient = useQueryClient();
   const [subtab, setSubtab] = useState<"bills" | "checks" | "landed" | "1099">("bills");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [receipts, setReceipts] = useState<StagedReceipt[]>([]);
@@ -32,19 +78,78 @@ export function MoneyOutView() {
   const [freightAmt, setFreightAmt] = useState("340.00");
   const [tariffAmt, setTariffAmt] = useState("185.00");
 
+  const liveAuthed = isLiveServerConnected && Boolean(authUser);
+
+  const billsQuery = useQuery({
+    queryKey: ["books-bills", activeTenant],
+    queryFn: () => bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.bills.list", {}),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  const summary1099Query = useQuery({
+    queryKey: ["books-1099", activeTenant],
+    queryFn: () =>
+      bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.1099.summary", {
+        year: new Date().getFullYear(),
+      }),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  const bills = useMemo<DemoVendorBill[]>(() => {
+    const live = extractLiveBills(billsQuery.data);
+    if (live) return live;
+    return liveAuthed ? [] : DEMO_BILLS;
+  }, [billsQuery.data, liveAuthed]);
+
+  const vendors1099 = useMemo<Vendor1099Row[]>(() => {
+    const live = extractLive1099(summary1099Query.data);
+    if (live) return live;
+    if (liveAuthed) return [];
+    return DEMO_BILLS.filter((b) => b.is1099).map((b) => ({
+      id: b.id,
+      vendor: b.vendor,
+      category: b.category,
+      amount: b.amount,
+      boxLabel: "1099-NEC Required",
+    }));
+  }, [summary1099Query.data, liveAuthed]);
+
   // Proper binary receipt upload using ArrayBuffer -> base64 (NEVER file.text() on PDFs!)
   const handleReceiptUpload = async (file: File | null) => {
     if (!file) return;
     const contentBase64 = await fileToBase64(file);
-    try {
-      await bomcadApi.booksOp(activeTenant, "books.receipts.ingest", {
-        filename: file.name,
-        mime_type: file.type || "application/pdf",
-        content_base64: contentBase64,
-      });
-    } catch {
-      // Preview staging confirms binary encoding
+
+    if (isLiveServerConnected) {
+      try {
+        await bomcadApi.booksOp(activeTenant, "books.receipts.ingest", {
+          filename: file.name,
+          mime_type: file.type || "application/pdf",
+          content_base64: contentBase64,
+        });
+        await queryClient.invalidateQueries({ queryKey: ["books-bills", activeTenant] });
+        setReceipts((prev) => [
+          {
+            id: `RCP-${Date.now().toString().slice(-5)}`,
+            filename: file.name,
+            mimeType: file.type || "application/pdf",
+            sizeBytes: file.size,
+            base64Prefix: contentBase64.slice(0, 24),
+          },
+          ...prev,
+        ]);
+        pushToast({
+          tone: "ok",
+          title: `Uploaded binary receipt ${file.name}`,
+          detail: `${(file.size / 1024).toFixed(1)} KB ingested via books.receipts.ingest.`,
+        });
+      } catch (err) {
+        reportApiError(`Upload receipt ${file.name}`, err);
+      }
+      return;
     }
+
     setReceipts((prev) => [
       {
         id: `RCP-${Date.now().toString().slice(-5)}`,
@@ -75,25 +180,38 @@ export function MoneyOutView() {
       triggerBlobDownload(res.blob, res.filename);
       pushToast({ tone: "ok", title: `Downloaded 3-part Laser Check #${checkNumber} PDF` });
     } catch (err) {
-      pushToast({
-        tone: "info",
-        title: `Laser Voucher Check #${checkNumber} prepared (${formatMoney(checkAmount)})`,
-        detail: err instanceof Error ? err.message : "Connect live server to stream binary PDF.",
-      });
+      if (isLiveServerConnected) {
+        reportApiError(`Generate check #${checkNumber}`, err);
+      } else {
+        pushToast({
+          tone: "info",
+          title: `Laser Voucher Check #${checkNumber} prepared (${formatMoney(checkAmount)})`,
+          detail: "Local Studio Preview — connect live server to stream binary PDF.",
+        });
+      }
     }
   };
 
   const handleApplyLandedCost = async (e: React.FormEvent) => {
     e.preventDefault();
-    try {
-      await bomcadApi.postLandedCost(activeTenant, {
-        po_id: landedPo,
-        freight: freightAmt,
-        duty_tariff: tariffAmt,
-      });
-    } catch {
-      // preview fallback
+    if (isLiveServerConnected) {
+      try {
+        await bomcadApi.postLandedCost(activeTenant, {
+          po_id: landedPo,
+          freight: freightAmt,
+          duty_tariff: tariffAmt,
+        });
+        pushToast({
+          tone: "ok",
+          title: `Capitalized ${formatMoney(Number(freightAmt) + Number(tariffAmt))} landed cost onto ${landedPo}`,
+          detail: "Allocated proportionally across received inventory layers.",
+        });
+      } catch (err) {
+        reportApiError(`Landed cost on ${landedPo}`, err);
+      }
+      return;
     }
+
     pushToast({
       tone: "ok",
       title: `Capitalized ${formatMoney(Number(freightAmt) + Number(tariffAmt))} landed cost onto ${landedPo}`,
@@ -128,8 +246,6 @@ export function MoneyOutView() {
     [],
   );
 
-  const vendors1099 = DEMO_BILLS.filter((b) => b.is1099);
-
   return (
     <>
       <div className="view-header">
@@ -156,7 +272,7 @@ export function MoneyOutView() {
       <div className="subtabs" role="tablist">
         <button type="button" className={`subtab${subtab === "bills" ? " active" : ""}`} onClick={() => setSubtab("bills")}>
           <Receipt size={13} />
-          <span>Bills & Receipts ({DEMO_BILLS.length})</span>
+          <span>Bills & Receipts ({bills.length})</span>
         </button>
         <button type="button" className={`subtab${subtab === "checks" ? " active" : ""}`} onClick={() => setSubtab("checks")}>
           <Printer size={13} />
@@ -189,7 +305,7 @@ export function MoneyOutView() {
               <h2 className="card-title">Accounts Payable (GL 2000)</h2>
             </div>
             <DataTable
-              data={DEMO_BILLS}
+              data={bills}
               columns={billColumns}
               getRowId={(r) => r.id}
               selectedId={selectedId}
@@ -303,14 +419,22 @@ export function MoneyOutView() {
                 </tr>
               </thead>
               <tbody>
-                {vendors1099.map((v) => (
-                  <tr key={v.id}>
-                    <td style={{ fontWeight: 600 }}>{v.vendor}</td>
-                    <td className="mono">{v.category}</td>
-                    <td className="align-right money">{formatMoney(v.amount)}</td>
-                    <td><span className="badge badge-amber">1099-NEC Required</span></td>
+                {vendors1099.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}>
+                      No reportable 1099 contractors recorded for this tax year.
+                    </td>
                   </tr>
-                ))}
+                ) : (
+                  vendors1099.map((v) => (
+                    <tr key={v.id}>
+                      <td style={{ fontWeight: 600 }}>{v.vendor}</td>
+                      <td className="mono">{v.category}</td>
+                      <td className="align-right money">{formatMoney(v.amount)}</td>
+                      <td><span className="badge badge-amber">{v.boxLabel}</span></td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>

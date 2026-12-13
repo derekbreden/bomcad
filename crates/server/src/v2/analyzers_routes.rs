@@ -776,9 +776,13 @@ pub async fn post_analyze_shortage(
     let mut seen_sub_pairs: BTreeSet<(PartId, PartId)> = BTreeSet::new();
 
     for cand in &req_body.substitute_candidates {
-        let Some(scene) =
-            parse_scene_value_or_path(cand.scene.as_ref(), cand.cad_path.as_deref(), "substitute")?
-        else {
+        let Some(scene) = parse_scene_value_or_path(
+            &state,
+            &tenant,
+            cand.scene.as_ref(),
+            cand.cad_path.as_deref(),
+            "substitute",
+        )? else {
             return Err(ApiV2Err::validation(format!(
                 "substitute candidate '{}' requires either inline 'scene' or 'cad_path'",
                 cand.substitute_part_id
@@ -854,8 +858,13 @@ pub async fn post_analyze_shortage(
             else {
                 continue;
             };
-            let Ok(Some(scene)) = parse_scene_value_or_path(None, Some(cad_file), sub_id.as_str())
-            else {
+            let Ok(Some(scene)) = parse_scene_value_or_path(
+                &state,
+                &tenant,
+                None,
+                Some(cad_file),
+                sub_id.as_str(),
+            ) else {
                 continue;
             };
             if scene.solids.len() < 2 {

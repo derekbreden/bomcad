@@ -3,9 +3,10 @@
  *
  * - Consumes generated OpenAPI types from `src/api/generated/schema.d.ts`.
  * - Unwraps `{ ok: true, data }` and raises structured `BomcadApiError` for `{ ok: false, error }`.
- * - Supports HttpOnly session cookies (`credentials: "include"`), Bearer tokens, and
- *   automatic local loopback-exchange (`/api/v2/auth/loopback-exchange`).
- * - Handles binary PDF / ZIP downloads and binary ArrayBuffer->base64 uploads cleanly.
+ * - Supports HttpOnly session cookies (`credentials: "include"`), Bearer tokens, Tauri v2
+ *   `get_local_server_info` + `bomcad://deep-link` event listeners, and automatic local
+ *   loopback-exchange (`/api/v2/auth/loopback-exchange`).
+ * - Handles binary PDF / ZIP / ACH downloads and binary ArrayBuffer->base64 uploads cleanly.
  */
 
 import type { components } from "./generated/schema";
@@ -29,13 +30,185 @@ export class BomcadApiError extends Error {
   }
 }
 
+export function formatApiError(err: unknown): {
+  status?: number;
+  code: string;
+  message: string;
+  title: string;
+} {
+  if (err instanceof BomcadApiError) {
+    const title = `${err.status} ${err.code}`;
+    return {
+      status: err.status,
+      code: err.code,
+      message: err.message,
+      title,
+    };
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return {
+    code: "REQUEST_FAILED",
+    message,
+    title: "REQUEST_FAILED",
+  };
+}
+
 const TOKEN_STORAGE_KEY = "bomcad.auth.token";
+
+export interface TauriLocalServerInfo {
+  origin?: string;
+  apiV2Base?: string;
+  api_v2_base?: string;
+  port?: number;
+  workspaceDir?: string;
+  activeProjectDir?: string | null;
+  loopbackExchangeToken?: string;
+  loopback_exchange_token?: string;
+  loopback_token?: string;
+  exchangeEndpoint?: string;
+  ready?: boolean;
+}
+
+interface TauriEventPayload<T = unknown> {
+  event: string;
+  id?: number;
+  payload: T;
+}
+
+interface TauriInternalsLike {
+  invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  transformCallback?: (cb: (event: TauriEventPayload) => void, once?: boolean) => number;
+}
+
+interface TauriGlobalLike {
+  core?: {
+    invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  };
+  event?: {
+    listen?: <T = unknown>(
+      event: string,
+      handler: (event: TauriEventPayload<T>) => void,
+    ) => Promise<() => void>;
+  };
+}
 
 declare global {
   interface Window {
     __BOMCAD_LOOPBACK_TOKEN__?: string;
     __BOMCAD_API_BASE__?: string;
+    __TAURI_INTERNALS__?: TauriInternalsLike;
+    __TAURI__?: TauriGlobalLike;
   }
+}
+
+export function isTauriRuntime(): boolean {
+  if (typeof window === "undefined") return false;
+  return Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
+}
+
+export async function tauriInvoke<T = unknown>(
+  cmd: string,
+  args?: Record<string, unknown>,
+): Promise<T | null> {
+  if (typeof window === "undefined") return null;
+  const invokeFn = window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke;
+  if (typeof invokeFn !== "function") return null;
+  return await invokeFn<T>(cmd, args);
+}
+
+/**
+ * Subscribes to a Tauri v2 event (such as `"bomcad://deep-link"`) across both
+ * `window.__TAURI__.event.listen` (withGlobalTauri) and raw `window.__TAURI_INTERNALS__`.
+ */
+export async function listenTauriEvent<T = string>(
+  eventName: string,
+  handler: (payload: T) => void,
+): Promise<(() => void) | null> {
+  if (typeof window === "undefined") return null;
+
+  const directListen = window.__TAURI__?.event?.listen;
+  if (typeof directListen === "function") {
+    return await directListen<T>(eventName, (ev) => {
+      handler(ev.payload);
+    });
+  }
+
+  const internals = window.__TAURI_INTERNALS__;
+  if (
+    internals &&
+    typeof internals.invoke === "function" &&
+    typeof internals.transformCallback === "function"
+  ) {
+    const callbackId = internals.transformCallback((ev) => {
+      handler(ev.payload as T);
+    }, false);
+    const eventId = await internals.invoke<number>("plugin:event|listen", {
+      event: eventName,
+      target: { kind: "Any" },
+      handler: callbackId,
+    });
+    return () => {
+      void internals
+        .invoke?.("plugin:event|unlisten", { event: eventName, eventId })
+        .catch(() => {});
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Discovers local loopback server config and pending cold-start deep links when hosted in Tauri v2.
+ */
+export async function bootstrapTauriDesktop(): Promise<{
+  isTauri: boolean;
+  apiBase?: string;
+  loopbackToken?: string;
+  pendingDeepLink?: string | null;
+}> {
+  if (!isTauriRuntime()) {
+    return { isTauri: false };
+  }
+
+  let apiBase: string | undefined;
+  let loopbackToken: string | undefined;
+  let pendingDeepLink: string | null = null;
+
+  try {
+    const info = await tauriInvoke<TauriLocalServerInfo>("get_local_server_info");
+    if (info) {
+      const candidateBase =
+        info.apiV2Base?.trim() ||
+        info.api_v2_base?.trim() ||
+        (info.origin ? `${info.origin.replace(/\/+$/, "")}/api/v2` : undefined);
+      if (candidateBase) {
+        apiBase = candidateBase.replace(/\/+$/, "");
+        window.__BOMCAD_API_BASE__ = apiBase;
+      }
+
+      const candidateToken =
+        info.loopbackExchangeToken?.trim() ||
+        info.loopback_exchange_token?.trim() ||
+        info.loopback_token?.trim();
+      if (candidateToken) {
+        loopbackToken = candidateToken;
+        window.__BOMCAD_LOOPBACK_TOKEN__ = loopbackToken;
+      }
+    }
+  } catch {
+    // Allow callers to proceed to health check / login flow if command is unavailable.
+  }
+
+  try {
+    const pending = await tauriInvoke<string | null>("get_pending_deep_link");
+    if (typeof pending === "string" && pending.trim().length > 0) {
+      pendingDeepLink = pending.trim();
+    }
+  } catch {
+    // Ignore when no pending deep-link command is exposed.
+  }
+
+  return { isTauri: true, apiBase, loopbackToken, pendingDeepLink };
 }
 
 export function getApiBaseUrl(): string {
@@ -96,7 +269,13 @@ export async function apiRequest<T>(
 ): Promise<T> {
   const base = getApiBaseUrl();
   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-  const url = new URL(`${base}${normalizedPath}`, window.location.origin);
+  const originFallback =
+    typeof window !== "undefined" &&
+    window.location.origin &&
+    window.location.origin !== "null"
+      ? window.location.origin
+      : "http://localhost";
+  const url = new URL(`${base}${normalizedPath}`, originFallback);
 
   if (options.query) {
     for (const [key, val] of Object.entries(options.query)) {
@@ -171,7 +350,13 @@ export async function apiDownloadBinary(
 ): Promise<{ blob: Blob; filename: string; sha256: string | null }> {
   const base = getApiBaseUrl();
   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-  const url = new URL(`${base}${normalizedPath}`, window.location.origin);
+  const originFallback =
+    typeof window !== "undefined" &&
+    window.location.origin &&
+    window.location.origin !== "null"
+      ? window.location.origin
+      : "http://localhost";
+  const url = new URL(`${base}${normalizedPath}`, originFallback);
 
   if (options.query) {
     for (const [key, val] of Object.entries(options.query)) {
@@ -220,17 +405,24 @@ export async function apiDownloadBinary(
 }
 
 /**
- * Discovers any desktop/local loopback token from `window.__BOMCAD_LOOPBACK_TOKEN__`,
- * query string (`?loopback_token=...`), or URL fragment (`#loopback_token=...`),
- * exchanges it for an HttpOnly session cookie via `/api/v2/auth/loopback-exchange`,
- * and scrubs the token from the browser URL bar.
+ * Discovers any desktop/local loopback token from Tauri v2 (`get_local_server_info`),
+ * `window.__BOMCAD_LOOPBACK_TOKEN__`, query string (`?loopback_token=...`), or URL fragment
+ * (`#loopback_token=...`), exchanges it for an HttpOnly session cookie via
+ * `/api/v2/auth/loopback-exchange`, and scrubs the token from the browser URL bar.
  */
 export async function attemptLoopbackExchange(): Promise<{
   exchanged: boolean;
   user?: { user_id: string; email: string; display_name: string };
   tenants?: string[];
+  pendingDeepLink?: string | null;
 }> {
   if (typeof window === "undefined") return { exchanged: false };
+
+  let pendingDeepLink: string | null = null;
+  if (isTauriRuntime()) {
+    const tauriBoot = await bootstrapTauriDesktop();
+    pendingDeepLink = tauriBoot.pendingDeepLink ?? null;
+  }
 
   let token = window.__BOMCAD_LOOPBACK_TOKEN__?.trim() || "";
   const url = new URL(window.location.href);
@@ -241,7 +433,7 @@ export async function attemptLoopbackExchange(): Promise<{
     const hashParams = new URLSearchParams(url.hash.replace(/^#/, ""));
     token = hashParams.get("loopback_token")?.trim() || "";
   }
-  if (!token) return { exchanged: false };
+  if (!token) return { exchanged: false, pendingDeepLink };
 
   try {
     const res = await apiRequest<{
@@ -257,24 +449,84 @@ export async function attemptLoopbackExchange(): Promise<{
       url.searchParams.delete("loopback_token");
       window.history.replaceState({}, "", url.toString());
     }
-    return { exchanged: true, user: res.user, tenants: res.tenants };
+    return { exchanged: true, user: res.user, tenants: res.tenants, pendingDeepLink };
   } catch {
-    return { exchanged: false };
+    return { exchanged: false, pendingDeepLink };
   }
 }
 
 export interface AuthMeResponse {
-  user: { user_id: string; email: string; display_name: string };
-  email: string;
-  display_name: string;
-  auth_method: string;
-  is_agent: boolean;
+  user?: { user_id: string; email: string; display_name: string };
+  email?: string;
+  display_name?: string;
+  auth_method?: string;
+  auth_mode?: string;
+  is_agent?: boolean;
   tenants: string[];
+}
+
+export interface IntegrationAdapterStatus {
+  id?: string;
+  name?: string;
+  provider?: string;
+  category?: string;
+  configured: boolean;
+  ready?: boolean;
+  status?: string;
+  reason?: string;
+  env_vars?: string[];
+  [key: string]: unknown;
+}
+
+export interface IntegrationsStatusResponse {
+  tenant: string;
+  company: string;
+  adapter_count: number;
+  configured_count: number;
+  adapters: IntegrationAdapterStatus[];
+}
+
+export interface OverviewResponse {
+  tenant?: string;
+  company?: string;
+  area?: string;
+  pending_proposals?: number;
+  verified_proposals?: number;
+  md07_exceptions?: number;
+  shortages?: number;
+  pm_outages?: number;
+  coc_blocked_count?: number;
+  remnant_count?: number;
+  checking_cash?: string;
+  accounts_receivable?: string;
+  accounts_payable?: string;
+  credit_card_balance?: string;
+  net_income?: string;
+  open_invoices?: number;
+  open_bills?: number;
+  alerts?: Array<{
+    id?: string;
+    severity?: string;
+    title: string;
+    detail?: string;
+    destination?: string;
+  }>;
+  [key: string]: unknown;
 }
 
 export const bomcadApi = {
   // Health & Auth
-  health: () => apiRequest<{ status: string; version?: string }>("/health"),
+  health: async (): Promise<{ status: string; version?: string }> => {
+    const res = await apiRequest<unknown>("/health");
+    if (
+      !res ||
+      typeof res !== "object" ||
+      typeof (res as { status?: unknown }).status !== "string"
+    ) {
+      throw new BomcadApiError(503, "NON_API_RESPONSE", "Health endpoint did not return JSON status");
+    }
+    return res as { status: string; version?: string };
+  },
   authMe: () => apiRequest<AuthMeResponse>("/auth/me"),
   login: (email: string, password: string) =>
     apiRequest<{ user: { user_id: string; email: string; display_name: string }; tenants: string[] }>(
@@ -288,7 +540,7 @@ export const bomcadApi = {
     }),
   logout: () => apiRequest<{ logged_out: boolean }>("/auth/logout", { method: "POST" }),
 
-  // Tenants (Scope Level 2)
+  // Tenants & Overview (Scope Level 2)
   listTenants: () => apiRequest<{ tenants: TenantSummary[] }>("/tenants"),
   createTenant: (payload: {
     slug: string;
@@ -304,6 +556,13 @@ export const bomcadApi = {
       body: payload,
     }),
   getTenant: (tenant: string) => apiRequest<TenantSummary>(`/tenants/${encodeURIComponent(tenant)}`),
+  getOverview: (
+    tenant: string,
+    query?: { area?: string; company?: string; plant?: string },
+  ) =>
+    apiRequest<OverviewResponse>(`/tenants/${encodeURIComponent(tenant)}/overview`, {
+      query,
+    }),
 
   // Master Data (21 entity kinds + Chart of Accounts)
   listMaster: <T = Record<string, unknown>>(
@@ -368,6 +627,11 @@ export const bomcadApi = {
       `/tenants/${encodeURIComponent(tenant)}/finance/dimension-pnl`,
       { query },
     ),
+  postConsolidation: (tenant: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/finance/consolidation`,
+      { method: "POST", body: payload },
+    ),
   get1099Summary: (tenant: string, query?: { year?: number; company?: string }) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/finance/1099-summary`,
@@ -397,7 +661,7 @@ export const bomcadApi = {
       { method: "POST", body: { csv_text: csvText, company } },
     ),
 
-  // MRP / APS / Planning
+  // MRP / APS / Planning / Maintenance
   getMd04: (tenant: string, query?: { plant?: string; company?: string; planning_date?: string }) =>
     apiRequest<Record<string, unknown>>(`/tenants/${encodeURIComponent(tenant)}/mrp/md04`, { query }),
   getMd07: (
@@ -413,6 +677,11 @@ export const bomcadApi = {
   convertPlannedOrder: (tenant: string, plannedOrderId: string, payload: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/mrp/planned-orders/${encodeURIComponent(plannedOrderId)}/convert`,
+      { method: "POST", body: payload },
+    ),
+  postMaintenanceBreakdown: (tenant: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/maintenance/breakdowns`,
       { method: "POST", body: payload },
     ),
 
@@ -464,6 +733,18 @@ export const bomcadApi = {
       body: payload,
       accept: "application/pdf",
     }),
+  downloadTravelerPdf: (tenant: string, payload: Record<string, unknown>) =>
+    apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/docs/traveler`, {
+      method: "POST",
+      body: payload,
+      accept: "application/pdf",
+    }),
+  downloadInvoicePdf: (tenant: string, payload: Record<string, unknown>) =>
+    apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/docs/invoice`, {
+      method: "POST",
+      body: payload,
+      accept: "application/pdf",
+    }),
   downloadFaiPdf: (tenant: string, payload: Record<string, unknown>) =>
     apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/docs/fai`, {
       method: "POST",
@@ -505,44 +786,95 @@ export const bomcadApi = {
       body: payload,
     }),
 
-  // Wave 3 ProposalBus, Analyzers, Integrations & Migrations
-  listProposals: (tenant: string, query?: { area?: string; status?: string }) =>
-    apiRequest<{ proposals: Array<Record<string, unknown>> }>(
-      `/tenants/${encodeURIComponent(tenant)}/proposals`,
-      { query },
-    ),
+  // Wave 3 ProposalBus, External Integrations & Migrations
+  listProposals: (tenant: string, query?: { area?: string; status?: string; company?: string }) =>
+    apiRequest<{
+      count?: number;
+      summary?: Record<string, unknown>;
+      proposals: Array<Record<string, unknown>>;
+    }>(`/tenants/${encodeURIComponent(tenant)}/proposals`, { query }),
   batchApproveProposals: (
     tenant: string,
     payload: {
-      items: Array<{ proposal_id: string; expected_version: number }>;
-      execute_immediately?: boolean;
+      proposal_ids: string[];
+      note?: string;
     },
   ) =>
-    apiRequest<Record<string, unknown>>(
+    apiRequest<{ approved_count: number; proposals: Array<Record<string, unknown>> }>(
       `/tenants/${encodeURIComponent(tenant)}/proposals/batch-approve`,
       { method: "POST", body: payload },
     ),
+  approveProposal: (tenant: string, proposalId: string, note?: string) =>
+    apiRequest<{ proposal: Record<string, unknown> }>(
+      `/tenants/${encodeURIComponent(tenant)}/proposals/${encodeURIComponent(proposalId)}/approve`,
+      { method: "POST", body: note ? { note } : {} },
+    ),
   rejectProposal: (tenant: string, proposalId: string, reason: string) =>
-    apiRequest<Record<string, unknown>>(
+    apiRequest<{ proposal: Record<string, unknown> }>(
       `/tenants/${encodeURIComponent(tenant)}/proposals/${encodeURIComponent(proposalId)}/reject`,
       { method: "POST", body: { reason } },
     ),
-  listIntegrationProviders: (tenant: string) =>
-    apiRequest<{ providers: Array<Record<string, unknown>> }>(
-      `/tenants/${encodeURIComponent(tenant)}/integrations/providers`,
+  executeProposal: (tenant: string, proposalId: string) =>
+    apiRequest<{ proposal: Record<string, unknown> }>(
+      `/tenants/${encodeURIComponent(tenant)}/proposals/${encodeURIComponent(proposalId)}/execute`,
+      { method: "POST" },
     ),
-  listIntegrationConnections: (tenant: string) =>
-    apiRequest<{ connections: Array<Record<string, unknown>> }>(
-      `/tenants/${encodeURIComponent(tenant)}/integrations/connections`,
+
+  // External Integrations (Real `/integrations/status`, `/nacha`, `/nexus/evaluate`, `/1099/iris`, `/payments/link`)
+  getIntegrationsStatus: (tenant: string, query?: { company?: string }) =>
+    apiRequest<IntegrationsStatusResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/integrations/status`,
+      { query },
     ),
+  generateNacha: (
+    tenant: string,
+    payload: Record<string, unknown>,
+    query?: { company?: string; format?: "json" },
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/integrations/nacha`,
+      { method: "POST", body: payload, query: { format: "json", ...query } },
+    ),
+  downloadNacha: (
+    tenant: string,
+    payload: Record<string, unknown>,
+    query?: { company?: string },
+  ) =>
+    apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/integrations/nacha`, {
+      method: "POST",
+      body: payload,
+      query: { ...query, download: true },
+      accept: "text/plain",
+    }),
+  evaluateNexus: (tenant: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/integrations/nexus/evaluate`,
+      { method: "POST", body: payload },
+    ),
+  export1099Iris: (
+    tenant: string,
+    payload: Record<string, unknown>,
+    query?: { company?: string; format?: "csv" | "xml"; download?: boolean },
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/integrations/1099/iris`,
+      { method: "POST", body: payload, query },
+    ),
+  createPaymentLink: (tenant: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/integrations/payments/link`,
+      { method: "POST", body: payload },
+    ),
+
+  // Migrations (Real `/migrations/quickbooks` & `/migrations/sap`)
   migrateQuickbooks: (tenant: string, payload: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/migrations/quickbooks`,
       { method: "POST", body: payload },
     ),
-  migrateSapLtmc: (tenant: string, payload: Record<string, unknown>) =>
+  migrateSap: (tenant: string, payload: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(
-      `/tenants/${encodeURIComponent(tenant)}/migrations/sap-ltmc`,
+      `/tenants/${encodeURIComponent(tenant)}/migrations/sap`,
       { method: "POST", body: payload },
     ),
 

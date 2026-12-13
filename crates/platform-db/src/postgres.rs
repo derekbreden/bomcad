@@ -20,8 +20,9 @@ use bomcad_erp_core::{
 
 use crate::migrations::LATEST_SCHEMA_VERSION;
 use crate::projections::{
-    BankLineProjection, DocumentProjection, PlannedOrderProjection, PmOutageProjection,
-    ProposalProjection, TenantHealthStats, add_decimal_str, extract_bank_line_projection,
+    BankLineProjection, DocumentProjection, GlBalanceRow, PlannedOrderProjection,
+    PmOutageProjection, PmOutageRow, ProposalProjection, ProposalRow, StockPositionRow,
+    TenantHealthStats, add_decimal_str, extract_bank_line_projection,
     extract_company_profile_update, extract_document_projections, extract_gl_projection,
     extract_planned_order_projection, extract_pm_outage_projection, extract_proposal_projection,
     extract_stock_deltas, format_decimal, merge_json_payload, sub_decimal_str,
@@ -751,6 +752,340 @@ impl PostgresTenantDb {
             .await
             .map_err(|e| ErpError::Storage(format!("postgres next_sequence failed: {e}")))?;
         Ok(row.get::<_, i64>(0) as u64)
+    }
+
+    /// Queries materialized GL balances from `proj_gl_balances` asynchronously.
+    pub async fn query_gl_balances_async(
+        &self,
+        company: &CompanyCode,
+        period: Option<&str>,
+    ) -> ErpResult<Vec<GlBalanceRow>> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| ErpError::Storage(format!("postgres pool checkout failed: {e}")))?;
+        let mut sql = String::from(
+            "SELECT company, account_code, period, currency, debit_cents, credit_cents, \
+             functional_debit_str, functional_credit_str FROM proj_gl_balances WHERE company = $1",
+        );
+        let mut owned: Vec<Box<dyn ToSql + Sync + Send>> = vec![Box::new(company.0.clone())];
+        if let Some(p) = period {
+            owned.push(Box::new(p.to_string()));
+            sql.push_str(&format!(" AND period = ${}", owned.len()));
+        }
+        sql.push_str(" ORDER BY account_code ASC, period ASC, currency ASC");
+
+        let refs: Vec<&(dyn ToSql + Sync)> = owned
+            .iter()
+            .map(|b| b.as_ref() as &(dyn ToSql + Sync))
+            .collect();
+        let rows = client
+            .query(&sql, &refs)
+            .await
+            .map_err(|e| pg_err("query proj_gl_balances", e))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| GlBalanceRow {
+                company: CompanyCode(r.get(0)),
+                account_code: r.get(1),
+                period: r.get(2),
+                currency: r.get(3),
+                debit_cents: r.get(4),
+                credit_cents: r.get(5),
+                functional_debit_str: r.get(6),
+                functional_credit_str: r.get(7),
+            })
+            .collect())
+    }
+
+    /// Queries materialized stock positions from `proj_stock_positions` asynchronously.
+    pub async fn query_stock_positions_async(
+        &self,
+        company: &CompanyCode,
+        plant: Option<&str>,
+        part_id: Option<&str>,
+    ) -> ErpResult<Vec<StockPositionRow>> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| ErpError::Storage(format!("postgres pool checkout failed: {e}")))?;
+        let mut sql = String::from(
+            "SELECT key_hash, company, plant, sloc, part_id, revision, lot_id, serial_no, bucket, wbs, \
+             qty_str, value_str, currency, updated_seq FROM proj_stock_positions WHERE company = $1",
+        );
+        let mut owned: Vec<Box<dyn ToSql + Sync + Send>> = vec![Box::new(company.0.clone())];
+        if let Some(pl) = plant {
+            owned.push(Box::new(pl.to_string()));
+            sql.push_str(&format!(" AND plant = ${}", owned.len()));
+        }
+        if let Some(part) = part_id {
+            owned.push(Box::new(part.to_string()));
+            sql.push_str(&format!(" AND part_id = ${}", owned.len()));
+        }
+        sql.push_str(" ORDER BY plant ASC, part_id ASC, sloc ASC, key_hash ASC");
+
+        let refs: Vec<&(dyn ToSql + Sync)> = owned
+            .iter()
+            .map(|b| b.as_ref() as &(dyn ToSql + Sync))
+            .collect();
+        let rows = client
+            .query(&sql, &refs)
+            .await
+            .map_err(|e| pg_err("query proj_stock_positions", e))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| StockPositionRow {
+                key_hash: r.get(0),
+                company: CompanyCode(r.get(1)),
+                plant: r.get(2),
+                sloc: r.get(3),
+                part_id: r.get(4),
+                revision: r.get(5),
+                lot_id: r.get(6),
+                serial_no: r.get(7),
+                bucket: r.get(8),
+                wbs: r.get(9),
+                qty_str: r.get(10),
+                value_str: r.get(11),
+                currency: r.get(12),
+                updated_seq: r.get::<_, i64>(13) as u64,
+            })
+            .collect())
+    }
+
+    /// Queries materialized proposals from `proj_proposals` asynchronously.
+    pub async fn query_proposals_async(
+        &self,
+        company: &CompanyCode,
+        status: Option<&str>,
+    ) -> ErpResult<Vec<ProposalRow>> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| ErpError::Storage(format!("postgres pool checkout failed: {e}")))?;
+        let mut sql = String::from(
+            "SELECT proposal_id, company, area, kind, status, proposed_by, \
+             verification_passed, payload_json, updated_seq \
+             FROM proj_proposals WHERE company = $1",
+        );
+        let mut owned: Vec<Box<dyn ToSql + Sync + Send>> = vec![Box::new(company.0.clone())];
+        if let Some(st) = status {
+            owned.push(Box::new(st.to_string()));
+            sql.push_str(&format!(" AND status = ${}", owned.len()));
+        }
+        sql.push_str(" ORDER BY updated_seq ASC, proposal_id ASC");
+
+        let refs: Vec<&(dyn ToSql + Sync)> = owned
+            .iter()
+            .map(|b| b.as_ref() as &(dyn ToSql + Sync))
+            .collect();
+        let rows = client
+            .query(&sql, &refs)
+            .await
+            .map_err(|e| pg_err("query proj_proposals", e))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| ProposalRow {
+                proposal_id: r.get(0),
+                company: CompanyCode(r.get(1)),
+                area: r.get(2),
+                kind: r.get(3),
+                status: r.get(4),
+                proposed_by: r.get(5),
+                verification_passed: r.get(6),
+                payload_json: r.get(7),
+                updated_seq: r.get::<_, i64>(8) as u64,
+            })
+            .collect())
+    }
+
+    /// Queries materialized plant-maintenance outages from `proj_pm_outages` asynchronously.
+    pub async fn query_pm_outages_async(
+        &self,
+        company: &CompanyCode,
+        plant: Option<&str>,
+        active_only: bool,
+    ) -> ErpResult<Vec<PmOutageRow>> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| ErpError::Storage(format!("postgres pool checkout failed: {e}")))?;
+        let mut sql = String::from(
+            "SELECT outage_id, company, plant, work_center_id, equipment_id, start_date, \
+             duration_hours_str, active, payload_json, updated_seq \
+             FROM proj_pm_outages WHERE company = $1",
+        );
+        let mut owned: Vec<Box<dyn ToSql + Sync + Send>> = vec![Box::new(company.0.clone())];
+        if let Some(pl) = plant {
+            owned.push(Box::new(pl.to_string()));
+            sql.push_str(&format!(" AND plant = ${}", owned.len()));
+        }
+        if active_only {
+            sql.push_str(" AND active = TRUE");
+        }
+        sql.push_str(" ORDER BY start_date ASC, outage_id ASC");
+
+        let refs: Vec<&(dyn ToSql + Sync)> = owned
+            .iter()
+            .map(|b| b.as_ref() as &(dyn ToSql + Sync))
+            .collect();
+        let rows = client
+            .query(&sql, &refs)
+            .await
+            .map_err(|e| pg_err("query proj_pm_outages", e))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| PmOutageRow {
+                outage_id: r.get(0),
+                company: CompanyCode(r.get(1)),
+                plant: r.get(2),
+                work_center_id: r.get(3),
+                equipment_id: r.get(4),
+                start_date: r.get(5),
+                duration_hours_str: r.get(6),
+                active: r.get(7),
+                payload_json: r.get(8),
+                updated_seq: r.get::<_, i64>(9) as u64,
+            })
+            .collect())
+    }
+
+    /// Clears all `proj_*` materialized read-model tables and deterministically replays every
+    /// event from `events` in sequence order inside a single PostgreSQL transaction.
+    pub async fn rebuild_projections_async(&self) -> ErpResult<u64> {
+        let mut client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| ErpError::Storage(format!("postgres pool checkout failed: {e}")))?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|e| ErpError::Storage(format!("postgres begin rebuild tx failed: {e}")))?;
+
+        let preserved_slug: Option<String> = tx
+            .query_opt("SELECT value FROM proj_meta WHERE key = 'tenant_slug'", &[])
+            .await
+            .map_err(|e| pg_err("read tenant_slug", e))?
+            .map(|r| r.get(0));
+        let preserved_profile: Option<String> = tx
+            .query_opt(
+                "SELECT value FROM proj_meta WHERE key = 'business_profile'",
+                &[],
+            )
+            .await
+            .map_err(|e| pg_err("read business_profile", e))?
+            .map(|r| r.get(0));
+
+        tx.batch_execute(
+            "DELETE FROM proj_meta;
+             DELETE FROM proj_companies;
+             DELETE FROM proj_gl_balances;
+             DELETE FROM proj_gl_entries;
+             DELETE FROM proj_stock_positions;
+             DELETE FROM proj_documents;
+             DELETE FROM proj_planned_orders;
+             DELETE FROM proj_bank_lines;
+             DELETE FROM proj_pm_outages;
+             DELETE FROM proj_proposals;",
+        )
+        .await
+        .map_err(|e| pg_err("clear projections", e))?;
+
+        tx.execute(
+            "INSERT INTO proj_meta (key, value) VALUES ('last_seq', '0'), ('event_count', '0'), ('companies_json', '[]')",
+            &[],
+        )
+        .await
+        .map_err(|e| pg_err("reset proj_meta", e))?;
+
+        if let Some(slug) = preserved_slug {
+            tx.execute(
+                "INSERT INTO proj_meta (key, value) VALUES ('tenant_slug', $1)",
+                &[&slug],
+            )
+            .await
+            .map_err(|e| pg_err("restore tenant_slug", e))?;
+        }
+        if let Some(profile) = preserved_profile {
+            tx.execute(
+                "INSERT INTO proj_meta (key, value) VALUES ('business_profile', $1)",
+                &[&profile],
+            )
+            .await
+            .map_err(|e| pg_err("restore business_profile", e))?;
+        }
+
+        let rows = tx
+            .query(
+                "SELECT seq, event_id, schema_version, occurred_at, recorded_at, company, plant, actor_id, \
+                 writer_id, aggregate_type, aggregate_id, correlation_id, causation_id, reverses, \
+                 git_commit, event_type, payload_json FROM events ORDER BY seq ASC",
+                &[],
+            )
+            .await
+            .map_err(|e| pg_err("scan events for rebuild", e))?;
+
+        let mut replayed = 0u64;
+        for row in &rows {
+            let ev = self.upcasters.upcast(pg_row_to_event(row))?;
+            let seq = ev.seq.unwrap_or(0);
+            project_event_pg(&tx, &ev, seq).await?;
+            replayed += 1;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| pg_err("commit rebuild_projections", e))?;
+        Ok(replayed)
+    }
+
+    // ---- Synchronous Projection Query & Rebuild Bridges (parity with TenantDb) ----
+
+    pub fn health_stats(&self) -> ErpResult<TenantHealthStats> {
+        self.block_on_result(self.health_stats_async())
+    }
+
+    pub fn query_gl_balances(
+        &self,
+        company: &CompanyCode,
+        period: Option<&str>,
+    ) -> ErpResult<Vec<GlBalanceRow>> {
+        self.block_on_result(self.query_gl_balances_async(company, period))
+    }
+
+    pub fn query_stock_positions(
+        &self,
+        company: &CompanyCode,
+        plant: Option<&str>,
+        part_id: Option<&str>,
+    ) -> ErpResult<Vec<StockPositionRow>> {
+        self.block_on_result(self.query_stock_positions_async(company, plant, part_id))
+    }
+
+    pub fn query_proposals(
+        &self,
+        company: &CompanyCode,
+        status: Option<&str>,
+    ) -> ErpResult<Vec<ProposalRow>> {
+        self.block_on_result(self.query_proposals_async(company, status))
+    }
+
+    pub fn query_pm_outages(
+        &self,
+        company: &CompanyCode,
+        plant: Option<&str>,
+        active_only: bool,
+    ) -> ErpResult<Vec<PmOutageRow>> {
+        self.block_on_result(self.query_pm_outages_async(company, plant, active_only))
+    }
+
+    pub fn rebuild_projections(&self) -> ErpResult<u64> {
+        self.block_on_result(self.rebuild_projections_async())
     }
 
     fn block_on_result<T, F>(&self, fut: F) -> ErpResult<T>
@@ -1562,4 +1897,561 @@ async fn project_event_pg(tx: &Transaction<'_>, ev: &EventEnvelope, seq: u64) ->
     }
 
     Ok(())
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod tests {
+    use super::*;
+    use crate::TenantDb;
+    use bomcad_erp_core::{Currency, JournalEntry, JournalLine, accounts};
+    use chrono::NaiveDate;
+    use rust_decimal::Decimal;
+    use serde_json::json;
+
+    fn test_pg_admin_dsn() -> Option<String> {
+        std::env::var("TEST_DATABASE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    fn swap_dsn_dbname(base_dsn: &str, new_db: &str) -> String {
+        let (prefix, query) = match base_dsn.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (base_dsn, None),
+        };
+        let base_without_db = match prefix.rfind('/') {
+            Some(idx) => &prefix[..idx],
+            None => prefix,
+        };
+        match query {
+            Some(q) => format!("{base_without_db}/{new_db}?{q}"),
+            None => format!("{base_without_db}/{new_db}"),
+        }
+    }
+
+    async fn create_isolated_database(admin_dsn: &str) -> (String, String) {
+        let db_name = format!("bomcad_pg_{}", Uuid::new_v4().simple());
+        let (client, conn) = tokio_postgres::connect(admin_dsn, NoTls)
+            .await
+            .expect("connect to Postgres admin DB");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        client
+            .batch_execute(&format!("CREATE DATABASE \"{db_name}\""))
+            .await
+            .expect("CREATE DATABASE for isolated test");
+        (swap_dsn_dbname(admin_dsn, &db_name), db_name)
+    }
+
+    async fn drop_isolated_database(admin_dsn: &str, db_name: &str) {
+        if let Ok((client, conn)) = tokio_postgres::connect(admin_dsn, NoTls).await {
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let _ = client
+                .execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+                    &[&db_name],
+                )
+                .await;
+            let _ = client
+                .batch_execute(&format!("DROP DATABASE IF EXISTS \"{db_name}\""))
+                .await;
+        }
+    }
+
+    fn dec(s: &str) -> Decimal {
+        s.parse::<Decimal>().expect("valid decimal")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn postgres_schema_migrations_event_append_and_occ_conflict_detection() {
+        let Some(admin_dsn) = test_pg_admin_dsn() else {
+            eprintln!("TEST_DATABASE_URL unset; skipping live Postgres test");
+            return;
+        };
+        let (dsn, db_name) = create_isolated_database(&admin_dsn).await;
+
+        let db = PostgresTenantDb::connect(&dsn, 4)
+            .await
+            .expect("connect PostgresTenantDb & run migrations");
+
+        // 1. Migrations are idempotent and report LATEST_SCHEMA_VERSION.
+        let v_again = db.run_migrations().await.expect("idempotent re-migration");
+        assert_eq!(v_again, LATEST_SCHEMA_VERSION);
+        let initial_stats = db.health_stats_async().await.expect("initial health_stats");
+        assert_eq!(initial_stats.schema_version, LATEST_SCHEMA_VERSION);
+        assert_eq!(initial_stats.event_count, 0);
+        assert_eq!(initial_stats.last_seq, 0);
+
+        // 2. Append event with OCC expected_version = 0 -> succeeds and assigns seq = 1.
+        let ev1 = EventEnvelope::new(
+            "PG01",
+            Some(PlantId::new("PG-P1")),
+            "pg-tester",
+            "pg-test",
+            "work_order",
+            "WO-PG-1",
+            "wo.created",
+            json!({ "id": "WO-PG-1", "status": "planned" }),
+        );
+        let appended1 = db
+            .append_and_project(&[("work_order", "WO-PG-1", 0)], &[ev1.clone()])
+            .await
+            .expect("first OCC append");
+        assert_eq!(appended1.len(), 1);
+        assert_eq!(appended1[0].seq, Some(1));
+
+        // 3. Duplicate event_id is idempotently ignored without incrementing event_count.
+        let dedup = db
+            .append_and_project(&[], &[ev1.clone()])
+            .await
+            .expect("duplicate event id dedup");
+        assert!(dedup.is_empty());
+        assert_eq!(db.latest_seq_async().await.expect("latest_seq"), 1);
+
+        // 4. Stale OCC expected_version = 0 MUST fail closed with ConcurrencyConflict!
+        let ev2 = EventEnvelope::new(
+            "PG01",
+            Some(PlantId::new("PG-P1")),
+            "pg-tester",
+            "pg-test",
+            "work_order",
+            "WO-PG-1",
+            "wo.released",
+            json!({ "id": "WO-PG-1", "status": "released" }),
+        );
+        let occ_err = db
+            .append_and_project(&[("work_order", "WO-PG-1", 0)], &[ev2.clone()])
+            .await
+            .expect_err("stale OCC must conflict");
+        match occ_err {
+            ErpError::ConcurrencyConflict {
+                aggregate,
+                expected,
+                actual,
+            } => {
+                assert_eq!(aggregate, "work_order:WO-PG-1");
+                assert_eq!(expected, 0);
+                assert_eq!(actual, 1);
+            }
+            other => panic!("expected ConcurrencyConflict, got {other:?}"),
+        }
+
+        // 5. Synchronous EventStore trait bridge succeeds with expected_version = 1.
+        // Note: PostgreSQL BIGSERIAL advances sequence monotonically across ON CONFLICT DO NOTHING.
+        let appended2 = db
+            .append_expected("work_order", "WO-PG-1", 1, &[ev2.clone()])
+            .expect("sync EventStore::append_expected");
+        assert_eq!(appended2.len(), 1);
+        assert!(
+            appended2[0].seq.expect("seq2") > appended1[0].seq.expect("seq1"),
+            "Postgres BIGSERIAL seq must be strictly monotonic"
+        );
+        assert_eq!(db.health_stats().expect("health").event_count, 2);
+        assert!(db.get(ev1.id).expect("sync get").is_some());
+        assert_eq!(
+            db.query(&EventFilter {
+                company: Some(CompanyCode::new("PG01")),
+                ..Default::default()
+            })
+            .expect("sync query")
+            .len(),
+            2
+        );
+
+        // 6. Monotonic sequences & period-close checkpoint round-trip.
+        assert_eq!(db.next_sequence_async("INV-PG").await.expect("seq 1"), 1);
+        assert_eq!(db.next_sequence_async("INV-PG").await.expect("seq 2"), 2);
+        let cp = Checkpoint {
+            company: CompanyCode::new("PG01"),
+            period: FiscalPeriod::new(2026, 6).expect("period"),
+            cutoff_event_id: ev2.id,
+            cutoff_occurred_at: ev2.occurred_at,
+            event_count: 2,
+            state_hash: "deadbeef".to_string(),
+            state_json: json!({ "closed": true }),
+            created_at: Utc::now(),
+        };
+        db.save_checkpoint_async(&cp).await.expect("save checkpoint");
+        let loaded_cp = db
+            .latest_checkpoint_async(&CompanyCode::new("PG01"))
+            .await
+            .expect("load checkpoint")
+            .expect("checkpoint exists");
+        assert_eq!(loaded_cp.period, cp.period);
+        assert_eq!(loaded_cp.cutoff_event_id, cp.cutoff_event_id);
+
+        drop(db);
+        drop_isolated_database(&admin_dsn, &db_name).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn postgres_atomic_cqrs_projections_and_rebuild_parity_with_sqlite() {
+        let Some(admin_dsn) = test_pg_admin_dsn() else {
+            eprintln!("TEST_DATABASE_URL unset; skipping live Postgres projection test");
+            return;
+        };
+        let (dsn, db_name) = create_isolated_database(&admin_dsn).await;
+        let pg = PostgresTenantDb::connect(&dsn, 4)
+            .await
+            .expect("connect PostgresTenantDb");
+        let sqlite = TenantDb::open_in_memory().expect("open SQLite TenantDb");
+
+        let co = CompanyCode::new("PGCO");
+        let plant = PlantId::new("PG-01");
+
+        // Build canonical multi-domain events covering company, GL, Stock, Proposals, and PM Outages.
+        let ev_company = EventEnvelope::new(
+            co.clone(),
+            None,
+            "owner",
+            "platform",
+            "company",
+            "PGCO",
+            "company.created",
+            json!({
+                "tenant_slug": "pg-parity-tenant",
+                "company_code": "PGCO",
+                "legal_name": "Postgres Parity Manufacturing LLC",
+                "functional_currency": "USD",
+                "business_profile": "cnc_job_shop",
+            }),
+        );
+
+        let je_capital = JournalEntry {
+            id: "JE-PG-001".to_string(),
+            company: co.clone(),
+            posting_date: NaiveDate::from_ymd_opt(2026, 6, 5).unwrap(),
+            document_date: NaiveDate::from_ymd_opt(2026, 6, 5).unwrap(),
+            period: FiscalPeriod::new(2026, 6).unwrap(),
+            reference: "Owner capital contribution".to_string(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines: vec![
+                JournalLine::debit(accounts::CASH, dec("10000.00"), Currency::USD, "Cash"),
+                JournalLine::credit(
+                    accounts::RETAINED_EARNINGS,
+                    dec("10000.00"),
+                    Currency::USD,
+                    "Capital",
+                ),
+            ],
+            posted_by: "owner".to_string(),
+        };
+        let ev_gl_1 = EventEnvelope::new(
+            co.clone(),
+            Some(plant.clone()),
+            "owner",
+            "finance",
+            "journal",
+            &je_capital.id,
+            "journal.posted",
+            serde_json::to_value(&je_capital).expect("serialize je"),
+        );
+
+        let je_sale = JournalEntry {
+            id: "JE-PG-002".to_string(),
+            company: co.clone(),
+            posting_date: NaiveDate::from_ymd_opt(2026, 6, 10).unwrap(),
+            document_date: NaiveDate::from_ymd_opt(2026, 6, 10).unwrap(),
+            period: FiscalPeriod::new(2026, 6).unwrap(),
+            reference: "B2B customer invoice".to_string(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines: vec![
+                JournalLine::debit(
+                    accounts::ACCOUNTS_RECEIVABLE,
+                    dec("2450.50"),
+                    Currency::USD,
+                    "AR",
+                ),
+                JournalLine::credit(
+                    accounts::PRODUCT_REVENUE,
+                    dec("2450.50"),
+                    Currency::USD,
+                    "Revenue",
+                ),
+            ],
+            posted_by: "owner".to_string(),
+        };
+        let ev_gl_2 = EventEnvelope::new(
+            co.clone(),
+            Some(plant.clone()),
+            "owner",
+            "finance",
+            "journal",
+            &je_sale.id,
+            "journal.posted",
+            serde_json::to_value(&je_sale).expect("serialize je 2"),
+        );
+
+        let ev_stock_in = EventEnvelope::new(
+            co.clone(),
+            Some(plant.clone()),
+            "wh-op",
+            "ledger",
+            "stock",
+            "STK-PG-1",
+            "stock.movement_posted",
+            json!({
+                "company": "PGCO",
+                "plant": "PG-01",
+                "storage_location": "RAW1",
+                "part_id": "BAR-6061",
+                "revision": "A",
+                "lot_id": "HEAT-901",
+                "bucket": "unrestricted",
+                "qty_delta": "100",
+                "value_delta": "1250.00",
+                "currency": "USD",
+            }),
+        );
+        let ev_stock_out = EventEnvelope::new(
+            co.clone(),
+            Some(plant.clone()),
+            "wh-op",
+            "ledger",
+            "stock",
+            "STK-PG-2",
+            "stock.movement_posted",
+            json!({
+                "company": "PGCO",
+                "plant": "PG-01",
+                "storage_location": "RAW1",
+                "part_id": "BAR-6061",
+                "revision": "A",
+                "lot_id": "HEAT-901",
+                "bucket": "unrestricted",
+                "qty_delta": "-25",
+                "value_delta": "-312.50",
+                "currency": "USD",
+            }),
+        );
+
+        let ev_prop_1 = EventEnvelope::new(
+            co.clone(),
+            Some(plant.clone()),
+            "agent-mrp",
+            "proposal_bus",
+            "proposal",
+            "PROP-PG-1",
+            "copilot.proposed",
+            json!({
+                "id": "PROP-PG-1",
+                "area": "operations",
+                "kind": "shortage_mitigation",
+                "status": "pending",
+                "proposed_by": "agent-mrp",
+                "verification_passed": true,
+            }),
+        );
+        let ev_prop_2 = EventEnvelope::new(
+            co.clone(),
+            Some(plant.clone()),
+            "agent-books",
+            "proposal_bus",
+            "proposal",
+            "PROP-PG-2",
+            "copilot.proposed",
+            json!({
+                "id": "PROP-PG-2",
+                "area": "books",
+                "kind": "bank_categorize",
+                "status": "pending",
+                "proposed_by": "agent-books",
+                "verification_passed": true,
+            }),
+        );
+        let ev_prop_2_approved = EventEnvelope::new(
+            co.clone(),
+            Some(plant.clone()),
+            "owner",
+            "proposal_bus",
+            "proposal",
+            "PROP-PG-2",
+            "copilot.approved",
+            json!({
+                "proposal_id": "PROP-PG-2",
+                "approved_by": "owner",
+            }),
+        );
+
+        let ev_pm_1 = EventEnvelope::new(
+            co.clone(),
+            Some(plant.clone()),
+            "maint-lead",
+            "pm",
+            "pm",
+            "PM-BD-PG-1",
+            "pm.breakdown_reported",
+            json!({
+                "order": {
+                    "order_id": "PM-BD-PG-1",
+                    "plant": "PG-01",
+                    "work_center_id": "WC-VF2",
+                    "equipment_id": "EQ-VF2-01",
+                    "scheduled_start": "2026-06-12",
+                    "estimated_downtime_minutes": 360,
+                    "status": "in_progress",
+                }
+            }),
+        );
+        let ev_pm_2 = EventEnvelope::new(
+            co.clone(),
+            Some(plant.clone()),
+            "maint-lead",
+            "pm",
+            "pm",
+            "PM-BD-PG-2",
+            "pm.breakdown_reported",
+            json!({
+                "order": {
+                    "order_id": "PM-BD-PG-2",
+                    "plant": "PG-01",
+                    "work_center_id": "WC-LATHE",
+                    "equipment_id": "EQ-ST20-01",
+                    "scheduled_start": "2026-06-11",
+                    "estimated_downtime_minutes": 120,
+                    "status": "in_progress",
+                }
+            }),
+        );
+        let ev_pm_2_done = EventEnvelope::new(
+            co.clone(),
+            Some(plant.clone()),
+            "maint-lead",
+            "pm",
+            "pm",
+            "PM-BD-PG-2",
+            "pm.order_completed",
+            json!({
+                "order_id": "PM-BD-PG-2",
+                "actual_downtime_minutes": 90,
+            }),
+        );
+
+        let all_events = vec![
+            ev_company,
+            ev_gl_1,
+            ev_gl_2,
+            ev_stock_in,
+            ev_stock_out,
+            ev_prop_1,
+            ev_prop_2,
+            ev_prop_2_approved,
+            ev_pm_1,
+            ev_pm_2,
+            ev_pm_2_done,
+        ];
+
+        pg.append_and_project(&[], &all_events)
+            .await
+            .expect("append all events to Postgres");
+        sqlite
+            .append(&all_events)
+            .expect("append all events to SQLite");
+
+        // Verify live Postgres CQRS queries.
+        let pg_health_before = pg.health_stats().expect("pg health_stats");
+        assert_eq!(pg_health_before.tenant_slug.as_deref(), Some("pg-parity-tenant"));
+        assert_eq!(pg_health_before.business_profile.as_deref(), Some("cnc_job_shop"));
+        assert_eq!(pg_health_before.event_count, all_events.len() as u64);
+        assert_eq!(pg_health_before.last_seq, all_events.len() as u64);
+        assert_eq!(pg_health_before.companies, vec![co.clone()]);
+
+        let pg_gl_before = pg
+            .query_gl_balances(&co, Some("2026-06"))
+            .expect("pg query_gl_balances");
+        assert_eq!(pg_gl_before.len(), 4);
+        let cash_row = pg_gl_before
+            .iter()
+            .find(|r| r.account_code == accounts::CASH)
+            .expect("cash balance row");
+        assert_eq!(cash_row.debit_cents, 1_000_000);
+        assert_eq!(cash_row.credit_cents, 0);
+
+        let pg_stock_before = pg
+            .query_stock_positions(&co, Some("PG-01"), Some("BAR-6061"))
+            .expect("pg query_stock_positions");
+        assert_eq!(pg_stock_before.len(), 1);
+        assert_eq!(dec(&pg_stock_before[0].qty_str), dec("75"));
+        assert_eq!(dec(&pg_stock_before[0].value_str), dec("937.50"));
+
+        let pg_pending_before = pg
+            .query_proposals(&co, Some("pending"))
+            .expect("pg query_proposals pending");
+        assert_eq!(pg_pending_before.len(), 1);
+        assert_eq!(pg_pending_before[0].proposal_id, "PROP-PG-1");
+        let pg_all_props_before = pg
+            .query_proposals(&co, None)
+            .expect("pg query_proposals all");
+        assert_eq!(pg_all_props_before.len(), 2);
+
+        let pg_active_pm_before = pg
+            .query_pm_outages(&co, Some("PG-01"), true)
+            .expect("pg query_pm_outages active");
+        assert_eq!(pg_active_pm_before.len(), 1);
+        assert_eq!(pg_active_pm_before[0].outage_id, "PM-BD-PG-1");
+        assert!(pg_active_pm_before[0].active);
+        let pg_all_pm_before = pg
+            .query_pm_outages(&co, Some("PG-01"), false)
+            .expect("pg query_pm_outages all");
+        assert_eq!(pg_all_pm_before.len(), 2);
+
+        // Verify 100% live parity with SQLite TenantDb!
+        assert_eq!(
+            pg_gl_before,
+            sqlite
+                .query_gl_balances(&co, Some("2026-06"))
+                .expect("sqlite gl")
+        );
+        assert_eq!(
+            pg_stock_before,
+            sqlite
+                .query_stock_positions(&co, Some("PG-01"), Some("BAR-6061"))
+                .expect("sqlite stock")
+        );
+        assert_eq!(
+            pg_all_props_before,
+            sqlite.query_proposals(&co, None).expect("sqlite proposals")
+        );
+        assert_eq!(
+            pg_all_pm_before,
+            sqlite
+                .query_pm_outages(&co, Some("PG-01"), false)
+                .expect("sqlite pm outages")
+        );
+
+        // Rebuild all Postgres projections from scratch and prove 100% live/rebuild parity!
+        let replayed = pg.rebuild_projections().expect("pg rebuild_projections");
+        assert_eq!(replayed, all_events.len() as u64);
+
+        let pg_health_after = pg.health_stats().expect("pg health_stats after rebuild");
+        assert_eq!(pg_health_after, pg_health_before);
+        assert_eq!(
+            pg.query_gl_balances(&co, Some("2026-06"))
+                .expect("pg gl after rebuild"),
+            pg_gl_before
+        );
+        assert_eq!(
+            pg.query_stock_positions(&co, Some("PG-01"), Some("BAR-6061"))
+                .expect("pg stock after rebuild"),
+            pg_stock_before
+        );
+        assert_eq!(
+            pg.query_proposals(&co, None)
+                .expect("pg proposals after rebuild"),
+            pg_all_props_before
+        );
+        assert_eq!(
+            pg.query_pm_outages(&co, Some("PG-01"), false)
+                .expect("pg pm after rebuild"),
+            pg_all_pm_before
+        );
+
+        drop(pg);
+        drop_isolated_database(&admin_dsn, &db_name).await;
+    }
 }

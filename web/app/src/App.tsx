@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { attemptLoopbackExchange, bomcadApi } from "./api/client";
 import { useTenantEventStream } from "./api/sse";
 import { AuthModal } from "./components/AuthModal";
@@ -40,31 +41,87 @@ function WorkspaceShell() {
     activeTenant,
     setTenants,
     setActiveTenant,
-    backendLive,
-    setBackendLive,
+    isLiveServerConnected,
+    setIsLiveServerConnected,
     setAuthUser,
+    handleDeepLink,
   } = useAppState();
 
   const [pendingReviewCount, setPendingReviewCount] = useState(
     () => DEMO_PROPOSALS.filter((p) => p.status === "verified").length,
   );
-  const cocBlockedCount = DEMO_QUALITY_CERTS.filter(
-    (c) => c.cocStatus === "COC_EVIDENCE_MISSING",
-  ).length;
+
+  const liveOverviewQuery = useQuery({
+    queryKey: ["shell-overview", activeTenant],
+    queryFn: () => bomcadApi.getOverview(activeTenant),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const liveProposalsCountQuery = useQuery({
+    queryKey: ["proposals-badge", activeTenant],
+    queryFn: () => bomcadApi.listProposals(activeTenant),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  useEffect(() => {
+    if (!isLiveServerConnected) return;
+    if (liveProposalsCountQuery.data?.proposals) {
+      const count = liveProposalsCountQuery.data.proposals.filter((p) => {
+        const st = String(p.status ?? "").toLowerCase();
+        return st === "verified" || st === "pending_approval";
+      }).length;
+      setPendingReviewCount(count);
+    }
+  }, [isLiveServerConnected, liveProposalsCountQuery.data]);
+
+  const cocBlockedCount = isLiveServerConnected
+    ? Number(liveOverviewQuery.data?.coc_blocked_count ?? 0)
+    : DEMO_QUALITY_CERTS.filter((c) => c.cocStatus === "COC_EVIDENCE_MISSING").length;
 
   const offlineSync = useOfflineSync(activeTenant);
-  const stream = useTenantEventStream(activeTenant, backendLive);
+  const stream = useTenantEventStream(activeTenant, isLiveServerConnected);
 
-  // One-shot startup bootstrap: attempt desktop loopback exchange, then hydrate auth/tenants if live.
+  // One-shot startup bootstrap:
+  // 1. Discover Tauri v2 local server info / loopback token & pending deep link.
+  // 2. Probe `/api/v2/health` to set authoritative `isLiveServerConnected`.
+  // 3. Hydrate `/api/v2/auth/me` and `/api/v2/tenants` when live & authenticated.
   useEffect(() => {
     let cancelled = false;
     const bootstrap = async () => {
-      await attemptLoopbackExchange();
+      const exchange = await attemptLoopbackExchange();
+      if (cancelled) return;
+      if (exchange.pendingDeepLink) {
+        handleDeepLink(exchange.pendingDeepLink);
+      }
+
+      let serverLive = exchange.exchanged;
+      try {
+        await bomcadApi.health();
+        serverLive = true;
+      } catch {
+        // Offline or static Local Studio Preview without backend.
+      }
+      if (cancelled) return;
+      setIsLiveServerConnected(serverLive);
+
+      if (exchange.user) {
+        setAuthUser({
+          email: exchange.user.email,
+          display_name: exchange.user.display_name,
+        });
+      }
+
+      if (!serverLive) return;
+
       try {
         const me = await bomcadApi.authMe();
         if (cancelled) return;
-        setAuthUser({ email: me.email, display_name: me.display_name });
-        setBackendLive(true);
+        const email = me.email || me.user?.email || "";
+        const displayName = me.display_name || me.user?.display_name || email || "Owner";
+        setAuthUser({ email, display_name: displayName });
+        setIsLiveServerConnected(true);
         const tenantList = await bomcadApi.listTenants();
         if (!cancelled && tenantList.tenants.length > 0) {
           setTenants(tenantList.tenants);
@@ -73,7 +130,7 @@ function WorkspaceShell() {
           }
         }
       } catch {
-        // Offline or unauthenticated local studio preview — stays crisp and interactive.
+        // Server is live (`isLiveServerConnected = true`), but user is not signed in yet.
       }
     };
     void bootstrap();

@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import { Boxes, Scissors } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
@@ -12,11 +13,100 @@ import {
 import { formatMoney, parseDecimal } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 
+function normalizeBucket(raw: unknown): DemoStockPosition["bucket"] {
+  if (typeof raw === "string") {
+    if (raw.toLowerCase().includes("project") || raw.toLowerCase().includes("qstock")) {
+      return "ProjectQStock";
+    }
+    if (raw.toLowerCase().includes("subcontract")) {
+      return "AtSubcontractor";
+    }
+    return "Unrestricted";
+  }
+  if (raw && typeof raw === "object") {
+    if ("ProjectQStock" in raw) return "ProjectQStock";
+    if ("AtSubcontractor" in raw) return "AtSubcontractor";
+  }
+  return "Unrestricted";
+}
+
+function extractLiveStock(raw: Record<string, unknown> | undefined): DemoStockPosition[] | null {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.positions)) return null;
+  return (raw.positions as Array<Record<string, unknown>>).map((pos, idx) => ({
+    id: `${String(pos.part_id ?? idx)}-${String(pos.plant ?? "")}-${String(pos.storage_location ?? "")}-${idx}`,
+    partId: String(pos.part_id ?? ""),
+    plant: String(pos.plant ?? "US-01"),
+    storageLocation: String(pos.storage_location ?? "RAW"),
+    bucket: normalizeBucket(pos.bucket),
+    lotId: String(pos.lot_id ?? pos.serial_no ?? "—"),
+    onHand: String(pos.on_hand ?? "0"),
+    reserved: String(pos.reserved ?? "0"),
+    available: String(pos.available ?? pos.on_hand ?? "0"),
+    unit: String(pos.base_unit ?? "EA"),
+    unitCost: String(pos.unit_cost ?? "0.00"),
+    totalValue: String(pos.total_value ?? "0.00"),
+  }));
+}
+
+function extractLiveRemnants(raw: Record<string, unknown> | undefined): DemoBarRemnant[] | null {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.remnants)) return null;
+  return (raw.remnants as Array<Record<string, unknown>>).map((r, idx) => {
+    const cs = r.cross_section;
+    const profile =
+      typeof cs === "string"
+        ? cs
+        : cs && typeof cs === "object"
+          ? JSON.stringify(cs)
+          : String(r.profile ?? "Bar Stock");
+    const rawStatus = String(r.status ?? "Available").toLowerCase();
+    const status: DemoBarRemnant["status"] =
+      rawStatus.includes("alloc") || rawStatus.includes("scrap") ? "Allocated" : "Available";
+    return {
+      id: String(r.remnant_id ?? r.id ?? `REM-${idx + 1}`),
+      material: String(r.alloy ?? r.material ?? r.part_id ?? "Bar Stock"),
+      profile,
+      heatLot: String(r.heat_number ?? r.lot_id ?? "—"),
+      mtrId: String(r.mtr_id ?? r.mtr_ref ?? "MTR-ON-FILE"),
+      remainingIn: Number(parseDecimal(String(r.remaining_length_in ?? "0"))).toFixed(6),
+      originalIn: Number(parseDecimal(String(r.original_length_in ?? "0"))).toFixed(6),
+      rackBin: String(r.rack_bin ?? r.storage_location ?? r.plant ?? "RACK"),
+      status,
+    };
+  });
+}
+
 export function InventoryRemnantsView() {
-  const { activeTenant, inspect, pushToast } = useAppState();
-  const [remnants, setRemnants] = useState<DemoBarRemnant[]>(DEMO_REMNANTS);
+  const { activeTenant, isLiveServerConnected, inspect, pushToast, reportApiError } = useAppState();
+  const queryClient = useQueryClient();
+  const [previewRemnants, setPreviewRemnants] = useState<DemoBarRemnant[]>(DEMO_REMNANTS);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [cutLengthIn, setCutLengthIn] = useState("6.250000");
+
+  const stockQuery = useQuery({
+    queryKey: ["ledger-stock", activeTenant],
+    queryFn: () => bomcadApi.getStockLedger(activeTenant),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const remnantsQuery = useQuery({
+    queryKey: ["ledger-remnants", activeTenant],
+    queryFn: () => bomcadApi.getRemnants(activeTenant),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const stockPositions = useMemo<DemoStockPosition[]>(() => {
+    const live = extractLiveStock(stockQuery.data);
+    if (live) return live;
+    return isLiveServerConnected ? [] : DEMO_STOCK_POSITIONS;
+  }, [stockQuery.data, isLiveServerConnected]);
+
+  const remnants = useMemo<DemoBarRemnant[]>(() => {
+    const live = extractLiveRemnants(remnantsQuery.data);
+    if (live) return live;
+    return isLiveServerConnected ? [] : previewRemnants;
+  }, [remnantsQuery.data, isLiveServerConnected, previewRemnants]);
 
   const handleCutRemnant = async (rem: DemoBarRemnant) => {
     const cut = parseDecimal(cutLengthIn);
@@ -25,17 +115,32 @@ export function InventoryRemnantsView() {
       pushToast({ tone: "error", title: "Cut length must be less than remaining bar length" });
       return;
     }
-    try {
-      await bomcadApi.cutRemnant(activeTenant, {
-        remnant_id: rem.id,
-        cut_length: cut.toFixed(6),
-        kerf: "0.125000",
-      });
-    } catch {
-      // local preview update
+
+    if (isLiveServerConnected) {
+      try {
+        const res = await bomcadApi.cutRemnant(activeTenant, {
+          remnant_id: rem.id,
+          blank_length_in: cut.toFixed(6),
+          blank_count: 1,
+          kerf_in: "0.125000",
+        });
+        await queryClient.invalidateQueries({ queryKey: ["ledger-remnants", activeTenant] });
+        await queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] });
+        const remOut = (res.remnant ?? {}) as Record<string, unknown>;
+        const nextLen = String(remOut.remaining_length_in ?? Math.max(0, current - cut - 0.125).toFixed(6));
+        pushToast({
+          tone: "ok",
+          title: `Cut ${cut.toFixed(3)} in (+0.125 in kerf) from ${rem.id}`,
+          detail: `Remaining drop: ${nextLen} in (Heat ${rem.heatLot}).`,
+        });
+      } catch (err) {
+        reportApiError(`Cut remnant ${rem.id}`, err);
+      }
+      return;
     }
+
     const nextLen = Math.max(0, current - cut - 0.125).toFixed(6);
-    setRemnants((prev) =>
+    setPreviewRemnants((prev) =>
       prev.map((r) => (r.id === rem.id ? { ...r, remainingIn: nextLen } : r)),
     );
     pushToast({
@@ -100,7 +205,7 @@ export function InventoryRemnantsView() {
         ),
       },
     ],
-    [cutLengthIn],
+    [cutLengthIn, isLiveServerConnected, activeTenant],
   );
 
   return (
@@ -134,7 +239,7 @@ export function InventoryRemnantsView() {
           <span className="badge badge-teal">FIFO / Moving Average</span>
         </div>
         <DataTable
-          data={DEMO_STOCK_POSITIONS}
+          data={stockPositions}
           columns={stockColumns}
           getRowId={(r) => r.id}
           selectedId={selectedId}

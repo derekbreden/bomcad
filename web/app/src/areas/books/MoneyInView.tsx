@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
   Camera,
@@ -27,12 +28,94 @@ interface MoneyInViewProps {
   offlineSync: OfflineSyncState;
 }
 
+function extractLiveInvoices(raw: Record<string, unknown> | undefined): DemoInvoice[] | null {
+  if (!raw || typeof raw !== "object") return null;
+  const list = Array.isArray(raw.invoices)
+    ? raw.invoices
+    : Array.isArray(raw)
+      ? raw
+      : null;
+  if (!list) return null;
+  return (list as Array<Record<string, unknown>>).map((inv, idx) => {
+    const rawStatus = String(inv.status ?? "open").toLowerCase();
+    const status: DemoInvoice["status"] =
+      rawStatus.includes("paid")
+        ? "Paid"
+        : rawStatus.includes("overdue")
+          ? "Overdue"
+          : rawStatus.includes("credit")
+            ? "Credit Memo"
+            : "Open";
+    const total = String(inv.total ?? inv.subtotal ?? "0.00");
+    return {
+      id: String(inv.invoice_id ?? inv.id ?? `INV-${idx + 1}`),
+      customer: String(inv.customer_name ?? inv.customer_id ?? "Customer"),
+      issueDate: String(inv.date ?? inv.issue_date ?? ""),
+      dueDate: String(inv.due_date ?? ""),
+      total,
+      balanceDue: String(inv.open_amount ?? inv.balance_due ?? (status === "Paid" ? "0.00" : total)),
+      status,
+      source: String(inv.estimate_id ?? inv.shipment_id ?? inv.revenue_account ?? "Books Invoice"),
+    };
+  });
+}
+
+function extractLiveRoutes(raw: Record<string, unknown> | undefined): DemoRecurringRoute[] | null {
+  if (!raw) return null;
+  const list = Array.isArray(raw)
+    ? raw
+    : Array.isArray((raw as Record<string, unknown>).routes)
+      ? ((raw as Record<string, unknown>).routes as unknown[])
+      : null;
+  if (!list) return null;
+  return (list as Array<Record<string, unknown>>).map((r, idx) => ({
+    routeId: String(r.route_id ?? r.id ?? `RT-${idx + 1}`),
+    customer: String(r.name ?? r.customer_name ?? r.customer_id ?? "Recurring Customer"),
+    propertyAddress: String(r.property_id ?? r.property_address ?? "—"),
+    frequency: String(r.cadence ?? "Weekly") as DemoRecurringRoute["frequency"],
+    crewId: String(r.crew_id ?? "CREW-1"),
+    rate: String(r.price ?? r.rate ?? "0.00"),
+    lastVisitDate: String(r.last_visit_date ?? r.next_due_date ?? ""),
+    unbilledVisits: Number(r.unbilled_visits ?? 1),
+  }));
+}
+
 export function MoneyInView({ offlineSync }: MoneyInViewProps) {
-  const { activeTenant, inspect, pushToast } = useAppState();
+  const { activeTenant, isLiveServerConnected, authUser, inspect, pushToast, reportApiError } =
+    useAppState();
+  const queryClient = useQueryClient();
   const [subtab, setSubtab] = useState<"batch" | "invoices" | "visits">("batch");
-  const [invoices, setInvoices] = useState<DemoInvoice[]>(DEMO_INVOICES);
-  const [routes, setRoutes] = useState<DemoRecurringRoute[]>(DEMO_RECURRING_ROUTES);
+  const [previewInvoices, setPreviewInvoices] = useState<DemoInvoice[]>(DEMO_INVOICES);
+  const [previewRoutes, setPreviewRoutes] = useState<DemoRecurringRoute[]>(DEMO_RECURRING_ROUTES);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  const liveAuthed = isLiveServerConnected && Boolean(authUser);
+
+  const invoicesQuery = useQuery({
+    queryKey: ["books-invoices", activeTenant],
+    queryFn: () => bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.invoices.list", {}),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  const routesQuery = useQuery({
+    queryKey: ["books-routes", activeTenant],
+    queryFn: () => bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.service.routes.list", {}),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  const invoices = useMemo<DemoInvoice[]>(() => {
+    const live = extractLiveInvoices(invoicesQuery.data);
+    if (live) return live;
+    return liveAuthed ? [] : previewInvoices;
+  }, [invoicesQuery.data, liveAuthed, previewInvoices]);
+
+  const routes = useMemo<DemoRecurringRoute[]>(() => {
+    const live = extractLiveRoutes(routesQuery.data);
+    if (live) return live;
+    return liveAuthed ? [] : previewRoutes;
+  }, [routesQuery.data, liveAuthed, previewRoutes]);
 
   // 1-Click Friday Batch Invoicing single summary confirmation modal (ZERO 336-modal fatigue!)
   const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
@@ -56,15 +139,29 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
 
   const handleConfirmFridayBatch = async () => {
     setBatching(true);
-    try {
-      await bomcadApi.booksOp(activeTenant, "books.service.batch_invoice", {
-        through_date: todayIsoDate(),
-        mode: "completed_visits",
-        route_ids: unbilledRoutes.map((r) => r.routeId),
-      });
-    } catch {
-      // Preview fallback updates UI deterministically
+    if (isLiveServerConnected) {
+      try {
+        await bomcadApi.booksOp(activeTenant, "books.service.batch_invoice", {
+          through_date: todayIsoDate(),
+          mode: "completed_visits",
+          route_ids: unbilledRoutes.map((r) => r.routeId),
+        });
+        await queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] });
+        await queryClient.invalidateQueries({ queryKey: ["books-routes", activeTenant] });
+        setBatchConfirmOpen(false);
+        pushToast({
+          tone: "ok",
+          title: `Batched ${unbilledRoutes.length} properties in 1 click (${formatMoney(batchTotal)})`,
+          detail: "Committed to live Books vault via books.service.batch_invoice.",
+        });
+      } catch (err) {
+        reportApiError("Friday batch invoicing", err);
+      } finally {
+        setBatching(false);
+      }
+      return;
     }
+
     const count = unbilledRoutes.length;
     const total = batchTotal;
     const newInvoice: DemoInvoice = {
@@ -77,8 +174,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       status: "Open",
       source: `1-Click Friday Batch (${count} routes)`,
     };
-    setInvoices((prev) => [newInvoice, ...prev]);
-    setRoutes((prev) => prev.map((r) => ({ ...r, unbilledVisits: 0 })));
+    setPreviewInvoices((prev) => [newInvoice, ...prev]);
+    setPreviewRoutes((prev) => prev.map((r) => ({ ...r, unbilledVisits: 0 })));
     setBatchConfirmOpen(false);
     setBatching(false);
     pushToast({
@@ -111,8 +208,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       const route = routes.find((r) => r.routeId === visitRouteId) ?? routes[0];
       const res = await offlineSync.recordServiceVisit({
         tenant: activeTenant,
-        routeId: route.routeId,
-        propertyName: route.customer,
+        routeId: route?.routeId ?? visitRouteId,
+        propertyName: route?.customer ?? visitRouteId,
         visitDate,
         crewId: visitCrew,
         durationMinutes: visitDuration,
@@ -189,7 +286,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         <div>
           <h1 className="view-title">Money In — Billing, Invoices & Field Visits</h1>
           <p className="view-subtitle">
-            1-click Friday batch invoicing across all 42 recurring properties, customer invoices, credit memos, and offline field capture.
+            1-click Friday batch invoicing across recurring properties, customer invoices, credit memos, and offline field capture.
           </p>
         </div>
         <div className="view-actions">
@@ -262,7 +359,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                 ],
               });
             }}
-            searchPlaceholder="Filter 42 recurring properties…"
+            searchPlaceholder="Filter recurring properties…"
           />
         </div>
       )}
@@ -330,7 +427,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                     value={visitRouteId}
                     onChange={(e) => setVisitRouteId(e.target.value)}
                   >
-                    {routes.map((r) => (
+                    {(routes.length > 0 ? routes : DEMO_RECURRING_ROUTES.slice(0, 1)).map((r) => (
                       <option key={r.routeId} value={r.routeId}>
                         {r.routeId} — {r.customer}
                       </option>
@@ -410,7 +507,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             <div className="card-header">
               <h2 className="card-title">
                 <CloudOff size={14} />
-                <span>IndexedDB Offline Queue (`bomcad_offline_v1`)</span>
+                <span>IndexedDB Offline Queue (bomcad_offline_v1)</span>
               </h2>
               <button
                 type="button"
@@ -425,7 +522,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               {offlineSync.queued.length === 0 ? (
                 <div style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                  Queue is empty — all field visits have synced idempotently to `/books/op/books.service.visits.record`.
+                  Queue is empty — all field visits have synced idempotently to the server.
                 </div>
               ) : (
                 offlineSync.queued.map((item) => (
@@ -481,7 +578,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             </div>
             <div className="modal-body">
               <div className="banner banner-info">
-                Generates and posts invoices for all <strong>{unbilledRoutes.length} completed recurring properties</strong> in one atomic transaction (`books.service.batch_invoice`).
+                Generates and posts invoices for all <strong>{unbilledRoutes.length} completed recurring properties</strong> in one atomic transaction.
               </div>
               <div className="inspector-kv">
                 <span className="inspector-k">Properties Selected</span>

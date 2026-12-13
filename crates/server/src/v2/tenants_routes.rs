@@ -1,24 +1,34 @@
 //! Multi-tenant vault lifecycle, O(1) health inspection, portable `.tar.gz` backup streaming,
 //! and per-tenant live SSE stream routes under `/api/v2/tenants`.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use bomcad_books::{
+    AccountRole, AccountingBasis, financial_statements, list_accounts, list_customer_invoices,
+    list_vendor_bills,
+};
 use bomcad_erp_core::{CompanyCode, Currency, EventEnvelope, EventStore, Permission, Role};
 use bomcad_master::{BusinessProfile, CompanyRecord, MasterStore};
 use bomcad_platform_db::{TenantHealthStats, validate_tenant_slug};
+use chrono::{Datelike, NaiveDate, Utc};
 use futures_util::stream::{self, Stream};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::v2::finance_routes::{
+    enforce_tenant_read, open_synced_books_workspace, resolve_company_code,
+};
 use crate::v2::middleware::{
     ApiV2Err, ApiV2Result, authenticate_for_tenant, authenticate_user, authorized_tenant_slugs,
     created_v2, map_erp_err_v2, ok_v2, parse_json_body,
@@ -232,6 +242,137 @@ pub async fn get_tenant(
     let db = state.open_tenant(&tenant).map_err(map_erp_err_v2)?;
     let stats = scrub_health_stats(db.health_stats().map_err(map_erp_err_v2)?);
     ok_v2(stats)
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TenantOverviewQuery {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub as_of: Option<String>,
+}
+
+/// `GET /api/v2/tenants/{tenant}/overview` — single-call live executive overview combining
+/// `TenantDb::health_stats`, live `MasterStore` counts, `ProposalBus` pending count, active PM
+/// breakdowns, and live Books cash/AR/AP financial summary.
+pub async fn get_tenant_overview(
+    State(state): State<Arc<V2State>>,
+    headers: HeaderMap,
+    AxumPath(tenant): AxumPath<String>,
+    Query(query): Query<TenantOverviewQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let as_of = match query
+        .as_of
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| {
+            ApiV2Err::validation(format!("invalid as_of date '{raw}'; expected YYYY-MM-DD"))
+        })?,
+        None => Utc::now().date_naive(),
+    };
+    let ytd_start = NaiveDate::from_ymd_opt(as_of.year(), 1, 1).unwrap_or(as_of);
+
+    let health = scrub_health_stats(db.health_stats().map_err(map_erp_err_v2)?);
+
+    let (master_counts, accounts_count) = db
+        .with_reader(|conn| {
+            let counts = MasterStore::count_by_kind(conn, Some(company.as_str()), false)?;
+            let mapped: BTreeMap<String, u64> = counts
+                .into_iter()
+                .map(|(k, v)| (k.as_str().to_string(), v))
+                .collect();
+            let accts = MasterStore::list_accounts(conn, company.as_str(), false)?.len() as u64;
+            Ok((mapped, accts))
+        })
+        .map_err(map_erp_err_v2)?;
+
+    let pending_proposals = db
+        .query_proposals(&company, Some("pending"))
+        .map_err(map_erp_err_v2)?;
+    let all_proposals = db.query_proposals(&company, None).map_err(map_erp_err_v2)?;
+    let mut pending_by_area: BTreeMap<String, u64> = BTreeMap::new();
+    for p in &pending_proposals {
+        *pending_by_area.entry(p.area.clone()).or_insert(0) += 1;
+    }
+
+    let active_outages = db
+        .query_pm_outages(&company, None, true)
+        .map_err(map_erp_err_v2)?;
+    let visible_active_outages: usize = active_outages
+        .iter()
+        .filter(|o| {
+            o.plant.trim().is_empty()
+                || principal
+                    .actor
+                    .can_access_scope(&company, Some(&bomcad_erp_core::PlantId::new(&o.plant)))
+        })
+        .count();
+
+    let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
+    let books_accounts = list_accounts(&ws, as_of).map_err(map_erp_err_v2)?;
+    let cash_balance: Decimal = books_accounts
+        .iter()
+        .filter(|a| matches!(a.role, AccountRole::Bank | AccountRole::ProcessorClearing))
+        .map(|a| a.balance)
+        .sum();
+    let ar_report = list_customer_invoices(&ws, as_of).map_err(map_erp_err_v2)?;
+    let ap_report = list_vendor_bills(&ws, as_of).map_err(map_erp_err_v2)?;
+    let statements = financial_statements(&ws, ytd_start, as_of, AccountingBasis::Accrual)
+        .map_err(map_erp_err_v2)?;
+
+    let open_invoice_count = ar_report
+        .invoices
+        .iter()
+        .filter(|i| i.open_amount > Decimal::ZERO)
+        .count();
+    let open_bill_count = ap_report
+        .bills
+        .iter()
+        .filter(|b| b.open_amount > Decimal::ZERO)
+        .count();
+
+    ok_v2(json!({
+        "tenant": tenant,
+        "company": company.as_str(),
+        "as_of": as_of.to_string(),
+        "health": health,
+        "master_counts": master_counts,
+        "coa_accounts_count": accounts_count,
+        "proposals": {
+            "pending_count": pending_proposals.len(),
+            "total_count": all_proposals.len(),
+            "pending_by_area": pending_by_area,
+        },
+        "maintenance": {
+            "active_breakdowns_count": visible_active_outages,
+        },
+        "books": {
+            "currency": ws.currency().as_str(),
+            "cash_balance": cash_balance.to_string(),
+            "checking_balance": statements.checking_balance.to_string(),
+            "processor_balance": statements.processor_balance.to_string(),
+            "ar_open_total": ar_report.total_open_invoices.to_string(),
+            "ar_overdue_total": ar_report.total_overdue_invoices.to_string(),
+            "ar_open_invoice_count": open_invoice_count,
+            "ap_open_total": ap_report.total_open_bills.to_string(),
+            "ap_overdue_total": ap_report.total_overdue_bills.to_string(),
+            "ap_open_bill_count": open_bill_count,
+            "total_assets": statements.balance_sheet.total_assets.to_string(),
+            "total_liabilities": statements.balance_sheet.total_liabilities.to_string(),
+            "total_equity": statements.balance_sheet.total_equity.to_string(),
+            "ytd_net_income": statements.income_statement.net_income.to_string(),
+            "ledger_balanced": statements.ledger_imbalance.is_zero(),
+        },
+    }))
 }
 
 /// `GET /api/v2/tenants/{tenant}/backup` — streams a SHA-256 verified portable `.tar.gz` backup

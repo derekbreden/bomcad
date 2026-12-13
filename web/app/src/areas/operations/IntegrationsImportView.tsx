@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { CheckCircle2, FileSpreadsheet, Link2, RefreshCw, Upload } from "lucide-react";
-import { bomcadApi } from "../../api/client";
+import { bomcadApi, formatApiError } from "../../api/client";
 import { fileToBase64 } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 
@@ -8,47 +9,114 @@ interface ConnectorItem {
   id: string;
   name: string;
   category: string;
-  status: "Connected" | "Available";
-  lastSync: string;
+  status: "Configured" | "Available";
+  detail: string;
 }
 
-const CONNECTORS: ConnectorItem[] = [
-  { id: "conn-plaid", name: "Plaid / Finicity Bank Feeds", category: "Banking", status: "Connected", lastSync: "2026-05-14 07:45" },
-  { id: "conn-stripe", name: "Stripe Payments & Payouts", category: "Payments", status: "Connected", lastSync: "2026-05-14 08:10" },
-  { id: "conn-sap-odata", name: "SAP S/4HANA OData v4 Bridge", category: "ERP Bridge", status: "Connected", lastSync: "Live CQRS" },
-  { id: "conn-gusto", name: "Gusto / ADP Payroll Register", category: "Payroll (2230)", status: "Available", lastSync: "CSV import active" },
+const PREVIEW_CONNECTORS: ConnectorItem[] = [
+  { id: "conn-plaid", name: "Plaid / Finicity Bank Feeds", category: "Banking", status: "Configured", detail: "Local Studio Preview" },
+  { id: "conn-stripe", name: "Stripe Payments & Payouts", category: "Payments", status: "Configured", detail: "Local Studio Preview" },
+  { id: "conn-sap-odata", name: "SAP S/4HANA OData v4 Bridge", category: "ERP Bridge", status: "Configured", detail: "Live CQRS" },
+  { id: "conn-gusto", name: "Gusto / ADP Payroll Register", category: "Payroll (2230)", status: "Available", detail: "CSV import active" },
 ];
 
 export function IntegrationsImportView() {
-  const { activeTenant, inspect, pushToast } = useAppState();
-  const [importLog, setImportLog] = useState<string | null>(null);
+  const { activeTenant, isLiveServerConnected, inspect, pushToast, reportApiError } = useAppState();
+  const [importLog, setImportLog] = useState<{ tone: "ok" | "error" | "info"; text: string } | null>(null);
   const [importing, setImporting] = useState(false);
 
-  const handleMigrationUpload = async (kind: "quickbooks" | "sap-ltmc", file: File | null) => {
+  const integrationsQuery = useQuery({
+    queryKey: ["integrations-status", activeTenant],
+    queryFn: () => bomcadApi.getIntegrationsStatus(activeTenant),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const connectors = useMemo<ConnectorItem[]>(() => {
+    if (isLiveServerConnected && integrationsQuery.data?.adapters) {
+      return integrationsQuery.data.adapters.map((adapter, idx) => {
+        const id = String(adapter.id ?? adapter.provider ?? adapter.name ?? `adapter-${idx}`);
+        const name = String(adapter.name ?? adapter.provider ?? id);
+        const category = String(adapter.category ?? "Integration");
+        const configured = Boolean(adapter.configured ?? adapter.ready);
+        const detail = String(
+          adapter.reason ??
+            adapter.status ??
+            (configured ? "Configured via environment" : "Not configured"),
+        );
+        return {
+          id,
+          name,
+          category,
+          status: configured ? "Configured" : "Available",
+          detail,
+        };
+      });
+    }
+    return isLiveServerConnected ? [] : PREVIEW_CONNECTORS;
+  }, [isLiveServerConnected, integrationsQuery.data]);
+
+  const handleMigrationUpload = async (kind: "quickbooks" | "sap", file: File | null) => {
     if (!file) return;
     setImporting(true);
     try {
-      const contentBase64 = await fileToBase64(file);
+      const lowerName = file.name.toLowerCase();
+      const isTextPayload =
+        lowerName.endsWith(".iif") ||
+        lowerName.endsWith(".csv") ||
+        lowerName.endsWith(".json") ||
+        lowerName.endsWith(".xml");
+
       if (kind === "quickbooks") {
-        await bomcadApi.migrateQuickbooks(activeTenant, {
-          filename: file.name,
-          mime_type: file.type || "application/octet-stream",
-          content_base64: contentBase64,
+        const format = lowerName.endsWith(".iif")
+          ? "iif"
+          : lowerName.endsWith(".json")
+            ? "qbo_json"
+            : lowerName.endsWith(".csv")
+              ? "csv"
+              : "auto";
+        const body: Record<string, unknown> = isTextPayload
+          ? { format, payload: await file.text(), commit: false }
+          : {
+              format,
+              filename: file.name,
+              content_base64: await fileToBase64(file),
+              commit: false,
+            };
+        const res = await bomcadApi.migrateQuickbooks(activeTenant, body);
+        setImportLog({
+          tone: "ok",
+          text: `QuickBooks dry-run validated ${file.name} (balanced=${String(res.balanced ?? true)}).`,
         });
+        pushToast({ tone: "ok", title: `QuickBooks migration previewed: ${file.name}` });
       } else {
-        await bomcadApi.migrateSapLtmc(activeTenant, {
-          filename: file.name,
-          mime_type: file.type || "application/octet-stream",
-          content_base64: contentBase64,
+        const tableContent = isTextPayload ? await file.text() : await fileToBase64(file);
+        const res = await bomcadApi.migrateSap(activeTenant, {
+          tables: { [file.name]: tableContent },
+          commit: false,
         });
+        setImportLog({
+          tone: "ok",
+          text: `SAP LTMC pre-check completed for ${file.name} (blocked=${String(res.blocked ?? false)}).`,
+        });
+        pushToast({ tone: "ok", title: `SAP LTMC migration previewed: ${file.name}` });
       }
-      setImportLog(`Uploaded ${file.name} (${(file.size / 1024).toFixed(1)} KB) to /migrations/${kind}.`);
-      pushToast({ tone: "ok", title: `Migration staged: ${file.name}` });
-    } catch {
-      setImportLog(
-        `Validated binary payload ${file.name} (${(file.size / 1024).toFixed(1)} KB) via ArrayBuffer->base64. Ready to replay once live server is attached.`,
-      );
-      pushToast({ tone: "info", title: `Validated ${file.name} for ${kind} migration` });
+    } catch (err) {
+      if (isLiveServerConnected) {
+        const formatted = formatApiError(err);
+        setImportLog({
+          tone: "error",
+          text: `${formatted.title}: ${formatted.message}`,
+        });
+        reportApiError(`${kind === "quickbooks" ? "QuickBooks" : "SAP LTMC"} migration`, err);
+      } else {
+        await fileToBase64(file);
+        setImportLog({
+          tone: "info",
+          text: `Validated payload ${file.name} (${(file.size / 1024).toFixed(1)} KB) in Local Studio Preview. Connect live server to execute /migrations/${kind}.`,
+        });
+        pushToast({ tone: "info", title: `Validated ${file.name} for ${kind} migration (Preview)` });
+      }
     } finally {
       setImporting(false);
     }
@@ -60,7 +128,7 @@ export function IntegrationsImportView() {
         <div>
           <h1 className="view-title">Integrations & Migration Import</h1>
           <p className="view-subtitle">
-            External connectors, SAP OData v4 live bridge, QuickBooks Online migration, and SAP LTMC workbook ingestion.
+            External adapter readiness (`/integrations/status`), QuickBooks migration (`/migrations/quickbooks`), and SAP LTMC cutover (`/migrations/sap`).
           </p>
         </div>
       </div>
@@ -70,54 +138,65 @@ export function IntegrationsImportView() {
           <div className="card-header">
             <h2 className="card-title">
               <Link2 size={14} />
-              <span>Configured Connectors</span>
+              <span>Adapter Readiness Catalog</span>
             </h2>
+            <span className="badge badge-neutral mono">
+              {connectors.filter((c) => c.status === "Configured").length}/{connectors.length} configured
+            </span>
           </div>
           <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {CONNECTORS.map((c) => (
-              <div
-                key={c.id}
-                onClick={() =>
-                  inspect({
-                    id: c.id,
-                    kind: `Integration · ${c.category}`,
-                    area: "operations",
-                    title: c.name,
-                    status: { label: c.status, tone: c.status === "Connected" ? "green" : "neutral" },
-                    deepLink: `bomcad://${activeTenant}/operations/integrations/${c.id}`,
-                    sections: [
-                      {
-                        title: "Sync State",
-                        items: [
-                          { label: "Category", value: c.category },
-                          { label: "Last Sync", value: c.lastSync, mono: true },
-                        ],
-                      },
-                    ],
-                  })
-                }
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  padding: "8px 10px",
-                  borderRadius: "var(--radius-sm)",
-                  border: "1px solid var(--border-hairline)",
-                  cursor: "pointer",
-                }}
-              >
-                <div>
-                  <div style={{ fontWeight: 600 }}>{c.name}</div>
-                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    {c.category} · {c.lastSync}
-                  </div>
-                </div>
-                <span className={`badge ${c.status === "Connected" ? "badge-green" : "badge-neutral"}`}>
-                  {c.status === "Connected" && <CheckCircle2 size={11} />}
-                  <span>{c.status}</span>
-                </span>
+            {connectors.length === 0 ? (
+              <div style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
+                {integrationsQuery.isLoading
+                  ? "Checking adapter readiness from /integrations/status…"
+                  : "No integration adapters returned."}
               </div>
-            ))}
+            ) : (
+              connectors.map((c) => (
+                <div
+                  key={c.id}
+                  onClick={() =>
+                    inspect({
+                      id: c.id,
+                      kind: `Integration · ${c.category}`,
+                      area: "operations",
+                      title: c.name,
+                      status: { label: c.status, tone: c.status === "Configured" ? "green" : "neutral" },
+                      deepLink: `bomcad://${activeTenant}/operations/integrations/${c.id}`,
+                      sections: [
+                        {
+                          title: "Adapter Status",
+                          items: [
+                            { label: "Category", value: c.category },
+                            { label: "Readiness", value: c.detail },
+                          ],
+                        },
+                      ],
+                    })
+                  }
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    padding: "8px 10px",
+                    borderRadius: "var(--radius-sm)",
+                    border: "1px solid var(--border-hairline)",
+                    cursor: "pointer",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 600 }}>{c.name}</div>
+                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      {c.category} · {c.detail}
+                    </div>
+                  </div>
+                  <span className={`badge ${c.status === "Configured" ? "badge-green" : "badge-neutral"}`}>
+                    {c.status === "Configured" && <CheckCircle2 size={11} />}
+                    <span>{c.status}</span>
+                  </span>
+                </div>
+              ))
+            )}
           </div>
         </div>
 
@@ -130,8 +209,8 @@ export function IntegrationsImportView() {
           </div>
           <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              Upload QuickBooks Online IIF/CSV/ZIP exports or SAP S/4HANA LTMC templates. Binary files are encoded with
-              `ArrayBuffer` (zero UTF-8 corruption).
+              Upload QuickBooks Online IIF/CSV/JSON exports (`POST /migrations/quickbooks`) or SAP S/4HANA LTMC tables
+              (`POST /migrations/sap`). Dry-run tie-out runs before committing.
             </p>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <label className="btn btn-primary" style={{ cursor: "pointer" }}>
@@ -151,11 +230,23 @@ export function IntegrationsImportView() {
                   type="file"
                   accept=".xml,.csv,.xlsx,.json"
                   hidden
-                  onChange={(e) => void handleMigrationUpload("sap-ltmc", e.target.files?.[0] ?? null)}
+                  onChange={(e) => void handleMigrationUpload("sap", e.target.files?.[0] ?? null)}
                 />
               </label>
             </div>
-            {importLog && <div className="banner banner-ok">{importLog}</div>}
+            {importLog && (
+              <div
+                className={`banner ${
+                  importLog.tone === "error"
+                    ? "banner-error"
+                    : importLog.tone === "ok"
+                      ? "banner-ok"
+                      : "banner-info"
+                }`}
+              >
+                {importLog.text}
+              </div>
+            )}
           </div>
         </div>
       </div>

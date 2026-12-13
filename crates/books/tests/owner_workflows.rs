@@ -300,7 +300,19 @@ fn sandbox_collection_links_follow_only_the_unpaid_balance() {
     )
     .unwrap();
 
-    let issue = || request(dir, "payments.link", json!({"invoice_id":"S1"}));
+    let issue_unconfigured = || request(dir, "payments.link", json!({"invoice_id":"S1"}));
+    assert!(
+        issue_unconfigured()
+            .unwrap_err()
+            .contains("INTEGRATION_NOT_CONFIGURED")
+    );
+    let issue = |url: &str| {
+        request(
+            dir,
+            "payments.link",
+            json!({"invoice_id":"S1", "provider":"stripe", "provider_checkout_url": url}),
+        )
+    };
     let invoice = || {
         request(dir, "invoices.list", json!({"as_of":"2026-06-30"})).unwrap()["invoices"][0].clone()
     };
@@ -316,19 +328,23 @@ fn sandbox_collection_links_follow_only_the_unpaid_balance() {
         .unwrap()
     };
     let count = || request(dir, "vault.summary", json!({})).unwrap()["event_count"].clone();
-    let original = issue().unwrap();
+    let original = issue("https://checkout.stripe.com/c/pay/cs_live_s1_full").unwrap();
     assert_eq!(amount(&original["amount"]), Decimal::new(8175, 2));
     assert_eq!(invoice()["payment_link_url"], original["checkout_url"]);
     pay("FIRST", "30");
     assert!(invoice()["payment_link_url"].is_null());
-    let remainder = issue().unwrap();
+    let remainder = issue("https://checkout.stripe.com/c/pay/cs_live_s1_rem").unwrap();
     assert_eq!(amount(&remainder["amount"]), Decimal::new(5175, 2));
     assert_eq!(invoice()["payment_link_url"], remainder["checkout_url"]);
     pay("FINAL", "51.75");
     let before = count();
     assert_eq!(invoice()["status"], "paid");
     assert!(invoice()["payment_link_url"].is_null());
-    assert!(issue().unwrap_err().contains("no outstanding balance"));
+    assert!(
+        issue("https://checkout.stripe.com/c/pay/cs_live_s1_after")
+            .unwrap_err()
+            .contains("no outstanding balance")
+    );
     assert_eq!(before, count());
 }
 

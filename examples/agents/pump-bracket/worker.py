@@ -4,8 +4,8 @@
 Pure Python 3 standard library only — zero third-party packages and zero LLM keys.
 
 Safety and architectural invariants:
-  - Polls ``bomcad-revisions pending --project <dir> --part PM-0003`` via the
-    local CLI only; never touches operator HTTP endpoints.
+  - Polls ``GET /api/v2/tenants/<tenant>/proposals?area=engineering&status=draft``
+    via the authenticated ``ProposalBus`` HTTP API (stdlib ``urllib.request``).
   - Parses only bounded foot-thickness requests (``FOOT_T`` in ``[2.0, 12.0]`` mm)
     and safely declines out-of-scope or out-of-bounds prompts without mutating
     project files or queue state.
@@ -18,10 +18,9 @@ Safety and architectural invariants:
     ``slice.status = "unmeasured"`` if BambuStudio is absent.
   - Measures real Fit, Slice, and Cost evidence via ``bomcad --no-daemon --json``
     against the isolated temp workspace vs baseline ``<project>``.
-  - Writes a non-symlink ``<temp>/proposal.json`` strictly conforming to
-    ``ProposalFileInput`` (``#[serde(deny_unknown_fields)]``) and submits it via
-    ``bomcad-revisions propose`` with CAS ``--expected-version``.
-  - Never modifies any operator source file outside ``.bomcad/revisions.sqlite``
+  - Stages a verified ``eco_proposal`` through ``POST /api/v2/tenants/<tenant>/proposals``
+    using a read-only ``Role::Agent`` bearer token (human approval remains required).
+  - Never modifies any operator source file in the project workspace
     (verified by before/after SHA-256 checksums of all non-``.bomcad/`` files).
 """
 
@@ -40,6 +39,9 @@ import sys
 import tempfile
 import time
 import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -70,8 +72,7 @@ AFFECTED_FILES = [
     "docs/assembly.pdf",
 ]
 
-# Authoritative schema allowlists matching crates/server/src/revisions.rs and
-# crates/server/src/bin/bomcad-revisions.rs (`#[serde(deny_unknown_fields)]`).
+# Authoritative schema allowlists matching the unified ProposalBus (`POST /api/v2/tenants/{tenant}/proposals`).
 PROPOSAL_KEYS = frozenset(
     {"agent_name", "summary", "rationale", "affected_files", "fit", "slice", "cost"}
 )
@@ -402,7 +403,7 @@ def find_binary(
     explicit: str | Path | None = None,
     env_var: str | None = None,
 ) -> Path:
-    """Locate ``bomcad`` or ``bomcad-revisions`` cleanly without hardcoded user paths."""
+    """Locate the ``bomcad`` CLI binary cleanly without hardcoded user paths."""
     candidates: list[Path] = []
     if explicit:
         candidates.append(Path(explicit))
@@ -877,12 +878,44 @@ def validate_proposal_payload(payload: dict[str, Any]) -> None:
             raise ValueError(f"Invalid cost.status: {cost.get('status')!r}")
 
 
+def _proposal_bus_request(
+    api_url: str,
+    tenant: str,
+    path_suffix: str,
+    *,
+    method: str = "GET",
+    token: str | None = None,
+    body: dict[str, Any] | None = None,
+    timeout_seconds: int = 30,
+) -> dict[str, Any]:
+    """Call the unified Bomcad v2 ProposalBus HTTP API via stdlib ``urllib.request``."""
+    base = api_url.rstrip("/")
+    tenant_seg = urllib.parse.quote(tenant, safe="")
+    url = f"{base}/api/v2/tenants/{tenant_seg}{path_suffix}"
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    raw_data: bytes | None = None
+    if body is not None:
+        raw_data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=raw_data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        detail = err.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"ProposalBus {method} {url} failed ({err.code}): {detail}") from err
+
+
 def evaluate_and_propose_request(
     project_dir: Path,
     request: dict[str, Any],
     *,
     bomcad_bin: Path,
-    bomcad_revisions_bin: Path,
+    api_url: str = "http://127.0.0.1:3480",
+    tenant: str = "default",
+    api_token: str | None = None,
     agent_name: str = DEFAULT_AGENT_NAME,
     bambustudio_bin: Path | str | None = None,
     profiles_root: Path | str | None = None,
@@ -890,6 +923,7 @@ def evaluate_and_propose_request(
     expected_part_id: str = DEFAULT_PART_ID,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     slicer_fn: Callable[..., presets.SliceRunResult] | None = None,
+    http_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> WorkOutcome:
     """Evaluate one pending PM-0003 request in an isolated temp workspace and submit proposal."""
     project_root = Path(project_dir).resolve()
@@ -1082,21 +1116,29 @@ def evaluate_and_propose_request(
             encoding="utf-8",
         )
 
-        # 6. Submit via bomcad-revisions propose (CAS-guarded on expected_version).
-        _, propose_reply = run_json_cli(
-            [
-                str(bomcad_revisions_bin),
-                "propose",
-                "--project",
-                str(project_root),
-                "--id",
-                req_id,
-                "--expected-version",
-                str(version),
-                "--proposal-json",
-                str(proposal_json_path),
-            ],
-            runner=runner,
+        # 6. Stage verified engineering proposal via unified ProposalBus `/api/v2/tenants/{tenant}/proposals`.
+        bus_call = http_fn or _proposal_bus_request
+        propose_reply = bus_call(
+            api_url,
+            tenant,
+            "/proposals",
+            method="POST",
+            token=api_token,
+            body={
+                "area": "engineering",
+                "kind": "eco_proposal",
+                "title": summary[:200],
+                "summary": " ".join(rationale_lines)[:1000],
+                "source": "external_agent",
+                "idempotent": True,
+                "payload": {
+                    "part_id": expected_part_id,
+                    "request_id": req_id,
+                    "expected_version": version,
+                    "target_foot_t_mm": target_mm,
+                    "proposal": proposal_payload,
+                },
+            },
         )
 
     after_digests = snapshot_source_digests(project_root)
@@ -1106,53 +1148,70 @@ def evaluate_and_propose_request(
         )
 
     if not propose_reply.get("ok"):
-        raise RuntimeError(f"bomcad-revisions propose failed: {propose_reply.get('error')}")
+        raise RuntimeError(f"ProposalBus stage failed: {propose_reply.get('error')}")
 
-    updated_req = (propose_reply.get("data") or {}).get("request") or {}
+    data = propose_reply.get("data") or {}
+    staged = data.get("proposal") or {}
+    verification = data.get("verification") or {}
     return WorkOutcome(
         request_id=req_id,
         part_id=part_id,
-        version=int(updated_req.get("version") or (version + 1)),
+        version=int(staged.get("version") or (version + 1)),
         status="proposed",
         reason=summary,
         target_mm=target_mm,
-        proposal_id=updated_req.get("proposal_id"),
-        proposal_digest=updated_req.get("proposal_digest"),
+        proposal_id=staged.get("id"),
+        proposal_digest=verification.get("digest"),
     )
 
 
 def poll_pending_requests(
-    project_dir: Path,
     *,
-    bomcad_revisions_bin: Path,
+    api_url: str,
+    tenant: str,
+    api_token: str | None = None,
     part_id: str = DEFAULT_PART_ID,
-    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    http_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Query pending revision requests via ``bomcad-revisions pending``."""
-    project_root = Path(project_dir).resolve()
-    _, reply = run_json_cli(
-        [
-            str(bomcad_revisions_bin),
-            "pending",
-            "--project",
-            str(project_root),
-            "--part",
-            part_id,
-        ],
-        runner=runner,
+    """Query pending engineering draft proposals via ``GET /api/v2/tenants/{tenant}/proposals``."""
+    bus_call = http_fn or _proposal_bus_request
+    reply = bus_call(
+        api_url,
+        tenant,
+        "/proposals?area=engineering&status=draft",
+        method="GET",
+        token=api_token,
     )
     if not reply.get("ok"):
-        raise RuntimeError(f"bomcad-revisions pending failed: {reply.get('error')}")
+        raise RuntimeError(f"ProposalBus list failed: {reply.get('error')}")
     data = reply.get("data") or {}
-    reqs = data.get("requests") or []
-    return [r for r in reqs if isinstance(r, dict)]
+    proposals = data.get("proposals") or []
+    matching: list[dict[str, Any]] = []
+    for prop in proposals:
+        if not isinstance(prop, dict):
+            continue
+        payload = prop.get("payload") if isinstance(prop.get("payload"), dict) else {}
+        prop_part = str(payload.get("part_id") or prop.get("part_id") or "")
+        if prop_part == part_id:
+            matching.append(
+                {
+                    "id": prop.get("id") or "",
+                    "part_id": prop_part,
+                    "version": int(prop.get("version") or 1),
+                    "prompt": str(payload.get("prompt") or prop.get("title") or ""),
+                    "constraints": str(payload.get("constraints") or prop.get("summary") or ""),
+                }
+            )
+    return matching
 
 
 def process_pending_once(
     project_dir: Path,
     *,
     bomcad_bin: Path,
-    bomcad_revisions_bin: Path,
+    api_url: str = "http://127.0.0.1:3480",
+    tenant: str = "default",
+    api_token: str | None = None,
     part_id: str = DEFAULT_PART_ID,
     agent_name: str = DEFAULT_AGENT_NAME,
     bambustudio_bin: Path | str | None = None,
@@ -1160,13 +1219,15 @@ def process_pending_once(
     no_slicer: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     slicer_fn: Callable[..., presets.SliceRunResult] | None = None,
+    http_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> list[WorkOutcome]:
-    """Poll once and process every pending request for ``part_id``."""
+    """Poll ProposalBus once and process every pending engineering request for ``part_id``."""
     pending = poll_pending_requests(
-        project_dir,
-        bomcad_revisions_bin=bomcad_revisions_bin,
+        api_url=api_url,
+        tenant=tenant,
+        api_token=api_token,
         part_id=part_id,
-        runner=runner,
+        http_fn=http_fn,
     )
     outcomes: list[WorkOutcome] = []
     for req in pending:
@@ -1175,7 +1236,9 @@ def process_pending_once(
                 project_dir,
                 req,
                 bomcad_bin=bomcad_bin,
-                bomcad_revisions_bin=bomcad_revisions_bin,
+                api_url=api_url,
+                tenant=tenant,
+                api_token=api_token,
                 agent_name=agent_name,
                 bambustudio_bin=bambustudio_bin,
                 profiles_root=profiles_root,
@@ -1183,6 +1246,7 @@ def process_pending_once(
                 expected_part_id=part_id,
                 runner=runner,
                 slicer_fn=slicer_fn,
+                http_fn=http_fn,
             )
         except Exception as exc:
             outcome = WorkOutcome(
@@ -1200,7 +1264,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Bounded offline reference agent worker for Pump Mount bracket (PM-0003) "
-            "revision requests in .bomcad/revisions.sqlite."
+            "staging verified proposals via ProposalBus /api/v2/tenants/{tenant}/proposals."
         )
     )
     parser.add_argument(
@@ -1212,6 +1276,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--part",
         default=DEFAULT_PART_ID,
         help=f"Catalog part ID to poll (default: {DEFAULT_PART_ID}).",
+    )
+    parser.add_argument(
+        "--api-url",
+        default=os.environ.get("BOMCAD_API_URL", "http://127.0.0.1:3480"),
+        help="Bomcad v2 HTTP server origin (default: $BOMCAD_API_URL or http://127.0.0.1:3480).",
+    )
+    parser.add_argument(
+        "--tenant",
+        default=os.environ.get("BOMCAD_TENANT", "default"),
+        help="Target tenant slug on /api/v2/tenants/{tenant}/proposals.",
+    )
+    parser.add_argument(
+        "--token",
+        default=os.environ.get("BOMCAD_TOKEN"),
+        help="Scoped Bearer token for ProposalBus authentication (default: $BOMCAD_TOKEN).",
     )
     parser.add_argument(
         "--once",
@@ -1233,11 +1312,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--bomcad-bin",
         default=None,
         help="Explicit path to the `bomcad` CLI binary.",
-    )
-    parser.add_argument(
-        "--bomcad-revisions-bin",
-        default=None,
-        help="Explicit path to the `bomcad-revisions` CLI binary.",
     )
     parser.add_argument(
         "--bambustudio-bin",
@@ -1273,9 +1347,6 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         bomcad_bin = find_binary("bomcad", args.bomcad_bin, "BOMCAD_BIN")
-        revisions_bin = find_binary(
-            "bomcad-revisions", args.bomcad_revisions_bin, "BOMCAD_REVISIONS_BIN"
-        )
     except FileNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -1296,7 +1367,9 @@ def main(argv: list[str] | None = None) -> int:
         outcomes = process_pending_once(
             project_dir,
             bomcad_bin=bomcad_bin,
-            bomcad_revisions_bin=revisions_bin,
+            api_url=args.api_url,
+            tenant=args.tenant,
+            api_token=args.token,
             part_id=args.part,
             agent_name=args.agent_name,
             bambustudio_bin=args.bambustudio_bin,

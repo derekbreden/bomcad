@@ -13,7 +13,7 @@ import { fileToBase64, triggerBlobDownload } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 
 export function QualityCertsView() {
-  const { activeTenant, inspect, pushToast } = useAppState();
+  const { activeTenant, isLiveServerConnected, inspect, pushToast, reportApiError } = useAppState();
   const [selectedId, setSelectedId] = useState<string>(DEMO_QUALITY_CERTS[1].id);
   const [mtrBase64List, setMtrBase64List] = useState<Array<{ name: string; size: number; b64: string }>>([]);
   const [lastCocError, setLastCocError] = useState<string | null>(
@@ -42,16 +42,20 @@ export function QualityCertsView() {
       triggerBlobDownload(res.blob, res.filename);
       pushToast({ tone: "ok", title: `Downloaded AS9102 FAI (${res.filename})` });
     } catch (err) {
-      pushToast({
-        tone: "info",
-        title: `AS9102 FAI PDF requested for ${cert.workOrderId}`,
-        detail: err instanceof Error ? err.message : "Connect live server to stream binary PDF.",
-      });
+      if (isLiveServerConnected) {
+        reportApiError(`AS9102 FAI for ${cert.workOrderId}`, err);
+      } else {
+        pushToast({
+          tone: "info",
+          title: `AS9102 FAI PDF requested for ${cert.workOrderId}`,
+          detail: "Local Studio Preview — connect live server to stream binary PDF.",
+        });
+      }
     }
   };
 
   const handleDownloadCertPacket = async (cert: DemoQualityCert) => {
-    if (cert.cocStatus === "COC_EVIDENCE_MISSING" || cert.qaInspectionCount === 0) {
+    if (!isLiveServerConnected && (cert.cocStatus === "COC_EVIDENCE_MISSING" || cert.qaInspectionCount === 0)) {
       const msg = `422 COC_EVIDENCE_MISSING: Cannot generate CoC or Cert Packet for ${cert.workOrderId} with 0 recorded physical QA inspections.`;
       setLastCocError(msg);
       pushToast({ tone: "error", title: "Fail-Closed CoC Block (422)", detail: msg });
@@ -73,8 +77,13 @@ export function QualityCertsView() {
       pushToast({ tone: "ok", title: `Downloaded Merged Cert Packet (${res.filename})` });
     } catch (err) {
       if (err instanceof BomcadApiError && err.code === "COC_EVIDENCE_MISSING") {
-        setLastCocError(`${err.code}: ${err.message}`);
-        pushToast({ tone: "error", title: "COC_EVIDENCE_MISSING (422)", detail: err.message });
+        setLastCocError(`${err.status} ${err.code}: ${err.message}`);
+        pushToast({ tone: "error", title: `${err.status} ${err.code}`, detail: err.message });
+      } else if (isLiveServerConnected) {
+        if (err instanceof BomcadApiError) {
+          setLastCocError(`${err.status} ${err.code}: ${err.message}`);
+        }
+        reportApiError(`Cert Packet for ${cert.workOrderId}`, err);
       } else {
         pushToast({
           tone: "info",
@@ -182,7 +191,7 @@ export function QualityCertsView() {
         <div>
           <h1 className="view-title">Quality, Fail-Closed CoC & Cert Packets</h1>
           <p className="view-subtitle">
-            Strict evidence enforcement: zero QA inspections returns `422 COC_EVIDENCE_MISSING` — never fabricates a passing CoC.
+            Strict evidence enforcement: zero QA inspections returns 422 COC_EVIDENCE_MISSING — never fabricates a passing CoC.
           </p>
         </div>
         <div className="view-actions">

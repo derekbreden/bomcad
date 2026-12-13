@@ -557,6 +557,14 @@ pub struct PaymentLinkRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaymentLinkRequest {
     pub invoice_id: String,
+    /// Verified live HTTPS checkout URL returned by a configured payment processor
+    /// (e.g. Stripe or Square via `/api/v2/tenants/{tenant}/integrations/payments/link`).
+    /// When omitted, [`create_payment_link`] fails closed with `INTEGRATION_NOT_CONFIGURED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_checkout_url: Option<String>,
+    /// Optional payment provider label (e.g. `"stripe"`, `"square"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     #[serde(default)]
     pub sign_off: ActionSignOff,
 }
@@ -2050,7 +2058,10 @@ pub fn create_customer_invoice(
     })
 }
 
-/// Generates a local test-mode hosted checkout link record for an invoice (zero live funds).
+/// Attaches a verified live payment processor checkout URL to an open customer invoice.
+///
+/// Fails closed with `INTEGRATION_NOT_CONFIGURED` when no verified external `provider_checkout_url`
+/// is supplied, and strictly rejects non-HTTPS or local/sandbox placeholder URLs.
 pub fn create_payment_link(
     ws: &BooksWorkspace,
     req: PaymentLinkRequest,
@@ -2069,20 +2080,37 @@ pub fn create_payment_link(
             "invoice '{}' has no outstanding balance", inv.invoice_id
         )));
     }
-    let link_id = format!("plink_test_{}", inv.invoice_id);
+    let checkout_url = req
+        .provider_checkout_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ErpError::Validation(
+                "INTEGRATION_NOT_CONFIGURED: configure Stripe or Square via /api/v2/tenants/{tenant}/integrations/payments/link".into(),
+            )
+        })?;
+    if !crate::pdf::is_live_payment_url(checkout_url) {
+        return Err(ErpError::Validation(
+            "invalid provider_checkout_url: must be a verified public HTTPS payment checkout URL (local/sandbox placeholder URLs are rejected)".into(),
+        ));
+    }
+    let provider_mode = req
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("live_provider")
+        .to_string();
+    let link_id = format!("plink_{}", inv.invoice_id);
     let rec = PaymentLinkRecord {
         link_id: link_id.clone(),
         invoice_id: inv.invoice_id.clone(),
-        mode: "test_sandbox".to_string(),
-        checkout_url: format!(
-            "https://checkout.sandbox.local/bomcad/pay/{}?amount={}&ccy={}",
-            inv.invoice_id,
-            crate::types::fmt_money_2(amt),
-            ws.currency()
-        ),
+        mode: provider_mode,
+        checkout_url: checkout_url.to_string(),
         amount: amt,
         currency: ws.currency().to_string(),
-        notice: "Local test-mode payment link only — connect a live payment processor API key before collecting real customer funds.".to_string(),
+        notice: "Verified live payment processor checkout URL attached to invoice.".to_string(),
     };
     let ev = EventEnvelope::new(
         ws.company().clone(),

@@ -2,6 +2,7 @@
 //! and strict exact-match CORS middleware.
 
 use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Json;
@@ -35,6 +36,15 @@ pub struct ApiV2Err {
 }
 
 impl ApiV2Err {
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "BAD_REQUEST",
+            message: message.into(),
+            details: Value::Null,
+        }
+    }
+
     pub fn unauthorized(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::UNAUTHORIZED,
@@ -621,4 +631,106 @@ pub async fn v2_not_found_handler() -> ApiV2Err {
 /// Canonical v2 JSON `405 METHOD_NOT_ALLOWED` handler (Axum preserves the `Allow` header).
 pub async fn v2_method_not_allowed_handler() -> ApiV2Err {
     ApiV2Err::method_not_allowed("HTTP method not allowed for this endpoint")
+}
+
+/// Confines a caller-supplied host filesystem path strictly inside one of `allowed_roots`.
+///
+/// Security invariants (enforced identically for humans and `Role::Agent`):
+/// - Rejects empty strings, NUL bytes, and any `..` (`Component::ParentDir`) traversal with `400 BAD_REQUEST`.
+/// - Canonicalizes every allowed root and resolves symlinks on the target; any path or symlink
+///   whose canonical target escapes all allowed roots is rejected with `403 FORBIDDEN`.
+/// - Supports relative paths resolved against each allowed root in order, and canonicalized
+///   absolute paths strictly within an allowed root.
+pub fn confine_host_path(allowed_roots: &[PathBuf], raw: &str) -> Result<PathBuf, ApiV2Err> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(ApiV2Err::bad_request(
+            "invalid host path: path must be non-empty and contain no NUL bytes",
+        ));
+    }
+
+    let raw_path = Path::new(trimmed);
+    for comp in raw_path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(ApiV2Err::bad_request(
+                "invalid host path: parent directory traversal ('..') is forbidden",
+            ));
+        }
+    }
+
+    let canon_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .collect();
+    if canon_roots.is_empty() {
+        return Err(ApiV2Err::forbidden(
+            "host path access denied: no confined workspace root is available",
+        ));
+    }
+
+    if raw_path.is_absolute() {
+        match std::fs::canonicalize(raw_path) {
+            Ok(canon_target) => {
+                if canon_roots.iter().any(|root| canon_target.starts_with(root)) {
+                    return Ok(canon_target);
+                }
+                return Err(ApiV2Err::forbidden(
+                    "host path is outside the allowed tenant/workspace boundary",
+                ));
+            }
+            Err(_) => {
+                if std::fs::symlink_metadata(raw_path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(ApiV2Err::forbidden(
+                        "symlink path escaping or invalid within workspace boundary is forbidden",
+                    ));
+                }
+                let lexically_within = allowed_roots
+                    .iter()
+                    .chain(canon_roots.iter())
+                    .any(|root| raw_path.starts_with(root));
+                if !lexically_within {
+                    return Err(ApiV2Err::forbidden(
+                        "host path is outside the allowed tenant/workspace boundary",
+                    ));
+                }
+                return Err(ApiV2Err::not_found("referenced host path not found"));
+            }
+        }
+    }
+
+    for root in &canon_roots {
+        let candidate = root.join(raw_path);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                let canon_target = std::fs::canonicalize(&candidate).map_err(|_| {
+                    if meta.file_type().is_symlink() {
+                        ApiV2Err::forbidden(
+                            "symlink path escaping or invalid within workspace boundary is forbidden",
+                        )
+                    } else {
+                        ApiV2Err::not_found("referenced host path not found")
+                    }
+                })?;
+                if !canon_target.starts_with(root) {
+                    return Err(ApiV2Err::forbidden(
+                        "symlink target escapes allowed tenant/workspace boundary",
+                    ));
+                }
+                return Ok(canon_target);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                return Err(ApiV2Err::forbidden(
+                    "host path is inaccessible within workspace boundary",
+                ));
+            }
+        }
+    }
+
+    Err(ApiV2Err::not_found(
+        "referenced host path not found inside tenant/workspace directory",
+    ))
 }

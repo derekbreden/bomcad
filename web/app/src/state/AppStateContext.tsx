@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { formatApiError, listenTauriEvent } from "../api/client";
 import {
   DESTINATIONS,
   type BomcadArea,
@@ -10,6 +11,7 @@ import {
   type UnitDisplayMode,
 } from "../types/domain";
 import { DEMO_TENANTS } from "../data/demoWorkspace";
+import { parseBomcadDeepLink, resolveRouteTarget } from "../lib/routing";
 
 export interface ToastItem {
   id: string;
@@ -18,11 +20,22 @@ export interface ToastItem {
   detail?: string;
 }
 
+export interface ExternalRouteDetail {
+  area?: string;
+  route?: string;
+  tenant?: string;
+  theme?: string;
+  density?: string;
+  deepLink?: string;
+}
+
 interface AppStateContextValue {
   area: BomcadArea;
   destination: DestinationId;
   setArea: (area: BomcadArea) => void;
   navigate: (destination: DestinationId) => void;
+  applyExternalRoute: (detail: ExternalRouteDetail) => void;
+  handleDeepLink: (rawUrl: string) => void;
   theme: ThemeMode;
   setTheme: (theme: ThemeMode) => void;
   density: DensityMode;
@@ -43,6 +56,9 @@ interface AppStateContextValue {
   setTenants: React.Dispatch<React.SetStateAction<TenantSummary[]>>;
   activeTenant: string;
   setActiveTenant: (slug: string) => void;
+  isLiveServerConnected: boolean;
+  setIsLiveServerConnected: (live: boolean) => void;
+  /** Alias for `isLiveServerConnected`. */
   backendLive: boolean;
   setBackendLive: (live: boolean) => void;
   authUser: { email: string; display_name: string } | null;
@@ -51,6 +67,7 @@ interface AppStateContextValue {
   inspect: (record: InspectedRecord) => void;
   toasts: ToastItem[];
   pushToast: (toast: Omit<ToastItem, "id">) => void;
+  reportApiError: (actionLabel: string, err: unknown) => void;
   dismissToast: (id: string) => void;
 }
 
@@ -72,17 +89,72 @@ function readStorage<T extends string>(key: string, allowed: readonly T[], fallb
   return fallback;
 }
 
+function readInitialTheme(): ThemeMode {
+  if (typeof window !== "undefined") {
+    const q = new URLSearchParams(window.location.search).get("theme");
+    if (q === "dark" || q === "light") return q;
+  }
+  const stored = readStorage("bomcad.theme", ["light", "dark"] as const, "" as ThemeMode);
+  if (stored === "dark" || stored === "light") return stored;
+  if (typeof document !== "undefined") {
+    const ds = document.documentElement.dataset.theme;
+    if (ds === "dark" || ds === "light") return ds;
+  }
+  return "light";
+}
+
+function readInitialDensity(): DensityMode {
+  if (typeof window !== "undefined") {
+    const q = new URLSearchParams(window.location.search).get("density");
+    if (q === "dense" || q === "comfortable") return q;
+  }
+  const stored = readStorage("bomcad.density", ["comfortable", "dense"] as const, "" as DensityMode);
+  if (stored === "dense" || stored === "comfortable") return stored;
+  if (typeof document !== "undefined") {
+    const ds = document.documentElement.dataset.density;
+    if (ds === "dense" || ds === "comfortable") return ds;
+  }
+  return "comfortable";
+}
+
+function readInitialTenant(): string {
+  if (typeof window !== "undefined") {
+    const q = new URLSearchParams(window.location.search).get("tenant")?.trim();
+    if (q) return q;
+    const hashResolved = resolveRouteTarget(window.location.hash);
+    if (hashResolved.tenant) return hashResolved.tenant;
+  }
+  try {
+    return localStorage.getItem("bomcad.tenant") || DEMO_TENANTS[0].slug;
+  } catch {
+    return DEMO_TENANTS[0].slug;
+  }
+}
+
+function readInitialDestination(): DestinationId {
+  if (typeof window !== "undefined") {
+    const params = new URLSearchParams(window.location.search);
+    const areaHint = params.get("area") || document.documentElement.dataset.area || undefined;
+    const rawRoute =
+      (window.location.hash.length > 1 ? window.location.hash : "") ||
+      params.get("route") ||
+      document.documentElement.dataset.route ||
+      "";
+    const resolved = resolveRouteTarget(rawRoute, areaHint);
+    if (resolved.destination) {
+      return resolved.destination;
+    }
+  }
+  return "books.reports";
+}
+
 export function AppStateProvider({ children }: { children: React.ReactNode }) {
-  const [destination, setDestination] = useState<DestinationId>("books.reports");
+  const [destination, setDestination] = useState<DestinationId>(readInitialDestination);
   const [lastDestByArea, setLastDestByArea] =
     useState<Record<BomcadArea, DestinationId>>(DEFAULT_DEST_BY_AREA);
 
-  const [theme, setThemeState] = useState<ThemeMode>(() =>
-    readStorage("bomcad.theme", ["light", "dark"] as const, "light"),
-  );
-  const [density, setDensityState] = useState<DensityMode>(() =>
-    readStorage("bomcad.density", ["comfortable", "dense"] as const, "comfortable"),
-  );
+  const [theme, setThemeState] = useState<ThemeMode>(readInitialTheme);
+  const [density, setDensityState] = useState<DensityMode>(readInitialDensity);
   const [unitDisplay, setUnitDisplayState] = useState<UnitDisplayMode>(() =>
     readStorage("bomcad.units", ["dual", "in", "mm"] as const, "dual"),
   );
@@ -98,14 +170,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const [authModalOpen, setAuthModalOpen] = useState(false);
 
   const [tenants, setTenants] = useState<TenantSummary[]>(DEMO_TENANTS);
-  const [activeTenant, setActiveTenantState] = useState<string>(() => {
-    try {
-      return localStorage.getItem("bomcad.tenant") || DEMO_TENANTS[0].slug;
-    } catch {
-      return DEMO_TENANTS[0].slug;
-    }
-  });
-  const [backendLive, setBackendLive] = useState(false);
+  const [activeTenant, setActiveTenantState] = useState<string>(readInitialTenant);
+  const [isLiveServerConnected, setIsLiveServerConnected] = useState(false);
   const [authUser, setAuthUser] = useState<{ email: string; display_name: string } | null>(null);
   const [inspected, setInspected] = useState<InspectedRecord | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -187,10 +253,156 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     (toast: Omit<ToastItem, "id">) => {
       const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
-      window.setTimeout(() => dismissToast(id), 4500);
+      const durationMs = toast.tone === "error" ? 7500 : 4500;
+      window.setTimeout(() => dismissToast(id), durationMs);
     },
     [dismissToast],
   );
+
+  const reportApiError = useCallback(
+    (actionLabel: string, err: unknown) => {
+      const formatted = formatApiError(err);
+      pushToast({
+        tone: "error",
+        title: `${actionLabel} failed (${formatted.title})`,
+        detail: formatted.message,
+      });
+    },
+    [pushToast],
+  );
+
+  const handleDeepLink = useCallback(
+    (rawUrl: string) => {
+      const parsed = parseBomcadDeepLink(rawUrl);
+      if (!parsed) return;
+      if (parsed.tenant) {
+        setActiveTenant(parsed.tenant);
+      }
+      if (parsed.destination) {
+        navigate(parsed.destination);
+      }
+      if (parsed.recordId) {
+        inspect({
+          id: parsed.recordId,
+          kind: "Deep Link Record",
+          area: parsed.area ?? "operations",
+          title: `Linked Record · ${parsed.recordId}`,
+          status: { label: "Opened via Deep Link", tone: "teal" },
+          deepLink: rawUrl.trim(),
+          sections: [
+            {
+              title: "Navigation Target",
+              items: [
+                ...(parsed.tenant ? [{ label: "Tenant", value: parsed.tenant, mono: true }] : []),
+                ...(parsed.destination
+                  ? [{ label: "Destination", value: parsed.destination, mono: true }]
+                  : []),
+                { label: "Record ID", value: parsed.recordId, mono: true },
+              ],
+            },
+          ],
+        });
+      }
+    },
+    [inspect, navigate, setActiveTenant],
+  );
+
+  const applyExternalRoute = useCallback(
+    (detail: ExternalRouteDetail) => {
+      if (!detail || typeof detail !== "object") return;
+      if (detail.theme === "dark" || detail.theme === "light") {
+        setTheme(detail.theme);
+      }
+      if (detail.density === "dense" || detail.density === "comfortable") {
+        setDensity(detail.density);
+      }
+      if (detail.deepLink) {
+        handleDeepLink(detail.deepLink);
+        return;
+      }
+      if (detail.tenant && detail.tenant.trim().length > 0) {
+        setActiveTenant(detail.tenant.trim());
+      }
+      const resolved = resolveRouteTarget(detail.route, detail.area);
+      if (resolved.tenant && !detail.tenant) {
+        setActiveTenant(resolved.tenant);
+      }
+      if (resolved.destination) {
+        navigate(resolved.destination);
+      }
+    },
+    [handleDeepLink, navigate, setActiveTenant, setDensity, setTheme],
+  );
+
+  // Synchronize native Mac Bomcad.app events (`bomcad:route`, `bomcad:display`), URL `hashchange`,
+  // and Tauri v2 `"bomcad://deep-link"` events cleanly into React navigation & display state.
+  useEffect(() => {
+    const onNativeRoute = (ev: Event) => {
+      const detail = (ev as CustomEvent<ExternalRouteDetail>).detail;
+      if (detail) applyExternalRoute(detail);
+    };
+
+    const onNativeDisplay = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ theme?: string; density?: string }>).detail;
+      if (!detail) return;
+      if (detail.theme === "dark" || detail.theme === "light") {
+        setTheme(detail.theme);
+      }
+      if (detail.density === "dense" || detail.density === "comfortable") {
+        setDensity(detail.density);
+      }
+    };
+
+    const onHashChange = () => {
+      if (!window.location.hash || window.location.hash.length <= 1) return;
+      const areaHint = document.documentElement.dataset.area;
+      const resolved = resolveRouteTarget(window.location.hash, areaHint);
+      if (resolved.tenant) {
+        setActiveTenant(resolved.tenant);
+      }
+      if (resolved.destination) {
+        navigate(resolved.destination);
+      }
+    };
+
+    const onWindowDeepLink = (ev: Event) => {
+      const detail = (ev as CustomEvent<string | { url?: string }>).detail;
+      const url = typeof detail === "string" ? detail : detail?.url;
+      if (url) handleDeepLink(url);
+    };
+
+    window.addEventListener("bomcad:route", onNativeRoute);
+    window.addEventListener("bomcad:display", onNativeDisplay);
+    window.addEventListener("hashchange", onHashChange);
+    window.addEventListener("bomcad:deep-link", onWindowDeepLink);
+
+    let unlistenTauri: (() => void) | null = null;
+    let active = true;
+    void listenTauriEvent<string>("bomcad://deep-link", (url) => {
+      if (active && typeof url === "string") {
+        handleDeepLink(url);
+      }
+    })
+      .then((unlisten) => {
+        if (!active) {
+          unlisten?.();
+        } else {
+          unlistenTauri = unlisten;
+        }
+      })
+      .catch(() => {
+        // Not running in Tauri runtime.
+      });
+
+    return () => {
+      active = false;
+      window.removeEventListener("bomcad:route", onNativeRoute);
+      window.removeEventListener("bomcad:display", onNativeDisplay);
+      window.removeEventListener("hashchange", onHashChange);
+      window.removeEventListener("bomcad:deep-link", onWindowDeepLink);
+      unlistenTauri?.();
+    };
+  }, [applyExternalRoute, handleDeepLink, navigate, setActiveTenant, setDensity, setTheme]);
 
   // Global keyboard shortcuts matching app/DESIGN.md
   useEffect(() => {
@@ -256,6 +468,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       destination,
       setArea,
       navigate,
+      applyExternalRoute,
+      handleDeepLink,
       theme,
       setTheme,
       density,
@@ -276,14 +490,17 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       setTenants,
       activeTenant,
       setActiveTenant,
-      backendLive,
-      setBackendLive,
+      isLiveServerConnected,
+      setIsLiveServerConnected,
+      backendLive: isLiveServerConnected,
+      setBackendLive: setIsLiveServerConnected,
       authUser,
       setAuthUser,
       inspected,
       inspect,
       toasts,
       pushToast,
+      reportApiError,
       dismissToast,
     }),
     [
@@ -291,6 +508,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       destination,
       setArea,
       navigate,
+      applyExternalRoute,
+      handleDeepLink,
       theme,
       setTheme,
       density,
@@ -305,12 +524,13 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       tenants,
       activeTenant,
       setActiveTenant,
-      backendLive,
+      isLiveServerConnected,
       authUser,
       inspected,
       inspect,
       toasts,
       pushToast,
+      reportApiError,
       dismissToast,
     ],
   );

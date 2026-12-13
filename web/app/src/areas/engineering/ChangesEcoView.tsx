@@ -5,7 +5,7 @@ import { formatMoney } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 
 export function ChangesEcoView() {
-  const { activeTenant, inspect, pushToast } = useAppState();
+  const { activeTenant, isLiveServerConnected, inspect, pushToast, reportApiError } = useAppState();
   const [wipePct, setWipePct] = useState(52);
   const [running, setRunning] = useState(false);
 
@@ -35,7 +35,11 @@ export function ChangesEcoView() {
         process: "subtractive",
       });
       pushToast({ tone: "ok", title: "Live ECO blast-radius computed from /cad/compare-eco" });
-    } catch {
+    } catch (err) {
+      if (isLiveServerConnected) {
+        reportApiError("ECO blast-radius analysis", err);
+        return;
+      }
       pushToast({
         tone: "info",
         title: "Subtractive ECO blast-radius preview loaded",

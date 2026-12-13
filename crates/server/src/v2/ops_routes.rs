@@ -1636,3 +1636,436 @@ pub async fn post_sales_quote_matrix(
     let matrix = evaluate_qty_break_matrix(&req.model, &req.quantities).map_err(map_erp_err_v2)?;
     ok_v2(matrix)
 }
+
+// ============================================================================
+// 7. Plant Maintenance Breakdowns (Report & Resolve -> TenantDb + APS + SSE)
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListBreakdownsQuery {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub plant: Option<String>,
+    #[serde(default)]
+    pub active_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReportBreakdownRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub plant: Option<String>,
+    #[serde(default, alias = "breakdown_id", alias = "id")]
+    pub order_id: Option<String>,
+    #[serde(default)]
+    pub equipment_id: Option<String>,
+    pub work_center_id: String,
+    pub description: String,
+    #[serde(default)]
+    pub failure_mode: Option<String>,
+    #[serde(default, alias = "start_date", alias = "scheduled_start")]
+    pub reported_date: Option<NaiveDate>,
+    #[serde(default, alias = "end_date", alias = "scheduled_end")]
+    pub estimated_repair_end: Option<NaiveDate>,
+    #[serde(default)]
+    pub estimated_downtime_minutes: Option<u32>,
+    #[serde(default)]
+    pub duration_hours: Option<Decimal>,
+    #[serde(default)]
+    pub waiting_for_parts: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ResolveBreakdownRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub resolved_date: Option<NaiveDate>,
+    #[serde(default)]
+    pub actual_downtime_minutes: Option<u32>,
+    #[serde(default)]
+    pub root_cause: Option<String>,
+    #[serde(default)]
+    pub resolution: Option<String>,
+}
+
+/// `GET /api/v2/tenants/{tenant}/maintenance/breakdowns`
+///
+/// Lists persisted plant maintenance outages/breakdowns from `proj_pm_outages` filtered by
+/// actor company & plant scope.
+pub async fn get_maintenance_breakdowns(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<ListBreakdownsQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let plant_filter = query
+        .plant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(pl) = plant_filter {
+        let pid = PlantId::new(pl);
+        if !principal.actor.can_access_scope(&company, Some(&pid)) {
+            return Err(ApiV2Err::forbidden(format!(
+                "access denied for plant '{pl}'"
+            )));
+        }
+    }
+
+    let rows = db
+        .query_pm_outages(&company, plant_filter, query.active_only.unwrap_or(false))
+        .map_err(map_erp_err_v2)?;
+    let visible: Vec<_> = rows
+        .into_iter()
+        .filter(|row| {
+            row.plant.trim().is_empty()
+                || principal
+                    .actor
+                    .can_access_scope(&company, Some(&PlantId::new(&row.plant)))
+        })
+        .collect();
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "breakdowns": visible,
+    }))
+}
+
+/// `POST /api/v2/tenants/{tenant}/maintenance/breakdowns`
+///
+/// Human-only endpoint that persists a canonical `pm.breakdown_reported` event into `TenantDb`
+/// (atomically updating `proj_pm_outages` and live APS/MD04 capacity hydration) and publishes
+/// a per-tenant SSE notification.
+pub async fn post_report_breakdown(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: ReportBreakdownRequest = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let plant = match req.plant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PlantId::new(p),
+        None => default_plant_for_company(&db, &company)?,
+    };
+    enforce_tenant_write(
+        &principal,
+        &company,
+        Some(&plant),
+        Permission::ReleaseProduction,
+    )?;
+
+    let work_center_id = req.work_center_id.trim();
+    if work_center_id.is_empty() {
+        return Err(ApiV2Err::validation("work_center_id must not be empty"));
+    }
+    let description = req.description.trim();
+    if description.is_empty() {
+        return Err(ApiV2Err::validation("description must not be empty"));
+    }
+    let equipment_id = req
+        .equipment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(work_center_id)
+        .to_string();
+
+    let reported_date = req
+        .reported_date
+        .unwrap_or_else(|| Utc::now().date_naive());
+    let estimated_repair_end = req.estimated_repair_end.unwrap_or(reported_date);
+    if estimated_repair_end < reported_date {
+        return Err(ApiV2Err::validation(
+            "estimated_repair_end cannot precede reported_date",
+        ));
+    }
+
+    let downtime_mins = match (req.estimated_downtime_minutes, req.duration_hours) {
+        (Some(m), _) => m,
+        (None, Some(hrs)) => {
+            if hrs < Decimal::ZERO {
+                return Err(ApiV2Err::validation("duration_hours cannot be negative"));
+            }
+            (hrs * Decimal::from(60))
+                .round()
+                .to_string()
+                .parse::<u32>()
+                .unwrap_or(480)
+        }
+        (None, None) => {
+            let days = ((estimated_repair_end - reported_date).num_days() + 1).max(1) as u32;
+            days.saturating_mul(480)
+        }
+    };
+    let duration_hours = (Decimal::from(downtime_mins) / Decimal::from(60)).round_dp(2);
+
+    let order_id = match req
+        .order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(explicit) => explicit.to_string(),
+        None => {
+            let seq = db
+                .next_sequence(&format!("PM-BD-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            format!("PM-BD-{}-{seq:04}", reported_date.format("%Y"))
+        }
+    };
+
+    let existing = db
+        .query_pm_outages(&company, None, false)
+        .map_err(map_erp_err_v2)?;
+    if existing.iter().any(|o| o.outage_id == order_id) {
+        return Err(ApiV2Err::conflict(format!(
+            "breakdown order '{order_id}' already exists"
+        )));
+    }
+
+    let status_str = if req.waiting_for_parts {
+        "waiting_parts"
+    } else {
+        "in_progress"
+    };
+    let failure_mode = req
+        .failure_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unplanned Breakdown");
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(plant.clone()),
+        &principal.actor.id,
+        "pm",
+        "pm",
+        &order_id,
+        "pm.breakdown_reported",
+        json!({
+            "order": {
+                "order_id": order_id,
+                "company": company.as_str(),
+                "plant": plant.as_str(),
+                "equipment_id": equipment_id,
+                "work_center_id": work_center_id,
+                "kind": "breakdown",
+                "status": status_str,
+                "scheduled_start": reported_date.to_string(),
+                "scheduled_end": estimated_repair_end.to_string(),
+                "actual_start": reported_date.to_string(),
+                "estimated_downtime_minutes": downtime_mins,
+                "duration_hours": duration_hours.to_string(),
+                "description": description,
+                "failure_mode": failure_mode,
+                "created_by": principal.actor.id,
+            }
+        }),
+    );
+
+    let appended = db.append(&[ev]).map_err(map_erp_err_v2)?;
+    let seq = appended.first().and_then(|e| e.seq);
+    let event_id = appended.first().map(|e| e.id.to_string());
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "event": "pm.breakdown_reported",
+            "kind": "pm.breakdown_reported",
+            "company": company.as_str(),
+            "plant": plant.as_str(),
+            "order_id": order_id,
+            "equipment_id": equipment_id,
+            "work_center_id": work_center_id,
+            "status": status_str,
+            "scheduled_start": reported_date.to_string(),
+            "scheduled_end": estimated_repair_end.to_string(),
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "order_id": order_id,
+        "company": company.as_str(),
+        "plant": plant.as_str(),
+        "equipment_id": equipment_id,
+        "work_center_id": work_center_id,
+        "status": status_str,
+        "active": true,
+        "scheduled_start": reported_date.to_string(),
+        "scheduled_end": estimated_repair_end.to_string(),
+        "estimated_downtime_minutes": downtime_mins,
+        "duration_hours": duration_hours.to_string(),
+        "description": description,
+        "failure_mode": failure_mode,
+        "event_id": event_id,
+        "seq": seq,
+    }))
+}
+
+/// `POST /api/v2/tenants/{tenant}/maintenance/breakdowns/{id}/resolve`
+///
+/// Human-only endpoint that atomically appends `pm.order_completed` + `pm.breakdown_resolved`
+/// into `TenantDb` (clearing the outage in `proj_pm_outages` and live APS/MD04 capacity) and
+/// publishes a per-tenant SSE notification.
+pub async fn post_resolve_breakdown(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, breakdown_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: ResolveBreakdownRequest = if body.is_empty() {
+        ResolveBreakdownRequest::default()
+    } else {
+        parse_json_body(&body)?
+    };
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    // Reject agent tokens immediately before leaking breakdown existence.
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "agent tokens are read-only on /api/v2/tenants/* write endpoints; submit a proposal instead",
+        ));
+    }
+
+    let id = breakdown_id.trim();
+    if id.is_empty() {
+        return Err(ApiV2Err::validation("breakdown id must not be empty"));
+    }
+
+    let outages = db
+        .query_pm_outages(&company, None, false)
+        .map_err(map_erp_err_v2)?;
+    let Some(existing) = outages.into_iter().find(|o| o.outage_id == id) else {
+        return Err(ApiV2Err::not_found(format!(
+            "breakdown '{id}' not found for company '{}'",
+            company.as_str()
+        )));
+    };
+
+    let breakdown_plant = if existing.plant.trim().is_empty() {
+        default_plant_for_company(&db, &company)?
+    } else {
+        PlantId::new(&existing.plant)
+    };
+    enforce_tenant_write(
+        &principal,
+        &company,
+        Some(&breakdown_plant),
+        Permission::ReleaseProduction,
+    )?;
+
+    if !existing.active {
+        return Err(ApiV2Err::conflict(format!(
+            "breakdown '{id}' is already resolved"
+        )));
+    }
+
+    let resolved_date = req.resolved_date.unwrap_or_else(|| Utc::now().date_naive());
+    let actual_downtime_minutes = req.actual_downtime_minutes.unwrap_or_else(|| {
+        existing
+            .duration_hours_str
+            .parse::<Decimal>()
+            .ok()
+            .and_then(|h| (h * Decimal::from(60)).round().to_string().parse::<u32>().ok())
+            .unwrap_or(0)
+    });
+    let resolution = req
+        .resolution
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Completed")
+        .to_string();
+
+    let ev_completed = EventEnvelope::new(
+        company.clone(),
+        Some(breakdown_plant.clone()),
+        &principal.actor.id,
+        "pm",
+        "pm",
+        id,
+        "pm.order_completed",
+        json!({
+            "order_id": id,
+            "completion_date": resolved_date.to_string(),
+            "actual_downtime_minutes": actual_downtime_minutes,
+            "root_cause": req.root_cause,
+        }),
+    );
+    let ev_resolved = EventEnvelope::new(
+        company.clone(),
+        Some(breakdown_plant.clone()),
+        &principal.actor.id,
+        "pm",
+        "pm",
+        id,
+        "pm.breakdown_resolved",
+        json!({
+            "order_id": id,
+            "equipment_id": existing.equipment_id,
+            "work_center_id": existing.work_center_id,
+            "resolved_date": resolved_date.to_string(),
+            "actual_downtime_minutes": actual_downtime_minutes,
+            "root_cause": req.root_cause,
+            "resolution": resolution,
+        }),
+    );
+
+    let appended = db
+        .append(&[ev_completed, ev_resolved])
+        .map_err(map_erp_err_v2)?;
+    let last_seq = appended.last().and_then(|e| e.seq);
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "event": "pm.breakdown_resolved",
+            "kind": "pm.breakdown_resolved",
+            "company": company.as_str(),
+            "plant": breakdown_plant.as_str(),
+            "order_id": id,
+            "equipment_id": existing.equipment_id,
+            "work_center_id": existing.work_center_id,
+            "resolved_date": resolved_date.to_string(),
+            "actual_downtime_minutes": actual_downtime_minutes,
+            "resolution": resolution,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    ok_v2(json!({
+        "order_id": id,
+        "company": company.as_str(),
+        "plant": breakdown_plant.as_str(),
+        "equipment_id": existing.equipment_id,
+        "work_center_id": existing.work_center_id,
+        "status": "resolved",
+        "active": false,
+        "resolved_date": resolved_date.to_string(),
+        "actual_downtime_minutes": actual_downtime_minutes,
+        "root_cause": req.root_cause,
+        "resolution": resolution,
+        "seq": last_seq,
+    }))
+}

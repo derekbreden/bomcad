@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { clearOfflineQueue } from "./offline/queue";
 import { App } from "./App";
@@ -15,10 +15,24 @@ function renderApp() {
   );
 }
 
+function jsonResp(data: unknown, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
 describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     localStorage.clear();
+    window.history.replaceState({}, "", "/");
+    delete document.documentElement.dataset.area;
+    delete document.documentElement.dataset.route;
+    delete window.__TAURI__;
+    delete window.__TAURI_INTERNALS__;
+    delete window.__BOMCAD_API_BASE__;
+    delete window.__BOMCAD_LOOPBACK_TOKEN__;
     await clearOfflineQueue();
   });
 
@@ -50,16 +64,13 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
     renderApp();
 
-    // Default view is Books -> Reports & CPA; verify dynamic line-by-line OpEx has real dollar amounts (zero em-dash!)
     const opexRow = screen.getByTestId("pnl-total-opex");
     expect(opexRow.textContent).toContain("$113,450.00");
     expect(opexRow.textContent).not.toContain("—");
 
-    // Toggle Cash basis and verify live recalculation
     fireEvent.click(screen.getByTestId("basis-cash-btn"));
     expect(screen.getByTestId("pnl-total-opex").textContent).toContain("$111,875.00");
 
-    // Switch to Full Expanded Balance Sheet — verify mathematically balanced on BOTH Cash & Accrual!
     fireEvent.click(screen.getByRole("button", { name: /Balance Sheet/i }));
     const bs = screen.getByTestId("balance-sheet-statement");
     expect(bs.textContent).toContain("Balanced: Assets == Liabilities + Equity");
@@ -72,7 +83,6 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
       "Balanced: Assets == Liabilities + Equity",
     );
 
-    // Clicking a GL line updates the Always-On Right-Side Properties Inspector
     fireEvent.click(within(bs).getByText("2230"));
     expect(screen.getByTestId("inspector-record-id")).toHaveTextContent("GL-2230");
   });
@@ -81,7 +91,6 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
     renderApp();
 
-    // Books -> Money In -> Friday Batch Invoice (42 properties)
     fireEvent.click(screen.getByRole("button", { name: /Money In/i }));
     const batchBtn = screen.getByTestId("friday-batch-invoice-btn");
     expect(batchBtn.textContent).toContain("42");
@@ -91,14 +100,12 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
       expect(screen.getByTestId("friday-batch-invoice-btn")).toBeDisabled();
     });
 
-    // Switch to Operations -> Quality & Certs -> verify COC_EVIDENCE_MISSING is never faked
     fireEvent.click(screen.getByRole("tab", { name: /Operations/i }));
     fireEvent.click(screen.getByRole("button", { name: /Quality & Certs/i }));
     expect(screen.getByTestId("coc-evidence-missing-badge")).toHaveTextContent(
       "COC_EVIDENCE_MISSING",
     );
 
-    // Pending Review -> 1-Click Batch Approve
     fireEvent.click(screen.getByRole("button", { name: /Pending Review/i }));
     const approveBtn = screen.getByTestId("batch-approve-btn");
     expect(approveBtn.textContent).toContain("Batch Approve (3)");
@@ -139,5 +146,329 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(dialog.textContent).toContain("Hardware / D2C Maker");
     expect(dialog.textContent).toContain("CNC Job Shop");
     expect(dialog.textContent).toContain("Enterprise Multi-Plant Manufacturing");
+  });
+
+  it("hydrates live Dimension P&L, Cash Flow, Trial Balance, Proposals, Integrations & surfaces red error toasts on live write failures (NEVER fake green)", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const path = url.pathname;
+      const method = init?.method ?? "GET";
+
+      if (path === "/api/v2/health") {
+        return jsonResp({ ok: true, data: { status: "ok", version: "2.0.0" } });
+      }
+      if (path === "/api/v2/auth/me") {
+        return jsonResp({
+          ok: true,
+          data: {
+            email: "owner@acme.test",
+            display_name: "Acme Owner",
+            tenants: ["acme-live"],
+          },
+        });
+      }
+      if (path === "/api/v2/tenants") {
+        return jsonResp({
+          ok: true,
+          data: {
+            tenants: [
+              {
+                slug: "acme-live",
+                legal_name: "Acme Live Precision LLC",
+                business_profile: "cnc_job_shop",
+                schema_version: 2,
+                last_seq: 99,
+                event_count: 99,
+                companies: ["ACME"],
+                wal_mode: true,
+                reader_pool_size: 4,
+              },
+            ],
+          },
+        });
+      }
+      if (path.endsWith("/overview")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            verified_proposals: 1,
+            md07_exceptions: 2,
+            pm_outages: 1,
+            coc_blocked_count: 0,
+            remnant_count: 7,
+          },
+        });
+      }
+      if (path.endsWith("/finance/statements")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            income_statement: {
+              account_balances: { "4010": "95000.00", "6010": "25000.00" },
+              total_revenue: "95000.00",
+              total_cogs: "0.00",
+              gross_margin: "95000.00",
+              total_opex: "25000.00",
+              net_income: "70000.00",
+            },
+            balance_sheet: {
+              assets: { "1100": "42100.00" },
+              total_assets: "42100.00",
+              liabilities: {},
+              total_liabilities: "0.00",
+              equity_accounts: { "3000": "-27900.00" },
+              current_period_net_income: "70000.00",
+              total_equity: "42100.00",
+              is_balanced: true,
+            },
+            trial_balance: {
+              lines: [
+                { account: "1100", name: "Live Operating Checking", account_type: "Asset" },
+                { account: "4010", name: "Live CNC Revenue", account_type: "Revenue" },
+                { account: "6010", name: "Live Payroll", account_type: "Expense" },
+              ],
+            },
+            cash_flow: {
+              net_income: "70000.00",
+              operating_adjustments: "-1500.00",
+              operating_cash_flow: "68500.00",
+              investing_cash_flow: "-12000.00",
+              financing_cash_flow: "-14400.00",
+              beginning_bank_cash: "0.00",
+              net_change_in_cash: "42100.00",
+              ending_bank_cash: "42100.00",
+              gl_total_bank_cash: "42100.00",
+              bank_account_balances: { "1100": "42100.00" },
+              reconciles_to_gl: true,
+            },
+          },
+        });
+      }
+      if (path.endsWith("/finance/dimension-pnl")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            dimension_key: "enterprise",
+            columns: [
+              {
+                dimension_value: "Live 5-Axis Spindle Cell",
+                total_revenue: "88000.00",
+                total_cogs: "22000.00",
+                gross_margin: "66000.00",
+                total_operating_expenses: "16000.00",
+                net_income: "50000.00",
+              },
+            ],
+          },
+        });
+      }
+      if (path.endsWith("/finance/trial-balance")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            is_balanced: true,
+            total_net_debits: "95000.00",
+            total_net_credits: "95000.00",
+            lines: [
+              {
+                account: "1100",
+                name: "Live Operating Checking",
+                account_type: "Asset",
+                net_debit: "95000.00",
+                net_credit: "0.00",
+              },
+              {
+                account: "4010",
+                name: "Live CNC Revenue",
+                account_type: "Revenue",
+                net_debit: "0.00",
+                net_credit: "95000.00",
+              },
+            ],
+          },
+        });
+      }
+      if (path.endsWith("/proposals") && method === "GET") {
+        return jsonResp({
+          ok: true,
+          data: {
+            count: 1,
+            proposals: [
+              {
+                id: "PROP-LIVE-42",
+                area: "operations",
+                kind: "po_draft",
+                title: "Live PO Proposal for 6061-T6 Bar",
+                summary: "Verified against live SQLite WAL stock ledger",
+                status: "verified",
+                proposed_by: "planner-agent",
+                proposed_at: "2026-12-13T10:00:00Z",
+                verification: { passed: true, checks: [{ passed: true }] },
+              },
+            ],
+          },
+        });
+      }
+      if (path.endsWith("/proposals/batch-approve") && method === "POST") {
+        return jsonResp(
+          {
+            ok: false,
+            error: {
+              code: "FORBIDDEN",
+              message: "agent tokens cannot batch-approve proposals; human approval is required",
+            },
+          },
+          403,
+        );
+      }
+      if (path.endsWith("/integrations/status")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            tenant: "acme-live",
+            company: "ACME",
+            adapter_count: 1,
+            configured_count: 1,
+            adapters: [
+              {
+                id: "stripe",
+                name: "Stripe Live Adapter",
+                category: "Payments",
+                configured: true,
+                status: "Ready",
+              },
+            ],
+          },
+        });
+      }
+
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    renderApp();
+
+    // Confirm live backend detected and SQLite WAL Live indicator shown
+    await waitFor(() => {
+      expect(screen.getByText("SQLite WAL Live")).toBeInTheDocument();
+    });
+
+    // Live Dimension P&L (kills hardcoded demo rows)
+    fireEvent.click(screen.getByRole("button", { name: /Enterprise \/ Dimension P&L/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("dimension-pnl-statement")).toHaveTextContent(
+        "Live 5-Axis Spindle Cell",
+      );
+    });
+    expect(screen.getByTestId("dimension-pnl-statement")).toHaveTextContent("$50,000.00");
+    expect(screen.getByTestId("dimension-pnl-statement")).not.toHaveTextContent("Corn — North 40");
+
+    // Live Cash Flow (kills hardcoded 11450 / -14280 / -24000 / -29400 / 181340.5)
+    fireEvent.click(screen.getByRole("button", { name: /^Cash Flow$/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("cash-flow-ending-cash")).toHaveTextContent("$42,100.00");
+    });
+    expect(screen.getByTestId("cash-flow-statement")).not.toHaveTextContent("$181,340.50");
+    expect(screen.getByTestId("cash-flow-statement")).not.toHaveTextContent("$11,450.00");
+
+    // Live Trial Balance
+    fireEvent.click(screen.getByRole("button", { name: /^Trial Balance$/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("trial-balance-statement")).toHaveTextContent("Live Operating Checking");
+    });
+
+    // Switch to Operations -> Pending Review -> trigger real 403 FORBIDDEN on Batch Approve
+    fireEvent.click(screen.getByRole("tab", { name: /Operations/i }));
+    const opsNav = screen.getByRole("navigation", { name: /Operations destinations/i });
+    fireEvent.click(within(opsNav).getByRole("button", { name: /Pending Review/i }));
+    await waitFor(() => {
+      expect(screen.getByText("PROP-LIVE-42")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("batch-approve-btn"));
+    await waitFor(() => {
+      const errToast = screen.getByTestId("toast-error");
+      expect(errToast).toHaveTextContent("403 FORBIDDEN");
+      expect(errToast).toHaveTextContent("human approval is required");
+    });
+    // MUST NEVER show a fake green toast or flip proposal status to Approved!
+    expect(screen.queryByTestId("toast-ok")).not.toBeInTheDocument();
+    expect(screen.getByText("PROP-LIVE-42").closest("tr")).toHaveTextContent("Verified");
+
+    // Integrations & Import fetches live /integrations/status
+    fireEvent.click(within(opsNav).getByRole("button", { name: /Integrations & Import/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Stripe Live Adapter")).toBeInTheDocument();
+    });
+  });
+
+  it("responds immediately to initial Mac hash (#mrp), bomcad:route, bomcad:display, and Tauri bomcad://deep-link events", async () => {
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
+    window.history.replaceState({}, "", "/?area=operations#mrp");
+
+    let tauriDeepLinkCallback: ((ev: { event: string; payload: string }) => void) | null = null;
+    window.__TAURI__ = {
+      core: {
+        invoke: vi.fn(async () => null) as unknown as <T = unknown>(
+          cmd: string,
+          args?: Record<string, unknown>,
+        ) => Promise<T>,
+      },
+      event: {
+        listen: vi.fn(
+          async (eventName: string, cb: (ev: { event: string; payload: unknown }) => void) => {
+            if (eventName === "bomcad://deep-link") {
+              tauriDeepLinkCallback = cb as (ev: { event: string; payload: string }) => void;
+            }
+            return () => {};
+          },
+        ) as unknown as <T = unknown>(
+          event: string,
+          handler: (event: { event: string; payload: T }) => void,
+        ) => Promise<() => void>,
+      },
+    };
+
+    renderApp();
+
+    // Boots straight into Operations -> Planning (NOT hardcoded books.reports!)
+    expect(
+      screen.getByRole("heading", { name: /Planning \(MD04 \/ MD07 \/ CM25 APS\)/i }),
+    ).toBeInTheDocument();
+
+    // Native Mac `bomcad:route` switches to Books -> Money Out immediately
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent("bomcad:route", {
+          detail: { area: "books", route: "books/money-out" },
+        }),
+      );
+    });
+    expect(
+      screen.getByRole("heading", { name: /Money Out — Bills, Receipts, Checks & 1099s/i }),
+    ).toBeInTheDocument();
+
+    // Native Mac `bomcad:display` syncs dark theme & dense mode
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent("bomcad:display", {
+          detail: { theme: "dark", density: "dense" },
+        }),
+      );
+    });
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.dataset.density).toBe("dense");
+
+    // Tauri `"bomcad://deep-link"` navigates to linked Area/Destination/Record
+    await waitFor(() => {
+      expect(tauriDeepLinkCallback).not.toBeNull();
+    });
+    act(() => {
+      tauriDeepLinkCallback?.({
+        event: "bomcad://deep-link",
+        payload: "bomcad://tenants/voss-family-farm/operations/review/PROP-TAURI-77",
+      });
+    });
+    expect(screen.getByRole("heading", { name: /^Pending Review$/i })).toBeInTheDocument();
+    expect(screen.getByTestId("inspector-record-id")).toHaveTextContent("PROP-TAURI-77");
   });
 });

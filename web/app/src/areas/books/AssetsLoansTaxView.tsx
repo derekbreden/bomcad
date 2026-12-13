@@ -1,8 +1,14 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Calculator, Landmark, Scale, Users } from "lucide-react";
 import { bomcadApi } from "../../api/client";
-import { DEMO_FIXED_ASSETS, DEMO_LOANS } from "../../data/demoWorkspace";
-import { formatMoney } from "../../lib/format";
+import {
+  DEMO_FIXED_ASSETS,
+  DEMO_LOANS,
+  type DemoFixedAsset,
+  type DemoLoan,
+} from "../../data/demoWorkspace";
+import { formatMoney, todayIsoDate } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 
 const STATE_RATES: Record<string, { name: string; ratePct: number; nexusThreshold: string }> = {
@@ -14,32 +20,142 @@ const STATE_RATES: Record<string, { name: string; ratePct: number; nexusThreshol
   MN: { name: "Minnesota (State + County)", ratePct: 7.875, nexusThreshold: "$100,000 or 200 tx" },
 };
 
+function extractLiveAssets(raw: unknown): DemoFixedAsset[] | null {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).assets)
+      ? ((raw as Record<string, unknown>).assets as unknown[])
+      : null;
+  if (!list) return null;
+  return (list as Array<Record<string, unknown>>).map((a, idx) => ({
+    id: String(a.asset_id ?? a.id ?? `FA-${idx + 1}`),
+    name: String(a.name ?? "Fixed Asset"),
+    inServiceDate: String(a.in_service_date ?? ""),
+    macrsClass: String(a.method ?? a.category ?? "MACRS"),
+    costBasis: String(a.cost_basis ?? "0.00"),
+    sec179Taken: String(a.section_179_election ?? "0.00"),
+    accumDepr: String(a.accumulated_depreciation ?? "0.00"),
+    netBookValue: String(a.net_book_value ?? a.cost_basis ?? "0.00"),
+    status: String(a.status ?? "Active") as DemoFixedAsset["status"],
+  }));
+}
+
+function extractLiveLoans(raw: unknown): DemoLoan[] | null {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).loans)
+      ? ((raw as Record<string, unknown>).loans as unknown[])
+      : null;
+  if (!list) return null;
+  return (list as Array<Record<string, unknown>>).map((l, idx) => {
+    const rawKind = String(l.loan_kind ?? "Term Loan").toLowerCase();
+    const kind: DemoLoan["kind"] = rawKind.includes("line") || rawKind.includes("loc")
+      ? "Line of Credit"
+      : "Term Loan";
+    return {
+      id: String(l.loan_id ?? l.id ?? `LN-${idx + 1}`),
+      lender: String(l.lender_name ?? "Lender"),
+      glAccount: String(l.liability_account ?? "2500"),
+      kind,
+      principalRemaining: String(l.current_principal ?? l.original_principal ?? "0.00"),
+      aprPct: String(l.apr_percent ?? "0.00"),
+      monthlyPayment: String(l.monthly_payment ?? "0.00"),
+      nextDueDate: String(l.maturity_date ?? ""),
+    };
+  });
+}
+
 export function AssetsLoansTaxView() {
-  const { activeTenant, inspect, pushToast } = useAppState();
+  const { activeTenant, isLiveServerConnected, authUser, inspect, pushToast, reportApiError } =
+    useAppState();
   const [taxState, setTaxState] = useState("IA");
   const [taxAmount, setTaxAmount] = useState("2500.00");
   const [grossWages, setGrossWages] = useState("14800.00");
   const [employerTax2230, setEmployerTax2230] = useState("1132.20");
+  const [nexusSummary, setNexusSummary] = useState<string | null>(null);
+
+  const liveAuthed = isLiveServerConnected && Boolean(authUser);
+
+  const assetsQuery = useQuery({
+    queryKey: ["books-assets", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.assets.list", {}),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  const loansQuery = useQuery({
+    queryKey: ["books-loans", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.loans.list", {}),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  const assets = useMemo<DemoFixedAsset[]>(() => {
+    const live = extractLiveAssets(assetsQuery.data);
+    if (live) return live;
+    return liveAuthed ? [] : DEMO_FIXED_ASSETS;
+  }, [assetsQuery.data, liveAuthed]);
+
+  const loans = useMemo<DemoLoan[]>(() => {
+    const live = extractLiveLoans(loansQuery.data);
+    if (live) return live;
+    return liveAuthed ? [] : DEMO_LOANS;
+  }, [loansQuery.data, liveAuthed]);
 
   const stateInfo = STATE_RATES[taxState] ?? STATE_RATES.IA;
   const taxDue = (Number(taxAmount) || 0) * (stateInfo.ratePct / 100);
 
   const handlePostPayroll = async (e: React.FormEvent) => {
     e.preventDefault();
-    try {
-      await bomcadApi.booksOp(activeTenant, "books.payroll.import", {
-        gross_wages: grossWages,
-        employer_payroll_tax: employerTax2230,
-        employer_tax_liability_account: "2230",
-      });
-    } catch {
-      // preview confirmation
+    if (isLiveServerConnected) {
+      try {
+        await bomcadApi.booksOp(activeTenant, "books.payroll.import", {
+          gross_wages: grossWages,
+          employer_payroll_tax: employerTax2230,
+          employer_tax_liability_account: "2230",
+        });
+        pushToast({
+          tone: "ok",
+          title: `Posted Payroll Register (Gross ${formatMoney(grossWages)})`,
+          detail: `Credited GL 2230 Employer Payroll Tax Liability for ${formatMoney(employerTax2230)}.`,
+        });
+      } catch (err) {
+        reportApiError("Payroll register import", err);
+      }
+      return;
     }
+
     pushToast({
       tone: "ok",
       title: `Posted Payroll Register (Gross ${formatMoney(grossWages)})`,
       detail: `Credited GL 2230 Employer Payroll Tax Liability for ${formatMoney(employerTax2230)}.`,
     });
+  };
+
+  const handleEvaluateNexus = async () => {
+    if (!isLiveServerConnected) {
+      setNexusSummary(`${taxState} economic nexus threshold: ${stateInfo.nexusThreshold} (Local Studio Preview).`);
+      return;
+    }
+    try {
+      const report = await bomcadApi.evaluateNexus(activeTenant, {
+        as_of: todayIsoDate(),
+        sales: [
+          {
+            state: taxState,
+            date: todayIsoDate(),
+            amount: taxAmount,
+            transaction_count: 1,
+          },
+        ],
+      });
+      const evaluated = Number(report.states_evaluated ?? 51);
+      const exceeded = Array.isArray(report.exceeded_states) ? report.exceeded_states.join(", ") : "None";
+      setNexusSummary(`Evaluated ${evaluated} jurisdictions — Exceeded: ${exceeded || "None"}`);
+      pushToast({ tone: "ok", title: `Evaluated 50-state economic nexus (${evaluated} jurisdictions)` });
+    } catch (err) {
+      reportApiError("Evaluate economic nexus", err);
+    }
   };
 
   return (
@@ -48,7 +164,7 @@ export function AssetsLoansTaxView() {
         <div>
           <h1 className="view-title">Fixed Assets, Loans, Payroll & 50-State Tax</h1>
           <p className="view-subtitle">
-            MACRS / Sec 179 / Form 4797 assets, Term Loans & LOC (`2310` / `2500`), Employer Payroll Tax (`2230`), and 50-state tax nexus.
+            MACRS / Sec 179 / Form 4797 assets, Term Loans & LOC (2310 / 2500), Employer Payroll Tax (2230), and 50-state tax nexus.
           </p>
         </div>
       </div>
@@ -76,42 +192,50 @@ export function AssetsLoansTaxView() {
               </tr>
             </thead>
             <tbody>
-              {DEMO_FIXED_ASSETS.map((fa) => (
-                <tr
-                  key={fa.id}
-                  onClick={() =>
-                    inspect({
-                      id: fa.id,
-                      kind: "Fixed Asset (MACRS)",
-                      area: "books",
-                      title: fa.name,
-                      status: { label: fa.status, tone: "green" },
-                      deepLink: `bomcad://${activeTenant}/books/assets/${fa.id}`,
-                      sections: [
-                        {
-                          title: "Depreciation Basis",
-                          items: [
-                            { label: "In Service", value: fa.inServiceDate, mono: true },
-                            { label: "MACRS Class", value: fa.macrsClass },
-                            { label: "Cost Basis", value: formatMoney(fa.costBasis), mono: true },
-                            { label: "Sec. 179 Taken", value: formatMoney(fa.sec179Taken), mono: true },
-                            { label: "Accum Depr (1590)", value: formatMoney(fa.accumDepr), mono: true },
-                            { label: "Net Book Value", value: formatMoney(fa.netBookValue), mono: true },
-                          ],
-                        },
-                      ],
-                    })
-                  }
-                >
-                  <td className="mono" style={{ fontWeight: 700 }}>{fa.id}</td>
-                  <td>{fa.name}</td>
-                  <td className="mono">{fa.inServiceDate}</td>
-                  <td><span className="badge badge-neutral">{fa.macrsClass}</span></td>
-                  <td className="align-right money">{formatMoney(fa.costBasis)}</td>
-                  <td className="align-right money money-neg">-{formatMoney(fa.accumDepr)}</td>
-                  <td className="align-right money" style={{ fontWeight: 700 }}>{formatMoney(fa.netBookValue)}</td>
+              {assets.length === 0 ? (
+                <tr>
+                  <td colSpan={7} style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}>
+                    No fixed assets registered yet.
+                  </td>
                 </tr>
-              ))}
+              ) : (
+                assets.map((fa) => (
+                  <tr
+                    key={fa.id}
+                    onClick={() =>
+                      inspect({
+                        id: fa.id,
+                        kind: "Fixed Asset (MACRS)",
+                        area: "books",
+                        title: fa.name,
+                        status: { label: fa.status, tone: "green" },
+                        deepLink: `bomcad://${activeTenant}/books/assets/${fa.id}`,
+                        sections: [
+                          {
+                            title: "Depreciation Basis",
+                            items: [
+                              { label: "In Service", value: fa.inServiceDate, mono: true },
+                              { label: "MACRS Class", value: fa.macrsClass },
+                              { label: "Cost Basis", value: formatMoney(fa.costBasis), mono: true },
+                              { label: "Sec. 179 Taken", value: formatMoney(fa.sec179Taken), mono: true },
+                              { label: "Accum Depr (1590)", value: formatMoney(fa.accumDepr), mono: true },
+                              { label: "Net Book Value", value: formatMoney(fa.netBookValue), mono: true },
+                            ],
+                          },
+                        ],
+                      })
+                    }
+                  >
+                    <td className="mono" style={{ fontWeight: 700 }}>{fa.id}</td>
+                    <td>{fa.name}</td>
+                    <td className="mono">{fa.inServiceDate}</td>
+                    <td><span className="badge badge-neutral">{fa.macrsClass}</span></td>
+                    <td className="align-right money">{formatMoney(fa.costBasis)}</td>
+                    <td className="align-right money money-neg">-{formatMoney(fa.accumDepr)}</td>
+                    <td className="align-right money" style={{ fontWeight: 700 }}>{formatMoney(fa.netBookValue)}</td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>
@@ -139,40 +263,48 @@ export function AssetsLoansTaxView() {
               </tr>
             </thead>
             <tbody>
-              {DEMO_LOANS.map((l) => (
-                <tr
-                  key={l.id}
-                  onClick={() =>
-                    inspect({
-                      id: l.id,
-                      kind: l.kind,
-                      area: "books",
-                      title: l.lender,
-                      status: { label: `${l.aprPct}% APR`, tone: "teal" },
-                      deepLink: `bomcad://${activeTenant}/books/loans/${l.id}`,
-                      sections: [
-                        {
-                          title: "Debt Schedule",
-                          items: [
-                            { label: "GL Liability", value: l.glAccount, mono: true },
-                            { label: "Principal Remaining", value: formatMoney(l.principalRemaining), mono: true },
-                            { label: "Monthly Payment", value: formatMoney(l.monthlyPayment), mono: true },
-                            { label: "Next Due", value: l.nextDueDate, mono: true },
-                          ],
-                        },
-                      ],
-                    })
-                  }
-                >
-                  <td className="mono" style={{ fontWeight: 700 }}>{l.id}</td>
-                  <td>{l.lender}</td>
-                  <td className="mono">{l.glAccount}</td>
-                  <td><span className="badge badge-neutral">{l.kind}</span></td>
-                  <td className="align-right mono num">{l.aprPct}%</td>
-                  <td className="align-right money" style={{ fontWeight: 700 }}>{formatMoney(l.principalRemaining)}</td>
-                  <td className="align-right money">{formatMoney(l.monthlyPayment)}</td>
+              {loans.length === 0 ? (
+                <tr>
+                  <td colSpan={7} style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}>
+                    No loans or lines of credit registered yet.
+                  </td>
                 </tr>
-              ))}
+              ) : (
+                loans.map((l) => (
+                  <tr
+                    key={l.id}
+                    onClick={() =>
+                      inspect({
+                        id: l.id,
+                        kind: l.kind,
+                        area: "books",
+                        title: l.lender,
+                        status: { label: `${l.aprPct}% APR`, tone: "teal" },
+                        deepLink: `bomcad://${activeTenant}/books/loans/${l.id}`,
+                        sections: [
+                          {
+                            title: "Debt Schedule",
+                            items: [
+                              { label: "GL Liability", value: l.glAccount, mono: true },
+                              { label: "Principal Remaining", value: formatMoney(l.principalRemaining), mono: true },
+                              { label: "Monthly Payment", value: formatMoney(l.monthlyPayment), mono: true },
+                              { label: "Next Due", value: l.nextDueDate, mono: true },
+                            ],
+                          },
+                        ],
+                      })
+                    }
+                  >
+                    <td className="mono" style={{ fontWeight: 700 }}>{l.id}</td>
+                    <td>{l.lender}</td>
+                    <td className="mono">{l.glAccount}</td>
+                    <td><span className="badge badge-neutral">{l.kind}</span></td>
+                    <td className="align-right mono num">{l.aprPct}%</td>
+                    <td className="align-right money" style={{ fontWeight: 700 }}>{formatMoney(l.principalRemaining)}</td>
+                    <td className="align-right money">{formatMoney(l.monthlyPayment)}</td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>
@@ -229,7 +361,7 @@ export function AssetsLoansTaxView() {
                 <input id="tax-amt" className="input mono num" value={taxAmount} onChange={(e) => setTaxAmount(e.target.value)} />
               </div>
             </div>
-            <div className="banner banner-info" style={{ justifyContent: "space-between" }}>
+            <div className="banner banner-info" style={{ justifyContent: "space-between", alignItems: "center" }}>
               <div>
                 <strong>
                   {taxState} Rate: {stateInfo.ratePct.toFixed(3)}%
@@ -239,6 +371,16 @@ export function AssetsLoansTaxView() {
               <div className="money" style={{ fontSize: "var(--text-lg)", fontWeight: 700 }}>
                 {formatMoney(taxDue)}
               </div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <button type="button" className="btn" onClick={() => void handleEvaluateNexus()}>
+                Evaluate 50-State Nexus
+              </button>
+              {nexusSummary && (
+                <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                  {nexusSummary}
+                </span>
+              )}
             </div>
           </div>
         </div>

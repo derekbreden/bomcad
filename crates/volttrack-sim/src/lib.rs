@@ -19,6 +19,7 @@ pub mod phase2_gen;
 pub mod sap;
 pub mod sim;
 pub mod types;
+pub mod v2_seed;
 
 pub use docs_gen::GeneratedPdfDoc;
 pub use phase2_gen::{
@@ -29,4 +30,9 @@ pub use sim::run_simulation;
 pub use types::{
     ComplianceRecord, EcoMeshPair, EntityCloseSummary, ErpStateSnapshot, FieldPickSummary,
     FiscalYearSummary, SimulationConfig, SimulationReport,
+};
+pub use v2_seed::{
+    PlantStockBucketTotals, VOLTTRACK_V2_BREAKDOWN_ORDER_ID, VoltTrackV2EntityCounts,
+    VoltTrackV2HydratedMrp, VoltTrackV2SeedConfig, VoltTrackV2SeedSummary,
+    hydrate_volttrack_v2_mrp, seed_volttrack_v2_into_db, seed_volttrack_v2_tenant,
 };

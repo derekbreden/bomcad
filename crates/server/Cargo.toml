@@ -13,10 +13,6 @@ publish = false
 name = "bomcad-server"
 path = "src/main.rs"
 
-[[bin]]
-name = "bomcad-revisions"
-path = "src/bin/bomcad-revisions.rs"
-
 [dependencies]
 anyhow.workspace = true
 rusqlite.workspace = true

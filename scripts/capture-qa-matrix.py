@@ -621,37 +621,27 @@ def http_json(
         return err.code, parsed
 
 
-def seed_pump_revision_if_empty(
+def seed_pump_proposal_if_empty(
     base_url: str,
     pump_dir: Path,
     *,
     bomcad_bin: Path,
-    revisions_bin: Path,
+    tenant: str = "pump-mount",
+    api_token: str | None = None,
     no_slicer: bool = False,
 ) -> None:
-    """Ensure ``pump_dir/.bomcad/revisions.sqlite`` has a real 4 mm -> 6 mm proposal on PM-0003."""
+    """Seed an engineering ProposalBus entry for PM-0003 via ``/api/v2/tenants/{tenant}/proposals`` when authenticated."""
+    if not api_token:
+        return
+    auth_headers = {"Authorization": f"Bearer {api_token}"}
     status, payload = http_json(
-        f"{base_url}/api/engineering/revisions?part=PM-0003",
-        headers={"X-Bomcad-Role": "engineer", "X-Bomcad-Actor": "qa-engineer"},
+        f"{base_url}/api/v2/tenants/{urllib.parse.quote(tenant, safe='')}/proposals?area=engineering",
+        headers=auth_headers,
     )
     if status == 200 and payload.get("ok"):
-        reqs = (payload.get("data") or {}).get("requests") or []
-        if any(r.get("status") in ("proposed", "approved") for r in reqs):
+        proposals = (payload.get("data") or {}).get("proposals") or []
+        if any(p.get("status") in ("verified", "approved", "executed") for p in proposals):
             return
-
-    status, created = http_json(
-        f"{base_url}/api/engineering/revisions",
-        method="POST",
-        headers={"X-Bomcad-Role": "engineer", "X-Bomcad-Actor": "qa-engineer"},
-        body={
-            "action": "request",
-            "part": "PM-0003",
-            "prompt": "thicken bracket foot from 4 mm to 6 mm",
-            "constraints": "preserve 0.20 mm pump fit and 1.50 mm cover clearance; keep unit cost under $60",
-        },
-    )
-    if status != 200 or not created.get("ok"):
-        raise RuntimeError(f"Failed to create seed revision request: HTTP {status} {created}")
 
     cmd = [
         sys.executable,
@@ -661,15 +651,19 @@ def seed_pump_revision_if_empty(
         "--once",
         "--bomcad-bin",
         str(bomcad_bin),
-        "--bomcad-revisions-bin",
-        str(revisions_bin),
+        "--api-url",
+        base_url,
+        "--tenant",
+        tenant,
+        "--token",
+        api_token,
     ]
     if no_slicer:
         cmd.append("--no-slicer")
     proc = subprocess.run(cmd, env=sanitized_env(), capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
-            f"Pump-bracket worker failed seeding revision proposal ({proc.returncode}): {proc.stderr or proc.stdout}"
+            f"Pump-bracket worker failed seeding ProposalBus entry ({proc.returncode}): {proc.stderr or proc.stdout}"
         )
 
 
@@ -1523,7 +1517,6 @@ def run_engineering_web_captures(
     pump_dir: Path,
     server_bin: Path,
     bomcad_bin: Path,
-    revisions_bin: Path,
     chrome_bin: Path,
     out_dir: Path,
     run_desktop: bool,
@@ -1532,11 +1525,10 @@ def run_engineering_web_captures(
 ) -> list[CaptureRecord]:
     records: list[CaptureRecord] = []
     with ManagedBomcadServer(server_bin, pump_dir, default_role="engineer") as srv:
-        seed_pump_revision_if_empty(
+        seed_pump_proposal_if_empty(
             srv.base_url,
             pump_dir,
             bomcad_bin=bomcad_bin,
-            revisions_bin=revisions_bin,
             no_slicer=no_slicer,
         )
         with ChromeCdpSession(chrome_bin) as cdp:
@@ -2080,7 +2072,6 @@ def run_remote_pwa_captures(
     pump_dir: Path,
     server_bin: Path,
     bomcad_bin: Path,
-    revisions_bin: Path,
     chrome_bin: Path,
     out_dir: Path,
     no_slicer: bool,
@@ -2097,11 +2088,10 @@ def run_remote_pwa_captures(
         tempfile.TemporaryDirectory(prefix="bomcad-remote-cache-") as cache_str,
         ManagedBomcadServer(server_bin, pump_dir, default_role="engineer") as srv,
     ):
-        seed_pump_revision_if_empty(
+        seed_pump_proposal_if_empty(
             srv.base_url,
             pump_dir,
             bomcad_bin=bomcad_bin,
-            revisions_bin=revisions_bin,
             no_slicer=no_slicer,
         )
         snapshot = _collect_pump_remote_snapshot(
@@ -2404,7 +2394,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--bomcad-server", default=None, help="Explicit path to bomcad-server binary.")
     parser.add_argument("--bomcad-bin", default=None, help="Explicit path to bomcad CLI binary.")
-    parser.add_argument("--bomcad-revisions-bin", default=None, help="Explicit path to bomcad-revisions CLI binary.")
     parser.add_argument("--volttrack-sim", default=None, help="Explicit path to volttrack-sim binary.")
     parser.add_argument(
         "--no-slicer",
@@ -2452,7 +2441,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         server_bin = find_repo_binary("bomcad-server", args.bomcad_server)
         bomcad_bin = find_repo_binary("bomcad", args.bomcad_bin)
-        revisions_bin = find_repo_binary("bomcad-revisions", args.bomcad_revisions_bin)
     except FileNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -2510,7 +2498,6 @@ def main(argv: list[str] | None = None) -> int:
                     pump_dir=pump_dir,
                     server_bin=server_bin,
                     bomcad_bin=bomcad_bin,
-                    revisions_bin=revisions_bin,
                     chrome_bin=chrome_bin,
                     out_dir=out_dir,
                     run_desktop=run_desktop,
@@ -2539,7 +2526,6 @@ def main(argv: list[str] | None = None) -> int:
                     pump_dir=pump_dir,
                     server_bin=server_bin,
                     bomcad_bin=bomcad_bin,
-                    revisions_bin=revisions_bin,
                     chrome_bin=chrome_bin,
                     out_dir=out_dir,
                     no_slicer=args.no_slicer,

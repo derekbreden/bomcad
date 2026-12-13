@@ -1101,15 +1101,54 @@ fn custom_accounts_multi_bank_transfers_partials_credits_overdue_and_two_vendors
         },
     )
     .unwrap();
+    let unconfigured = create_payment_link(
+        &reopened,
+        PaymentLinkRequest {
+            invoice_id: "INV-SVC-1".into(),
+            provider_checkout_url: None,
+            provider: None,
+            sign_off: owner(),
+        },
+    )
+    .expect_err("unconfigured payment link must fail closed");
+    assert!(
+        unconfigured
+            .to_string()
+            .contains("INTEGRATION_NOT_CONFIGURED"),
+        "expected INTEGRATION_NOT_CONFIGURED, got: {unconfigured}"
+    );
+    assert!(
+        create_payment_link(
+            &reopened,
+            PaymentLinkRequest {
+                invoice_id: "INV-SVC-1".into(),
+                provider_checkout_url: Some(
+                    "https://checkout.sandbox.local/bomcad/pay/INV-SVC-1".into()
+                ),
+                provider: Some("sandbox".into()),
+                sign_off: owner(),
+            },
+        )
+        .is_err(),
+        "fake sandbox placeholder URL must be rejected"
+    );
     let plink = create_payment_link(
         &reopened,
         PaymentLinkRequest {
             invoice_id: "INV-SVC-1".into(),
+            provider_checkout_url: Some(
+                "https://checkout.stripe.com/c/pay/cs_live_inv_svc_1".into(),
+            ),
+            provider: Some("stripe".into()),
             sign_off: owner(),
         },
     )
     .unwrap();
-    assert_eq!(plink.mode, "test_sandbox");
+    assert_eq!(plink.mode, "stripe");
+    assert_eq!(
+        plink.checkout_url,
+        "https://checkout.stripe.com/c/pay/cs_live_inv_svc_1"
+    );
 
     record_customer_payment(
         &reopened,

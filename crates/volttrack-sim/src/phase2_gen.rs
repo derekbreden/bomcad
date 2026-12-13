@@ -19,7 +19,7 @@ use bomcad_mes::{
     OperationExecution, StartOperationInput, StationId, StationQueueItem, StepClearanceOverlay,
     StepFitSpec,
 };
-use bomcad_ops::{Routing, RoutingId, WorkOrder, WorkOrderId};
+use bomcad_ops::{Routing, RoutingId, WorkOrder, WorkOrderId, WorkOrderStatus};
 use bomcad_procure::PurchaseOrder;
 use bomcad_sap_bridge::{MaraRow, MarcRow, StkoRow, StpoRow};
 use bomcad_scene::Scene;
@@ -658,11 +658,18 @@ fn populate_mes(
             .with_context(|| format!("missing routing {id}"))
     };
 
-    let wo_us = find_wo("WO-US-2026-001")?;
+    let active_for_mes = |mut wo: WorkOrder| {
+        if matches!(wo.status, WorkOrderStatus::Completed | WorkOrderStatus::Closed) {
+            wo.status = WorkOrderStatus::InProgress;
+        }
+        wo
+    };
+
+    let wo_us = active_for_mes(find_wo("WO-US-2026-001")?);
     let rtg_us = find_rtg("RTG-US-MCR600")?;
-    let wo_de = find_wo("WO-DE-2026-002")?;
+    let wo_de = active_for_mes(find_wo("WO-DE-2026-002")?);
     let rtg_de = find_rtg("RTG-DE-RAIL")?;
-    let wo_mx = find_wo("WO-MX-2026-001")?;
+    let wo_mx = active_for_mes(find_wo("WO-MX-2026-001")?);
     let rtg_mx = find_rtg("RTG-MX-TROLLEY")?;
 
     mes.register_work_order(store, actor, wo_us.clone(), Some(rtg_us.clone()))?;

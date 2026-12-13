@@ -40,64 +40,7 @@ function resolveContainedAsset(rootDir, rawHref) {
   return fs.existsSync(resolved) && fs.statSync(resolved).isFile() ? resolved : null;
 }
 
-/**
- * Builds the legacy paired ERP workspace frame (Operations & Books) without any
- * agent/revision-request relics. Gracefully emits a minimal fallback shell when
- * `web/erp/` is absent.
- */
-export async function buildFrame(esbuild, here) {
-  const erp = path.resolve(here, "../erp");
-  const indexPath = path.join(erp, "index.html");
-  if (!fs.existsSync(indexPath)) {
-    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${FRAME_CSP}"></head><body><div id="root"></div></body></html>`;
-  }
-
-  const index = fs.readFileSync(indexPath, "utf8");
-  const appStart = index.indexOf('<div id="app"');
-  const scriptStart = index.lastIndexOf('<script type="module">');
-  const body =
-    appStart >= 0 && scriptStart > appStart ? index.slice(appStart, scriptStart) : '<div id="app"></div>';
-
-  const cssNames = [...index.matchAll(/rel="stylesheet" href="\.\/([a-z-]+\.css)"/g)]
-    .map(([, name]) => name)
-    .filter((name) => name !== "revisions.css");
-  const css = [...new Set(cssNames)]
-    .map((name) => path.join(erp, name))
-    .filter((filePath) => fs.existsSync(filePath))
-    .map((filePath) => fs.readFileSync(filePath, "utf8"))
-    .join("\n");
-
-  const { outputFiles } = await esbuild.build({
-    entryPoints: [path.join(here, "src/paired-frame.js")],
-    bundle: true,
-    minify: true,
-    format: "esm",
-    target: ["es2022"],
-    write: false,
-    // Paired devices keep native Engineering CAD views mounted outside this frame.
-    plugins: [
-      {
-        name: "paired-engineering",
-        setup(build) {
-          build.onResolve({ filter: /\/views\/engineering\.js$/ }, () => ({
-            path: "return",
-            namespace: "paired",
-          }));
-          build.onLoad({ filter: /.*/, namespace: "paired" }, () => ({
-            contents: "export function renderEngineering() { window.bomcadPaired.back(); }",
-          }));
-        },
-      },
-    ],
-  });
-
-  return `<!doctype html><html lang="en" data-density="comfortable"><head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="${FRAME_CSP}">
-  <style>${escapeInlineStyle(css)}
-    .books-tools, .books-create, .books-sample, .persona-cockpit, .books-shell [download], iframe.pdf-frame { display:none!important }
-  </style></head><body>${body}<script type="module">${escapeInlineScript(outputFiles[0].text)}</script></body></html>`;
-}
+export const FALLBACK_FRAME_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${FRAME_CSP}"></head><body><div id="root"></div></body></html>`;
 
 /**
  * When `web/app/dist/index.html` is present, builds a self-contained sandboxed HTML

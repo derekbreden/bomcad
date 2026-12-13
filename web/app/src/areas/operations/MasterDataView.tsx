@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
-import { Archive, Database, Plus } from "lucide-react";
+import { Archive, Database, Pencil, Plus } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { bomcadApi } from "../../api/client";
 import { DEMO_MASTER_ROWS } from "../../data/demoWorkspace";
@@ -14,32 +15,91 @@ interface MasterRow {
   status: string;
   version: number;
   meta: string;
+  rawData?: Record<string, unknown>;
+}
+
+function normalizeLiveMasterItems(
+  items: Array<{ id: string; version: number; archived: boolean; data: Record<string, unknown> }>,
+): MasterRow[] {
+  return items.map((item) => {
+    const d = item.data ?? {};
+    const code = String(
+      d.code ?? d.sku ?? d.company_code ?? d.plant_id ?? d.work_center_id ?? item.id,
+    );
+    const name = String(
+      d.name ?? d.legal_name ?? d.description ?? d.title ?? d.lender_name ?? item.id,
+    );
+    const metaParts: string[] = [];
+    if (d.company_code) metaParts.push(`Co ${String(d.company_code)}`);
+    if (d.plant_id) metaParts.push(`Plant ${String(d.plant_id)}`);
+    if (d.kind) metaParts.push(String(d.kind));
+    if (d.base_currency) metaParts.push(String(d.base_currency));
+    return {
+      id: item.id,
+      code,
+      name,
+      status: item.archived ? "archived" : String(d.status ?? "active"),
+      version: Number(item.version ?? 1),
+      meta: metaParts.join(" · ") || "Live SQLite WAL MasterStore",
+      rawData: d,
+    };
+  });
 }
 
 export function MasterDataView() {
-  const { activeTenant, inspect, pushToast } = useAppState();
+  const { activeTenant, isLiveServerConnected, inspect, pushToast, reportApiError } = useAppState();
+  const queryClient = useQueryClient();
   const [kind, setKind] = useState<MasterEntitySlug>("customers");
-  const [rowsByKind, setRowsByKind] = useState<Record<MasterEntitySlug, MasterRow[]>>(DEMO_MASTER_ROWS);
+  const [previewRowsByKind, setPreviewRowsByKind] =
+    useState<Record<MasterEntitySlug, MasterRow[]>>(DEMO_MASTER_ROWS);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [newCode, setNewCode] = useState("");
   const [newName, setNewName] = useState("");
+  const [editingRow, setEditingRow] = useState<MasterRow | null>(null);
+  const [editName, setEditName] = useState("");
+
+  const masterQuery = useQuery({
+    queryKey: ["master", activeTenant, kind],
+    queryFn: () => bomcadApi.listMaster(activeTenant, kind, { include_archived: true }),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
 
   const currentKindMeta = MASTER_ENTITY_KINDS.find((k) => k.slug === kind) ?? MASTER_ENTITY_KINDS[0];
-  const rows = rowsByKind[kind] ?? [];
+
+  const rows = useMemo<MasterRow[]>(() => {
+    if (isLiveServerConnected) {
+      if (masterQuery.data?.items) {
+        return normalizeLiveMasterItems(masterQuery.data.items);
+      }
+      return [];
+    }
+    return previewRowsByKind[kind] ?? [];
+  }, [isLiveServerConnected, masterQuery.data, previewRowsByKind, kind]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
     const code = (newCode.trim() || `${kind.slice(0, 3).toUpperCase()}-${rows.length + 1}`).toUpperCase();
-    try {
-      await bomcadApi.createMaster(activeTenant, kind, {
-        code,
-        name: newName.trim(),
-        company_code: "US01",
-      });
-    } catch {
-      // local preview state
+
+    if (isLiveServerConnected) {
+      try {
+        await bomcadApi.createMaster(activeTenant, kind, {
+          id: code,
+          code,
+          name: newName.trim(),
+          company_code: "US01",
+        });
+        await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, kind] });
+        setNewCode("");
+        setNewName("");
+        pushToast({ tone: "ok", title: `Created ${currentKindMeta.label} record ${code}` });
+      } catch (err) {
+        reportApiError(`Create ${currentKindMeta.label}`, err);
+      }
+      return;
     }
+
     const created: MasterRow = {
       id: code,
       code,
@@ -48,19 +108,63 @@ export function MasterDataView() {
       version: 1,
       meta: "Created via Master Data CRUD (CAS v1)",
     };
-    setRowsByKind((prev) => ({ ...prev, [kind]: [created, ...(prev[kind] ?? [])] }));
+    setPreviewRowsByKind((prev) => ({ ...prev, [kind]: [created, ...(prev[kind] ?? [])] }));
     setNewCode("");
     setNewName("");
     pushToast({ tone: "ok", title: `Created ${currentKindMeta.label} record ${code}` });
   };
 
-  const handleArchive = async (row: MasterRow) => {
-    try {
-      await bomcadApi.archiveMaster(activeTenant, kind, row.id, row.version);
-    } catch {
-      // preview fallback
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingRow || !editName.trim()) return;
+
+    if (isLiveServerConnected) {
+      try {
+        await bomcadApi.updateMaster(activeTenant, kind, editingRow.id, editingRow.version, {
+          ...(editingRow.rawData ?? {}),
+          code: editingRow.code,
+          name: editName.trim(),
+        });
+        await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, kind] });
+        pushToast({
+          tone: "ok",
+          title: `Updated ${editingRow.id} (CAS v${editingRow.version} → v${editingRow.version + 1})`,
+        });
+        setEditingRow(null);
+      } catch (err) {
+        reportApiError(`Update ${editingRow.id}`, err);
+      }
+      return;
     }
-    setRowsByKind((prev) => ({
+
+    setPreviewRowsByKind((prev) => ({
+      ...prev,
+      [kind]: (prev[kind] ?? []).map((r) =>
+        r.id === editingRow.id
+          ? { ...r, name: editName.trim(), version: r.version + 1 }
+          : r,
+      ),
+    }));
+    pushToast({
+      tone: "ok",
+      title: `Updated ${editingRow.id} (CAS v${editingRow.version} → v${editingRow.version + 1})`,
+    });
+    setEditingRow(null);
+  };
+
+  const handleArchive = async (row: MasterRow) => {
+    if (isLiveServerConnected) {
+      try {
+        await bomcadApi.archiveMaster(activeTenant, kind, row.id, row.version);
+        await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, kind] });
+        pushToast({ tone: "info", title: `Archived ${row.id} (CAS v${row.version} → v${row.version + 1})` });
+      } catch (err) {
+        reportApiError(`Archive ${row.id}`, err);
+      }
+      return;
+    }
+
+    setPreviewRowsByKind((prev) => ({
       ...prev,
       [kind]: (prev[kind] ?? []).map((r) =>
         r.id === row.id ? { ...r, status: "archived", version: r.version + 1 } : r,
@@ -96,21 +200,31 @@ export function MasterDataView() {
         meta: { align: "right" },
         cell: ({ row }) =>
           row.original.status !== "archived" ? (
-            <button
-              type="button"
-              className="btn btn-ghost"
-              onClick={(e) => {
-                e.stopPropagation();
-                void handleArchive(row.original);
-              }}
-              title="Soft-archive record"
-            >
-              <Archive size={12} />
-            </button>
+            <div style={{ display: "inline-flex", gap: 4 }} onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => {
+                  setEditingRow(row.original);
+                  setEditName(row.original.name);
+                }}
+                title="Edit record (CAS PUT)"
+              >
+                <Pencil size={12} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => void handleArchive(row.original)}
+                title="Soft-archive record"
+              >
+                <Archive size={12} />
+              </button>
+            </div>
           ) : null,
       },
     ],
-    [kind],
+    [kind, isLiveServerConnected, activeTenant],
   );
 
   return (
@@ -119,30 +233,41 @@ export function MasterDataView() {
         <div>
           <h1 className="view-title">Master Data Registry (All 21 Entities)</h1>
           <p className="view-subtitle">
-            Unified transactional CRUD with optimistic CAS `expected_version` concurrency across `/api/v2/tenants/{activeTenant}/master/*`.
+            Unified transactional CRUD with optimistic CAS concurrency across all 21 master data entities.
           </p>
         </div>
       </div>
 
       {/* 21-Entity Pill Grid */}
       <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
-        {MASTER_ENTITY_KINDS.map((item) => (
-          <button
-            key={item.slug}
-            type="button"
-            className={`btn ${kind === item.slug ? "btn-primary" : ""}`}
-            onClick={() => {
-              setKind(item.slug);
-              setSelectedId(null);
-            }}
-            style={{ fontSize: "var(--text-xs)" }}
-          >
-            <span>{item.label}</span>
-            <span className="mono" style={{ opacity: 0.78 }}>
-              ({(rowsByKind[item.slug] ?? []).length})
-            </span>
-          </button>
-        ))}
+        {MASTER_ENTITY_KINDS.map((item) => {
+          const count =
+            isLiveServerConnected && kind === item.slug
+              ? rows.length
+              : isLiveServerConnected
+                ? null
+                : (previewRowsByKind[item.slug] ?? []).length;
+          return (
+            <button
+              key={item.slug}
+              type="button"
+              className={`btn ${kind === item.slug ? "btn-primary" : ""}`}
+              onClick={() => {
+                setKind(item.slug);
+                setSelectedId(null);
+                setEditingRow(null);
+              }}
+              style={{ fontSize: "var(--text-xs)" }}
+            >
+              <span>{item.label}</span>
+              {count !== null && (
+                <span className="mono" style={{ opacity: 0.78 }}>
+                  ({count})
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
       {/* Quick Create Bar */}
@@ -178,6 +303,31 @@ export function MasterDataView() {
           </button>
         </div>
       </form>
+
+      {/* Inline CAS PUT Edit Bar */}
+      {editingRow && (
+        <form className="card" onSubmit={handleSaveEdit}>
+          <div
+            className="card-body"
+            style={{ display: "flex", alignItems: "flex-end", gap: 10, flexWrap: "wrap" }}
+          >
+            <div className="field" style={{ flex: 1, minWidth: 220 }}>
+              <label htmlFor="md-edit-name">
+                Edit <span className="mono">{editingRow.id}</span> (CAS v{editingRow.version})
+              </label>
+              <input
+                id="md-edit-name"
+                className="input"
+                required
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+              />
+            </div>
+            <button type="submit" className="btn btn-primary">Save Update (PUT)</button>
+            <button type="button" className="btn" onClick={() => setEditingRow(null)}>Cancel</button>
+          </div>
+        </form>
+      )}
 
       <div className="card">
         <div className="card-header">

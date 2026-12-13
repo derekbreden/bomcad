@@ -27,7 +27,9 @@ export function AuthModal() {
 
   const hydrateAfterAuth = async () => {
     const [me, tenantRes] = await Promise.all([bomcadApi.authMe(), bomcadApi.listTenants()]);
-    setAuthUser({ email: me.email, display_name: me.display_name });
+    const meEmail = me.email || me.user?.email || "";
+    const meName = me.display_name || me.user?.display_name || meEmail || "Owner";
+    setAuthUser({ email: meEmail, display_name: meName });
     setBackendLive(true);
     if (tenantRes.tenants.length > 0) {
       setTenants(tenantRes.tenants);
@@ -143,7 +145,7 @@ export function AuthModal() {
           <form id="auth-form" onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {mode === "token" ? (
               <div className="field">
-                <label htmlFor="auth-bearer">Scoped Bomcad Token (`bct_...`)</label>
+                <label htmlFor="auth-bearer">Scoped Bomcad Token (bct_...)</label>
                 <input
                   id="auth-bearer"
                   type="password"

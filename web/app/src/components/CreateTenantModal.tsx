@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { Building2, Check, X } from "lucide-react";
-import { bomcadApi } from "../api/client";
+import { bomcadApi, formatApiError } from "../api/client";
 import { useAppState } from "../state/AppStateContext";
 import { slugifyTenant } from "../lib/format";
 import { BUSINESS_PROFILE_META, type BusinessProfile } from "../types/domain";
@@ -21,7 +21,9 @@ export function CreateTenantModal() {
     tenants,
     setTenants,
     setActiveTenant,
+    isLiveServerConnected,
     pushToast,
+    reportApiError,
   } = useAppState();
 
   const [legalName, setLegalName] = useState("");
@@ -80,9 +82,11 @@ export function CreateTenantModal() {
       setSlug("");
       setSlugTouched(false);
     } catch (err) {
-      // If local backend isn't running, add immediately to local studio workspace so user can test UI end-to-end.
-      const msg = err instanceof Error ? err.message : String(err);
-      if (tenants.some((t) => t.slug === cleanSlug)) {
+      if (isLiveServerConnected) {
+        const formatted = formatApiError(err);
+        setError(`${formatted.title}: ${formatted.message}`);
+        reportApiError("Create tenant", err);
+      } else if (tenants.some((t) => t.slug === cleanSlug)) {
         setError(`Tenant '${cleanSlug}' already exists.`);
       } else {
         setTenants((prev) => [
@@ -103,7 +107,7 @@ export function CreateTenantModal() {
         pushToast({
           tone: "warn",
           title: `Provisioned local preview vault ${cleanSlug}`,
-          detail: `Backend unreachable (${msg}). Start bomcad serve to persist to SQLite WAL.`,
+          detail: "Local Studio Preview mode — start bomcad serve to persist to SQLite WAL.",
         });
         setCreateTenantOpen(false);
         setLegalName("");

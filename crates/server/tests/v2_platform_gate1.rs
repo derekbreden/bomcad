@@ -143,8 +143,9 @@ fn extract_cookie_pair(headers: &HeaderMap) -> String {
 async fn gate1_health_fail_closed_auth_and_strict_cors_on_full_router() {
     let tmp = tempdir().expect("tempdir");
     // Mount through full `build_router` to verify `/api/v2/*` NEVER inherits legacy `CorsLayer::permissive()`!
-    let app_state =
-        AppState::open(ServerConfig::new(tmp.path()).with_v2_port(3480)).expect("open AppState");
+    let app_state = with_env_lock(|| {
+        AppState::open(ServerConfig::new(tmp.path()).with_v2_port(3480)).expect("open AppState")
+    });
     let app = build_router(app_state);
 
     // 1. GET /api/v2/health -> 200, ZERO raw host paths, ZERO tenant names.
@@ -911,10 +912,10 @@ async fn roundtrip_entity_over_http<T: MasterEntity>(
 #[tokio::test]
 async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() {
     let tmp = tempdir().expect("tempdir");
-    let state = Arc::new(
+    let state = Arc::new(with_env_lock(|| {
         V2State::open_with_cors(tmp.path(), None, CorsPolicy::for_local_port(3480))
-            .expect("open LocalSingleOwner V2State"),
-    );
+            .expect("open LocalSingleOwner V2State")
+    }));
     let raw_loopback = state
         .loopback_token()
         .expect("loopback token minted")
@@ -1556,5 +1557,934 @@ async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() 
     assert!(
         inv_num.starts_with("INV-") && inv_num.ends_with("-0001"),
         "unexpected sequence format: {inv_num}"
+    );
+}
+
+// ============================================================================
+// Wave 4 Hardening Regressions: Restart Persistence, Strict CORS, Loopback Env,
+// Host-Path Confinement, and Missing /api/v2 Routes
+// ============================================================================
+
+static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn with_env_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _g = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, val: &str) -> Self {
+        let prev = std::env::var_os(key);
+        // SAFETY: serialized via `ENV_TEST_LOCK` in tests.
+        unsafe { std::env::set_var(key, val) };
+        Self { key, prev }
+    }
+
+    fn unset(key: &'static str) -> Self {
+        let prev = std::env::var_os(key);
+        // SAFETY: serialized via `ENV_TEST_LOCK` in tests.
+        unsafe { std::env::remove_var(key) };
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        // SAFETY: serialized via `ENV_TEST_LOCK` in tests.
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn p0_fresh_workspace_restart_persistence_survives_drop_and_reopen() {
+    let tmp = tempdir().expect("fresh workspace tempdir");
+    let ws_path = tmp.path().to_path_buf();
+
+    // Launch #1 on brand-new empty workspace (NO server.sqlite, NO ledger/events/, NO .bomcad/).
+    {
+        let app_state = with_env_lock(|| {
+            let _unset_data = EnvVarGuard::unset("BOMCAD_DATA_DIR");
+            let _unset_tok = EnvVarGuard::unset("BOMCAD_LOOPBACK_TOKEN");
+            AppState::open(ServerConfig::new(&ws_path).with_v2_port(3480)).expect("open #1")
+        });
+        let loopback = app_state
+            .inner
+            .v2
+            .loopback_token()
+            .expect("loopback token #1")
+            .to_string();
+        let app = build_router(app_state);
+
+        let (st_ex, hdrs_ex, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/loopback-exchange",
+            &[],
+            Some(&json!({ "token": loopback })),
+        )
+        .await;
+        assert_eq!(st_ex, StatusCode::OK);
+        let cookie = extract_cookie_pair(&hdrs_ex);
+
+        let (st_ct, _, ct_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Cookie", &cookie)],
+            Some(&json!({
+                "slug": "restart-persist-co",
+                "legal_name": "Restart Persistence Machining LLC",
+                "company_code": "RPC1",
+                "business_profile": "cnc_job_shop",
+                "currency": "USD",
+            })),
+        )
+        .await;
+        assert_eq!(st_ct, StatusCode::CREATED, "{ct_body}");
+
+        let (st_je, _, je_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/restart-persist-co/finance/journal",
+            &[("Cookie", &cookie)],
+            Some(&json!({
+                "company": "RPC1",
+                "entry_id": "JE-PERSIST-001",
+                "date": "2026-06-05",
+                "memo": "Opening capital deposit",
+                "lines": [
+                    { "account_code": "1100", "debit": "12500.00", "credit": "0.00", "memo": "Cash" },
+                    { "account_code": "3000", "debit": "0.00", "credit": "12500.00", "memo": "Equity" }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_je, StatusCode::CREATED, "{je_body}");
+    }
+
+    // Verify durable tenant database file survived Drop of AppState #1.
+    assert!(
+        ws_path
+            .join(".bomcad/v2/tenants/restart-persist-co/workspace.sqlite")
+            .is_file(),
+        "v2 tenant workspace.sqlite MUST persist durably across server drop"
+    );
+
+    // Launch #2 on the EXACT same workspace path: tenant + journal MUST survive!
+    {
+        let app_state2 = with_env_lock(|| {
+            let _unset_data = EnvVarGuard::unset("BOMCAD_DATA_DIR");
+            let _unset_tok = EnvVarGuard::unset("BOMCAD_LOOPBACK_TOKEN");
+            AppState::open(ServerConfig::new(&ws_path).with_v2_port(3480)).expect("open #2")
+        });
+        let loopback2 = app_state2
+            .inner
+            .v2
+            .loopback_token()
+            .expect("loopback token #2")
+            .to_string();
+        let app2 = build_router(app_state2);
+
+        let (st_ex2, hdrs_ex2, _) = send_json(
+            &app2,
+            Method::POST,
+            "/api/v2/auth/loopback-exchange",
+            &[],
+            Some(&json!({ "token": loopback2 })),
+        )
+        .await;
+        assert_eq!(st_ex2, StatusCode::OK);
+        let cookie2 = extract_cookie_pair(&hdrs_ex2);
+
+        let (st_list, _, list_body) = send_json(
+            &app2,
+            Method::GET,
+            "/api/v2/tenants",
+            &[("Cookie", &cookie2)],
+            None,
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK, "{list_body}");
+        let tenants = list_body["data"]["tenants"].as_array().expect("tenants array");
+        assert!(
+            tenants
+                .iter()
+                .any(|t| t["slug"] == "restart-persist-co"),
+            "created tenant MUST survive restart: {list_body}"
+        );
+
+        let (st_tb, _, tb_body) = send_json(
+            &app2,
+            Method::GET,
+            "/api/v2/tenants/restart-persist-co/finance/trial-balance?company=RPC1&as_of=2026-06-30",
+            &[("Cookie", &cookie2)],
+            None,
+        )
+        .await;
+        assert_eq!(st_tb, StatusCode::OK, "{tb_body}");
+        let tb_text = serde_json::to_string(&tb_body).expect("serialize tb");
+        assert!(
+            tb_text.contains("12500"),
+            "posted journal balance MUST survive restart: {tb_body}"
+        );
+    }
+
+    // Also prove a bare read-only CAD Git repo writes ZERO bytes inside the repo while STILL
+    // persisting durably via deterministic app-data path across restarts!
+    let cad_tmp = tempdir().expect("cad repo tempdir");
+    let fake_home = tempdir().expect("fake home tempdir");
+    std::fs::write(cad_tmp.path().join("parts.json"), "{}").expect("seed parts.json");
+    {
+        {
+            let s1 = with_env_lock(|| {
+                let _unset_data = EnvVarGuard::unset("BOMCAD_DATA_DIR");
+                let _unset_tok = EnvVarGuard::unset("BOMCAD_LOOPBACK_TOKEN");
+                let _home_guard = EnvVarGuard::set("HOME", fake_home.path().to_str().unwrap());
+                AppState::open(ServerConfig::new(cad_tmp.path()).with_v2_port(3480))
+                    .expect("open bare CAD repo #1")
+            });
+            let tok1 = s1.inner.v2.loopback_token().unwrap().to_string();
+            let app1 = build_router(s1);
+            let (_, h1, _) = send_json(
+                &app1,
+                Method::POST,
+                "/api/v2/auth/loopback-exchange",
+                &[],
+                Some(&json!({ "token": tok1 })),
+            )
+            .await;
+            let c1 = extract_cookie_pair(&h1);
+            let (st, _, body) = send_json(
+                &app1,
+                Method::POST,
+                "/api/v2/tenants",
+                &[("Cookie", &c1)],
+                Some(&json!({
+                    "slug": "cad-readonly-co",
+                    "legal_name": "CAD ReadOnly Co",
+                    "company_code": "CAD1",
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{body}");
+        }
+        assert!(
+            !cad_tmp.path().join(".bomcad").exists(),
+            "bare CAD repo MUST remain 100% untouched (zero bytes written inside CAD folder)"
+        );
+
+        let s2 = with_env_lock(|| {
+            let _unset_data = EnvVarGuard::unset("BOMCAD_DATA_DIR");
+            let _unset_tok = EnvVarGuard::unset("BOMCAD_LOOPBACK_TOKEN");
+            let _home_guard = EnvVarGuard::set("HOME", fake_home.path().to_str().unwrap());
+            AppState::open(ServerConfig::new(cad_tmp.path()).with_v2_port(3480))
+                .expect("open bare CAD repo #2")
+        });
+        let tok2 = s2.inner.v2.loopback_token().unwrap().to_string();
+        let app2 = build_router(s2);
+        let (_, h2, _) = send_json(
+            &app2,
+            Method::POST,
+            "/api/v2/auth/loopback-exchange",
+            &[],
+            Some(&json!({ "token": tok2 })),
+        )
+        .await;
+        let c2 = extract_cookie_pair(&h2);
+        let (st, _, list2) = send_json(
+            &app2,
+            Method::GET,
+            "/api/v2/tenants",
+            &[("Cookie", &c2)],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{list2}");
+        assert!(
+            list2["data"]["tenants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["slug"] == "cad-readonly-co"),
+            "bare CAD repo tenant MUST survive restart via durable app-data dir: {list2}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn p0_strict_cors_blocks_evil_origin_on_both_v2_and_legacy_routes() {
+    let tmp = tempdir().expect("tempdir");
+    let app_state = with_env_lock(|| {
+        AppState::open(ServerConfig::new(tmp.path()).with_v2_port(3480)).expect("open AppState")
+    });
+    let app = build_router(app_state);
+
+    // 1. Evil cross-origin GET on BOTH `/api/v2/health` AND legacy `/api/health` + `/api/overview`:
+    //    MUST NOT receive `Access-Control-Allow-Origin` (never `*`, never echoed evil origin!).
+    for uri in ["/api/v2/health", "/api/health", "/api/overview"] {
+        let (_st, hdrs, _) = send_req(
+            &app,
+            Method::GET,
+            uri,
+            &[("Origin", "https://evil.example")],
+            None,
+        )
+        .await;
+        assert!(
+            hdrs.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "evil origin received Access-Control-Allow-Origin on {uri}: {hdrs:?}"
+        );
+        assert!(
+            hdrs.get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none(),
+            "evil origin received Access-Control-Allow-Credentials on {uri}: {hdrs:?}"
+        );
+
+        let (st_opt, hdrs_opt, _) = send_req(
+            &app,
+            Method::OPTIONS,
+            uri,
+            &[
+                ("Origin", "https://evil.example"),
+                ("Access-Control-Request-Method", "GET"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_opt,
+            StatusCode::FORBIDDEN,
+            "evil OPTIONS preflight on {uri} must be rejected 403"
+        );
+        assert!(
+            hdrs_opt.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "evil preflight on {uri} must not emit ACAO"
+        );
+    }
+
+    // 2. Subdomain spoof `http://localhost.evil.example` must ALSO be rejected on legacy `/api/health`.
+    let (_, hdrs_spoof, _) = send_req(
+        &app,
+        Method::GET,
+        "/api/health",
+        &[("Origin", "http://localhost.evil.example")],
+        None,
+    )
+    .await;
+    assert!(
+        hdrs_spoof.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+        "localhost suffix spoof must NOT receive ACAO: {hdrs_spoof:?}"
+    );
+
+    // 3. Explicit loopback & Tauri origins succeed with exact echo (never `*`).
+    for (uri, origin) in [
+        ("/api/health", "http://127.0.0.1:3480"),
+        ("/api/health", "http://localhost:5173"),
+        ("/api/health", "tauri://localhost"),
+        ("/api/health", "https://tauri.localhost"),
+        ("/api/v2/health", "http://127.0.0.1:3480"),
+        ("/api/v2/health", "tauri://localhost"),
+    ] {
+        let (st, hdrs, _) = send_req(&app, Method::GET, uri, &[("Origin", origin)], None).await;
+        assert_eq!(st, StatusCode::OK, "GET {uri} with {origin}");
+        let acao = hdrs
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(acao, Some(origin), "expected exact origin on {uri}");
+        assert_ne!(acao, Some("*"), "wildcard * is strictly forbidden");
+    }
+}
+
+#[tokio::test]
+async fn p0_tauri_env_loopback_token_honored_and_short_secret_rejected() {
+    let tmp = tempdir().expect("tempdir");
+
+    // 1. Short/weak BOMCAD_LOOPBACK_TOKEN (< 32 chars) fails closed without echoing secret!
+    with_env_lock(|| {
+        let _weak = EnvVarGuard::set("BOMCAD_LOOPBACK_TOKEN", "too-short-secret");
+        let err = match V2State::open(tmp.path(), None, 3480) {
+            Ok(_) => panic!("short BOMCAD_LOOPBACK_TOKEN must fail closed"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains("too-short-secret"),
+            "error message MUST NEVER log loopback token secret: {msg}"
+        );
+    });
+
+    // 2. Valid 68-char Tauri secret is honored by V2State::open and succeeds in loopback-exchange!
+    let tauri_secret = "bcl_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let v2 = Arc::new(with_env_lock(|| {
+        let _tok_guard = EnvVarGuard::set("BOMCAD_LOOPBACK_TOKEN", tauri_secret);
+        V2State::open(tmp.path(), None, 3480).expect("open V2State with env token")
+    }));
+    assert_eq!(v2.loopback_token(), Some(tauri_secret));
+    let app = v2_router(v2);
+
+    // Wrong token fails closed with 401.
+    let (st_bad, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/auth/loopback-exchange",
+        &[],
+        Some(&json!({ "token": "bcl_wrong00000000000000000000000000000000000000000000000000000000" })),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::UNAUTHORIZED);
+
+    // Exact Tauri BOMCAD_LOOPBACK_TOKEN exchanges cleanly for an HttpOnly session cookie!
+    let (st_ok, hdrs_ok, ok_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/auth/loopback-exchange",
+        &[],
+        Some(&json!({ "token": tauri_secret })),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "{ok_body}");
+    let cookie = extract_cookie_pair(&hdrs_ok);
+
+    let (st_me, _, me_body) = send_json(
+        &app,
+        Method::GET,
+        "/api/v2/auth/me",
+        &[("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st_me, StatusCode::OK, "{me_body}");
+}
+
+#[tokio::test]
+async fn p0_host_path_confinement_blocks_escapes_for_humans_and_agents() {
+    let tmp = tempdir().expect("tempdir");
+    let app_state = with_env_lock(|| {
+        AppState::open(ServerConfig::new(tmp.path()).with_v2_port(3480)).expect("open AppState")
+    });
+    let loopback = app_state
+        .inner
+        .v2
+        .loopback_token()
+        .expect("loopback")
+        .to_string();
+    let v2_state = app_state.inner.v2.clone();
+    let app = build_router(app_state);
+
+    let (_, hdrs_ex, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/auth/loopback-exchange",
+        &[],
+        Some(&json!({ "token": loopback })),
+    )
+    .await;
+    let human_cookie = extract_cookie_pair(&hdrs_ex);
+
+    let (st_ct, _, ct_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/tenants",
+        &[("Cookie", &human_cookie)],
+        Some(&json!({
+            "slug": "confined-shop",
+            "legal_name": "Confined Security Shop LLC",
+            "company_code": "CSF1",
+        })),
+    )
+    .await;
+    assert_eq!(st_ct, StatusCode::CREATED, "{ct_body}");
+
+    // Mint a scoped Role::Agent token (`bca_...`).
+    let (st_tok, _, tok_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/auth/tokens",
+        &[("Cookie", &human_cookie)],
+        Some(&json!({
+            "tenant_slug": "confined-shop",
+            "label": "security-test-agent",
+            "is_agent": true,
+        })),
+    )
+    .await;
+    assert_eq!(st_tok, StatusCode::CREATED, "{tok_body}");
+    let agent_token = tok_body["data"]["token"].as_str().expect("agent token");
+    assert!(agent_token.starts_with(TOKEN_PREFIX_AGENT));
+    let agent_auth = format!("Bearer {agent_token}");
+
+    // Plant an escaping symlink inside the tenant directory pointing to /etc/passwd!
+    #[cfg(unix)]
+    let symlink_attack_path = {
+        let tenant_dir = v2_state
+            .tenants
+            .tenant_dir("confined-shop")
+            .expect("tenant dir");
+        let sym = tenant_dir.join("escape_link.mesh");
+        std::os::unix::fs::symlink("/etc/passwd", &sym).expect("create escaping symlink");
+        sym.to_string_lossy().to_string()
+    };
+
+    let mut evil_paths = vec![
+        "/etc/passwd".to_string(),
+        "../../etc/passwd".to_string(),
+    ];
+    #[cfg(unix)]
+    evil_paths.push(symlink_attack_path);
+
+    let assert_400_or_403 = |st: StatusCode, ctx: &str, body: &Value| {
+        assert!(
+            st == StatusCode::BAD_REQUEST || st == StatusCode::FORBIDDEN,
+            "expected 400 or 403 for {ctx}, got {st}: {body}"
+        );
+    };
+
+    for evil in &evil_paths {
+        // 1. POST /cad/sync (human & agent)
+        for (who, hdrs) in [
+            ("human", vec![("Cookie", human_cookie.as_str())]),
+            ("agent", vec![("Authorization", agent_auth.as_str())]),
+        ] {
+            let (st, _, body) = send_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/confined-shop/cad/sync",
+                &hdrs,
+                Some(&json!({ "project_root": evil })),
+            )
+            .await;
+            assert_400_or_403(st, &format!("cad/sync ({who}) path={evil}"), &body);
+
+            // 2. POST /cad/cnc-analyze (human & agent)
+            let (st, _, body) = send_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/confined-shop/cad/cnc-analyze",
+                &hdrs,
+                Some(&json!({ "cad_path": evil })),
+            )
+            .await;
+            assert_400_or_403(st, &format!("cad/cnc-analyze ({who}) path={evil}"), &body);
+
+            // 3. POST /cad/nc-analyze (human & agent)
+            let (st, _, body) = send_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/confined-shop/cad/nc-analyze",
+                &hdrs,
+                Some(&json!({ "nc_path": evil })),
+            )
+            .await;
+            assert_400_or_403(st, &format!("cad/nc-analyze ({who}) path={evil}"), &body);
+
+            // 4. POST /proposals (human & agent)
+            let (st, _, body) = send_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/confined-shop/proposals",
+                &hdrs,
+                Some(&json!({
+                    "area": "engineering",
+                    "kind": "eco_proposal",
+                    "title": "Host escape probe",
+                    "summary": "Host escape probe",
+                    "fit_scene_path": evil,
+                    "payload": { "part_id": "P-1" }
+                })),
+            )
+            .await;
+            assert_400_or_403(st, &format!("proposals ({who}) path={evil}"), &body);
+
+            // 5. POST /analyzers/shortage (human & agent)
+            let (st, _, body) = send_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/confined-shop/analyzers/shortage",
+                &hdrs,
+                Some(&json!({
+                    "company": "CSF1",
+                    "substitute_candidates": [{
+                        "substitute_part_id": "SUB-EVIL",
+                        "replaces_part_id": "ORIG-1",
+                        "vendor_id": "V-1",
+                        "unit_cost": "10.00",
+                        "lead_days": 5,
+                        "cad_path": evil
+                    }]
+                })),
+            )
+            .await;
+            assert_400_or_403(st, &format!("analyzers/shortage ({who}) path={evil}"), &body);
+        }
+    }
+
+    // 6. Direct access to internal auth.sqlite inside workspace `.bomcad/` is ALSO rejected 403!
+    let auth_db_path = tmp.path().join(".bomcad/auth.sqlite");
+    let (st_auth_db, _, auth_db_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/tenants/confined-shop/cad/nc-analyze",
+        &[("Cookie", &human_cookie)],
+        Some(&json!({ "nc_path": auth_db_path.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(
+        st_auth_db,
+        StatusCode::FORBIDDEN,
+        "auth.sqlite must NEVER be readable via host path: {auth_db_body}"
+    );
+}
+
+#[tokio::test]
+async fn p1_missing_v2_routes_overview_consolidation_breakdowns_and_pdfs() {
+    let tmp = tempdir().expect("tempdir");
+    let state = Arc::new(
+        V2State::open_with_cors(
+            tmp.path(),
+            Some(AuthMode::MultiUser),
+            CorsPolicy::for_local_port(3480),
+        )
+        .expect("open MultiUser V2State"),
+    );
+    let app = v2_router(state.clone());
+
+    // Register User A (owns voss-farm-co + voss-land-co) and User B (owns secret-other).
+    for (email, name) in [
+        ("owner-a@voss.example", "Owner A"),
+        ("owner-b@other.example", "Owner B"),
+    ] {
+        let (st, _, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/register",
+            &[],
+            Some(&json!({
+                "email": email,
+                "display_name": name,
+                "password": "StrongPassword!2026"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+    }
+
+    let (_, h_a, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/auth/login",
+        &[],
+        Some(&json!({ "email": "owner-a@voss.example", "password": "StrongPassword!2026" })),
+    )
+    .await;
+    let cookie_a = extract_cookie_pair(&h_a);
+
+    let (_, h_b, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/auth/login",
+        &[],
+        Some(&json!({ "email": "owner-b@other.example", "password": "StrongPassword!2026" })),
+    )
+    .await;
+    let cookie_b = extract_cookie_pair(&h_b);
+
+    // Provision tenants.
+    for (cookie, slug, legal, code) in [
+        (&cookie_a, "voss-farm-co", "Voss Farm Operations LLC", "FARM"),
+        (&cookie_a, "voss-land-co", "Voss Land Holdings LLC", "LAND"),
+        (&cookie_b, "secret-other", "Secret Other LLC", "OTH1"),
+    ] {
+        let (st, _, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Cookie", cookie)],
+            Some(&json!({
+                "slug": slug,
+                "legal_name": legal,
+                "company_code": code,
+                "business_profile": "ag_farm",
+                "currency": "USD",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+    }
+
+    // Mint an Agent token on `voss-farm-co` to verify human-only enforcement on breakdowns.
+    let (st_ag, _, ag_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/auth/tokens",
+        &[("Cookie", &cookie_a)],
+        Some(&json!({
+            "tenant_slug": "voss-farm-co",
+            "label": "maint-agent",
+            "is_agent": true,
+        })),
+    )
+    .await;
+    assert_eq!(st_ag, StatusCode::CREATED, "{ag_body}");
+    let agent_bearer = format!("Bearer {}", ag_body["data"]["token"].as_str().unwrap());
+
+    // Post balanced journals across Farm & Land including matched $15,000 intercompany AR(1250)/AP(2300)!
+    let (st_j1, _, j1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/tenants/voss-farm-co/finance/journal",
+        &[("Cookie", &cookie_a)],
+        Some(&json!({
+            "company": "FARM",
+            "entry_id": "JE-FARM-1",
+            "date": "2026-06-01",
+            "memo": "Farm cash + intercompany receivable from Land",
+            "lines": [
+                { "account_code": "1100", "debit": "40000.00", "credit": "0.00", "memo": "Cash" },
+                { "account_code": "1250", "debit": "15000.00", "credit": "0.00", "memo": "Due from Land" },
+                { "account_code": "3000", "debit": "0.00", "credit": "55000.00", "memo": "Equity" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_j1, StatusCode::CREATED, "{j1}");
+
+    let (st_j2, _, j2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/tenants/voss-land-co/finance/journal",
+        &[("Cookie", &cookie_a)],
+        Some(&json!({
+            "company": "LAND",
+            "entry_id": "JE-LAND-1",
+            "date": "2026-06-01",
+            "memo": "Land fixed asset + intercompany payable to Farm",
+            "lines": [
+                { "account_code": "1500", "debit": "100000.00", "credit": "0.00", "memo": "Farmland" },
+                { "account_code": "2300", "debit": "0.00", "credit": "15000.00", "memo": "Due to Farm" },
+                { "account_code": "3000", "debit": "0.00", "credit": "85000.00", "memo": "Equity" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_j2, StatusCode::CREATED, "{j2}");
+
+    // 1. POST /finance/consolidation across authorized Farm + Land eliminates $15k intercompany AR/AP!
+    let (st_con, _, con_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/tenants/voss-farm-co/finance/consolidation",
+        &[("Cookie", &cookie_a)],
+        Some(&json!({
+            "tenant_slugs": ["voss-farm-co", "voss-land-co"],
+            "as_of": "2026-06-30",
+            "reporting_currency": "USD"
+        })),
+    )
+    .await;
+    assert_eq!(st_con, StatusCode::OK, "{con_body}");
+    let cbs = &con_body["data"]["combined_balance_sheet"];
+    assert_eq!(cbs["is_balanced"], true);
+    assert_eq!(d(cbs["intercompany_arap_eliminated"].as_str().unwrap()), d("15000.00"));
+    assert_eq!(d(cbs["total_assets"].as_str().unwrap()), d("140000.00"));
+    assert_eq!(d(cbs["total_liabilities"].as_str().unwrap()), d("0.00"));
+    assert_eq!(d(cbs["total_equity"].as_str().unwrap()), d("140000.00"));
+
+    // Cross-tenant consolidation attempting to include unauthorized `secret-other` -> 403 FORBIDDEN!
+    let (st_unauth_con, _, unauth_con_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/tenants/voss-farm-co/finance/consolidation",
+        &[("Cookie", &cookie_a)],
+        Some(&json!({
+            "tenant_slugs": ["voss-farm-co", "secret-other"],
+            "as_of": "2026-06-30"
+        })),
+    )
+    .await;
+    assert_eq!(st_unauth_con, StatusCode::FORBIDDEN, "{unauth_con_body}");
+
+    // 2. Maintenance breakdowns: Agent forbidden (403); Human reports & resolves with live SSE!
+    let mut sse_rx = state.subscribe_tenant_sse("voss-farm-co");
+
+    let (st_ag_bd, _, ag_bd) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/tenants/voss-farm-co/maintenance/breakdowns",
+        &[("Authorization", &agent_bearer)],
+        Some(&json!({
+            "company": "FARM",
+            "work_center_id": "WC-COMBINE-01",
+            "equipment_id": "EQ-COMBINE-S780",
+            "description": "Agent must not report breakdown directly"
+        })),
+    )
+    .await;
+    assert_eq!(st_ag_bd, StatusCode::FORBIDDEN, "{ag_bd}");
+
+    let (st_bd, _, bd_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/tenants/voss-farm-co/maintenance/breakdowns",
+        &[("Cookie", &cookie_a)],
+        Some(&json!({
+            "company": "FARM",
+            "plant": "FARM-01",
+            "order_id": "PM-BD-FARM-1",
+            "work_center_id": "WC-COMBINE-01",
+            "equipment_id": "EQ-COMBINE-S780",
+            "description": "Hydraulic pump seal blown during harvest",
+            "reported_date": "2026-06-10",
+            "estimated_repair_end": "2026-06-12",
+            "estimated_downtime_minutes": 480
+        })),
+    )
+    .await;
+    assert_eq!(st_bd, StatusCode::CREATED, "{bd_body}");
+    assert_eq!(bd_body["data"]["order_id"], "PM-BD-FARM-1");
+    assert_eq!(bd_body["data"]["active"], true);
+
+    let sse_ev1 = sse_rx.try_recv().expect("expected SSE pm.breakdown_reported");
+    assert_eq!(sse_ev1["event"], "pm.breakdown_reported");
+
+    // 3. GET /overview reflects live cash ($40,000), active breakdown (1), health & master counts!
+    let (st_ov, _, ov_body) = send_json(
+        &app,
+        Method::GET,
+        "/api/v2/tenants/voss-farm-co/overview?company=FARM&as_of=2026-06-30",
+        &[("Cookie", &cookie_a)],
+        None,
+    )
+    .await;
+    assert_eq!(st_ov, StatusCode::OK, "{ov_body}");
+    assert!(ov_body["data"]["health"]["db_path"].is_null());
+    assert_eq!(ov_body["data"]["maintenance"]["active_breakdowns_count"], 1);
+    assert_eq!(d(ov_body["data"]["books"]["cash_balance"].as_str().unwrap()), d("40000.00"));
+    assert_eq!(ov_body["data"]["books"]["ledger_balanced"], true);
+
+    // Resolve breakdown (Agent -> 403, Human -> 200 + SSE, repeat -> 409 CONFLICT).
+    let (st_ag_res, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/tenants/voss-farm-co/maintenance/breakdowns/PM-BD-FARM-1/resolve",
+        &[("Authorization", &agent_bearer)],
+        Some(&json!({ "company": "FARM" })),
+    )
+    .await;
+    assert_eq!(st_ag_res, StatusCode::FORBIDDEN);
+
+    let (st_res, _, res_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/tenants/voss-farm-co/maintenance/breakdowns/PM-BD-FARM-1/resolve",
+        &[("Cookie", &cookie_a)],
+        Some(&json!({
+            "company": "FARM",
+            "resolved_date": "2026-06-11",
+            "actual_downtime_minutes": 360,
+            "root_cause": "Worn O-ring replaced"
+        })),
+    )
+    .await;
+    assert_eq!(st_res, StatusCode::OK, "{res_body}");
+    assert_eq!(res_body["data"]["active"], false);
+    let sse_ev2 = sse_rx.try_recv().expect("expected SSE pm.breakdown_resolved");
+    assert_eq!(sse_ev2["event"], "pm.breakdown_resolved");
+
+    let (st_res_again, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/tenants/voss-farm-co/maintenance/breakdowns/PM-BD-FARM-1/resolve",
+        &[("Cookie", &cookie_a)],
+        Some(&json!({ "company": "FARM" })),
+    )
+    .await;
+    assert_eq!(st_res_again, StatusCode::CONFLICT);
+
+    // 4. POST /docs/traveler using live MasterStore WorkOrder -> valid %PDF- bytes!
+    let (st_wo, _, wo_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/tenants/voss-farm-co/master/work-orders",
+        &[("Cookie", &cookie_a)],
+        Some(&json!({
+            "id": "WO-TRAV-101",
+            "company": "FARM",
+            "plant_id": "FARM-01",
+            "item_id": "AUGER-DRIVE-01",
+            "revision": "B",
+            "qty_ordered": "5",
+            "start_date": "2026-06-15",
+            "due_date": "2026-06-20",
+            "status": "released"
+        })),
+    )
+    .await;
+    assert_eq!(st_wo, StatusCode::CREATED, "{wo_body}");
+
+    let (st_trav, hdrs_trav, bytes_trav) = send_req(
+        &app,
+        Method::POST,
+        "/api/v2/tenants/voss-farm-co/docs/traveler",
+        &[("Cookie", &cookie_a)],
+        Some(&json!({
+            "company": "FARM",
+            "work_order_id": "WO-TRAV-101",
+            "mes_base_url": "http://127.0.0.1:3480"
+        })),
+    )
+    .await;
+    assert_eq!(st_trav, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes_trav));
+    assert_eq!(
+        hdrs_trav.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/pdf")
+    );
+    assert!(bytes_trav.starts_with(b"%PDF-"), "expected PDF header");
+    assert_eq!(
+        hdrs_trav.get("x-bomcad-sha256").and_then(|v| v.to_str().ok()),
+        Some(sha256_hex_bytes(&bytes_trav).as_str())
+    );
+
+    // 5. POST /docs/invoice (standalone white-label B2B PDF) -> valid %PDF- bytes!
+    let (st_inv, hdrs_inv, bytes_inv) = send_req(
+        &app,
+        Method::POST,
+        "/api/v2/tenants/voss-farm-co/docs/invoice",
+        &[("Cookie", &cookie_a)],
+        Some(&json!({
+            "company": "FARM",
+            "invoice_number": "INV-FARM-2026-009",
+            "invoice_date": "2026-06-15",
+            "due_date": "2026-07-15",
+            "customer_name": "Heartland Grain Elevator Co-op",
+            "customer_po": "PO-HGE-4401",
+            "lines": [
+                {
+                    "part_id": "CORN-NO2",
+                    "description": "No. 2 Yellow Corn Delivery (Bushels)",
+                    "quantity": "1000",
+                    "unit_price": "4.85"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_inv, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes_inv));
+    assert_eq!(
+        hdrs_inv.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/pdf")
+    );
+    assert!(bytes_inv.starts_with(b"%PDF-"), "expected PDF header");
+    assert_eq!(
+        hdrs_inv.get("x-bomcad-sha256").and_then(|v| v.to_str().ok()),
+        Some(sha256_hex_bytes(&bytes_inv).as_str())
     );
 }

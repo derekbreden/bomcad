@@ -5,16 +5,18 @@
 //! per-tenant SSE broadcast fan-out.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
-use bomcad_auth::{AuthMode, AuthService, AuthStore, CorsPolicy};
+use bomcad_auth::{AuthMode, AuthService, AuthStore, CorsPolicy, sha256_hex};
 use bomcad_erp_core::ErpResult;
 use bomcad_master::MasterStore;
 use bomcad_platform_db::{TenantDb, TenantRegistry};
 use serde_json::Value;
 use tokio::sync::broadcast;
+
+use crate::v2::middleware::{ApiV2Err, confine_host_path, map_erp_err_v2};
 
 /// Default local loopback port used for strict CORS origin defaults.
 pub const DEFAULT_V2_PORT: u16 = 3480;
@@ -26,6 +28,13 @@ const TENANT_SSE_CHANNEL_CAPACITY: usize = 256;
 /// Environment variable providing optional comma-separated additional exact CORS origins.
 pub const ENV_CORS_ORIGINS: &str = "BOMCAD_CORS_ORIGINS";
 
+/// Environment variable providing an externally minted desktop/launcher loopback secret
+/// (minimum 32 non-whitespace characters, hashed with SHA-256 in memory and never logged).
+pub const ENV_LOOPBACK_TOKEN: &str = "BOMCAD_LOOPBACK_TOKEN";
+
+/// Minimum required length for an externally supplied `BOMCAD_LOOPBACK_TOKEN`.
+pub const MIN_LOOPBACK_TOKEN_LEN: usize = 32;
+
 /// Shared application state powering `/api/v2/*` routes.
 pub struct V2State {
     pub auth: Arc<AuthService>,
@@ -36,6 +45,9 @@ pub struct V2State {
     pub loopback_token: Option<String>,
     /// Whether `Set-Cookie` headers emit the `Secure` attribute (false on HTTP loopback by default).
     pub secure_cookies: bool,
+    /// Optional canonical workspace root allowed for confined host-path lookups alongside
+    /// each tenant's own isolated vault directory.
+    pub workspace_root: Option<PathBuf>,
     master_initialized: RwLock<BTreeSet<String>>,
     _temp_dir: Option<tempfile::TempDir>,
 }
@@ -68,13 +80,39 @@ impl V2State {
 
         let (auth_service, loopback_token) = match auth_mode {
             None => {
-                let (svc, raw_token) = AuthService::local_single_owner(
-                    auth_store,
-                    DEFAULT_OWNER_USER_ID,
-                    DEFAULT_OWNER_DISPLAY_NAME,
-                )
-                .context("initializing LocalSingleOwner auth service")?;
-                (svc, Some(raw_token))
+                let env_token = std::env::var(ENV_LOOPBACK_TOKEN)
+                    .ok()
+                    .map(|raw| raw.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(raw_token) = env_token {
+                    if raw_token.len() < MIN_LOOPBACK_TOKEN_LEN
+                        || raw_token
+                            .bytes()
+                            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                    {
+                        anyhow::bail!(
+                            "{ENV_LOOPBACK_TOKEN} must be at least {MIN_LOOPBACK_TOKEN_LEN} non-whitespace characters"
+                        );
+                    }
+                    let loopback_token_hash = sha256_hex(&raw_token);
+                    let mode = AuthMode::LocalSingleOwner {
+                        loopback_token_hash,
+                        owner_user_id: DEFAULT_OWNER_USER_ID.to_string(),
+                        owner_display_name: DEFAULT_OWNER_DISPLAY_NAME.to_string(),
+                    };
+                    let svc = AuthService::new(auth_store, mode).context(
+                        "initializing LocalSingleOwner auth service from BOMCAD_LOOPBACK_TOKEN",
+                    )?;
+                    (svc, Some(raw_token))
+                } else {
+                    let (svc, raw_token) = AuthService::local_single_owner(
+                        auth_store,
+                        DEFAULT_OWNER_USER_ID,
+                        DEFAULT_OWNER_DISPLAY_NAME,
+                    )
+                    .context("initializing LocalSingleOwner auth service")?;
+                    (svc, Some(raw_token))
+                }
             }
             Some(mode) => {
                 let svc = AuthService::new(auth_store, mode)
@@ -94,6 +132,7 @@ impl V2State {
             sse_channels: RwLock::new(BTreeMap::new()),
             loopback_token,
             secure_cookies: false,
+            workspace_root: None,
             master_initialized: RwLock::new(BTreeSet::new()),
             _temp_dir: None,
         })
@@ -125,6 +164,72 @@ impl V2State {
     pub fn with_secure_cookies(mut self, secure: bool) -> Self {
         self.secure_cookies = secure;
         self
+    }
+
+    /// Attaches the canonical workspace root directory allowed for confined host-path lookups.
+    pub fn with_workspace_root(mut self, workspace_root: impl Into<PathBuf>) -> Self {
+        let raw = workspace_root.into();
+        let canon = std::fs::canonicalize(&raw).unwrap_or(raw);
+        self.workspace_root = Some(canon);
+        self
+    }
+
+    /// Returns the allowed host-path roots for `tenant_slug` (the tenant's own isolated vault
+    /// directory plus the optional workspace root).
+    pub fn allowed_host_roots(&self, tenant_slug: &str) -> Result<Vec<PathBuf>, ApiV2Err> {
+        let mut roots = Vec::with_capacity(2);
+        let tenant_dir = self.tenants.tenant_dir(tenant_slug).map_err(map_erp_err_v2)?;
+        roots.push(tenant_dir);
+        if let Some(ref ws) = self.workspace_root {
+            roots.push(ws.clone());
+        }
+        Ok(roots)
+    }
+
+    /// Confines a caller-supplied host path strictly inside `tenant_slug`'s directory or the
+    /// workspace root while forbidding access to internal SQLite databases or sibling tenants.
+    pub fn confine_tenant_host_path(
+        &self,
+        tenant_slug: &str,
+        raw: &str,
+    ) -> Result<PathBuf, ApiV2Err> {
+        let roots = self.allowed_host_roots(tenant_slug)?;
+        let resolved = confine_host_path(&roots, raw)?;
+
+        let canon_tenant_dir = self
+            .tenants
+            .tenant_dir(tenant_slug)
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        if let Ok(canon_tenants_dir) = std::fs::canonicalize(self.tenants.tenants_dir())
+            && resolved.starts_with(&canon_tenants_dir)
+        {
+            let within_own_tenant = canon_tenant_dir
+                .as_ref()
+                .is_some_and(|td| resolved.starts_with(td));
+            if !within_own_tenant {
+                return Err(ApiV2Err::forbidden(
+                    "host path cannot access another tenant's isolated vault",
+                ));
+            }
+        }
+
+        if let Some(fname) = resolved.file_name().and_then(|n| n.to_str()) {
+            let lower = fname.to_ascii_lowercase();
+            if lower == "auth.sqlite"
+                || lower.starts_with("auth.sqlite-")
+                || lower == "server.sqlite"
+                || lower.starts_with("server.sqlite-")
+                || lower == "workspace.sqlite"
+                || lower.starts_with("workspace.sqlite-")
+            {
+                return Err(ApiV2Err::forbidden(
+                    "direct host-path access to internal SQLite databases is forbidden",
+                ));
+            }
+        }
+
+        Ok(resolved)
     }
 
     /// Returns the one-time loopback token when launched in default `LocalSingleOwner` mode.

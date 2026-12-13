@@ -1,4 +1,6 @@
+import { useQuery } from "@tanstack/react-query";
 import { Activity, AlertTriangle, Boxes, Inbox, ShieldAlert, Wrench } from "lucide-react";
+import { bomcadApi } from "../../api/client";
 import {
   DEMO_CM25_GANTT,
   DEMO_MD04_ROWS,
@@ -9,11 +11,34 @@ import {
 import { useAppState } from "../../state/AppStateContext";
 
 export function OpsOverviewView() {
-  const { navigate } = useAppState();
-  const readyProposals = DEMO_PROPOSALS.filter((p) => p.status === "verified").length;
-  const blockedCoc = DEMO_QUALITY_CERTS.filter((c) => c.cocStatus === "COC_EVIDENCE_MISSING").length;
-  const shortages = DEMO_MD04_ROWS.filter((r) => r.exception !== null).length;
-  const pmOutages = DEMO_CM25_GANTT.flatMap((w) => w.bars).filter((b) => b.kind === "pm-outage").length;
+  const { activeTenant, isLiveServerConnected, navigate } = useAppState();
+
+  const overviewQuery = useQuery({
+    queryKey: ["overview", activeTenant, "operations"],
+    queryFn: () => bomcadApi.getOverview(activeTenant, { area: "operations" }),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const live = overviewQuery.data;
+
+  const readyProposals = isLiveServerConnected
+    ? Number(live?.verified_proposals ?? live?.pending_proposals ?? 0)
+    : DEMO_PROPOSALS.filter((p) => p.status === "verified").length;
+  const blockedCoc = isLiveServerConnected
+    ? Number(live?.coc_blocked_count ?? 0)
+    : DEMO_QUALITY_CERTS.filter((c) => c.cocStatus === "COC_EVIDENCE_MISSING").length;
+  const shortages = isLiveServerConnected
+    ? Number(live?.md07_exceptions ?? live?.shortages ?? 0)
+    : DEMO_MD04_ROWS.filter((r) => r.exception !== null).length;
+  const pmOutages = isLiveServerConnected
+    ? Number(live?.pm_outages ?? 0)
+    : DEMO_CM25_GANTT.flatMap((w) => w.bars).filter((b) => b.kind === "pm-outage").length;
+  const remnantCount = isLiveServerConnected
+    ? Number(live?.remnant_count ?? 0)
+    : DEMO_REMNANTS.length;
+
+  const liveAlerts = Array.isArray(live?.alerts) ? live.alerts : null;
 
   return (
     <>
@@ -44,7 +69,7 @@ export function OpsOverviewView() {
         </div>
         <div className="kpi-card" onClick={() => navigate("ops.inventory")}>
           <span className="kpi-label">6-dp Bar Remnants</span>
-          <span className="kpi-value">{DEMO_REMNANTS.length}</span>
+          <span className="kpi-value">{remnantCount}</span>
           <span className="kpi-sub">Heat/MTR lot tracked</span>
         </div>
       </div>
@@ -58,26 +83,49 @@ export function OpsOverviewView() {
             </h2>
           </div>
           <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div className="banner banner-error" style={{ justifyContent: "space-between", alignItems: "center" }}>
-              <div>
-                <strong>WO-8824 · CoC Blocked (COC_EVIDENCE_MISSING)</strong>
-                <div style={{ fontSize: "var(--text-xs)" }}>0 physical QA inspections recorded for PRT-SHF-405.</div>
-              </div>
-              <button type="button" className="btn" onClick={() => navigate("ops.quality")}>
-                <ShieldAlert size={13} />
-                <span>Inspect</span>
-              </button>
-            </div>
-            <div className="banner banner-warn" style={{ justifyContent: "space-between", alignItems: "center" }}>
-              <div>
-                <strong>WC-HAAS-VF4 · Persistent PM Breakdown (PM-BD-404)</strong>
-                <div style={{ fontSize: "var(--text-xs)" }}>Spindle drawbar down 5.5 hrs; WO-8829 auto-shifted on CM25.</div>
-              </div>
-              <button type="button" className="btn" onClick={() => navigate("ops.planning")}>
-                <Activity size={13} />
-                <span>Open CM25</span>
-              </button>
-            </div>
+            {isLiveServerConnected && liveAlerts ? (
+              liveAlerts.length === 0 ? (
+                <div className="banner banner-ok">
+                  No active CoC holds or work-center breakdown blockers in {activeTenant}.
+                </div>
+              ) : (
+                liveAlerts.map((alert, idx) => (
+                  <div
+                    key={alert.id ?? idx}
+                    className={`banner ${alert.severity === "error" || alert.severity === "critical" ? "banner-error" : "banner-warn"}`}
+                    style={{ justifyContent: "space-between", alignItems: "center" }}
+                  >
+                    <div>
+                      <strong>{alert.title}</strong>
+                      {alert.detail && <div style={{ fontSize: "var(--text-xs)" }}>{alert.detail}</div>}
+                    </div>
+                  </div>
+                ))
+              )
+            ) : (
+              <>
+                <div className="banner banner-error" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                  <div>
+                    <strong>WO-8824 · CoC Blocked (COC_EVIDENCE_MISSING)</strong>
+                    <div style={{ fontSize: "var(--text-xs)" }}>0 physical QA inspections recorded for PRT-SHF-405.</div>
+                  </div>
+                  <button type="button" className="btn" onClick={() => navigate("ops.quality")}>
+                    <ShieldAlert size={13} />
+                    <span>Inspect</span>
+                  </button>
+                </div>
+                <div className="banner banner-warn" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                  <div>
+                    <strong>WC-HAAS-VF4 · Persistent PM Breakdown (PM-BD-404)</strong>
+                    <div style={{ fontSize: "var(--text-xs)" }}>Spindle drawbar down 5.5 hrs; WO-8829 auto-shifted on CM25.</div>
+                  </div>
+                  <button type="button" className="btn" onClick={() => navigate("ops.planning")}>
+                    <Activity size={13} />
+                    <span>Open CM25</span>
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
 

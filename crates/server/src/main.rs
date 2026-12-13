@@ -23,7 +23,7 @@ struct Cli {
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
 
-    /// Optional explicit directory containing the Browser ERP Workbench (`web/erp/`).
+    /// Optional explicit directory containing the unified Web Application bundle (`web/app/dist/`).
     #[arg(long)]
     web_dir: Option<PathBuf>,
 

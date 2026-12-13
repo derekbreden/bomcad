@@ -54,7 +54,7 @@ const INITIAL_JOBS: MesJob[] = [
 ];
 
 export function ShopFloorMesView() {
-  const { activeTenant, inspect, pushToast } = useAppState();
+  const { activeTenant, isLiveServerConnected, inspect, pushToast, reportApiError } = useAppState();
   const [jobs, setJobs] = useState<MesJob[]>(INITIAL_JOBS);
   const [selectedWo, setSelectedWo] = useState<string>(INITIAL_JOBS[0].workOrderId);
 
@@ -64,15 +64,18 @@ export function ShopFloorMesView() {
     nextPhase?: "setup" | "run",
   ) => {
     const phase = nextPhase ?? job.phase;
-    try {
-      await bomcadApi.postMesClock(activeTenant, {
-        work_order_id: job.workOrderId,
-        work_center: job.station,
-        action,
-        phase,
-      });
-    } catch {
-      // local state preview
+    if (isLiveServerConnected) {
+      try {
+        await bomcadApi.postMesClock(activeTenant, {
+          work_order_id: job.workOrderId,
+          work_center: job.station,
+          action,
+          phase,
+        });
+      } catch (err) {
+        reportApiError(`MES ${action} on ${job.workOrderId}`, err);
+        return;
+      }
     }
     setJobs((prev) =>
       prev.map((j) =>
@@ -89,14 +92,17 @@ export function ShopFloorMesView() {
   };
 
   const handleScrapRemake = async (job: MesJob) => {
-    try {
-      await bomcadApi.postScrapRemake(activeTenant, {
-        work_order_id: job.workOrderId,
-        scrap_qty: "1",
-        reason: "Tool chatter — auto-issue remake bar stock",
-      });
-    } catch {
-      // local state preview
+    if (isLiveServerConnected) {
+      try {
+        await bomcadApi.postScrapRemake(activeTenant, {
+          work_order_id: job.workOrderId,
+          scrap_qty: "1",
+          reason: "Tool chatter — auto-issue remake bar stock",
+        });
+      } catch (err) {
+        reportApiError(`Scrap & remake on ${job.workOrderId}`, err);
+        return;
+      }
     }
     setJobs((prev) =>
       prev.map((j) =>

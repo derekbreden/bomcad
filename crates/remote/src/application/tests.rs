@@ -14,23 +14,12 @@ fn summary(scope: Value) -> ApplicationSummary {
 
 #[test]
 fn only_named_application_actions_are_routable() {
-    for action in [
-        "request", "create", "correct", "update", "withdraw", "approve", "reject",
-    ] {
-        assert!(
-            operations_permission(
-                "POST",
-                "/api/engineering/revisions",
-                &json!({"action":action})
-            )
-            .unwrap()
-        );
-    }
+    assert!(operations_permission("GET", "/api/engineering/revisions", &Value::Null).is_err());
     assert!(
         operations_permission(
             "POST",
             "/api/engineering/revisions",
-            &json!({"action":"propose"})
+            &json!({"action":"request"})
         )
         .is_err()
     );
@@ -203,66 +192,14 @@ async fn grants_isolate_vaults_and_write_once_under_the_authenticated_device() {
     let shared = make(json!({"books":"accountant","vault":"AAA"})).unwrap();
     let get = |path| json!({"project":"open-project","method":"GET","path":path});
     let limited = make(json!({"operations":"auditor","companies":["AAA"]})).unwrap();
-    let partial_engineer = make(json!({"operations":"engineer","companies":["AAA"]})).unwrap();
-    let all_companies_engineer =
-        make(json!({"operations":"engineer","companies":["AAA","BBB"]})).unwrap();
     let engineer = make(json!({"operations":"engineer"})).unwrap();
-    assert_eq!(limited.access()["revisions"], json!(false));
-    assert_eq!(partial_engineer.access()["revisions"], json!(false));
-    assert_eq!(read.access()["revisions"], json!(false));
-    assert_eq!(all_companies_engineer.access()["revisions"], json!(true));
-    assert_eq!(engineer.access()["revisions"], json!(true));
-    let revisions = get("/api/engineering/revisions?part=PM-0001");
-    assert!(
-        partial_engineer
-            .request(revisions.clone(), &edits)
-            .await
-            .is_err()
-    );
-    assert!(limited.request(revisions.clone(), &edits).await.is_err());
-    let initial_rev = engineer.request(revisions, &edits).await.unwrap();
-    assert_eq!(initial_rev["status"], 200, "{initial_rev}");
-    assert_eq!(initial_rev["body"]["data"]["applies_changes"], json!(false));
+    assert!(limited.access().get("revisions").is_none());
+    assert!(read.access().get("revisions").is_none());
+    assert!(engineer.access().get("revisions").is_none());
+    let removed_revisions = get("/api/engineering/revisions?part=PM-0001");
+    assert!(engineer.request(removed_revisions, &edits).await.is_err());
 
-    // BareReadOnly CAD projects permit engineering revisions (confined to .bomcad/revisions.sqlite)
-    // while keeping ERP mutations fail-closed.
-    let create_rev = json!({
-        "project":"open-project","method":"POST","request_id":"review-01",
-        "path":"/api/engineering/revisions",
-        "body":{"action":"create","part":"PM-0003","prompt":"Thicken bracket foot to 6 mm"}
-    });
-    let created = engineer.request(create_rev.clone(), &edits).await.unwrap();
-    assert_eq!(created["status"], 200, "{created}");
-    assert_eq!(created["body"]["ok"], json!(true));
-    assert_eq!(created["body"]["data"]["applies_changes"], json!(false));
-    assert_eq!(created["body"]["data"]["request"]["status"], "pending");
-    assert!(root.join(".bomcad/revisions.sqlite").is_file());
-    // Exact retry returns cached reply.
-    assert_eq!(engineer.request(create_rev, &edits).await.unwrap(), created);
-    let rev_id = created["body"]["data"]["request"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    // Failed 4xx mutating POST (CAS conflict) releases request_id so retrying with corrected
-    // expected_version is not misclassified as duplicate_request.
-    let stale_update = json!({
-        "project":"open-project","method":"POST","request_id":"review-02",
-        "path":"/api/engineering/revisions",
-        "body":{"action":"update","part":"PM-0003","id":rev_id,"expected_version":99,"prompt":"Updated prompt"}
-    });
-    let cas_fail = engineer.request(stale_update, &edits).await.unwrap();
-    assert_eq!(cas_fail["status"], 409, "{cas_fail}");
-    let fixed_update = json!({
-        "project":"open-project","method":"POST","request_id":"review-02",
-        "path":"/api/engineering/revisions",
-        "body":{"action":"update","part":"PM-0003","id":rev_id,"expected_version":1,"prompt":"Updated prompt"}
-    });
-    let updated = engineer.request(fixed_update, &edits).await.unwrap();
-    assert_eq!(updated["status"], 200, "{updated}");
-    assert_eq!(updated["body"]["data"]["request"]["version"], 2);
-
-    // Non-revision ERP mutations stay blocked on BareReadOnly workspaces.
+    // ERP mutations stay blocked on BareReadOnly workspaces.
     let bare_erp_write = json!({
         "project":"open-project","method":"POST","request_id":"journal-01",
         "path":"/api/finance/journal",
@@ -296,27 +233,29 @@ async fn grants_isolate_vaults_and_write_once_under_the_authenticated_device() {
         "bad_request"
     );
     let missing_mut_id = json!({
-        "project":"open-project","method":"POST","path":"/api/engineering/revisions",
-        "body":{"action":"request","part":"PM-0003","prompt":"Missing id"}
+        "project":"open-project","method":"POST","path":"/api/books/op/books.opening.record",
+        "body":{"vault":"AAA","confirmed":true,"entry_id":"OPEN-MISS","date":"2026-06-01","memo":"Missing id",
+            "lines":[{"account":"1100","amount":"10.00"},{"account":"3000","amount":"10.00"}]}
     });
     assert_eq!(
-        engineer.request(missing_mut_id, &edits).await.unwrap_err().code,
+        shared.request(missing_mut_id, &edits).await.unwrap_err().code,
         "bad_request"
     );
     let space_mut_id = json!({
-        "project":"open-project","method":"POST","path":"/api/engineering/revisions",
+        "project":"open-project","method":"POST","path":"/api/books/op/books.opening.record",
         "request_id":"review 03",
-        "body":{"action":"request","part":"PM-0003","prompt":"Bad whitespace id"}
+        "body":{"vault":"AAA","confirmed":true,"entry_id":"OPEN-SPACE","date":"2026-06-01","memo":"Bad whitespace id",
+            "lines":[{"account":"1100","amount":"10.00"},{"account":"3000","amount":"10.00"}]}
     });
     assert_eq!(
-        engineer.request(space_mut_id, &edits).await.unwrap_err().code,
+        shared.request(space_mut_id, &edits).await.unwrap_err().code,
         "bad_request"
     );
 
     assert_eq!(limited.access()["available_companies"], json!(["AAA"]));
     let full = make(json!({"operations":"auditor"})).unwrap();
     assert_eq!(full.access()["available_companies"], json!(["AAA", "BBB"]));
-    assert_eq!(full.access()["revisions"], json!(false));
+    assert!(full.access().get("revisions").is_none());
     assert_eq!(
         limited
             .request(get("/api/engineering"), &edits)

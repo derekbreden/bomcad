@@ -1,4 +1,4 @@
-import { buildFrame, buildUnifiedWebAppFrame, stageUnifiedWebAppDist } from "./build-frame.mjs";
+import { FALLBACK_FRAME_HTML, buildUnifiedWebAppFrame, stageUnifiedWebAppDist } from "./build-frame.mjs";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -52,8 +52,7 @@ const esbuild = await loadEsbuild();
 const webAppDistDir = resolveWebAppDistDir();
 const webAppStageDir = path.join(outDir, "web-app");
 
-// 0. Build sandboxed workspace frames & stage unified web/app assets when present
-const legacyFrameHtml = await buildFrame(esbuild, here);
+// 0. Build sandboxed unified web/app frame & stage assets when web/app/dist is present
 const unifiedWebApp = await buildUnifiedWebAppFrame(esbuild, here, webAppDistDir);
 const stagedWebAppFiles = unifiedWebApp.available
   ? stageUnifiedWebAppDist(webAppDistDir, webAppStageDir)
@@ -72,7 +71,7 @@ await esbuild.build({
   format: "esm",
   target: ["es2022"],
   define: {
-    PAIRED_WORKSPACE_HTML: JSON.stringify(legacyFrameHtml),
+    PAIRED_WORKSPACE_HTML: JSON.stringify(unifiedWebApp.available ? "" : FALLBACK_FRAME_HTML),
     PAIRED_WEB_APP_HTML: JSON.stringify(unifiedWebApp.available ? unifiedWebApp.html : ""),
   },
   outfile: jsOut,

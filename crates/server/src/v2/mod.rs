@@ -25,9 +25,10 @@ use axum::routing::{delete, get, post};
 
 pub use middleware::{
     ApiV2Err, ApiV2Result, AuthenticatedUser, authenticate_for_tenant, authenticate_user,
-    authorized_tenant_slugs, created_v2, map_erp_err_v2, ok_v2, v2_cors_middleware,
+    authorized_tenant_slugs, confine_host_path, created_v2, map_erp_err_v2, ok_v2,
+    v2_cors_middleware,
 };
-pub use state::{DEFAULT_V2_PORT, ENV_CORS_ORIGINS, V2State};
+pub use state::{DEFAULT_V2_PORT, ENV_CORS_ORIGINS, ENV_LOOPBACK_TOKEN, V2State};
 
 /// Builds the inner `/api/v2/*` router with relative paths, strict exact-match CORS middleware,
 /// and canonical JSON 404/405 fallbacks (intended for `.nest("/api/v2", ...)`).
@@ -58,6 +59,10 @@ pub fn v2_nested_router(state: Arc<V2State>) -> Router {
             get(tenants_routes::list_tenants).post(tenants_routes::create_tenant),
         )
         .route("/tenants/{tenant}", get(tenants_routes::get_tenant))
+        .route(
+            "/tenants/{tenant}/overview",
+            get(tenants_routes::get_tenant_overview),
+        )
         .route(
             "/tenants/{tenant}/backup",
             get(tenants_routes::download_tenant_backup),
@@ -112,6 +117,10 @@ pub fn v2_nested_router(state: Arc<V2State>) -> Router {
         .route(
             "/tenants/{tenant}/finance/dimension-pnl",
             get(finance_routes::get_dimension_pnl),
+        )
+        .route(
+            "/tenants/{tenant}/finance/consolidation",
+            post(finance_routes::post_finance_consolidation),
         )
         .route(
             "/tenants/{tenant}/finance/journal",
@@ -203,10 +212,27 @@ pub fn v2_nested_router(state: Arc<V2State>) -> Router {
             "/tenants/{tenant}/sales/quote-matrix",
             post(ops_routes::post_sales_quote_matrix),
         )
+        // Plant Maintenance Breakdowns (persistent TenantDb + APS + SSE)
+        .route(
+            "/tenants/{tenant}/maintenance/breakdowns",
+            get(ops_routes::get_maintenance_breakdowns).post(ops_routes::post_report_breakdown),
+        )
+        .route(
+            "/tenants/{tenant}/maintenance/breakdowns/{id}/resolve",
+            post(ops_routes::post_resolve_breakdown),
+        )
         // Wave 2 White-Label PDF & Honest Compliance Packet Generators
         .route(
             "/tenants/{tenant}/docs/quote",
             post(docs_routes::post_docs_quote),
+        )
+        .route(
+            "/tenants/{tenant}/docs/invoice",
+            post(docs_routes::post_docs_invoice),
+        )
+        .route(
+            "/tenants/{tenant}/docs/traveler",
+            post(docs_routes::post_docs_traveler),
         )
         .route(
             "/tenants/{tenant}/docs/check",

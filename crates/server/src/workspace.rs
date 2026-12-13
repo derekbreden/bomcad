@@ -818,9 +818,8 @@ pub fn detect_hsm_root(workspace: &Path, explicit: Option<&Path>) -> Option<Path
     None
 }
 
-/// Resolves the unified web application static bundle (`web/app/dist/` preferred, falling back
-/// to legacy `web/erp/` only if not yet built) given optional `--web-dir`, workspace, CWD,
-/// executable, and compile-time repo root.
+/// Resolves the unified web application static bundle (`web/app/dist/`) given optional
+/// `--web-dir`, workspace, CWD, executable, and compile-time repo root.
 pub fn locate_web_erp_dir(explicit: Option<&Path>, workspace: &Path) -> Option<PathBuf> {
     if let Some(dir) = explicit {
         if dir.is_dir() {
@@ -840,18 +839,14 @@ pub fn locate_web_erp_dir(explicit: Option<&Path>, workspace: &Path) -> Option<P
     if let Some(m) = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2) {
         roots.push(m.to_path_buf());
     }
-    // Prefer built unified React 19 / TS / Offline PWA bundle (`web/app/dist`).
+    // Locate the built unified React 19 / TS / Offline PWA bundle (`web/app/dist`).
     for root in &roots {
         let dist = root.join("web").join("app").join("dist");
         if dist.join("index.html").is_file() {
             return Some(dist);
         }
     }
-    // Fallback to legacy `web/erp/` if unified bundle has not been built.
-    roots
-        .into_iter()
-        .map(|r| r.join("web").join("erp"))
-        .find(|p| p.is_dir())
+    None
 }
 
 /// Resolves `web/viewer/` static directory for `<bomcad-viewer>`.

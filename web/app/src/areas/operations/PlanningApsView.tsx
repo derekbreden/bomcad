@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import { Activity, AlertTriangle, ArrowRightLeft, Play, Wrench } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
@@ -6,12 +7,147 @@ import { bomcadApi } from "../../api/client";
 import {
   DEMO_CM25_GANTT,
   DEMO_MD04_ROWS,
+  type DemoCm25WorkCenter,
   type DemoMd04Row,
 } from "../../data/demoWorkspace";
+import { parseDecimal } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 
+function extractLiveMd04Rows(raw: Record<string, unknown> | undefined): DemoMd04Row[] | null {
+  if (!raw || typeof raw !== "object") return null;
+  const mrp = (raw.mrp ?? raw) as Record<string, unknown>;
+  const plannedOrders = Array.isArray(mrp.planned_orders)
+    ? (mrp.planned_orders as Array<Record<string, unknown>>)
+    : [];
+  const exceptions = Array.isArray(mrp.exceptions)
+    ? (mrp.exceptions as Array<Record<string, unknown>>)
+    : [];
+  const peggingLinks = Array.isArray(mrp.pegging_links)
+    ? (mrp.pegging_links as Array<Record<string, unknown>>)
+    : [];
+
+  if (Array.isArray(raw.rows)) {
+    return (raw.rows as Array<Record<string, unknown>>).map((r, idx) => ({
+      id: String(r.id ?? `md04-${idx}`),
+      date: String(r.date ?? r.due_date ?? ""),
+      plant: String(r.plant ?? "US-01"),
+      partId: String(r.part_id ?? r.partId ?? ""),
+      mrpElement: (String(r.mrp_element ?? r.mrpElement ?? "PlannedOrder") as DemoMd04Row["mrpElement"]),
+      docRef: String(r.doc_ref ?? r.docRef ?? r.id ?? ""),
+      deltaQty: Number(r.delta_qty ?? r.deltaQty ?? r.qty ?? 0),
+      projectedAvail: Number(r.projected_avail ?? r.projectedAvail ?? 0),
+      peggedTo: String(r.pegged_to ?? r.peggedTo ?? "—"),
+      exception: r.exception ? String(r.exception) : null,
+    }));
+  }
+
+  const rows: DemoMd04Row[] = [];
+  const pegBySupply = new Map<string, string>();
+  for (const link of peggingLinks) {
+    const supplyId = String(link.supply_id ?? "");
+    const demandId = String(link.demand_id ?? "");
+    if (supplyId && demandId) pegBySupply.set(supplyId, demandId);
+  }
+
+  for (const po of plannedOrders) {
+    const id = String(po.id ?? `PLO-${rows.length + 1}`);
+    const qty = parseDecimal(String(po.qty ?? "0"));
+    rows.push({
+      id: `plo-${id}`,
+      date: String(po.due_date ?? po.start_date ?? ""),
+      plant: String(po.plant ?? "US-01"),
+      partId: String(po.part_id ?? ""),
+      mrpElement: "PlannedOrder",
+      docRef: id,
+      deltaQty: qty,
+      projectedAvail: qty,
+      peggedTo: pegBySupply.get(id) ?? "MRP Net Req",
+      exception: null,
+    });
+  }
+
+  for (const exc of exceptions) {
+    const id = String(exc.id ?? exc.order_id ?? `EXC-${rows.length + 1}`);
+    rows.push({
+      id: `exc-${id}-${rows.length}`,
+      date: String(exc.date ?? exc.due_date ?? ""),
+      plant: String(exc.plant ?? "US-01"),
+      partId: String(exc.part_id ?? ""),
+      mrpElement: "Stock",
+      docRef: id,
+      deltaQty: -Math.abs(parseDecimal(String(exc.shortage_qty ?? exc.qty ?? "0"))),
+      projectedAvail: -Math.abs(parseDecimal(String(exc.shortage_qty ?? "0"))),
+      peggedTo: String(exc.message ?? exc.kind ?? "MRP Exception"),
+      exception: String(exc.message ?? exc.kind ?? "EXCEPTION"),
+    });
+  }
+
+  return rows;
+}
+
+function extractLiveMd07Rows(raw: Record<string, unknown> | undefined): DemoMd04Row[] | null {
+  if (!raw || typeof raw !== "object") return null;
+  const cockpit = (raw.cockpit ?? raw) as Record<string, unknown>;
+  if (!Array.isArray(cockpit.rows)) return null;
+
+  return (cockpit.rows as Array<Record<string, unknown>>).map((row, idx) => {
+    const excs = Array.isArray(row.exceptions) ? (row.exceptions as Array<Record<string, unknown>>) : [];
+    const firstExc = excs[0];
+    const excLabel =
+      firstExc?.message
+        ? String(firstExc.message)
+        : row.severity && String(row.severity).toLowerCase() !== "healthy"
+          ? String(row.severity).toUpperCase()
+          : null;
+    const shortage = parseDecimal(String(row.shortage_qty ?? row.net_shortage ?? "0"));
+    return {
+      id: `md07-${String(row.part_id ?? idx)}-${String(row.plant ?? "US-01")}`,
+      date: String(row.earliest_exception_date ?? cockpit.planning_date ?? ""),
+      plant: String(row.plant ?? "US-01"),
+      partId: String(row.part_id ?? ""),
+      mrpElement: "Stock",
+      docRef: String(row.mrp_controller ?? "CTRL-01"),
+      deltaQty: -Math.abs(shortage),
+      projectedAvail: parseDecimal(String(row.projected_available ?? -shortage)),
+      peggedTo: `${String(row.open_planned_orders ?? row.planned_order_count ?? 0)} planned orders`,
+      exception: excLabel,
+    };
+  });
+}
+
+function extractLiveGantt(raw: Record<string, unknown> | undefined): DemoCm25WorkCenter[] | null {
+  if (!raw || typeof raw !== "object") return null;
+  const outages = Array.isArray(raw.pm_outages)
+    ? (raw.pm_outages as Array<Record<string, unknown>>)
+    : [];
+  if (outages.length === 0) return null;
+
+  const byWc = new Map<string, DemoCm25WorkCenter>();
+  outages.forEach((outage, idx) => {
+    const wcId = String(outage.work_center_id ?? `WC-${idx + 1}`);
+    const existing = byWc.get(wcId) ?? {
+      workCenterId: wcId,
+      name: String(outage.work_center_name ?? wcId),
+      plant: String(outage.plant ?? "US-01"),
+      utilizationPct: 100,
+      bars: [],
+    };
+    existing.bars.push({
+      id: String(outage.id ?? `PM-BD-${idx + 1}`),
+      label: `PM BREAKDOWN: ${String(outage.reason ?? outage.description ?? "Maintenance Outage")}`,
+      startPct: Math.min(75, 10 + idx * 18),
+      widthPct: 24,
+      kind: "pm-outage",
+      detail: `${String(outage.start_date ?? "")} → ${String(outage.end_date ?? "")} (${String(outage.reduced_capacity_minutes ?? 0)} min capacity)`,
+    });
+    byWc.set(wcId, existing);
+  });
+  return Array.from(byWc.values());
+}
+
 export function PlanningApsView() {
-  const { activeTenant, inspect, pushToast } = useAppState();
+  const { activeTenant, isLiveServerConnected, inspect, pushToast, reportApiError } = useAppState();
+  const queryClient = useQueryClient();
   const [subtab, setSubtab] = useState<"md04" | "md07" | "cm25" | "whatif">("cm25");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [convertedOrders, setConvertedOrders] = useState<Set<string>>(new Set());
@@ -27,21 +163,61 @@ export function PlanningApsView() {
   } | null>(null);
   const [simRunning, setSimRunning] = useState(false);
 
-  const md07Exceptions = useMemo(
-    () => DEMO_MD04_ROWS.filter((r) => r.exception !== null),
-    [],
-  );
+  const md04Query = useQuery({
+    queryKey: ["mrp-md04", activeTenant],
+    queryFn: () => bomcadApi.getMd04(activeTenant),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const md07Query = useQuery({
+    queryKey: ["mrp-md07", activeTenant],
+    queryFn: () => bomcadApi.getMd07(activeTenant),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const md04Rows = useMemo<DemoMd04Row[]>(() => {
+    const live = extractLiveMd04Rows(md04Query.data);
+    if (live) return live;
+    return isLiveServerConnected ? [] : DEMO_MD04_ROWS;
+  }, [md04Query.data, isLiveServerConnected]);
+
+  const md07Exceptions = useMemo<DemoMd04Row[]>(() => {
+    const live = extractLiveMd07Rows(md07Query.data);
+    if (live) return live;
+    if (isLiveServerConnected) return md04Rows.filter((r) => r.exception !== null);
+    return DEMO_MD04_ROWS.filter((r) => r.exception !== null);
+  }, [md07Query.data, md04Rows, isLiveServerConnected]);
+
+  const ganttRows = useMemo<DemoCm25WorkCenter[]>(() => {
+    const live = extractLiveGantt(md04Query.data ?? md07Query.data);
+    if (live) return live;
+    return isLiveServerConnected ? [] : DEMO_CM25_GANTT;
+  }, [md04Query.data, md07Query.data, isLiveServerConnected]);
 
   const handleConvertPlannedOrder = async (row: DemoMd04Row) => {
-    try {
-      await bomcadApi.convertPlannedOrder(activeTenant, row.docRef, {
-        target: "wo",
-        part_id: row.partId,
-        qty: String(row.deltaQty),
-      });
-    } catch {
-      // preview fallback
+    if (isLiveServerConnected) {
+      try {
+        await bomcadApi.convertPlannedOrder(activeTenant, row.docRef, {
+          target: "wo",
+          part_id: row.partId,
+          qty: String(Math.abs(row.deltaQty)),
+        });
+        setConvertedOrders((prev) => new Set(prev).add(row.docRef));
+        await queryClient.invalidateQueries({ queryKey: ["mrp-md04", activeTenant] });
+        await queryClient.invalidateQueries({ queryKey: ["mrp-md07", activeTenant] });
+        pushToast({
+          tone: "ok",
+          title: `Converted ${row.docRef} → Work Order`,
+          detail: `${row.deltaQty} EA of ${row.partId} released to Plant ${row.plant}.`,
+        });
+      } catch (err) {
+        reportApiError(`Convert ${row.docRef}`, err);
+      }
+      return;
     }
+
     setConvertedOrders((prev) => new Set(prev).add(row.docRef));
     pushToast({
       tone: "ok",
@@ -52,14 +228,38 @@ export function PlanningApsView() {
 
   const handleRunWhatIf = async () => {
     setSimRunning(true);
-    try {
-      await bomcadApi.runWhatIf(activeTenant, {
-        demand_multiplier: String(1 + demandDeltaPct / 100),
-        outage_hours: extraOutageHrs,
-      });
-    } catch {
-      // local deterministic fork calculation
+    if (isLiveServerConnected) {
+      try {
+        const res = await bomcadApi.runWhatIf(activeTenant, {
+          scenario_name: `surge-${demandDeltaPct}pct-outage-${extraOutageHrs}h`,
+          include_aps: true,
+          deltas: [],
+        });
+        const scenarioExceptions = Number(res.scenario_exceptions ?? res.exceptions_delta ?? 0);
+        const scenarioOrders = Number(res.scenario_orders ?? res.planned_orders_delta ?? 0);
+        const baselineOrders = Number(res.baseline_orders ?? 0);
+        setWhatIfResult({
+          newShortages: scenarioExceptions,
+          pushedJobs: Math.max(0, scenarioOrders - baselineOrders),
+          capacityUtilPct: Math.min(100, Math.round(75 + extraOutageHrs * 1.5)),
+          recommendation: String(
+            res.summary ??
+              `Forked InMemoryEventStore evaluated ${scenarioOrders} planned orders (${scenarioExceptions} exceptions) with 0 production DB mutations.`,
+          ),
+        });
+        pushToast({
+          tone: "ok",
+          title: "Live Forked What-If simulation completed",
+          detail: "Executed via /mrp/what-if on isolated InMemoryEventStore fork.",
+        });
+      } catch (err) {
+        reportApiError("Forked What-If simulation", err);
+      } finally {
+        setSimRunning(false);
+      }
+      return;
     }
+
     const newShortages = Math.max(1, Math.round(2 + demandDeltaPct / 15));
     const pushedJobs = Math.max(1, Math.round(1 + extraOutageHrs / 4));
     const capacityUtilPct = Math.min(100, Math.round(84 + demandDeltaPct * 0.35 + extraOutageHrs * 1.2));
@@ -142,7 +342,7 @@ export function PlanningApsView() {
         },
       },
     ],
-    [convertedOrders],
+    [convertedOrders, isLiveServerConnected, activeTenant],
   );
 
   return (
@@ -185,58 +385,64 @@ export function PlanningApsView() {
             </div>
           </div>
           <div>
-            {DEMO_CM25_GANTT.map((wc) => (
-              <div className="gantt-row" key={wc.workCenterId}>
-                <div>
-                  <div className="mono" style={{ fontWeight: 700, fontSize: "var(--text-xs)" }}>
-                    {wc.workCenterId}
-                  </div>
-                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                    {wc.name}
-                  </div>
-                </div>
-                <div className="gantt-track" aria-label={`${wc.name} schedule`}>
-                  {wc.bars.map((bar) => (
-                    <div
-                      key={bar.id}
-                      className={`gantt-bar ${bar.kind}${selectedId === bar.id ? " selected" : ""}`}
-                      style={{ left: `${bar.startPct}%`, width: `${bar.widthPct}%` }}
-                      title={bar.detail}
-                      onClick={() => {
-                        setSelectedId(bar.id);
-                        inspect({
-                          id: bar.id,
-                          kind: bar.kind === "pm-outage" ? "Persistent PM Breakdown" : "APS Scheduled Op",
-                          area: "operations",
-                          title: bar.label,
-                          status: {
-                            label: bar.kind === "pm-outage" ? "Machine Down" : "Scheduled",
-                            tone: bar.kind === "pm-outage" ? "red" : "teal",
-                          },
-                          deepLink: `bomcad://${activeTenant}/operations/planning/cm25/${bar.id}`,
-                          sections: [
-                            {
-                              title: "Work Center Capacity",
-                              items: [
-                                { label: "Work Center", value: wc.workCenterId, mono: true },
-                                { label: "Plant", value: wc.plant, mono: true },
-                                { label: "Utilization", value: `${wc.utilizationPct}%`, mono: true },
-                                { label: "Detail", value: bar.detail },
-                              ],
-                            },
-                          ],
-                        });
-                      }}
-                    >
-                      {bar.label}
-                    </div>
-                  ))}
-                </div>
-                <div className="mono num" style={{ textAlign: "right", fontWeight: 700 }}>
-                  {wc.utilizationPct}%
-                </div>
+            {ganttRows.length === 0 ? (
+              <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
+                No active work-center outages or finite-capacity dispatches recorded in this tenant yet.
               </div>
-            ))}
+            ) : (
+              ganttRows.map((wc) => (
+                <div className="gantt-row" key={wc.workCenterId}>
+                  <div>
+                    <div className="mono" style={{ fontWeight: 700, fontSize: "var(--text-xs)" }}>
+                      {wc.workCenterId}
+                    </div>
+                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                      {wc.name}
+                    </div>
+                  </div>
+                  <div className="gantt-track" aria-label={`${wc.name} schedule`}>
+                    {wc.bars.map((bar) => (
+                      <div
+                        key={bar.id}
+                        className={`gantt-bar ${bar.kind}${selectedId === bar.id ? " selected" : ""}`}
+                        style={{ left: `${bar.startPct}%`, width: `${bar.widthPct}%` }}
+                        title={bar.detail}
+                        onClick={() => {
+                          setSelectedId(bar.id);
+                          inspect({
+                            id: bar.id,
+                            kind: bar.kind === "pm-outage" ? "Persistent PM Breakdown" : "APS Scheduled Op",
+                            area: "operations",
+                            title: bar.label,
+                            status: {
+                              label: bar.kind === "pm-outage" ? "Machine Down" : "Scheduled",
+                              tone: bar.kind === "pm-outage" ? "red" : "teal",
+                            },
+                            deepLink: `bomcad://${activeTenant}/operations/planning/cm25/${bar.id}`,
+                            sections: [
+                              {
+                                title: "Work Center Capacity",
+                                items: [
+                                  { label: "Work Center", value: wc.workCenterId, mono: true },
+                                  { label: "Plant", value: wc.plant, mono: true },
+                                  { label: "Utilization", value: `${wc.utilizationPct}%`, mono: true },
+                                  { label: "Detail", value: bar.detail },
+                                ],
+                              },
+                            ],
+                          });
+                        }}
+                      >
+                        {bar.label}
+                      </div>
+                    ))}
+                  </div>
+                  <div className="mono num" style={{ textAlign: "right", fontWeight: 700 }}>
+                    {wc.utilizationPct}%
+                  </div>
+                </div>
+              ))
+            )}
           </div>
         </div>
       )}
@@ -248,7 +454,7 @@ export function PlanningApsView() {
             <span className="badge badge-neutral mono">Q-Stock Excluded from Unrestricted ATP</span>
           </div>
           <DataTable
-            data={DEMO_MD04_ROWS}
+            data={md04Rows}
             columns={md04Columns}
             getRowId={(r) => r.id}
             selectedId={selectedId}

@@ -15,7 +15,6 @@ pub mod phase2_state;
 pub mod phase3_routes;
 pub mod rbac;
 mod review;
-pub mod revisions;
 pub mod routes;
 pub mod state;
 pub mod v2;

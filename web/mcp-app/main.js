@@ -277,7 +277,7 @@ function handleToolResult(result) {
     setLink(null);
     showOverlay(
       "Bomcad 3D Viewer",
-      data.message || "Ask your agent to view a part or model, or drop a .mesh, .glb, or .stl file here.",
+      data.message || "Open a part or assembly, or drop a .mesh, .glb, or .stl file here.",
       { allowBrowse: true },
     );
     return;

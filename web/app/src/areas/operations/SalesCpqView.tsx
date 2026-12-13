@@ -15,7 +15,7 @@ interface QuoteTier {
 }
 
 export function SalesCpqView() {
-  const { activeTenant, inspect, pushToast } = useAppState();
+  const { activeTenant, isLiveServerConnected, inspect, pushToast, reportApiError } = useAppState();
   const [partId, setPartId] = useState("PRT-MNT-401");
   const [customer, setCustomer] = useState("AeroDynamics Systems");
   const [setupCost, setSetupCost] = useState(420);
@@ -54,11 +54,15 @@ export function SalesCpqView() {
       triggerBlobDownload(res.blob, res.filename);
       pushToast({ tone: "ok", title: `Downloaded white-label Quote PDF (${res.filename})` });
     } catch (err) {
-      pushToast({
-        tone: "info",
-        title: "White-label CNC Quantity-Break Quote PDF ready",
-        detail: err instanceof Error ? err.message : "Connect live server to stream binary PDF.",
-      });
+      if (isLiveServerConnected) {
+        reportApiError("Quote PDF export", err);
+      } else {
+        pushToast({
+          tone: "info",
+          title: "White-label CNC Quantity-Break Quote PDF ready",
+          detail: "Local Studio Preview — connect live server to stream binary PDF.",
+        });
+      }
     }
   };
 

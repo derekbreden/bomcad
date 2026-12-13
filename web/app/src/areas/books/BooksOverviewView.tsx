@@ -1,6 +1,8 @@
+import { useQuery } from "@tanstack/react-query";
 import { ArrowDownLeft, ArrowUpRight, FileBarChart2, Landmark, Scale, WifiOff } from "lucide-react";
+import { bomcadApi } from "../../api/client";
 import { DEMO_ACCOUNT_LINES, DEMO_BILLS, DEMO_INVOICES } from "../../data/demoWorkspace";
-import { formatMoney, parseDecimal } from "../../lib/format";
+import { formatMoney, parseDecimal, todayIsoDate, yearStartIsoDate } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 
 interface BooksOverviewViewProps {
@@ -8,25 +10,89 @@ interface BooksOverviewViewProps {
 }
 
 export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps) {
-  const { navigate, inspect, activeTenant } = useAppState();
+  const { navigate, inspect, activeTenant, isLiveServerConnected } = useAppState();
 
-  const checking = DEMO_ACCOUNT_LINES.find((a) => a.code === "1100")?.accrual ?? "0";
-  const ar = DEMO_ACCOUNT_LINES.find((a) => a.code === "1200")?.accrual ?? "0";
-  const ap = DEMO_ACCOUNT_LINES.find((a) => a.code === "2000")?.accrual ?? "0";
-  const cc = DEMO_ACCOUNT_LINES.find((a) => a.code === "2050")?.accrual ?? "0";
-  const rev = DEMO_ACCOUNT_LINES.filter((a) => a.section === "revenue").reduce(
+  const overviewQuery = useQuery({
+    queryKey: ["overview", activeTenant, "books"],
+    queryFn: () => bomcadApi.getOverview(activeTenant, { area: "books" }),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const statementsQuery = useQuery({
+    queryKey: ["books-overview-statements", activeTenant],
+    queryFn: () =>
+      bomcadApi.getStatements(activeTenant, {
+        basis: "accrual",
+        from: yearStartIsoDate(),
+        to: todayIsoDate(),
+      }),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const liveStatements = statementsQuery.data;
+  const liveOverview = overviewQuery.data;
+
+  const liveBs = (liveStatements?.balance_sheet ?? {}) as Record<string, unknown>;
+  const liveIs = (liveStatements?.income_statement ?? {}) as Record<string, unknown>;
+  const liveAssets = (liveBs.assets ?? {}) as Record<string, string>;
+  const liveLiab = (liveBs.liabilities ?? {}) as Record<string, string>;
+
+  const demoChecking = parseDecimal(DEMO_ACCOUNT_LINES.find((a) => a.code === "1100")?.accrual ?? "0");
+  const demoReserve = parseDecimal(DEMO_ACCOUNT_LINES.find((a) => a.code === "1110")?.accrual ?? "0");
+  const demoUndeposited = parseDecimal(DEMO_ACCOUNT_LINES.find((a) => a.code === "1120")?.accrual ?? "0");
+  const demoAr = parseDecimal(DEMO_ACCOUNT_LINES.find((a) => a.code === "1200")?.accrual ?? "0");
+  const demoAp = parseDecimal(DEMO_ACCOUNT_LINES.find((a) => a.code === "2000")?.accrual ?? "0");
+  const demoCc = parseDecimal(DEMO_ACCOUNT_LINES.find((a) => a.code === "2050")?.accrual ?? "0");
+  const demoRev = DEMO_ACCOUNT_LINES.filter((a) => a.section === "revenue").reduce(
     (s, a) => s + parseDecimal(a.accrual),
     0,
   );
-  const cogs = DEMO_ACCOUNT_LINES.filter((a) => a.section === "cogs").reduce(
+  const demoCogs = DEMO_ACCOUNT_LINES.filter((a) => a.section === "cogs").reduce(
     (s, a) => s + parseDecimal(a.accrual),
     0,
   );
-  const opex = DEMO_ACCOUNT_LINES.filter((a) => a.section === "opex").reduce(
+  const demoOpex = DEMO_ACCOUNT_LINES.filter((a) => a.section === "opex").reduce(
     (s, a) => s + parseDecimal(a.accrual),
     0,
   );
-  const netIncome = rev - cogs - opex;
+
+  const checking = isLiveServerConnected
+    ? parseDecimal(
+        (liveOverview?.checking_cash ??
+          liveStatements?.checking_balance ??
+          liveAssets["1100"] ??
+          "0") as string,
+      )
+    : demoChecking;
+  const reserve = isLiveServerConnected ? parseDecimal(liveAssets["1110"] ?? "0") : demoReserve;
+  const undeposited = isLiveServerConnected ? parseDecimal(liveAssets["1120"] ?? "0") : demoUndeposited;
+  const ar = isLiveServerConnected
+    ? parseDecimal((liveOverview?.accounts_receivable ?? liveAssets["1200"] ?? "0") as string)
+    : demoAr;
+  const ap = isLiveServerConnected
+    ? parseDecimal((liveOverview?.accounts_payable ?? liveLiab["2000"] ?? "0") as string)
+    : demoAp;
+  const cc = isLiveServerConnected
+    ? parseDecimal(
+        (liveOverview?.credit_card_balance ??
+          liveStatements?.card_balance ??
+          liveLiab["2050"] ??
+          "0") as string,
+      )
+    : demoCc;
+  const rev = isLiveServerConnected ? parseDecimal((liveIs.total_revenue ?? "0") as string) : demoRev;
+  const opex = isLiveServerConnected ? parseDecimal((liveIs.total_opex ?? "0") as string) : demoOpex;
+  const netIncome = isLiveServerConnected
+    ? parseDecimal((liveOverview?.net_income ?? liveIs.net_income ?? "0") as string)
+    : demoRev - demoCogs - demoOpex;
+  const openInvoices = isLiveServerConnected
+    ? Number(liveOverview?.open_invoices ?? 0)
+    : DEMO_INVOICES.filter((i) => i.status !== "Paid").length;
+  const openBills = isLiveServerConnected
+    ? Number(liveOverview?.open_bills ?? 0)
+    : DEMO_BILLS.filter((b) => b.status === "Open").length;
 
   return (
     <>
@@ -40,7 +106,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
         <div className="view-actions">
           <button type="button" className="btn" onClick={() => navigate("books.money-in")}>
             <ArrowDownLeft size={13} />
-            <span>Friday Batch Billing (42)</span>
+            <span>Friday Batch Billing</span>
           </button>
           <button type="button" className="btn btn-primary" onClick={() => navigate("books.reports")}>
             <FileBarChart2 size={13} />
@@ -57,7 +123,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
               id: "GL-1100",
               kind: "Bank Asset Account",
               area: "books",
-              title: "Operating Checking — First National Bank",
+              title: "Operating Checking",
               status: { label: "Reconciled", tone: "green" },
               deepLink: `bomcad://${activeTenant}/books/accounts/1100`,
               sections: [
@@ -66,7 +132,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                   items: [
                     { label: "GL Code", value: "1100", mono: true },
                     { label: "Current Balance", value: formatMoney(checking), mono: true },
-                    { label: "Undeposited (1120)", value: formatMoney("6420.00"), mono: true },
+                    { label: "Undeposited (1120)", value: formatMoney(undeposited), mono: true },
                   ],
                 },
               ],
@@ -75,21 +141,23 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
         >
           <span className="kpi-label">Checking Cash (1100)</span>
           <span className="kpi-value">{formatMoney(checking)}</span>
-          <span className="kpi-sub">+ $38,500.00 reserve (1110)</span>
+          <span className="kpi-sub">+ {formatMoney(reserve)} reserve (1110)</span>
         </div>
         <div className="kpi-card" onClick={() => navigate("books.money-in")}>
           <span className="kpi-label">Accounts Receivable (1200)</span>
           <span className="kpi-value">{formatMoney(ar)}</span>
-          <span className="kpi-sub">{DEMO_INVOICES.filter((i) => i.status !== "Paid").length} open invoices</span>
+          <span className="kpi-sub">{openInvoices} open invoices</span>
         </div>
         <div className="kpi-card" onClick={() => navigate("books.money-out")}>
           <span className="kpi-label">AP (2000) + Card (2050)</span>
-          <span className="kpi-value">{formatMoney(parseDecimal(ap) + parseDecimal(cc))}</span>
-          <span className="kpi-sub">{DEMO_BILLS.filter((b) => b.status === "Open").length} open bills · CC {formatMoney(cc)}</span>
+          <span className="kpi-value">{formatMoney(ap + cc)}</span>
+          <span className="kpi-sub">{openBills} open bills · CC {formatMoney(cc)}</span>
         </div>
         <div className="kpi-card" onClick={() => navigate("books.reports")}>
           <span className="kpi-label">YTD Net Income (Accrual)</span>
-          <span className="kpi-value money-pos">{formatMoney(netIncome)}</span>
+          <span className={`kpi-value ${netIncome >= 0 ? "money-pos" : "money-neg"}`}>
+            {formatMoney(netIncome)}
+          </span>
           <span className="kpi-sub">Rev {formatMoney(rev)} · OpEx {formatMoney(opex)}</span>
         </div>
       </div>
@@ -111,7 +179,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
           </div>
           <div className="card-body">
             <p style={{ margin: "0 0 10px", fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              42 recurring Friday routes ready for 1-click batch billing + offline field crew visit capture.
+              Recurring Friday routes ready for 1-click batch billing + offline field crew visit capture.
             </p>
             <button type="button" className="btn" onClick={() => navigate("books.money-in")}>Open Money In</button>
           </div>
@@ -122,7 +190,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
           </div>
           <div className="card-body">
             <p style={{ margin: "0 0 10px", fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              1 Undeposited Funds batch ($6,420.00) and 2 unmatched card lines ready to split or rule-match.
+              Undeposited Funds (1120) deposit batching ({formatMoney(undeposited)}) and bank/card feed matching.
             </p>
             <button type="button" className="btn" onClick={() => navigate("books.banking")}>Open Banking</button>
           </div>
@@ -133,7 +201,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
           </div>
           <div className="card-body">
             <p style={{ margin: "0 0 10px", fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              MACRS fixed assets, Haas loan + LOC 2310, payroll tax liability 2230, and 50-state sales tax nexus.
+              MACRS fixed assets, term loans + LOC 2310, payroll tax liability 2230, and 50-state sales tax nexus.
             </p>
             <button type="button" className="btn" onClick={() => navigate("books.assets-tax")}>
               <ArrowUpRight size={13} />
