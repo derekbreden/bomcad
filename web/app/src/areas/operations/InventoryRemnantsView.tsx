@@ -5,19 +5,32 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   Boxes,
+  CalendarClock,
+  CheckCircle2,
+  ClipboardCheck,
+  History,
   Layers,
+  PackageCheck,
   PackagePlus,
+  Plus,
+  RefreshCw,
   RotateCcw,
   ScanLine,
   Scissors,
+  Search,
   ShieldCheck,
+  ShoppingCart,
+  SlidersHorizontal,
+  Trash2,
   Upload,
+  XCircle,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { DrawerModal } from "../../components/DrawerModal";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import {
+  DEMO_ENGINEERING_PARTS,
   DEMO_REMNANTS,
   DEMO_STOCK_POSITIONS,
   type DemoBarRemnant,
@@ -32,7 +45,20 @@ import { fileToBase64, formatMoney, parseDecimal, todayIsoDate } from "../../lib
 import { hasNativeBarcodeScanner, scanBarcodeNative } from "../../lib/nativeBridge";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState } from "../../state/AppStateContext";
-import type { StatusTone } from "../../types/domain";
+import type {
+  ItemRecord,
+  PlantRecord,
+  PoLineRecord,
+  PurchaseOrderRecord,
+  PurchaseRequisitionRecord,
+  StatusTone,
+  StockMovementDto,
+  VendorRecord,
+} from "../../types/domain";
+
+type InvSubtab = "shelf" | "purchasing" | "remnants" | "movements" | "reconcile" | "hana-mmbe";
+type ShelfQuickFilter = "all" | "low_or_out" | "on_order";
+type PoItemCategory = "stock" | "non_stock" | "service";
 
 type StockBucketCode =
   | "Unrestricted"
@@ -78,18 +104,100 @@ interface BarRemnantRow {
   status: RemnantStatusCode;
 }
 
-const BUCKET_META: Record<StockBucketCode, { label: string; badgeClass: string; tone: StatusTone }> = {
-  Unrestricted: { label: "Unrestricted", badgeClass: "badge-green", tone: "green" },
-  QualityInspection: { label: "Quality Inspection", badgeClass: "badge-amber", tone: "amber" },
-  Quarantine: { label: "Quarantine", badgeClass: "badge-red", tone: "red" },
-  Blocked: { label: "Blocked", badgeClass: "badge-red", tone: "red" },
-  ProjectQStock: { label: "Project Q-Stock", badgeClass: "badge-blue", tone: "blue" },
-  SalesOrderEStock: { label: "Sales Order E-Stock", badgeClass: "badge-teal", tone: "teal" },
-  AtSubcontractor: { label: "At Subcontractor (O)", badgeClass: "badge-orange", tone: "orange" },
-  InTransit: { label: "In Transit", badgeClass: "badge-blue", tone: "blue" },
-  VendorConsignmentKStock: { label: "Consignment (K)", badgeClass: "badge-amber", tone: "amber" },
-  CustomerReturns: { label: "Customer Returns", badgeClass: "badge-red", tone: "red" },
-  Unknown: { label: "Restricted / Other", badgeClass: "badge-neutral", tone: "neutral" },
+interface ExtendedPoLineRecord extends PoLineRecord {
+  item_category?: PoItemCategory | string;
+  expense_account?: string;
+  cost_center?: string;
+  vendor_promise_date?: string;
+}
+
+interface ExtendedPoRecord extends Omit<PurchaseOrderRecord, "lines"> {
+  lines: ExtendedPoLineRecord[];
+}
+
+interface NewPoLineDraft {
+  item_category: PoItemCategory;
+  item_id: string;
+  description: string;
+  qty_ordered: string;
+  unit: string;
+  unit_cost: string;
+  expense_account: string;
+  vendor_promise_date: string;
+}
+
+interface ShelfPartRow {
+  partId: string;
+  sku: string;
+  name: string;
+  category: string;
+  unit: string;
+  onHand: number;
+  available: number;
+  onOrder: number;
+  reorderPoint: number;
+  unitCost: string;
+  totalValue: number;
+  status: "in_stock" | "low_stock" | "out_of_stock";
+  positions: StockPositionRow[];
+  openPos: Array<{ poId: string; vendorName: string; openQty: number; expectedDate?: string }>;
+}
+
+const UNIT_OPTIONS = ["ea", "in", "ft", "mm", "lb", "kg", "hr", "set", "pack", "gal", "l"] as const;
+
+const EXPENSE_ACCOUNT_PRESETS = [
+  { code: "6320", label: "6320 Shop Supplies" },
+  { code: "6200", label: "6200 Tooling & Consumables" },
+  { code: "5200", label: "5200 Outside Processing" },
+  { code: "6100", label: "6100 Shop Operations & Utilities" },
+  { code: "6500", label: "6500 General & Admin Expense" },
+] as const;
+
+const BUCKET_META: Record<
+  StockBucketCode,
+  { label: string; plainLabel: string; badgeClass: string; tone: StatusTone }
+> = {
+  Unrestricted: { label: "Unrestricted", plainLabel: "On Shelf", badgeClass: "badge-green", tone: "green" },
+  QualityInspection: {
+    label: "Quality Inspection",
+    plainLabel: "In Inspection",
+    badgeClass: "badge-amber",
+    tone: "amber",
+  },
+  Quarantine: { label: "Quarantine", plainLabel: "Quarantine Hold", badgeClass: "badge-red", tone: "red" },
+  Blocked: { label: "Blocked", plainLabel: "Blocked", badgeClass: "badge-red", tone: "red" },
+  ProjectQStock: {
+    label: "Project Q-Stock",
+    plainLabel: "Reserved for Project",
+    badgeClass: "badge-blue",
+    tone: "blue",
+  },
+  SalesOrderEStock: {
+    label: "Sales Order E-Stock",
+    plainLabel: "Reserved for Customer Order",
+    badgeClass: "badge-teal",
+    tone: "teal",
+  },
+  AtSubcontractor: {
+    label: "At Subcontractor (O)",
+    plainLabel: "Out at Finishing Vendor",
+    badgeClass: "badge-orange",
+    tone: "orange",
+  },
+  InTransit: { label: "In Transit", plainLabel: "In Transit", badgeClass: "badge-blue", tone: "blue" },
+  VendorConsignmentKStock: {
+    label: "Consignment (K)",
+    plainLabel: "Supplier Consignment",
+    badgeClass: "badge-amber",
+    tone: "amber",
+  },
+  CustomerReturns: {
+    label: "Customer Returns",
+    plainLabel: "Customer Return",
+    badgeClass: "badge-red",
+    tone: "red",
+  },
+  Unknown: { label: "Restricted / Other", plainLabel: "Other Hold", badgeClass: "badge-neutral", tone: "neutral" },
 };
 
 const REMNANT_STATUS_META: Record<RemnantStatusCode, { label: string; badgeClass: string; tone: StatusTone }> = {
@@ -99,11 +207,109 @@ const REMNANT_STATUS_META: Record<RemnantStatusCode, { label: string; badgeClass
   ScrappedStub: { label: "Scrapped Stub", badgeClass: "badge-red", tone: "red" },
 };
 
-/**
- * Decodes Rust `StockBucket` tagged wire format (`{ kind, wbs_id?, vendor_id?, sales_order_id? }`),
- * externally-tagged enum objects, and string forms without EVER mislabeling restricted buckets as
- * green `"Unrestricted"`.
- */
+const DEMO_PURCHASE_ORDERS: ExtendedPoRecord[] = [
+  {
+    id: "PO-4418",
+    company: "US01",
+    plant_id: "US01-01",
+    vendor_id: "VEND-TK-01",
+    order_date: "2026-05-04",
+    expected_date: "2026-05-21",
+    currency: "USD",
+    status: "issued",
+    lines: [
+      {
+        line_no: 10,
+        item_id: "PRT-CVR-402",
+        description: "Bearing Seal Cover Plate (304SS Blank)",
+        unit_cost: "52.10",
+        unit: "ea",
+        qty_ordered: "40",
+        qty_received: "0",
+        item_category: "stock",
+        vendor_promise_date: "2026-05-21",
+      },
+    ],
+  },
+];
+
+const DEMO_REQUISITIONS: PurchaseRequisitionRecord[] = [
+  {
+    id: "PR-2026-309",
+    company: "US01",
+    plant_id: "US01-01",
+    item_id: "PRT-BRG-6004",
+    qty: "50",
+    unit: "ea",
+    needed_date: "2026-05-24",
+    preferred_vendor_id: "VEND-TK-01",
+    status: "open",
+  },
+];
+
+const DEMO_VENDORS: VendorRecord[] = [
+  { id: "VEND-TK-01", company: "US01", code: "TK-METAL", name: "OnlineMetals / ThyssenKrupp", currency: "USD" },
+  { id: "VEND-ANO-02", company: "US01", code: "MW-ANO", name: "Midwest Anodize & Plating LLC", currency: "USD" },
+];
+
+function addDaysIso(isoDate: string, days: number): string {
+  const base = isoDate && /^\d{4}-\d{2}-\d{2}$/.test(isoDate) ? new Date(`${isoDate}T00:00:00Z`) : new Date();
+  base.setUTCDate(base.getUTCDate() + days);
+  return base.toISOString().slice(0, 10);
+}
+
+function formatItemCategoryLabel(kind?: string): string {
+  switch ((kind ?? "").toLowerCase()) {
+    case "manufactured":
+      return "Manufactured";
+    case "purchased":
+      return "Purchased";
+    case "raw_bar_stock":
+      return "Bar Stock";
+    case "service":
+      return "Service";
+    case "non_inventory":
+      return "Non-Stock";
+    case "phantom":
+      return "Subassembly";
+    default:
+      return kind ? kind.replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()) : "Part";
+  }
+}
+
+function formatQty(val: number): string {
+  if (!Number.isFinite(val)) return "0";
+  return Math.abs(val - Math.round(val)) < 1e-6 ? String(Math.round(val)) : val.toFixed(2);
+}
+
+function formatPoStatus(status?: string): { label: string; badgeClass: string; tone: StatusTone } {
+  const s = (status ?? "issued").toLowerCase();
+  if (s === "received" || s === "closed") return { label: "Received", badgeClass: "badge-green", tone: "green" };
+  if (s === "partially_received") return { label: "Partially Received", badgeClass: "badge-amber", tone: "amber" };
+  if (s === "cancelled") return { label: "Cancelled", badgeClass: "badge-red", tone: "red" };
+  if (s === "draft") return { label: "Draft", badgeClass: "badge-neutral", tone: "neutral" };
+  return { label: "Open", badgeClass: "badge-teal", tone: "teal" };
+}
+
+function isOpenPoStatus(status?: string): boolean {
+  const s = (status ?? "issued").toLowerCase();
+  return s !== "received" && s !== "closed" && s !== "cancelled";
+}
+
+function formatMovementLabel(typeOrCode: string): string {
+  const key = typeOrCode.trim().toUpperCase();
+  if (key === "101" || key.includes("GOODSRECEIPTPO")) return "Receive Stock (101)";
+  if (key === "101-WO" || key.includes("GOODSRECEIPTFROMORDER")) return "Finished Goods Receipt (101-WO)";
+  if (key === "101-SUB") return "Receive from Vendor (101-SUB)";
+  if (key === "261" || key.includes("GOODSISSUETOORDER")) return "Issue to Work Order (261)";
+  if (key === "311" || key.includes("TRANSFER")) return "Location Transfer (311)";
+  if (key === "541" || key.includes("SUBCONTRACT")) return "Ship to Subcontractor (541)";
+  if (key === "601" || key.includes("DELIVERY")) return "Customer Shipment (601)";
+  if (key === "701" || key.includes("CYCLE") || key.includes("ADJUST")) return "Cycle Count Adjustment (701)";
+  if (key === "551" || key.includes("SCRAP")) return "Scrap Write-Off (551)";
+  return typeOrCode;
+}
+
 function normalizeBucket(raw: unknown): { bucket: StockBucketCode; qualifier?: string } {
   const mapKindString = (rawKind: string, qualifier?: string): { bucket: StockBucketCode; qualifier?: string } => {
     const norm = rawKind.trim().toLowerCase().replace(/[\s-]+/g, "_");
@@ -126,11 +332,7 @@ function normalizeBucket(raw: unknown): { bucket: StockBucketCode; qualifier?: s
       const q = qualifier ?? (rawKind.includes(":") ? rawKind.split(":").slice(1).join(":") : undefined);
       return { bucket: "SalesOrderEStock", qualifier: q };
     }
-    if (
-      norm === "at_subcontractor" ||
-      norm === "atsubcontractor" ||
-      norm.startsWith("at_subcontractor:")
-    ) {
+    if (norm === "at_subcontractor" || norm === "atsubcontractor" || norm.startsWith("at_subcontractor:")) {
       const q = qualifier ?? (rawKind.includes(":") ? rawKind.split(":").slice(1).join(":") : undefined);
       return { bucket: "AtSubcontractor", qualifier: q };
     }
@@ -150,10 +352,7 @@ function normalizeBucket(raw: unknown): { bucket: StockBucketCode; qualifier?: s
     return { bucket: "Unknown", qualifier: rawKind };
   };
 
-  if (typeof raw === "string") {
-    return mapKindString(raw);
-  }
-
+  if (typeof raw === "string") return mapKindString(raw);
   if (raw && typeof raw === "object") {
     const obj = raw as Record<string, unknown>;
     if (typeof obj.kind === "string") {
@@ -172,9 +371,8 @@ function normalizeBucket(raw: unknown): { bucket: StockBucketCode; qualifier?: s
       const variant = keys[0];
       const inner = obj[variant];
       let qualifier: string | undefined;
-      if (typeof inner === "string") {
-        qualifier = inner;
-      } else if (inner && typeof inner === "object") {
+      if (typeof inner === "string") qualifier = inner;
+      else if (inner && typeof inner === "object") {
         const innerObj = inner as Record<string, unknown>;
         if (typeof innerObj.wbs_id === "string") qualifier = innerObj.wbs_id;
         else if (typeof innerObj.vendor_id === "string") qualifier = innerObj.vendor_id;
@@ -183,7 +381,6 @@ function normalizeBucket(raw: unknown): { bucket: StockBucketCode; qualifier?: s
       return mapKindString(variant, qualifier);
     }
   }
-
   return { bucket: "Unknown" };
 }
 
@@ -192,24 +389,16 @@ function formatCrossSection(raw: unknown, fallback: string): string {
   if (raw && typeof raw === "object") {
     const cs = raw as Record<string, unknown>;
     const shape = String(cs.shape ?? "").toLowerCase();
-    if (shape === "round" && cs.diameter_in !== undefined) {
-      return `Ø${String(cs.diameter_in)}" Round`;
-    }
-    if (shape === "square" && cs.side_in !== undefined) {
-      return `${String(cs.side_in)}" × ${String(cs.side_in)}" Square`;
-    }
+    if (shape === "round" && cs.diameter_in !== undefined) return `Ø${String(cs.diameter_in)}" Round`;
+    if (shape === "square" && cs.side_in !== undefined) return `${String(cs.side_in)}" × ${String(cs.side_in)}" Square`;
     if (shape === "rectangle" && cs.width_in !== undefined && cs.thickness_in !== undefined) {
       return `${String(cs.width_in)}" × ${String(cs.thickness_in)}" Rect`;
     }
-    if (shape === "hex" && cs.across_flats_in !== undefined) {
-      return `${String(cs.across_flats_in)}" Hex`;
-    }
+    if (shape === "hex" && cs.across_flats_in !== undefined) return `${String(cs.across_flats_in)}" Hex`;
     if (shape === "tube" && cs.od_in !== undefined && cs.wall_in !== undefined) {
       return `Ø${String(cs.od_in)}" × ${String(cs.wall_in)}" Wall Tube`;
     }
-    if (shape === "custom_area" && cs.area_sq_in !== undefined) {
-      return `${String(cs.area_sq_in)} in²`;
-    }
+    if (shape === "custom_area" && cs.area_sq_in !== undefined) return `${String(cs.area_sq_in)} in²`;
   }
   return fallback;
 }
@@ -249,8 +438,8 @@ function extractLiveStock(raw: Record<string, unknown> | undefined): StockPositi
     return {
       id: `${String(pos.part_id ?? idx)}-${String(pos.plant ?? "")}-${String(pos.storage_location ?? "")}-${decoded.bucket}-${idx}`,
       partId: String(pos.part_id ?? ""),
-      plant: String(pos.plant ?? "US-01"),
-      storageLocation: String(pos.storage_location ?? "RAW"),
+      plant: String(pos.plant ?? ""),
+      storageLocation: String(pos.storage_location ?? "MAIN"),
       bucket: decoded.bucket,
       bucketQualifier: decoded.qualifier,
       lotId: String(pos.lot_id ?? pos.serial_no ?? "—"),
@@ -271,15 +460,10 @@ function extractLiveRemnants(raw: Record<string, unknown> | undefined): BarRemna
     const remainingNum = parseDecimal(String(r.remaining_length_in ?? "0"));
     const rawStatus = String(r.status ?? "available").toLowerCase();
     let status: RemnantStatusCode;
-    if (rawStatus.includes("scrapped")) {
-      status = "ScrappedStub";
-    } else if (rawStatus.includes("consum") || remainingNum <= 0) {
-      status = "Consumed";
-    } else if (rawStatus.includes("alloc")) {
-      status = "Allocated";
-    } else {
-      status = "Available";
-    }
+    if (rawStatus.includes("scrapped")) status = "ScrappedStub";
+    else if (rawStatus.includes("consum") || remainingNum <= 0) status = "Consumed";
+    else if (rawStatus.includes("alloc")) status = "Allocated";
+    else status = "Available";
 
     const rawMtr = r.mtr_attachment_id ?? r.mtr_id ?? r.mtr_ref;
     const mtrId = typeof rawMtr === "string" && rawMtr.trim().length > 0 ? rawMtr.trim() : null;
@@ -297,6 +481,19 @@ function extractLiveRemnants(raw: Record<string, unknown> | undefined): BarRemna
       status,
     };
   });
+}
+
+function createEmptyPoLine(expectedDate: string): NewPoLineDraft {
+  return {
+    item_category: "stock",
+    item_id: "",
+    description: "",
+    qty_ordered: "10",
+    unit: "ea",
+    unit_cost: "0.00",
+    expense_account: "6320",
+    vendor_promise_date: expectedDate,
+  };
 }
 
 export function InventoryRemnantsView() {
@@ -327,20 +524,27 @@ export function InventoryRemnantsView() {
 
   const shouldDefaultHana = isOfflineBkq || (isLiveServerConnected && hanaMeta.active);
 
-  const [subtab, setSubtab] = useState<"ledger-remnants" | "hana-mmbe">(
-    shouldDefaultHana ? "hana-mmbe" : "ledger-remnants",
-  );
+  const [subtab, setSubtab] = useState<InvSubtab>(shouldDefaultHana ? "hana-mmbe" : "shelf");
+  const [shelfSearch, setShelfSearch] = useState("");
+  const [shelfFilter, setShelfFilter] = useState<ShelfQuickFilter>("all");
+  const [mvtPartFilter, setMvtPartFilter] = useState("");
   const [mmbeFilter, setMmbeFilter] = useState<string>("all");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  // Offline preview state
   const [previewRemnants, setPreviewRemnants] = useState<BarRemnantRow[]>(() =>
     mapDemoRemnants(DEMO_REMNANTS),
   );
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [previewPos, setPreviewPos] = useState<ExtendedPoRecord[]>(DEMO_PURCHASE_ORDERS);
+  const [previewReqs, setPreviewReqs] = useState<PurchaseRequisitionRecord[]>(DEMO_REQUISITIONS);
+
+  // Bar Remnant saw cut inline inputs
   const [cutOrderId, setCutOrderId] = useState("WO-8821");
   const [cutBlankCount, setCutBlankCount] = useState("1");
   const [cutLengthIn, setCutLengthIn] = useState("6.250000");
   const [sawKerfOverrideIn, setSawKerfOverrideIn] = useState("0.125000");
 
-  // Drawer 1: Receive Bar Stock + MTR (`POST /ledger/remnants/receive`)
+  // Modal: Receive Bar Stock + MTR (`POST /ledger/remnants/receive`)
   const [receiveDrawerOpen, setReceiveDrawerOpen] = useState(false);
   const [rcvRemnantId, setRcvRemnantId] = useState(() => `REM-${Date.now().toString().slice(-6)}`);
   const [rcvPartId, setRcvPartId] = useState("BAR-6061-T6");
@@ -360,7 +564,7 @@ export function InventoryRemnantsView() {
   const [rcvReference, setRcvReference] = useState("PO-BAR-RCV");
   const [submittingReceive, setSubmittingReceive] = useState(false);
 
-  // Drawer 2: Return Drop Remnant (`POST /ops/work-orders/{id}/remnant-return`)
+  // Modal: Return Drop Remnant (`POST /ops/work-orders/{id}/remnant-return`)
   const [returnDrawerOpen, setReturnDrawerOpen] = useState(false);
   const [retWorkOrderId, setRetWorkOrderId] = useState("WO-8821");
   const [retRemnantId, setRetRemnantId] = useState("");
@@ -369,9 +573,10 @@ export function InventoryRemnantsView() {
   const [retNotes, setRetNotes] = useState("Usable saw drop returned from CNC job");
   const [submittingReturn, setSubmittingReturn] = useState(false);
 
-  // Drawer 3: Post Stock Movement (`POST /ledger/movements` including 541 / 101-SUB / 531)
+  // Modal: Quick Receive (101) / Adjust (701) / Full Post Stock Movement (`POST /ledger/movements`)
   const [movementDrawerOpen, setMovementDrawerOpen] = useState(false);
-  const [mvtType, setMvtType] = useState<string>("541");
+  const [movementQuickMode, setMovementQuickMode] = useState<"full" | "receive" | "adjust">("full");
+  const [mvtType, setMvtType] = useState<string>("101");
   const [mvtPartId, setMvtPartId] = useState("");
   const [mvtPlant, setMvtPlant] = useState("");
   const [mvtSloc, setMvtSloc] = useState("MAIN");
@@ -387,31 +592,125 @@ export function InventoryRemnantsView() {
   const [mvtReason, setMvtReason] = useState("");
   const [submittingMovement, setSubmittingMovement] = useState(false);
 
+  // Modal: New Purchase Order (`POST /master/purchase-orders`)
+  const [newPoOpen, setNewPoOpen] = useState(false);
+  const [newPoId, setNewPoId] = useState("");
+  const [newPoVendorId, setNewPoVendorId] = useState("");
+  const [newPoPlantId, setNewPoPlantId] = useState("");
+  const [newPoExpectedDate, setNewPoExpectedDate] = useState(() => addDaysIso(todayIsoDate(), 7));
+  const [newPoLines, setNewPoLines] = useState<NewPoLineDraft[]>(() => [
+    createEmptyPoLine(addDaysIso(todayIsoDate(), 7)),
+  ]);
+  const [submittingPo, setSubmittingPo] = useState(false);
+
+  // Modal: Receive Purchase Order (`POST /procure/purchase-orders/{id}/receive`)
+  const [receivingPo, setReceivingPo] = useState<ExtendedPoRecord | null>(null);
+  const [receivePoQtys, setReceivePoQtys] = useState<Record<number, string>>({});
+  const [receivePoSloc, setReceivePoSloc] = useState("MAIN");
+  const [receivePoNote, setReceivePoNote] = useState("");
+  const [submittingPoReceive, setSubmittingPoReceive] = useState(false);
+
+  // Modal: Reschedule Purchase Order (`POST /procure/purchase-orders/{id}/reschedule`)
+  const [reschedulingPo, setReschedulingPo] = useState<ExtendedPoRecord | null>(null);
+  const [reschedulePoDate, setReschedulePoDate] = useState("");
+  const [reschedulePoReason, setReschedulePoReason] = useState("Supplier expedited delivery");
+  const [submittingPoReschedule, setSubmittingPoReschedule] = useState(false);
+
+  // Modal: Cancel Purchase Order (`POST /procure/purchase-orders/{id}/cancel`)
+  const [cancellingPo, setCancellingPo] = useState<ExtendedPoRecord | null>(null);
+  const [cancelPoReason, setCancelPoReason] = useState("Order no longer needed");
+  const [submittingPoCancel, setSubmittingPoCancel] = useState(false);
+
+  // Requisition vendor override for 1-click Convert to PO
+  const [reqVendorOverride, setReqVendorOverride] = useState<Record<string, string>>({});
+  const [convertingReqId, setConvertingReqId] = useState<string | null>(null);
+
   useEffect(() => {
     const wantHana =
       (!isLiveServerConnected && isHanaSandboxTenant(activeTenant)) ||
       (isLiveServerConnected && hanaMeta.active);
-    setSubtab(wantHana ? "hana-mmbe" : "ledger-remnants");
+    setSubtab(wantHana ? "hana-mmbe" : "shelf");
     setMmbeFilter("all");
+    setShelfSearch("");
+    setShelfFilter("all");
   }, [activeTenant, isLiveServerConnected, hanaMeta.active]);
 
   useEffect(() => {
     if (subtab === "hana-mmbe" && !profileConfig.showHanaTabs) {
-      setSubtab("ledger-remnants");
+      setSubtab("shelf");
     }
   }, [subtab, profileConfig.showHanaTabs]);
+
+  // Live queries
+  const itemsQuery = useQuery({
+    queryKey: ["master", activeTenant, "items"],
+    queryFn: () => bomcadApi.listMaster<ItemRecord>(activeTenant, "items", { include_archived: false }),
+    enabled: liveAuthenticated && (subtab === "shelf" || subtab === "purchasing" || subtab === "movements"),
+    retry: false,
+  });
 
   const stockQuery = useQuery({
     queryKey: ["ledger-stock", activeTenant],
     queryFn: () => bomcadApi.getStockLedger(activeTenant, { company: activeCompany }),
-    enabled: liveAuthenticated && subtab === "ledger-remnants",
+    enabled:
+      liveAuthenticated &&
+      (subtab === "shelf" || subtab === "remnants" || subtab === "movements" || subtab === "reconcile"),
+    retry: false,
+  });
+
+  const posQuery = useQuery({
+    queryKey: ["master", activeTenant, "purchase-orders"],
+    queryFn: () =>
+      bomcadApi.listMaster<ExtendedPoRecord>(activeTenant, "purchase-orders", { include_archived: false }),
+    enabled: liveAuthenticated && (subtab === "shelf" || subtab === "purchasing"),
+    retry: false,
+  });
+
+  const vendorsQuery = useQuery({
+    queryKey: ["master", activeTenant, "vendors"],
+    queryFn: () => bomcadApi.listMaster<VendorRecord>(activeTenant, "vendors", { include_archived: false }),
+    enabled: liveAuthenticated && (subtab === "shelf" || subtab === "purchasing"),
+    retry: false,
+  });
+
+  const plantsQuery = useQuery({
+    queryKey: ["master", activeTenant, "plants"],
+    queryFn: () => bomcadApi.listMaster<PlantRecord>(activeTenant, "plants", { include_archived: false }),
+    enabled: liveAuthenticated && (subtab === "shelf" || subtab === "purchasing"),
+    retry: false,
+  });
+
+  const reqsQuery = useQuery({
+    queryKey: ["master", activeTenant, "requisitions"],
+    queryFn: () =>
+      bomcadApi.listMaster<PurchaseRequisitionRecord>(activeTenant, "requisitions", { include_archived: false }),
+    enabled: liveAuthenticated && subtab === "purchasing",
     retry: false,
   });
 
   const remnantsQuery = useQuery({
     queryKey: ["ledger-remnants", activeTenant],
     queryFn: () => bomcadApi.getRemnants(activeTenant, { company: activeCompany }),
-    enabled: liveAuthenticated && subtab === "ledger-remnants",
+    enabled: liveAuthenticated && subtab === "remnants",
+    retry: false,
+  });
+
+  const movementsQuery = useQuery({
+    queryKey: ["ledger-movements", activeTenant, mvtPartFilter],
+    queryFn: () =>
+      bomcadApi.getLedgerMovements(activeTenant, {
+        company: activeCompany,
+        part_id: mvtPartFilter.trim() || undefined,
+        limit: 200,
+      }),
+    enabled: liveAuthenticated && subtab === "movements",
+    retry: false,
+  });
+
+  const reconcileQuery = useQuery({
+    queryKey: ["ledger-reconcile", activeTenant],
+    queryFn: () => bomcadApi.getLedgerReconcile(activeTenant, activeCompany),
+    enabled: liveAuthenticated && subtab === "reconcile",
     retry: false,
   });
 
@@ -429,21 +728,81 @@ export function InventoryRemnantsView() {
     retry: false,
   });
 
-  useQueryErrorToast(
-    "Stock ledger query",
-    stockQuery.error,
-    liveAuthenticated && subtab === "ledger-remnants",
-  );
-  useQueryErrorToast(
-    "Bar remnants query",
-    remnantsQuery.error,
-    liveAuthenticated && subtab === "ledger-remnants",
-  );
-  useQueryErrorToast(
-    "HANA special stock query",
-    hanaSpecialStockQuery.error,
-    liveAuthenticated && subtab === "hana-mmbe",
-  );
+  useQueryErrorToast("Stock ledger", stockQuery.error, liveAuthenticated && subtab === "shelf");
+  useQueryErrorToast("Purchase orders", posQuery.error, liveAuthenticated && subtab === "purchasing");
+  useQueryErrorToast("Bar remnants", remnantsQuery.error, liveAuthenticated && subtab === "remnants");
+  useQueryErrorToast("Stock movements", movementsQuery.error, liveAuthenticated && subtab === "movements");
+  useQueryErrorToast("Inventory GL proof", reconcileQuery.error, liveAuthenticated && subtab === "reconcile");
+  useQueryErrorToast("HANA special stock", hanaSpecialStockQuery.error, liveAuthenticated && subtab === "hana-mmbe");
+
+  const itemsList = useMemo<ItemRecord[]>(() => {
+    if (isLiveServerConnected) {
+      return (itemsQuery.data?.items ?? []).filter((i) => !i.archived).map((i) => i.data);
+    }
+    return DEMO_ENGINEERING_PARTS.map((p) => ({
+      id: p.id,
+      company: activeCompany,
+      sku: p.id,
+      name: p.name,
+      kind: p.category === "Purchased" ? "purchased" : "manufactured",
+      base_unit: "ea",
+      standard_unit_cost_6dp: p.unitCost,
+      default_sell_price: p.unitCost,
+      plant_mrp: {
+        "US01-01": {
+          reorder_point: p.id === "PRT-CVR-402" ? "12" : p.id === "PRT-SHF-405" ? "8" : "5",
+          safety_stock: "5",
+        },
+      },
+    }));
+  }, [itemsQuery.data, isLiveServerConnected, activeCompany]);
+
+  const vendorsList = useMemo<VendorRecord[]>(() => {
+    if (isLiveServerConnected) {
+      return (vendorsQuery.data?.items ?? []).filter((v) => !v.archived).map((v) => v.data);
+    }
+    return DEMO_VENDORS;
+  }, [vendorsQuery.data, isLiveServerConnected]);
+
+  const vendorNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const v of vendorsList) {
+      map.set(v.id, v.name || v.code || v.id);
+    }
+    return map;
+  }, [vendorsList]);
+
+  const plantsList = useMemo<PlantRecord[]>(() => {
+    if (isLiveServerConnected) {
+      return (plantsQuery.data?.items ?? []).filter((p) => !p.archived).map((p) => p.data);
+    }
+    return [
+      {
+        plant_id: "US01-01",
+        company: activeCompany,
+        name: "Main Shop",
+        country_iso2: "US",
+        timezone: "America/Chicago",
+        calendar_code: "US_STD",
+      },
+    ];
+  }, [plantsQuery.data, isLiveServerConnected, activeCompany]);
+
+  const defaultPlantId = plantsList[0]?.plant_id ?? `${activeCompany}-01`;
+
+  const purchaseOrders = useMemo<ExtendedPoRecord[]>(() => {
+    if (isLiveServerConnected) {
+      return (posQuery.data?.items ?? []).filter((p) => !p.archived).map((p) => p.data);
+    }
+    return previewPos;
+  }, [posQuery.data, isLiveServerConnected, previewPos]);
+
+  const requisitions = useMemo<PurchaseRequisitionRecord[]>(() => {
+    if (isLiveServerConnected) {
+      return (reqsQuery.data?.items ?? []).filter((r) => !r.archived).map((r) => r.data);
+    }
+    return previewReqs;
+  }, [reqsQuery.data, isLiveServerConnected, previewReqs]);
 
   const stockPositions = useMemo<StockPositionRow[]>(() => {
     const live = extractLiveStock(stockQuery.data);
@@ -457,7 +816,200 @@ export function InventoryRemnantsView() {
     return isLiveServerConnected ? [] : previewRemnants;
   }, [remnantsQuery.data, isLiveServerConnected, previewRemnants]);
 
-  // 100% Live HANA MMBE rows when live (NEVER falling back to BKQ_SPECIAL_STOCK_ROWS!)
+  // Joined Screen 1 dataset: master/items + ledger/stock + open master/purchase-orders lines
+  const shelfRows = useMemo<ShelfPartRow[]>(() => {
+    const byPart = new Map<string, ShelfPartRow>();
+
+    for (const item of itemsList) {
+      const mrpMap = item.plant_mrp ?? {};
+      const firstMrp = Object.values(mrpMap)[0];
+      const reorderRaw = firstMrp?.reorder_point ?? firstMrp?.safety_stock ?? "0";
+      const reorderPoint = Math.max(0, parseDecimal(String(reorderRaw)));
+      byPart.set(item.id, {
+        partId: item.id,
+        sku: item.sku || item.id,
+        name: item.name || item.id,
+        category: formatItemCategoryLabel(item.kind),
+        unit: item.base_unit || "ea",
+        onHand: 0,
+        available: 0,
+        onOrder: 0,
+        reorderPoint,
+        unitCost: item.standard_unit_cost_6dp || "0.00",
+        totalValue: 0,
+        status: "out_of_stock",
+        positions: [],
+        openPos: [],
+      });
+    }
+
+    for (const pos of stockPositions) {
+      let row = byPart.get(pos.partId);
+      if (!row) {
+        row = {
+          partId: pos.partId,
+          sku: pos.partId,
+          name: pos.partId,
+          category: "Tracked Stock",
+          unit: pos.unit || "ea",
+          onHand: 0,
+          available: 0,
+          onOrder: 0,
+          reorderPoint: 0,
+          unitCost: pos.unitCost || "0.00",
+          totalValue: 0,
+          status: "out_of_stock",
+          positions: [],
+          openPos: [],
+        };
+        byPart.set(pos.partId, row);
+      }
+      row.onHand += parseDecimal(pos.onHand);
+      row.available += parseDecimal(pos.available);
+      row.totalValue += parseDecimal(pos.totalValue);
+      if (parseDecimal(row.unitCost) <= 0 && parseDecimal(pos.unitCost) > 0) {
+        row.unitCost = pos.unitCost;
+      }
+      row.positions.push(pos);
+    }
+
+    for (const po of purchaseOrders) {
+      if (!isOpenPoStatus(po.status)) continue;
+      const vendorName = vendorNameById.get(po.vendor_id) ?? po.vendor_id;
+      for (const line of po.lines ?? []) {
+        const cat = String(line.item_category ?? "stock").toLowerCase();
+        if (cat === "non_stock" || cat === "service") continue;
+        const openQty = Math.max(0, parseDecimal(line.qty_ordered) - parseDecimal(line.qty_received ?? "0"));
+        if (openQty <= 0) continue;
+        let row = byPart.get(line.item_id);
+        if (!row) {
+          row = {
+            partId: line.item_id,
+            sku: line.item_id,
+            name: line.description || line.item_id,
+            category: "Purchased",
+            unit: line.unit || "ea",
+            onHand: 0,
+            available: 0,
+            onOrder: 0,
+            reorderPoint: 0,
+            unitCost: line.unit_cost || "0.00",
+            totalValue: 0,
+            status: "out_of_stock",
+            positions: [],
+            openPos: [],
+          };
+          byPart.set(line.item_id, row);
+        }
+        row.onOrder += openQty;
+        row.openPos.push({
+          poId: po.id,
+          vendorName,
+          openQty,
+          expectedDate: line.vendor_promise_date || po.expected_date,
+        });
+      }
+    }
+
+    const out = Array.from(byPart.values()).map((row) => {
+      let status: ShelfPartRow["status"] = "in_stock";
+      if (row.onHand <= 0) {
+        status = "out_of_stock";
+      } else if ((row.reorderPoint > 0 && row.onHand <= row.reorderPoint) || row.available <= 0) {
+        status = "low_stock";
+      }
+      return { ...row, status };
+    });
+
+    out.sort((a, b) => {
+      const rank = { out_of_stock: 0, low_stock: 1, in_stock: 2 };
+      const diff = rank[a.status] - rank[b.status];
+      return diff !== 0 ? diff : a.name.localeCompare(b.name);
+    });
+    return out;
+  }, [itemsList, stockPositions, purchaseOrders, vendorNameById]);
+
+  const shelfStats = useMemo(() => {
+    const totalParts = shelfRows.length;
+    const inStock = shelfRows.filter((r) => r.status === "in_stock").length;
+    const lowOrOut = shelfRows.filter((r) => r.status === "low_stock" || r.status === "out_of_stock").length;
+    const openPoCount = purchaseOrders.filter((po) => isOpenPoStatus(po.status)).length;
+    const totalUnitsOnOrder = shelfRows.reduce((acc, r) => acc + r.onOrder, 0);
+    return { totalParts, inStock, lowOrOut, openPoCount, totalUnitsOnOrder };
+  }, [shelfRows, purchaseOrders]);
+
+  const filteredShelfRows = useMemo(() => {
+    const q = shelfSearch.trim().toLowerCase();
+    return shelfRows.filter((row) => {
+      if (shelfFilter === "low_or_out" && row.status === "in_stock") return false;
+      if (shelfFilter === "on_order" && row.onOrder <= 0) return false;
+      if (!q) return true;
+      return (
+        row.partId.toLowerCase().includes(q) ||
+        row.sku.toLowerCase().includes(q) ||
+        row.name.toLowerCase().includes(q) ||
+        row.category.toLowerCase().includes(q)
+      );
+    });
+  }, [shelfRows, shelfFilter, shelfSearch]);
+
+  const openRequisitions = useMemo(
+    () =>
+      requisitions.filter((r) => {
+        const s = String(r.status ?? "open").toLowerCase();
+        return s !== "converted" && s !== "cancelled" && s !== "rejected";
+      }),
+    [requisitions],
+  );
+
+  const movementsList = useMemo<StockMovementDto[]>(() => {
+    if (isLiveServerConnected) {
+      return movementsQuery.data?.movements ?? [];
+    }
+    return [
+      {
+        id: "MVT-DEMO-1",
+        seq: 1,
+        date: "2026-05-14",
+        recorded_at: "2026-05-14T08:15:00Z",
+        movement_type: "GoodsReceiptPo",
+        sap_code: "101",
+        part_id: "PRT-MNT-401",
+        plant: "US01-01",
+        sloc: "FG-A01",
+        qty: "18",
+        unit: "ea",
+        unit_cost: "84.50",
+        total_value: "1521.00",
+        currency: "USD",
+        reference: "PO-4410",
+        actor: "shop-buyer",
+        reversed: false,
+      },
+      {
+        id: "MVT-DEMO-2",
+        seq: 2,
+        date: "2026-05-14",
+        recorded_at: "2026-05-14T10:30:00Z",
+        movement_type: "GoodsIssueToOrder",
+        sap_code: "261",
+        part_id: "PRT-CVR-402",
+        plant: "US01-01",
+        sloc: "FG-A04",
+        qty: "-12",
+        unit: "ea",
+        unit_cost: "52.10",
+        total_value: "625.20",
+        currency: "USD",
+        reference: "WO-8821",
+        order_id: "WO-8821",
+        actor: "shop-lead",
+        reversed: false,
+      },
+    ];
+  }, [movementsQuery.data, isLiveServerConnected]);
+
+  // 100% Live HANA MMBE rows when live (never falling back to BKQ preview)
   const mmbeRows = useMemo<HanaSpecialStockRow[]>(() => {
     if (!isLiveServerConnected) return BKQ_SPECIAL_STOCK_ROWS;
     const live = hanaSpecialStockQuery.data;
@@ -491,26 +1043,18 @@ export function InventoryRemnantsView() {
 
   const liveMmbeStats = useMemo(() => {
     const mardRows = mmbeRows.filter((r) => r.sapTable === "MARD");
-    const mardUnres = mardRows
-      .filter((r) => r.nettableForMrp && !r.qalsLot)
-      .reduce((acc, r) => acc + r.qty, 0);
+    const mardUnres = mardRows.filter((r) => r.nettableForMrp && !r.qalsLot).reduce((acc, r) => acc + r.qty, 0);
     const mardQm = mardRows
       .filter((r) => Boolean(r.qalsLot) || r.bucketLabel.toLowerCase().includes("quality"))
       .reduce((acc, r) => acc + r.qty, 0);
     const mardBlocked = mardRows
       .filter((r) => r.bucketLabel.toLowerCase().includes("blocked"))
       .reduce((acc, r) => acc + r.qty, 0);
-    const mslbRows = mmbeRows.filter(
-      (r) => r.sapTable === "MSLB" || r.specialStockIndicator === "O",
-    );
+    const mslbRows = mmbeRows.filter((r) => r.sapTable === "MSLB" || r.specialStockIndicator === "O");
     const mslbQty = mslbRows.reduce((acc, r) => acc + r.qty, 0);
-    const mskaRows = mmbeRows.filter(
-      (r) => r.sapTable === "MSKA" || r.specialStockIndicator === "E",
-    );
+    const mskaRows = mmbeRows.filter((r) => r.sapTable === "MSKA" || r.specialStockIndicator === "E");
     const mskaQty = mskaRows.reduce((acc, r) => acc + r.qty, 0);
-    const mkolRows = mmbeRows.filter(
-      (r) => r.sapTable === "MKOL" || r.specialStockIndicator === "K",
-    );
+    const mkolRows = mmbeRows.filter((r) => r.sapTable === "MKOL" || r.specialStockIndicator === "K");
     const mkolQty = mkolRows.reduce((acc, r) => acc + r.qty, 0);
     const mchbRows = mmbeRows.filter((r) => r.sapTable === "MCHB" || Boolean(r.expiryDate));
     const mchbValidQty = mchbRows
@@ -522,9 +1066,7 @@ export function InventoryRemnantsView() {
       new Set(mmbeRows.map((r) => r.material).filter((m) => m.trim().length > 0)),
     ).sort();
     const asOfDate = String(
-      (hanaSpecialStockQuery.data as Record<string, unknown> | undefined)?.as_of_date ??
-        hanaMeta.asOfDate ??
-        "",
+      (hanaSpecialStockQuery.data as Record<string, unknown> | undefined)?.as_of_date ?? hanaMeta.asOfDate ?? "",
     );
     return {
       mardRows,
@@ -564,6 +1106,344 @@ export function InventoryRemnantsView() {
     return (total / len).toFixed(6);
   }, [rcvLengthIn, rcvBarTotalPrice]);
 
+  const invalidateInventoryQueries = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["ledger-movements", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["ledger-reconcile", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["ledger-remnants", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "purchase-orders"] }),
+      queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "requisitions"] }),
+      queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+    ]);
+  };
+
+  // Modal openers
+  const openQuickMovementModal = (mode: "full" | "receive" | "adjust", part?: ShelfPartRow) => {
+    setMovementQuickMode(mode);
+    setMvtType(mode === "adjust" ? "701" : mode === "receive" ? "101" : "101");
+    setMvtPartId(part?.partId ?? "");
+    setMvtUnit(part?.unit ?? "ea");
+    setMvtUnitCost(part && parseDecimal(part.unitCost) > 0 ? part.unitCost : "");
+    setMvtPlant(defaultPlantId);
+    setMvtSloc(part?.positions[0]?.storageLocation ?? "MAIN");
+    setMvtQty(mode === "adjust" ? "1" : "10");
+    setMvtVendorId("");
+    setMvtServiceFee("");
+    setMvtOrderId("");
+    setMvtLotId("");
+    setMvtReference(mode === "receive" ? "RCV-SHELF" : mode === "adjust" ? "ADJ-COUNT" : "");
+    setMvtReason(mode === "adjust" ? "Shelf cycle count adjustment" : "");
+    setMovementDrawerOpen(true);
+  };
+
+  const openNewPoModal = (prefillPart?: ShelfPartRow) => {
+    const defaultExpected = addDaysIso(todayIsoDate(), 7);
+    const suggestedQty = prefillPart
+      ? Math.max(
+          1,
+          prefillPart.reorderPoint > prefillPart.onHand
+            ? Math.ceil(prefillPart.reorderPoint * 2 - prefillPart.onHand)
+            : 10,
+        )
+      : 10;
+    setNewPoId(`PO-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`);
+    setNewPoVendorId(vendorsList[0]?.id ?? "");
+    setNewPoPlantId(defaultPlantId);
+    setNewPoExpectedDate(defaultExpected);
+    setNewPoLines([
+      prefillPart
+        ? {
+            item_category: "stock",
+            item_id: prefillPart.partId,
+            description: prefillPart.name,
+            qty_ordered: String(suggestedQty),
+            unit: prefillPart.unit || "ea",
+            unit_cost: parseDecimal(prefillPart.unitCost) > 0 ? prefillPart.unitCost : "0.00",
+            expense_account: "6320",
+            vendor_promise_date: defaultExpected,
+          }
+        : createEmptyPoLine(defaultExpected),
+    ]);
+    setNewPoOpen(true);
+  };
+
+  const openReceivePoModal = (po: ExtendedPoRecord) => {
+    const initialQtys: Record<number, string> = {};
+    for (const line of po.lines ?? []) {
+      const remaining = Math.max(0, parseDecimal(line.qty_ordered) - parseDecimal(line.qty_received ?? "0"));
+      initialQtys[line.line_no] = remaining > 0 ? String(remaining) : "0";
+    }
+    setReceivingPo(po);
+    setReceivePoQtys(initialQtys);
+    setReceivePoSloc("MAIN");
+    setReceivePoNote("");
+  };
+
+  // Handlers
+  const handleCreatePurchaseOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const vendorId = newPoVendorId.trim();
+    if (!vendorId) {
+      pushToast({ tone: "error", title: "Please choose or enter a supplier" });
+      return;
+    }
+    const builtLines: ExtendedPoLineRecord[] = newPoLines
+      .filter((l) => l.item_id.trim().length > 0 || l.description.trim().length > 0)
+      .map((l, idx) => {
+        const itemId =
+          l.item_id.trim() ||
+          `${l.item_category === "service" ? "SVC" : "NS"}-${String(idx + 1).padStart(2, "0")}`;
+        const qty = Math.max(0, parseDecimal(l.qty_ordered));
+        const unitCost = Math.max(0, parseDecimal(l.unit_cost));
+        const isExpense = l.item_category === "non_stock" || l.item_category === "service";
+        return {
+          line_no: (idx + 1) * 10,
+          item_id: itemId,
+          description: l.description.trim() || itemId,
+          qty_ordered: qty > 0 ? String(qty) : "1",
+          qty_received: "0",
+          unit: (l.unit || "ea").toLowerCase(),
+          unit_cost: unitCost.toFixed(2),
+          require_mtr_cert: false,
+          item_category: l.item_category,
+          ...(isExpense && l.expense_account.trim() ? { expense_account: l.expense_account.trim() } : {}),
+          ...(l.vendor_promise_date.trim() ? { vendor_promise_date: l.vendor_promise_date.trim() } : {}),
+        };
+      });
+
+    if (builtLines.length === 0) {
+      pushToast({ tone: "error", title: "Add at least one line item to the purchase order" });
+      return;
+    }
+
+    const poId = newPoId.trim() || `PO-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`;
+    const payload: Record<string, unknown> = {
+      id: poId,
+      company: activeCompany,
+      plant_id: newPoPlantId.trim() || defaultPlantId,
+      vendor_id: vendorId,
+      order_date: todayIsoDate(),
+      expected_date: newPoExpectedDate.trim() || undefined,
+      currency: "USD",
+      is_subcontract: false,
+      status: "issued",
+      lines: builtLines,
+    };
+
+    setSubmittingPo(true);
+    try {
+      if (isLiveServerConnected) {
+        await bomcadApi.createMaster(activeTenant, "purchase-orders", payload);
+        await invalidateInventoryQueries();
+      } else {
+        setPreviewPos((prev) => [payload as unknown as ExtendedPoRecord, ...prev]);
+      }
+      pushToast({
+        tone: "ok",
+        title: `Created Purchase Order ${poId}`,
+        detail: `${builtLines.length} line(s) ordered from ${vendorNameById.get(vendorId) ?? vendorId}.`,
+      });
+      setNewPoOpen(false);
+    } catch (err) {
+      reportApiError("Create Purchase Order", err);
+    } finally {
+      setSubmittingPo(false);
+    }
+  };
+
+  const handleReceivePoSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!receivingPo) return;
+    const linesToReceive = (receivingPo.lines ?? [])
+      .map((line) => ({
+        po_line_no: line.line_no,
+        quantity_received: receivePoQtys[line.line_no] ?? "0",
+      }))
+      .filter((l) => parseDecimal(l.quantity_received) > 0);
+
+    if (linesToReceive.length === 0) {
+      pushToast({ tone: "error", title: "Enter a positive quantity on at least one line to receive" });
+      return;
+    }
+
+    setSubmittingPoReceive(true);
+    try {
+      if (isLiveServerConnected) {
+        const res = await bomcadApi.receivePurchaseOrder(activeTenant, receivingPo.id, {
+          company: activeCompany,
+          posting_date: todayIsoDate(),
+          storage_location: receivePoSloc.trim() || "MAIN",
+          delivery_note: receivePoNote.trim() || undefined,
+          lines: linesToReceive,
+        });
+        await invalidateInventoryQueries();
+        const nonStockExpensed = Boolean(res.non_stock_expensed);
+        pushToast({
+          tone: "ok",
+          title: nonStockExpensed
+            ? `Received ${receivingPo.id} — Non-stock expensed directly`
+            : `Received ${receivingPo.id} into shelf stock`,
+          detail: nonStockExpensed
+            ? "Expense posted directly to your books with no shelf inventory added."
+            : `${linesToReceive.length} line(s) added to available inventory.`,
+        });
+      } else {
+        const hasNonStock = (receivingPo.lines ?? []).some((l) => {
+          const cat = String(l.item_category ?? "stock").toLowerCase();
+          return cat === "non_stock" || cat === "service";
+        });
+        setPreviewPos((prev) =>
+          prev.map((po) =>
+            po.id === receivingPo.id
+              ? {
+                  ...po,
+                  status: "received",
+                  lines: po.lines.map((l) => ({
+                    ...l,
+                    qty_received: l.qty_ordered,
+                  })),
+                }
+              : po,
+          ),
+        );
+        pushToast({
+          tone: "ok",
+          title: hasNonStock
+            ? `Received ${receivingPo.id} — Non-stock expensed directly`
+            : `Received ${receivingPo.id} into shelf stock`,
+        });
+      }
+      setReceivingPo(null);
+    } catch (err) {
+      reportApiError(`Receive ${receivingPo.id}`, err);
+    } finally {
+      setSubmittingPoReceive(false);
+    }
+  };
+
+  const handleReschedulePoSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reschedulingPo || !reschedulePoDate.trim()) return;
+    setSubmittingPoReschedule(true);
+    try {
+      if (isLiveServerConnected) {
+        await bomcadApi.reschedulePurchaseOrder(activeTenant, reschedulingPo.id, {
+          company: activeCompany,
+          expected_date: reschedulePoDate.trim(),
+          reason: reschedulePoReason.trim() || "Delivery date updated",
+        });
+        await invalidateInventoryQueries();
+      } else {
+        setPreviewPos((prev) =>
+          prev.map((po) =>
+            po.id === reschedulingPo.id ? { ...po, expected_date: reschedulePoDate.trim() } : po,
+          ),
+        );
+      }
+      pushToast({
+        tone: "ok",
+        title: `Updated expected delivery for ${reschedulingPo.id}`,
+        detail: `New expected date: ${reschedulePoDate.trim()}.`,
+      });
+      setReschedulingPo(null);
+    } catch (err) {
+      reportApiError(`Reschedule ${reschedulingPo.id}`, err);
+    } finally {
+      setSubmittingPoReschedule(false);
+    }
+  };
+
+  const handleCancelPoSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cancellingPo) return;
+    setSubmittingPoCancel(true);
+    try {
+      if (isLiveServerConnected) {
+        await bomcadApi.cancelPurchaseOrder(activeTenant, cancellingPo.id, {
+          company: activeCompany,
+          reason: cancelPoReason.trim() || "Cancelled by buyer",
+        });
+        await invalidateInventoryQueries();
+      } else {
+        setPreviewPos((prev) =>
+          prev.map((po) => (po.id === cancellingPo.id ? { ...po, status: "cancelled" } : po)),
+        );
+      }
+      pushToast({ tone: "info", title: `Cancelled Purchase Order ${cancellingPo.id}` });
+      setCancellingPo(null);
+    } catch (err) {
+      reportApiError(`Cancel ${cancellingPo.id}`, err);
+    } finally {
+      setSubmittingPoCancel(false);
+    }
+  };
+
+  const handleConvertReqToPo = async (req: PurchaseRequisitionRecord) => {
+    const resolvedVendor =
+      reqVendorOverride[req.id]?.trim() || req.preferred_vendor_id?.trim() || vendorsList[0]?.id || "";
+    if (!resolvedVendor) {
+      pushToast({ tone: "error", title: "Choose a supplier before converting this requisition to a PO" });
+      return;
+    }
+    setConvertingReqId(req.id);
+    try {
+      if (isLiveServerConnected) {
+        const res = await bomcadApi.convertRequisitionToPo(activeTenant, {
+          company: activeCompany,
+          requisition_ids: [req.id],
+          vendor_id: resolvedVendor,
+          order_date: todayIsoDate(),
+          expected_date: req.needed_date || addDaysIso(todayIsoDate(), 7),
+        });
+        await invalidateInventoryQueries();
+        const createdPoId = String(
+          (res.purchase_order as Record<string, unknown> | undefined)?.id ?? res.po_id ?? "",
+        );
+        pushToast({
+          tone: "ok",
+          title: `Converted ${req.id} to Purchase Order${createdPoId ? ` ${createdPoId}` : ""}`,
+          detail: `${req.qty} ${req.unit} of ${req.item_id} ordered from ${vendorNameById.get(resolvedVendor) ?? resolvedVendor}.`,
+        });
+      } else {
+        const poId = `PO-2026-${String(Date.now()).slice(-4)}`;
+        setPreviewReqs((prev) =>
+          prev.map((r) => (r.id === req.id ? { ...r, status: "converted", converted_po_id: poId } : r)),
+        );
+        setPreviewPos((prev) => [
+          {
+            id: poId,
+            company: activeCompany,
+            plant_id: req.plant_id,
+            vendor_id: resolvedVendor,
+            order_date: todayIsoDate(),
+            expected_date: req.needed_date,
+            currency: "USD",
+            status: "issued",
+            lines: [
+              {
+                line_no: 10,
+                item_id: req.item_id,
+                description: req.item_id,
+                qty_ordered: req.qty,
+                qty_received: "0",
+                unit: req.unit,
+                unit_cost: "11.40",
+                item_category: "stock",
+              },
+            ],
+          },
+          ...prev,
+        ]);
+        pushToast({ tone: "ok", title: `Converted ${req.id} to Purchase Order ${poId}` });
+      }
+    } catch (err) {
+      reportApiError(`Convert requisition ${req.id}`, err);
+    } finally {
+      setConvertingReqId(null);
+    }
+  };
+
   const handleCutRemnant = async (rem: BarRemnantRow) => {
     const cut = parseDecimal(cutLengthIn);
     const kerf = Math.max(0, parseDecimal(sawKerfOverrideIn || rem.sawKerfIn));
@@ -595,12 +1475,9 @@ export function InventoryRemnantsView() {
           blank_length_in: cut.toFixed(6),
           saw_kerf_override_in: kerf.toFixed(6),
         });
-        await queryClient.invalidateQueries({ queryKey: ["ledger-remnants", activeTenant] });
-        await queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] });
+        await invalidateInventoryQueries();
         const remOut = (res.remnant ?? {}) as Record<string, unknown>;
-        const nextLen = String(
-          remOut.remaining_length_in ?? Math.max(0, current - totalConsume).toFixed(6),
-        );
+        const nextLen = String(remOut.remaining_length_in ?? Math.max(0, current - totalConsume).toFixed(6));
         pushToast({
           tone: "ok",
           title: `Cut ${blankCount} × ${cut.toFixed(3)} in (+${kerf.toFixed(3)} in kerf) from ${rem.id}`,
@@ -616,9 +1493,7 @@ export function InventoryRemnantsView() {
     const nextLen = nextNum.toFixed(6);
     setPreviewRemnants((prev) =>
       prev.map((r) =>
-        r.id === rem.id
-          ? { ...r, remainingIn: nextLen, status: nextNum <= 0 ? "Consumed" : r.status }
-          : r,
+        r.id === rem.id ? { ...r, remainingIn: nextLen, status: nextNum <= 0 ? "Consumed" : r.status } : r,
       ),
     );
     pushToast({
@@ -636,17 +1511,12 @@ export function InventoryRemnantsView() {
       return;
     }
     let crossSection: Record<string, unknown>;
-    if (rcvShape === "round") {
-      crossSection = { shape: "round", diameter_in: rcvDim1 || "2.000" };
-    } else if (rcvShape === "rectangle") {
+    if (rcvShape === "round") crossSection = { shape: "round", diameter_in: rcvDim1 || "2.000" };
+    else if (rcvShape === "rectangle") {
       crossSection = { shape: "rectangle", width_in: rcvDim1 || "2.500", thickness_in: rcvDim2 || "4.000" };
-    } else if (rcvShape === "square") {
-      crossSection = { shape: "square", side_in: rcvDim1 || "2.000" };
-    } else if (rcvShape === "hex") {
-      crossSection = { shape: "hex", across_flats_in: rcvDim1 || "1.500" };
-    } else {
-      crossSection = { shape: "tube", od_in: rcvDim1 || "2.500", wall_in: rcvDim2 || "0.250" };
-    }
+    } else if (rcvShape === "square") crossSection = { shape: "square", side_in: rcvDim1 || "2.000" };
+    else if (rcvShape === "hex") crossSection = { shape: "hex", across_flats_in: rcvDim1 || "1.500" };
+    else crossSection = { shape: "tube", od_in: rcvDim1 || "2.500", wall_in: rcvDim2 || "0.250" };
 
     const remId = rcvRemnantId.trim() || `REM-${Date.now().toString().slice(-6)}`;
     setSubmittingReceive(true);
@@ -665,7 +1535,6 @@ export function InventoryRemnantsView() {
       }
 
       if (isLiveServerConnected) {
-        // Matches exact Rust `ReceiveBarRequest` (`crates/ledger/src/remnants.rs:552-579`)
         await bomcadApi.receiveRemnant(activeTenant, {
           remnant_id: remId,
           company: activeCompany,
@@ -683,8 +1552,7 @@ export function InventoryRemnantsView() {
           posting_date: todayIsoDate(),
           reference: rcvReference.trim() || "BAR-RCV",
         });
-        await queryClient.invalidateQueries({ queryKey: ["ledger-remnants", activeTenant] });
-        await queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] });
+        await invalidateInventoryQueries();
         pushToast({
           tone: "ok",
           title: `Received bar stock ${remId} (${len.toFixed(3)} in)`,
@@ -739,8 +1607,7 @@ export function InventoryRemnantsView() {
           rack_location: retRackLocation.trim() || undefined,
           notes: retNotes.trim() || undefined,
         });
-        await queryClient.invalidateQueries({ queryKey: ["ledger-remnants", activeTenant] });
-        await queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] });
+        await invalidateInventoryQueries();
       } else {
         const dropId = retRemnantId.trim() || `DROP-${woId}-${Date.now().toString().slice(-3)}`;
         setPreviewRemnants((prev) => [
@@ -776,8 +1643,8 @@ export function InventoryRemnantsView() {
     e.preventDefault();
     const partId = mvtPartId.trim();
     const qtyNum = parseDecimal(mvtQty);
-    if (!partId || qtyNum <= 0) {
-      pushToast({ tone: "error", title: "Part ID and positive quantity are required" });
+    if (!partId || qtyNum === 0) {
+      pushToast({ tone: "error", title: "Part ID and non-zero quantity are required" });
       return;
     }
     setSubmittingMovement(true);
@@ -801,18 +1668,22 @@ export function InventoryRemnantsView() {
           reference: mvtReference.trim() || `MVT-${mvtType}`,
           reason: mvtReason.trim() || undefined,
         });
-        await queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] });
-        await queryClient.invalidateQueries({ queryKey: ["ledger-remnants", activeTenant] });
-        await queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] });
+        await invalidateInventoryQueries();
       }
+      const actionLabel =
+        movementQuickMode === "receive"
+          ? `Received ${qtyNum} ${mvtUnit} of ${partId}`
+          : movementQuickMode === "adjust"
+            ? `Adjusted stock for ${partId} (${qtyNum > 0 ? `+${qtyNum}` : qtyNum} ${mvtUnit})`
+            : `Posted stock movement ${mvtType} (${qtyNum} ${mvtUnit} of ${partId})`;
       pushToast({
         tone: "ok",
-        title: `Posted stock movement ${mvtType} (${qtyNum} ${mvtUnit} of ${partId})`,
-        detail: mvtVendorId ? `Vendor ${mvtVendorId} · GL & Stock Ledger updated.` : "GL & Stock Ledger updated.",
+        title: actionLabel,
+        detail: "Inventory on shelf and accounting books updated.",
       });
       setMovementDrawerOpen(false);
     } catch (err) {
-      reportApiError(`Stock movement ${mvtType}`, err);
+      reportApiError("Stock movement", err);
     } finally {
       setSubmittingMovement(false);
     }
@@ -825,6 +1696,75 @@ export function InventoryRemnantsView() {
       setReceiveDrawerOpen(true);
       pushToast({ tone: "ok", title: `Scanned barcode: ${res.value}` });
     }
+  };
+
+  const inspectShelfRow = (row: ShelfPartRow) => {
+    setSelectedId(row.partId);
+    const statusLabel =
+      row.status === "out_of_stock"
+        ? "Out of Stock"
+        : row.status === "low_stock"
+          ? "Low Stock"
+          : "In Stock";
+    const statusTone: StatusTone =
+      row.status === "out_of_stock" ? "red" : row.status === "low_stock" ? "amber" : "green";
+
+    inspect({
+      id: row.partId,
+      kind: `Part · ${row.category}`,
+      area: "operations",
+      title: row.name,
+      subtitle: row.sku !== row.partId ? `SKU ${row.sku}` : undefined,
+      status: { label: statusLabel, tone: statusTone },
+      deepLink: `bomcad://${activeTenant}/operations/inventory/${row.partId}`,
+      sections: [
+        {
+          title: "Stock Summary",
+          items: [
+            { label: "Part ID / SKU", value: row.sku, mono: true },
+            { label: "On Hand", value: `${formatQty(row.onHand)} ${row.unit}`, mono: true },
+            { label: "Available to Use", value: `${formatQty(row.available)} ${row.unit}`, mono: true },
+            { label: "On Order", value: `${formatQty(row.onOrder)} ${row.unit}`, mono: true },
+            {
+              label: "Reorder Point",
+              value: row.reorderPoint > 0 ? `${formatQty(row.reorderPoint)} ${row.unit}` : "Not set",
+              mono: row.reorderPoint > 0,
+            },
+            { label: "Unit Cost", value: formatMoney(row.unitCost), mono: true },
+            { label: "Shelf Value", value: formatMoney(row.totalValue), mono: true },
+          ],
+        },
+        ...(row.positions.length > 0
+          ? [
+              {
+                title: "Storage Locations & Buckets",
+                items: row.positions.map((pos) => {
+                  const meta = BUCKET_META[pos.bucket] ?? BUCKET_META.Unknown;
+                  return {
+                    label: `${pos.storageLocation} · ${meta.plainLabel}`,
+                    value: `${formatQty(parseDecimal(pos.onHand))} ${pos.unit}${pos.lotId && pos.lotId !== "—" ? ` (Lot ${pos.lotId})` : ""}`,
+                    mono: true,
+                    tone: meta.tone,
+                  };
+                }),
+              },
+            ]
+          : []),
+        ...(row.openPos.length > 0
+          ? [
+              {
+                title: "Open Purchase Orders",
+                items: row.openPos.map((po) => ({
+                  label: `${po.poId} · ${po.vendorName}`,
+                  value: `${formatQty(po.openQty)} ${row.unit}${po.expectedDate ? ` · ETA ${po.expectedDate}` : ""}`,
+                  mono: true,
+                  tone: "teal" as StatusTone,
+                })),
+              },
+            ]
+          : []),
+      ],
+    });
   };
 
   const inspectMmbeRow = (row: HanaSpecialStockRow | undefined) => {
@@ -889,70 +1829,7 @@ export function InventoryRemnantsView() {
     });
   };
 
-  const stockColumns = useMemo<ColumnDef<StockPositionRow, unknown>[]>(
-    () => [
-      {
-        accessorKey: "partId",
-        header: "Part ID",
-        cell: ({ row }) => (
-          <span className="mono" style={{ fontWeight: 700 }}>
-            {row.original.partId}
-          </span>
-        ),
-      },
-      {
-        accessorKey: "plant",
-        header: "Plant / Bin",
-        cell: ({ row }) => (
-          <span className="mono">
-            {row.original.plant} · {row.original.storageLocation}
-          </span>
-        ),
-      },
-      {
-        accessorKey: "bucket",
-        header: "Stock Bucket",
-        cell: ({ row }) => {
-          const meta = BUCKET_META[row.original.bucket] ?? BUCKET_META.Unknown;
-          return (
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <span className={`badge ${meta.badgeClass}`}>{meta.label}</span>
-              {row.original.bucketQualifier && (
-                <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                  {row.original.bucketQualifier}
-                </span>
-              )}
-            </div>
-          );
-        },
-      },
-      {
-        accessorKey: "lotId",
-        header: "Heat / Lot",
-        cell: ({ row }) => <span className="mono">{row.original.lotId}</span>,
-      },
-      {
-        accessorKey: "onHand",
-        header: "On Hand",
-        meta: { align: "right" },
-        cell: ({ row }) => <span className="mono num">{row.original.onHand}</span>,
-      },
-      {
-        accessorKey: "available",
-        header: "Available",
-        meta: { align: "right" },
-        cell: ({ row }) => <span className="mono num">{row.original.available}</span>,
-      },
-      {
-        accessorKey: "totalValue",
-        header: "Valuation",
-        meta: { align: "right" },
-        cell: ({ row }) => <span className="money">{formatMoney(row.original.totalValue)}</span>,
-      },
-    ],
-    [],
-  );
-
+  // Remnant table columns (preserved cleanly for Bar Remnants subtab)
   const remnantColumns = useMemo<ColumnDef<BarRemnantRow, unknown>[]>(
     () => [
       {
@@ -1040,64 +1917,197 @@ export function InventoryRemnantsView() {
     ? ["all", ...liveMmbeStats.uniqueMaterials]
     : ["all", "BK-VALVE-BODY-316", "BK-SEAL-VITON-80", "BK-VLV-400"];
 
+  const newPoTotal = useMemo(
+    () =>
+      newPoLines.reduce(
+        (sum, line) => sum + Math.max(0, parseDecimal(line.qty_ordered)) * Math.max(0, parseDecimal(line.unit_cost)),
+        0,
+      ),
+    [newPoLines],
+  );
+
+  const reconcileData = reconcileQuery.data;
+
+  const headerCopy: Record<InvSubtab, { title: string; subtitle: string }> = {
+    shelf: {
+      title: "Parts & Stock on Shelf",
+      subtitle: "See what's on hand, what's on order from suppliers, and reorder low parts in one click.",
+    },
+    purchasing: {
+      title: "Purchasing & Purchase Orders",
+      subtitle: "Order stock parts, shop supplies, or outside services from suppliers and receive deliveries.",
+    },
+    remnants: {
+      title: "Bar Stock & 6-dp Remnants",
+      subtitle: "Track mill heat lots and MTR certificates, cut blanks with kerf, and restock usable drops.",
+    },
+    movements: {
+      title: "Stock Movements",
+      subtitle: "Audit trail of goods receipts, work-order issues, location transfers, subcontract shipments, and adjustments.",
+    },
+    reconcile: {
+      title: "Inventory GL Proof",
+      subtitle: "Verify that physical stock and work-in-process values tie out to General Ledger accounts 1300–1390.",
+    },
+    "hana-mmbe": {
+      title: "SAP HANA 5-Way Special Stock (MMBE)",
+      subtitle: "Strict isolation across plant stock, subcontracting (O), sales orders (E), consignment (K), and batch shelf life.",
+    },
+  };
+
   return (
     <>
       <div className="view-header">
         <div>
-          <h1 className="view-title">Inventory Buckets & 6-dp Bar Remnants</h1>
-          <p className="view-subtitle">
-            Strict isolation across Unrestricted, Quality Inspection, Quarantine, Blocked, Q-Stock, Subcontractor (O), MTO (E), Consignment (K), and 6-dp bar drops.
-          </p>
+          <h1 className="view-title">{headerCopy[subtab].title}</h1>
+          <p className="view-subtitle">{headerCopy[subtab].subtitle}</p>
         </div>
-        {subtab === "ledger-remnants" && (
-          <div className="view-actions" style={{ flexWrap: "wrap" }}>
+        <div className="view-actions" style={{ flexWrap: "wrap" }}>
+          {subtab === "shelf" && (
+            <>
+              <button
+                type="button"
+                className="btn"
+                data-testid="shelf-receive-stock-btn"
+                onClick={() => openQuickMovementModal("receive")}
+              >
+                <PackagePlus size={13} />
+                <span>Receive Stock</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="shelf-new-po-btn"
+                onClick={() => openNewPoModal()}
+              >
+                <ShoppingCart size={13} />
+                <span>New Purchase Order</span>
+              </button>
+            </>
+          )}
+          {subtab === "purchasing" && (
             <button
               type="button"
               className="btn btn-primary"
-              data-testid="receive-bar-stock-btn"
-              onClick={() => setReceiveDrawerOpen(true)}
+              data-testid="new-po-btn"
+              onClick={() => openNewPoModal()}
             >
-              <PackagePlus size={13} />
-              <span>Receive Bar Stock + MTR</span>
+              <Plus size={13} />
+              <span>New Purchase Order</span>
             </button>
+          )}
+          {subtab === "remnants" && (
+            <>
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="receive-bar-stock-btn"
+                onClick={() => setReceiveDrawerOpen(true)}
+              >
+                <PackagePlus size={13} />
+                <span>Receive Bar Stock + MTR</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                data-testid="return-drop-remnant-btn"
+                onClick={() => setReturnDrawerOpen(true)}
+              >
+                <RotateCcw size={13} />
+                <span>Return Drop</span>
+              </button>
+              {hasNativeBarcodeScanner() && (
+                <button type="button" className="btn" onClick={() => void handleScanBarcode()}>
+                  <ScanLine size={13} />
+                  <span>Scan Barcode</span>
+                </button>
+              )}
+            </>
+          )}
+          {subtab === "movements" && (
             <button
               type="button"
-              className="btn"
-              data-testid="return-drop-remnant-btn"
-              onClick={() => setReturnDrawerOpen(true)}
-            >
-              <RotateCcw size={13} />
-              <span>Return Drop</span>
-            </button>
-            <button
-              type="button"
-              className="btn"
+              className="btn btn-primary"
               data-testid="post-stock-movement-btn"
-              onClick={() => setMovementDrawerOpen(true)}
+              onClick={() => openQuickMovementModal("full")}
             >
               <ArrowRightLeft size={13} />
-              <span>Post Movement (541 / 101-SUB / 531)</span>
+              <span>Post Movement</span>
             </button>
-            {hasNativeBarcodeScanner() && (
-              <button type="button" className="btn" onClick={() => void handleScanBarcode()}>
-                <ScanLine size={13} />
-                <span>Scan Barcode</span>
-              </button>
-            )}
-          </div>
-        )}
+          )}
+          {subtab === "reconcile" && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void reconcileQuery.refetch()}
+              disabled={reconcileQuery.isFetching}
+            >
+              <RefreshCw size={13} />
+              <span>{reconcileQuery.isFetching ? "Verifying…" : "Refresh Proof"}</span>
+            </button>
+          )}
+        </div>
       </div>
 
+      {/* 5 Front-Line-First Subtabs (+ conditional HANA MMBE tab) */}
       <div className="subtabs" role="tablist" aria-label="Inventory sections">
         <button
           type="button"
           role="tab"
-          aria-selected={subtab === "ledger-remnants"}
-          className={`subtab${subtab === "ledger-remnants" ? " active" : ""}`}
-          onClick={() => setSubtab("ledger-remnants")}
+          aria-selected={subtab === "shelf"}
+          className={`subtab${subtab === "shelf" ? " active" : ""}`}
+          data-testid="inv-tab-shelf"
+          onClick={() => setSubtab("shelf")}
+        >
+          <Boxes size={13} />
+          <span>Stock on Shelf</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subtab === "purchasing"}
+          className={`subtab${subtab === "purchasing" ? " active" : ""}`}
+          data-testid="inv-tab-purchasing"
+          onClick={() => setSubtab("purchasing")}
+        >
+          <ShoppingCart size={13} />
+          <span>Purchasing &amp; POs</span>
+          {shelfStats.openPoCount > 0 && (
+            <span className="badge badge-teal mono">{shelfStats.openPoCount}</span>
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subtab === "remnants"}
+          className={`subtab${subtab === "remnants" ? " active" : ""}`}
+          data-testid="inv-tab-remnants"
+          onClick={() => setSubtab("remnants")}
         >
           <Scissors size={13} />
-          <span>Stock Ledger & 6-dp Remnants</span>
+          <span>Bar Remnants</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subtab === "movements"}
+          className={`subtab${subtab === "movements" ? " active" : ""}`}
+          data-testid="inv-tab-movements"
+          onClick={() => setSubtab("movements")}
+        >
+          <History size={13} />
+          <span>Stock Movements</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subtab === "reconcile"}
+          className={`subtab${subtab === "reconcile" ? " active" : ""}`}
+          data-testid="inv-tab-reconcile"
+          onClick={() => setSubtab("reconcile")}
+        >
+          <ClipboardCheck size={13} />
+          <span>GL Proof</span>
         </button>
         {profileConfig.showHanaTabs && (
           <button
@@ -1105,159 +2115,931 @@ export function InventoryRemnantsView() {
             role="tab"
             aria-selected={subtab === "hana-mmbe"}
             className={`subtab${subtab === "hana-mmbe" ? " active" : ""}`}
-            onClick={() => setSubtab("hana-mmbe")}
             data-testid="hana-mmbe-tab"
+            onClick={() => setSubtab("hana-mmbe")}
           >
             <Layers size={13} />
-            <span>SAP HANA 5-Way Special Stock (MMBE)</span>
+            <span>HANA Stock (MMBE)</span>
           </button>
         )}
       </div>
 
-      {subtab === "ledger-remnants" && (
-        <>
+      {/* ===================================================================== */}
+      {/* TAB 1 (DEFAULT SCREEN 1): Stock on Shelf                              */}
+      {/* ===================================================================== */}
+      {subtab === "shelf" && (
+        <div data-testid="inv-shelf-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
+          <div className="kpi-grid">
+            <div className="kpi-card">
+              <span className="kpi-label">Total Parts Tracked</span>
+              <span className="kpi-value mono num">{shelfStats.totalParts}</span>
+              <span className="kpi-sub">Active parts in catalog &amp; stock</span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">In Stock</span>
+              <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
+                {shelfStats.inStock}
+              </span>
+              <span className="kpi-sub">Ready for jobs &amp; shipments</span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">Low / Out of Stock</span>
+              <span
+                className="kpi-value mono num"
+                style={{ color: shelfStats.lowOrOut > 0 ? "var(--status-red)" : "var(--status-green)" }}
+              >
+                {shelfStats.lowOrOut}
+              </span>
+              <span className="kpi-sub">Needs reorder or restock</span>
+            </div>
+            <div className="kpi-card" onClick={() => setSubtab("purchasing")} style={{ cursor: "pointer" }}>
+              <span className="kpi-label">On Order (Open POs)</span>
+              <span className="kpi-value mono num" style={{ color: "var(--accent)" }}>
+                {shelfStats.openPoCount}
+              </span>
+              <span className="kpi-sub">
+                {shelfStats.totalUnitsOnOrder > 0
+                  ? `${formatQty(shelfStats.totalUnitsOnOrder)} units incoming`
+                  : "View Purchasing & POs"}
+              </span>
+            </div>
+          </div>
+
+          <div className="card">
+            <div className="frontline-table-toolbar">
+              <div style={{ position: "relative", minWidth: 220, flex: "0 1 320px" }}>
+                <Search
+                  size={13}
+                  style={{
+                    position: "absolute",
+                    left: 9,
+                    top: "50%",
+                    transform: "translateY(-50%)",
+                    color: "var(--text-muted)",
+                    pointerEvents: "none",
+                  }}
+                />
+                <input
+                  type="search"
+                  className="input"
+                  data-testid="shelf-search-input"
+                  value={shelfSearch}
+                  onChange={(e) => setShelfSearch(e.target.value)}
+                  placeholder="Search parts by name, SKU, or category…"
+                  style={{ paddingLeft: 28 }}
+                  aria-label="Search parts on shelf"
+                />
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <div className="segmented" role="group" aria-label="Stock status filter">
+                  <button
+                    type="button"
+                    className={shelfFilter === "all" ? "active" : ""}
+                    onClick={() => setShelfFilter("all")}
+                  >
+                    All ({shelfRows.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={shelfFilter === "low_or_out" ? "active" : ""}
+                    onClick={() => setShelfFilter("low_or_out")}
+                  >
+                    Low / Out of Stock ({shelfStats.lowOrOut})
+                  </button>
+                  <button
+                    type="button"
+                    className={shelfFilter === "on_order" ? "active" : ""}
+                    onClick={() => setShelfFilter("on_order")}
+                  >
+                    On Order ({shelfRows.filter((r) => r.onOrder > 0).length})
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {filteredShelfRows.length === 0 ? (
+              <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
+                {isLiveServerConnected && (itemsQuery.isLoading || stockQuery.isLoading)
+                  ? "Loading parts and shelf balances…"
+                  : "No matching parts found. Receive stock or add a new purchase order to get started."}
+              </div>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Part &amp; SKU</th>
+                      <th className="align-right">On Hand</th>
+                      <th className="align-right">On Order</th>
+                      <th className="align-right">Reorder</th>
+                      <th>Status</th>
+                      <th className="align-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredShelfRows.map((row) => (
+                      <tr
+                        key={row.partId}
+                        className={selectedId === row.partId ? "selected" : undefined}
+                        data-testid={`shelf-row-${row.partId}`}
+                        onClick={() => inspectShelfRow(row)}
+                      >
+                        <td>
+                          <div style={{ fontWeight: 650 }}>{row.name}</div>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2, flexWrap: "wrap" }}>
+                            {row.sku && row.sku !== row.name && (
+                              <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                {row.sku}
+                              </span>
+                            )}
+                            <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                              · {row.category}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="align-right mono num" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
+                          {formatQty(row.onHand)} {row.unit}
+                        </td>
+                        <td
+                          className="align-right mono num"
+                          style={{ color: row.onOrder > 0 ? "var(--accent)" : "var(--text-muted)", whiteSpace: "nowrap" }}
+                        >
+                          {row.onOrder > 0 ? `${formatQty(row.onOrder)} ${row.unit}` : "0"}
+                        </td>
+                        <td className="align-right mono num" style={{ color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
+                          {row.reorderPoint > 0 ? `${formatQty(row.reorderPoint)} ${row.unit}` : "—"}
+                        </td>
+                        <td>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center" }}>
+                            {row.status === "out_of_stock" ? (
+                              <span className="badge badge-red">Out of Stock</span>
+                            ) : row.status === "low_stock" ? (
+                              <span className="badge badge-amber">Low Stock</span>
+                            ) : (
+                              <span className="badge badge-green">In Stock</span>
+                            )}
+                            {row.positions
+                              .filter((p) => p.bucket !== "Unrestricted")
+                              .map((p) => (
+                                <span key={p.id} className={`badge ${BUCKET_META[p.bucket].badgeClass}`}>
+                                  {BUCKET_META[p.bucket].label}
+                                  {p.bucketQualifier ? ` · ${p.bucketQualifier}` : ""}
+                                </span>
+                              ))}
+                          </div>
+                        </td>
+                        <td className="align-right" onClick={(e) => e.stopPropagation()} style={{ whiteSpace: "nowrap" }}>
+                          <div style={{ display: "inline-flex", gap: 4, justifyContent: "flex-end" }}>
+                            <button
+                              type="button"
+                              className="btn"
+                              data-testid={`shelf-receive-${row.partId}`}
+                              onClick={() => openQuickMovementModal("receive", row)}
+                            >
+                              <PackagePlus size={12} />
+                              <span>Receive</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              data-testid={`shelf-adjust-${row.partId}`}
+                              onClick={() => openQuickMovementModal("adjust", row)}
+                            >
+                              <SlidersHorizontal size={12} />
+                              <span>Adjust</span>
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn ${row.status !== "in_stock" ? "btn-primary" : ""}`}
+                              data-testid={`shelf-order-more-${row.partId}`}
+                              onClick={() => openNewPoModal(row)}
+                            >
+                              <ShoppingCart size={12} />
+                              <span>Order</span>
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 2: Purchasing & POs                                               */}
+      {/* ===================================================================== */}
+      {subtab === "purchasing" && (
+        <div
+          data-testid="inv-purchasing-panel"
+          style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
+        >
+          <div className="kpi-grid">
+            <div className="kpi-card">
+              <span className="kpi-label">Open Purchase Orders</span>
+              <span className="kpi-value mono num">{shelfStats.openPoCount}</span>
+              <span className="kpi-sub">{purchaseOrders.length} total POs tracked</span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">Open PO Spend</span>
+              <span className="kpi-value money">
+                {formatMoney(
+                  purchaseOrders
+                    .filter((po) => isOpenPoStatus(po.status))
+                    .reduce(
+                      (sum, po) =>
+                        sum +
+                        (po.lines ?? []).reduce(
+                          (ls, l) => ls + parseDecimal(l.qty_ordered) * parseDecimal(l.unit_cost),
+                          0,
+                        ),
+                      0,
+                    ),
+                )}
+              </span>
+              <span className="kpi-sub">Awaiting supplier delivery</span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">Open Requisitions</span>
+              <span className="kpi-value mono num" style={{ color: openRequisitions.length > 0 ? "var(--accent)" : undefined }}>
+                {openRequisitions.length}
+              </span>
+              <span className="kpi-sub">Ready to convert to PO in 1 click</span>
+            </div>
+          </div>
+
+          {/* Purchase Orders Table */}
           <div className="card">
             <div className="card-header">
               <h2 className="card-title">
-                <Boxes size={14} />
-                <span>Stock Ledger Positions</span>
+                <ShoppingCart size={14} />
+                <span>Purchase Orders</span>
               </h2>
-              <span className="badge badge-teal">FIFO / Moving Average</span>
+              <span className="badge badge-neutral mono">{purchaseOrders.length} POs</span>
             </div>
-            <DataTable
-              data={stockPositions}
-              columns={stockColumns}
-              getRowId={(r) => r.id}
-              selectedId={selectedId}
-              onSelectRow={(pos) => {
-                setSelectedId(pos.id);
-                const bucketMeta = BUCKET_META[pos.bucket] ?? BUCKET_META.Unknown;
-                inspect({
-                  id: pos.id,
-                  kind: `Stock · ${bucketMeta.label}`,
-                  area: "operations",
-                  title: `${pos.partId} @ ${pos.storageLocation}`,
-                  status: { label: bucketMeta.label, tone: bucketMeta.tone },
-                  deepLink: `bomcad://${activeTenant}/operations/inventory/${pos.partId}/${pos.lotId}`,
-                  sections: [
-                    {
-                      title: "Quantities & Valuation",
-                      items: [
-                        { label: "Plant / Bin", value: `${pos.plant} · ${pos.storageLocation}`, mono: true },
-                        {
-                          label: "Bucket",
-                          value: pos.bucketQualifier
-                            ? `${bucketMeta.label} (${pos.bucketQualifier})`
-                            : bucketMeta.label,
-                          tone: bucketMeta.tone,
-                        },
-                        { label: "Heat / Lot", value: pos.lotId, mono: true },
-                        { label: "On Hand (6-dp)", value: pos.onHand, mono: true },
-                        { label: "Available", value: pos.available, mono: true },
-                        { label: "Total Value", value: formatMoney(pos.totalValue), mono: true },
-                      ],
-                    },
-                  ],
-                });
-              }}
-              searchPlaceholder="Filter stock by part, bucket, or heat lot…"
-            />
+            {purchaseOrders.length === 0 ? (
+              <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
+                {isLiveServerConnected && posQuery.isLoading
+                  ? "Loading purchase orders…"
+                  : "No purchase orders yet. Click + New Purchase Order above to order parts, shop supplies, or services."}
+              </div>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>PO #</th>
+                      <th>Supplier</th>
+                      <th>Lines</th>
+                      <th>Promise / Expected</th>
+                      <th className="align-right">Total</th>
+                      <th>Status</th>
+                      <th className="align-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {purchaseOrders.map((po) => {
+                      const lines = po.lines ?? [];
+                      const poTotal = lines.reduce(
+                        (acc, l) => acc + parseDecimal(l.qty_ordered) * parseDecimal(l.unit_cost),
+                        0,
+                      );
+                      const hasNonStock = lines.some((l) => String(l.item_category ?? "stock") === "non_stock");
+                      const hasService = lines.some((l) => String(l.item_category ?? "stock") === "service");
+                      const promiseDate = lines.find((l) => l.vendor_promise_date)?.vendor_promise_date;
+                      const displayDate = promiseDate || po.expected_date || "—";
+                      const statusMeta = formatPoStatus(po.status);
+                      const isOpen = isOpenPoStatus(po.status);
+                      const vendorName = vendorNameById.get(po.vendor_id) ?? po.vendor_id;
+
+                      return (
+                        <tr
+                          key={po.id}
+                          className={selectedId === po.id ? "selected" : undefined}
+                          data-testid={`po-row-${po.id}`}
+                          onClick={() => {
+                            setSelectedId(po.id);
+                            inspect({
+                              id: po.id,
+                              kind: "Purchase Order",
+                              area: "operations",
+                              title: `${po.id} · ${vendorName}`,
+                              status: { label: statusMeta.label, tone: statusMeta.tone },
+                              deepLink: `bomcad://${activeTenant}/operations/purchasing/${po.id}`,
+                              sections: [
+                                {
+                                  title: "Order Details",
+                                  items: [
+                                    { label: "Supplier", value: vendorName },
+                                    { label: "Order Date", value: po.order_date, mono: true },
+                                    { label: "Expected / Promise", value: displayDate, mono: true },
+                                    { label: "Order Total", value: formatMoney(poTotal, po.currency), mono: true },
+                                  ],
+                                },
+                                {
+                                  title: `Line Items (${lines.length})`,
+                                  items: lines.map((l) => {
+                                    const cat = String(l.item_category ?? "stock");
+                                    const tag =
+                                      cat === "non_stock"
+                                        ? `Non-Stock${l.expense_account ? ` · Acct ${l.expense_account}` : ""}`
+                                        : cat === "service"
+                                          ? `Service${l.expense_account ? ` · Acct ${l.expense_account}` : ""}`
+                                          : "Stock";
+                                    return {
+                                      label: `#${l.line_no} ${l.description || l.item_id} (${tag})`,
+                                      value: `${l.qty_received ?? "0"}/${l.qty_ordered} ${l.unit} @ ${formatMoney(l.unit_cost, po.currency)}`,
+                                      mono: true,
+                                    };
+                                  }),
+                                },
+                              ],
+                            });
+                          }}
+                        >
+                          <td className="mono" style={{ fontWeight: 700 }}>
+                            {po.id}
+                          </td>
+                          <td>
+                            <div style={{ fontWeight: 600 }}>{vendorName}</div>
+                            <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                              {po.vendor_id}
+                            </div>
+                          </td>
+                          <td>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <span>
+                                {lines.length === 0
+                                  ? "No lines"
+                                  : lines.length === 1
+                                    ? `${lines[0].qty_ordered} ${lines[0].unit} · ${lines[0].description || lines[0].item_id}`
+                                    : `${lines.length} items (${lines[0].item_id} + ${lines.length - 1} more)`}
+                              </span>
+                              {hasNonStock && <span className="badge badge-amber">Non-Stock</span>}
+                              {hasService && <span className="badge badge-blue">Service</span>}
+                            </div>
+                          </td>
+                          <td>
+                            <div className="mono">{displayDate}</div>
+                            {promiseDate && (
+                              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                Supplier promise
+                              </div>
+                            )}
+                          </td>
+                          <td className="align-right money" style={{ fontWeight: 700 }}>
+                            {formatMoney(poTotal, po.currency)}
+                          </td>
+                          <td>
+                            <span className={`badge ${statusMeta.badgeClass}`}>{statusMeta.label}</span>
+                          </td>
+                          <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                            {isOpen ? (
+                              <div style={{ display: "inline-flex", gap: 5, justifyContent: "flex-end", flexWrap: "wrap" }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-primary"
+                                  data-testid={`po-receive-btn-${po.id}`}
+                                  disabled={lines.length === 0}
+                                  onClick={() => openReceivePoModal(po)}
+                                >
+                                  <PackageCheck size={12} />
+                                  <span>Receive</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  data-testid={`po-reschedule-btn-${po.id}`}
+                                  onClick={() => {
+                                    setReschedulingPo(po);
+                                    setReschedulePoDate(po.expected_date || addDaysIso(todayIsoDate(), 5));
+                                    setReschedulePoReason("Supplier delivery update");
+                                  }}
+                                >
+                                  <CalendarClock size={12} />
+                                  <span>Reschedule</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  data-testid={`po-cancel-btn-${po.id}`}
+                                  onClick={() => {
+                                    setCancellingPo(po);
+                                    setCancelPoReason("Order no longer needed");
+                                  }}
+                                >
+                                  <XCircle size={12} />
+                                  <span>Cancel</span>
+                                </button>
+                              </div>
+                            ) : (
+                              <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>Closed</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
 
-          <div className="card">
-            <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+          {/* Purchase Requisitions Panel */}
+          <div className="card" data-testid="purchase-requisitions-panel">
+            <div className="card-header">
               <h2 className="card-title">
-                <Scissors size={14} />
-                <span>Heat-Tracked Bar Stock Remnants</span>
+                <ClipboardCheck size={14} />
+                <span>Purchase Requisitions</span>
               </h2>
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: "var(--text-xs)" }}>
-                  <span>Order ID:</span>
-                  <input
-                    className="input mono"
-                    style={{ width: 96 }}
-                    value={cutOrderId}
-                    onChange={(e) => setCutOrderId(e.target.value)}
-                    aria-label="Work Order ID for saw cut"
-                  />
-                </label>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: "var(--text-xs)" }}>
-                  <span>Blanks:</span>
-                  <input
-                    type="number"
-                    min={1}
-                    className="input mono num"
-                    style={{ width: 58 }}
-                    value={cutBlankCount}
-                    onChange={(e) => setCutBlankCount(e.target.value)}
-                    aria-label="Blank count"
-                  />
-                </label>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: "var(--text-xs)" }}>
-                  <span>Cut (in):</span>
-                  <input
-                    className="input mono num"
-                    style={{ width: 102 }}
-                    value={cutLengthIn}
-                    onChange={(e) => setCutLengthIn(e.target.value)}
-                    aria-label="Cut length inches"
-                  />
-                </label>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: "var(--text-xs)" }}>
-                  <span>Kerf (in):</span>
-                  <input
-                    className="input mono num"
-                    style={{ width: 90 }}
-                    value={sawKerfOverrideIn}
-                    onChange={(e) => setSawKerfOverrideIn(e.target.value)}
-                    aria-label="Saw kerf override inches"
-                  />
-                </label>
-              </div>
+              <span className="badge badge-teal mono">{openRequisitions.length} open</span>
             </div>
-            <DataTable
-              data={remnants}
-              columns={remnantColumns}
-              getRowId={(r) => r.id}
-              selectedId={selectedId}
-              onSelectRow={(rem) => {
-                setSelectedId(rem.id);
-                const statusMeta = REMNANT_STATUS_META[rem.status];
-                inspect({
-                  id: rem.id,
-                  kind: "6-dp Bar Remnant",
-                  area: "operations",
-                  title: `${rem.material} · ${rem.profile}`,
-                  status: { label: statusMeta.label, tone: statusMeta.tone },
-                  deepLink: `bomcad://${activeTenant}/operations/remnants/${rem.id}`,
-                  sections: [
-                    {
-                      title: "Traceability & Drop Length",
-                      items: [
-                        { label: "Heat Lot", value: rem.heatLot, mono: true },
-                        {
-                          label: "MTR Certificate",
-                          value: rem.mtrId ?? "Missing MTR",
-                          mono: Boolean(rem.mtrId),
-                          tone: rem.mtrId ? "green" : "red",
-                        },
-                        { label: "Rack Bin", value: rem.rackBin, mono: true },
-                        { label: "Status", value: statusMeta.label, tone: statusMeta.tone },
-                        { label: "Remaining Length", value: `${rem.remainingIn} in`, mono: true },
-                        { label: "Original Bar", value: `${rem.originalIn} in`, mono: true },
-                      ],
-                    },
-                  ],
-                });
-              }}
-            />
+            {openRequisitions.length === 0 ? (
+              <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
+                No open purchase requisitions waiting to be converted into POs.
+              </div>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Requisition #</th>
+                      <th>Part</th>
+                      <th className="align-right">Qty Needed</th>
+                      <th>Needed By</th>
+                      <th>Supplier</th>
+                      <th className="align-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {openRequisitions.map((req) => {
+                      const chosenVendor =
+                        reqVendorOverride[req.id] ?? req.preferred_vendor_id ?? vendorsList[0]?.id ?? "";
+                      const isBusy = convertingReqId === req.id;
+                      return (
+                        <tr key={req.id} data-testid={`pr-row-${req.id}`}>
+                          <td className="mono" style={{ fontWeight: 700 }}>
+                            {req.id}
+                          </td>
+                          <td className="mono">{req.item_id}</td>
+                          <td className="align-right mono num">
+                            {req.qty} {req.unit}
+                          </td>
+                          <td className="mono">{req.needed_date}</td>
+                          <td onClick={(e) => e.stopPropagation()}>
+                            {req.preferred_vendor_id ? (
+                              <span>{vendorNameById.get(req.preferred_vendor_id) ?? req.preferred_vendor_id}</span>
+                            ) : vendorsList.length > 0 ? (
+                              <select
+                                className="select inline-select"
+                                aria-label={`Supplier for ${req.id}`}
+                                value={chosenVendor}
+                                onChange={(e) =>
+                                  setReqVendorOverride((prev) => ({ ...prev, [req.id]: e.target.value }))
+                                }
+                              >
+                                {vendorsList.map((v) => (
+                                  <option key={v.id} value={v.id}>
+                                    {v.name} ({v.code || v.id})
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <input
+                                className="input mono"
+                                style={{ width: 140 }}
+                                placeholder="Vendor ID"
+                                value={chosenVendor}
+                                onChange={(e) =>
+                                  setReqVendorOverride((prev) => ({ ...prev, [req.id]: e.target.value }))
+                                }
+                              />
+                            )}
+                          </td>
+                          <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              data-testid={`pr-convert-btn-${req.id}`}
+                              disabled={isBusy}
+                              onClick={() => void handleConvertReqToPo(req)}
+                            >
+                              <ArrowRightLeft size={12} />
+                              <span>{isBusy ? "Converting…" : "Convert to PO"}</span>
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
-        </>
+        </div>
       )}
 
-      {subtab === "hana-mmbe" && (
+      {/* ===================================================================== */}
+      {/* TAB 3: Bar Remnants (Preserves 6-dp heat-tracked bar stock workflow)  */}
+      {/* ===================================================================== */}
+      {subtab === "remnants" && (
+        <div className="card" data-testid="inv-remnants-panel">
+          <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+            <h2 className="card-title">
+              <Scissors size={14} />
+              <span>Heat-Tracked Bar Stock Remnants</span>
+            </h2>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: "var(--text-xs)" }}>
+                <span>Order ID:</span>
+                <input
+                  className="input mono"
+                  style={{ width: 96 }}
+                  value={cutOrderId}
+                  onChange={(e) => setCutOrderId(e.target.value)}
+                  aria-label="Work Order ID for saw cut"
+                />
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: "var(--text-xs)" }}>
+                <span>Blanks:</span>
+                <input
+                  type="number"
+                  min={1}
+                  className="input mono num"
+                  style={{ width: 58 }}
+                  value={cutBlankCount}
+                  onChange={(e) => setCutBlankCount(e.target.value)}
+                  aria-label="Blank count"
+                />
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: "var(--text-xs)" }}>
+                <span>Cut (in):</span>
+                <input
+                  className="input mono num"
+                  style={{ width: 102 }}
+                  value={cutLengthIn}
+                  onChange={(e) => setCutLengthIn(e.target.value)}
+                  aria-label="Cut length inches"
+                />
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: "var(--text-xs)" }}>
+                <span>Kerf (in):</span>
+                <input
+                  className="input mono num"
+                  style={{ width: 90 }}
+                  value={sawKerfOverrideIn}
+                  onChange={(e) => setSawKerfOverrideIn(e.target.value)}
+                  aria-label="Saw kerf override inches"
+                />
+              </label>
+            </div>
+          </div>
+          <DataTable
+            data={remnants}
+            columns={remnantColumns}
+            getRowId={(r) => r.id}
+            selectedId={selectedId}
+            onSelectRow={(rem) => {
+              setSelectedId(rem.id);
+              const statusMeta = REMNANT_STATUS_META[rem.status];
+              inspect({
+                id: rem.id,
+                kind: "6-dp Bar Remnant",
+                area: "operations",
+                title: `${rem.material} · ${rem.profile}`,
+                status: { label: statusMeta.label, tone: statusMeta.tone },
+                deepLink: `bomcad://${activeTenant}/operations/remnants/${rem.id}`,
+                sections: [
+                  {
+                    title: "Traceability & Drop Length",
+                    items: [
+                      { label: "Heat Lot", value: rem.heatLot, mono: true },
+                      {
+                        label: "MTR Certificate",
+                        value: rem.mtrId ?? "Missing MTR",
+                        mono: Boolean(rem.mtrId),
+                        tone: rem.mtrId ? "green" : "red",
+                      },
+                      { label: "Rack Bin", value: rem.rackBin, mono: true },
+                      { label: "Status", value: statusMeta.label, tone: statusMeta.tone },
+                      { label: "Remaining Length", value: `${rem.remainingIn} in`, mono: true },
+                      { label: "Original Bar", value: `${rem.originalIn} in`, mono: true },
+                    ],
+                  },
+                ],
+              });
+            }}
+          />
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 4: Stock Movements (GET /ledger/movements + Post Movement modal)  */}
+      {/* ===================================================================== */}
+      {subtab === "movements" && (
+        <div className="card" data-testid="inv-movements-panel">
+          <div className="frontline-table-toolbar">
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <input
+                type="search"
+                className="input mono"
+                style={{ width: 220 }}
+                value={mvtPartFilter}
+                onChange={(e) => setMvtPartFilter(e.target.value)}
+                placeholder="Filter by part ID…"
+                aria-label="Filter stock movements by part ID"
+              />
+              <span className="badge badge-neutral mono">{movementsList.length} movements</span>
+            </div>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void movementsQuery.refetch()}
+              disabled={movementsQuery.isFetching}
+            >
+              <RefreshCw size={12} />
+              <span>Refresh</span>
+            </button>
+          </div>
+
+          {movementsList.length === 0 ? (
+            <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
+              {isLiveServerConnected && movementsQuery.isLoading
+                ? "Loading stock movement history…"
+                : "No stock movements posted yet. Click Post Movement to record a receipt, issue, transfer, or adjustment."}
+            </div>
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Type / Code</th>
+                    <th>Part</th>
+                    <th>Plant / Location</th>
+                    <th className="align-right">Qty</th>
+                    <th className="align-right">Unit Cost</th>
+                    <th>Reference</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {movementsList.map((m) => {
+                    const qtyNum = parseDecimal(m.qty);
+                    return (
+                      <tr
+                        key={m.id}
+                        className={selectedId === m.id ? "selected" : undefined}
+                        onClick={() => {
+                          setSelectedId(m.id);
+                          inspect({
+                            id: m.id,
+                            kind: `Stock Movement · ${m.sap_code}`,
+                            area: "operations",
+                            title: `${m.part_id} (${m.qty} ${m.unit})`,
+                            status: {
+                              label: m.reversed ? "Reversed" : formatMovementLabel(m.sap_code || m.movement_type),
+                              tone: m.reversed ? "red" : qtyNum >= 0 ? "green" : "orange",
+                            },
+                            deepLink: `bomcad://${activeTenant}/operations/inventory/movements/${m.id}`,
+                            sections: [
+                              {
+                                title: "Movement Details",
+                                items: [
+                                  { label: "Posting Date", value: m.date, mono: true },
+                                  { label: "Code", value: m.sap_code || m.movement_type, mono: true },
+                                  { label: "Part ID", value: m.part_id, mono: true },
+                                  { label: "Plant / Location", value: `${m.plant} · ${m.sloc}`, mono: true },
+                                  { label: "Quantity", value: `${m.qty} ${m.unit}`, mono: true },
+                                  { label: "Unit Cost", value: formatMoney(m.unit_cost, m.currency), mono: true },
+                                  { label: "Total Value", value: formatMoney(m.total_value, m.currency), mono: true },
+                                  ...(m.reference ? [{ label: "Reference", value: m.reference, mono: true }] : []),
+                                  ...(m.order_id ? [{ label: "Order", value: m.order_id, mono: true }] : []),
+                                  ...(m.reason ? [{ label: "Reason", value: m.reason }] : []),
+                                ],
+                              },
+                            ],
+                          });
+                        }}
+                      >
+                        <td className="mono">{m.date}</td>
+                        <td>
+                          <span className={`badge ${qtyNum >= 0 ? "badge-green" : "badge-orange"}`}>
+                            {formatMovementLabel(m.sap_code || m.movement_type)}
+                          </span>
+                        </td>
+                        <td className="mono" style={{ fontWeight: 700 }}>
+                          {m.part_id}
+                        </td>
+                        <td className="mono">
+                          {m.plant} · {m.sloc}
+                        </td>
+                        <td className={`align-right mono num ${qtyNum < 0 ? "money-neg" : "money-pos"}`} style={{ fontWeight: 700 }}>
+                          {qtyNum > 0 ? `+${m.qty}` : m.qty} {m.unit}
+                        </td>
+                        <td className="align-right money">{formatMoney(m.unit_cost, m.currency)}</td>
+                        <td className="mono" style={{ color: "var(--text-secondary)" }}>
+                          {m.reference || m.order_id || "—"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 5: GL Proof (GET /ledger/reconcile — Accounting / Audit proof)    */}
+      {/* ===================================================================== */}
+      {subtab === "reconcile" && (
+        <div
+          data-testid="inv-reconcile-panel"
+          style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
+        >
+          {isLiveServerConnected && reconcileQuery.isLoading ? (
+            <div className="banner banner-info">Running inventory subledger-to-GL reconciliation…</div>
+          ) : (() => {
+            const offlinePreviewBuckets = [
+              {
+                account: "1300",
+                label: "Raw Materials & Bar Stock",
+                subledger_value: "314.47",
+                gl_value: "314.47",
+                variance: "0.00",
+                verified: true,
+              },
+              {
+                account: "1310",
+                label: "Work in Process (WIP)",
+                subledger_value: "1781.25",
+                gl_value: "1781.25",
+                variance: "0.00",
+                verified: true,
+              },
+              {
+                account: "1320",
+                label: "Finished Goods",
+                subledger_value: "1989.90",
+                gl_value: "1989.90",
+                variance: "0.00",
+                verified: true,
+              },
+            ];
+            const subledgerTotal = reconcileData?.subledger_total ?? (isLiveServerConnected ? "0.00" : "4085.62");
+            const stockVal = reconcileData?.subledger_stock_value ?? (isLiveServerConnected ? "0.00" : "4085.62");
+            const wipVal = reconcileData?.subledger_wip_value ?? "0.00";
+            const glTotal = reconcileData?.gl_total ?? (isLiveServerConnected ? "0.00" : "4085.62");
+            const varianceVal = reconcileData?.variance ?? "0.00";
+            const isVerified = reconcileData ? reconcileData.verified : !isLiveServerConnected;
+            const displayBuckets = isLiveServerConnected
+              ? (reconcileData?.buckets ?? [])
+              : (reconcileData?.buckets ?? offlinePreviewBuckets);
+            return (
+              <>
+                <div className="kpi-grid">
+                  <div className="kpi-card">
+                    <span className="kpi-label">Subledger Total (1300–1390)</span>
+                    <span className="kpi-value money">{formatMoney(subledgerTotal)}</span>
+                    <span className="kpi-sub mono">
+                      Stock {formatMoney(stockVal)} · WIP {formatMoney(wipVal)}
+                    </span>
+                  </div>
+                  <div className="kpi-card">
+                    <span className="kpi-label">GL Total (1300–1390)</span>
+                    <span className="kpi-value money">{formatMoney(glTotal)}</span>
+                    <span className="kpi-sub">General ledger inventory accounts</span>
+                  </div>
+                  <div className="kpi-card">
+                    <span className="kpi-label">Variance</span>
+                    <span
+                      className="kpi-value money"
+                      style={{
+                        color: parseDecimal(varianceVal) === 0 ? "var(--status-green)" : "var(--status-red)",
+                      }}
+                    >
+                      {formatMoney(varianceVal)}
+                    </span>
+                    <span className="kpi-sub">Subledger minus General Ledger</span>
+                  </div>
+                  <div className="kpi-card">
+                    <span className="kpi-label">Audit Status</span>
+                    <div style={{ marginTop: 4 }}>
+                      {isVerified ? (
+                        <span className="badge badge-green" data-testid="gl-proof-verified-badge">
+                          <CheckCircle2 size={12} />
+                          <span>Verified</span>
+                        </span>
+                      ) : (
+                        <span className="badge badge-red" data-testid="gl-proof-variance-badge">
+                          <AlertTriangle size={12} />
+                          <span>Variance Detected</span>
+                        </span>
+                      )}
+                    </div>
+                    <span className="kpi-sub">Continuous tie-out check</span>
+                  </div>
+                </div>
+
+                <div className="card">
+                  <div className="card-header">
+                    <h2 className="card-title">
+                      <ShieldCheck size={14} />
+                      <span>Inventory Subledger vs. General Ledger Breakdown (1300–1390)</span>
+                    </h2>
+                    <span className="badge badge-neutral mono">{displayBuckets.length} accounts</span>
+                  </div>
+                  {displayBuckets.length === 0 ? (
+                    <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
+                      No inventory subledger or GL balances recorded yet.
+                    </div>
+                  ) : (
+                    <div className="table-wrap">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>GL Account</th>
+                            <th>Inventory Bucket</th>
+                            <th className="align-right">Subledger Value</th>
+                            <th className="align-right">GL Balance</th>
+                            <th className="align-right">Variance</th>
+                            <th>Proof</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {displayBuckets.map((bucket) => (
+                            <tr
+                              key={bucket.account}
+                              onClick={() =>
+                                inspect({
+                                  id: `GL-${bucket.account}`,
+                                  kind: "Inventory GL Proof",
+                                  area: "operations",
+                                  title: `${bucket.account} · ${bucket.label}`,
+                                  status: {
+                                    label: bucket.verified ? "Verified" : "Variance",
+                                    tone: bucket.verified ? "green" : "red",
+                                  },
+                                  deepLink: `bomcad://${activeTenant}/operations/inventory/reconcile/${bucket.account}`,
+                                  sections: [
+                                    {
+                                      title: "Tie-Out Proof",
+                                      items: [
+                                        { label: "Subledger Value", value: formatMoney(bucket.subledger_value), mono: true },
+                                        { label: "GL Balance", value: formatMoney(bucket.gl_value), mono: true },
+                                        {
+                                          label: "Variance",
+                                          value: formatMoney(bucket.variance),
+                                          mono: true,
+                                          tone: bucket.verified ? "green" : "red",
+                                        },
+                                      ],
+                                    },
+                                  ],
+                                })
+                              }
+                            >
+                              <td className="mono" style={{ fontWeight: 700 }}>
+                                {bucket.account}
+                              </td>
+                              <td>{bucket.label}</td>
+                              <td className="align-right money">{formatMoney(bucket.subledger_value)}</td>
+                              <td className="align-right money">{formatMoney(bucket.gl_value)}</td>
+                              <td
+                                className="align-right money"
+                                style={{ color: bucket.verified ? "var(--status-green)" : "var(--status-red)" }}
+                              >
+                                {formatMoney(bucket.variance)}
+                              </td>
+                              <td>
+                                {bucket.verified ? (
+                                  <span className="badge badge-green">Verified</span>
+                                ) : (
+                                  <span className="badge badge-red">Out of Balance</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </>
+            );
+          })()}
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 6 (Conditional): HANA Stock (MMBE)                                */}
+      {/* ===================================================================== */}
+      {subtab === "hana-mmbe" && profileConfig.showHanaTabs && (
         <div data-testid="hana-mmbe-matrix" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-          {/* 5-Way MMBE KPI Strip: 100% Dynamic in Live Mode, Preserved BKQ Preview Offline */}
           {isLiveServerConnected ? (
             <div className="kpi-grid">
               <div className="kpi-card" onClick={() => inspectMmbeRow(liveMmbeStats.mardRows[0])}>
@@ -1331,7 +3113,6 @@ export function InventoryRemnantsView() {
             </div>
           )}
 
-          {/* Dynamic Expired Batch Shelf-Life Guard Banner */}
           {isLiveServerConnected ? (
             liveMmbeStats.expiredRows.length > 0 && (
               <div className="banner banner-warn" style={{ alignItems: "center", justifyContent: "space-between", flexWrap: "wrap" }}>
@@ -1370,7 +3151,7 @@ export function InventoryRemnantsView() {
               <h2 className="card-title">
                 <Boxes size={14} />
                 <span>
-                  5-Way MMBE Special Stock & Batch Shelf-Life Matrix (MANDT {isLiveServerConnected ? hanaMeta.mandt || "—" : "100"})
+                  5-Way MMBE Special Stock &amp; Batch Shelf-Life Matrix (MANDT {isLiveServerConnected ? hanaMeta.mandt || "—" : "100"})
                 </span>
               </h2>
               <div className="segmented" role="group" aria-label="Filter MMBE by material">
@@ -1510,7 +3291,538 @@ export function InventoryRemnantsView() {
         </div>
       )}
 
-      {/* Drawer 1: Receive Bar Stock + MTR (`POST /ledger/remnants/receive`) */}
+      {/* Shared part datalist for modals */}
+      <datalist id="inv-part-options">
+        {itemsList.map((it) => (
+          <option key={it.id} value={it.id}>
+            {it.name}
+          </option>
+        ))}
+      </datalist>
+
+      {/* ===================================================================== */}
+      {/* MODAL: New Purchase Order (Stock, Non-Stock Expense, Service lines)   */}
+      {/* ===================================================================== */}
+      <DrawerModal
+        open={newPoOpen}
+        onClose={() => setNewPoOpen(false)}
+        title="New Purchase Order"
+        subtitle="Create a purchase order for stock parts, direct-expense shop supplies, or outside services."
+        variant="drawer"
+        width="xl"
+        testId="new-po-modal"
+        footer={
+          <div style={{ display: "flex", width: "100%", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <div style={{ fontSize: "var(--text-sm)", fontWeight: 650 }}>
+              Order Total: <span className="money">{formatMoney(newPoTotal)}</span>
+            </div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button type="button" className="btn" onClick={() => setNewPoOpen(false)}>
+                Cancel
+              </button>
+              <button
+                type="submit"
+                form="new-po-form"
+                className="btn btn-primary"
+                data-testid="submit-new-po-btn"
+                disabled={submittingPo}
+              >
+                <ShoppingCart size={13} />
+                <span>{submittingPo ? "Creating…" : "Create Purchase Order"}</span>
+              </button>
+            </div>
+          </div>
+        }
+      >
+        <form id="new-po-form" onSubmit={(e) => void handleCreatePurchaseOrder(e)} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="po-id-input">PO Number</label>
+              <input
+                id="po-id-input"
+                className="input mono"
+                required
+                value={newPoId}
+                onChange={(e) => setNewPoId(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="po-vendor-select">Supplier</label>
+              {vendorsList.length > 0 ? (
+                <select
+                  id="po-vendor-select"
+                  className="select"
+                  required
+                  value={newPoVendorId}
+                  onChange={(e) => setNewPoVendorId(e.target.value)}
+                >
+                  <option value="">Choose supplier…</option>
+                  {vendorsList.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.name} ({v.code || v.id})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  id="po-vendor-select"
+                  className="input mono"
+                  required
+                  placeholder="e.g. VEND-SUPPLIER-01"
+                  value={newPoVendorId}
+                  onChange={(e) => setNewPoVendorId(e.target.value)}
+                />
+              )}
+            </div>
+            <div className="field">
+              <label htmlFor="po-plant-select">Location / Plant</label>
+              {plantsList.length > 0 ? (
+                <select
+                  id="po-plant-select"
+                  className="select mono"
+                  value={newPoPlantId}
+                  onChange={(e) => setNewPoPlantId(e.target.value)}
+                >
+                  {plantsList.map((p) => (
+                    <option key={p.plant_id} value={p.plant_id}>
+                      {p.name} ({p.plant_id})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  id="po-plant-select"
+                  className="input mono"
+                  value={newPoPlantId}
+                  onChange={(e) => setNewPoPlantId(e.target.value)}
+                />
+              )}
+            </div>
+            <div className="field">
+              <label htmlFor="po-expected-date">Expected Delivery Date</label>
+              <input
+                id="po-expected-date"
+                type="date"
+                className="input mono"
+                value={newPoExpectedDate}
+                onChange={(e) => setNewPoExpectedDate(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 4 }}>
+            <strong style={{ fontSize: "var(--text-sm)" }}>Line Items ({newPoLines.length})</strong>
+            <button
+              type="button"
+              className="btn"
+              data-testid="po-add-line-btn"
+              onClick={() => setNewPoLines((prev) => [...prev, createEmptyPoLine(newPoExpectedDate)])}
+            >
+              <Plus size={12} />
+              <span>Add Line</span>
+            </button>
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {newPoLines.map((line, idx) => {
+              const isExpense = line.item_category === "non_stock" || line.item_category === "service";
+              return (
+                <div
+                  key={idx}
+                  style={{
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: "var(--radius-md)",
+                    padding: 10,
+                    background: "var(--bg-panel)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", fontWeight: 650 }}>
+                      LINE {(idx + 1) * 10}
+                    </span>
+                    {newPoLines.length > 1 && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ padding: "2px 6px", fontSize: "var(--text-xs)" }}
+                        onClick={() => setNewPoLines((prev) => prev.filter((_, i) => i !== idx))}
+                      >
+                        <Trash2 size={12} />
+                        <span>Remove</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="form-grid">
+                    <div className="field">
+                      <label>Line Category</label>
+                      <select
+                        className="select"
+                        aria-label={`Line ${idx + 1} category`}
+                        value={line.item_category}
+                        onChange={(e) => {
+                          const nextCat = e.target.value as PoItemCategory;
+                          setNewPoLines((prev) =>
+                            prev.map((l, i) =>
+                              i === idx
+                                ? {
+                                    ...l,
+                                    item_category: nextCat,
+                                    expense_account:
+                                      nextCat === "service"
+                                        ? l.expense_account || "5200"
+                                        : nextCat === "non_stock"
+                                          ? l.expense_account || "6320"
+                                          : l.expense_account,
+                                  }
+                                : l,
+                            ),
+                          );
+                        }}
+                      >
+                        <option value="stock">Stock (Inventory)</option>
+                        <option value="non_stock">Non-Stock (Expense)</option>
+                        <option value="service">Service</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label>Part / Item Code</label>
+                      <input
+                        className="input mono"
+                        list="inv-part-options"
+                        placeholder={isExpense ? "e.g. SHOP-GLOVES" : "Choose or enter part ID"}
+                        value={line.item_id}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          const matched = itemsList.find((it) => it.id === val || it.sku === val);
+                          setNewPoLines((prev) =>
+                            prev.map((l, i) =>
+                              i === idx
+                                ? {
+                                    ...l,
+                                    item_id: val,
+                                    ...(matched
+                                      ? {
+                                          description: matched.name,
+                                          unit: matched.base_unit || l.unit,
+                                          unit_cost:
+                                            parseDecimal(matched.standard_unit_cost_6dp) > 0
+                                              ? matched.standard_unit_cost_6dp
+                                              : l.unit_cost,
+                                        }
+                                      : {}),
+                                  }
+                                : l,
+                            ),
+                          );
+                        }}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Description</label>
+                      <input
+                        className="input"
+                        placeholder="Part or supply description"
+                        value={line.description}
+                        onChange={(e) =>
+                          setNewPoLines((prev) =>
+                            prev.map((l, i) => (i === idx ? { ...l, description: e.target.value } : l)),
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Quantity</label>
+                      <input
+                        className="input mono num"
+                        required
+                        value={line.qty_ordered}
+                        onChange={(e) =>
+                          setNewPoLines((prev) =>
+                            prev.map((l, i) => (i === idx ? { ...l, qty_ordered: e.target.value } : l)),
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Unit</label>
+                      <select
+                        className="select mono"
+                        value={line.unit}
+                        onChange={(e) =>
+                          setNewPoLines((prev) =>
+                            prev.map((l, i) => (i === idx ? { ...l, unit: e.target.value } : l)),
+                          )
+                        }
+                      >
+                        {UNIT_OPTIONS.map((u) => (
+                          <option key={u} value={u}>
+                            {u}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label>Unit Cost ($)</label>
+                      <input
+                        className="input mono num"
+                        required
+                        value={line.unit_cost}
+                        onChange={(e) =>
+                          setNewPoLines((prev) =>
+                            prev.map((l, i) => (i === idx ? { ...l, unit_cost: e.target.value } : l)),
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Supplier Promise Date</label>
+                      <input
+                        type="date"
+                        className="input mono"
+                        value={line.vendor_promise_date}
+                        onChange={(e) =>
+                          setNewPoLines((prev) =>
+                            prev.map((l, i) => (i === idx ? { ...l, vendor_promise_date: e.target.value } : l)),
+                          )
+                        }
+                      />
+                    </div>
+                    {isExpense && (
+                      <div className="field">
+                        <label>Expense Account</label>
+                        <input
+                          className="input mono"
+                          list="po-expense-account-options"
+                          placeholder="6320"
+                          value={line.expense_account}
+                          onChange={(e) =>
+                            setNewPoLines((prev) =>
+                              prev.map((l, i) => (i === idx ? { ...l, expense_account: e.target.value } : l)),
+                            )
+                          }
+                        />
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <datalist id="po-expense-account-options">
+            {EXPENSE_ACCOUNT_PRESETS.map((acct) => (
+              <option key={acct.code} value={acct.code}>
+                {acct.label}
+              </option>
+            ))}
+          </datalist>
+        </form>
+      </DrawerModal>
+
+      {/* ===================================================================== */}
+      {/* MODAL: Receive Purchase Order                                         */}
+      {/* ===================================================================== */}
+      <DrawerModal
+        open={Boolean(receivingPo)}
+        onClose={() => setReceivingPo(null)}
+        title={receivingPo ? `Receive Delivery · ${receivingPo.id}` : "Receive Delivery"}
+        subtitle="Stock lines are added to shelf inventory. Non-stock and service lines are expensed directly."
+        variant="modal"
+        width="md"
+        testId="receive-po-modal"
+        footer={
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setReceivingPo(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="receive-po-form"
+              className="btn btn-primary"
+              data-testid="confirm-receive-po-btn"
+              disabled={submittingPoReceive}
+            >
+              <PackageCheck size={13} />
+              <span>{submittingPoReceive ? "Receiving…" : "Confirm Receipt"}</span>
+            </button>
+          </div>
+        }
+      >
+        {receivingPo && (
+          <form id="receive-po-form" onSubmit={(e) => void handleReceivePoSubmit(e)} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="rcv-po-sloc">Storage Location</label>
+                <input
+                  id="rcv-po-sloc"
+                  className="input mono"
+                  value={receivePoSloc}
+                  onChange={(e) => setReceivePoSloc(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="rcv-po-note">Packing Slip / Delivery Note</label>
+                <input
+                  id="rcv-po-note"
+                  className="input"
+                  placeholder="Optional carrier or packing slip #"
+                  value={receivePoNote}
+                  onChange={(e) => setReceivePoNote(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Line / Item</th>
+                    <th>Category</th>
+                    <th className="align-right">Open Qty</th>
+                    <th className="align-right">Receive Now</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(receivingPo.lines ?? []).map((line) => {
+                    const openQty = Math.max(0, parseDecimal(line.qty_ordered) - parseDecimal(line.qty_received ?? "0"));
+                    const cat = String(line.item_category ?? "stock");
+                    return (
+                      <tr key={line.line_no}>
+                        <td>
+                          <div style={{ fontWeight: 600 }}>{line.description || line.item_id}</div>
+                          <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                            #{line.line_no} · {line.item_id}
+                          </div>
+                        </td>
+                        <td>
+                          {cat === "non_stock" ? (
+                            <span className="badge badge-amber">Non-Stock Expense</span>
+                          ) : cat === "service" ? (
+                            <span className="badge badge-blue">Service</span>
+                          ) : (
+                            <span className="badge badge-green">Stock</span>
+                          )}
+                        </td>
+                        <td className="align-right mono num">
+                          {formatQty(openQty)} {line.unit}
+                        </td>
+                        <td className="align-right">
+                          <input
+                            className="input mono num"
+                            style={{ width: 92, textAlign: "right" }}
+                            value={receivePoQtys[line.line_no] ?? "0"}
+                            onChange={(e) =>
+                              setReceivePoQtys((prev) => ({ ...prev, [line.line_no]: e.target.value }))
+                            }
+                          />
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </form>
+        )}
+      </DrawerModal>
+
+      {/* ===================================================================== */}
+      {/* MODAL: Reschedule Purchase Order                                      */}
+      {/* ===================================================================== */}
+      <DrawerModal
+        open={Boolean(reschedulingPo)}
+        onClose={() => setReschedulingPo(null)}
+        title={reschedulingPo ? `Expedite / Reschedule ${reschedulingPo.id}` : "Reschedule Purchase Order"}
+        variant="modal"
+        width="sm"
+        testId="reschedule-po-modal"
+        footer={
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setReschedulingPo(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="reschedule-po-form"
+              className="btn btn-primary"
+              disabled={submittingPoReschedule}
+            >
+              <CalendarClock size={13} />
+              <span>{submittingPoReschedule ? "Saving…" : "Save New Date"}</span>
+            </button>
+          </div>
+        }
+      >
+        <form id="reschedule-po-form" onSubmit={(e) => void handleReschedulePoSubmit(e)} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="field">
+            <label htmlFor="resched-po-date">New Expected Delivery Date</label>
+            <input
+              id="resched-po-date"
+              type="date"
+              className="input mono"
+              required
+              value={reschedulePoDate}
+              onChange={(e) => setReschedulePoDate(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="resched-po-reason">Reason</label>
+            <input
+              id="resched-po-reason"
+              className="input"
+              value={reschedulePoReason}
+              onChange={(e) => setReschedulePoReason(e.target.value)}
+            />
+          </div>
+        </form>
+      </DrawerModal>
+
+      {/* ===================================================================== */}
+      {/* MODAL: Cancel Purchase Order                                          */}
+      {/* ===================================================================== */}
+      <DrawerModal
+        open={Boolean(cancellingPo)}
+        onClose={() => setCancellingPo(null)}
+        title={cancellingPo ? `Cancel Purchase Order ${cancellingPo.id}` : "Cancel Purchase Order"}
+        subtitle="Cancels all remaining open quantities on this supplier order."
+        variant="modal"
+        width="sm"
+        testId="cancel-po-modal"
+        footer={
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setCancellingPo(null)}>
+              Keep Open
+            </button>
+            <button
+              type="submit"
+              form="cancel-po-form"
+              className="btn btn-danger"
+              disabled={submittingPoCancel}
+            >
+              <XCircle size={13} />
+              <span>{submittingPoCancel ? "Cancelling…" : "Cancel Purchase Order"}</span>
+            </button>
+          </div>
+        }
+      >
+        <form id="cancel-po-form" onSubmit={(e) => void handleCancelPoSubmit(e)} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="field">
+            <label htmlFor="cancel-po-reason">Cancellation Reason</label>
+            <input
+              id="cancel-po-reason"
+              className="input"
+              value={cancelPoReason}
+              onChange={(e) => setCancelPoReason(e.target.value)}
+            />
+          </div>
+        </form>
+      </DrawerModal>
+
+      {/* ===================================================================== */}
+      {/* DRAWER: Receive Bar Stock + MTR (`POST /ledger/remnants/receive`)     */}
+      {/* ===================================================================== */}
       <DrawerModal
         open={receiveDrawerOpen}
         onClose={() => setReceiveDrawerOpen(false)}
@@ -1719,7 +4031,9 @@ export function InventoryRemnantsView() {
         </form>
       </DrawerModal>
 
-      {/* Drawer 2: Return Drop Remnant (`POST /ops/work-orders/{id}/remnant-return`) */}
+      {/* ===================================================================== */}
+      {/* DRAWER: Return Drop Remnant                                           */}
+      {/* ===================================================================== */}
       <DrawerModal
         open={returnDrawerOpen}
         onClose={() => setReturnDrawerOpen(false)}
@@ -1796,12 +4110,26 @@ export function InventoryRemnantsView() {
         </form>
       </DrawerModal>
 
-      {/* Drawer 3: Post Stock Movement (`POST /ledger/movements`: 541 / 101-SUB / 531 / 101 / 261 / 311 / 322 / 321 / 551 / 601) */}
+      {/* ===================================================================== */}
+      {/* DRAWER: Quick Receive (101) / Adjust (701) / Full Stock Movement      */}
+      {/* ===================================================================== */}
       <DrawerModal
         open={movementDrawerOpen}
         onClose={() => setMovementDrawerOpen(false)}
-        title="Post Stock Movement"
-        subtitle="Posts balanced StockLedger + GL movement including 541 Subcontract Ship, 101-SUB Receive, and 531 By-Product."
+        title={
+          movementQuickMode === "receive"
+            ? "Receive Stock onto Shelf"
+            : movementQuickMode === "adjust"
+              ? "Adjust Shelf Count"
+              : "Post Stock Movement"
+        }
+        subtitle={
+          movementQuickMode === "receive"
+            ? "Adds incoming stock directly onto the shelf and updates inventory value."
+            : movementQuickMode === "adjust"
+              ? "Posts a cycle-count adjustment to keep shelf balances accurate."
+              : "Records a balanced stock movement (Receive 101, Issue 261, Transfer 311, Subcontract 541, Adjust 701)."
+        }
         width="md"
         testId="post-stock-movement-drawer"
         footer={
@@ -1813,45 +4141,67 @@ export function InventoryRemnantsView() {
               type="submit"
               form="post-movement-form"
               className="btn btn-primary"
+              data-testid="submit-stock-movement-btn"
               disabled={submittingMovement}
             >
               <ArrowRightLeft size={13} />
-              <span>{submittingMovement ? "Posting…" : "Post Stock Movement"}</span>
+              <span>
+                {submittingMovement
+                  ? "Posting…"
+                  : movementQuickMode === "receive"
+                    ? "Receive Stock"
+                    : movementQuickMode === "adjust"
+                      ? "Save Adjustment"
+                      : "Post Movement"}
+              </span>
             </button>
           </div>
         }
       >
         <form id="post-movement-form" onSubmit={(e) => void handlePostMovement(e)} className="form-grid">
-          <div className="field" style={{ gridColumn: "1 / -1" }}>
-            <label htmlFor="mvt-type">SAP Movement Type</label>
-            <select
-              id="mvt-type"
-              className="input mono"
-              value={mvtType}
-              onChange={(e) => setMvtType(e.target.value)}
-            >
-              <option value="541">541 — Subcontract Ship to Vendor (O-Stock)</option>
-              <option value="101-SUB">101-SUB — Receive Finished from Subcontractor</option>
-              <option value="531">531 — By-Product / Regrind Receipt</option>
-              <option value="101">101 — Goods Receipt (PO / Unrestricted)</option>
-              <option value="261">261 — Goods Issue to Work Order</option>
-              <option value="311">311 — Storage Location Transfer</option>
-              <option value="322">322 — Move to Quarantine / Quality Hold</option>
-              <option value="321">321 — Release from Quarantine</option>
-              <option value="551">551 — Scrap Write-Off</option>
-              <option value="601">601 — Sales Delivery Goods Issue</option>
-              <option value="701">701 — Cycle Count Adjustment</option>
-            </select>
-          </div>
+          {movementQuickMode === "full" && (
+            <div className="field" style={{ gridColumn: "1 / -1" }}>
+              <label htmlFor="mvt-type">Movement Type</label>
+              <select
+                id="mvt-type"
+                className="select"
+                value={mvtType}
+                onChange={(e) => setMvtType(e.target.value)}
+              >
+                <option value="101">Receive 101 — Add Stock onto Shelf</option>
+                <option value="261">Issue 261 — Issue Parts to Work Order</option>
+                <option value="311">Transfer 311 — Move Between Storage Locations</option>
+                <option value="541">Subcontract 541 — Ship Material to Vendor</option>
+                <option value="101-SUB">Receive 101-SUB — Return Finished Goods from Vendor</option>
+                <option value="701">Adjust 701 — Cycle Count Adjustment</option>
+                <option value="531">By-Product 531 — Regrind / Drop Receipt</option>
+                <option value="322">Quality Hold 322 — Move to Inspection / Quarantine</option>
+                <option value="321">Release 321 — Release from Inspection</option>
+                <option value="551">Scrap 551 — Write Off Damaged Stock</option>
+                <option value="601">Ship 601 — Customer Delivery Issue</option>
+              </select>
+            </div>
+          )}
           <div className="field">
             <label htmlFor="mvt-part">Part ID</label>
             <input
               id="mvt-part"
+              list="inv-part-options"
               className="input mono"
               required
               value={mvtPartId}
-              onChange={(e) => setMvtPartId(e.target.value)}
-              placeholder="e.g. PRT-MNT-401"
+              onChange={(e) => {
+                const val = e.target.value;
+                setMvtPartId(val);
+                const matched = itemsList.find((i) => i.id === val || i.sku === val);
+                if (matched) {
+                  setMvtUnit(matched.base_unit || "ea");
+                  if (parseDecimal(matched.standard_unit_cost_6dp) > 0) {
+                    setMvtUnitCost(matched.standard_unit_cost_6dp);
+                  }
+                }
+              }}
+              placeholder="Choose or enter part ID"
             />
           </div>
           <div className="field">
@@ -1866,22 +4216,18 @@ export function InventoryRemnantsView() {
           </div>
           <div className="field">
             <label htmlFor="mvt-unit">Unit</label>
-            <input
+            <select
               id="mvt-unit"
-              className="input mono"
+              className="select mono"
               value={mvtUnit}
               onChange={(e) => setMvtUnit(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="mvt-plant">Plant (optional)</label>
-            <input
-              id="mvt-plant"
-              className="input mono"
-              value={mvtPlant}
-              onChange={(e) => setMvtPlant(e.target.value)}
-              placeholder="Default company plant"
-            />
+            >
+              {UNIT_OPTIONS.map((u) => (
+                <option key={u} value={u}>
+                  {u}
+                </option>
+              ))}
+            </select>
           </div>
           <div className="field">
             <label htmlFor="mvt-sloc">Storage Location</label>
@@ -1892,9 +4238,21 @@ export function InventoryRemnantsView() {
               onChange={(e) => setMvtSloc(e.target.value)}
             />
           </div>
+          {movementQuickMode === "full" && (
+            <div className="field">
+              <label htmlFor="mvt-plant">Plant (optional)</label>
+              <input
+                id="mvt-plant"
+                className="input mono"
+                value={mvtPlant}
+                onChange={(e) => setMvtPlant(e.target.value)}
+                placeholder={defaultPlantId}
+              />
+            </div>
+          )}
           {mvtType === "311" && (
             <div className="field">
-              <label htmlFor="mvt-dest-sloc">Destination SLoc</label>
+              <label htmlFor="mvt-dest-sloc">Destination Location</label>
               <input
                 id="mvt-dest-sloc"
                 className="input mono"
@@ -1905,7 +4263,7 @@ export function InventoryRemnantsView() {
           )}
           {(mvtType === "541" || mvtType === "101-SUB") && (
             <div className="field">
-              <label htmlFor="mvt-vendor">Subcontractor Vendor ID</label>
+              <label htmlFor="mvt-vendor">Vendor ID</label>
               <input
                 id="mvt-vendor"
                 className="input mono"
@@ -1918,7 +4276,7 @@ export function InventoryRemnantsView() {
           )}
           {mvtType === "101-SUB" && (
             <div className="field">
-              <label htmlFor="mvt-svc-fee">Subcontract Service Fee Total ($)</label>
+              <label htmlFor="mvt-svc-fee">Subcontract Service Fee ($)</label>
               <input
                 id="mvt-svc-fee"
                 className="input mono num"
@@ -1940,17 +4298,19 @@ export function InventoryRemnantsView() {
               />
             </div>
           )}
+          {movementQuickMode === "full" && (
+            <div className="field">
+              <label htmlFor="mvt-order">Order ID (optional)</label>
+              <input
+                id="mvt-order"
+                className="input mono"
+                value={mvtOrderId}
+                onChange={(e) => setMvtOrderId(e.target.value)}
+              />
+            </div>
+          )}
           <div className="field">
-            <label htmlFor="mvt-order">Order ID (WO / PO / SO)</label>
-            <input
-              id="mvt-order"
-              className="input mono"
-              value={mvtOrderId}
-              onChange={(e) => setMvtOrderId(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="mvt-lot">Heat / Lot ID</label>
+            <label htmlFor="mvt-lot">Lot / Heat # (optional)</label>
             <input
               id="mvt-lot"
               className="input mono"
@@ -1965,11 +4325,11 @@ export function InventoryRemnantsView() {
               className="input mono"
               value={mvtReference}
               onChange={(e) => setMvtReference(e.target.value)}
-              placeholder={`MVT-${mvtType}`}
+              placeholder="Receipt or count reference"
             />
           </div>
           <div className="field" style={{ gridColumn: "1 / -1" }}>
-            <label htmlFor="mvt-reason">Reason / Memo</label>
+            <label htmlFor="mvt-reason">Note / Reason</label>
             <input
               id="mvt-reason"
               className="input"

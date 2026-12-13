@@ -1,0 +1,686 @@
+import React, { useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  ArrowRight,
+  Check,
+  Edit3,
+  ListTree,
+  Plus,
+  Power,
+  RefreshCw,
+  Search,
+  X,
+} from "lucide-react";
+import { bomcadApi, formatApiError } from "../../../api/client";
+import { useQueryErrorToast } from "../../../api/useQueryErrorToast";
+import { DEMO_ACCOUNT_LINES } from "../../../data/demoWorkspace";
+import { formatMoney, parseDecimal } from "../../../lib/format";
+import { useAppState } from "../../../state/AppStateContext";
+
+export interface CoaRow {
+  code: string;
+  name: string;
+  accountType: "asset" | "liability" | "equity" | "revenue" | "expense";
+  role: string;
+  active: boolean;
+  isSystem: boolean;
+  taxLineHint: string;
+  balance: string;
+}
+
+export interface ChartOfAccountsPanelProps {
+  onViewRegister: (accountCode: string) => void;
+  isAgProfile?: boolean;
+}
+
+const ACCOUNT_TYPE_LABELS: Record<CoaRow["accountType"], string> = {
+  asset: "Asset",
+  liability: "Liability",
+  equity: "Equity",
+  revenue: "Revenue",
+  expense: "Expense",
+};
+
+function normalizeAccountType(raw: string, code: string): CoaRow["accountType"] {
+  const low = raw.trim().toLowerCase();
+  if (low.includes("asset") || low.includes("contra")) return "asset";
+  if (low.includes("liab") || low.includes("clearing")) return "liability";
+  if (low.includes("equity")) return "equity";
+  if (low.includes("rev") || low.includes("income")) return "revenue";
+  if (low.includes("exp") || low.includes("cogs")) return "expense";
+  if (code.startsWith("1")) return "asset";
+  if (code.startsWith("2")) return "liability";
+  if (code.startsWith("3")) return "equity";
+  if (code.startsWith("4")) return "revenue";
+  return "expense";
+}
+
+function defaultRoleForType(type: CoaRow["accountType"], code: string): string {
+  switch (type) {
+    case "asset":
+      if (code.startsWith("11")) return "bank";
+      if (code.startsWith("12")) return "receivable";
+      if (code.startsWith("15") || code.startsWith("16")) return "fixed_asset";
+      return "other";
+    case "liability":
+      if (code === "2050") return "credit_card";
+      if (code === "2310" || code === "2510") return "operating_loc";
+      if (code.startsWith("25")) return "loan_payable";
+      return "payable";
+    case "equity":
+      return "equity";
+    case "revenue":
+      return "revenue";
+    case "expense":
+      if (code.startsWith("5")) return "cogs";
+      return "expense";
+  }
+}
+
+function extractLiveCoaRows(raw: unknown): CoaRow[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
+      ? ((raw as Record<string, unknown>).accounts as unknown[])
+      : [];
+  return (list as Array<Record<string, unknown>>)
+    .filter((a) => a && typeof a.code === "string" && a.code.trim().length > 0)
+    .map((a) => {
+      const code = String(a.code);
+      return {
+        code,
+        name: String(a.name ?? `Account ${code}`),
+        accountType: normalizeAccountType(String(a.account_type ?? ""), code),
+        role: String(a.role ?? "other"),
+        active: a.active !== false,
+        isSystem: Boolean(a.is_system),
+        taxLineHint: String(a.tax_line_hint ?? ""),
+        balance: String(a.balance ?? "0.00"),
+      };
+    })
+    .sort((a, b) => a.code.localeCompare(b.code));
+}
+
+function buildDemoCoaRows(): CoaRow[] {
+  return DEMO_ACCOUNT_LINES.map((line) => {
+    const accountType: CoaRow["accountType"] =
+      line.section === "asset_current" || line.section === "asset_fixed"
+        ? "asset"
+        : line.section === "liability_current" || line.section === "liability_long"
+          ? "liability"
+          : line.section === "equity"
+            ? "equity"
+            : line.section === "revenue"
+              ? "revenue"
+              : "expense";
+    return {
+      code: line.code,
+      name: line.name,
+      accountType,
+      role: defaultRoleForType(accountType, line.code),
+      active: true,
+      isSystem: ["1100", "1200", "2000", "2100", "3000"].includes(line.code),
+      taxLineHint: "",
+      balance: line.accrual,
+    };
+  }).sort((a, b) => a.code.localeCompare(b.code));
+}
+
+export function ChartOfAccountsPanel({
+  onViewRegister,
+  isAgProfile = false,
+}: ChartOfAccountsPanelProps) {
+  const { activeTenant, isLiveServerConnected, liveAuthenticated, inspect, pushToast, reportApiError } =
+    useAppState();
+  const queryClient = useQueryClient();
+
+  const [previewRows, setPreviewRows] = useState<CoaRow[]>(() => buildDemoCoaRows());
+  const [search, setSearch] = useState("");
+  const [typeFilter, setTypeFilter] = useState<"all" | CoaRow["accountType"]>("all");
+  const [showInactive, setShowInactive] = useState(false);
+
+  // Add account inline form state
+  const [addOpen, setAddOpen] = useState(false);
+  const [newCode, setNewCode] = useState("");
+  const [newName, setNewName] = useState("");
+  const [newType, setNewType] = useState<CoaRow["accountType"]>("expense");
+  const [newScheduleHint, setNewScheduleHint] = useState("");
+  const [creating, setCreating] = useState(false);
+
+  // Inline rename state
+  const [editingCode, setEditingCode] = useState<string | null>(null);
+  const [editingName, setEditingName] = useState("");
+  const [mutatingCode, setMutatingCode] = useState<string | null>(null);
+
+  const accountsQuery = useQuery({
+    queryKey: ["books-accounts", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  useQueryErrorToast("Chart of Accounts query", accountsQuery.error, liveAuthenticated);
+
+  const allRows = useMemo<CoaRow[]>(() => {
+    if (isLiveServerConnected) {
+      return extractLiveCoaRows(accountsQuery.data);
+    }
+    return previewRows;
+  }, [isLiveServerConnected, accountsQuery.data, previewRows]);
+
+  const filteredRows = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    return allRows.filter((acct) => {
+      if (!showInactive && !acct.active) return false;
+      if (typeFilter !== "all" && acct.accountType !== typeFilter) return false;
+      if (needle) {
+        const hay = `${acct.code} ${acct.name} ${acct.taxLineHint} ${acct.accountType}`.toLowerCase();
+        if (!hay.includes(needle)) return false;
+      }
+      return true;
+    });
+  }, [allRows, search, typeFilter, showInactive]);
+
+  const invalidateCoa = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["books-accounts", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["master-accounts", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["trial-balance", activeTenant] }),
+    ]);
+  };
+
+  const handleCreateAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = newCode.trim();
+    const name = newName.trim();
+    if (!code || !name) {
+      pushToast({ tone: "warn", title: "Account code and name are required" });
+      return;
+    }
+
+    const role = defaultRoleForType(newType, code);
+    const hint = newScheduleHint.trim();
+
+    if (!isLiveServerConnected) {
+      if (previewRows.some((r) => r.code === code)) {
+        pushToast({ tone: "warn", title: `Account ${code} already exists` });
+        return;
+      }
+      setPreviewRows((prev) =>
+        [
+          ...prev,
+          {
+            code,
+            name,
+            accountType: newType,
+            role,
+            active: true,
+            isSystem: false,
+            taxLineHint: hint,
+            balance: "0.00",
+          },
+        ].sort((a, b) => a.code.localeCompare(b.code)),
+      );
+      setNewCode("");
+      setNewName("");
+      setNewScheduleHint("");
+      setAddOpen(false);
+      pushToast({ tone: "ok", title: `Added account ${code} — ${name}` });
+      return;
+    }
+
+    setCreating(true);
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.accounts.create", {
+        code,
+        name,
+        account_type: newType,
+        role,
+        ...(hint ? { tax_line_hint: hint } : {}),
+      });
+      await invalidateCoa();
+      setNewCode("");
+      setNewName("");
+      setNewScheduleHint("");
+      setAddOpen(false);
+      pushToast({
+        tone: "ok",
+        title: `Added account ${code} — ${name}`,
+        detail: `${ACCOUNT_TYPE_LABELS[newType]} account is now ready for posting.`,
+      });
+    } catch (err) {
+      reportApiError(`Create account ${code}`, err);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleConfirmRename = async (acct: CoaRow) => {
+    const trimmed = editingName.trim();
+    if (!trimmed || trimmed === acct.name) {
+      setEditingCode(null);
+      return;
+    }
+    if (!isLiveServerConnected) {
+      setPreviewRows((prev) =>
+        prev.map((r) => (r.code === acct.code ? { ...r, name: trimmed } : r)),
+      );
+      setEditingCode(null);
+      pushToast({ tone: "ok", title: `Renamed account ${acct.code} to "${trimmed}"` });
+      return;
+    }
+
+    setMutatingCode(acct.code);
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.accounts.rename", {
+        code: acct.code,
+        new_name: trimmed,
+      });
+      await invalidateCoa();
+      setEditingCode(null);
+      pushToast({
+        tone: "ok",
+        title: `Renamed account ${acct.code} to "${trimmed}"`,
+        detail: "All historical ledger entries remain intact.",
+      });
+    } catch (err) {
+      reportApiError(`Rename account ${acct.code}`, err);
+    } finally {
+      setMutatingCode(null);
+    }
+  };
+
+  const handleToggleActive = async (acct: CoaRow) => {
+    const nextActive = !acct.active;
+    if (!isLiveServerConnected) {
+      setPreviewRows((prev) =>
+        prev.map((r) => (r.code === acct.code ? { ...r, active: nextActive } : r)),
+      );
+      pushToast({
+        tone: "ok",
+        title: nextActive ? `Reactivated account ${acct.code}` : `Deactivated account ${acct.code}`,
+      });
+      return;
+    }
+
+    setMutatingCode(acct.code);
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.accounts.deactivate", {
+        code: acct.code,
+        active: nextActive,
+      });
+      await invalidateCoa();
+      pushToast({
+        tone: "ok",
+        title: nextActive ? `Reactivated account ${acct.code}` : `Deactivated account ${acct.code}`,
+        detail: acct.name,
+      });
+    } catch (err) {
+      reportApiError(`${nextActive ? "Reactivate" : "Deactivate"} account ${acct.code}`, err);
+    } finally {
+      setMutatingCode(null);
+    }
+  };
+
+  const inspectAccount = (acct: CoaRow) => {
+    inspect({
+      id: `GL-${acct.code}`,
+      kind: `Chart of Accounts · ${ACCOUNT_TYPE_LABELS[acct.accountType]}`,
+      area: "books",
+      title: acct.name,
+      subtitle: acct.taxLineHint || undefined,
+      status: {
+        label: acct.active ? "Active" : "Inactive",
+        tone: acct.active ? "green" : "neutral",
+      },
+      deepLink: `bomcad://${activeTenant}/books/reports/chart-of-accounts?account=${acct.code}`,
+      sections: [
+        {
+          title: "Account Details",
+          items: [
+            { label: "Account Code", value: acct.code, mono: true },
+            { label: "Type", value: ACCOUNT_TYPE_LABELS[acct.accountType] },
+            { label: "Current Balance", value: formatMoney(acct.balance), mono: true },
+            { label: "Status", value: acct.active ? "Active" : "Inactive" },
+            ...(acct.taxLineHint
+              ? [{ label: "Tax / Schedule Line", value: acct.taxLineHint }]
+              : []),
+          ],
+        },
+      ],
+    });
+  };
+
+  return (
+    <div className="card" data-testid="chart-of-accounts-panel">
+      <div className="card-header" style={{ flexWrap: "wrap", gap: 10 }}>
+        <h2 className="card-title">
+          <ListTree size={14} />
+          <span>Chart of Accounts ({filteredRows.length})</span>
+        </h2>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setAddOpen((v) => !v)}
+            data-testid="coa-add-account-btn"
+          >
+            <Plus size={13} />
+            <span>{addOpen ? "Cancel" : "Add Account"}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Inline Add Account Form */}
+      {addOpen && (
+        <form
+          onSubmit={(e) => void handleCreateAccount(e)}
+          data-testid="coa-add-account-form"
+          style={{
+            padding: "12px 14px",
+            borderBottom: "1px solid var(--border-hairline)",
+            background: "var(--bg-panel)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+          }}
+        >
+          <div style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>Add New Account</div>
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="coa-new-code">Account Code</label>
+              <input
+                id="coa-new-code"
+                className="input mono"
+                placeholder="e.g. 6415"
+                value={newCode}
+                onChange={(e) => setNewCode(e.target.value)}
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="coa-new-name">Account Name</label>
+              <input
+                id="coa-new-name"
+                className="input"
+                placeholder={isAgProfile ? "e.g. Crop Insurance" : "e.g. Shop Equipment Rental"}
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="coa-new-type">Account Type</label>
+              <select
+                id="coa-new-type"
+                className="select"
+                value={newType}
+                onChange={(e) => setNewType(e.target.value as CoaRow["accountType"])}
+              >
+                <option value="asset">Asset</option>
+                <option value="liability">Liability</option>
+                <option value="equity">Equity</option>
+                <option value="revenue">Revenue</option>
+                <option value="expense">Expense</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="coa-new-tax">
+                {isAgProfile ? "Schedule F Line (Optional)" : "Tax Line Hint (Optional)"}
+              </label>
+              <input
+                id="coa-new-tax"
+                className="input"
+                placeholder={isAgProfile ? "e.g. Schedule F Line 20" : "e.g. Schedule C Line 15"}
+                value={newScheduleHint}
+                onChange={(e) => setNewScheduleHint(e.target.value)}
+              />
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setAddOpen(false)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={creating}
+              data-testid="coa-create-submit-btn"
+            >
+              {creating ? "Creating…" : "Create Account"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Filter Bar */}
+      <div
+        className="card-body"
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 10,
+          flexWrap: "wrap",
+          borderBottom: "1px solid var(--border-hairline)",
+          paddingTop: 10,
+          paddingBottom: 10,
+        }}
+      >
+        <div style={{ position: "relative", flex: "1 1 210px", maxWidth: 320 }}>
+          <Search
+            size={13}
+            style={{
+              position: "absolute",
+              left: 9,
+              top: "50%",
+              transform: "translateY(-50%)",
+              color: "var(--text-muted)",
+              pointerEvents: "none",
+            }}
+          />
+          <input
+            type="search"
+            className="input"
+            style={{ paddingLeft: 28, width: "100%" }}
+            placeholder="Search by code, account name, or tax line…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            data-testid="coa-search-input"
+            aria-label="Search Chart of Accounts"
+          />
+        </div>
+
+        <div className="segmented" role="group" aria-label="Filter by account type">
+          {(["all", "asset", "liability", "equity", "revenue", "expense"] as const).map((t) => (
+            <button
+              key={t}
+              type="button"
+              className={typeFilter === t ? "active" : ""}
+              onClick={() => setTypeFilter(t)}
+              data-testid={`coa-filter-${t}`}
+            >
+              {t === "all" ? "All" : ACCOUNT_TYPE_LABELS[t]}
+            </button>
+          ))}
+        </div>
+
+        <label
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 6,
+            fontSize: "var(--text-xs)",
+            color: "var(--text-secondary)",
+            cursor: "pointer",
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={showInactive}
+            onChange={(e) => setShowInactive(e.target.checked)}
+            data-testid="coa-show-inactive"
+          />
+          <span>Show inactive</span>
+        </label>
+      </div>
+
+      {liveAuthenticated && accountsQuery.error && (
+        <div className="card-body">
+          <div className="banner banner-error" style={{ justifyContent: "space-between", alignItems: "center" }}>
+            <span>Unable to load Chart of Accounts — {formatApiError(accountsQuery.error).message}</span>
+            <button type="button" className="btn" onClick={() => void accountsQuery.refetch()}>
+              <RefreshCw size={12} />
+              <span>Retry</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th style={{ width: 90 }}>Code</th>
+              <th>Account Name</th>
+              <th style={{ width: 108 }}>Type</th>
+              <th>Tax / Schedule Line</th>
+              <th style={{ width: 88 }}>Status</th>
+              <th className="align-right" style={{ width: 132 }}>Balance</th>
+              <th className="align-right" style={{ width: 250 }}>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {liveAuthenticated && accountsQuery.isLoading && filteredRows.length === 0 ? (
+              <tr>
+                <td colSpan={7} style={{ textAlign: "center", color: "var(--text-muted)", padding: 20 }}>
+                  Loading Chart of Accounts…
+                </td>
+              </tr>
+            ) : filteredRows.length === 0 ? (
+              <tr>
+                <td colSpan={7} style={{ textAlign: "center", color: "var(--text-muted)", padding: 20 }}>
+                  No accounts match your filter.
+                </td>
+              </tr>
+            ) : (
+              filteredRows.map((acct) => {
+                const isEditing = editingCode === acct.code;
+                const isBusy = mutatingCode === acct.code;
+                return (
+                  <tr
+                    key={acct.code}
+                    style={{ opacity: acct.active ? 1 : 0.6, cursor: "pointer" }}
+                    onClick={() => inspectAccount(acct)}
+                  >
+                    <td className="mono" style={{ fontWeight: 650 }}>
+                      {acct.code}
+                    </td>
+                    <td onClick={(e) => isEditing && e.stopPropagation()}>
+                      {isEditing ? (
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          <input
+                            className="input"
+                            style={{ minWidth: 180 }}
+                            value={editingName}
+                            onChange={(e) => setEditingName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void handleConfirmRename(acct);
+                              } else if (e.key === "Escape") {
+                                setEditingCode(null);
+                              }
+                            }}
+                            autoFocus
+                            data-testid={`coa-rename-input-${acct.code}`}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-icon"
+                            disabled={isBusy}
+                            aria-label="Save account name"
+                            onClick={() => void handleConfirmRename(acct)}
+                            data-testid={`coa-rename-save-${acct.code}`}
+                          >
+                            <Check size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-icon"
+                            aria-label="Cancel rename"
+                            onClick={() => setEditingCode(null)}
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      ) : (
+                        <span style={{ fontWeight: 550 }}>{acct.name}</span>
+                      )}
+                    </td>
+                    <td>
+                      <span className="badge badge-neutral">
+                        {ACCOUNT_TYPE_LABELS[acct.accountType]}
+                      </span>
+                    </td>
+                    <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                      {acct.taxLineHint || "—"}
+                    </td>
+                    <td>
+                      <span className={`badge ${acct.active ? "badge-green" : "badge-neutral"}`}>
+                        {acct.active ? "Active" : "Inactive"}
+                      </span>
+                    </td>
+                    <td
+                      className={`align-right money ${
+                        parseDecimal(acct.balance) < 0 ? "money-neg" : ""
+                      }`}
+                    >
+                      {formatMoney(acct.balance)}
+                    </td>
+                    <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                      <div style={{ display: "inline-flex", gap: 4, flexWrap: "nowrap" }}>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => onViewRegister(acct.code)}
+                          data-testid={`coa-view-register-${acct.code}`}
+                        >
+                          <span>View Register</span>
+                          <ArrowRight size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          disabled={isBusy}
+                          onClick={() => {
+                            setEditingCode(acct.code);
+                            setEditingName(acct.name);
+                          }}
+                          data-testid={`coa-rename-btn-${acct.code}`}
+                          title="Rename account"
+                        >
+                          <Edit3 size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          disabled={isBusy}
+                          onClick={() => void handleToggleActive(acct)}
+                          data-testid={`coa-toggle-active-${acct.code}`}
+                          title={acct.active ? "Deactivate account" : "Reactivate account"}
+                        >
+                          <Power size={12} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}

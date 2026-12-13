@@ -11,6 +11,7 @@
 
 import type { components } from "./generated/schema";
 import type {
+  AddSalesOrderNoteRequest,
   AwardSalesQuoteRequest,
   BatchApproveAndExecuteRequest,
   BatchConvertPlannedOrdersRequest,
@@ -21,6 +22,9 @@ import type {
   CancelOrderRequest,
   ClockAction,
   CompleteWorkOrderRequest,
+  ConfiguratorFamiliesResponse,
+  ConfigureVariantRequest,
+  ConfigureVariantResponse,
   ConvertRequisitionToPoRequest,
   CreateEcoRequest,
   CreateQualityCapaRequest,
@@ -34,6 +38,8 @@ import type {
   DispatchMrpCm25Request,
   EcoRecordDto,
   ExecuteMrpExceptionRequest,
+  FinanceJournalQuery,
+  FinanceJournalResponse,
   HanaChangeAuditResponse,
   HanaCompareSourceRequest,
   HanaCustomTableRowsResponse,
@@ -47,6 +53,9 @@ import type {
   InvoiceMatchAnalyzerRequest,
   KitWorkOrderRequest,
   LandedCostRequest,
+  LedgerMovementsQuery,
+  LedgerMovementsResponse,
+  LedgerReconcileResponse,
   MasterEntitySlug,
   MesExecutionDto,
   MrpCm25Response,
@@ -66,7 +75,10 @@ import type {
   ReceiveRemnantRequest,
   RemnantReturnRequest,
   RescheduleOrderRequest,
+  ResolveSalesOrderNoteRequest,
   RunMrpRequest,
+  SalesOrderDiagnosticsResponse,
+  SalesOrderNoteMutationResponse,
   SapAuditAnalyzerRequest,
   SaveMrpExceptionTriageRequest,
   ScrapAndRemakeInput,
@@ -75,10 +87,15 @@ import type {
   ShipSalesOrderRequest,
   ShortageAnalyzerRequest,
   SplitPlannedOrderRequest,
+  TenantBackupDownload,
   TenantFileMeta,
   TenantFilesListResponse,
   TenantSummary,
   TriggerIntegrationSyncRequest,
+  UpdateSalesOrderBlocksRequest,
+  UpdateSalesOrderBlocksResponse,
+  UpdateWorkOrderComponentsRequest,
+  UpdateWorkOrderComponentsResponse,
   UploadTenantFileRequest,
   UpsertIntegrationCredentialRequest,
 } from "../types/domain";
@@ -786,6 +803,52 @@ export const bomcadApi = {
     apiRequest<OverviewResponse>(`/tenants/${encodeURIComponent(tenant)}/overview`, {
       query,
     }),
+  downloadTenantBackup: async (tenant: string): Promise<TenantBackupDownload> => {
+    const base = getApiBaseUrl();
+    const originFallback =
+      typeof window !== "undefined" &&
+      window.location.origin &&
+      window.location.origin !== "null"
+        ? window.location.origin
+        : "http://localhost";
+    const url = new URL(
+      `${base}/tenants/${encodeURIComponent(tenant)}/backup`,
+      originFallback,
+    );
+    const headers = buildHeaders(
+      { Accept: "application/gzip, application/octet-stream" },
+      false,
+    );
+    const response = await fetch(url.toString(), {
+      method: "GET",
+      headers,
+      credentials: "include",
+    });
+    if (!response.ok) {
+      let code = `HTTP_${response.status}`;
+      let message = response.statusText || "Backup download failed";
+      let details: unknown = null;
+      try {
+        const json = (await response.json()) as { error?: Partial<ApiErrorShape> };
+        if (json.error) {
+          code = json.error.code ?? code;
+          message = json.error.message ?? message;
+          details = json.error.details ?? null;
+        }
+      } catch {
+        // Non-JSON error body
+      }
+      throw new BomcadApiError(response.status, code, message, details);
+    }
+    const bytes = await response.arrayBuffer();
+    const contentType = response.headers.get("content-type") || "application/gzip";
+    const cd = response.headers.get("content-disposition") ?? "";
+    const match = /filename="?([^"]+)"?/i.exec(cd);
+    const filename = match?.[1] ?? `${tenant}-backup.tar.gz`;
+    const sha256 = response.headers.get("x-bomcad-sha256");
+    const blob = new Blob([bytes], { type: contentType });
+    return { blob, bytes, filename, contentType, sha256 };
+  },
 
   // Master Data (21 entity kinds + Chart of Accounts)
   listMaster: <T = Record<string, unknown>>(
@@ -882,6 +945,11 @@ export const bomcadApi = {
     apiRequest<{ posted_count: number; entry_ids: string[] }>(
       `/tenants/${encodeURIComponent(tenant)}/exports/accountant/adjustments`,
       { method: "POST", body: { csv_text: csvText, company } },
+    ),
+  getFinanceJournal: (tenant: string, params?: FinanceJournalQuery) =>
+    apiRequest<FinanceJournalResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/finance/journal`,
+      { query: params },
     ),
   postManualJournal: (tenant: string, payload: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(`/tenants/${encodeURIComponent(tenant)}/finance/journal`, {
@@ -1019,6 +1087,16 @@ export const bomcadApi = {
     apiRequest<Record<string, unknown>>(`/tenants/${encodeURIComponent(tenant)}/ledger/stock`, {
       query,
     }),
+  getLedgerMovements: (tenant: string, params?: LedgerMovementsQuery) =>
+    apiRequest<LedgerMovementsResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/ledger/movements`,
+      { query: params },
+    ),
+  getLedgerReconcile: (tenant: string, company?: string) =>
+    apiRequest<LedgerReconcileResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/ledger/reconcile`,
+      { query: company ? { company } : undefined },
+    ),
   postStockMovement: (tenant: string, payload: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(`/tenants/${encodeURIComponent(tenant)}/ledger/movements`, {
       method: "POST",
@@ -1068,6 +1146,15 @@ export const bomcadApi = {
       method: "POST",
       body: payload,
     }),
+  updateWorkOrderComponents: (
+    tenant: string,
+    woId: string,
+    body: UpdateWorkOrderComponentsRequest,
+  ) =>
+    apiRequest<UpdateWorkOrderComponentsResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/ops/work-orders/${encodeURIComponent(woId)}/components`,
+      { method: "PUT", body },
+    ),
   kitWorkOrder: (
     tenant: string,
     id: string,
@@ -1202,6 +1289,45 @@ export const bomcadApi = {
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(id)}/cancel`,
       { method: "POST", body: payload },
+    ),
+  getSalesOrderDiagnostics: (tenant: string, orderId: string, company?: string) =>
+    apiRequest<SalesOrderDiagnosticsResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(orderId)}/diagnostics`,
+      { query: company ? { company } : undefined },
+    ),
+  updateSalesOrderBlocks: (
+    tenant: string,
+    orderId: string,
+    body: UpdateSalesOrderBlocksRequest,
+  ) =>
+    apiRequest<UpdateSalesOrderBlocksResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(orderId)}/blocks`,
+      { method: "POST", body },
+    ),
+  addSalesOrderNote: (tenant: string, orderId: string, body: AddSalesOrderNoteRequest) =>
+    apiRequest<SalesOrderNoteMutationResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(orderId)}/notes`,
+      { method: "POST", body },
+    ),
+  resolveSalesOrderNote: (
+    tenant: string,
+    orderId: string,
+    noteId: string,
+    body?: ResolveSalesOrderNoteRequest,
+  ) =>
+    apiRequest<SalesOrderNoteMutationResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(orderId)}/notes/${encodeURIComponent(noteId)}/resolve`,
+      { method: "POST", body: body ?? {} },
+    ),
+  getConfiguratorFamilies: (tenant: string, company?: string) =>
+    apiRequest<ConfiguratorFamiliesResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/configurator/families`,
+      { query: company ? { company } : undefined },
+    ),
+  configureVariant: (tenant: string, body: ConfigureVariantRequest) =>
+    apiRequest<ConfigureVariantResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/configurator/configure`,
+      { method: "POST", body },
     ),
   postQuoteMatrix: (tenant: string, payload: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(

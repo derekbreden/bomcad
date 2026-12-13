@@ -143,6 +143,14 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
     (id) => id !== destination,
   ).length;
   const hasProfileHiddenRoutes = baseProfileConfig.hiddenByDefaultRoutes.length > 0;
+  const isCalmBooksFirstLive =
+    profileConfig.isCalmBooksFirst && !showAllWorkspaces && isLiveServerConnected;
+  const visibleAreaMeta = isCalmBooksFirstLive
+    ? AREA_META.filter(
+        (item) =>
+          profileConfig.primaryDestinationsByArea[item.id].length > 0 || item.id === area,
+      )
+    : AREA_META;
 
   const handleScopeChange = (nextSlug: string) => {
     setActiveTenant(nextSlug);
@@ -167,7 +175,11 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
       <div className="sidebar-level2 sidebar-company-top">
         <div className="scope-label-row">
           <span>Company</span>
-          <span className="mono">{activeTenantObj?.companies?.[0] ?? "US01"}</span>
+          {profileConfig.showCompanyCodeBadge && (
+            <span className="mono" data-testid="sidebar-company-code">
+              {activeTenantObj?.companies?.[0] ?? "US01"}
+            </span>
+          )}
         </div>
         <div className="scope-select-row">
           <select
@@ -213,10 +225,15 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
         )}
       </div>
 
-      {/* Level 2: Area Switcher (Engineering | Operations | Books) */}
+      {/* Level 2: Area Switcher (Engineering | Operations | Books, calm Books-first on live Farm/Service) */}
       <div className="sidebar-level1">
-        <div className="area-switcher" role="tablist" aria-label="Bomcad Areas">
-          {AREA_META.map((item) => {
+        <div
+          className="area-switcher"
+          role="tablist"
+          aria-label="Bomcad Areas"
+          style={{ gridTemplateColumns: `repeat(${visibleAreaMeta.length}, 1fr)` }}
+        >
+          {visibleAreaMeta.map((item) => {
             const active = item.id === area;
             return (
               <button
@@ -319,7 +336,7 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
         )}
 
         {hasProfileHiddenRoutes && (
-          <div style={{ marginTop: "auto", paddingTop: 8 }}>
+          <div style={{ marginTop: "auto", paddingTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
             <button
               type="button"
               className="nav-item"
@@ -339,7 +356,13 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
             >
               <span className="nav-item-label">
                 {showAllWorkspaces ? <EyeOff size={13} /> : <Eye size={13} />}
-                <span>{showAllWorkspaces ? "Hide extra modules" : "More modules"}</span>
+                <span>
+                  {showAllWorkspaces
+                    ? "Hide extra modules"
+                    : isCalmBooksFirstLive
+                      ? "Show all modules"
+                      : "More modules"}
+                </span>
               </span>
               {!showAllWorkspaces && (
                 <span className="nav-badge">
@@ -347,6 +370,17 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
                 </span>
               )}
             </button>
+            {isCalmBooksFirstLive && (
+              <button
+                type="button"
+                className="sidebar-calm-expand-link"
+                data-testid="sidebar-show-eng-ops-link"
+                onClick={() => setShowAllWorkspaces(true)}
+                title="Show Engineering, Planning, Inventory, and Work Orders"
+              >
+                Show Engineering &amp; Operations
+              </button>
+            )}
           </div>
         )}
       </nav>
@@ -368,17 +402,19 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
               <span>Search</span>
               <span className="kbd" style={{ marginLeft: "auto" }}>⌘K</span>
             </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                setSidebarOpen(false);
-                setAgentConnectOpen(true);
-              }}
-            >
-              <Terminal size={12} style={{ color: "var(--accent)" }} />
-              <span>Agents</span>
-            </button>
+            {profileConfig.showTopbarAgentsButton && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setSidebarOpen(false);
+                  setAgentConnectOpen(true);
+                }}
+              >
+                <Terminal size={12} style={{ color: "var(--accent)" }} />
+                <span>Agents</span>
+              </button>
+            )}
           </div>
 
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>

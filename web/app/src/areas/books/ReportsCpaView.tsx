@@ -15,7 +15,9 @@ import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
+  Archive,
   ArrowLeftRight,
+  BookOpen,
   Building2,
   CheckCircle2,
   Database,
@@ -25,6 +27,7 @@ import {
   History,
   Landmark,
   Layers,
+  ListTree,
   Lock,
   LogIn,
   Plus,
@@ -38,6 +41,8 @@ import {
 import { BomcadApiError, bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DrawerModal } from "../../components/DrawerModal";
+import { ChartOfAccountsPanel } from "./components/ChartOfAccountsPanel";
+import { GeneralLedgerPanel } from "./components/GeneralLedgerPanel";
 import {
   DEMO_ACCOUNT_LINES,
   DEMO_DIMENSION_PNL,
@@ -570,19 +575,43 @@ export function ReportsCpaView() {
   const showHanaTab = profileConfig.showHanaTabs;
 
   const [basis, setBasis] = useState<"accrual" | "cash">("accrual");
-  const [reportTab, setReportTab] = useState<
+  type ReportTabId =
     | "pnl"
     | "balance-sheet"
+    | "chart-of-accounts"
+    | "general-ledger"
     | "dimension"
     | "cash-flow"
     | "cash-accrual-bridge"
     | "trial-balance"
-    | "hana-finance"
-  >(isBkqTenant && showHanaTab ? "hana-finance" : "pnl");
+    | "cpa-close"
+    | "hana-finance";
+  const [reportTab, setReportTab] = useState<ReportTabId>(() => {
+    try {
+      const requested = sessionStorage.getItem("bomcad.books.reportsTab");
+      if (requested) {
+        sessionStorage.removeItem("bomcad.books.reportsTab");
+        if (
+          requested === "chart-of-accounts" ||
+          requested === "general-ledger" ||
+          requested === "cpa-close" ||
+          requested === "balance-sheet" ||
+          requested === "pnl"
+        ) {
+          return requested;
+        }
+      }
+    } catch {
+      // Ignore storage restrictions
+    }
+    return isBkqTenant && showHanaTab ? "hana-finance" : "pnl";
+  });
+  const [glAccountFilter, setGlAccountFilter] = useState("");
   const [dimensionKey, setDimensionKey] = useState("enterprise");
   const [fromDate, setFromDate] = useState(yearStartIsoDate);
   const [toDate, setToDate] = useState(todayIsoDate);
   const [downloadingZip, setDownloadingZip] = useState(false);
+  const [downloadingBackup, setDownloadingBackup] = useState(false);
   const [extendedZip, setExtendedZip] = useState(false);
 
   // Bookkeeper & Controller Close Drawers
@@ -629,7 +658,26 @@ export function ReportsCpaView() {
   const [auditTableFilter, setAuditTableFilter] = useState<string>("");
 
   useEffect(() => {
-    setReportTab(isHanaSandboxTenant(activeTenant) ? "hana-finance" : "pnl");
+    let requestedTab: ReportTabId | null = null;
+    try {
+      const stored = sessionStorage.getItem("bomcad.books.reportsTab");
+      if (stored) {
+        sessionStorage.removeItem("bomcad.books.reportsTab");
+        if (
+          stored === "chart-of-accounts" ||
+          stored === "general-ledger" ||
+          stored === "cpa-close" ||
+          stored === "balance-sheet" ||
+          stored === "pnl"
+        ) {
+          requestedTab = stored;
+        }
+      }
+    } catch {
+      // Ignore storage restrictions
+    }
+    setReportTab(requestedTab ?? (isHanaSandboxTenant(activeTenant) ? "hana-finance" : "pnl"));
+    setGlAccountFilter("");
     setConsolSlugs([activeTenant]);
     setConsolResult(null);
     setSelectedHanaCompany("");
@@ -1378,9 +1426,38 @@ export function ReportsCpaView() {
       queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["trial-balance", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["dimension-pnl", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["books-accounts", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["shell-overview", activeTenant] }),
     ]);
+  };
+
+  const handleDownloadBackup = async () => {
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: "Local backup requires a live workspace",
+        detail: "Sign in to your local Bomcad workspace to download a verified .tar.gz backup.",
+      });
+      return;
+    }
+    setDownloadingBackup(true);
+    try {
+      const res = await bomcadApi.downloadTenantBackup(activeTenant);
+      triggerBlobDownload(res.blob, res.filename);
+      pushToast({
+        tone: "ok",
+        title: `Downloaded Backup (${res.filename})`,
+        detail: res.sha256
+          ? `SHA-256: ${res.sha256.slice(0, 16)}… · Full workspace archive saved locally.`
+          : "Full workspace archive saved locally.",
+      });
+    } catch (err) {
+      reportApiError("Download local backup", err);
+    } finally {
+      setDownloadingBackup(false);
+    }
   };
 
   const handleDownloadCpaZip = async () => {
@@ -1650,12 +1727,12 @@ export function ReportsCpaView() {
     <>
       <div className="view-header">
         <div>
-          <h1 className="view-title">Financial Reports & CPA Close</h1>
+          <h1 className="view-title">Financial Reports &amp; CPA</h1>
           <p className="view-subtitle">
-            Dynamic line-by-line Cash & Accrual P&L, full expanded Balance Sheet, Controller Close actions, and 1-click CPA .zip export.
+            Profit &amp; Loss, Balance Sheet, Chart of Accounts, General Ledger, local backups, and CPA tax packages.
           </p>
         </div>
-        <div className="view-actions">
+        <div className="view-actions" style={{ flexWrap: "wrap" }}>
           {/* Cash / Accrual Segmented Toggle */}
           <div className="segmented" role="group" aria-label="Accounting basis">
             <button
@@ -1691,35 +1768,23 @@ export function ReportsCpaView() {
             onChange={(e) => setToDate(e.target.value)}
             aria-label="Report end date"
           />
-          <label className="btn" style={{ cursor: "pointer" }}>
-            <Upload size={13} />
-            <span>Import CPA CSV</span>
-            <input
-              type="file"
-              accept=".csv,text/csv"
-              hidden
-              onChange={(e) => void handleImportCpaCsv(e.target.files?.[0] ?? null)}
-            />
-          </label>
-          <label
+          <button
+            type="button"
             className="btn"
-            style={{ cursor: "pointer" }}
-            title="Include supplemental CPA schedules (Cash-to-Accrual Bridge, Form 4136 Fuel Credit, Form 943 Payroll, Loan/LOC Interest)"
+            onClick={() => void handleDownloadBackup()}
+            disabled={downloadingBackup}
+            data-testid="books-download-backup-btn"
+            title="Download a complete local .tar.gz backup of your company workspace"
           >
-            <input
-              type="checkbox"
-              checked={extendedZip}
-              onChange={(e) => setExtendedZip(e.target.checked)}
-              data-testid="cpa-zip-extended-toggle"
-            />
-            <span>Extended Schedules</span>
-          </label>
+            <Archive size={13} />
+            <span>{downloadingBackup ? "Saving Backup…" : "Backup (.tar.gz)"}</span>
+          </button>
           <button
             type="button"
             className="btn btn-primary"
             onClick={() => void handleDownloadCpaZip()}
             disabled={downloadingZip}
-            title={`Export CPA package for profile: ${profileConfig.cpaZipProfileParam} (${profileConfig.copy.taxScheduleLabel})`}
+            title={`Export CPA package for ${profileConfig.copy.taxScheduleLabel}`}
           >
             <Download size={13} />
             <span>{downloadingZip ? "Building .zip…" : "Download CPA .zip"}</span>
@@ -1727,79 +1792,52 @@ export function ReportsCpaView() {
         </div>
       </div>
 
-      {/* Bookkeeper & Controller Close Actions Bar */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          flexWrap: "wrap",
-          gap: 8,
-        }}
-        data-testid="books-close-actions-bar"
-      >
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setManualJeOpen(true)}
-            data-testid="open-manual-je-btn"
-          >
-            <FilePlus2 size={13} />
-            <span>Post Manual JE</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setReverseJeOpen(true)}
-            data-testid="open-reverse-je-btn"
-          >
-            <RotateCcw size={13} />
-            <span>Reverse JE</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => {
-              setPeriodResult(null);
-              setPeriodCloseOpen(true);
-            }}
-            data-testid="open-period-close-btn"
-          >
-            <Lock size={13} />
-            <span>Close / Reopen Period</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setConsolidationOpen(true)}
-            data-testid="open-consolidation-btn"
-          >
-            <Building2 size={13} />
-            <span>Group Consolidation</span>
-          </button>
-        </div>
-        <span className="badge badge-neutral mono">
-          Tax Pack: {profileConfig.copy.taxScheduleLabel}
-        </span>
-      </div>
-
       <div className="subtabs" role="tablist" style={{ flexWrap: "wrap" }}>
-        <button type="button" className={`subtab${reportTab === "pnl" ? " active" : ""}`} onClick={() => setReportTab("pnl")}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={reportTab === "pnl"}
+          className={`subtab${reportTab === "pnl" ? " active" : ""}`}
+          onClick={() => setReportTab("pnl")}
+        >
           <FileBarChart2 size={13} />
           <span>Profit &amp; Loss</span>
         </button>
-        <button type="button" className={`subtab${reportTab === "balance-sheet" ? " active" : ""}`} onClick={() => setReportTab("balance-sheet")}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={reportTab === "balance-sheet"}
+          className={`subtab${reportTab === "balance-sheet" ? " active" : ""}`}
+          onClick={() => setReportTab("balance-sheet")}
+        >
           <span>Balance Sheet</span>
-        </button>
-        <button type="button" className={`subtab${reportTab === "dimension" ? " active" : ""}`} onClick={() => setReportTab("dimension")}>
-          <span>By Enterprise</span>
-        </button>
-        <button type="button" className={`subtab${reportTab === "cash-flow" ? " active" : ""}`} onClick={() => setReportTab("cash-flow")}>
-          <span>Cash Flow</span>
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={reportTab === "chart-of-accounts"}
+          className={`subtab${reportTab === "chart-of-accounts" ? " active" : ""}`}
+          onClick={() => setReportTab("chart-of-accounts")}
+          data-testid="tab-chart-of-accounts"
+        >
+          <ListTree size={13} />
+          <span>Chart of Accounts</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={reportTab === "general-ledger"}
+          className={`subtab${reportTab === "general-ledger" ? " active" : ""}`}
+          onClick={() => setReportTab("general-ledger")}
+          data-testid="tab-general-ledger"
+        >
+          <BookOpen size={13} />
+          <span>General Ledger</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={reportTab === "cash-accrual-bridge"}
           className={`subtab${reportTab === "cash-accrual-bridge" ? " active" : ""}`}
           onClick={() => setReportTab("cash-accrual-bridge")}
           data-testid="cash-accrual-bridge-tab"
@@ -1807,12 +1845,49 @@ export function ReportsCpaView() {
           <ArrowLeftRight size={13} />
           <span>Cash vs Accrual</span>
         </button>
-        <button type="button" className={`subtab${reportTab === "trial-balance" ? " active" : ""}`} onClick={() => setReportTab("trial-balance")}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={reportTab === "dimension"}
+          className={`subtab${reportTab === "dimension" ? " active" : ""}`}
+          onClick={() => setReportTab("dimension")}
+        >
+          <span>By Enterprise</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={reportTab === "cash-flow"}
+          className={`subtab${reportTab === "cash-flow" ? " active" : ""}`}
+          onClick={() => setReportTab("cash-flow")}
+        >
+          <span>Cash Flow</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={reportTab === "trial-balance"}
+          className={`subtab${reportTab === "trial-balance" ? " active" : ""}`}
+          onClick={() => setReportTab("trial-balance")}
+        >
           <span>Trial Balance</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={reportTab === "cpa-close"}
+          className={`subtab${reportTab === "cpa-close" ? " active" : ""}`}
+          onClick={() => setReportTab("cpa-close")}
+          data-testid="tab-cpa-close"
+        >
+          <Lock size={13} />
+          <span>CPA &amp; Close</span>
         </button>
         {showHanaTab && (
           <button
             type="button"
+            role="tab"
+            aria-selected={reportTab === "hana-finance"}
             className={`subtab${reportTab === "hana-finance" ? " active" : ""}`}
             onClick={() => setReportTab("hana-finance")}
             data-testid="hana-finance-tab"
@@ -1822,6 +1897,176 @@ export function ReportsCpaView() {
           </button>
         )}
       </div>
+
+      {/* Chart of Accounts */}
+      {reportTab === "chart-of-accounts" && (
+        <ChartOfAccountsPanel
+          isAgProfile={activeTenantObj?.business_profile === "ag_farm"}
+          onViewRegister={(accountCode) => {
+            setGlAccountFilter(accountCode);
+            setReportTab("general-ledger");
+          }}
+        />
+      )}
+
+      {/* General Ledger */}
+      {reportTab === "general-ledger" && (
+        <GeneralLedgerPanel
+          selectedAccount={glAccountFilter}
+          onSelectAccount={setGlAccountFilter}
+        />
+      )}
+
+      {/* CPA & Close Workbench (Controller Actions, CPA Package, Local Backup) */}
+      {reportTab === "cpa-close" && (
+        <div
+          style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
+          data-testid="cpa-close-panel"
+        >
+          <div className="card">
+            <div className="card-header">
+              <h2 className="card-title">
+                <Lock size={14} />
+                <span>Accountant &amp; Period Close Tools</span>
+              </h2>
+              <span className="badge badge-neutral mono">
+                Tax Pack: {profileConfig.copy.taxScheduleLabel}
+              </span>
+            </div>
+            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                Post adjusting journal entries, reverse mistakes without erasing audit history, lock closed accounting periods, or run multi-company consolidation.
+              </p>
+              <div
+                style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
+                data-testid="books-close-actions-bar"
+              >
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setManualJeOpen(true)}
+                  data-testid="open-manual-je-btn"
+                >
+                  <FilePlus2 size={13} />
+                  <span>Post Manual JE</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setReverseJeOpen(true)}
+                  data-testid="open-reverse-je-btn"
+                >
+                  <RotateCcw size={13} />
+                  <span>Reverse JE</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    setPeriodResult(null);
+                    setPeriodCloseOpen(true);
+                  }}
+                  data-testid="open-period-close-btn"
+                >
+                  <Lock size={13} />
+                  <span>Close / Reopen Period</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setConsolidationOpen(true)}
+                  data-testid="open-consolidation-btn"
+                >
+                  <Building2 size={13} />
+                  <span>Group Consolidation</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid-2">
+            <div className="card">
+              <div className="card-header">
+                <h2 className="card-title">
+                  <Download size={14} />
+                  <span>CPA Year-End Tax Package &amp; Adjustments</span>
+                </h2>
+              </div>
+              <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                  Export a signed, balanced package for your CPA ({profileConfig.copy.taxScheduleLabel}) covering{" "}
+                  <span className="mono">{fromDate}</span> to <span className="mono">{toDate}</span>, or import year-end adjusting entries back from your CPA&apos;s CSV.
+                </p>
+                <label
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 8,
+                    fontSize: "var(--text-sm)",
+                    cursor: "pointer",
+                  }}
+                  title="Include supplemental CPA schedules (Cash-to-Accrual Bridge, Form 4136 Fuel Credit, Form 943 Payroll, Loan/LOC Interest)"
+                >
+                  <input
+                    type="checkbox"
+                    checked={extendedZip}
+                    onChange={(e) => setExtendedZip(e.target.checked)}
+                    data-testid="cpa-zip-extended-toggle"
+                  />
+                  <span>Include Extended Schedules (Cash-Accrual Bridge, Fuel, Payroll &amp; Interest)</span>
+                </label>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void handleDownloadCpaZip()}
+                    disabled={downloadingZip}
+                  >
+                    <Download size={13} />
+                    <span>{downloadingZip ? "Building .zip…" : "Download CPA .zip"}</span>
+                  </button>
+                  <label className="btn" style={{ cursor: "pointer" }}>
+                    <Upload size={13} />
+                    <span>Import CPA CSV</span>
+                    <input
+                      type="file"
+                      accept=".csv,text/csv"
+                      hidden
+                      onChange={(e) => void handleImportCpaCsv(e.target.files?.[0] ?? null)}
+                    />
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div className="card">
+              <div className="card-header">
+                <h2 className="card-title">
+                  <Archive size={14} />
+                  <span>Complete Local Backup</span>
+                </h2>
+              </div>
+              <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                  Download a portable, SHA-256 verified <span className="mono">.tar.gz</span> archive of your company&apos;s local SQLite ledger and attached receipts for safe offline storage.
+                </p>
+                <div>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleDownloadBackup()}
+                    disabled={downloadingBackup}
+                    data-testid="cpa-download-backup-btn"
+                  >
+                    <Archive size={13} />
+                    <span>{downloadingBackup ? "Saving Backup…" : "Download Backup (.tar.gz)"}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 1. Dynamic Line-by-Line Profit & Loss (Zero Em-Dash Bug, Exact Section Sums!) */}
       {reportTab === "pnl" && (

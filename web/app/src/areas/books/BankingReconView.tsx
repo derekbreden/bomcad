@@ -3,12 +3,17 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
   AlertTriangle,
+  ArrowDownLeft,
+  ArrowLeftRight,
+  BookOpen,
   CheckCircle2,
+  FilePenLine,
   Landmark,
   Lock,
   LogIn,
   Plus,
   RefreshCw,
+  Search,
   SlidersHorizontal,
   Sparkles,
   Split,
@@ -24,7 +29,13 @@ import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DEMO_BANK_LINES, type DemoBankLine } from "../../data/demoWorkspace";
 import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
-import type { ImportStatementOptionsRequest } from "../../types/domain";
+import type { ImportStatementOptionsRequest, JournalEntryView } from "../../types/domain";
+import {
+  CheckbookRecordDepositModal,
+  CheckbookTransferModal,
+  CheckbookWriteCheckModal,
+  PREVIEW_CHECKBOOK_ENTRIES,
+} from "./components/CheckbookActionModals";
 
 interface MatchCandidateView {
   journal_entry_id: string;
@@ -141,14 +152,17 @@ function extractReconcileReport(raw: unknown): ReconcileReportView | null {
 }
 
 const DEFAULT_RECONCILABLE_ACCOUNTS: CoaAccountOption[] = [
-  { code: "1100", name: "Operating Checking", role: "bank", accountType: "Asset", balance: "0.00", active: true },
-  { code: "2050", name: "Business Credit Card", role: "credit_card", accountType: "Liability", balance: "0.00", active: true },
+  { code: "1100", name: "Operating Checking", role: "bank", accountType: "Asset", balance: "148250.00", active: true },
+  { code: "1110", name: "Reserve / Savings", role: "bank", accountType: "Asset", balance: "62000.00", active: true },
+  { code: "1120", name: "Undeposited Funds", role: "undeposited_funds", accountType: "Asset", balance: "6420.00", active: true },
+  { code: "2050", name: "Business Credit Card", role: "credit_card", accountType: "Liability", balance: "1626.68", active: true },
   { code: "2310", name: "Operating Line of Credit (LOC)", role: "operating_loc", accountType: "Liability", balance: "0.00", active: true },
   { code: "2510", name: "Revolving Line of Credit (LOC)", role: "operating_loc", accountType: "Liability", balance: "0.00", active: true },
 ];
 
 const RECONCILABLE_ROLES = new Set([
   "bank",
+  "undeposited_funds",
   "credit_card",
   "operating_loc",
   "loc",
@@ -156,7 +170,7 @@ const RECONCILABLE_ROLES = new Set([
   "processor_clearing",
 ]);
 
-const RECONCILABLE_CODES = new Set(["1100", "1105", "1110", "1150", "2050", "2310", "2510"]);
+const RECONCILABLE_CODES = new Set(["1100", "1105", "1110", "1120", "1150", "2050", "2310", "2510"]);
 
 function detectStatementFormat(filename: string, rawContent: string): "ofx" | "csv" | "json_lines" {
   const lower = filename.trim().toLowerCase();
@@ -276,14 +290,26 @@ export function BankingReconView() {
   } = useAppState();
   const queryClient = useQueryClient();
 
+  const [activeTab, setActiveTab] = useState<"register" | "feed">("register");
   const [previewLines, setPreviewLines] = useState<BankFeedLine[]>(() =>
     DEMO_BANK_LINES.map((l) => ({ ...l, suggestedMatches: [] })),
   );
-  const [selectedAccount, setSelectedAccount] = useState<string>(() =>
-    isLiveServerConnected ? "1100" : "ALL",
-  );
+  const [previewRegisterByAcct, setPreviewRegisterByAcct] = useState<
+    Record<string, JournalEntryView[]>
+  >(() => PREVIEW_CHECKBOOK_ENTRIES);
+  const [selectedAccount, setSelectedAccount] = useState<string>("1100");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedRegisterId, setSelectedRegisterId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  // Checkbook Register filters & quick action drawers
+  const [regSearch, setRegSearch] = useState("");
+  const [regFrom, setRegFrom] = useState("");
+  const [regTo, setRegTo] = useState("");
+  const [regIncludeReversed, setRegIncludeReversed] = useState(false);
+  const [writeCheckOpen, setWriteCheckOpen] = useState(false);
+  const [recordDepositOpen, setRecordDepositOpen] = useState(false);
+  const [transferOpen, setTransferOpen] = useState(false);
 
   // Live Match modal state
   const [matchModalLine, setMatchModalLine] = useState<BankFeedLine | null>(null);
@@ -343,7 +369,9 @@ export function BankingReconView() {
       byCode.set(def.code, def);
     }
     for (const acct of allCoaAccounts) {
-      if (RECONCILABLE_ROLES.has(acct.role) || RECONCILABLE_CODES.has(acct.code)) {
+      const isCashAsset =
+        acct.accountType.toLowerCase().includes("asset") && acct.code.startsWith("11");
+      if (RECONCILABLE_ROLES.has(acct.role) || RECONCILABLE_CODES.has(acct.code) || isCashAsset) {
         byCode.set(acct.code, acct);
       }
     }
@@ -354,6 +382,38 @@ export function BankingReconView() {
     isLiveServerConnected && selectedAccount === "ALL"
       ? reconcilableAccounts[0]?.code ?? "1100"
       : selectedAccount;
+
+  const registerAccountCode = activeAccountCode === "ALL" ? "1100" : activeAccountCode;
+
+  const registerQuery = useQuery({
+    queryKey: [
+      "finance-journal",
+      activeTenant,
+      registerAccountCode,
+      regFrom,
+      regTo,
+      regSearch,
+      regIncludeReversed,
+    ],
+    queryFn: () =>
+      bomcadApi.getFinanceJournal(activeTenant, {
+        account: registerAccountCode,
+        ...(regFrom ? { from: regFrom } : {}),
+        ...(regTo ? { to: regTo } : {}),
+        ...(regSearch.trim() ? { q: regSearch.trim() } : {}),
+        include_reversed: regIncludeReversed,
+        order: "desc",
+        limit: 200,
+      }),
+    enabled: liveAuthenticated && activeTab === "register",
+    retry: false,
+  });
+
+  useQueryErrorToast(
+    "Checkbook register query",
+    registerQuery.error,
+    liveAuthenticated && activeTab === "register",
+  );
 
   const statementsQuery = useQuery({
     queryKey: ["books-statements", activeTenant, activeAccountCode],
@@ -487,8 +547,147 @@ export function BankingReconView() {
   }, [isLiveServerConnected, statementsQuery.data, activeAccountCode, selectedAccount, previewLines]);
 
   const selectedAccountMeta = reconcilableAccounts.find((a) => a.code === activeAccountCode);
+  const registerAccountMeta = reconcilableAccounts.find((a) => a.code === registerAccountCode);
+
+  const registerModel = useMemo(() => {
+    if (liveAuthenticated) {
+      const data = registerQuery.data;
+      const entries = data?.entries ?? [];
+      const total = data?.total ?? entries.length;
+      const opening = data?.opening_balance ?? "0.00";
+      const closing =
+        data?.closing_balance ??
+        registerAccountMeta?.balance ??
+        (entries[0]?.running_balance ?? "0.00");
+      return { entries, total, opening, closing };
+    }
+
+    const baseList = previewRegisterByAcct[registerAccountCode] ?? [];
+    const needle = regSearch.trim().toLowerCase();
+    const filtered = baseList.filter((e) => {
+      if (!regIncludeReversed && (e.is_reversed || Boolean(e.reverses_entry_id))) return false;
+      if (regFrom && e.date < regFrom) return false;
+      if (regTo && e.date > regTo) return false;
+      if (needle) {
+        const hay = [
+          e.id,
+          e.reference,
+          e.description,
+          ...e.lines.map((l) => `${l.account} ${l.account_name} ${l.memo}`),
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(needle)) return false;
+      }
+      return true;
+    });
+    const newestBal =
+      baseList[0]?.running_balance ?? registerAccountMeta?.balance ?? "0.00";
+    const oldest = filtered[filtered.length - 1];
+    const openingCalc = oldest
+      ? (
+          parseDecimal(oldest.running_balance ?? "0") - parseDecimal(oldest.account_delta ?? "0")
+        ).toFixed(2)
+      : newestBal;
+    return {
+      entries: filtered,
+      total: filtered.length,
+      opening: openingCalc,
+      closing: filtered[0]?.running_balance ?? newestBal,
+    };
+  }, [
+    liveAuthenticated,
+    registerQuery.data,
+    registerAccountMeta,
+    previewRegisterByAcct,
+    registerAccountCode,
+    regFrom,
+    regTo,
+    regSearch,
+    regIncludeReversed,
+  ]);
+
+  const handlePreviewRegisterPosted = (accountCode: string, entry: JournalEntryView) => {
+    setPreviewRegisterByAcct((prev) => {
+      const existing = prev[accountCode] ?? [];
+      const prevBal = parseDecimal(
+        existing[0]?.running_balance ??
+          reconcilableAccounts.find((a) => a.code === accountCode)?.balance ??
+          "0",
+      );
+      const nextBal = prevBal + parseDecimal(entry.account_delta ?? "0");
+      const hydrated: JournalEntryView = {
+        ...entry,
+        running_balance: nextBal.toFixed(2),
+      };
+      return {
+        ...prev,
+        [accountCode]: [hydrated, ...existing],
+      };
+    });
+  };
+
+  const inspectRegisterEntry = (entry: JournalEntryView) => {
+    setSelectedRegisterId(entry.id);
+    const delta = parseDecimal(entry.account_delta ?? "0");
+    const status = entry.is_reversed
+      ? { label: "Reversed", tone: "orange" as const }
+      : entry.reverses_entry_id
+        ? { label: "Reversal Entry", tone: "amber" as const }
+        : { label: "Posted", tone: "green" as const };
+    inspect({
+      id: entry.id,
+      kind: "Checkbook Register Entry",
+      area: "books",
+      title: entry.description || entry.reference || entry.id,
+      subtitle: entry.reference || undefined,
+      status,
+      deepLink: `bomcad://${activeTenant}/books/banking/register/${entry.id}`,
+      sections: [
+        {
+          title: "Transaction Summary",
+          items: [
+            { label: "Date", value: entry.date, mono: true },
+            { label: "Reference / Check #", value: entry.reference || "—", mono: true },
+            { label: "Account", value: `${registerAccountCode}${registerAccountMeta ? ` — ${registerAccountMeta.name}` : ""}` },
+            {
+              label: "Account Change",
+              value: formatMoney(delta, "USD", true),
+              mono: true,
+              tone: delta >= 0 ? "green" : "red",
+            },
+            {
+              label: "Running Balance",
+              value: entry.running_balance !== undefined ? formatMoney(entry.running_balance) : "—",
+              mono: true,
+            },
+            ...(entry.reversed_by_id
+              ? [{ label: "Reversed By", value: entry.reversed_by_id, mono: true, tone: "orange" as const }]
+              : []),
+            ...(entry.reverses_entry_id
+              ? [{ label: "Reverses Entry", value: entry.reverses_entry_id, mono: true, tone: "amber" as const }]
+              : []),
+          ],
+        },
+        {
+          title: `Journal Lines (${entry.lines.length})`,
+          items: entry.lines.map((l) => {
+            const dr = parseDecimal(l.debit);
+            const cr = parseDecimal(l.credit);
+            const amtLabel = dr > 0 ? `Dr ${formatMoney(dr)}` : `Cr ${formatMoney(cr)}`;
+            return {
+              label: `${l.account} ${l.account_name}`,
+              value: l.memo ? `${amtLabel} · ${l.memo}` : amtLabel,
+              mono: true,
+            };
+          }),
+        },
+      ],
+    });
+  };
 
   const invalidateBankingQueries = async () => {
+    await queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["books-statements", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["books-undeposited", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["books-payee-rules", activeTenant] });
@@ -670,10 +869,11 @@ export function BankingReconView() {
           payload as unknown as Record<string, unknown>,
         );
         await invalidateBankingQueries();
+        setActiveTab("feed");
         const importedCount = Number(res.imported_count ?? 0);
         pushToast({
           tone: "ok",
-          title: `Imported ${file.name} into GL ${targetAccount}`,
+          title: `Imported ${file.name} into account ${targetAccount}`,
           detail: `${importedCount} transaction(s) imported from ${format.toUpperCase()} statement.`,
         });
       } catch (err) {
@@ -682,6 +882,7 @@ export function BankingReconView() {
       return;
     }
 
+    setActiveTab("feed");
     const sizeLabel = file.size < 1024 ? `${file.size} B` : `${(file.size / 1024).toFixed(1)} KB`;
     pushToast({
       tone: "ok",
@@ -998,32 +1199,36 @@ export function BankingReconView() {
     .filter((r) => selectedReceiptIds.includes(r.journal_entry_id))
     .reduce((s, r) => s + parseDecimal(r.amount), 0);
 
+  const unmatchedCount = lines.filter((l) => l.status === "Unmatched").length;
+
   return (
     <>
       <div className="view-header">
         <div>
-          <h1 className="view-title">Banking, Undeposited Funds & Reconciliation</h1>
+          <h1 className="view-title">Checkbook &amp; Bank</h1>
           <p className="view-subtitle">
-            OFX/QBO/CSV upload, Undeposited Funds (1120) deposit batching, payee auto-rules, split matching, and reversible unmatch.
+            Running checkbook register, quick checks, deposits &amp; transfers, and bank or credit card reconciliation.
           </p>
         </div>
         <div className="view-actions" style={{ flexWrap: "wrap" }}>
           <select
             className="select mono"
-            style={{ width: "auto", minWidth: 200, maxWidth: 260 }}
-            aria-label="Reconcile account selector"
+            style={{ width: "auto", minWidth: 210, maxWidth: 270 }}
+            aria-label="Bank or card account selector"
             data-testid="banking-account-select"
-            value={activeAccountCode}
+            value={activeTab === "register" ? registerAccountCode : activeAccountCode}
             onChange={(e) => setSelectedAccount(e.target.value)}
           >
-            {!isLiveServerConnected && <option value="ALL">All Feed Accounts (Preview)</option>}
+            {!isLiveServerConnected && activeTab === "feed" && (
+              <option value="ALL">All Feed Accounts (Preview)</option>
+            )}
             {reconcilableAccounts.map((acct) => (
               <option key={acct.code} value={acct.code}>
                 {acct.code} — {acct.name}
               </option>
             ))}
           </select>
-          {liveAuthenticated && (
+          {activeTab === "feed" && liveAuthenticated && (
             <>
               <button
                 type="button"
@@ -1057,7 +1262,10 @@ export function BankingReconView() {
               )}
             </>
           )}
-          <label className="btn btn-primary" style={{ cursor: "pointer" }}>
+          <label
+            className={activeTab === "feed" ? "btn btn-primary" : "btn"}
+            style={{ cursor: "pointer" }}
+          >
             <Upload size={13} />
             <span>Upload OFX / QBO / CSV</span>
             <input
@@ -1074,6 +1282,37 @@ export function BankingReconView() {
         </div>
       </div>
 
+      {/* Top-Level Subtabs: Checkbook Register (Default Screen 1) | Bank Feed & Recon */}
+      <div className="subtabs" role="tablist" aria-label="Checkbook and Bank sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "register"}
+          className={`subtab${activeTab === "register" ? " active" : ""}`}
+          onClick={() => setActiveTab("register")}
+          data-testid="tab-checkbook-register"
+        >
+          <BookOpen size={13} />
+          <span>Checkbook Register</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "feed"}
+          className={`subtab${activeTab === "feed" ? " active" : ""}`}
+          onClick={() => setActiveTab("feed")}
+          data-testid="tab-bank-feed-recon"
+        >
+          <Landmark size={13} />
+          <span>Bank Feed &amp; Recon</span>
+          {unmatchedCount > 0 && (
+            <span className="badge badge-orange mono" style={{ marginLeft: 4 }}>
+              {unmatchedCount}
+            </span>
+          )}
+        </button>
+      </div>
+
       {isLiveServerConnected && !authUser && (
         <div
           className="banner banner-warn"
@@ -1083,7 +1322,7 @@ export function BankingReconView() {
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <LogIn size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
             <div>
-              <strong>Sign in required for live banking feeds</strong> — sign in to load statement lines and
+              <strong>Sign in required for live checkbook and bank feeds</strong> — sign in to load transactions and
               reconciliation state for <span className="mono">{activeTenant}</span>.
             </div>
           </div>
@@ -1093,133 +1332,464 @@ export function BankingReconView() {
         </div>
       )}
 
-      {liveAuthenticated && statementsQuery.error && (
+      {/* ===================================================================
+       * SCREEN 1 (DEFAULT): CHECKBOOK REGISTER
+       * =================================================================== */}
+      {activeTab === "register" && (
         <div
-          className="banner banner-error"
-          data-testid="banking-error-banner"
-          style={{ justifyContent: "space-between", alignItems: "center" }}
+          style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
+          data-testid="checkbook-register-view"
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
-            <div>
-              <strong>Failed to load bank statement feed ({formatApiError(statementsQuery.error).title})</strong> —{" "}
-              {formatApiError(statementsQuery.error).message}
+          {liveAuthenticated && registerQuery.error && (
+            <div
+              className="banner banner-error"
+              data-testid="checkbook-error-banner"
+              style={{ justifyContent: "space-between", alignItems: "center" }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
+                <div>
+                  <strong>Unable to load checkbook register</strong> —{" "}
+                  {formatApiError(registerQuery.error).message}
+                </div>
+              </div>
+              <button type="button" className="btn" onClick={() => void registerQuery.refetch()}>
+                <RefreshCw size={13} />
+                <span>Retry</span>
+              </button>
+            </div>
+          )}
+
+          {/* Calm KPI Strip + Quick Actions */}
+          <div className="kpi-grid">
+            <div className="kpi-card" data-testid="checkbook-current-balance">
+              <span className="kpi-label">Current Balance ({registerAccountCode})</span>
+              <span
+                className={`kpi-value money ${
+                  parseDecimal(registerModel.closing) < 0 ? "money-neg" : ""
+                }`}
+              >
+                {formatMoney(registerModel.closing)}
+              </span>
+              <span className="kpi-sub">
+                {registerAccountMeta?.name ?? `Account ${registerAccountCode}`}
+              </span>
+            </div>
+            <div className="kpi-card" data-testid="checkbook-opening-balance">
+              <span className="kpi-label">Opening Balance</span>
+              <span className="kpi-value money">{formatMoney(registerModel.opening)}</span>
+              <span className="kpi-sub">
+                {regFrom ? `Before ${regFrom}` : "Start of register"}
+              </span>
+            </div>
+            <div className="kpi-card" data-testid="checkbook-tx-count">
+              <span className="kpi-label">Transactions Shown</span>
+              <span className="kpi-value mono">{registerModel.entries.length}</span>
+              <span className="kpi-sub">
+                {registerModel.total > registerModel.entries.length
+                  ? `of ${registerModel.total} matching entries`
+                  : "Click any row to inspect lines"}
+              </span>
             </div>
           </div>
-          <button type="button" className="btn" onClick={() => void statementsQuery.refetch()}>
-            <RefreshCw size={13} />
-            <span>Retry</span>
-          </button>
-        </div>
-      )}
 
-      {liveAuthenticated && reconReport && activeAccountCode !== "ALL" && (
-        <div
-          className={`banner ${
-            Math.abs(parseDecimal(reconReport.reconciliation_difference)) < 0.01
-              ? "banner-ok"
-              : "banner-info"
-          }`}
-          data-testid="banking-reconcile-summary-bar"
-          style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}
-        >
-          <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center" }}>
-            <span>
-              <strong>Statement Close ({activeAccountCode})</strong> · Cutoff{" "}
-              <span className="mono">{reconReport.cutoff_date || reconCutoffDate}</span>
-            </span>
-            <span>
-              Ending Bal: <strong className="money">{formatMoney(reconReport.statement_closing)}</strong>
-            </span>
-            <span>
-              Cleared Bal: <strong className="money">{formatMoney(reconReport.cleared_balance)}</strong>
-            </span>
-            <span>
-              Difference:{" "}
-              <strong className="money">{formatMoney(reconReport.reconciliation_difference)}</strong>
-            </span>
-            <span
-              className={`badge ${
-                Math.abs(parseDecimal(reconReport.reconciliation_difference)) < 0.01
-                  ? "badge-green"
-                  : "badge-amber"
-              }`}
+          <div className="card">
+            <div className="card-header" style={{ flexWrap: "wrap", gap: 10 }}>
+              <h2 className="card-title">
+                <BookOpen size={14} />
+                <span>
+                  Register — {registerAccountCode}
+                  {registerAccountMeta ? ` ${registerAccountMeta.name}` : ""}
+                </span>
+              </h2>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setWriteCheckOpen(true)}
+                  data-testid="checkbook-write-check-btn"
+                >
+                  <FilePenLine size={13} />
+                  <span>+ Write Check</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setRecordDepositOpen(true)}
+                  data-testid="checkbook-record-deposit-btn"
+                >
+                  <ArrowDownLeft size={13} />
+                  <span>+ Record Deposit</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setTransferOpen(true)}
+                  data-testid="checkbook-transfer-btn"
+                >
+                  <ArrowLeftRight size={13} />
+                  <span>+ Transfer</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Filter Bar */}
+            <div
+              className="card-body"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                flexWrap: "wrap",
+                borderBottom: "1px solid var(--border-hairline)",
+                paddingTop: 10,
+                paddingBottom: 10,
+              }}
             >
-              {reconReport.closed_reconciliation_id
-                ? `Locked (${reconReport.closed_reconciliation_id})`
-                : Math.abs(parseDecimal(reconReport.reconciliation_difference)) < 0.01
-                  ? "Balanced ($0.00)"
-                  : "In Progress"}
-            </span>
+              <div style={{ position: "relative", flex: "1 1 220px", maxWidth: 340 }}>
+                <Search
+                  size={13}
+                  style={{
+                    position: "absolute",
+                    left: 9,
+                    top: "50%",
+                    transform: "translateY(-50%)",
+                    color: "var(--text-muted)",
+                    pointerEvents: "none",
+                  }}
+                />
+                <input
+                  type="search"
+                  className="input"
+                  style={{ paddingLeft: 28, width: "100%" }}
+                  placeholder="Search payee, check #, memo, or category…"
+                  value={regSearch}
+                  onChange={(e) => setRegSearch(e.target.value)}
+                  data-testid="checkbook-search-input"
+                  aria-label="Search checkbook register"
+                />
+              </div>
+              <input
+                type="date"
+                className="input mono"
+                style={{ width: 138 }}
+                value={regFrom}
+                onChange={(e) => setRegFrom(e.target.value)}
+                aria-label="Register start date"
+                data-testid="checkbook-from-date"
+              />
+              <input
+                type="date"
+                className="input mono"
+                style={{ width: 138 }}
+                value={regTo}
+                onChange={(e) => setRegTo(e.target.value)}
+                aria-label="Register end date"
+                data-testid="checkbook-to-date"
+              />
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  fontSize: "var(--text-xs)",
+                  color: "var(--text-secondary)",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={regIncludeReversed}
+                  onChange={(e) => setRegIncludeReversed(e.target.checked)}
+                  data-testid="checkbook-include-reversed"
+                />
+                <span>Include reversed</span>
+              </label>
+              {(regSearch || regFrom || regTo) && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => {
+                    setRegSearch("");
+                    setRegFrom("");
+                    setRegTo("");
+                  }}
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+
+            {/* Chronological Checkbook Register Table */}
+            <div className="table-wrap" data-testid="checkbook-register-table">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 102 }}>Date</th>
+                    <th style={{ width: 120 }}>Ref / Check #</th>
+                    <th>Payee / Description</th>
+                    <th>Category / Offset</th>
+                    <th className="align-right" style={{ width: 118 }}>Payment (-)</th>
+                    <th className="align-right" style={{ width: 118 }}>Deposit (+)</th>
+                    <th className="align-right" style={{ width: 130 }}>Balance</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {liveAuthenticated && registerQuery.isLoading && registerModel.entries.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} style={{ textAlign: "center", color: "var(--text-muted)", padding: 20 }}>
+                        Loading checkbook register for {registerAccountCode}…
+                      </td>
+                    </tr>
+                  ) : registerModel.entries.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} style={{ textAlign: "center", color: "var(--text-muted)", padding: 24 }}>
+                        No transactions found in {registerAccountCode}
+                        {regSearch || regFrom || regTo
+                          ? " matching your current filters."
+                          : ". Write a check, record a deposit, or upload a bank statement to get started."}
+                      </td>
+                    </tr>
+                  ) : (
+                    registerModel.entries.map((entry) => {
+                      const delta = parseDecimal(entry.account_delta ?? "0");
+                      const offsetLines = entry.lines.filter(
+                        (l) => l.account.toLowerCase() !== registerAccountCode.toLowerCase(),
+                      );
+                      const primaryOffset =
+                        offsetLines.length === 1
+                          ? `${offsetLines[0].account} ${offsetLines[0].account_name}`
+                          : offsetLines.length > 1
+                            ? `Split (${offsetLines.length} accounts)`
+                            : "—";
+                      const offsetCodesSub =
+                        offsetLines.length > 1
+                          ? offsetLines.map((l) => l.account).slice(0, 4).join(", ")
+                          : null;
+                      const isSelected = selectedRegisterId === entry.id;
+
+                      return (
+                        <tr
+                          key={entry.id}
+                          className={isSelected ? "selected" : undefined}
+                          style={{
+                            cursor: "pointer",
+                            opacity: entry.is_reversed ? 0.62 : 1,
+                          }}
+                          onClick={() => inspectRegisterEntry(entry)}
+                        >
+                          <td className="mono">{entry.date}</td>
+                          <td className="mono">
+                            <div>{entry.reference || entry.id}</div>
+                            {entry.is_reversed && (
+                              <span className="badge badge-orange" style={{ marginTop: 2 }}>
+                                Reversed
+                              </span>
+                            )}
+                            {entry.reverses_entry_id && !entry.is_reversed && (
+                              <span className="badge badge-amber" style={{ marginTop: 2 }}>
+                                Reversal
+                              </span>
+                            )}
+                          </td>
+                          <td>
+                            <div style={{ fontWeight: 550 }}>{entry.description || "Journal Entry"}</div>
+                            {entry.reference && entry.reference !== entry.id && (
+                              <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                {entry.id}
+                              </div>
+                            )}
+                          </td>
+                          <td>
+                            <div>{primaryOffset}</div>
+                            {offsetCodesSub && (
+                              <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                {offsetCodesSub}
+                              </div>
+                            )}
+                          </td>
+                          <td className="align-right money money-neg">
+                            {delta < 0 ? formatMoney(Math.abs(delta)) : "—"}
+                          </td>
+                          <td className="align-right money money-pos">
+                            {delta > 0 ? formatMoney(delta) : "—"}
+                          </td>
+                          <td className="align-right money" style={{ fontWeight: 650 }}>
+                            {entry.running_balance !== undefined
+                              ? formatMoney(entry.running_balance)
+                              : "—"}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setReconcileDrawerOpen(true)}
-          >
-            {reconReport.closed_reconciliation_id ? "View / Reopen Lock" : "Close & Lock Statement"}
-          </button>
         </div>
       )}
 
-      <div className="card">
-        <div className="card-header">
-          <h2 className="card-title">
-            <Landmark size={14} />
-            <span>
-              {activeAccountCode === "ALL"
-                ? "Bank, Credit Card & LOC Feed (1100 · 2050 · 2310 · 2510)"
-                : `Statement Feed — ${activeAccountCode}${selectedAccountMeta ? ` ${selectedAccountMeta.name}` : ""}`}
-            </span>
-          </h2>
-          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-            {liveAuthenticated && undepositedReceipts.length > 0 && (
-              <span className="badge badge-teal mono">
-                {undepositedReceipts.length} in GL 1120
-              </span>
-            )}
-            <span className="badge badge-neutral mono">
-              {lines.filter((l) => l.status === "Unmatched").length} unmatched
-            </span>
-          </div>
-        </div>
-        <DataTable
-          data={lines}
-          columns={columns}
-          getRowId={(r) => r.id}
-          selectedId={selectedId}
-          onSelectRow={(line) => {
-            setSelectedId(line.id);
-            inspect({
-              id: line.id,
-              kind: "Bank Statement Line",
-              area: "books",
-              title: line.payee,
-              status: {
-                label: line.status,
-                tone: line.status === "Matched" || line.status === "Split" ? "green" : "orange",
-              },
-              deepLink: `bomcad://${activeTenant}/books/banking/${line.id}`,
-              sections: [
-                {
-                  title: "Feed Transaction",
-                  items: [
-                    { label: "Posted Date", value: line.date, mono: true },
-                    { label: "Account", value: line.account, mono: true },
-                    { label: "Amount", value: formatMoney(line.amount), mono: true },
-                    { label: "Memo", value: line.memo || "—" },
-                    ...(line.matchedJournalId
-                      ? [{ label: "Matched Journal", value: line.matchedJournalId, mono: true }]
-                      : []),
-                    ...(line.suggestedRule ? [{ label: "Suggestion", value: line.suggestedRule }] : []),
+      {/* ===================================================================
+       * SCREEN 2: BANK FEED & RECONCILIATION (All existing flows preserved!)
+       * =================================================================== */}
+      {activeTab === "feed" && (
+        <>
+          {liveAuthenticated && statementsQuery.error && (
+            <div
+              className="banner banner-error"
+              data-testid="banking-error-banner"
+              style={{ justifyContent: "space-between", alignItems: "center" }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
+                <div>
+                  <strong>Failed to load bank statement feed ({formatApiError(statementsQuery.error).title})</strong> —{" "}
+                  {formatApiError(statementsQuery.error).message}
+                </div>
+              </div>
+              <button type="button" className="btn" onClick={() => void statementsQuery.refetch()}>
+                <RefreshCw size={13} />
+                <span>Retry</span>
+              </button>
+            </div>
+          )}
+
+          {liveAuthenticated && reconReport && activeAccountCode !== "ALL" && (
+            <div
+              className={`banner ${
+                Math.abs(parseDecimal(reconReport.reconciliation_difference)) < 0.01
+                  ? "banner-ok"
+                  : "banner-info"
+              }`}
+              data-testid="banking-reconcile-summary-bar"
+              style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}
+            >
+              <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center" }}>
+                <span>
+                  <strong>Statement Close ({activeAccountCode})</strong> · Cutoff{" "}
+                  <span className="mono">{reconReport.cutoff_date || reconCutoffDate}</span>
+                </span>
+                <span>
+                  Ending Bal: <strong className="money">{formatMoney(reconReport.statement_closing)}</strong>
+                </span>
+                <span>
+                  Cleared Bal: <strong className="money">{formatMoney(reconReport.cleared_balance)}</strong>
+                </span>
+                <span>
+                  Difference:{" "}
+                  <strong className="money">{formatMoney(reconReport.reconciliation_difference)}</strong>
+                </span>
+                <span
+                  className={`badge ${
+                    Math.abs(parseDecimal(reconReport.reconciliation_difference)) < 0.01
+                      ? "badge-green"
+                      : "badge-amber"
+                  }`}
+                >
+                  {reconReport.closed_reconciliation_id
+                    ? `Locked (${reconReport.closed_reconciliation_id})`
+                    : Math.abs(parseDecimal(reconReport.reconciliation_difference)) < 0.01
+                      ? "Balanced ($0.00)"
+                      : "In Progress"}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setReconcileDrawerOpen(true)}
+              >
+                {reconReport.closed_reconciliation_id ? "View / Reopen Lock" : "Close & Lock Statement"}
+              </button>
+            </div>
+          )}
+
+          <div className="card">
+            <div className="card-header">
+              <h2 className="card-title">
+                <Landmark size={14} />
+                <span>
+                  {activeAccountCode === "ALL"
+                    ? "Bank, Credit Card & LOC Feed (1100 · 2050 · 2310 · 2510)"
+                    : `Statement Feed — ${activeAccountCode}${selectedAccountMeta ? ` ${selectedAccountMeta.name}` : ""}`}
+                </span>
+              </h2>
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                {liveAuthenticated && undepositedReceipts.length > 0 && (
+                  <span className="badge badge-teal mono">
+                    {undepositedReceipts.length} in GL 1120
+                  </span>
+                )}
+                <span className="badge badge-neutral mono">
+                  {unmatchedCount} unmatched
+                </span>
+              </div>
+            </div>
+            <DataTable
+              data={lines}
+              columns={columns}
+              getRowId={(r) => r.id}
+              selectedId={selectedId}
+              onSelectRow={(line) => {
+                setSelectedId(line.id);
+                inspect({
+                  id: line.id,
+                  kind: "Bank Statement Line",
+                  area: "books",
+                  title: line.payee,
+                  status: {
+                    label: line.status,
+                    tone: line.status === "Matched" || line.status === "Split" ? "green" : "orange",
+                  },
+                  deepLink: `bomcad://${activeTenant}/books/banking/${line.id}`,
+                  sections: [
+                    {
+                      title: "Feed Transaction",
+                      items: [
+                        { label: "Posted Date", value: line.date, mono: true },
+                        { label: "Account", value: line.account, mono: true },
+                        { label: "Amount", value: formatMoney(line.amount), mono: true },
+                        { label: "Memo", value: line.memo || "—" },
+                        ...(line.matchedJournalId
+                          ? [{ label: "Matched Journal", value: line.matchedJournalId, mono: true }]
+                          : []),
+                        ...(line.suggestedRule ? [{ label: "Suggestion", value: line.suggestedRule }] : []),
+                      ],
+                    },
                   ],
-                },
-              ],
-            });
-          }}
-          searchPlaceholder="Filter bank lines by payee, account, or memo…"
-        />
-      </div>
+                });
+              }}
+              searchPlaceholder="Filter bank lines by payee, account, or memo…"
+            />
+          </div>
+        </>
+      )}
+
+      {/* Checkbook Quick Action Modals */}
+      <CheckbookWriteCheckModal
+        open={writeCheckOpen}
+        onClose={() => setWriteCheckOpen(false)}
+        defaultBankAccount={registerAccountCode}
+        bankAccounts={reconcilableAccounts}
+        allAccounts={allCoaAccounts}
+        onPreviewPosted={handlePreviewRegisterPosted}
+      />
+      <CheckbookRecordDepositModal
+        open={recordDepositOpen}
+        onClose={() => setRecordDepositOpen(false)}
+        defaultBankAccount={registerAccountCode}
+        bankAccounts={reconcilableAccounts}
+        allAccounts={allCoaAccounts}
+        onPreviewPosted={handlePreviewRegisterPosted}
+      />
+      <CheckbookTransferModal
+        open={transferOpen}
+        onClose={() => setTransferOpen(false)}
+        defaultFromAccount={registerAccountCode}
+        bankAccounts={reconcilableAccounts}
+        allAccounts={allCoaAccounts}
+        onPreviewPosted={handlePreviewRegisterPosted}
+      />
 
       {/* Live Match Modal -> books.statements.match { line_id, journal_entry_id } */}
       <DrawerModal

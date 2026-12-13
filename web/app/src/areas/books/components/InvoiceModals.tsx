@@ -1860,6 +1860,13 @@ export function CreditMemoRmaModal({
   );
 }
 
+function addMonthsIsoDate(isoDate: string, months: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
+  if (!m) return isoDate;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1 + months, Number(m[3]));
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 /**
  * Agriculture / Schedule F Quick Panel (Grain Scale Ticket, Deferred Contract, 1099-PATR Patronage, CCC Loan).
  * Rendered in MoneyInView when `activeTenantProfile === "ag_farm"`.
@@ -1874,22 +1881,26 @@ export function AgDomainQuickPanel() {
 
   // Grain Scale Ticket fields
   const [ticketId, setTicketId] = useState(() => `TKT-${todayIsoDate().replace(/-/g, "")}-01`);
+  const [contractId, setContractId] = useState(() => `CTR-${todayIsoDate().replace(/-/g, "")}-01`);
   const [date, setDate] = useState(todayIsoDate);
-  const [buyerName, setBuyerName] = useState("Cargill Grain Elevator");
+  const [elevatorName, setElevatorName] = useState("Cargill Grain Elevator");
   const [commodity, setCommodity] = useState("corn");
   const [grossBushels, setGrossBushels] = useState("1050.00");
   const [moisturePct, setMoisturePct] = useState("16.5");
   const [shrinkPct, setShrinkPct] = useState("2.1");
   const [pricePerBu, setPricePerBu] = useState("4.45");
-  const [dryingFee, setDryingFee] = useState("145.00");
-  const [checkoffFee, setCheckoffFee] = useState("10.28");
+  const [dryingCharge, setDryingCharge] = useState("145.00");
+  const [checkoffAssessment, setCheckoffAssessment] = useState("10.28");
+  const [haulingDeduction, setHaulingDeduction] = useState("0.00");
   const [binId, setBinId] = useState("BIN-SOUTH-01");
   const [enterpriseTag, setEnterpriseTag] = useState("corn-2026");
+  const [notes, setNotes] = useState("");
 
   // Deferred Contract
   const [paymentYear, setPaymentYear] = useState(() => String(new Date().getFullYear() + 1));
 
   // 1099-PATR Patronage
+  const [dividendId, setDividendId] = useState(() => `PATR-${todayIsoDate().replace(/-/g, "")}-01`);
   const [coopName, setCoopName] = useState("Frontier Ag Co-op");
   const [cashPatronage, setCashPatronage] = useState("4200.00");
   const [qualifiedEquity, setQualifiedEquity] = useState("2800.00");
@@ -1897,30 +1908,52 @@ export function AgDomainQuickPanel() {
 
   // CCC Loan
   const [cccLoanId, setCccLoanId] = useState(() => `CCC-${todayIsoDate().replace(/-/g, "")}`);
-  const [cccElection, setCccElection] = useState<"loan_liability" | "section_77_income">(
+  const [cccMaturityDate, setCccMaturityDate] = useState(() => addMonthsIsoDate(todayIsoDate(), 9));
+  const [cccPledgedBushels, setCccPledgedBushels] = useState("20000.00");
+  const [cccLoanRate, setCccLoanRate] = useState("2.2000");
+  const [cccElection, setCccElection] = useState<"loan_liability" | "section77_income">(
     "loan_liability",
   );
-  const [cccPrincipal, setCccPrincipal] = useState("48000.00");
+  const [cccPrincipal, setCccPrincipal] = useState("44000.00");
+
+  const shrinkBushels = useMemo(() => {
+    const gross = parseDecimal(grossBushels);
+    const shrink = parseDecimal(shrinkPct);
+    return Math.max(0, gross * (shrink / 100));
+  }, [grossBushels, shrinkPct]);
 
   const netBushels = useMemo(() => {
     const gross = parseDecimal(grossBushels);
-    const shrink = parseDecimal(shrinkPct);
-    return Math.max(0, gross * (1 - shrink / 100));
-  }, [grossBushels, shrinkPct]);
+    return Math.max(0, gross - shrinkBushels);
+  }, [grossBushels, shrinkBushels]);
 
   const grossSettlement = netBushels * parseDecimal(pricePerBu);
   const netSettlement = Math.max(
     0,
-    grossSettlement - parseDecimal(dryingFee) - parseDecimal(checkoffFee),
+    grossSettlement -
+      parseDecimal(dryingCharge) -
+      parseDecimal(checkoffAssessment) -
+      parseDecimal(haulingDeduction),
   );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeAction) return;
 
+    const cropYear = Number(date.slice(0, 4)) || new Date().getFullYear();
+    const resolvedPayYear = Number(paymentYear) || cropYear + 1;
+    const pledgedBuNum = Math.max(0.01, parseDecimal(cccPledgedBushels));
+    const principalNum = parseDecimal(cccPrincipal);
+    const rateNum =
+      parseDecimal(cccLoanRate) > 0
+        ? parseDecimal(cccLoanRate)
+        : principalNum > 0
+          ? principalNum / pledgedBuNum
+          : 2.2;
+
     const opByAction: Record<NonNullable<typeof activeAction>, string> = {
-      scale_ticket: "books.ag.grain.record_ticket",
-      deferred: "books.ag.grain.record_deferred_contract",
+      scale_ticket: "books.ag.grain.ticket.record",
+      deferred: "books.ag.grain.contract.upsert",
       patronage: "books.ag.patronage.record",
       ccc_loan: "books.ag.ccc_loan.record",
     };
@@ -1929,46 +1962,57 @@ export function AgDomainQuickPanel() {
       scale_ticket: {
         ticket_id: ticketId.trim(),
         date,
-        buyer_name: buyerName.trim(),
+        elevator_name: elevatorName.trim(),
         commodity,
+        crop_year: cropYear,
         gross_bushels: parseDecimal(grossBushels).toFixed(2),
         moisture_pct: parseDecimal(moisturePct).toFixed(2),
-        shrink_pct: parseDecimal(shrinkPct).toFixed(2),
-        net_bushels: netBushels.toFixed(2),
+        shrink_bushels: shrinkBushels.toFixed(3),
+        net_bushels: netBushels.toFixed(3),
         price_per_bushel: parseDecimal(pricePerBu).toFixed(4),
-        drying_deduction: parseDecimal(dryingFee).toFixed(2),
-        checkoff_deduction: parseDecimal(checkoffFee).toFixed(2),
+        drying_charge: parseDecimal(dryingCharge).toFixed(2),
+        checkoff_assessment: parseDecimal(checkoffAssessment).toFixed(2),
+        hauling_deduction: parseDecimal(haulingDeduction).toFixed(2),
         bin_id: binId.trim() || undefined,
         enterprise_tag: enterpriseTag.trim() || undefined,
+        notes: notes.trim(),
       },
       deferred: {
-        contract_id: ticketId.trim(),
-        delivery_date: date,
-        payment_tax_year: Number(paymentYear) || new Date().getFullYear() + 1,
-        buyer_name: buyerName.trim(),
+        contract_id: contractId.trim(),
+        buyer_name: elevatorName.trim(),
         commodity,
-        bushels: netBushels.toFixed(2),
-        price_per_bushel: parseDecimal(pricePerBu).toFixed(4),
+        crop_year: cropYear,
+        contract_kind: "deferred_payment_sec451d",
+        contracted_bushels: parseDecimal(grossBushels).toFixed(2),
+        cash_price: parseDecimal(pricePerBu).toFixed(4),
+        delivery_start: date,
+        delivery_end: date,
+        deferred_payment_date: `${resolvedPayYear}-01-15`,
         enterprise_tag: enterpriseTag.trim() || undefined,
+        notes: notes.trim(),
       },
       patronage: {
-        patronage_id: `PATR-${date.replace(/-/g, "")}`,
+        dividend_id: dividendId.trim() || `PATR-${date.replace(/-/g, "")}`,
         date,
-        tax_year: Number(date.slice(0, 4)) || new Date().getFullYear(),
+        tax_year: cropYear,
         coop_name: coopName.trim(),
-        cash_distribution: parseDecimal(cashPatronage).toFixed(2),
-        qualified_equity_retained: parseDecimal(qualifiedEquity).toFixed(2),
-        section_199a_dpad: parseDecimal(dpad199a).toFixed(2),
+        cash_amount: parseDecimal(cashPatronage).toFixed(2),
+        qualified_retained_equity: parseDecimal(qualifiedEquity).toFixed(2),
+        section_199a_g_dpad: parseDecimal(dpad199a).toFixed(2),
+        notes: notes.trim(),
       },
       ccc_loan: {
         loan_id: cccLoanId.trim(),
         date,
+        maturity_date: cccMaturityDate || addMonthsIsoDate(date, 9),
         commodity,
-        bushels_pledged: parseDecimal(grossBushels).toFixed(2),
-        principal_amount: parseDecimal(cccPrincipal).toFixed(2),
-        tax_election: cccElection,
-        section_77_income_election: cccElection === "section_77_income",
+        crop_year: cropYear,
+        pledged_bushels: pledgedBuNum.toFixed(2),
+        loan_rate_per_bushel: rateNum.toFixed(4),
+        principal_amount: (principalNum > 0 ? principalNum : pledgedBuNum * rateNum).toFixed(2),
+        tax_election: cccElection === "section77_income" ? "section77_income" : "loan_liability",
         enterprise_tag: enterpriseTag.trim() || undefined,
+        notes: notes.trim(),
       },
     };
 
@@ -1976,7 +2020,7 @@ export function AgDomainQuickPanel() {
       pushToast({
         tone: "ok",
         title: `Recorded Schedule F ${activeAction.replace("_", " ")} entry`,
-        detail: "Local Studio Preview — connect live server to post to GL.",
+        detail: "Preview mode — connect your live workspace to post to your ledger.",
       });
       setActiveAction(null);
       return;
@@ -1987,6 +2031,7 @@ export function AgDomainQuickPanel() {
       await bomcadApi.booksOp(activeTenant, opByAction[activeAction], payloadByAction[activeAction]);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
@@ -2032,6 +2077,7 @@ export function AgDomainQuickPanel() {
             type="button"
             className="btn"
             onClick={() => setActiveAction("deferred")}
+            data-testid="ag-deferred-contract-btn"
           >
             + IRC §451(d) Deferred Contract
           </button>
@@ -2039,6 +2085,7 @@ export function AgDomainQuickPanel() {
             type="button"
             className="btn"
             onClick={() => setActiveAction("patronage")}
+            data-testid="ag-patronage-btn"
           >
             + 1099-PATR Co-op Patronage
           </button>
@@ -2046,6 +2093,7 @@ export function AgDomainQuickPanel() {
             type="button"
             className="btn"
             onClick={() => setActiveAction("ccc_loan")}
+            data-testid="ag-ccc-loan-btn"
           >
             + USDA CCC Commodity Loan
           </button>
@@ -2076,6 +2124,7 @@ export function AgDomainQuickPanel() {
               form="ag-domain-form"
               className="btn btn-primary"
               disabled={submitting}
+              data-testid="ag-domain-submit-btn"
             >
               {submitting ? "Posting…" : "Post Schedule F Entry"}
             </button>
@@ -2097,8 +2146,12 @@ export function AgDomainQuickPanel() {
                   <input
                     id="ag-tkt-id"
                     className="input mono"
-                    value={ticketId}
-                    onChange={(e) => setTicketId(e.target.value)}
+                    value={activeAction === "deferred" ? contractId : ticketId}
+                    onChange={(e) =>
+                      activeAction === "deferred"
+                        ? setContractId(e.target.value)
+                        : setTicketId(e.target.value)
+                    }
                     required
                   />
                 </div>
@@ -2117,8 +2170,9 @@ export function AgDomainQuickPanel() {
                   <input
                     id="ag-buyer"
                     className="input"
-                    value={buyerName}
-                    onChange={(e) => setBuyerName(e.target.value)}
+                    value={elevatorName}
+                    onChange={(e) => setElevatorName(e.target.value)}
+                    required
                   />
                 </div>
                 <div className="field">
@@ -2138,7 +2192,9 @@ export function AgDomainQuickPanel() {
               </div>
               <div className="form-grid">
                 <div className="field">
-                  <label htmlFor="ag-gross-bu">Gross Bushels</label>
+                  <label htmlFor="ag-gross-bu">
+                    {activeAction === "deferred" ? "Contracted Bushels" : "Gross Bushels"}
+                  </label>
                   <input
                     id="ag-gross-bu"
                     className="input mono num"
@@ -2146,26 +2202,32 @@ export function AgDomainQuickPanel() {
                     onChange={(e) => setGrossBushels(e.target.value)}
                   />
                 </div>
+                {activeAction === "scale_ticket" && (
+                  <>
+                    <div className="field">
+                      <label htmlFor="ag-moisture">Moisture %</label>
+                      <input
+                        id="ag-moisture"
+                        className="input mono num"
+                        value={moisturePct}
+                        onChange={(e) => setMoisturePct(e.target.value)}
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="ag-shrink">Shrink %</label>
+                      <input
+                        id="ag-shrink"
+                        className="input mono num"
+                        value={shrinkPct}
+                        onChange={(e) => setShrinkPct(e.target.value)}
+                      />
+                    </div>
+                  </>
+                )}
                 <div className="field">
-                  <label htmlFor="ag-moisture">Moisture %</label>
-                  <input
-                    id="ag-moisture"
-                    className="input mono num"
-                    value={moisturePct}
-                    onChange={(e) => setMoisturePct(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="ag-shrink">Shrink %</label>
-                  <input
-                    id="ag-shrink"
-                    className="input mono num"
-                    value={shrinkPct}
-                    onChange={(e) => setShrinkPct(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="ag-price">Price / Bu ($)</label>
+                  <label htmlFor="ag-price">
+                    {activeAction === "deferred" ? "Cash Price / Bu ($)" : "Price / Bu ($)"}
+                  </label>
                   <input
                     id="ag-price"
                     className="input mono num"
@@ -2177,12 +2239,12 @@ export function AgDomainQuickPanel() {
               {activeAction === "scale_ticket" ? (
                 <div className="form-grid">
                   <div className="field">
-                    <label htmlFor="ag-dry">Drying & Storage Fee ($)</label>
+                    <label htmlFor="ag-dry">Drying Charge ($)</label>
                     <input
                       id="ag-dry"
                       className="input mono num"
-                      value={dryingFee}
-                      onChange={(e) => setDryingFee(e.target.value)}
+                      value={dryingCharge}
+                      onChange={(e) => setDryingCharge(e.target.value)}
                     />
                   </div>
                   <div className="field">
@@ -2190,8 +2252,17 @@ export function AgDomainQuickPanel() {
                     <input
                       id="ag-checkoff"
                       className="input mono num"
-                      value={checkoffFee}
-                      onChange={(e) => setCheckoffFee(e.target.value)}
+                      value={checkoffAssessment}
+                      onChange={(e) => setCheckoffAssessment(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="ag-hauling">Hauling Deduction ($)</label>
+                    <input
+                      id="ag-hauling"
+                      className="input mono num"
+                      value={haulingDeduction}
+                      onChange={(e) => setHaulingDeduction(e.target.value)}
                     />
                   </div>
                   <div className="field">
@@ -2214,25 +2285,50 @@ export function AgDomainQuickPanel() {
                   </div>
                 </div>
               ) : (
-                <div className="field">
-                  <label htmlFor="ag-pay-year">Deferred Payment Tax Year (IRC §451(d))</label>
-                  <input
-                    id="ag-pay-year"
-                    type="number"
-                    className="input mono"
-                    value={paymentYear}
-                    onChange={(e) => setPaymentYear(e.target.value)}
-                  />
+                <div className="form-grid">
+                  <div className="field">
+                    <label htmlFor="ag-pay-year">Deferred Payment Tax Year (IRC §451(d))</label>
+                    <input
+                      id="ag-pay-year"
+                      type="number"
+                      className="input mono"
+                      value={paymentYear}
+                      onChange={(e) => setPaymentYear(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="ag-ent">Enterprise Tag</label>
+                    <input
+                      id="ag-ent"
+                      className="input"
+                      value={enterpriseTag}
+                      onChange={(e) => setEnterpriseTag(e.target.value)}
+                    />
+                  </div>
                 </div>
               )}
               <div className="banner banner-info" style={{ justifyContent: "space-between" }}>
-                <span>
-                  Net Bushels: <strong>{netBushels.toFixed(2)} bu</strong> · Gross{" "}
-                  {formatMoney(grossSettlement)}
-                </span>
-                <span className="money" style={{ fontWeight: 700 }}>
-                  Net Settlement {formatMoney(netSettlement)}
-                </span>
+                {activeAction === "scale_ticket" ? (
+                  <>
+                    <span>
+                      Shrink: <strong>{shrinkBushels.toFixed(2)} bu</strong> · Net:{" "}
+                      <strong>{netBushels.toFixed(2)} bu</strong> · Gross{" "}
+                      {formatMoney(grossSettlement)}
+                    </span>
+                    <span className="money" style={{ fontWeight: 700 }}>
+                      Net Settlement {formatMoney(netSettlement)}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span>
+                      Deferred Payment Date: <strong className="mono">{Number(paymentYear) || new Date().getFullYear() + 1}-01-15</strong>
+                    </span>
+                    <span className="money" style={{ fontWeight: 700 }}>
+                      Contract Value {formatMoney(parseDecimal(grossBushels) * parseDecimal(pricePerBu))}
+                    </span>
+                  </>
+                )}
               </div>
             </>
           )}
@@ -2240,12 +2336,23 @@ export function AgDomainQuickPanel() {
           {activeAction === "patronage" && (
             <div className="form-grid">
               <div className="field">
+                <label htmlFor="patr-id">Dividend ID</label>
+                <input
+                  id="patr-id"
+                  className="input mono"
+                  value={dividendId}
+                  onChange={(e) => setDividendId(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="field">
                 <label htmlFor="patr-coop">Cooperative Name</label>
                 <input
                   id="patr-coop"
                   className="input"
                   value={coopName}
                   onChange={(e) => setCoopName(e.target.value)}
+                  required
                 />
               </div>
               <div className="field">
@@ -2259,7 +2366,7 @@ export function AgDomainQuickPanel() {
                 />
               </div>
               <div className="field">
-                <label htmlFor="patr-cash">Cash Patronage (Dr 1100)</label>
+                <label htmlFor="patr-cash">Cash Patronage (Checking 1100)</label>
                 <input
                   id="patr-cash"
                   className="input mono num"
@@ -2268,7 +2375,7 @@ export function AgDomainQuickPanel() {
                 />
               </div>
               <div className="field">
-                <label htmlFor="patr-eq">Qualified Retained Equity (Dr 1820)</label>
+                <label htmlFor="patr-eq">Qualified Retained Equity (1820)</label>
                 <input
                   id="patr-eq"
                   className="input mono num"
@@ -2297,7 +2404,22 @@ export function AgDomainQuickPanel() {
                   className="input mono"
                   value={cccLoanId}
                   onChange={(e) => setCccLoanId(e.target.value)}
+                  required
                 />
+              </div>
+              <div className="field">
+                <label htmlFor="ccc-commodity">Commodity</label>
+                <select
+                  id="ccc-commodity"
+                  className="select"
+                  value={commodity}
+                  onChange={(e) => setCommodity(e.target.value)}
+                >
+                  <option value="corn">No. 2 Yellow Corn</option>
+                  <option value="soybeans">Soybeans</option>
+                  <option value="wheat">Winter Wheat</option>
+                  <option value="sorghum">Grain Sorghum</option>
+                </select>
               </div>
               <div className="field">
                 <label htmlFor="ccc-date">Origination Date</label>
@@ -2306,7 +2428,47 @@ export function AgDomainQuickPanel() {
                   type="date"
                   className="input mono"
                   value={date}
-                  onChange={(e) => setDate(e.target.value)}
+                  onChange={(e) => {
+                    setDate(e.target.value);
+                    setCccMaturityDate(addMonthsIsoDate(e.target.value, 9));
+                  }}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="ccc-maturity">Maturity Date (9 Months)</label>
+                <input
+                  id="ccc-maturity"
+                  type="date"
+                  className="input mono"
+                  value={cccMaturityDate}
+                  onChange={(e) => setCccMaturityDate(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="ccc-bu">Pledged Bushels</label>
+                <input
+                  id="ccc-bu"
+                  className="input mono num"
+                  value={cccPledgedBushels}
+                  onChange={(e) => {
+                    setCccPledgedBushels(e.target.value);
+                    const nextPrincipal = parseDecimal(e.target.value) * parseDecimal(cccLoanRate);
+                    if (nextPrincipal > 0) setCccPrincipal(nextPrincipal.toFixed(2));
+                  }}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="ccc-rate">Loan Rate / Bu ($)</label>
+                <input
+                  id="ccc-rate"
+                  className="input mono num"
+                  value={cccLoanRate}
+                  onChange={(e) => {
+                    setCccLoanRate(e.target.value);
+                    const nextPrincipal = parseDecimal(cccPledgedBushels) * parseDecimal(e.target.value);
+                    if (nextPrincipal > 0) setCccPrincipal(nextPrincipal.toFixed(2));
+                  }}
                 />
               </div>
               <div className="field">
@@ -2326,18 +2488,29 @@ export function AgDomainQuickPanel() {
                   value={cccElection}
                   onChange={(e) =>
                     setCccElection(
-                      e.target.value === "section_77_income"
-                        ? "section_77_income"
+                      e.target.value === "section77_income"
+                        ? "section77_income"
                         : "loan_liability",
                     )
                   }
                 >
-                  <option value="loan_liability">Balance Sheet Loan (Cr 2500)</option>
-                  <option value="section_77_income">IRC §77 Income Election (Cr 4150)</option>
+                  <option value="loan_liability">Balance Sheet Loan (2500)</option>
+                  <option value="section77_income">IRC §77 Income Election (4150)</option>
                 </select>
               </div>
             </div>
           )}
+
+          <div className="field">
+            <label htmlFor="ag-notes">Notes (Optional)</label>
+            <input
+              id="ag-notes"
+              className="input"
+              placeholder="Optional ticket, contract, or loan note"
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+            />
+          </div>
         </form>
       </DrawerModal>
     </>

@@ -10,6 +10,7 @@ import {
   Play,
   Plus,
   ShieldAlert,
+  Trash2,
 } from "lucide-react";
 import { BomcadApiError, bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
@@ -23,11 +24,107 @@ import { BKQ_ECM_5000000412, isHanaSandboxTenant } from "../../data/hanaSandboxD
 import { formatMoney, parseDecimal } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 import type {
+  EcoBomChangeDto,
   EcoRecordDto,
   ImplementEcoResponse,
   ItemRecord,
   TenantFileMeta,
 } from "../../types/domain";
+
+type BomRedlineAction = "add" | "remove" | "change_qty" | "replace_part";
+
+interface BomRedlineDraft {
+  action: BomRedlineAction;
+  part_id: string;
+  replacement_part_id: string;
+  qty_per: string;
+  unit: string;
+  note: string;
+}
+
+const BOM_REDLINE_UNITS = ["ea", "in", "ft", "mm", "lb", "kg", "set", "pack"] as const;
+
+function emptyBomRedlineDraft(): BomRedlineDraft {
+  return {
+    action: "add",
+    part_id: "",
+    replacement_part_id: "",
+    qty_per: "1",
+    unit: "ea",
+    note: "",
+  };
+}
+
+function dtoToBomRedlineDraft(ch: EcoBomChangeDto): BomRedlineDraft {
+  const act = String(ch.action ?? "add").toLowerCase();
+  const normalized: BomRedlineAction =
+    act === "remove"
+      ? "remove"
+      : act === "change_qty" || act === "update_qty"
+        ? "change_qty"
+        : act === "replace_part" || act === "replace"
+          ? "replace_part"
+          : "add";
+  return {
+    action: normalized,
+    part_id: String(ch.part_id ?? ""),
+    replacement_part_id: String(ch.replacement_part_id ?? ""),
+    qty_per: ch.qty_per !== undefined && ch.qty_per !== null ? String(ch.qty_per) : "1",
+    unit: String(ch.unit ?? "ea"),
+    note: String(ch.note ?? ""),
+  };
+}
+
+function draftsToEcoBomChanges(drafts: BomRedlineDraft[]): {
+  changes: EcoBomChangeDto[];
+  error?: string;
+} {
+  const changes: EcoBomChangeDto[] = [];
+  for (let i = 0; i < drafts.length; i += 1) {
+    const d = drafts[i];
+    const partId = d.part_id.trim();
+    if (!partId) continue;
+    if (d.action === "replace_part" && !d.replacement_part_id.trim()) {
+      return {
+        changes: [],
+        error: `BOM redline #${i + 1} (Replace Part) requires a replacement part ID`,
+      };
+    }
+    if (d.action === "change_qty" && parseDecimal(d.qty_per) <= 0) {
+      return {
+        changes: [],
+        error: `BOM redline #${i + 1} (Change Qty) requires a positive quantity`,
+      };
+    }
+    changes.push({
+      action: d.action,
+      part_id: partId,
+      ...(d.action === "replace_part" ? { replacement_part_id: d.replacement_part_id.trim() } : {}),
+      ...(d.action !== "remove" && d.qty_per.trim() ? { qty_per: d.qty_per.trim() } : {}),
+      ...(d.action !== "remove" && d.unit.trim() ? { unit: d.unit.trim().toLowerCase() } : {}),
+      ...(d.note.trim() ? { note: d.note.trim() } : {}),
+    });
+  }
+  return { changes };
+}
+
+function formatBomChangeBadge(ch: EcoBomChangeDto): { label: string; badgeClass: string } {
+  const act = String(ch.action ?? "add").toLowerCase();
+  const qtySuffix = ch.qty_per !== undefined && ch.qty_per !== null ? ` (${ch.qty_per} ${ch.unit ?? "ea"})` : "";
+  if (act === "remove") {
+    return { label: `Remove ${ch.part_id}`, badgeClass: "badge-red" };
+  }
+  if (act === "change_qty" || act === "update_qty") {
+    return { label: `Qty ${ch.part_id} → ${ch.qty_per ?? "1"} ${ch.unit ?? "ea"}`, badgeClass: "badge-amber" };
+  }
+  if (act === "replace_part" || act === "replace") {
+    return {
+      label: `Replace ${ch.part_id} → ${ch.replacement_part_id ?? "?"}${qtySuffix}`,
+      badgeClass: "badge-blue",
+    };
+  }
+  return { label: `+ Add ${ch.part_id}${qtySuffix}`, badgeClass: "badge-green" };
+}
 
 interface NormalizedHanaEcmOrder {
   aufnr: string;
@@ -466,8 +563,13 @@ export function ChangesEcoView() {
   const [createOpen, setCreateOpen] = useState(false);
   const [newEcoTitle, setNewEcoTitle] = useState("");
   const [newEcoReason, setNewEcoReason] = useState("Customer engineering revision");
+  const [newEcoBomChanges, setNewEcoBomChanges] = useState<BomRedlineDraft[]>([]);
   const [savingEco, setSavingEco] = useState(false);
   const [busyEcoId, setBusyEcoId] = useState<string | null>(null);
+  const [implementingEco, setImplementingEco] = useState<EcoRecordDto | null>(null);
+  const [implBomChanges, setImplBomChanges] = useState<BomRedlineDraft[]>([]);
+  const [implPlaceMesHold, setImplPlaceMesHold] = useState(true);
+  const [implBumpItemRev, setImplBumpItemRev] = useState(true);
   const [implementResult, setImplementResult] = useState<ImplementEcoResponse | null>(null);
 
   // Multi-ECO HANA selector
@@ -803,9 +905,15 @@ export function ChangesEcoView() {
       pushToast({ tone: "warn", title: "Part ID is required to create an ECO" });
       return;
     }
+    const { changes: bomChanges, error: bomErr } = draftsToEcoBomChanges(newEcoBomChanges);
+    if (bomErr) {
+      pushToast({ tone: "error", title: bomErr });
+      return;
+    }
     setSavingEco(true);
     try {
       const created = await bomcadApi.createEco(activeTenant, {
+        company: activeCompany,
         eco_id: ecoId.trim() || undefined,
         part_id: pId,
         from_rev: fromRev.trim() || "A",
@@ -816,15 +924,17 @@ export function ChangesEcoView() {
         before_file_id: beforeFileId || undefined,
         after_file_id: afterFileId || undefined,
         affected_op_seq: Number(affectedOpSeq) || undefined,
+        ...(bomChanges.length > 0 ? { bom_changes: bomChanges } : {}),
       });
       await queryClient.invalidateQueries({ queryKey: ["ecm-ecos", activeTenant] });
       pushToast({
         tone: "ok",
         title: `Created ECO ${created.eco.eco_id}`,
-        detail: `${created.eco.part_id} Rev ${created.eco.from_rev} → ${created.eco.to_rev} (${formatEcoStatus(created.eco.status)}).`,
+        detail: `${created.eco.part_id} Rev ${created.eco.from_rev} → ${created.eco.to_rev} (${formatEcoStatus(created.eco.status)})${bomChanges.length > 0 ? ` · ${bomChanges.length} BOM redline(s)` : ""}.`,
       });
       setCreateOpen(false);
       setNewEcoTitle("");
+      setNewEcoBomChanges([]);
     } catch (err) {
       reportApiError("Create ECO", err);
     } finally {
@@ -845,25 +955,43 @@ export function ChangesEcoView() {
     }
   };
 
-  const handleImplementEco = async (id: string) => {
+  const openImplementModal = (eco: EcoRecordDto) => {
+    setImplementingEco(eco);
+    setImplBomChanges((eco.bom_changes ?? []).map(dtoToBomRedlineDraft));
+    setImplPlaceMesHold(true);
+    setImplBumpItemRev(true);
+  };
+
+  const handleConfirmImplementEco = async () => {
+    if (!implementingEco) return;
+    const { changes: bomChanges, error: bomErr } = draftsToEcoBomChanges(implBomChanges);
+    if (bomErr) {
+      pushToast({ tone: "error", title: bomErr });
+      return;
+    }
+    const id = implementingEco.eco_id;
     setBusyEcoId(id);
     try {
       const res = await bomcadApi.implementEco(activeTenant, id, {
-        place_mes_hold: true,
-        bump_item_rev: true,
+        company: activeCompany,
+        place_mes_hold: implPlaceMesHold,
+        bump_item_rev: implBumpItemRev,
+        ...(bomChanges.length > 0 ? { bom_changes: bomChanges } : {}),
       });
       setImplementResult(res);
+      setImplementingEco(null);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["ecm-ecos", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "items"] }),
+        queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "boms"] }),
         queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] }),
       ]);
       pushToast({
         tone: "ok",
         title: `Implemented ECO ${id}`,
         detail: `${res.held_work_orders.length} WO held · ${res.stale_nc_programs.length} stale NC flagged${
-          res.updated_item_rev ? ` · Rev bumped to ${res.updated_item_rev}` : ""
-        }.`,
+          bomChanges.length > 0 ? ` · ${bomChanges.length} BOM redline(s) applied` : ""
+        }${res.updated_item_rev ? ` · Rev bumped to ${res.updated_item_rev}` : ""}.`,
       });
     } catch (err) {
       reportApiError(`Implement ECO ${id}`, err);
@@ -871,6 +999,175 @@ export function ChangesEcoView() {
       setBusyEcoId(null);
     }
   };
+
+  const renderBomRedlineEditor = (
+    drafts: BomRedlineDraft[],
+    setDrafts: React.Dispatch<React.SetStateAction<BomRedlineDraft[]>>,
+    testPrefix: string,
+  ) => (
+    <div
+      data-testid={`${testPrefix}-bom-redlines`}
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+        paddingTop: 8,
+        borderTop: "1px solid var(--border-hairline)",
+      }}
+    >
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <div>
+          <strong style={{ fontSize: "var(--text-sm)" }}>BOM Redline Changes ({drafts.length})</strong>
+          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+            Applied automatically to the assembly BOM when this ECO is implemented.
+          </div>
+        </div>
+        <button
+          type="button"
+          className="btn"
+          data-testid={`${testPrefix}-add-bom-change-btn`}
+          onClick={() => setDrafts((prev) => [...prev, emptyBomRedlineDraft()])}
+        >
+          <Plus size={12} />
+          <span>Add BOM Change</span>
+        </button>
+      </div>
+
+      {drafts.length === 0 ? (
+        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+          No BOM redlines attached yet. Click Add BOM Change to add, remove, update quantity, or replace a component part.
+        </div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {drafts.map((row, idx) => (
+            <div
+              key={idx}
+              style={{
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "var(--radius-sm)",
+                padding: 8,
+                background: "var(--bg-panel)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: 8, alignItems: "end" }}>
+                <div className="field">
+                  <label>Redline Action</label>
+                  <select
+                    className="select"
+                    aria-label={`BOM redline ${idx + 1} action`}
+                    value={row.action}
+                    onChange={(e) =>
+                      setDrafts((prev) =>
+                        prev.map((d, i) =>
+                          i === idx ? { ...d, action: e.target.value as BomRedlineAction } : d,
+                        ),
+                      )
+                    }
+                  >
+                    <option value="add">Add Part</option>
+                    <option value="remove">Remove Part</option>
+                    <option value="change_qty">Change Qty</option>
+                    <option value="replace_part">Replace Part</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>{row.action === "replace_part" ? "Old Part ID" : "Component Part ID"}</label>
+                  <input
+                    className="input mono"
+                    list="eco-part-options"
+                    placeholder="e.g. PRT-BRG-6004"
+                    value={row.part_id}
+                    onChange={(e) =>
+                      setDrafts((prev) =>
+                        prev.map((d, i) => (i === idx ? { ...d, part_id: e.target.value } : d)),
+                      )
+                    }
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-icon btn-ghost"
+                  title="Remove redline"
+                  aria-label={`Remove BOM redline ${idx + 1}`}
+                  onClick={() => setDrafts((prev) => prev.filter((_, i) => i !== idx))}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+              <div className="form-grid">
+                {row.action === "replace_part" && (
+                  <div className="field">
+                    <label>Replacement Part ID</label>
+                    <input
+                      className="input mono"
+                      list="eco-part-options"
+                      placeholder="New component part ID"
+                      value={row.replacement_part_id}
+                      onChange={(e) =>
+                        setDrafts((prev) =>
+                          prev.map((d, i) => (i === idx ? { ...d, replacement_part_id: e.target.value } : d)),
+                        )
+                      }
+                    />
+                  </div>
+                )}
+                {row.action !== "remove" && (
+                  <>
+                    <div className="field">
+                      <label>Qty Per Assembly</label>
+                      <input
+                        className="input mono num"
+                        value={row.qty_per}
+                        onChange={(e) =>
+                          setDrafts((prev) =>
+                            prev.map((d, i) => (i === idx ? { ...d, qty_per: e.target.value } : d)),
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Unit</label>
+                      <select
+                        className="select mono"
+                        value={row.unit}
+                        onChange={(e) =>
+                          setDrafts((prev) =>
+                            prev.map((d, i) => (i === idx ? { ...d, unit: e.target.value } : d)),
+                          )
+                        }
+                      >
+                        {BOM_REDLINE_UNITS.map((u) => (
+                          <option key={u} value={u}>
+                            {u}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </>
+                )}
+                <div className="field">
+                  <label>Note (optional)</label>
+                  <input
+                    className="input"
+                    placeholder="Engineering note"
+                    value={row.note}
+                    onChange={(e) =>
+                      setDrafts((prev) =>
+                        prev.map((d, i) => (i === idx ? { ...d, note: e.target.value } : d)),
+                      )
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 
   const inspectHanaEcmOrder = (ecm: NormalizedHanaEcm, order: NormalizedHanaEcmOrder) => {
     inspect({
@@ -1580,6 +1877,21 @@ export function ChangesEcoView() {
                                       ...(eco.reason ? [{ label: "Reason", value: eco.reason }] : []),
                                     ],
                                   },
+                                  ...(eco.bom_changes && eco.bom_changes.length > 0
+                                    ? [
+                                        {
+                                          title: `BOM Redlines (${eco.bom_changes.length})`,
+                                          items: eco.bom_changes.map((ch, idx) => {
+                                            const badge = formatBomChangeBadge(ch);
+                                            return {
+                                              label: `Redline #${idx + 1}`,
+                                              value: `${badge.label}${ch.note ? ` · ${ch.note}` : ""}`,
+                                              mono: true,
+                                            };
+                                          }),
+                                        },
+                                      ]
+                                    : []),
                                 ],
                               })
                             }
@@ -1594,6 +1906,21 @@ export function ChangesEcoView() {
                                 {formatProcessKind(eco.process_kind)}
                                 {eco.affected_op_seq ? ` · Op ${eco.affected_op_seq}` : ""}
                               </div>
+                              {eco.bom_changes && eco.bom_changes.length > 0 && (
+                                <div
+                                  style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}
+                                  data-testid={`eco-bom-badges-${eco.eco_id}`}
+                                >
+                                  {eco.bom_changes.map((ch, idx) => {
+                                    const badge = formatBomChangeBadge(ch);
+                                    return (
+                                      <span key={`${eco.eco_id}-bc-${idx}`} className={`badge ${badge.badgeClass} mono`}>
+                                        {badge.label}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              )}
                             </td>
                             <td>
                               <span
@@ -1614,6 +1941,7 @@ export function ChangesEcoView() {
                                   <button
                                     type="button"
                                     className="btn"
+                                    data-testid={`eco-approve-btn-${eco.eco_id}`}
                                     disabled={isBusy}
                                     onClick={() => void handleApproveEco(eco.eco_id)}
                                   >
@@ -1621,17 +1949,32 @@ export function ChangesEcoView() {
                                     <span>Approve</span>
                                   </button>
                                 )}
-                                {statusLower !== "implemented" && (
-                                  <button
-                                    type="button"
-                                    className="btn btn-primary"
-                                    disabled={isBusy}
-                                    onClick={() => void handleImplementEco(eco.eco_id)}
-                                  >
-                                    <Play size={12} />
-                                    <span>{isBusy ? "Running…" : "Implement"}</span>
-                                  </button>
-                                )}
+                                {statusLower !== "implemented" && (() => {
+                                  const canImplement = statusLower === "approved";
+                                  return (
+                                    <button
+                                      type="button"
+                                      className={`btn ${canImplement ? "btn-primary" : ""}`}
+                                      data-testid={`eco-implement-btn-${eco.eco_id}`}
+                                      disabled={isBusy || !canImplement}
+                                      title={
+                                        canImplement
+                                          ? "Implement approved ECO and apply BOM redlines"
+                                          : "Approve ECO first"
+                                      }
+                                      onClick={() => openImplementModal(eco)}
+                                    >
+                                      <Play size={12} />
+                                      <span>
+                                        {isBusy
+                                          ? "Running…"
+                                          : canImplement
+                                            ? "Implement ECO"
+                                            : "Approve ECO first"}
+                                      </span>
+                                    </button>
+                                  );
+                                })()}
                               </div>
                             </td>
                           </tr>
@@ -2027,7 +2370,64 @@ export function ChangesEcoView() {
               <option value="additive_fff">3D Printing</option>
             </select>
           </label>
+          {renderBomRedlineEditor(newEcoBomChanges, setNewEcoBomChanges, "eco-create")}
         </div>
+      </DrawerModal>
+
+      {/* Implement Approved ECO Modal (review / edit BOM redlines before execution) */}
+      <DrawerModal
+        open={Boolean(implementingEco)}
+        onClose={() => setImplementingEco(null)}
+        title={implementingEco ? `Implement Approved ECO · ${implementingEco.eco_id}` : "Implement ECO"}
+        subtitle={
+          implementingEco
+            ? `${implementingEco.part_id} Rev ${implementingEco.from_rev} → ${implementingEco.to_rev} · Review BOM redlines & release controls.`
+            : undefined
+        }
+        variant="modal"
+        width="lg"
+        testId="implement-eco-modal"
+        footer={
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <button type="button" className="btn" onClick={() => setImplementingEco(null)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-testid="confirm-implement-eco-btn"
+              disabled={busyEcoId === implementingEco?.eco_id}
+              onClick={() => void handleConfirmImplementEco()}
+            >
+              <Play size={13} />
+              <span>{busyEcoId === implementingEco?.eco_id ? "Implementing…" : "Confirm & Implement ECO"}</span>
+            </button>
+          </div>
+        }
+      >
+        {implementingEco && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: "var(--text-sm)" }}>
+                <input
+                  type="checkbox"
+                  checked={implPlaceMesHold}
+                  onChange={(e) => setImplPlaceMesHold(e.target.checked)}
+                />
+                <span>Place affected open work orders on stop-work hold</span>
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: "var(--text-sm)" }}>
+                <input
+                  type="checkbox"
+                  checked={implBumpItemRev}
+                  onChange={(e) => setImplBumpItemRev(e.target.checked)}
+                />
+                <span>Bump item revision to Rev {implementingEco.to_rev}</span>
+              </label>
+            </div>
+            {renderBomRedlineEditor(implBomChanges, setImplBomChanges, "eco-implement")}
+          </div>
+        )}
       </DrawerModal>
     </>
   );

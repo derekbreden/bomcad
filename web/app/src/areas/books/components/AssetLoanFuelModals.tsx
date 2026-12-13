@@ -562,7 +562,7 @@ export function DisposeAssetModal({ open, onClose, asset }: DisposeAssetModalPro
       is_cattle_or_horse: isCattleOrHorse,
       auto_post_disposal_year_depreciation: autoDisposalDepr,
       ...(headCountDisposed.trim()
-        ? { head_count_disposed: Math.max(1, Number(headCountDisposed) || 1) }
+        ? { culled_head_count: Math.max(1, Number(headCountDisposed) || 1) }
         : {}),
       notes: notes.trim(),
     };

@@ -72,7 +72,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     fireEvent.click(screen.getByTestId("basis-cash-btn"));
     expect(screen.getByTestId("pnl-total-opex").textContent).toContain("$111,875.00");
 
-    fireEvent.click(screen.getByRole("button", { name: /Balance Sheet/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /Balance Sheet/i }));
     const bs = screen.getByTestId("balance-sheet-statement");
     expect(bs.textContent).toContain("Balanced: Assets == Liabilities + Equity");
     for (const code of ["1510", "1590", "2050", "2200", "2230", "2250", "2310", "2400", "2500", "3000", "3300"]) {
@@ -361,7 +361,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     });
 
     // Live Dimension P&L (kills hardcoded demo rows)
-    fireEvent.click(screen.getByRole("button", { name: /^By Enterprise$/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /^By Enterprise$/i }));
     await waitFor(() => {
       expect(screen.getByTestId("dimension-pnl-statement")).toHaveTextContent(
         "Live 5-Axis Spindle Cell",
@@ -371,7 +371,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.getByTestId("dimension-pnl-statement")).not.toHaveTextContent("Corn — North 40");
 
     // Live Cash Flow (kills hardcoded 11450 / -14280 / -24000 / -29400 / 181340.5)
-    fireEvent.click(screen.getByRole("button", { name: /^Cash Flow$/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /^Cash Flow$/i }));
     await waitFor(() => {
       expect(screen.getByTestId("cash-flow-ending-cash")).toHaveTextContent("$42,100.00");
     });
@@ -379,7 +379,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.getByTestId("cash-flow-statement")).not.toHaveTextContent("$11,450.00");
 
     // Live Trial Balance
-    fireEvent.click(screen.getByRole("button", { name: /^Trial Balance$/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /^Trial Balance$/i }));
     await waitFor(() => {
       expect(screen.getByTestId("trial-balance-statement")).toHaveTextContent("Live Operating Checking");
     });
@@ -603,10 +603,13 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.queryByTestId("sidebar-hana-mandt")).not.toBeInTheDocument();
     expect(screen.queryByTestId("hana-finance-tab")).not.toBeInTheDocument();
 
-    // Profile-aware sidebar hides CNC / Planning by default for ag_farm while keeping all 3 Level-1 tabs
-    expect(screen.getByRole("tab", { name: /Engineering/i })).toBeInTheDocument();
+    // Calm Books-first sidebar hides empty Engineering tab on live ag_farm until expanded
+    expect(screen.queryByRole("tab", { name: /Engineering/i })).not.toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Operations/i })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Books/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("sidebar-show-eng-ops-link"));
+    expect(screen.getByRole("tab", { name: /Engineering/i })).toBeInTheDocument();
 
     const booksNav = screen.getByRole("navigation", { name: /Books destinations/i });
     expect(within(booksNav).getByText("Equipment, Loans & Tax")).toBeInTheDocument();

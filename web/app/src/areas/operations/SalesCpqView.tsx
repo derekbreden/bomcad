@@ -1,26 +1,36 @@
-import { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   Award,
+  Box,
   Calculator,
   Calendar,
   CheckCircle2,
+  ClipboardList,
   Download,
+  Edit3,
   FileText,
   GitBranch,
   Layers,
+  MessageSquarePlus,
+  Plus,
   Save,
+  Search,
   ShieldAlert,
+  ShieldCheck,
   ShoppingCart,
   Sliders,
+  Trash2,
   Truck,
   Unlock,
   Users,
+  XCircle,
 } from "lucide-react";
-import { DrawerModal } from "../../components/DrawerModal";
-import { bomcadApi } from "../../api/client";
+import { bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
+import { BomcadViewer3D } from "../../components/BomcadViewer3D";
+import { DrawerModal } from "../../components/DrawerModal";
 import {
   BKQ_SALES_ORDERS,
   isHanaSandboxTenant,
@@ -30,7 +40,31 @@ import {
 import { formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState } from "../../state/AppStateContext";
-import type { QuotePdfDoc, SalesOrderRecord } from "../../types/domain";
+import type {
+  ConfiguratorFamilyInfo,
+  ConfigureVariantResponse,
+  ItemRecord,
+  PlantRecord,
+  PostalAddress,
+  QuoteLineRecord,
+  QuotePdfDoc,
+  SalesOrderBlocker,
+  SalesOrderDiagnosticsResponse,
+  SalesOrderLineAvailability,
+  SalesOrderNoteRecord,
+  StatusTone,
+} from "../../types/domain";
+import {
+  SalesOrderModal,
+  normalizeOrderUnit,
+  type ExtendedCustomerRecord,
+  type ExtendedSalesOrderRecord,
+  type SalesOrderPrefill,
+} from "./SalesOrderModal";
+
+type SalesSubtab = "orders" | "quotes" | "configurator" | "hana-sd";
+type QuoteBuilderMode = "standard" | "cnc";
+type OrdersFilter = "all" | "open" | "ready" | "blocked" | "closed";
 
 interface QuoteTier {
   qty: number;
@@ -43,6 +77,40 @@ interface QuoteTier {
   extPrice: number;
   grossMarginPct: number;
   leadDays: number;
+}
+
+interface StandardQuoteDraftLine {
+  key: string;
+  line_no: number;
+  item_id: string;
+  description: string;
+  qty: string;
+  unit: string;
+  unit_price: string;
+}
+
+interface UnifiedQuoteRow {
+  id: string;
+  source: "sales_quote" | "books_estimate";
+  customerId: string;
+  customerName: string;
+  title: string;
+  date: string;
+  validUntil?: string;
+  mode: "standard_lines" | "mutually_exclusive_qty_breaks";
+  status: string;
+  totalDisplay: string;
+  convertedSoId?: string;
+  qtyOptions: Array<{ qty: string; unitPrice: string; totalPrice: string; label?: string }>;
+  lines: Array<{
+    line_no: number;
+    item_id?: string;
+    description: string;
+    qty: string;
+    unit: string;
+    unit_price: string;
+  }>;
+  notes?: string;
 }
 
 interface LiveVbfaHop extends HanaVbfaHop {}
@@ -76,6 +144,38 @@ interface LiveMilestonePlan {
   status: string;
 }
 
+interface LiveHanaPricingStep {
+  step: number;
+  kschl: string;
+  label: string;
+  rate: string;
+  amount: string;
+  currency: string;
+  statistical?: boolean;
+  isTotal?: boolean;
+}
+
+interface LiveHanaOrderLine {
+  posnr: string;
+  matnr: string;
+  description: string;
+  orderedQty: number;
+  shippedQty: number;
+  openQty: number;
+  unit: string;
+  netValue: string;
+  currency: string;
+  deliveryBlock?: string;
+  rejectionCode?: string;
+  rejectionLabel?: string;
+  cuobj?: string;
+  zzTagNo?: string;
+  pricingWaterfall: LiveHanaPricingStep[];
+  vprsCost?: string;
+  marginAmount?: string;
+  marginPct?: string;
+}
+
 interface LiveHanaOrderView {
   vbeln: string;
   auart: string;
@@ -99,32 +199,8 @@ interface LiveHanaOrderView {
   vprsCost?: string;
   marginAmount?: string;
   marginPct?: string;
-  lines: Array<{
-    posnr: string;
-    matnr: string;
-    description: string;
-    orderedQty: number;
-    shippedQty: number;
-    openQty: number;
-    unit: string;
-    netValue: string;
-    currency: string;
-    deliveryBlock?: string;
-    rejectionCode?: string;
-    rejectionLabel?: string;
-    cuobj?: string;
-    zzTagNo?: string;
-  }>;
-  pricingWaterfall: Array<{
-    step: number;
-    kschl: string;
-    label: string;
-    rate: string;
-    amount: string;
-    currency: string;
-    statistical?: boolean;
-    isTotal?: boolean;
-  }>;
+  lines: LiveHanaOrderLine[];
+  pricingWaterfall: LiveHanaPricingStep[];
   partners: Array<{
     parvw: string;
     role: string;
@@ -160,6 +236,23 @@ interface LiveHanaOrderView {
   };
 }
 
+interface ParsedCharacteristicDef {
+  name: string;
+  label: string;
+  unit?: string;
+  required: boolean;
+  kind: "enum" | "int_range" | "decimal_range" | "bool";
+  enumOptions: string[];
+  min?: number;
+  max?: number;
+  step?: number;
+  defaultValue: string | number | boolean;
+}
+
+// ============================================================================
+// Pure Formatting & Mapping Helpers
+// ============================================================================
+
 function addDaysIso(isoDate: string, days: number): string {
   const d = /^\d{4}-\d{2}-\d{2}$/.test(isoDate) ? new Date(`${isoDate}T00:00:00Z`) : new Date();
   d.setUTCDate(d.getUTCDate() + days);
@@ -179,15 +272,586 @@ function fmtCcy(raw: unknown, ccy: string, showSign = false): string {
   return formatMoney(s, ccy || "USD", showSign);
 }
 
+function formatQtyField(raw: unknown): string {
+  if (raw === null || raw === undefined) return "0";
+  if (typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    const val = obj.value ?? obj.qty ?? 0;
+    const unit = obj.unit ? ` ${String(obj.unit).toUpperCase()}` : "";
+    return `${String(val)}${unit}`;
+  }
+  return String(raw);
+}
+
+function formatPostalAddress(addr?: PostalAddress | null): string {
+  if (!addr) return "";
+  const parts = [
+    addr.street,
+    addr.street2,
+    [addr.city, addr.state, addr.postal_code].filter(Boolean).join(", "),
+    addr.country_iso2,
+  ]
+    .map((p) => (p ?? "").trim())
+    .filter(Boolean);
+  return parts.join(" · ");
+}
+
+function formatNoteTimestamp(iso: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+function computeOrderTotal(order: ExtendedSalesOrderRecord): number {
+  return (order.lines ?? []).reduce(
+    (sum, l) => sum + parseDecimal(l.qty_ordered) * parseDecimal(l.unit_price),
+    0,
+  );
+}
+
+function computeOpenOrderValue(order: ExtendedSalesOrderRecord): number {
+  return (order.lines ?? []).reduce((sum, l) => {
+    const openQty = Math.max(0, parseDecimal(l.qty_ordered) - parseDecimal(l.qty_shipped ?? "0"));
+    return sum + openQty * parseDecimal(l.unit_price);
+  }, 0);
+}
+
+function isOrderClosedStatus(status?: string): boolean {
+  const s = (status ?? "").toLowerCase();
+  return s === "shipped" || s === "invoiced" || s === "closed" || s === "cancelled";
+}
+
+function orderHasHeaderBlock(
+  order: ExtendedSalesOrderRecord,
+  customer?: ExtendedCustomerRecord | null,
+): boolean {
+  const creditStatus = (order.credit_status ?? "").toLowerCase();
+  const creditReleased = creditStatus === "released";
+  if (order.delivery_block?.trim()) return true;
+  if (order.billing_block?.trim()) return true;
+  if (creditStatus === "blocked") return true;
+  if (!creditReleased && customer?.credit_hold) return true;
+  if (customer?.delivery_block?.trim()) return true;
+  if (customer?.billing_block?.trim()) return true;
+  return false;
+}
+
+function humanOrderStatus(status?: string): { label: string; badge: string; tone: StatusTone } {
+  switch ((status ?? "confirmed").toLowerCase()) {
+    case "draft":
+      return { label: "Draft", badge: "badge-neutral", tone: "neutral" };
+    case "confirmed":
+      return { label: "Confirmed", badge: "badge-teal", tone: "teal" };
+    case "in_production":
+      return { label: "In Production", badge: "badge-blue", tone: "blue" };
+    case "partially_shipped":
+      return { label: "Partially Shipped", badge: "badge-amber", tone: "amber" };
+    case "shipped":
+      return { label: "Shipped", badge: "badge-green", tone: "green" };
+    case "invoiced":
+      return { label: "Invoiced", badge: "badge-green", tone: "green" };
+    case "closed":
+      return { label: "Closed", badge: "badge-neutral", tone: "neutral" };
+    case "cancelled":
+      return { label: "Cancelled", badge: "badge-red", tone: "red" };
+    default:
+      return { label: status || "Confirmed", badge: "badge-teal", tone: "teal" };
+  }
+}
+
+function departmentBadgeClass(dept?: string): string {
+  switch ((dept ?? "").toLowerCase()) {
+    case "finance":
+      return "badge-orange";
+    case "engineering":
+      return "badge-blue";
+    case "operations":
+      return "badge-teal";
+    case "sales":
+    default:
+      return "badge-neutral";
+  }
+}
+
+function noteKindMeta(kind?: string): { label: string; badge: string } {
+  switch ((kind ?? "note").toLowerCase()) {
+    case "escalation":
+      return { label: "Escalation", badge: "badge-red" };
+    case "workaround":
+      return { label: "Workaround", badge: "badge-amber" };
+    default:
+      return { label: "Note", badge: "badge-neutral" };
+  }
+}
+
+function parseCharacteristicDef(raw: Record<string, unknown>): ParsedCharacteristicDef {
+  const name = String(raw.name ?? "option");
+  const label = String(raw.label ?? name);
+  const unit = typeof raw.unit === "string" && raw.unit.trim() ? raw.unit.trim() : undefined;
+  const required = Boolean(raw.required ?? true);
+
+  const charObj = (raw.characteristic && typeof raw.characteristic === "object"
+    ? raw.characteristic
+    : {}) as Record<string, unknown>;
+  const rawType = String(charObj.type ?? "enum").toLowerCase();
+  const domain = charObj.domain;
+
+  let kind: ParsedCharacteristicDef["kind"] = "enum";
+  let enumOptions: string[] = [];
+  let min: number | undefined;
+  let max: number | undefined;
+  let step: number | undefined;
+
+  if (rawType === "enum") {
+    kind = "enum";
+    enumOptions = Array.isArray(domain) ? domain.map((v) => String(v)) : [];
+  } else if (rawType === "int_range") {
+    kind = "int_range";
+    const d = (domain && typeof domain === "object" ? domain : {}) as Record<string, unknown>;
+    min = Number(d.min ?? 0);
+    max = Number(d.max ?? 100);
+    step = Math.max(1, Number(d.step ?? 1));
+  } else if (rawType === "decimal_range") {
+    kind = "decimal_range";
+    const d = (domain && typeof domain === "object" ? domain : {}) as Record<string, unknown>;
+    min = parseDecimal(String(d.min ?? "0"));
+    max = parseDecimal(String(d.max ?? "100"));
+    step = parseDecimal(String(d.step ?? "0.1")) || 0.1;
+  } else if (rawType === "bool") {
+    kind = "bool";
+  }
+
+  let defaultValue: string | number | boolean =
+    kind === "bool" ? false : kind === "enum" ? enumOptions[0] ?? "" : min ?? 0;
+
+  if (raw.default !== undefined && raw.default !== null) {
+    if (typeof raw.default === "object") {
+      const defObj = raw.default as Record<string, unknown>;
+      const val = defObj.value;
+      if (kind === "bool") defaultValue = Boolean(val);
+      else if (kind === "int_range") defaultValue = Number(val ?? min ?? 0);
+      else if (kind === "decimal_range") defaultValue = parseDecimal(String(val ?? min ?? 0));
+      else defaultValue = String(val ?? enumOptions[0] ?? "");
+    } else if (kind === "bool") {
+      defaultValue = Boolean(raw.default);
+    } else if (kind === "int_range") {
+      defaultValue = Number(raw.default);
+    } else if (kind === "decimal_range") {
+      defaultValue = parseDecimal(String(raw.default));
+    } else {
+      defaultValue = String(raw.default);
+    }
+  }
+
+  return { name, label, unit, required, kind, enumOptions, min, max, step, defaultValue };
+}
+
+function buildInitialSelections(family: ConfiguratorFamilyInfo): Record<string, string | number | boolean> {
+  const out: Record<string, string | number | boolean> = {};
+  for (const raw of family.characteristics ?? []) {
+    const parsed = parseCharacteristicDef(raw);
+    out[parsed.name] = parsed.defaultValue;
+  }
+  return out;
+}
+
+// ============================================================================
+// Offline Preview Fallback Orders (Local Studio Preview only!)
+// ============================================================================
+
+function buildPreviewSalesOrders(company: string): ExtendedSalesOrderRecord[] {
+  const today = todayIsoDate();
+  return [
+    {
+      id: "SO-2026-104",
+      company,
+      plant_id: "MAIN",
+      customer_id: "CUST-AERO-01",
+      customer_po: "PO-AERO-8821",
+      order_date: addDaysIso(today, -4),
+      requested_date: addDaysIso(today, 6),
+      currency: "USD",
+      payment_terms_days: 30,
+      status: "confirmed",
+      bill_to: {
+        street: "4500 Aviation Pkwy",
+        city: "Wichita",
+        state: "KS",
+        postal_code: "67213",
+        country_iso2: "US",
+      },
+      ship_to: {
+        street: "4500 Aviation Pkwy, Dock B",
+        city: "Wichita",
+        state: "KS",
+        postal_code: "67213",
+        country_iso2: "US",
+      },
+      partners: {
+        sold_to: "AeroDynamics Systems",
+        ship_to_name: "AeroDynamics Wichita Receiving Dock B",
+        bill_to_name: "AeroDynamics Accounts Payable",
+        payer_name: "AeroDynamics Treasury",
+      },
+      lines: [
+        {
+          line_no: 10,
+          item_id: "PRT-MNT-401",
+          description: "CNC Machined Housing Bracket (6061-T6)",
+          qty_ordered: "12",
+          qty_shipped: "0",
+          unit: "ea",
+          unit_price: "145.00",
+          requested_date: addDaysIso(today, 6),
+        },
+        {
+          line_no: 20,
+          item_id: "PRT-SHF-405",
+          description: "Precision Stainless Drive Shaft",
+          qty_ordered: "12",
+          qty_shipped: "0",
+          unit: "ea",
+          unit_price: "88.50",
+          requested_date: addDaysIso(today, 6),
+        },
+      ],
+      notes: [
+        {
+          id: "NOTE-0001",
+          created_at: new Date(Date.now() - 86_400_000).toISOString(),
+          author: "Sales Desk",
+          department: "Sales",
+          kind: "note",
+          body: "Customer requested certification packet inside shipping carton.",
+          resolved: false,
+        },
+      ],
+    },
+    {
+      id: "SO-2026-112",
+      company,
+      plant_id: "MAIN",
+      customer_id: "CUST-MED-02",
+      customer_po: "PO-MED-4410",
+      order_date: addDaysIso(today, -2),
+      requested_date: addDaysIso(today, 9),
+      currency: "USD",
+      payment_terms_days: 30,
+      status: "confirmed",
+      delivery_block: "Engineering Sign-Off Required",
+      credit_status: "blocked",
+      bill_to: {
+        street: "910 Innovation Way",
+        city: "Minneapolis",
+        state: "MN",
+        postal_code: "55414",
+        country_iso2: "US",
+      },
+      ship_to: {
+        street: "910 Innovation Way, Bldg 3",
+        city: "Minneapolis",
+        state: "MN",
+        postal_code: "55414",
+        country_iso2: "US",
+      },
+      partners: {
+        sold_to: "MedDevice Precision",
+        ship_to_name: "MedDevice Cleanroom Receiving",
+        bill_to_name: "MedDevice AP",
+        payer_name: "MedDevice Precision",
+      },
+      lines: [
+        {
+          line_no: 10,
+          item_id: "ASM-PUMP-200",
+          description: "Precision Pump Manifold Assembly",
+          qty_ordered: "20",
+          qty_shipped: "0",
+          unit: "ea",
+          unit_price: "1505.00",
+          requested_date: addDaysIso(today, 9),
+        },
+      ],
+      notes: [
+        {
+          id: "NOTE-0002",
+          created_at: new Date(Date.now() - 43_200_000).toISOString(),
+          author: "Shari",
+          department: "Finance",
+          kind: "escalation",
+          body: "Awaiting wire payment on Invoice INV-2026-071 before releasing credit hold.",
+          resolved: false,
+        },
+      ],
+    },
+  ];
+}
+
+function synthesizePreviewDiagnostics(
+  order: ExtendedSalesOrderRecord,
+  customerName: string,
+): SalesOrderDiagnosticsResponse {
+  const blockers: SalesOrderBlocker[] = [];
+  if (order.status === "cancelled") {
+    blockers.push({
+      code: "ORDER_CANCELLED",
+      severity: "error",
+      department: "Sales",
+      title: "Sales order is cancelled",
+      detail: `Order ${order.id} has been cancelled and cannot be shipped.`,
+      suggested_action: "Create a new order if the customer still needs these items.",
+    });
+  }
+  if ((order.credit_status ?? "").toLowerCase() === "blocked") {
+    blockers.push({
+      code: "CREDIT_BLOCKED",
+      severity: "error",
+      department: "Finance",
+      title: "Credit hold active on order",
+      detail: `Order ${order.id} is currently on credit hold.`,
+      suggested_action: "Have Finance review customer balance and release credit before shipping.",
+    });
+  }
+  if (order.delivery_block?.trim()) {
+    blockers.push({
+      code: "ORDER_DELIVERY_BLOCK",
+      severity: "error",
+      department: "Operations",
+      title: "Delivery block set on sales order",
+      detail: `Order ${order.id} has an active delivery block: "${order.delivery_block}".`,
+      suggested_action: "Confirm fulfillment readiness and clear the delivery block before shipping.",
+    });
+  }
+  if (order.billing_block?.trim()) {
+    blockers.push({
+      code: "ORDER_BILLING_BLOCK",
+      severity: "error",
+      department: "Finance",
+      title: "Billing block set on sales order",
+      detail: `Order ${order.id} has an active billing block: "${order.billing_block}".`,
+      suggested_action: "Confirm pricing and PO terms with Finance, then clear the billing block.",
+    });
+  }
+  if (!order.ship_to?.street && !order.ship_to?.city) {
+    blockers.push({
+      code: "MISSING_SHIP_TO",
+      severity: "error",
+      department: "Sales",
+      title: "Shipping address is missing",
+      detail: `Order ${order.id} does not have a shipping address yet.`,
+      suggested_action: "Click Edit Order to enter a ship-to address.",
+    });
+  }
+
+  const lineAvailability: SalesOrderLineAvailability[] = (order.lines ?? []).map((l) => {
+    const ordered = parseDecimal(l.qty_ordered);
+    const shipped = parseDecimal(l.qty_shipped ?? "0");
+    const open = Math.max(0, ordered - shipped);
+    const avail = open;
+    return {
+      line_no: l.line_no,
+      item_id: l.item_id,
+      part_id: l.item_id,
+      description: l.description,
+      unit: l.unit,
+      qty_ordered: l.qty_ordered,
+      qty_shipped: l.qty_shipped ?? "0",
+      qty_open: String(open),
+      on_hand: String(Math.max(open, ordered)),
+      available: String(avail),
+      shortfall: "0",
+      status: "available",
+    };
+  });
+
+  const errorCount = blockers.filter((b) => b.severity === "error").length;
+  const warningCount = blockers.filter((b) => b.severity === "warning").length;
+  const orderTotal = computeOrderTotal(order).toFixed(2);
+
+  return {
+    company: order.company,
+    order,
+    customer: {
+      id: order.customer_id,
+      name: customerName,
+      credit_hold: (order.credit_status ?? "").toLowerCase() === "blocked",
+      open_ar_estimate: "0.00",
+      order_total: orderTotal,
+      total_exposure: orderTotal,
+    },
+    line_availability: lineAvailability,
+    blockers,
+    can_ship: errorCount === 0,
+    error_count: errorCount,
+    warning_count: warningCount,
+  };
+}
+
+// ============================================================================
+// SAP HANA SD Helpers (Per-Line Pricing Waterfall + Honest Credit Simulation!)
+// ============================================================================
+
+function buildLinePricingWaterfall(
+  rawLine: Record<string, unknown>,
+  ccy: string,
+  fallbackNetRaw: unknown,
+): {
+  pricingWaterfall: LiveHanaPricingStep[];
+  vprsCost?: string;
+  marginAmount?: string;
+  marginPct?: string;
+} {
+  const wfObj = (rawLine.pricing_waterfall && typeof rawLine.pricing_waterfall === "object"
+    ? rawLine.pricing_waterfall
+    : null) as Record<string, unknown> | null;
+  const rawConds: Array<Record<string, unknown>> = Array.isArray(wfObj?.lines)
+    ? (wfObj!.lines as Array<Record<string, unknown>>)
+    : Array.isArray(wfObj?.conditions)
+      ? (wfObj!.conditions as Array<Record<string, unknown>>)
+      : Array.isArray(rawLine.pricing_conditions)
+        ? (rawLine.pricing_conditions as Array<Record<string, unknown>>)
+        : [];
+
+  const pricingWaterfall: LiveHanaPricingStep[] = rawConds.map((c, idx) => {
+    const kschl = String(c.kschl ?? c.condition_type ?? `C${idx + 1}`);
+    const stat = Boolean(c.is_statistical ?? c.statistical ?? kschl.toUpperCase() === "VPRS");
+    const rateVal = c.rate !== undefined ? String(c.rate) : "";
+    const rateUnit = String(c.currency_or_unit ?? c.unit ?? "");
+    const amtRaw = c.amount ?? c.value ?? 0;
+    const amtNum =
+      typeof amtRaw === "object" && amtRaw !== null
+        ? parseDecimal(String((amtRaw as Record<string, unknown>).amount ?? "0"))
+        : parseDecimal(String(amtRaw));
+    return {
+      step: Number(c.step ?? (idx + 1) * 10),
+      kschl,
+      label: String(c.description ?? c.label ?? kschl),
+      rate: rateVal ? `${rateVal}${rateUnit ? ` ${rateUnit}` : ""}` : "—",
+      amount: fmtCcy(amtRaw, ccy, amtNum > 0 && kschl !== "PR00" && !stat),
+      currency: ccy,
+      statistical: stat,
+      isTotal: kschl.toUpperCase() === "NETWR",
+    };
+  });
+
+  const netTotalRaw =
+    rawLine.pricing_net_total ?? wfObj?.customer_net_value ?? rawLine.net_value ?? fallbackNetRaw ?? "0";
+  if (pricingWaterfall.length > 0 && !pricingWaterfall.some((s) => s.kschl === "NETWR")) {
+    const insertAt = pricingWaterfall.findIndex((s) => s.statistical);
+    const netStep: LiveHanaPricingStep = {
+      step: 70,
+      kschl: "NETWR",
+      label: "Net Value (VBAP.NETWR)",
+      rate: "Active Total",
+      amount: fmtCcy(netTotalRaw, ccy),
+      currency: ccy,
+      isTotal: true,
+    };
+    if (insertAt >= 0) pricingWaterfall.splice(insertAt, 0, netStep);
+    else pricingWaterfall.push(netStep);
+  } else if (pricingWaterfall.length === 0) {
+    pricingWaterfall.push({
+      step: 10,
+      kschl: "NETWR",
+      label: "Line Net Value (VBAP.NETWR)",
+      rate: "Active Total",
+      amount: fmtCcy(netTotalRaw, ccy),
+      currency: ccy,
+      isTotal: true,
+    });
+  }
+
+  const vprsRaw = rawLine.vprs_cost ?? wfObj?.statistical_cost_vprs;
+  const marginAmtRaw = rawLine.contribution_margin_amount ?? wfObj?.contribution_margin_amount;
+  const marginPctRaw = rawLine.contribution_margin_pct ?? wfObj?.contribution_margin_pct;
+
+  return {
+    pricingWaterfall,
+    vprsCost: vprsRaw !== undefined && vprsRaw !== null ? fmtCcy(vprsRaw, ccy) : undefined,
+    marginAmount:
+      marginAmtRaw !== undefined && marginAmtRaw !== null ? fmtCcy(marginAmtRaw, ccy) : undefined,
+    marginPct:
+      marginPctRaw !== undefined && marginPctRaw !== null
+        ? `${parseDecimal(String(marginPctRaw)).toFixed(2)}%`
+        : undefined,
+  };
+}
+
 function mapOfflineBkqOrders(orders: HanaSalesOrder[]): LiveHanaOrderView[] {
-  return orders.map((o) => ({
-    ...o,
-    creditBlocked: o.cmgst === "B",
-    creditReleased: o.cmgst === "A",
-    scheduleLines: [],
-    billingDocs: [],
-    milestonePlans: [],
-  }));
+  return orders.map((o) => {
+    const lines: LiveHanaOrderLine[] = o.lines.map((l, idx) => {
+      if (idx === 0) {
+        return {
+          ...l,
+          pricingWaterfall: o.pricingWaterfall,
+          vprsCost: o.vprsCost,
+          marginAmount: o.marginAmount,
+          marginPct: o.marginPct,
+        };
+      }
+      const lineNetNum = parseDecimal(l.netValue.replace(/[€$£¥,\s]/g, ""));
+      const unitRate = l.orderedQty > 0 ? lineNetNum / l.orderedQty : lineNetNum;
+      const lineWaterfall: LiveHanaPricingStep[] = l.rejectionCode
+        ? [
+            {
+              step: 10,
+              kschl: "PR00",
+              label: `Base List Price (${l.rejectionLabel ?? "Rejected"})`,
+              rate: `${formatMoney(unitRate, l.currency)} / ${l.unit}`,
+              amount: l.netValue,
+              currency: l.currency,
+            },
+            {
+              step: 70,
+              kschl: "NETWR",
+              label: "Net Value (VBAP.NETWR — Excluded)",
+              rate: `ABGRU ${l.rejectionCode}`,
+              amount: formatMoney(0, l.currency),
+              currency: l.currency,
+              isTotal: true,
+            },
+          ]
+        : [
+            {
+              step: 10,
+              kschl: "PR00",
+              label: "Base List Price",
+              rate: `${formatMoney(unitRate, l.currency)} / ${l.unit}`,
+              amount: l.netValue,
+              currency: l.currency,
+            },
+            {
+              step: 70,
+              kschl: "NETWR",
+              label: "Net Value (VBAP.NETWR)",
+              rate: "Active Total",
+              amount: l.netValue,
+              currency: l.currency,
+              isTotal: true,
+            },
+          ];
+      return {
+        ...l,
+        pricingWaterfall: lineWaterfall,
+      };
+    });
+
+    return {
+      ...o,
+      lines,
+      creditBlocked: o.cmgst === "B",
+      creditReleased: o.cmgst === "A",
+      scheduleLines: [],
+      billingDocs: [],
+      milestonePlans: [],
+    };
+  });
 }
 
 function partnerRoleName(parvw: string): string {
@@ -243,20 +907,26 @@ function extractLiveHanaSalesOrders(raw: Record<string, unknown> | undefined): L
   const topBillingPlans = Array.isArray(raw.billing_plans)
     ? (raw.billing_plans as Array<Record<string, unknown>>)
     : [];
+
   return (raw.orders as Array<Record<string, unknown>>).map((o) => {
     const vbeln = String(o.vbeln ?? o.order_id ?? "");
     const auart = String(o.auart ?? "OR");
     const ccy = String(o.currency ?? "USD");
     const companyCode = String(o.company_code ?? o.company ?? "");
     const vkorg = String(o.vkorg ?? companyCode);
-    const cmgst = o.cmgst !== undefined && o.cmgst !== null ? String(o.cmgst) : o.credit_status_cmgst ? String(o.credit_status_cmgst) : undefined;
+    const cmgst =
+      o.cmgst !== undefined && o.cmgst !== null
+        ? String(o.cmgst)
+        : o.credit_status_cmgst
+          ? String(o.credit_status_cmgst)
+          : undefined;
     const creditBlocked = Boolean(o.credit_blocked ?? cmgst === "B");
     const creditReleased = Boolean(o.credit_released ?? (cmgst === "A" || cmgst === "D"));
 
     const rawLines = Array.isArray(o.lines) ? (o.lines as Array<Record<string, unknown>>) : [];
     const scheduleLines: LiveVbepScheduleLine[] = [];
 
-    const lines = rawLines.map((l) => {
+    const lines: LiveHanaOrderLine[] = rawLines.map((l) => {
       const posnr = String(l.posnr ?? "000010");
       const abgru = l.abgru ? String(l.abgru) : undefined;
       const isRejected = Boolean(l.is_rejected || abgru);
@@ -274,6 +944,7 @@ function extractLiveHanaSalesOrders(raw: Record<string, unknown> | undefined): L
           deliveryBlock: sl.delivery_block ? String(sl.delivery_block) : undefined,
         });
       }
+      const linePricing = buildLinePricingWaterfall(l, ccy, o.active_backlog_total);
       return {
         posnr,
         matnr: String(l.matnr ?? ""),
@@ -293,64 +964,16 @@ function extractLiveHanaSalesOrders(raw: Record<string, unknown> | undefined): L
           : undefined,
         cuobj: l.cuobj ? String(l.cuobj) : undefined,
         zzTagNo: l.zz_tag_no ? String(l.zz_tag_no) : undefined,
+        pricingWaterfall: linePricing.pricingWaterfall,
+        vprsCost: linePricing.vprsCost,
+        marginAmount: linePricing.marginAmount,
+        marginPct: linePricing.marginPct,
       };
     });
 
-    // Build 7-step PRCD_ELEMENTS waterfall from first line's pricing_waterfall or pricing_conditions
-    const primaryLine = rawLines[0];
-    const wfObj = (primaryLine?.pricing_waterfall && typeof primaryLine.pricing_waterfall === "object"
-      ? primaryLine.pricing_waterfall
-      : null) as Record<string, unknown> | null;
-    const rawConds: Array<Record<string, unknown>> = Array.isArray(wfObj?.lines)
-      ? (wfObj!.lines as Array<Record<string, unknown>>)
-      : Array.isArray(wfObj?.conditions)
-        ? (wfObj!.conditions as Array<Record<string, unknown>>)
-        : Array.isArray(primaryLine?.pricing_conditions)
-          ? (primaryLine!.pricing_conditions as Array<Record<string, unknown>>)
-          : [];
+    const firstLine = lines[0];
+    const netTotalRaw = o.active_backlog_total ?? rawLines[0]?.pricing_net_total ?? "0";
 
-    const pricingWaterfall: LiveHanaOrderView["pricingWaterfall"] = rawConds.map((c, idx) => {
-      const kschl = String(c.kschl ?? c.condition_type ?? `C${idx + 1}`);
-      const stat = Boolean(c.is_statistical ?? c.statistical ?? kschl.toUpperCase() === "VPRS");
-      const rateVal = c.rate !== undefined ? String(c.rate) : "";
-      const rateUnit = String(c.currency_or_unit ?? c.unit ?? "");
-      const amtRaw = c.amount ?? c.value ?? 0;
-      const amtNum = typeof amtRaw === "object" && amtRaw !== null
-        ? parseDecimal(String((amtRaw as Record<string, unknown>).amount ?? "0"))
-        : parseDecimal(String(amtRaw));
-      return {
-        step: Number(c.step ?? (idx + 1) * 10),
-        kschl,
-        label: String(c.description ?? c.label ?? kschl),
-        rate: rateVal ? `${rateVal}${rateUnit ? ` ${rateUnit}` : ""}` : "—",
-        amount: fmtCcy(amtRaw, ccy, amtNum > 0 && kschl !== "PR00" && !stat),
-        currency: ccy,
-        statistical: stat,
-        isTotal: kschl.toUpperCase() === "NETWR",
-      };
-    });
-
-    const netTotalRaw = primaryLine?.pricing_net_total ?? wfObj?.customer_net_value ?? o.active_backlog_total ?? "0";
-    if (pricingWaterfall.length > 0 && !pricingWaterfall.some((s) => s.kschl === "NETWR")) {
-      const insertAt = pricingWaterfall.findIndex((s) => s.statistical);
-      const netStep = {
-        step: 70,
-        kschl: "NETWR",
-        label: "Net Value (VBAP.NETWR)",
-        rate: "Active Total",
-        amount: fmtCcy(netTotalRaw, ccy),
-        currency: ccy,
-        isTotal: true,
-      };
-      if (insertAt >= 0) pricingWaterfall.splice(insertAt, 0, netStep);
-      else pricingWaterfall.push(netStep);
-    }
-
-    const vprsRaw = primaryLine?.vprs_cost ?? wfObj?.statistical_cost_vprs;
-    const marginAmtRaw = primaryLine?.contribution_margin_amount ?? wfObj?.contribution_margin_amount;
-    const marginPctRaw = primaryLine?.contribution_margin_pct ?? wfObj?.contribution_margin_pct;
-
-    // VBPA partners
     const rawPartners = Array.isArray(o.partners) ? (o.partners as Array<Record<string, unknown>>) : [];
     const partners = rawPartners.map((p) => {
       const parvw = String(p.parvw ?? p.role ?? "AG");
@@ -364,7 +987,6 @@ function extractLiveHanaSalesOrders(raw: Record<string, unknown> | undefined): L
       };
     });
 
-    // VBFA document flow
     const vbfaFlow: LiveVbfaHop[] = [];
     const graphObj = (o.document_flow_graph && typeof o.document_flow_graph === "object"
       ? o.document_flow_graph
@@ -421,7 +1043,6 @@ function extractLiveHanaSalesOrders(raw: Record<string, unknown> | undefined): L
       });
     }
 
-    // KMAT configuration
     let kmatConfig: LiveHanaOrderView["kmatConfig"];
     const kmatLine = rawLines.find(
       (l) =>
@@ -457,7 +1078,6 @@ function extractLiveHanaSalesOrders(raw: Record<string, unknown> | undefined): L
       }
     }
 
-    // Return disposition
     let returnInfo: LiveHanaOrderView["returnInfo"];
     const retDisp = (o.return_disposition && typeof o.return_disposition === "object"
       ? o.return_disposition
@@ -482,7 +1102,6 @@ function extractLiveHanaSalesOrders(raw: Record<string, unknown> | undefined): L
       };
     }
 
-    // VBRK/VBRP billing docs (per-order or joined from top-level raw.billing_docs)
     const orderBillingDocs = Array.isArray(o.billing_docs ?? o.vbrk_billing ?? o.invoices)
       ? ((o.billing_docs ?? o.vbrk_billing ?? o.invoices) as Array<Record<string, unknown>>)
       : [];
@@ -503,16 +1122,11 @@ function extractLiveHanaSalesOrders(raw: Record<string, unknown> | undefined): L
       status: String(b.status ?? b.rfbsk ?? "Posted"),
     }));
 
-    // FPLA/FPLT milestone billing plans (per-order or joined from top-level raw.billing_plans)
     const orderMilestones = Array.isArray(o.milestone_billing_plans ?? o.billing_plan ?? o.fplt_milestones)
       ? ((o.milestone_billing_plans ?? o.billing_plan ?? o.fplt_milestones) as Array<Record<string, unknown>>)
       : [];
     const orderPlanIds = new Set(
-      [
-        o.fplnr,
-        o.billing_plan_no,
-        ...rawLines.map((l) => l.fplnr ?? l.billing_plan_no),
-      ]
+      [o.fplnr, o.billing_plan_no, ...rawLines.map((l) => l.fplnr ?? l.billing_plan_no)]
         .filter(Boolean)
         .map((x) => String(x)),
     );
@@ -569,11 +1183,11 @@ function extractLiveHanaSalesOrders(raw: Record<string, unknown> | undefined): L
       lifsk: o.delivery_block_lifsk ? String(o.delivery_block_lifsk) : undefined,
       faksk: o.billing_block_faksk ? String(o.billing_block_faksk) : undefined,
       orderNetTotal: fmtCcy(o.active_backlog_total ?? netTotalRaw, ccy),
-      vprsCost: vprsRaw !== undefined ? fmtCcy(vprsRaw, ccy) : undefined,
-      marginAmount: marginAmtRaw !== undefined ? fmtCcy(marginAmtRaw, ccy) : undefined,
-      marginPct: marginPctRaw !== undefined ? `${parseDecimal(String(marginPctRaw)).toFixed(2)}%` : undefined,
+      vprsCost: firstLine?.vprsCost,
+      marginAmount: firstLine?.marginAmount,
+      marginPct: firstLine?.marginPct,
       lines,
-      pricingWaterfall,
+      pricingWaterfall: firstLine?.pricingWaterfall ?? [],
       partners,
       vbfaFlow,
       scheduleLines,
@@ -585,6 +1199,10 @@ function extractLiveHanaSalesOrders(raw: Record<string, unknown> | undefined): L
   });
 }
 
+// ============================================================================
+// Main View Component
+// ============================================================================
+
 export function SalesCpqView() {
   const {
     activeTenant,
@@ -593,6 +1211,7 @@ export function SalesCpqView() {
     hanaMeta,
     isLiveServerConnected,
     liveAuthenticated,
+    theme,
     inspect,
     pushToast,
     reportApiError,
@@ -612,14 +1231,94 @@ export function SalesCpqView() {
       }),
     [activeTenantProfile, isLiveServerConnected, hanaMeta.active, activeTenant],
   );
-  const shouldDefaultHana = isOfflineBkq || (isLiveServerConnected && hanaMeta.active);
+  const shouldDefaultHana =
+    profileConfig.showHanaTabs &&
+    (isOfflineBkq || (isLiveServerConnected && hanaMeta.active));
 
-  const [subtab, setSubtab] = useState<"cpq" | "hana-sd">(shouldDefaultHana ? "hana-sd" : "cpq");
-  const [selectedOrderId, setSelectedOrderId] = useState<string>(BKQ_SALES_ORDERS[0].vbeln);
-  const [selectedVbfaDoc, setSelectedVbfaDoc] = useState<string | null>(null);
-  const [releasingId, setReleasingId] = useState<string | null>(null);
+  const [subtab, setSubtab] = useState<SalesSubtab>(shouldDefaultHana ? "hana-sd" : "orders");
 
-  // CNC CPQ state
+  // --------------------------------------------------------------------------
+  // Tab 1: Front-Line Sales Orders state
+  // --------------------------------------------------------------------------
+  const [previewOrders, setPreviewOrders] = useState<ExtendedSalesOrderRecord[]>(() =>
+    buildPreviewSalesOrders(activeCompany),
+  );
+  const [selectedSoId, setSelectedSoId] = useState<string | null>(null);
+  const [ordersSearch, setOrdersSearch] = useState("");
+  const [ordersFilter, setOrdersFilter] = useState<OrdersFilter>("all");
+
+  // Create / Edit Sales Order Modal
+  const [soModalOpen, setSoModalOpen] = useState(false);
+  const [editingOrderEntry, setEditingOrderEntry] = useState<{
+    id: string;
+    version: number;
+    data: ExtendedSalesOrderRecord;
+  } | null>(null);
+  const [soPrefill, setSoPrefill] = useState<SalesOrderPrefill | null>(null);
+
+  // Ship Sales Order Drawer
+  const [shipOrderTarget, setShipOrderTarget] = useState<ExtendedSalesOrderRecord | null>(null);
+  const [shipSloc, setShipSloc] = useState("MAIN");
+  const [shipDate, setShipDate] = useState(todayIsoDate);
+  const [shipLineQtys, setShipLineQtys] = useState<Record<number, string>>({});
+  const [submittingShip, setSubmittingShip] = useState(false);
+  const [shipErrorBanner, setShipErrorBanner] = useState<string | null>(null);
+
+  // Manage Blocks & Release Credit Drawer
+  const [blocksTarget, setBlocksTarget] = useState<ExtendedSalesOrderRecord | null>(null);
+  const [blockDeliveryInput, setBlockDeliveryInput] = useState("");
+  const [blockBillingInput, setBlockBillingInput] = useState("");
+  const [blockCreditStatus, setBlockCreditStatus] = useState<"" | "ok" | "blocked" | "released">("");
+  const [blockDepartment, setBlockDepartment] = useState("Finance");
+  const [blockReason, setBlockReason] = useState("");
+  const [submittingBlocks, setSubmittingBlocks] = useState(false);
+
+  // Reschedule Order Drawer
+  const [rescheduleTarget, setRescheduleTarget] = useState<ExtendedSalesOrderRecord | null>(null);
+  const [rescheduleDate, setRescheduleDate] = useState("");
+  const [rescheduleReason, setRescheduleReason] = useState("");
+  const [submittingReschedule, setSubmittingReschedule] = useState(false);
+
+  // Cancel Order Drawer
+  const [cancelTarget, setCancelTarget] = useState<ExtendedSalesOrderRecord | null>(null);
+  const [cancelReason, setCancelReason] = useState("");
+  const [submittingCancel, setSubmittingCancel] = useState(false);
+
+  // Add Order Note inline form
+  const [noteKind, setNoteKind] = useState<"note" | "escalation" | "workaround">("note");
+  const [noteDept, setNoteDept] = useState("Sales");
+  const [noteBody, setNoteBody] = useState("");
+  const [submittingNote, setSubmittingNote] = useState(false);
+  const [togglingNoteId, setTogglingNoteId] = useState<string | null>(null);
+
+  // --------------------------------------------------------------------------
+  // Tab 2: Quotes state (Standard Multi-Line OR CNC Quantity-Break)
+  // --------------------------------------------------------------------------
+  const [quoteMode, setQuoteMode] = useState<QuoteBuilderMode>(
+    activeTenantProfile === "cnc_job_shop" ? "cnc" : "standard",
+  );
+
+  // Standard Multi-Line Quote Builder state
+  const [stdQuoteNumber, setStdQuoteNumber] = useState("QTE-2026-201");
+  const [stdCustomerId, setStdCustomerId] = useState("");
+  const [stdCustomerName, setStdCustomerName] = useState("");
+  const [stdTitle, setStdTitle] = useState("");
+  const [stdValidUntil, setStdValidUntil] = useState(() => addDaysIso(todayIsoDate(), 30));
+  const [stdNotes, setStdNotes] = useState("");
+  const [stdLines, setStdLines] = useState<StandardQuoteDraftLine[]>([
+    {
+      key: "sq-1",
+      line_no: 10,
+      item_id: "",
+      description: "",
+      qty: "1",
+      unit: "ea",
+      unit_price: "0.00",
+    },
+  ]);
+  const [savingStdQuote, setSavingStdQuote] = useState(false);
+
+  // CNC Quantity-Break CPQ state (preserves all existing contracts & IDs!)
   const [quoteNumber, setQuoteNumber] = useState("QTE-2026-088");
   const [customerId, setCustomerId] = useState("CUST-AERO-01");
   const [customer, setCustomer] = useState("AeroDynamics Systems");
@@ -653,6 +1352,10 @@ export function SalesCpqView() {
   const [awardQuoteTarget, setAwardQuoteTarget] = useState<{
     id: string;
     title: string;
+    source: "sales_quote" | "books_estimate";
+    mode: "standard_lines" | "mutually_exclusive_qty_breaks";
+    customerId: string;
+    lines: UnifiedQuoteRow["lines"];
     options: Array<{ qty: string; unitPrice: string; totalPrice: string }>;
   } | null>(null);
   const [awardSelectedQty, setAwardSelectedQty] = useState("50");
@@ -661,54 +1364,119 @@ export function SalesCpqView() {
   const [awardDepositPct, setAwardDepositPct] = useState("50");
   const [submittingAward, setSubmittingAward] = useState(false);
 
-  // Ship Sales Order Drawer
-  const [shipOrderTarget, setShipOrderTarget] = useState<SalesOrderRecord | null>(null);
-  const [shipSloc, setShipSloc] = useState("MAIN");
-  const [shipDate, setShipDate] = useState(todayIsoDate);
-  const [shipLineQtys, setShipLineQtys] = useState<Record<number, string>>({});
-  const [submittingShip, setSubmittingShip] = useState(false);
+  // --------------------------------------------------------------------------
+  // Tab 3: 3D Variant Configurator state
+  // --------------------------------------------------------------------------
+  const [selectedFamilyId, setSelectedFamilyId] = useState<string>("");
+  const [configSelections, setConfigSelections] = useState<Record<string, string | number | boolean>>({});
+  const [configQty, setConfigQty] = useState<number>(1);
+  const [configCustomerId, setConfigCustomerId] = useState<string>("");
+  const [configuringVariant, setConfiguringVariant] = useState(false);
+  const [configResult, setConfigResult] = useState<ConfigureVariantResponse | null>(null);
+  const [selectedConfigSolid, setSelectedConfigSolid] = useState<string | null>(null);
 
+  // --------------------------------------------------------------------------
+  // Tab 4: SAP SD Sandbox state (including selectedHanaLinePosnr fix!)
+  // --------------------------------------------------------------------------
+  const [selectedOrderId, setSelectedOrderId] = useState<string>(BKQ_SALES_ORDERS[0].vbeln);
+  const [selectedHanaLinePosnr, setSelectedHanaLinePosnr] = useState<string>(
+    BKQ_SALES_ORDERS[0].lines[0]?.posnr ?? "000010",
+  );
+  const [selectedVbfaDoc, setSelectedVbfaDoc] = useState<string | null>(null);
+  const [releasingId, setReleasingId] = useState<string | null>(null);
+
+  // Reset tenant-scoped defaults when switching workspace / profile
   useEffect(() => {
     const wantHana =
-      (!isLiveServerConnected && isHanaSandboxTenant(activeTenant)) ||
-      (isLiveServerConnected && hanaMeta.active);
-    setSubtab(wantHana ? "hana-sd" : "cpq");
+      profileConfig.showHanaTabs &&
+      ((!isLiveServerConnected && isHanaSandboxTenant(activeTenant)) ||
+        (isLiveServerConnected && hanaMeta.active));
+    setSubtab(wantHana ? "hana-sd" : "orders");
+    setQuoteMode(activeTenantProfile === "cnc_job_shop" ? "cnc" : "standard");
     setLiveMatrixTiers(null);
-    if (isLiveServerConnected) {
-      setQtyBreaksInput("1, 10, 50, 250");
-    } else {
-      setQtyBreaksInput("10, 25, 50, 100");
-    }
-  }, [activeTenant, isLiveServerConnected, hanaMeta.active]);
+    setSelectedSoId(null);
+    setConfigResult(null);
+    setPreviewOrders(buildPreviewSalesOrders(activeCompany));
+    setQtyBreaksInput(isLiveServerConnected ? "1, 10, 50, 250" : "10, 25, 50, 100");
+  }, [activeTenant, activeCompany, activeTenantProfile, isLiveServerConnected, hanaMeta.active, profileConfig.showHanaTabs]);
 
   useEffect(() => {
     if (subtab === "hana-sd" && !profileConfig.showHanaTabs) {
-      setSubtab("cpq");
+      setSubtab("orders");
     }
   }, [subtab, profileConfig.showHanaTabs]);
 
-  // Live CPQ & Sales Queries
-  const quotesQuery = useQuery({
-    queryKey: ["sales-quotes", activeTenant],
-    queryFn: () => bomcadApi.listSalesQuotes(activeTenant, { company: activeCompany }),
-    enabled: liveAuthenticated && subtab === "cpq",
-    retry: false,
-  });
-
+  // --------------------------------------------------------------------------
+  // Live TanStack Queries
+  // --------------------------------------------------------------------------
   const salesOrdersQuery = useQuery({
     queryKey: ["master-sales-orders", activeTenant],
     queryFn: () =>
-      bomcadApi.listMaster<SalesOrderRecord>(activeTenant, "sales-orders", {
+      bomcadApi.listMaster<ExtendedSalesOrderRecord>(activeTenant, "sales-orders", {
         company: activeCompany,
+        limit: 250,
       }),
-    enabled: liveAuthenticated && subtab === "cpq",
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const customersQuery = useQuery({
     queryKey: ["master-customers-cpq", activeTenant],
-    queryFn: () => bomcadApi.listMaster(activeTenant, "customers", { company: activeCompany }),
-    enabled: liveAuthenticated && subtab === "cpq",
+    queryFn: () =>
+      bomcadApi.listMaster<ExtendedCustomerRecord>(activeTenant, "customers", {
+        company: activeCompany,
+        limit: 250,
+      }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const itemsQuery = useQuery({
+    queryKey: ["master-items-sales", activeTenant],
+    queryFn: () =>
+      bomcadApi.listMaster<ItemRecord>(activeTenant, "items", {
+        company: activeCompany,
+        limit: 250,
+      }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const plantsQuery = useQuery({
+    queryKey: ["master-plants-sales", activeTenant],
+    queryFn: () =>
+      bomcadApi.listMaster<PlantRecord>(activeTenant, "plants", {
+        company: activeCompany,
+        limit: 100,
+      }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const quotesQuery = useQuery({
+    queryKey: ["sales-quotes", activeTenant],
+    queryFn: () => bomcadApi.listSalesQuotes(activeTenant, { company: activeCompany }),
+    enabled: liveAuthenticated && (subtab === "quotes" || subtab === "orders"),
+    retry: false,
+  });
+
+  const booksEstimatesQuery = useQuery({
+    queryKey: ["books-estimates", activeTenant],
+    queryFn: async () => {
+      try {
+        return await bomcadApi.booksOp<unknown>(activeTenant, "books.estimates.list", {});
+      } catch {
+        return { estimates: [] };
+      }
+    },
+    enabled: liveAuthenticated && subtab === "quotes",
+    retry: false,
+  });
+
+  const configuratorFamiliesQuery = useQuery({
+    queryKey: ["configurator-families", activeTenant],
+    queryFn: () => bomcadApi.getConfiguratorFamilies(activeTenant, activeCompany),
+    enabled: liveAuthenticated && subtab === "configurator",
     retry: false,
   });
 
@@ -720,25 +1488,806 @@ export function SalesCpqView() {
   });
 
   useQueryErrorToast(
-    "HANA sales orders query",
+    "Sales orders",
+    salesOrdersQuery.error,
+    liveAuthenticated && subtab === "orders",
+  );
+  useQueryErrorToast(
+    "HANA sales orders",
     hanaSalesQuery.error,
     liveAuthenticated && subtab === "hana-sd",
   );
-
-  // 100% LIVE HANA SD orders (NEVER discarding onto BKQ_SALES_ORDERS when live!)
-  const hanaOrders = useMemo<LiveHanaOrderView[]>(() => {
-    if (!isLiveServerConnected) return mapOfflineBkqOrders(BKQ_SALES_ORDERS);
-    return extractLiveHanaSalesOrders(hanaSalesQuery.data);
-  }, [hanaSalesQuery.data, isLiveServerConnected]);
-
-  const selectedOrder = useMemo<LiveHanaOrderView | undefined>(
-    () => hanaOrders.find((o) => o.vbeln === selectedOrderId) ?? hanaOrders[0],
-    [hanaOrders, selectedOrderId],
+  useQueryErrorToast(
+    "3D configurator families",
+    configuratorFamiliesQuery.error,
+    liveAuthenticated && subtab === "configurator",
   );
 
-  const isCreditReleased = (order: LiveHanaOrderView): boolean =>
-    order.creditReleased || order.cmgst === "A" || order.cmgst === "D" || hanaCreditReleasedOrders.includes(order.vbeln);
+  // Derived master data
+  const liveCustomers = useMemo(() => customersQuery.data?.items ?? [], [customersQuery.data]);
+  const liveItems = useMemo(() => itemsQuery.data?.items ?? [], [itemsQuery.data]);
+  const livePlants = useMemo(() => plantsQuery.data?.items ?? [], [plantsQuery.data]);
 
+  const customerMap = useMemo(() => {
+    const map = new Map<string, ExtendedCustomerRecord>();
+    for (const c of liveCustomers) {
+      map.set(c.id, c.data);
+      if (c.data.code) map.set(c.data.code, c.data);
+    }
+    return map;
+  }, [liveCustomers]);
+
+  const resolveCustomerName = (cid: string, order?: ExtendedSalesOrderRecord | null): string => {
+    const found = customerMap.get(cid);
+    if (found?.name) return found.name;
+    if (order?.partners?.sold_to) return order.partners.sold_to;
+    return cid || "Customer";
+  };
+
+  // Sales Orders entries (strictly live when connected; previewOrders only when offline!)
+  const salesOrderEntries = useMemo(() => {
+    if (!isLiveServerConnected) {
+      return previewOrders.map((ord, i) => ({
+        id: ord.id,
+        version: i + 1,
+        archived: false,
+        data: ord,
+      }));
+    }
+    return (salesOrdersQuery.data?.items ?? []).filter((e) => !e.archived);
+  }, [isLiveServerConnected, previewOrders, salesOrdersQuery.data]);
+
+  // Auto-select first open order (or first order) when orders list updates
+  useEffect(() => {
+    if (salesOrderEntries.length === 0) {
+      setSelectedSoId(null);
+      return;
+    }
+    if (!selectedSoId || !salesOrderEntries.some((e) => e.id === selectedSoId)) {
+      const firstOpen = salesOrderEntries.find((e) => !isOrderClosedStatus(e.data.status));
+      setSelectedSoId((firstOpen ?? salesOrderEntries[0]).id);
+    }
+  }, [salesOrderEntries, selectedSoId]);
+
+  const selectedSoEntry = useMemo(
+    () => salesOrderEntries.find((e) => e.id === selectedSoId) ?? null,
+    [salesOrderEntries, selectedSoId],
+  );
+
+  // Live Sales Order Diagnostics query
+  const diagnosticsQuery = useQuery({
+    queryKey: ["sales-order-diagnostics", activeTenant, selectedSoId],
+    queryFn: () =>
+      bomcadApi.getSalesOrderDiagnostics(activeTenant, selectedSoId!, activeCompany),
+    enabled: liveAuthenticated && subtab === "orders" && Boolean(selectedSoId),
+    retry: false,
+  });
+
+  const activeDiagnostics = useMemo<SalesOrderDiagnosticsResponse | null>(() => {
+    if (!selectedSoEntry) return null;
+    if (isLiveServerConnected) {
+      return diagnosticsQuery.data ?? null;
+    }
+    return synthesizePreviewDiagnostics(
+      selectedSoEntry.data,
+      resolveCustomerName(selectedSoEntry.data.customer_id, selectedSoEntry.data),
+    );
+  }, [selectedSoEntry, isLiveServerConnected, diagnosticsQuery.data, customerMap]);
+
+  // Effective selected order (prefer freshest order object from diagnostics when available)
+  const activeSelectedOrder = useMemo<ExtendedSalesOrderRecord | null>(() => {
+    if (!selectedSoEntry) return null;
+    if (activeDiagnostics?.order && activeDiagnostics.order.id === selectedSoEntry.id) {
+      return {
+        ...selectedSoEntry.data,
+        ...(activeDiagnostics.order as ExtendedSalesOrderRecord),
+      };
+    }
+    return selectedSoEntry.data;
+  }, [selectedSoEntry, activeDiagnostics]);
+
+  // Order KPIs
+  const orderKpis = useMemo(() => {
+    let openCount = 0;
+    let readyCount = 0;
+    let blockedCount = 0;
+    let openValue = 0;
+    let primaryCurrency = "USD";
+
+    for (const entry of salesOrderEntries) {
+      const ord = entry.data;
+      if (!primaryCurrency || primaryCurrency === "USD") {
+        primaryCurrency = ord.currency || "USD";
+      }
+      if (isOrderClosedStatus(ord.status)) continue;
+      openCount += 1;
+      openValue += computeOpenOrderValue(ord);
+      const cust = customerMap.get(ord.customer_id);
+      const isSelected = ord.id === selectedSoId && activeDiagnostics;
+      const blocked = isSelected
+        ? !activeDiagnostics.can_ship
+        : orderHasHeaderBlock(ord, cust);
+      if (blocked) blockedCount += 1;
+      else readyCount += 1;
+    }
+    return { openCount, readyCount, blockedCount, openValue, primaryCurrency };
+  }, [salesOrderEntries, customerMap, selectedSoId, activeDiagnostics]);
+
+  // Filtered Sales Orders
+  const filteredOrderEntries = useMemo(() => {
+    const q = ordersSearch.trim().toLowerCase();
+    return salesOrderEntries.filter((entry) => {
+      const ord = entry.data;
+      const cust = customerMap.get(ord.customer_id);
+      const custName = resolveCustomerName(ord.customer_id, ord).toLowerCase();
+      const closed = isOrderClosedStatus(ord.status);
+      const isSelected = ord.id === selectedSoId && activeDiagnostics;
+      const blocked = isSelected
+        ? !activeDiagnostics.can_ship
+        : orderHasHeaderBlock(ord, cust);
+
+      if (ordersFilter === "open" && closed) return false;
+      if (ordersFilter === "ready" && (closed || blocked)) return false;
+      if (ordersFilter === "blocked" && (closed || !blocked)) return false;
+      if (ordersFilter === "closed" && !closed) return false;
+
+      if (!q) return true;
+      return (
+        ord.id.toLowerCase().includes(q) ||
+        ord.customer_id.toLowerCase().includes(q) ||
+        custName.includes(q) ||
+        (ord.customer_po ?? "").toLowerCase().includes(q) ||
+        (ord.lines ?? []).some(
+          (l) =>
+            l.item_id.toLowerCase().includes(q) ||
+            l.description.toLowerCase().includes(q),
+        )
+      );
+    });
+  }, [salesOrderEntries, ordersSearch, ordersFilter, customerMap]);
+
+  // Inspect selected Sales Order in always-on right-side Properties Inspector
+  const inspectSalesOrder = (
+    order: ExtendedSalesOrderRecord,
+    diag?: SalesOrderDiagnosticsResponse | null,
+  ) => {
+    const custName = resolveCustomerName(order.customer_id, order);
+    const total = computeOrderTotal(order);
+    const statusInfo = humanOrderStatus(order.status);
+    const blockers = diag?.blockers ?? [];
+    const errorCount = blockers.filter((b) => b.severity === "error").length;
+
+    inspect({
+      id: order.id,
+      kind: "Sales Order",
+      area: "operations",
+      title: `${custName} — ${formatMoney(total, order.currency)}`,
+      subtitle: order.customer_po ? `Customer PO ${order.customer_po}` : undefined,
+      status:
+        errorCount > 0
+          ? { label: `${errorCount} Blocker${errorCount === 1 ? "" : "s"}`, tone: "red" }
+          : { label: statusInfo.label, tone: statusInfo.tone },
+      deepLink: `bomcad://${activeTenant}/operations/sales/orders/${order.id}`,
+      sections: [
+        {
+          title: "Order Summary",
+          items: [
+            { label: "Customer", value: custName },
+            { label: "Order Date", value: order.order_date, mono: true },
+            { label: "Requested Ship", value: order.requested_date ?? "Not set", mono: true },
+            { label: "Plant", value: order.plant_id, mono: true },
+            { label: "Line Items", value: `${(order.lines ?? []).length}`, mono: true },
+            { label: "Order Total", value: formatMoney(total, order.currency), mono: true },
+            { label: "Payment Terms", value: `Net ${order.payment_terms_days ?? 30} days` },
+          ],
+        },
+        {
+          title: "Holds & Readiness",
+          items: [
+            {
+              label: "Credit Status",
+              value:
+                (order.credit_status ?? "ok") === "blocked"
+                  ? "On Credit Hold"
+                  : order.credit_status === "released"
+                    ? "Finance Released"
+                    : "In Good Standing",
+              tone:
+                order.credit_status === "blocked"
+                  ? "red"
+                  : order.credit_status === "released"
+                    ? "green"
+                    : "teal",
+            },
+            {
+              label: "Delivery Block",
+              value: order.delivery_block?.trim() || "None",
+              tone: order.delivery_block?.trim() ? "orange" : "green",
+            },
+            {
+              label: "Billing Block",
+              value: order.billing_block?.trim() || "None",
+              tone: order.billing_block?.trim() ? "amber" : "green",
+            },
+            {
+              label: "Notes & Escalations",
+              value: `${(order.notes ?? []).length} recorded`,
+              mono: true,
+            },
+          ],
+        },
+        {
+          title: "Addresses",
+          items: [
+            {
+              label: "Ship-To",
+              value: formatPostalAddress(order.ship_to) || "Not set",
+            },
+            {
+              label: "Bill-To",
+              value: formatPostalAddress(order.bill_to) || "Not set",
+            },
+          ],
+        },
+      ],
+    });
+  };
+
+  const inspectSalesOrderLine = (
+    order: ExtendedSalesOrderRecord,
+    line: ExtendedSalesOrderRecord["lines"][number],
+    avail?: SalesOrderLineAvailability,
+  ) => {
+    const ext = parseDecimal(line.qty_ordered) * parseDecimal(line.unit_price);
+    const statusLabel =
+      avail?.status === "available"
+        ? "In Stock"
+        : avail?.status === "partial"
+          ? "Partial Stock"
+          : avail?.status === "short"
+            ? "Short Stock"
+            : "Scheduled";
+    const tone: StatusTone =
+      avail?.status === "available"
+        ? "green"
+        : avail?.status === "partial"
+          ? "amber"
+          : avail?.status === "short"
+            ? "red"
+            : "teal";
+
+    inspect({
+      id: `${order.id}#${line.line_no}`,
+      kind: "Sales Order Line",
+      area: "operations",
+      title: `${line.item_id} — ${line.description}`,
+      status: { label: statusLabel, tone },
+      deepLink: `bomcad://${activeTenant}/operations/sales/orders/${order.id}/${line.line_no}`,
+      sections: [
+        {
+          title: "Line Pricing & Quantities",
+          items: [
+            { label: "Part", value: line.item_id, mono: true },
+            { label: "Ordered", value: `${line.qty_ordered} ${line.unit.toUpperCase()}`, mono: true },
+            { label: "Shipped", value: `${line.qty_shipped ?? "0"} ${line.unit.toUpperCase()}`, mono: true },
+            { label: "Unit Price", value: formatMoney(line.unit_price, order.currency), mono: true },
+            { label: "Line Total", value: formatMoney(ext, order.currency), mono: true },
+          ],
+        },
+        ...(avail
+          ? [
+              {
+                title: "Plant Stock Availability",
+                items: [
+                  { label: "On Hand", value: `${avail.on_hand} ${avail.unit.toUpperCase()}`, mono: true },
+                  { label: "Available to Ship", value: `${avail.available} ${avail.unit.toUpperCase()}`, mono: true },
+                  {
+                    label: "Shortfall",
+                    value: `${avail.shortfall} ${avail.unit.toUpperCase()}`,
+                    mono: true,
+                    tone: parseDecimal(avail.shortfall) > 0 ? ("red" as const) : ("green" as const),
+                  },
+                ],
+              },
+            ]
+          : []),
+      ],
+    });
+  };
+
+  // --------------------------------------------------------------------------
+  // Tab 1 Order Action Handlers
+  // --------------------------------------------------------------------------
+  const openShipDrawerFor = (so: ExtendedSalesOrderRecord) => {
+    setShipOrderTarget(so);
+    setShipErrorBanner(null);
+    setShipDate(todayIsoDate());
+    const initQtys: Record<number, string> = {};
+    for (const l of so.lines ?? []) {
+      const rem = Math.max(0, parseDecimal(l.qty_ordered) - parseDecimal(l.qty_shipped ?? "0"));
+      initQtys[l.line_no] = String(rem);
+    }
+    setShipLineQtys(initQtys);
+  };
+
+  const handleShipSalesOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!shipOrderTarget) return;
+    setShipErrorBanner(null);
+
+    const linesToShip = (shipOrderTarget.lines ?? [])
+      .map((l) => ({
+        line_no: l.line_no,
+        quantity_shipped: (shipLineQtys[l.line_no] ?? "0").trim(),
+      }))
+      .filter((l) => parseDecimal(l.quantity_shipped) > 0);
+
+    if (linesToShip.length === 0) {
+      setShipErrorBanner("Enter a shipment quantity greater than zero on at least one line.");
+      return;
+    }
+
+    if (!isLiveServerConnected) {
+      const diag = synthesizePreviewDiagnostics(
+        shipOrderTarget,
+        resolveCustomerName(shipOrderTarget.customer_id, shipOrderTarget),
+      );
+      if (!diag.can_ship) {
+        const msg = diag.blockers[0]?.detail ?? "Clear active holds on this order before shipping.";
+        setShipErrorBanner(msg);
+        pushToast({ tone: "error", title: `Cannot ship ${shipOrderTarget.id}`, detail: msg });
+        return;
+      }
+      setPreviewOrders((prev) =>
+        prev.map((o) => {
+          if (o.id !== shipOrderTarget.id) return o;
+          const nextLines = o.lines.map((l) => {
+            const shippedNow = linesToShip.find((s) => s.line_no === l.line_no);
+            const totalShipped =
+              parseDecimal(l.qty_shipped ?? "0") + parseDecimal(shippedNow?.quantity_shipped ?? "0");
+            return { ...l, qty_shipped: String(totalShipped) };
+          });
+          const allDone = nextLines.every(
+            (l) => parseDecimal(l.qty_shipped ?? "0") >= parseDecimal(l.qty_ordered),
+          );
+          return { ...o, lines: nextLines, status: allDone ? "shipped" : "partially_shipped" };
+        }),
+      );
+      pushToast({
+        tone: "ok",
+        title: `Shipped order ${shipOrderTarget.id}`,
+        detail: `${linesToShip.length} line(s) shipped in preview.`,
+      });
+      setShipOrderTarget(null);
+      return;
+    }
+
+    setSubmittingShip(true);
+    try {
+      await bomcadApi.shipSalesOrder(activeTenant, shipOrderTarget.id, {
+        posting_date: shipDate || todayIsoDate(),
+        storage_location: shipSloc.trim() || "MAIN",
+        lines: linesToShip,
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["sales-order-diagnostics", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: `Shipped order ${shipOrderTarget.id}`,
+        detail: `${linesToShip.length} line(s) delivered and inventory updated.`,
+      });
+      setShipOrderTarget(null);
+    } catch (err) {
+      const formatted = formatApiError(err);
+      setShipErrorBanner(formatted.message);
+      reportApiError(`Ship order ${shipOrderTarget.id}`, err);
+    } finally {
+      setSubmittingShip(false);
+    }
+  };
+
+  const openBlocksDrawerFor = (so: ExtendedSalesOrderRecord) => {
+    setBlocksTarget(so);
+    setBlockDeliveryInput(so.delivery_block ?? "");
+    setBlockBillingInput(so.billing_block ?? "");
+    const cs = (so.credit_status ?? "").toLowerCase();
+    setBlockCreditStatus(
+      cs === "ok" || cs === "blocked" || cs === "released" ? cs : "",
+    );
+    setBlockDepartment("Finance");
+    setBlockReason("");
+  };
+
+  const handleSaveBlocks = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!blocksTarget) return;
+
+    const payload = {
+      company: activeCompany,
+      delivery_block: blockDeliveryInput.trim() ? blockDeliveryInput.trim() : null,
+      billing_block: blockBillingInput.trim() ? blockBillingInput.trim() : null,
+      credit_status: blockCreditStatus ? blockCreditStatus : null,
+      department: blockDepartment,
+      reason: blockReason.trim() || undefined,
+    };
+
+    if (!isLiveServerConnected) {
+      setPreviewOrders((prev) =>
+        prev.map((o) => {
+          if (o.id !== blocksTarget.id) return o;
+          const note: SalesOrderNoteRecord = {
+            id: `NOTE-${Date.now()}`,
+            created_at: new Date().toISOString(),
+            author: "Sales Manager",
+            department: blockDepartment,
+            kind: "note",
+            body: `Updated holds${blockReason.trim() ? ` — ${blockReason.trim()}` : ""}`,
+            resolved: false,
+          };
+          return {
+            ...o,
+            delivery_block: payload.delivery_block,
+            billing_block: payload.billing_block,
+            credit_status: payload.credit_status,
+            notes: [...(o.notes ?? []), note],
+          };
+        }),
+      );
+      pushToast({ tone: "ok", title: `Updated holds on ${blocksTarget.id}` });
+      setBlocksTarget(null);
+      return;
+    }
+
+    setSubmittingBlocks(true);
+    try {
+      await bomcadApi.updateSalesOrderBlocks(activeTenant, blocksTarget.id, payload);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({
+          queryKey: ["sales-order-diagnostics", activeTenant, blocksTarget.id],
+        }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: `Updated holds on ${blocksTarget.id}`,
+        detail: "Shipment readiness checks have been refreshed.",
+      });
+      setBlocksTarget(null);
+    } catch (err) {
+      reportApiError(`Update holds on ${blocksTarget.id}`, err);
+    } finally {
+      setSubmittingBlocks(false);
+    }
+  };
+
+  const openRescheduleDrawerFor = (so: ExtendedSalesOrderRecord) => {
+    setRescheduleTarget(so);
+    setRescheduleDate(so.requested_date ?? addDaysIso(todayIsoDate(), 14));
+    setRescheduleReason("");
+  };
+
+  const handleRescheduleOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rescheduleTarget || !rescheduleDate) return;
+
+    if (!isLiveServerConnected) {
+      setPreviewOrders((prev) =>
+        prev.map((o) =>
+          o.id === rescheduleTarget.id
+            ? {
+                ...o,
+                requested_date: rescheduleDate,
+                lines: o.lines.map((l) => ({ ...l, requested_date: rescheduleDate })),
+              }
+            : o,
+        ),
+      );
+      pushToast({
+        tone: "ok",
+        title: `Rescheduled ${rescheduleTarget.id} to ${rescheduleDate}`,
+      });
+      setRescheduleTarget(null);
+      return;
+    }
+
+    setSubmittingReschedule(true);
+    try {
+      await bomcadApi.rescheduleSalesOrder(activeTenant, rescheduleTarget.id, {
+        requested_date: rescheduleDate,
+        reason: rescheduleReason.trim() || undefined,
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({
+          queryKey: ["sales-order-diagnostics", activeTenant, rescheduleTarget.id],
+        }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: `Rescheduled ${rescheduleTarget.id}`,
+        detail: `New requested ship date: ${rescheduleDate}.`,
+      });
+      setRescheduleTarget(null);
+    } catch (err) {
+      reportApiError(`Reschedule order ${rescheduleTarget.id}`, err);
+    } finally {
+      setSubmittingReschedule(false);
+    }
+  };
+
+  const handleCancelOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cancelTarget) return;
+
+    if (!isLiveServerConnected) {
+      setPreviewOrders((prev) =>
+        prev.map((o) => (o.id === cancelTarget.id ? { ...o, status: "cancelled" } : o)),
+      );
+      pushToast({ tone: "warn", title: `Cancelled order ${cancelTarget.id}` });
+      setCancelTarget(null);
+      return;
+    }
+
+    setSubmittingCancel(true);
+    try {
+      await bomcadApi.cancelSalesOrder(activeTenant, cancelTarget.id, {
+        reason: cancelReason.trim() || undefined,
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({
+          queryKey: ["sales-order-diagnostics", activeTenant, cancelTarget.id],
+        }),
+        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "warn",
+        title: `Cancelled order ${cancelTarget.id}`,
+        detail: cancelReason.trim() || "Order marked as cancelled.",
+      });
+      setCancelTarget(null);
+    } catch (err) {
+      reportApiError(`Cancel order ${cancelTarget.id}`, err);
+    } finally {
+      setSubmittingCancel(false);
+    }
+  };
+
+  const handleAddOrderNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeSelectedOrder || !noteBody.trim()) return;
+
+    if (!isLiveServerConnected) {
+      const newNote: SalesOrderNoteRecord = {
+        id: `NOTE-${Date.now()}`,
+        created_at: new Date().toISOString(),
+        author: "Sales Manager",
+        department: noteDept,
+        kind: noteKind,
+        body: noteBody.trim(),
+        resolved: false,
+      };
+      setPreviewOrders((prev) =>
+        prev.map((o) =>
+          o.id === activeSelectedOrder.id
+            ? { ...o, notes: [...(o.notes ?? []), newNote] }
+            : o,
+        ),
+      );
+      setNoteBody("");
+      pushToast({ tone: "ok", title: "Note added to order" });
+      return;
+    }
+
+    setSubmittingNote(true);
+    try {
+      await bomcadApi.addSalesOrderNote(activeTenant, activeSelectedOrder.id, {
+        company: activeCompany,
+        department: noteDept,
+        kind: noteKind,
+        body: noteBody.trim(),
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({
+          queryKey: ["sales-order-diagnostics", activeTenant, activeSelectedOrder.id],
+        }),
+      ]);
+      setNoteBody("");
+      pushToast({ tone: "ok", title: `Added ${noteKind} to ${activeSelectedOrder.id}` });
+    } catch (err) {
+      reportApiError(`Add note to ${activeSelectedOrder.id}`, err);
+    } finally {
+      setSubmittingNote(false);
+    }
+  };
+
+  const handleToggleResolveNote = async (orderIdVal: string, note: SalesOrderNoteRecord) => {
+    if (!isLiveServerConnected) {
+      setPreviewOrders((prev) =>
+        prev.map((o) =>
+          o.id === orderIdVal
+            ? {
+                ...o,
+                notes: (o.notes ?? []).map((n) =>
+                  n.id === note.id ? { ...n, resolved: !n.resolved } : n,
+                ),
+              }
+            : o,
+        ),
+      );
+      return;
+    }
+
+    setTogglingNoteId(note.id);
+    try {
+      await bomcadApi.resolveSalesOrderNote(activeTenant, orderIdVal, note.id, {
+        company: activeCompany,
+        resolved: !note.resolved,
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({
+          queryKey: ["sales-order-diagnostics", activeTenant, orderIdVal],
+        }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: !note.resolved ? "Note marked resolved" : "Note reopened",
+      });
+    } catch (err) {
+      reportApiError("Update note status", err);
+    } finally {
+      setTogglingNoteId(null);
+    }
+  };
+
+  // --------------------------------------------------------------------------
+  // Tab 2: Quotes (Standard Multi-Line + CNC Quantity-Break + Unified List)
+  // --------------------------------------------------------------------------
+  const stdQuoteGrandTotal = useMemo(
+    () =>
+      stdLines.reduce(
+        (sum, l) => sum + Math.max(0, parseDecimal(l.qty)) * Math.max(0, parseDecimal(l.unit_price)),
+        0,
+      ),
+    [stdLines],
+  );
+
+  const handleSaveStandardQuote = async () => {
+    const cid = stdCustomerId.trim() || (liveCustomers.length === 0 ? "CUST-01" : "");
+    if (!cid) {
+      pushToast({ tone: "error", title: "Please select a customer before saving the quote." });
+      return;
+    }
+    const validLines: QuoteLineRecord[] = stdLines
+      .filter((l) => l.description.trim() || l.item_id.trim())
+      .map((l, idx) => {
+        const qty = Math.max(1, parseDecimal(l.qty));
+        const unitPrice = Math.max(0, parseDecimal(l.unit_price));
+        return {
+          line_no: (idx + 1) * 10,
+          item_id: l.item_id.trim() || undefined,
+          description: l.description.trim() || l.item_id.trim() || `Line ${idx + 1}`,
+          qty: String(qty),
+          unit: normalizeOrderUnit(l.unit),
+          unit_price: unitPrice.toFixed(2),
+          line_total: (qty * unitPrice).toFixed(2),
+          taxable: true,
+        };
+      });
+
+    if (validLines.length === 0) {
+      pushToast({ tone: "error", title: "Add at least one line item before saving the quote." });
+      return;
+    }
+
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: `Quote ${stdQuoteNumber} ready in local preview`,
+        detail: "Connect to your live workspace to save quotes and convert to orders.",
+      });
+      return;
+    }
+
+    setSavingStdQuote(true);
+    try {
+      const today = todayIsoDate();
+      const title =
+        stdTitle.trim() ||
+        `${validLines[0].description}${validLines.length > 1 ? ` + ${validLines.length - 1} more` : ""}`;
+      const res = await bomcadApi.createSalesQuote(activeTenant, {
+        id: stdQuoteNumber.trim() || undefined,
+        company: activeCompany,
+        customer_id: cid,
+        title,
+        quote_date: today,
+        valid_until: stdValidUntil || addDaysIso(today, 30),
+        mode: "standard_lines",
+        lines: validLines,
+        notes: stdNotes.trim() || undefined,
+      });
+      await queryClient.invalidateQueries({ queryKey: ["sales-quotes", activeTenant] });
+      const savedId = String(
+        (res.quote as Record<string, unknown> | undefined)?.id ?? res.id ?? stdQuoteNumber,
+      );
+      pushToast({
+        tone: "ok",
+        title: `Saved Quote ${savedId}`,
+        detail: `${validLines.length} line(s) totaling ${formatMoney(stdQuoteGrandTotal)}.`,
+      });
+    } catch (err) {
+      reportApiError("Save standard quote", err);
+    } finally {
+      setSavingStdQuote(false);
+    }
+  };
+
+  const handleDownloadStandardQuotePdf = async () => {
+    const custObj = customerMap.get(stdCustomerId);
+    const addr = custObj?.billing_address ?? custObj?.shipping_address;
+    const today = todayIsoDate();
+    const linesDto = stdLines
+      .filter((l) => l.description.trim() || l.item_id.trim())
+      .map((l, idx) => ({
+        line_no: (idx + 1) * 10,
+        item_code: l.item_id.trim() || undefined,
+        description: l.description.trim() || l.item_id.trim() || `Item ${idx + 1}`,
+        quantity: String(Math.max(1, parseDecimal(l.qty))),
+        unit: normalizeOrderUnit(l.unit).toUpperCase(),
+        unit_price: parseDecimal(l.unit_price).toFixed(2),
+        taxable: true,
+      }));
+    if (linesDto.length === 0) {
+      pushToast({ tone: "error", title: "Add at least one line item to export a Quote PDF." });
+      return;
+    }
+
+    const payload: QuotePdfDoc = {
+      quote_number: stdQuoteNumber.trim() || "QTE-2026-201",
+      quote_date: today,
+      valid_until: stdValidUntil || addDaysIso(today, 30),
+      currency: "USD",
+      customer: {
+        name: custObj?.name || stdCustomerName.trim() || stdCustomerId || "Customer",
+        street: addr?.street || "100 Main St",
+        city: addr?.city || "Austin",
+        state: addr?.state || "TX",
+        postal_code: addr?.postal_code || "78701",
+        country_iso2: addr?.country_iso2 || "US",
+      },
+      project_title: stdTitle.trim() || "Customer Quote",
+      payment_terms: custObj?.payment_terms_days ? `Net ${custObj.payment_terms_days}` : "Net 30",
+      pricing: {
+        mode: "line_items",
+        lines: linesDto,
+      },
+      scope_notes: stdNotes.trim() ? [stdNotes.trim()] : undefined,
+    };
+
+    try {
+      const res = await bomcadApi.downloadQuotePdf(activeTenant, payload);
+      triggerBlobDownload(res.blob, res.filename);
+      pushToast({ tone: "ok", title: `Downloaded Quote PDF (${res.filename})` });
+    } catch (err) {
+      if (isLiveServerConnected) {
+        reportApiError("Download quote PDF", err);
+      } else {
+        pushToast({
+          tone: "info",
+          title: "Quote PDF ready",
+          detail: "Connect to your live workspace to download PDF documents.",
+        });
+      }
+    }
+  };
+
+  // CNC CPQ Matrix logic
   const parsedQuantities = useMemo<number[]>(() => {
     const nums = qtyBreaksInput
       .split(/[,\s]+/)
@@ -752,7 +2301,8 @@ export function SalesCpqView() {
     return parsedQuantities.map((qty) => {
       const nreTotal = setupCost + camNreFlat;
       const setupAlloc = nreTotal / qty;
-      const machiningUnit = (cycleMinutesPerPc / 60) * machineRatePerHr * (qty >= 50 ? 0.88 : qty >= 25 ? 0.94 : 1);
+      const machiningUnit =
+        (cycleMinutesPerPc / 60) * machineRatePerHr * (qty >= 50 ? 0.88 : qty >= 25 ? 0.94 : 1);
       const outsideLot = Math.max(outsideMinLot, qty * outsidePerPc);
       const outsideUnit = outsideLot / qty;
       const variableCost = (materialPerPc + machiningUnit + outsideUnit) * (1 + scrapPct / 100);
@@ -833,8 +2383,8 @@ export function SalesCpqView() {
       setLiveMatrixTiers(mapped);
       pushToast({
         tone: "ok",
-        title: `Live Quote Matrix evaluated (${mapped.length} mutually exclusive tiers)`,
-        detail: `Part ${partId} Rev ${revision} · Server-verified pricing (never summed across tiers).`,
+        title: `Evaluated ${mapped.length} mutually exclusive price breaks`,
+        detail: `Part ${partId} Rev ${revision} pricing verified.`,
       });
     } catch (err) {
       reportApiError("Evaluate live quote matrix", err);
@@ -843,12 +2393,12 @@ export function SalesCpqView() {
     }
   };
 
-  const handleSaveQuote = async () => {
+  const handleSaveCncQuote = async () => {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
         title: `Quote ${quoteNumber} staged in preview`,
-        detail: "Connect live server to persist quote & award to Sales Order.",
+        detail: "Connect live workspace to save quotes and award to Sales Orders.",
       });
       return;
     }
@@ -881,7 +2431,7 @@ export function SalesCpqView() {
       pushToast({
         tone: "ok",
         title: `Saved Quote ${savedId}`,
-        detail: `${tiers.length} mutually exclusive quantity breaks persisted.`,
+        detail: `${tiers.length} mutually exclusive quantity breaks saved.`,
       });
     } catch (err) {
       reportApiError("Save quote", err);
@@ -890,81 +2440,7 @@ export function SalesCpqView() {
     }
   };
 
-  const handleAwardQuote = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!awardQuoteTarget || !isLiveServerConnected) return;
-    setSubmittingAward(true);
-    try {
-      const res = await bomcadApi.awardSalesQuote(activeTenant, awardQuoteTarget.id, {
-        selected_qty: awardSelectedQty,
-        part_id: partId.trim() || undefined,
-        customer_po: awardCustomerPo.trim() || undefined,
-        create_work_order: awardCreateWo,
-        deposit_pct: awardDepositPct.trim() || undefined,
-      });
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["sales-quotes", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-      ]);
-      const soId = String(res.sales_order_id ?? (res.sales_order as Record<string, unknown> | undefined)?.id ?? "");
-      const woId = String(res.work_order_id ?? (res.work_order as Record<string, unknown> | undefined)?.id ?? "");
-      pushToast({
-        tone: "ok",
-        title: `Awarded ${awardQuoteTarget.id} @ ${awardSelectedQty} EA`,
-        detail: [soId ? `SO ${soId}` : "", woId ? `WO ${woId}` : "", awardDepositPct ? `${awardDepositPct}% deposit` : ""]
-          .filter(Boolean)
-          .join(" · "),
-      });
-      setAwardQuoteTarget(null);
-    } catch (err) {
-      reportApiError(`Award quote ${awardQuoteTarget.id}`, err);
-    } finally {
-      setSubmittingAward(false);
-    }
-  };
-
-  const handleShipSalesOrder = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!shipOrderTarget || !isLiveServerConnected) return;
-    const linesToShip = (shipOrderTarget.lines ?? [])
-      .map((l) => ({
-        line_no: l.line_no,
-        quantity_shipped: (shipLineQtys[l.line_no] ?? "0").trim(),
-      }))
-      .filter((l) => parseDecimal(l.quantity_shipped) > 0);
-    if (linesToShip.length === 0) {
-      pushToast({ tone: "error", title: "Enter a positive quantity to ship on at least one line" });
-      return;
-    }
-    setSubmittingShip(true);
-    try {
-      await bomcadApi.shipSalesOrder(activeTenant, shipOrderTarget.id, {
-        posting_date: shipDate || todayIsoDate(),
-        storage_location: shipSloc.trim() || "MAIN",
-        lines: linesToShip,
-      });
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-      ]);
-      pushToast({
-        tone: "ok",
-        title: `Shipped Sales Order ${shipOrderTarget.id}`,
-        detail: `${linesToShip.length} line(s) issued via 601 delivery & COGS posted.`,
-      });
-      setShipOrderTarget(null);
-    } catch (err) {
-      reportApiError(`Ship order ${shipOrderTarget.id}`, err);
-    } finally {
-      setSubmittingShip(false);
-    }
-  };
-
-  // Exact C3 `QuotePdfDoc`, `PartyAddress`, & `QtyBreakTier` (strings, NO `address_lines`, NO `extended_price`)
-  const handleDownloadQuotePdf = async () => {
+  const handleDownloadCncQuotePdf = async () => {
     const today = todayIsoDate();
     const payload: QuotePdfDoc = {
       quote_number: quoteNumber.trim() || "QTE-2026-088",
@@ -1003,25 +2479,445 @@ export function SalesCpqView() {
     try {
       const res = await bomcadApi.downloadQuotePdf(activeTenant, payload);
       triggerBlobDownload(res.blob, res.filename);
-      pushToast({ tone: "ok", title: `Downloaded white-label Quote PDF (${res.filename})` });
+      pushToast({ tone: "ok", title: `Downloaded Quote PDF (${res.filename})` });
     } catch (err) {
       if (isLiveServerConnected) {
         reportApiError("Quote PDF export", err);
       } else {
         pushToast({
           tone: "info",
-          title: "White-label CNC Quantity-Break Quote PDF ready",
-          detail: "Local Studio Preview — connect live server to stream binary PDF.",
+          title: "CNC Quantity-Break Quote PDF ready",
+          detail: "Connect live workspace to download PDF documents.",
         });
       }
     }
   };
 
+  // Unified Quotes & Books Estimates list
+  const unifiedQuotes = useMemo<UnifiedQuoteRow[]>(() => {
+    const byId = new Map<string, UnifiedQuoteRow>();
+    const rawSalesQuotes = quotesQuery.data?.quotes ?? [];
+
+    for (let i = 0; i < rawSalesQuotes.length; i++) {
+      const q = rawSalesQuotes[i];
+      const qId = String(q.id ?? `QTE-${i + 1}`);
+      const qCustId = String(q.customer_id ?? "");
+      const qTitle = String(q.title ?? qId);
+      const qStatus = String(q.status ?? "draft");
+      const rawOpts = Array.isArray(q.qty_options)
+        ? (q.qty_options as Array<Record<string, unknown>>)
+        : [];
+      const rawLines = Array.isArray(q.lines)
+        ? (q.lines as Array<Record<string, unknown>>)
+        : [];
+      const qtyOptions = rawOpts.map((o) => ({
+        qty: String(o.qty ?? "1"),
+        unitPrice: String(o.unit_price ?? "0.00"),
+        totalPrice: String(o.total_price ?? "0.00"),
+        label: o.label ? String(o.label) : undefined,
+      }));
+      const lines = rawLines.map((l, idx) => ({
+        line_no: Number(l.line_no ?? (idx + 1) * 10),
+        item_id: l.item_id ? String(l.item_id) : undefined,
+        description: String(l.description ?? ""),
+        qty: String(l.qty ?? "1"),
+        unit: normalizeOrderUnit(l.unit ? String(l.unit) : "ea"),
+        unit_price: String(l.unit_price ?? "0.00"),
+      }));
+
+      const isQtyBreak =
+        q.mode === "mutually_exclusive_qty_breaks" ||
+        (qtyOptions.length > 0 && lines.length === 0);
+
+      let totalDisplay = "—";
+      if (isQtyBreak && qtyOptions.length > 0) {
+        totalDisplay = `${qtyOptions.length} qty option${qtyOptions.length === 1 ? "" : "s"}`;
+      } else if (lines.length > 0) {
+        const sum = lines.reduce(
+          (acc, l) => acc + parseDecimal(l.qty) * parseDecimal(l.unit_price),
+          0,
+        );
+        totalDisplay = formatMoney(sum);
+      }
+
+      const isMirroredEstimate = qId.toUpperCase().startsWith("EST-");
+      byId.set(qId, {
+        id: qId,
+        source: isMirroredEstimate ? "books_estimate" : "sales_quote",
+        customerId: qCustId,
+        customerName: resolveCustomerName(qCustId),
+        title: qTitle,
+        date: String(q.quote_date ?? ""),
+        validUntil: q.valid_until ? String(q.valid_until) : undefined,
+        mode: isQtyBreak ? "mutually_exclusive_qty_breaks" : "standard_lines",
+        status: qStatus,
+        totalDisplay,
+        convertedSoId: q.converted_so_id ? String(q.converted_so_id) : undefined,
+        qtyOptions,
+        lines,
+        notes: q.notes ? String(q.notes) : undefined,
+      });
+    }
+
+    // Merge any Books Estimates not yet in MasterStore
+    const rawBooks = booksEstimatesQuery.data;
+    const estList: Array<Record<string, unknown>> = Array.isArray(rawBooks)
+      ? (rawBooks as Array<Record<string, unknown>>)
+      : rawBooks &&
+          typeof rawBooks === "object" &&
+          Array.isArray((rawBooks as Record<string, unknown>).estimates)
+        ? ((rawBooks as Record<string, unknown>).estimates as Array<Record<string, unknown>>)
+        : [];
+
+    for (let i = 0; i < estList.length; i++) {
+      const est = estList[i];
+      const estId = String(est.estimate_id ?? est.id ?? `EST-${i + 1}`);
+      if (byId.has(estId)) continue;
+      const cid = String(est.customer_id ?? "");
+      const cname = String(est.customer_name ?? resolveCustomerName(cid));
+      const rawEstLines = Array.isArray(est.lines)
+        ? (est.lines as Array<Record<string, unknown>>)
+        : [];
+      const lines = rawEstLines.map((l, idx) => ({
+        line_no: (idx + 1) * 10,
+        item_id: l.part_id ? String(l.part_id) : undefined,
+        description: String(l.description ?? ""),
+        qty: String(l.quantity ?? "1"),
+        unit: "ea",
+        unit_price: String(l.unit_price ?? "0.00"),
+      }));
+      byId.set(estId, {
+        id: estId,
+        source: "books_estimate",
+        customerId: cid,
+        customerName: cname,
+        title: lines[0]?.description || `Books Estimate ${estId}`,
+        date: String(est.date ?? ""),
+        validUntil: est.valid_until ? String(est.valid_until) : undefined,
+        mode: "standard_lines",
+        status: String(est.status ?? "open"),
+        totalDisplay: formatMoney(String(est.total ?? est.subtotal ?? "0")),
+        qtyOptions: [],
+        lines,
+      });
+    }
+
+    return Array.from(byId.values());
+  }, [quotesQuery.data, booksEstimatesQuery.data, customerMap]);
+
+  // Keep right-side Properties Inspector synchronized when live diagnostics arrives for selected order
+  useEffect(() => {
+    if (subtab !== "orders" || !activeSelectedOrder || !activeDiagnostics) return;
+    if (activeDiagnostics.order?.id !== activeSelectedOrder.id) return;
+    inspectSalesOrder(activeSelectedOrder, activeDiagnostics);
+  }, [subtab, activeSelectedOrder?.id, activeDiagnostics]);
+
+  const handleAwardQuote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!awardQuoteTarget || !isLiveServerConnected) return;
+
+    setSubmittingAward(true);
+    try {
+      let createdSoId = "";
+      let createdWoId = "";
+
+      const isMasterPersisted = (quotesQuery.data?.quotes ?? []).some(
+        (q) => String(q.id ?? "") === awardQuoteTarget.id,
+      );
+
+      if (isMasterPersisted) {
+        const res = await bomcadApi.awardSalesQuote(activeTenant, awardQuoteTarget.id, {
+          selected_qty:
+            awardQuoteTarget.mode === "mutually_exclusive_qty_breaks"
+              ? awardSelectedQty
+              : awardQuoteTarget.lines[0]?.qty || "1",
+          part_id:
+            awardQuoteTarget.mode === "mutually_exclusive_qty_breaks"
+              ? partId.trim() || undefined
+              : undefined,
+          customer_po: awardCustomerPo.trim() || undefined,
+          create_work_order: awardCreateWo,
+          deposit_pct: awardDepositPct.trim() || undefined,
+        });
+        createdSoId = String(
+          res.sales_order_id ??
+            (res.sales_order_record as Record<string, unknown> | undefined)?.id ??
+            (res.sales_order as Record<string, unknown> | undefined)?.id ??
+            "",
+        );
+        createdWoId = String(
+          res.work_order_id ??
+            (res.work_order as Record<string, unknown> | undefined)?.id ??
+            "",
+        );
+      } else {
+        // Books-only estimate not yet mirrored: create hydrated Sales Order directly
+        const custObj = customerMap.get(awardQuoteTarget.customerId);
+        const today = todayIsoDate();
+        const newSoId = `SO-${today.slice(0, 4)}-${1001 + salesOrderEntries.length}`;
+        const plantId = livePlants[0]?.data?.plant_id ?? livePlants[0]?.id ?? "MAIN";
+        const payload: ExtendedSalesOrderRecord = {
+          id: newSoId,
+          company: activeCompany,
+          plant_id: plantId,
+          customer_id: awardQuoteTarget.customerId || "CUST-01",
+          customer_po: awardCustomerPo.trim() || undefined,
+          order_date: today,
+          requested_date: addDaysIso(today, 14),
+          currency: "USD",
+          payment_terms_days: custObj?.payment_terms_days || 30,
+          bill_to: custObj?.billing_address ?? custObj?.shipping_address,
+          ship_to: custObj?.shipping_address ?? custObj?.billing_address,
+          status: "confirmed",
+          partners: custObj
+            ? {
+                sold_to: custObj.name,
+                ship_to_name: custObj.name,
+                bill_to_name: custObj.name,
+                payer_name: custObj.name,
+              }
+            : undefined,
+          lines: awardQuoteTarget.lines.map((l, idx) => ({
+            line_no: l.line_no || (idx + 1) * 10,
+            item_id: l.item_id || `ITEM-${idx + 1}`,
+            description: l.description || awardQuoteTarget.title,
+            qty_ordered: l.qty || "1",
+            qty_shipped: "0",
+            unit: normalizeOrderUnit(l.unit),
+            unit_price: parseDecimal(l.unit_price).toFixed(2),
+            requested_date: addDaysIso(today, 14),
+          })),
+        };
+        const created = await bomcadApi.createMaster(
+          activeTenant,
+          "sales-orders",
+          payload as unknown as Record<string, unknown>,
+        );
+        createdSoId = created.id || newSoId;
+      }
+
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["sales-quotes", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-estimates", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+      ]);
+
+      pushToast({
+        tone: "ok",
+        title: `Converted ${awardQuoteTarget.id} to Sales Order${createdSoId ? ` ${createdSoId}` : ""}`,
+        detail: [
+          createdWoId ? `Work Order ${createdWoId}` : "",
+          awardCustomerPo.trim() ? `PO ${awardCustomerPo.trim()}` : "",
+          awardDepositPct.trim() && parseDecimal(awardDepositPct) > 0
+            ? `${awardDepositPct}% deposit`
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      });
+      setAwardQuoteTarget(null);
+      if (createdSoId) {
+        setSelectedSoId(createdSoId);
+        setSubtab("orders");
+      }
+    } catch (err) {
+      reportApiError(`Award quote ${awardQuoteTarget.id}`, err);
+    } finally {
+      setSubmittingAward(false);
+    }
+  };
+
+  // --------------------------------------------------------------------------
+  // Tab 3: 3D Variant Configurator Logic
+  // --------------------------------------------------------------------------
+  const configuratorFamilies = useMemo(
+    () => configuratorFamiliesQuery.data?.families ?? [],
+    [configuratorFamiliesQuery.data],
+  );
+
+  useEffect(() => {
+    if (configuratorFamilies.length === 0) return;
+    if (!selectedFamilyId || !configuratorFamilies.some((f) => f.family_id === selectedFamilyId)) {
+      const first = configuratorFamilies[0];
+      setSelectedFamilyId(first.family_id);
+      setConfigSelections(buildInitialSelections(first));
+      setConfigResult(null);
+    }
+  }, [configuratorFamilies, selectedFamilyId]);
+
+  const activeFamily = useMemo(
+    () => configuratorFamilies.find((f) => f.family_id === selectedFamilyId) ?? null,
+    [configuratorFamilies, selectedFamilyId],
+  );
+
+  const parsedFamilyCharacteristics = useMemo(
+    () => (activeFamily?.characteristics ?? []).map(parseCharacteristicDef),
+    [activeFamily],
+  );
+
+  const handleSelectFamily = (famId: string) => {
+    setSelectedFamilyId(famId);
+    const fam = configuratorFamilies.find((f) => f.family_id === famId);
+    if (fam) {
+      setConfigSelections(buildInitialSelections(fam));
+    }
+    setConfigResult(null);
+    setSelectedConfigSolid(null);
+  };
+
+  const handleRunConfigurator = async () => {
+    if (!activeFamily) return;
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: "Connect to your live workspace to run 3D variant configuration",
+      });
+      return;
+    }
+    setConfiguringVariant(true);
+    try {
+      const res = await bomcadApi.configureVariant(activeTenant, {
+        company: activeCompany,
+        family_id: activeFamily.family_id,
+        selections: configSelections,
+        qty: Math.max(1, configQty),
+        customer_id: configCustomerId || undefined,
+      });
+      setConfigResult(res);
+      setSelectedConfigSolid(null);
+
+      if (res.status === "verified") {
+        pushToast({
+          tone: "ok",
+          title: `3D Fit Verified — ${res.configured_sku ?? activeFamily.family_id}`,
+          detail: `${fmtCcy(res.unit_price, res.currency)} / ea · ${res.lead_days ?? "—"} day lead time`,
+        });
+      } else if (res.status === "blocked_by_geometry") {
+        pushToast({
+          tone: "warn",
+          title: "3D fit check found interference or clearance issues",
+          detail: "Review the fit findings below and adjust options before ordering.",
+        });
+      } else {
+        pushToast({
+          tone: "warn",
+          title: "Option combination is not allowed by product rules",
+          detail: res.error ?? "Review the rule messages below and adjust selections.",
+        });
+      }
+
+      inspect({
+        id: res.configured_sku ?? activeFamily.family_id,
+        kind: "3D Configured Variant",
+        area: "operations",
+        title: `${activeFamily.name} (${res.configured_sku ?? "Unverified"})`,
+        status:
+          res.status === "verified"
+            ? { label: "3D Fit Verified", tone: "green" }
+            : res.status === "blocked_by_geometry"
+              ? { label: "3D Fit Issue", tone: "red" }
+              : { label: "Rule Conflict", tone: "amber" },
+        deepLink: `bomcad://${activeTenant}/operations/sales/configurator/${activeFamily.family_id}`,
+        sections: [
+          {
+            title: "Configuration Pricing & Delivery",
+            items: [
+              { label: "SKU", value: res.configured_sku ?? "—", mono: true },
+              { label: "Unit Price", value: res.unit_price ? fmtCcy(res.unit_price, res.currency) : "—", mono: true },
+              { label: "Extended Price", value: res.extended_price ? fmtCcy(res.extended_price, res.currency) : "—", mono: true },
+              { label: "Gross Margin", value: res.margin_pct ? `${parseDecimal(res.margin_pct).toFixed(1)}%` : "—", mono: true },
+              { label: "Lead Time", value: res.lead_days != null ? `${res.lead_days} days` : "—", mono: true },
+              {
+                label: "3D Geometry",
+                value:
+                  res.solid_count != null
+                    ? `${res.solid_count} solids · ${res.triangle_count ?? 0} triangles`
+                    : "Not generated",
+              },
+            ],
+          },
+        ],
+      });
+    } catch (err) {
+      reportApiError("Configure 3D variant", err);
+    } finally {
+      setConfiguringVariant(false);
+    }
+  };
+
+  const handleCreateOrderFromConfig = () => {
+    if (!configResult || !configResult.configured_sku) return;
+    setEditingOrderEntry(null);
+    setSoPrefill({
+      customerId: configResult.customer_id ?? configCustomerId ?? undefined,
+      currency: configResult.currency || "USD",
+      requestedDate:
+        configResult.lead_days != null
+          ? addDaysIso(todayIsoDate(), Math.max(1, configResult.lead_days))
+          : undefined,
+      lines: [
+        {
+          item_id: configResult.configured_sku,
+          description: `${activeFamily?.name ?? configResult.family_id} — Configured (${configResult.configured_sku})`,
+          qty_ordered: String(Math.max(1, configQty)),
+          unit: "ea",
+          unit_price: configResult.unit_price ?? "0.00",
+        },
+      ],
+    });
+    setSoModalOpen(true);
+  };
+
+  // --------------------------------------------------------------------------
+  // Tab 4: SAP SD Sandbox Logic (Both Shari Traps Fixed!)
+  // --------------------------------------------------------------------------
+  const hanaOrders = useMemo<LiveHanaOrderView[]>(() => {
+    if (!isLiveServerConnected) return mapOfflineBkqOrders(BKQ_SALES_ORDERS);
+    return extractLiveHanaSalesOrders(hanaSalesQuery.data);
+  }, [hanaSalesQuery.data, isLiveServerConnected]);
+
+  const selectedHanaOrder = useMemo<LiveHanaOrderView | undefined>(
+    () => hanaOrders.find((o) => o.vbeln === selectedOrderId) ?? hanaOrders[0],
+    [hanaOrders, selectedOrderId],
+  );
+
+  // Sync selectedHanaLinePosnr to the order's first line whenever switching orders
+  useEffect(() => {
+    if (!selectedHanaOrder || selectedHanaOrder.lines.length === 0) return;
+    if (!selectedHanaOrder.lines.some((l) => l.posnr === selectedHanaLinePosnr)) {
+      setSelectedHanaLinePosnr(selectedHanaOrder.lines[0].posnr);
+    }
+  }, [selectedHanaOrder, selectedHanaLinePosnr]);
+
+  const activeHanaLine = useMemo<LiveHanaOrderLine | undefined>(() => {
+    if (!selectedHanaOrder) return undefined;
+    return (
+      selectedHanaOrder.lines.find((l) => l.posnr === selectedHanaLinePosnr) ??
+      selectedHanaOrder.lines[0]
+    );
+  }, [selectedHanaOrder, selectedHanaLinePosnr]);
+
+  const activeHanaWaterfall = activeHanaLine?.pricingWaterfall ?? selectedHanaOrder?.pricingWaterfall ?? [];
+  const activeHanaVprsCost = activeHanaLine?.vprsCost ?? (activeHanaLine?.posnr === selectedHanaOrder?.lines[0]?.posnr ? selectedHanaOrder?.vprsCost : undefined);
+  const activeHanaMarginAmount = activeHanaLine?.marginAmount ?? (activeHanaLine?.posnr === selectedHanaOrder?.lines[0]?.posnr ? selectedHanaOrder?.marginAmount : undefined);
+  const activeHanaMarginPct = activeHanaLine?.marginPct ?? (activeHanaLine?.posnr === selectedHanaOrder?.lines[0]?.posnr ? selectedHanaOrder?.marginPct : undefined);
+
+  const isCreditReleased = (order: LiveHanaOrderView): boolean =>
+    order.creditReleased ||
+    order.cmgst === "A" ||
+    order.cmgst === "D" ||
+    hanaCreditReleasedOrders.includes(order.vbeln);
+
   const handleSimulateRelease = async (order: LiveHanaOrderView) => {
     setReleasingId(order.vbeln);
     try {
+      let remainingBlocks: string[] = [];
+      let afterDeliveryEligible = false;
+
       if (isLiveServerConnected) {
-        await bomcadApi.simulateHanaCreditRelease(activeTenant, order.vbeln, {
+        const resp = await bomcadApi.simulateHanaCreditRelease(activeTenant, order.vbeln, {
           release: true,
           note: `Sandbox credit hold release for SO ${order.vbeln}`,
         });
@@ -1031,20 +2927,45 @@ export function SalesCpqView() {
         );
         await queryClient.invalidateQueries({ queryKey: ["hana-sales-orders", activeTenant] });
         await queryClient.invalidateQueries({ queryKey: ["hana-compare-source", activeTenant] });
-        pushToast({
-          tone: "ok",
-          title: `Credit Hold released in sandbox for SO ${order.vbeln}`,
-          detail: "ATP/Delivery eligibility flipped green · 1 Local Sandbox Delta recorded (0 HANA writes).",
-        });
+
+        const sim = (resp?.simulation && typeof resp.simulation === "object"
+          ? (resp.simulation as Record<string, unknown>)
+          : resp) as Record<string, unknown> | undefined;
+
+        remainingBlocks = Array.isArray(sim?.remaining_blocks)
+          ? (sim.remaining_blocks as unknown[]).map((b) => String(b)).filter(Boolean)
+          : [];
+        afterDeliveryEligible =
+          typeof sim?.after_delivery_eligible === "boolean"
+            ? sim.after_delivery_eligible
+            : remainingBlocks.length === 0 && !order.lifsk;
       } else {
         simulateHanaOrderReleasePreview(
           order.vbeln,
           `Simulated UKM Credit Hold release on SO ${order.vbeln} (${order.customerName})`,
         );
+        if (order.lifsk) remainingBlocks.push(`Header Delivery Block LIFSK=${order.lifsk}`);
+        for (const l of order.lines) {
+          if (l.deliveryBlock) remainingBlocks.push(`Line ${l.posnr} ${l.deliveryBlock}`);
+        }
+        if (order.faksk) remainingBlocks.push(`Header Billing Block FAKSK=${order.faksk}`);
+        afterDeliveryEligible = !order.lifsk && remainingBlocks.length === 0;
+      }
+
+      // Honest verdict: ONLY show green "Ready for delivery" when zero blocks remain!
+      if (afterDeliveryEligible && remainingBlocks.length === 0) {
         pushToast({
           tone: "ok",
-          title: `Credit Hold released in sandbox for SO ${order.vbeln}`,
-          detail: "ATP/Delivery eligibility flipped green · 1 Local Sandbox Delta recorded (0 HANA writes).",
+          title: `Credit hold released in sandbox for SO ${order.vbeln} — ready for delivery`,
+          detail: "All holds cleared · 1 local sandbox delta recorded (0 HANA writes).",
+        });
+      } else {
+        pushToast({
+          tone: "warn",
+          title: `Credit hold released for SO ${order.vbeln}, but other blocks remain`,
+          detail: `Not yet delivery-eligible. Remaining blocks: ${
+            remainingBlocks.length > 0 ? remainingBlocks.join(" · ") : "Delivery/billing hold still active"
+          } (1 local sandbox delta recorded, 0 HANA writes).`,
         });
       }
     } catch (err) {
@@ -1054,9 +2975,16 @@ export function SalesCpqView() {
     }
   };
 
-  const inspectOrderLine = (order: LiveHanaOrderView, posnr: string) => {
+  const inspectHanaOrderLine = (order: LiveHanaOrderView, posnr: string) => {
+    setSelectedHanaLinePosnr(posnr);
     const line = order.lines.find((l) => l.posnr === posnr) ?? order.lines[0];
     if (!line) return;
+
+    const lineWaterfall = line.pricingWaterfall ?? order.pricingWaterfall;
+    const lineVprs = line.vprsCost;
+    const lineMarginAmt = line.marginAmount;
+    const lineMarginPct = line.marginPct;
+
     const zzExtensions: Record<string, string> = {};
     if (order.zzEndUseProject) zzExtensions.ZZ_END_USE_PROJECT = order.zzEndUseProject;
     if (line.zzTagNo) zzExtensions.ZZ_TAG_NO = line.zzTagNo;
@@ -1092,27 +3020,34 @@ export function SalesCpqView() {
         sourceTable: "VBAK / VBAP / PRCD_ELEMENTS",
         sapKey: `${order.vbeln}/${line.posnr} · KNUMV ${order.knumv}`,
         mandt: isLiveServerConnected ? hanaMeta.mandt || "—" : "100",
-        scalingNote: order.vprsCost
-          ? `Net ${order.orderNetTotal} · VPRS ${order.vprsCost} · Margin ${order.marginPct ?? "—"}`
-          : `VKORG ${order.vkorg} · ${order.currency}`,
+        scalingNote: lineVprs
+          ? `Line Net ${line.netValue} · VPRS ${lineVprs} · Margin ${lineMarginPct ?? "—"}`
+          : `Line Net ${line.netValue} · VKORG ${order.vkorg} · ${order.currency}`,
         rawColumnCount: 148,
-        zzExtensions: Object.keys(zzExtensions).length > 0 ? zzExtensions : { KNUMV: order.knumv, VKORG: order.vkorg },
+        zzExtensions:
+          Object.keys(zzExtensions).length > 0
+            ? zzExtensions
+            : { KNUMV: order.knumv, VKORG: order.vkorg },
       },
       sections: [
         {
-          title: "PRCD_ELEMENTS Waterfall & Margin",
+          title: `PRCD_ELEMENTS Waterfall — Line ${line.posnr}`,
           items: [
-            ...order.pricingWaterfall.map((step) => ({
+            ...lineWaterfall.map((step) => ({
               label: `${step.kschl} · ${step.label}`,
               value: step.amount,
               mono: true,
-              tone: step.isTotal ? ("green" as const) : step.statistical ? ("orange" as const) : undefined,
+              tone: step.isTotal
+                ? ("green" as const)
+                : step.statistical
+                  ? ("orange" as const)
+                  : undefined,
             })),
-            ...(order.marginPct
+            ...(lineMarginPct
               ? [
                   {
                     label: "Contribution Margin",
-                    value: `${order.marginAmount ?? ""} (${order.marginPct})`,
+                    value: `${lineMarginAmt ?? ""} (${lineMarginPct})`,
                     mono: true,
                     tone: "green" as const,
                   },
@@ -1123,7 +3058,11 @@ export function SalesCpqView() {
         {
           title: "Delivery, Credit & Schedule Status",
           items: [
-            { label: "Ordered / Shipped / Open", value: `${line.orderedQty} / ${line.shippedQty} / ${line.openQty} ${line.unit}`, mono: true },
+            {
+              label: "Ordered / Shipped / Open",
+              value: `${line.orderedQty} / ${line.shippedQty} / ${line.openQty} ${line.unit}`,
+              mono: true,
+            },
             ...(order.creditOverLimit
               ? [
                   {
@@ -1151,7 +3090,10 @@ export function SalesCpqView() {
       kind: `VBFA Hop ${hop.seq} · ${hop.docType}`,
       area: "operations",
       title: `${hop.docType} ${hop.docNumber} (VBTYP ${hop.vbtyp})`,
-      status: { label: hop.status, tone: hop.status.toLowerCase().includes("block") ? "red" : "teal" },
+      status: {
+        label: hop.status,
+        tone: hop.status.toLowerCase().includes("block") ? "red" : "teal",
+      },
       deepLink: `bomcad://${activeTenant}/operations/sales/vbfa/${order.vbeln}/${hop.docNumber}`,
       hanaLineageRef: isLiveServerConnected ? { entity: "sales_order", id: order.vbeln } : undefined,
       sapLineage: {
@@ -1179,24 +3121,20 @@ export function SalesCpqView() {
     });
   };
 
-  const persistedQuotes = quotesQuery.data?.quotes ?? [];
-  const openSalesOrders = useMemo(
-    () => (salesOrdersQuery.data?.items ?? []).map((entry) => entry.data),
-    [salesOrdersQuery.data],
-  );
-  const liveCustomers = customersQuery.data?.items ?? [];
-
+  // ==========================================================================
+  // Render
+  // ==========================================================================
   return (
     <>
       <div className="view-header">
         <div>
-          <h1 className="view-title">Sales & CNC Quantity-Break CPQ</h1>
+          <h1 className="view-title">Sales Orders &amp; Quotes</h1>
           <p className="view-subtitle">
-            Amortized setup &amp; outside-process quoting, persisted quotes with Award-to-SO/WO, order shipping, and live SAP HANA SD.
+            Manage customer orders, shipment readiness checks, quotes, and 3D product configurations.
           </p>
         </div>
         <div className="view-actions" style={{ flexWrap: "wrap" }}>
-          {subtab === "cpq" && (
+          {subtab === "quotes" && quoteMode === "cnc" && (
             <>
               {isLiveServerConnected && (
                 <>
@@ -1215,7 +3153,7 @@ export function SalesCpqView() {
                     className="btn"
                     data-testid="save-quote-btn"
                     disabled={savingQuote}
-                    onClick={() => void handleSaveQuote()}
+                    onClick={() => void handleSaveCncQuote()}
                   >
                     <Save size={13} />
                     <span>{savingQuote ? "Saving…" : "Save Quote"}</span>
@@ -1224,462 +3162,697 @@ export function SalesCpqView() {
               )}
               <button
                 type="button"
-                className="btn btn-primary"
+                className="btn"
                 data-testid="download-quote-pdf-btn"
-                onClick={handleDownloadQuotePdf}
+                onClick={() => void handleDownloadCncQuotePdf()}
               >
                 <Download size={13} />
                 <span>Download Quote PDF</span>
               </button>
             </>
           )}
+
+          {subtab === "quotes" && quoteMode === "standard" && (
+            <>
+              <button
+                type="button"
+                className="btn"
+                data-testid="save-standard-quote-btn"
+                disabled={savingStdQuote}
+                onClick={() => void handleSaveStandardQuote()}
+              >
+                <Save size={13} />
+                <span>{savingStdQuote ? "Saving…" : "Save Quote"}</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                data-testid="download-standard-quote-pdf-btn"
+                onClick={() => void handleDownloadStandardQuotePdf()}
+              >
+                <Download size={13} />
+                <span>Download PDF</span>
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            className="btn btn-primary"
+            data-testid="new-sales-order-btn"
+            onClick={() => {
+              setEditingOrderEntry(null);
+              setSoPrefill(null);
+              setSoModalOpen(true);
+            }}
+          >
+            <Plus size={14} />
+            <span>New Sales Order</span>
+          </button>
         </div>
       </div>
 
+      {/* Clean Front-Line Subtabs */}
       <div className="subtabs" role="tablist" aria-label="Sales sections">
         <button
           type="button"
           role="tab"
-          aria-selected={subtab === "cpq"}
-          className={`subtab${subtab === "cpq" ? " active" : ""}`}
-          onClick={() => setSubtab("cpq")}
+          aria-selected={subtab === "orders"}
+          className={`subtab${subtab === "orders" ? " active" : ""}`}
+          data-testid="sales-tab-orders"
+          onClick={() => setSubtab("orders")}
         >
-          <Calculator size={13} />
-          <span>CNC Quantity-Break CPQ</span>
+          <ShoppingCart size={13} />
+          <span>Sales Orders</span>
+          <span className="nav-badge">{orderKpis.openCount}</span>
         </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subtab === "quotes"}
+          className={`subtab${subtab === "quotes" ? " active" : ""}`}
+          data-testid="sales-tab-quotes"
+          onClick={() => setSubtab("quotes")}
+        >
+          <FileText size={13} />
+          <span>Quotes</span>
+          {unifiedQuotes.length > 0 && <span className="nav-badge">{unifiedQuotes.length}</span>}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subtab === "configurator"}
+          className={`subtab${subtab === "configurator" ? " active" : ""}`}
+          data-testid="sales-tab-configurator"
+          onClick={() => setSubtab("configurator")}
+        >
+          <Box size={13} />
+          <span>3D Configurator</span>
+        </button>
+
         {profileConfig.showHanaTabs && (
           <button
             type="button"
             role="tab"
             aria-selected={subtab === "hana-sd"}
             className={`subtab${subtab === "hana-sd" ? " active" : ""}`}
+            data-testid="sales-tab-hana"
             onClick={() => setSubtab("hana-sd")}
-            data-testid="hana-sales-tab"
           >
-            <ShoppingCart size={13} />
-            <span>SAP HANA Orders, Pricing & Returns</span>
+            <Layers size={13} />
+            <span>SAP SD Sandbox</span>
           </button>
         )}
       </div>
 
-      {subtab === "cpq" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-          <div className="card">
-            <div className="card-header">
-              <h2 className="card-title">
-                <Calculator size={14} />
-                <span>Quote Parameters &amp; Job Cost Model</span>
-              </h2>
-              <span className="badge badge-teal mono">{quoteNumber}</span>
+      {/* =====================================================================
+       * TAB 1: SALES ORDERS (DEFAULT FRONT-LINE WORKBENCH)
+       * ===================================================================== */}
+      {subtab === "orders" && (
+        <div
+          data-testid="sales-orders-panel"
+          style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
+        >
+          {/* Calm Top KPI Strip */}
+          <div className="kpi-grid">
+            <div
+              className={`kpi-card${ordersFilter === "open" ? " selected" : ""}`}
+              data-testid="kpi-open-orders"
+              onClick={() => setOrdersFilter((f) => (f === "open" ? "all" : "open"))}
+            >
+              <span className="kpi-label">Open Orders</span>
+              <span className="kpi-value mono num">{orderKpis.openCount}</span>
+              <span className="kpi-sub">{salesOrderEntries.length} total on file</span>
             </div>
-            <div className="card-body form-grid">
-              <div className="field">
-                <label htmlFor="cpq-quote-no">Quote Number</label>
-                <input
-                  id="cpq-quote-no"
-                  className="input mono"
-                  value={quoteNumber}
-                  onChange={(e) => setQuoteNumber(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="cpq-customer">Customer</label>
-                <input
-                  id="cpq-customer"
-                  list="cpq-customer-list"
-                  className="input"
-                  value={customer}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setCustomer(val);
-                    const match = liveCustomers.find(
-                      (c) =>
-                        String((c.data as Record<string, unknown>)?.name ?? "") === val ||
-                        c.id === val,
-                    );
-                    if (match) {
-                      const d = match.data as Record<string, unknown>;
-                      setCustomerId(match.id);
-                      const addr = (d.billing_address ?? d.shipping_address) as Record<string, unknown> | undefined;
-                      if (addr) {
-                        if (addr.street) setCustomerStreet(String(addr.street));
-                        if (addr.city) setCustomerCity(String(addr.city));
-                        if (addr.state) setCustomerState(String(addr.state));
-                        if (addr.postal_code) setCustomerPostal(String(addr.postal_code));
-                        if (addr.country_iso2) setCustomerCountry(String(addr.country_iso2));
-                      }
-                    }
-                  }}
-                />
-                <datalist id="cpq-customer-list">
-                  {liveCustomers.map((c) => (
-                    <option key={c.id} value={String((c.data as Record<string, unknown>)?.name ?? c.id)} />
-                  ))}
-                </datalist>
-              </div>
-              <div className="field">
-                <label htmlFor="cpq-part">Part ID</label>
-                <input id="cpq-part" className="input mono" value={partId} onChange={(e) => setPartId(e.target.value)} />
-              </div>
-              <div className="field">
-                <label htmlFor="cpq-breaks">Quantity Breaks (comma-separated)</label>
-                <input
-                  id="cpq-breaks"
-                  className="input mono"
-                  value={qtyBreaksInput}
-                  onChange={(e) => {
-                    setQtyBreaksInput(e.target.value);
-                    setLiveMatrixTiers(null);
-                  }}
-                  placeholder="1, 10, 50, 250"
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="cpq-setup">Setup & Programming ($)</label>
-                <input
-                  id="cpq-setup"
-                  type="number"
-                  className="input mono num"
-                  value={setupCost}
-                  onChange={(e) => {
-                    setSetupCost(Number(e.target.value) || 0);
-                    setLiveMatrixTiers(null);
-                  }}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="cpq-cam-nre">CAM / Fixturing NRE ($)</label>
-                <input
-                  id="cpq-cam-nre"
-                  type="number"
-                  className="input mono num"
-                  value={camNreFlat}
-                  onChange={(e) => {
-                    setCamNreFlat(Number(e.target.value) || 0);
-                    setLiveMatrixTiers(null);
-                  }}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="cpq-mat-pc">Material / pc incl. Kerf ($)</label>
-                <input
-                  id="cpq-mat-pc"
-                  type="number"
-                  step={0.5}
-                  className="input mono num"
-                  value={materialPerPc}
-                  onChange={(e) => {
-                    setMaterialPerPc(Number(e.target.value) || 0);
-                    setLiveMatrixTiers(null);
-                  }}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="cpq-cycle-min">Cycle Time (min / pc) @ $/hr</label>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <input
-                    id="cpq-cycle-min"
-                    type="number"
-                    className="input mono num"
-                    value={cycleMinutesPerPc}
-                    onChange={(e) => {
-                      setCycleMinutesPerPc(Number(e.target.value) || 0);
-                      setLiveMatrixTiers(null);
-                    }}
-                    aria-label="Cycle minutes per piece"
-                  />
-                  <input
-                    type="number"
-                    className="input mono num"
-                    value={machineRatePerHr}
-                    onChange={(e) => {
-                      setMachineRatePerHr(Number(e.target.value) || 0);
-                      setLiveMatrixTiers(null);
-                    }}
-                    aria-label="Machine rate per hour"
-                  />
-                </div>
-              </div>
-              <div className="field">
-                <label htmlFor="cpq-outside-min">Outside Process Min Lot / Per-Pc ($)</label>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <input
-                    id="cpq-outside-min"
-                    type="number"
-                    className="input mono num"
-                    value={outsideMinLot}
-                    onChange={(e) => {
-                      setOutsideMinLot(Number(e.target.value) || 0);
-                      setLiveMatrixTiers(null);
-                    }}
-                    aria-label="Outside process minimum lot charge"
-                  />
-                  <input
-                    type="number"
-                    step={0.25}
-                    className="input mono num"
-                    value={outsidePerPc}
-                    onChange={(e) => {
-                      setOutsidePerPc(Number(e.target.value) || 0);
-                      setLiveMatrixTiers(null);
-                    }}
-                    aria-label="Outside process per-piece rate"
-                  />
-                </div>
-              </div>
-              <div className="field">
-                <label htmlFor="cpq-margin">Target Gross Margin (%) / Scrap (%)</label>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <input
-                    id="cpq-margin"
-                    type="number"
-                    min={5}
-                    max={75}
-                    className="input mono num"
-                    value={marginPct}
-                    onChange={(e) => {
-                      setMarginPct(Math.min(75, Math.max(5, Number(e.target.value) || 30)));
-                      setLiveMatrixTiers(null);
-                    }}
-                  />
-                  <input
-                    type="number"
-                    min={0}
-                    max={40}
-                    className="input mono num"
-                    value={scrapPct}
-                    onChange={(e) => {
-                      setScrapPct(Math.min(40, Math.max(0, Number(e.target.value) || 0)));
-                      setLiveMatrixTiers(null);
-                    }}
-                    aria-label="Scrap allowance percent"
-                  />
-                </div>
-              </div>
-              <div className="field">
-                <label htmlFor="cpq-spec">Material &amp; Finish Spec (for Quote PDF)</label>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <input
-                    id="cpq-spec"
-                    className="input"
-                    value={materialSpec}
-                    onChange={(e) => setMaterialSpec(e.target.value)}
-                    placeholder="6061-T6"
-                  />
-                  <input
-                    className="input"
-                    value={finishSpec}
-                    onChange={(e) => setFinishSpec(e.target.value)}
-                    placeholder="Type III Anodize"
-                    aria-label="Finish specification"
-                  />
-                </div>
-              </div>
-              <div className="field">
-                <label htmlFor="cpq-address">Customer Address (PDF PartyAddress)</label>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <input
-                    id="cpq-address"
-                    className="input"
-                    value={customerStreet}
-                    onChange={(e) => setCustomerStreet(e.target.value)}
-                    placeholder="Street"
-                  />
-                  <input
-                    className="input"
-                    style={{ width: 96 }}
-                    value={customerCity}
-                    onChange={(e) => setCustomerCity(e.target.value)}
-                    placeholder="City"
-                    aria-label="Customer city"
-                  />
-                  <input
-                    className="input mono"
-                    style={{ width: 54 }}
-                    value={customerState}
-                    onChange={(e) => setCustomerState(e.target.value)}
-                    placeholder="ST"
-                    aria-label="Customer state"
-                  />
-                  <input
-                    className="input mono"
-                    style={{ width: 76 }}
-                    value={customerPostal}
-                    onChange={(e) => setCustomerPostal(e.target.value)}
-                    placeholder="ZIP"
-                    aria-label="Customer postal code"
-                  />
-                </div>
-              </div>
-              <div className="field" style={{ display: "none" }}>
-                <input value={partDescription} onChange={(e) => setPartDescription(e.target.value)} />
-                <input value={revision} onChange={(e) => setRevision(e.target.value)} />
-                <input value={leadDaysBase} onChange={(e) => setLeadDaysBase(Number(e.target.value) || 7)} />
-              </div>
+
+            <div
+              className={`kpi-card${ordersFilter === "ready" ? " selected" : ""}`}
+              data-testid="kpi-ready-to-ship"
+              onClick={() => setOrdersFilter((f) => (f === "ready" ? "all" : "ready"))}
+            >
+              <span className="kpi-label">Ready to Ship</span>
+              <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
+                {orderKpis.readyCount}
+              </span>
+              <span className="kpi-sub">No active holds on order</span>
+            </div>
+
+            <div
+              className={`kpi-card${ordersFilter === "blocked" ? " selected" : ""}`}
+              data-testid="kpi-blocked-orders"
+              onClick={() => setOrdersFilter((f) => (f === "blocked" ? "all" : "blocked"))}
+            >
+              <span className="kpi-label">Needs Attention</span>
+              <span
+                className="kpi-value mono num"
+                style={{
+                  color: orderKpis.blockedCount > 0 ? "var(--status-red)" : "var(--text-primary)",
+                }}
+              >
+                {orderKpis.blockedCount}
+              </span>
+              <span className="kpi-sub">
+                {orderKpis.blockedCount === 0
+                  ? "No blocked orders"
+                  : "Credit, delivery, or billing hold"}
+              </span>
+            </div>
+
+            <div
+              className="kpi-card"
+              data-testid="kpi-open-order-value"
+              onClick={() => setOrdersFilter("all")}
+            >
+              <span className="kpi-label">Open Order Value</span>
+              <span className="kpi-value mono money">
+                {formatMoney(orderKpis.openValue, orderKpis.primaryCurrency)}
+              </span>
+              <span className="kpi-sub">Unshipped backlog</span>
             </div>
           </div>
 
+          {/* Clickable Open Sales Orders Table */}
           <div className="card">
-            <div className="card-header">
-              <h2 className="card-title">
-                <ShoppingCart size={14} />
-                <span>Mutually Exclusive Quantity-Break Matrix</span>
-              </h2>
-              <div style={{ display: "flex", gap: 6 }}>
-                {liveMatrixTiers && <span className="badge badge-green">Live Server Matrix</span>}
-                <span className="badge badge-neutral">Never summed across tiers</span>
+            <div className="frontline-table-toolbar">
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 240px" }}>
+                <div style={{ position: "relative", flex: "1 1 220px", maxWidth: 340 }}>
+                  <Search
+                    size={13}
+                    style={{
+                      position: "absolute",
+                      left: 9,
+                      top: "50%",
+                      transform: "translateY(-50%)",
+                      color: "var(--text-muted)",
+                      pointerEvents: "none",
+                    }}
+                  />
+                  <input
+                    className="input"
+                    style={{ paddingLeft: 28 }}
+                    value={ordersSearch}
+                    onChange={(e) => setOrdersSearch(e.target.value)}
+                    placeholder="Search order #, customer, PO, or part…"
+                    aria-label="Search sales orders"
+                  />
+                </div>
+              </div>
+              <div className="segmented" role="group" aria-label="Filter orders">
+                {(
+                  [
+                    ["all", "All"],
+                    ["open", "Open"],
+                    ["ready", "Ready"],
+                    ["blocked", "Blocked"],
+                    ["closed", "Shipped / Closed"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className={ordersFilter === key ? "active" : undefined}
+                    onClick={() => setOrdersFilter(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
             </div>
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th className="align-right">Break Qty</th>
-                    <th className="align-right">Setup / pc</th>
-                    <th className="align-right">Material / pc</th>
-                    <th className="align-right">Machining / pc</th>
-                    <th className="align-right">Outside / pc</th>
-                    <th className="align-right">Quoted Unit Price</th>
-                    <th className="align-right">Extended Option Total</th>
-                    <th className="align-right">Lead Time</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {tiers.map((tier) => (
-                    <tr
-                      key={tier.qty}
-                      onClick={() =>
-                        inspect({
-                          id: `${quoteNumber}@QTY-${tier.qty}`,
-                          kind: "CPQ Quantity Break",
-                          area: "operations",
-                          title: `${partId} · ${tier.qty} pcs for ${customer}`,
-                          status: { label: `${tier.grossMarginPct.toFixed(1)}% GM`, tone: "teal" },
-                          deepLink: `bomcad://${activeTenant}/operations/sales/${quoteNumber}?qty=${tier.qty}`,
-                          sections: [
-                            {
-                              title: "Pricing Breakdown",
-                              items: [
-                                { label: "Unit Price", value: formatMoney(tier.unitPrice), mono: true },
-                                { label: "Option Total", value: formatMoney(tier.extPrice), mono: true },
-                                { label: "Setup + NRE Amortized", value: formatMoney(tier.setupAlloc), mono: true },
-                                { label: "Outside Process / pc", value: formatMoney(tier.outsideUnit), mono: true },
-                                { label: "Lead Time", value: `${tier.leadDays} business days`, mono: true },
-                              ],
-                            },
-                          ],
-                        })
-                      }
-                    >
-                      <td className="align-right mono num" style={{ fontWeight: 700 }}>{tier.qty} EA</td>
-                      <td className="align-right money">{formatMoney(tier.setupAlloc)}</td>
-                      <td className="align-right money">{formatMoney(tier.materialUnit)}</td>
-                      <td className="align-right money">{formatMoney(tier.machiningUnit)}</td>
-                      <td className="align-right money">{formatMoney(tier.outsideUnit)}</td>
-                      <td className="align-right money" style={{ fontWeight: 700, color: "var(--accent)" }}>
-                        {formatMoney(tier.unitPrice)}
-                      </td>
-                      <td className="align-right money" style={{ fontWeight: 650 }}>{formatMoney(tier.extPrice)}</td>
-                      <td className="align-right mono">{tier.leadDays}d</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
 
-          {/* Live Persisted Quotes (`GET /sales/quotes` + `POST /sales/quotes/{id}/award`) */}
-          {isLiveServerConnected && (
-            <div className="grid-2">
-              <div className="card">
-                <div className="card-header">
-                  <h2 className="card-title">
-                    <FileText size={14} />
-                    <span>Persisted Quotes &amp; Award-to-SO/WO</span>
-                  </h2>
-                  <span className="badge badge-teal mono">{persistedQuotes.length} quote(s)</span>
-                </div>
-                {persistedQuotes.length === 0 ? (
-                  <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                    No quotes saved in this tenant yet. Click Save Quote above to persist a quantity-break quote.
+            {salesOrdersQuery.isLoading && isLiveServerConnected ? (
+              <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
+                Loading customer sales orders…
+              </div>
+            ) : filteredOrderEntries.length === 0 ? (
+              <div
+                className="card-body"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: 12,
+                  color: "var(--text-secondary)",
+                }}
+              >
+                <div>
+                  <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                    {salesOrderEntries.length === 0
+                      ? "No sales orders yet"
+                      : "No orders match your current filter"}
                   </div>
-                ) : (
+                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: 2 }}>
+                    {salesOrderEntries.length === 0
+                      ? "Create a new sales order, award a quote, or configure a 3D variant."
+                      : "Clear the search box or switch the filter above to see all orders."}
+                  </div>
+                </div>
+                {salesOrderEntries.length === 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setEditingOrderEntry(null);
+                      setSoPrefill(null);
+                      setSoModalOpen(true);
+                    }}
+                  >
+                    <Plus size={13} />
+                    <span>Create First Sales Order</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table" data-testid="sales-orders-table">
+                  <thead>
+                    <tr>
+                      <th>Order #</th>
+                      <th>Customer</th>
+                      <th className="align-right">Lines</th>
+                      <th>Requested Ship</th>
+                      <th className="align-right">Total</th>
+                      <th>Status</th>
+                      <th className="align-right">Quick Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredOrderEntries.map((entry) => {
+                      const ord = entry.data;
+                      const selected = ord.id === selectedSoId;
+                      const cust = customerMap.get(ord.customer_id);
+                      const custName = resolveCustomerName(ord.customer_id, ord);
+                      const total = computeOrderTotal(ord);
+                      const statusMeta = humanOrderStatus(ord.status);
+                      const closed = isOrderClosedStatus(ord.status);
+                      const hasHold = !closed && orderHasHeaderBlock(ord, cust);
+
+                      return (
+                        <tr
+                          key={ord.id}
+                          className={selected ? "selected" : undefined}
+                          data-testid={`so-row-${ord.id}`}
+                          onClick={() => {
+                            setSelectedSoId(ord.id);
+                            inspectSalesOrder(
+                              ord,
+                              ord.id === selectedSoId ? activeDiagnostics : undefined,
+                            );
+                          }}
+                        >
+                          <td>
+                            <div className="mono" style={{ fontWeight: 700 }}>
+                              {ord.id}
+                            </div>
+                            {ord.customer_po && (
+                              <div
+                                className="mono"
+                                style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
+                              >
+                                PO {ord.customer_po}
+                              </div>
+                            )}
+                          </td>
+                          <td>
+                            <div style={{ fontWeight: 600 }}>{custName}</div>
+                            <div
+                              className="mono"
+                              style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
+                            >
+                              {ord.customer_id} · Plant {ord.plant_id}
+                            </div>
+                          </td>
+                          <td className="align-right mono num">{(ord.lines ?? []).length}</td>
+                          <td className="mono nowrap">{ord.requested_date ?? "—"}</td>
+                          <td className="align-right money" style={{ fontWeight: 650 }}>
+                            {formatMoney(total, ord.currency)}
+                          </td>
+                          <td>
+                            <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
+                              <span className={`badge ${statusMeta.badge}`}>
+                                {statusMeta.label}
+                              </span>
+                              {hasHold && (
+                                <span className="badge badge-red">
+                                  <ShieldAlert size={11} />
+                                  <span>Hold</span>
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="align-right">
+                            <div
+                              style={{ display: "inline-flex", gap: 4 }}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                disabled={closed}
+                                onClick={() => openShipDrawerFor(ord)}
+                              >
+                                <Truck size={12} />
+                                <span>Ship</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn"
+                                onClick={() => {
+                                  setEditingOrderEntry({
+                                    id: entry.id,
+                                    version: entry.version,
+                                    data: ord,
+                                  });
+                                  setSoPrefill(null);
+                                  setSoModalOpen(true);
+                                }}
+                              >
+                                <Edit3 size={12} />
+                                <span>Edit</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Order Detail & Live Diagnostics Panel */}
+          {activeSelectedOrder && selectedSoEntry && (
+            <div
+              className="card"
+              data-testid="sales-order-detail-panel"
+              style={{ display: "flex", flexDirection: "column" }}
+            >
+              {/* Detail Header + Action Bar */}
+              <div className="card-header">
+                <div>
+                  <h2 className="card-title">
+                    <ClipboardList size={15} />
+                    <span>
+                      {activeSelectedOrder.id} —{" "}
+                      {resolveCustomerName(activeSelectedOrder.customer_id, activeSelectedOrder)}
+                    </span>
+                    <span
+                      className={`badge ${humanOrderStatus(activeSelectedOrder.status).badge}`}
+                    >
+                      {humanOrderStatus(activeSelectedOrder.status).label}
+                    </span>
+                  </h2>
+                  <div
+                    style={{
+                      fontSize: "var(--text-xs)",
+                      color: "var(--text-secondary)",
+                      marginTop: 3,
+                    }}
+                  >
+                    Order Date {activeSelectedOrder.order_date} · Requested Ship{" "}
+                    {activeSelectedOrder.requested_date ?? "Not set"} · Plant{" "}
+                    {activeSelectedOrder.plant_id}
+                    {activeSelectedOrder.customer_po
+                      ? ` · Customer PO ${activeSelectedOrder.customer_po}`
+                      : ""}
+                    {" · "}
+                    <strong className="mono money">
+                      {formatMoney(computeOrderTotal(activeSelectedOrder), activeSelectedOrder.currency)}
+                    </strong>
+                  </div>
+                </div>
+
+                {/* Order Action Bar */}
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className={`btn${activeDiagnostics?.can_ship !== false ? " btn-primary" : ""}`}
+                    data-testid="so-action-ship"
+                    disabled={isOrderClosedStatus(activeSelectedOrder.status)}
+                    onClick={() => openShipDrawerFor(activeSelectedOrder)}
+                  >
+                    <Truck size={13} />
+                    <span>Ship Order</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="so-action-edit"
+                    onClick={() => {
+                      setEditingOrderEntry({
+                        id: selectedSoEntry.id,
+                        version: selectedSoEntry.version,
+                        data: activeSelectedOrder,
+                      });
+                      setSoPrefill(null);
+                      setSoModalOpen(true);
+                    }}
+                  >
+                    <Edit3 size={13} />
+                    <span>Edit Order</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="so-action-blocks"
+                    onClick={() => openBlocksDrawerFor(activeSelectedOrder)}
+                  >
+                    <Unlock size={13} />
+                    <span>Release Credit / Manage Blocks</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="so-action-reschedule"
+                    disabled={isOrderClosedStatus(activeSelectedOrder.status)}
+                    onClick={() => openRescheduleDrawerFor(activeSelectedOrder)}
+                  >
+                    <Calendar size={13} />
+                    <span>Reschedule</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="so-action-cancel"
+                    disabled={isOrderClosedStatus(activeSelectedOrder.status)}
+                    onClick={() => {
+                      setCancelTarget(activeSelectedOrder);
+                      setCancelReason("");
+                    }}
+                  >
+                    <XCircle size={13} />
+                    <span>Cancel Order</span>
+                  </button>
+                </div>
+              </div>
+
+              <div
+                className="card-body"
+                style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
+              >
+                {/* Plain-English Readiness & Blocker Banners */}
+                <div
+                  data-testid="so-diagnostics-banners"
+                  style={{ display: "flex", flexDirection: "column", gap: 8 }}
+                >
+                  {isLiveServerConnected && diagnosticsQuery.isLoading ? (
+                    <div className="blocker-banner">
+                      <span style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                        Checking stock availability, customer credit, engineering holds, and shipping details…
+                      </span>
+                    </div>
+                  ) : activeDiagnostics ? (
+                    <>
+                      {activeDiagnostics.can_ship && (
+                        <div
+                          className="blocker-banner blocker-banner--ok"
+                          data-testid="so-ready-to-ship-banner"
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <ShieldCheck
+                              size={16}
+                              style={{ color: "var(--status-green)", flexShrink: 0 }}
+                            />
+                            <div>
+                              <div className="blocker-banner-title">
+                                Ready to Ship — all stock, credit, and address checks passed
+                              </div>
+                              {activeDiagnostics.warning_count > 0 && (
+                                <div className="blocker-banner-detail">
+                                  {activeDiagnostics.warning_count} non-blocking heads-up note
+                                  {activeDiagnostics.warning_count === 1 ? "" : "s"} below.
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {activeDiagnostics.blockers.map((blocker, idx) => {
+                        const isErr = blocker.severity === "error";
+                        const isHoldBlocker =
+                          blocker.code.includes("CREDIT") ||
+                          blocker.code.includes("BLOCK");
+                        return (
+                          <div
+                            key={`${blocker.code}-${idx}`}
+                            className={`blocker-banner ${
+                              isErr ? "blocker-banner--error" : "blocker-banner--warning"
+                            }`}
+                            data-testid={`so-blocker-${blocker.code}`}
+                          >
+                            <div style={{ flex: "1 1 320px", minWidth: 0 }}>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  flexWrap: "wrap",
+                                  marginBottom: 4,
+                                }}
+                              >
+                                <span
+                                  className={`badge ${isErr ? "badge-red" : "badge-amber"}`}
+                                >
+                                  {isErr ? "Action Required" : "Heads Up"}
+                                </span>
+                                <span
+                                  className={`badge ${departmentBadgeClass(blocker.department)}`}
+                                >
+                                  {blocker.department}
+                                </span>
+                                <span className="blocker-banner-title">{blocker.title}</span>
+                              </div>
+                              <div className="blocker-banner-detail">{blocker.detail}</div>
+                              <div
+                                className="blocker-banner-detail"
+                                style={{ color: "var(--text-primary)", marginTop: 4 }}
+                              >
+                                <strong>Suggested next step:</strong> {blocker.suggested_action}
+                              </div>
+                            </div>
+                            {isHoldBlocker && (
+                              <div className="blocker-banner-actions">
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  onClick={() => openBlocksDrawerFor(activeSelectedOrder)}
+                                >
+                                  <Unlock size={12} />
+                                  <span>Manage Blocks</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </>
+                  ) : null}
+                </div>
+
+                {/* Line Items & Live Stock Availability Table */}
+                <div className="card">
+                  <div className="card-header">
+                    <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
+                      <Layers size={13} />
+                      <span>Line Items &amp; Stock Availability</span>
+                    </h3>
+                    <span className="badge badge-neutral mono">
+                      Plant {activeSelectedOrder.plant_id}
+                    </span>
+                  </div>
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table" data-testid="so-lines-availability-table">
                       <thead>
                         <tr>
-                          <th>Quote ID</th>
-                          <th>Customer / Title</th>
-                          <th>Status</th>
-                          <th className="align-right">Actions</th>
+                          <th>Line</th>
+                          <th>Part &amp; Description</th>
+                          <th className="align-right">Ordered</th>
+                          <th className="align-right">Shipped</th>
+                          <th className="align-right">On Hand</th>
+                          <th className="align-right">Available</th>
+                          <th className="align-right">Unit Price</th>
+                          <th className="align-right">Extended</th>
+                          <th>Availability</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {persistedQuotes.map((q, idx) => {
-                          const qId = String(q.id ?? `QTE-${idx + 1}`);
-                          const qTitle = String(q.title ?? qId);
-                          const qStatus = String(q.status ?? "draft");
-                          const rawOpts = Array.isArray(q.qty_options)
-                            ? (q.qty_options as Array<Record<string, unknown>>)
-                            : [];
-                          const opts = rawOpts.map((o) => ({
-                            qty: String(o.qty ?? "1"),
-                            unitPrice: String(o.unit_price ?? "0.00"),
-                            totalPrice: String(o.total_price ?? "0.00"),
-                          }));
+                        {(activeSelectedOrder.lines ?? []).map((line) => {
+                          const avail = activeDiagnostics?.line_availability?.find(
+                            (a) => a.line_no === line.line_no,
+                          );
+                          const ext =
+                            parseDecimal(line.qty_ordered) * parseDecimal(line.unit_price);
+                          const stockStatus = avail?.status ?? "available";
+                          const stockBadge =
+                            stockStatus === "available"
+                              ? { label: "In Stock", cls: "badge-green" }
+                              : stockStatus === "partial"
+                                ? { label: "Partial", cls: "badge-amber" }
+                                : { label: "Short", cls: "badge-red" };
+
                           return (
-                            <tr key={qId}>
-                              <td className="mono" style={{ fontWeight: 700 }}>{qId}</td>
+                            <tr
+                              key={line.line_no}
+                              onClick={() =>
+                                inspectSalesOrderLine(activeSelectedOrder, line, avail)
+                              }
+                            >
+                              <td className="mono">{line.line_no}</td>
                               <td>
-                                <div style={{ fontWeight: 600 }}>{qTitle}</div>
-                                <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                  {String(q.customer_id ?? "")} · {opts.length} tier(s)
+                                <div className="mono" style={{ fontWeight: 650 }}>
+                                  {line.item_id}
                                 </div>
-                              </td>
-                              <td>
-                                <span
-                                  className={`badge ${
-                                    qStatus === "converted" || qStatus === "approved"
-                                      ? "badge-green"
-                                      : "badge-neutral"
-                                  }`}
+                                <div
+                                  style={{
+                                    fontSize: "var(--text-xs)",
+                                    color: "var(--text-secondary)",
+                                  }}
                                 >
-                                  {qStatus}
-                                </span>
-                              </td>
-                              <td className="align-right">
-                                <div style={{ display: "inline-flex", gap: 4 }}>
-                                  <button
-                                    type="button"
-                                    className="btn btn-primary"
-                                    disabled={qStatus === "converted"}
-                                    onClick={() => {
-                                      setAwardQuoteTarget({ id: qId, title: qTitle, options: opts });
-                                      if (opts[0]) setAwardSelectedQty(opts[0].qty);
-                                    }}
-                                  >
-                                    <Award size={11} />
-                                    <span>Award</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn"
-                                    onClick={async () => {
-                                      try {
-                                        const pdf = await bomcadApi.downloadSalesQuotePdf(activeTenant, qId, {
-                                          company: activeCompany,
-                                        });
-                                        triggerBlobDownload(pdf.blob, pdf.filename);
-                                        pushToast({ tone: "ok", title: `Downloaded ${pdf.filename}` });
-                                      } catch (err) {
-                                        reportApiError(`Download quote ${qId} PDF`, err);
-                                      }
-                                    }}
-                                  >
-                                    <Download size={11} />
-                                    <span>PDF</span>
-                                  </button>
+                                  {line.description}
                                 </div>
+                              </td>
+                              <td className="align-right mono num">
+                                {line.qty_ordered} {line.unit.toUpperCase()}
+                              </td>
+                              <td className="align-right mono num">
+                                {line.qty_shipped ?? "0"}
+                              </td>
+                              <td className="align-right mono num">
+                                {avail ? avail.on_hand : "—"}
+                              </td>
+                              <td className="align-right mono num" style={{ fontWeight: 650 }}>
+                                {avail ? avail.available : "—"}
+                              </td>
+                              <td className="align-right money">
+                                {formatMoney(line.unit_price, activeSelectedOrder.currency)}
+                              </td>
+                              <td className="align-right money" style={{ fontWeight: 650 }}>
+                                {formatMoney(ext, activeSelectedOrder.currency)}
+                              </td>
+                              <td>
+                                <span className={`badge ${stockBadge.cls}`}>
+                                  {stockBadge.label}
+                                </span>
+                                {avail && parseDecimal(avail.shortfall) > 0 && (
+                                  <div
+                                    className="mono"
+                                    style={{
+                                      fontSize: "var(--text-xs)",
+                                      color: "var(--status-red)",
+                                      marginTop: 2,
+                                    }}
+                                  >
+                                    Short {avail.shortfall}
+                                  </div>
+                                )}
                               </td>
                             </tr>
                           );
@@ -1687,95 +3860,1741 @@ export function SalesCpqView() {
                       </tbody>
                     </table>
                   </div>
-                )}
-              </div>
-
-              {/* Open Sales Orders & Ship Action (`POST /sales/orders/{id}/ship`) */}
-              <div className="card">
-                <div className="card-header">
-                  <h2 className="card-title">
-                    <Truck size={14} />
-                    <span>Open Sales Orders &amp; Shipment (601)</span>
-                  </h2>
-                  <span className="badge badge-teal mono">{openSalesOrders.length} order(s)</span>
                 </div>
-                {openSalesOrders.length === 0 ? (
-                  <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                    No sales orders yet. Award a quote or create an order in Master Data.
+
+                {/* 4-Party Partners & Addresses + Order Notes & Escalations Log */}
+                <div className="grid-2">
+                  {/* 4-Party Partners & Addresses */}
+                  <div className="card" data-testid="so-partners-addresses-card">
+                    <div className="card-header">
+                      <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
+                        <Users size={13} />
+                        <span>Partners &amp; Addresses</span>
+                      </h3>
+                      <span className="badge badge-neutral">
+                        Net {activeSelectedOrder.payment_terms_days ?? 30} days
+                      </span>
+                    </div>
+                    <div
+                      className="card-body"
+                      style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 10 }}
+                    >
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          border: "1px solid var(--border-hairline)",
+                          background: "var(--bg-panel)",
+                        }}
+                      >
+                        <div className="kpi-label">Sold-To</div>
+                        <div style={{ fontWeight: 650, marginTop: 2 }}>
+                          {activeSelectedOrder.partners?.sold_to ||
+                            resolveCustomerName(
+                              activeSelectedOrder.customer_id,
+                              activeSelectedOrder,
+                            )}
+                        </div>
+                        <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                          {activeSelectedOrder.customer_id}
+                        </div>
+                      </div>
+
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          border: "1px solid var(--border-hairline)",
+                          background: "var(--bg-panel)",
+                        }}
+                      >
+                        <div className="kpi-label">Payer</div>
+                        <div style={{ fontWeight: 650, marginTop: 2 }}>
+                          {activeSelectedOrder.partners?.payer_name ||
+                            resolveCustomerName(
+                              activeSelectedOrder.customer_id,
+                              activeSelectedOrder,
+                            )}
+                        </div>
+                        {activeDiagnostics?.customer?.credit_limit && (
+                          <div
+                            className="mono"
+                            style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}
+                          >
+                            Limit{" "}
+                            {formatMoney(
+                              activeDiagnostics.customer.credit_limit,
+                              activeSelectedOrder.currency,
+                            )}{" "}
+                            · Exposure{" "}
+                            {formatMoney(
+                              activeDiagnostics.customer.total_exposure,
+                              activeSelectedOrder.currency,
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          border: "1px solid var(--border-hairline)",
+                          background: "var(--bg-panel)",
+                        }}
+                      >
+                        <div className="kpi-label">Ship-To</div>
+                        <div style={{ fontWeight: 650, marginTop: 2 }}>
+                          {activeSelectedOrder.partners?.ship_to_name ||
+                            resolveCustomerName(
+                              activeSelectedOrder.customer_id,
+                              activeSelectedOrder,
+                            )}
+                        </div>
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
+                          {formatPostalAddress(
+                            activeSelectedOrder.ship_to ??
+                              customerMap.get(activeSelectedOrder.customer_id)?.shipping_address,
+                          ) || "No shipping address on file"}
+                        </div>
+                      </div>
+
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          border: "1px solid var(--border-hairline)",
+                          background: "var(--bg-panel)",
+                        }}
+                      >
+                        <div className="kpi-label">Bill-To</div>
+                        <div style={{ fontWeight: 650, marginTop: 2 }}>
+                          {activeSelectedOrder.partners?.bill_to_name ||
+                            resolveCustomerName(
+                              activeSelectedOrder.customer_id,
+                              activeSelectedOrder,
+                            )}
+                        </div>
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
+                          {formatPostalAddress(
+                            activeSelectedOrder.bill_to ??
+                              customerMap.get(activeSelectedOrder.customer_id)?.billing_address,
+                          ) || "No billing address on file"}
+                        </div>
+                      </div>
+                    </div>
                   </div>
-                ) : (
-                  <div className="table-wrap">
-                    <table className="data-table">
-                      <thead>
-                        <tr>
-                          <th>SO ID</th>
-                          <th>Customer / Date</th>
-                          <th>Lines</th>
-                          <th>Status</th>
-                          <th className="align-right">Action</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {openSalesOrders.map((so) => (
-                          <tr key={so.id}>
-                            <td className="mono" style={{ fontWeight: 700 }}>{so.id}</td>
-                            <td>
-                              <div className="mono">{so.customer_id}</div>
-                              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                {so.order_date} {so.customer_po ? `· PO ${so.customer_po}` : ""}
-                              </div>
-                            </td>
-                            <td className="mono num">{(so.lines ?? []).length}</td>
-                            <td>
-                              <span
-                                className={`badge ${
-                                  so.status === "shipped" || so.status === "closed"
-                                    ? "badge-green"
-                                    : so.status === "cancelled"
-                                      ? "badge-red"
-                                      : "badge-teal"
-                                }`}
-                              >
-                                {so.status ?? "confirmed"}
-                              </span>
-                            </td>
-                            <td className="align-right">
-                              <button
-                                type="button"
-                                className="btn btn-primary"
-                                disabled={so.status === "shipped" || so.status === "closed" || so.status === "cancelled"}
-                                onClick={() => {
-                                  setShipOrderTarget(so);
-                                  const initQtys: Record<number, string> = {};
-                                  for (const l of so.lines ?? []) {
-                                    const rem = Math.max(
-                                      0,
-                                      parseDecimal(l.qty_ordered) - parseDecimal(l.qty_shipped ?? "0"),
-                                    );
-                                    initQtys[l.line_no] = String(rem);
-                                  }
-                                  setShipLineQtys(initQtys);
+
+                  {/* Order Notes & Escalations Log */}
+                  <div className="card" data-testid="so-notes-section">
+                    <div className="card-header">
+                      <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
+                        <MessageSquarePlus size={13} />
+                        <span>Notes &amp; Escalations</span>
+                      </h3>
+                      <span className="badge badge-neutral mono">
+                        {(activeSelectedOrder.notes ?? []).length}
+                      </span>
+                    </div>
+                    <div
+                      className="card-body"
+                      style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                    >
+                      {(activeSelectedOrder.notes ?? []).length === 0 ? (
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                          No notes or escalations logged for this order yet.
+                        </div>
+                      ) : (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                            maxHeight: 240,
+                            overflowY: "auto",
+                          }}
+                        >
+                          {[...(activeSelectedOrder.notes ?? [])].reverse().map((note) => {
+                            const kindInfo = noteKindMeta(note.kind);
+                            return (
+                              <div
+                                key={note.id}
+                                data-testid={`so-note-item-${note.id}`}
+                                style={{
+                                  padding: "8px 10px",
+                                  borderRadius: "var(--radius-sm)",
+                                  border: "1px solid var(--border-hairline)",
+                                  background: "var(--bg-panel)",
+                                  opacity: note.resolved ? 0.72 : 1,
                                 }}
                               >
-                                <Truck size={11} />
-                                <span>Ship</span>
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 6,
+                                    flexWrap: "wrap",
+                                  }}
+                                >
+                                  <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                                    <span className={`badge ${kindInfo.badge}`}>
+                                      {kindInfo.label}
+                                    </span>
+                                    {note.department && (
+                                      <span
+                                        className={`badge ${departmentBadgeClass(note.department)}`}
+                                      >
+                                        {note.department}
+                                      </span>
+                                    )}
+                                    {note.resolved && (
+                                      <span className="badge badge-green">Resolved</span>
+                                    )}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost"
+                                    data-testid={`so-note-resolve-${note.id}`}
+                                    disabled={togglingNoteId === note.id}
+                                    style={{ fontSize: "var(--text-xs)", padding: "2px 7px" }}
+                                    onClick={() =>
+                                      void handleToggleResolveNote(activeSelectedOrder.id, note)
+                                    }
+                                  >
+                                    {note.resolved ? "Reopen" : "Resolve"}
+                                  </button>
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: "var(--text-sm)",
+                                    marginTop: 5,
+                                    textDecoration: note.resolved ? "line-through" : "none",
+                                  }}
+                                >
+                                  {note.body}
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: "var(--text-xs)",
+                                    color: "var(--text-muted)",
+                                    marginTop: 4,
+                                  }}
+                                >
+                                  {note.author} · {formatNoteTimestamp(note.created_at)}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* Inline Add Note / Escalation / Workaround Form */}
+                      <form
+                        data-testid="so-add-note-form"
+                        onSubmit={(e) => void handleAddOrderNote(e)}
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                          paddingTop: 8,
+                          borderTop: "1px solid var(--border-hairline)",
+                        }}
+                      >
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <select
+                            className="select inline-select"
+                            aria-label="Note type"
+                            data-testid="so-note-kind-select"
+                            value={noteKind}
+                            onChange={(e) =>
+                              setNoteKind(e.target.value as "note" | "escalation" | "workaround")
+                            }
+                          >
+                            <option value="note">Note</option>
+                            <option value="escalation">Escalation</option>
+                            <option value="workaround">Workaround</option>
+                          </select>
+                          <select
+                            className="select inline-select"
+                            aria-label="Department"
+                            data-testid="so-note-dept-select"
+                            value={noteDept}
+                            onChange={(e) => setNoteDept(e.target.value)}
+                          >
+                            <option value="Sales">Sales</option>
+                            <option value="Operations">Operations</option>
+                            <option value="Finance">Finance</option>
+                            <option value="Engineering">Engineering</option>
+                          </select>
+                        </div>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <input
+                            className="input"
+                            data-testid="so-note-body-input"
+                            value={noteBody}
+                            onChange={(e) => setNoteBody(e.target.value)}
+                            placeholder="Add an order note, department escalation, or workaround…"
+                            aria-label="Order note message"
+                          />
+                          <button
+                            type="submit"
+                            className="btn btn-primary"
+                            data-testid="so-add-note-submit"
+                            disabled={submittingNote || !noteBody.trim()}
+                          >
+                            {submittingNote ? "Posting…" : "Post"}
+                          </button>
+                        </div>
+                      </form>
+                    </div>
                   </div>
-                )}
+                </div>
               </div>
             </div>
           )}
         </div>
       )}
 
-      {subtab === "hana-sd" && (
-        <div data-testid="hana-sales-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-          {hanaOrders.length === 0 || !selectedOrder ? (
+      {/* =====================================================================
+       * TAB 2: QUOTES (STANDARD MULTI-LINE OR CNC QUANTITY-BREAK + UNIFIED LIST)
+       * ===================================================================== */}
+      {subtab === "quotes" && (
+        <div
+          data-testid="sales-quotes-panel"
+          style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
+        >
+          {/* Quote Mode Toggle */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 10,
+            }}
+          >
+            <div className="segmented" role="group" aria-label="Quote builder mode">
+              <button
+                type="button"
+                className={quoteMode === "standard" ? "active" : undefined}
+                data-testid="quote-mode-standard"
+                onClick={() => setQuoteMode("standard")}
+              >
+                <FileText size={13} />
+                <span>Standard Multi-Line Quote</span>
+              </button>
+              <button
+                type="button"
+                className={quoteMode === "cnc" ? "active" : undefined}
+                data-testid="quote-mode-cnc"
+                onClick={() => setQuoteMode("cnc")}
+              >
+                <Calculator size={13} />
+                <span>CNC Quantity-Break Quote</span>
+              </button>
+            </div>
+            <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+              {quoteMode === "standard"
+                ? "Build a multi-line customer quote and convert it into a Sales Order in one click."
+                : "Amortize setup, NRE, and outside processing across mutually exclusive quantity tiers."}
+            </span>
+          </div>
+
+          {/* Standard Multi-Line Quote Builder */}
+          {quoteMode === "standard" && (
+            <div className="card" data-testid="standard-quote-builder">
+              <div className="card-header">
+                <h2 className="card-title">
+                  <FileText size={14} />
+                  <span>New Standard Quote</span>
+                </h2>
+                <span className="badge badge-teal mono">{stdQuoteNumber}</span>
+              </div>
+              <div
+                className="card-body"
+                style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
+              >
+                <div className="form-grid">
+                  <div className="field">
+                    <label htmlFor="std-quote-no">Quote Number</label>
+                    <input
+                      id="std-quote-no"
+                      className="input mono"
+                      value={stdQuoteNumber}
+                      onChange={(e) => setStdQuoteNumber(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="std-quote-customer">Customer</label>
+                    {liveCustomers.length > 0 ? (
+                      <select
+                        id="std-quote-customer"
+                        className="select"
+                        value={stdCustomerId}
+                        onChange={(e) => {
+                          setStdCustomerId(e.target.value);
+                          const c = customerMap.get(e.target.value);
+                          if (c) setStdCustomerName(c.name);
+                        }}
+                      >
+                        <option value="">Select customer…</option>
+                        {liveCustomers.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.data.name} ({c.data.code || c.id})
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        id="std-quote-customer"
+                        className="input"
+                        value={stdCustomerName}
+                        onChange={(e) => {
+                          setStdCustomerName(e.target.value);
+                          setStdCustomerId(e.target.value);
+                        }}
+                        placeholder="Customer name or ID"
+                      />
+                    )}
+                  </div>
+                  <div className="field">
+                    <label htmlFor="std-quote-title">Quote Title / Reference</label>
+                    <input
+                      id="std-quote-title"
+                      className="input"
+                      value={stdTitle}
+                      onChange={(e) => setStdTitle(e.target.value)}
+                      placeholder="e.g. Q3 Spare Parts Package"
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="std-quote-valid">Valid Until</label>
+                    <input
+                      id="std-quote-valid"
+                      type="date"
+                      className="input mono"
+                      value={stdValidUntil}
+                      onChange={(e) => setStdValidUntil(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th style={{ minWidth: 165 }}>Part (Optional)</th>
+                        <th style={{ minWidth: 195 }}>Description</th>
+                        <th className="align-right" style={{ width: 84 }}>Qty</th>
+                        <th style={{ width: 80 }}>Unit</th>
+                        <th className="align-right" style={{ width: 110 }}>Unit Price</th>
+                        <th className="align-right" style={{ width: 110 }}>Extended</th>
+                        <th style={{ width: 40 }} aria-label="Remove line" />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {stdLines.map((l, idx) => {
+                        const ext = parseDecimal(l.qty) * parseDecimal(l.unit_price);
+                        return (
+                          <tr key={l.key} style={{ cursor: "default" }}>
+                            <td>
+                              {liveItems.length > 0 ? (
+                                <select
+                                  className="select"
+                                  aria-label={`Quote line ${idx + 1} part`}
+                                  value={l.item_id}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    const found = liveItems.find(
+                                      (it) => it.id === val || it.data.sku === val,
+                                    );
+                                    setStdLines((prev) =>
+                                      prev.map((row) =>
+                                        row.key !== l.key
+                                          ? row
+                                          : found
+                                            ? {
+                                                ...row,
+                                                item_id: found.data.id || found.id,
+                                                description: found.data.name || found.data.sku,
+                                                unit: normalizeOrderUnit(found.data.base_unit),
+                                                unit_price:
+                                                  parseDecimal(found.data.default_sell_price) > 0
+                                                    ? parseDecimal(
+                                                        found.data.default_sell_price,
+                                                      ).toFixed(2)
+                                                    : row.unit_price,
+                                              }
+                                            : { ...row, item_id: val },
+                                      ),
+                                    );
+                                  }}
+                                >
+                                  <option value="">Custom item…</option>
+                                  {liveItems.map((it) => (
+                                    <option key={it.id} value={it.data.id || it.id}>
+                                      {it.data.sku || it.id} — {it.data.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <input
+                                  className="input mono"
+                                  value={l.item_id}
+                                  onChange={(e) =>
+                                    setStdLines((prev) =>
+                                      prev.map((row) =>
+                                        row.key === l.key
+                                          ? { ...row, item_id: e.target.value }
+                                          : row,
+                                      ),
+                                    )
+                                  }
+                                  placeholder="Part / SKU"
+                                />
+                              )}
+                            </td>
+                            <td>
+                              <input
+                                className="input"
+                                value={l.description}
+                                onChange={(e) =>
+                                  setStdLines((prev) =>
+                                    prev.map((row) =>
+                                      row.key === l.key
+                                        ? { ...row, description: e.target.value }
+                                        : row,
+                                    ),
+                                  )
+                                }
+                                placeholder="Product or service description"
+                              />
+                            </td>
+                            <td className="align-right">
+                              <input
+                                type="number"
+                                min={1}
+                                step="any"
+                                className="input mono num"
+                                value={l.qty}
+                                onChange={(e) =>
+                                  setStdLines((prev) =>
+                                    prev.map((row) =>
+                                      row.key === l.key ? { ...row, qty: e.target.value } : row,
+                                    ),
+                                  )
+                                }
+                              />
+                            </td>
+                            <td>
+                              <input
+                                className="input mono"
+                                value={l.unit}
+                                onChange={(e) =>
+                                  setStdLines((prev) =>
+                                    prev.map((row) =>
+                                      row.key === l.key ? { ...row, unit: e.target.value } : row,
+                                    ),
+                                  )
+                                }
+                              />
+                            </td>
+                            <td className="align-right">
+                              <input
+                                type="number"
+                                min={0}
+                                step="0.01"
+                                className="input mono num"
+                                value={l.unit_price}
+                                onChange={(e) =>
+                                  setStdLines((prev) =>
+                                    prev.map((row) =>
+                                      row.key === l.key
+                                        ? { ...row, unit_price: e.target.value }
+                                        : row,
+                                    ),
+                                  )
+                                }
+                              />
+                            </td>
+                            <td className="align-right money" style={{ fontWeight: 650 }}>
+                              {formatMoney(ext)}
+                            </td>
+                            <td className="align-right">
+                              <button
+                                type="button"
+                                className="btn btn-icon btn-ghost"
+                                disabled={stdLines.length <= 1}
+                                onClick={() =>
+                                  setStdLines((prev) =>
+                                    prev.length > 1 ? prev.filter((row) => row.key !== l.key) : prev,
+                                  )
+                                }
+                                aria-label="Remove quote line"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                    <tfoot>
+                      <tr>
+                        <td colSpan={2}>
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() =>
+                              setStdLines((prev) => [
+                                ...prev,
+                                {
+                                  key: `sq-${Date.now()}`,
+                                  line_no: (prev.length + 1) * 10,
+                                  item_id: "",
+                                  description: "",
+                                  qty: "1",
+                                  unit: "ea",
+                                  unit_price: "0.00",
+                                },
+                              ])
+                            }
+                          >
+                            <Plus size={12} />
+                            <span>Add Line</span>
+                          </button>
+                        </td>
+                        <td colSpan={3} style={{ textAlign: "right", color: "var(--text-secondary)" }}>
+                          Quote Total
+                        </td>
+                        <td className="align-right money">{formatMoney(stdQuoteGrandTotal)}</td>
+                        <td />
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+
+                <div className="field">
+                  <label htmlFor="std-quote-notes">Customer Scope Notes (Optional)</label>
+                  <input
+                    id="std-quote-notes"
+                    className="input"
+                    value={stdNotes}
+                    onChange={(e) => setStdNotes(e.target.value)}
+                    placeholder="Lead time, shipping terms, or special notes shown on the PDF"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* CNC Quantity-Break Quote Builder (Preserves all existing CNC CPQ inputs & testids!) */}
+          {quoteMode === "cnc" && (
+            <>
+              <div className="card">
+                <div className="card-header">
+                  <h2 className="card-title">
+                    <Calculator size={14} />
+                    <span>CNC Quantity-Break Cost Model</span>
+                  </h2>
+                  <span className="badge badge-teal mono">{quoteNumber}</span>
+                </div>
+                <div className="card-body form-grid">
+                  <div className="field">
+                    <label htmlFor="cpq-quote-no">Quote Number</label>
+                    <input
+                      id="cpq-quote-no"
+                      className="input mono"
+                      value={quoteNumber}
+                      onChange={(e) => setQuoteNumber(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cpq-customer">Customer</label>
+                    <input
+                      id="cpq-customer"
+                      list="cpq-customer-list"
+                      className="input"
+                      value={customer}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setCustomer(val);
+                        const match = liveCustomers.find(
+                          (c) => c.data.name === val || c.id === val,
+                        );
+                        if (match) {
+                          setCustomerId(match.id);
+                          const addr = match.data.billing_address ?? match.data.shipping_address;
+                          if (addr) {
+                            if (addr.street) setCustomerStreet(addr.street);
+                            if (addr.city) setCustomerCity(addr.city);
+                            if (addr.state) setCustomerState(addr.state);
+                            if (addr.postal_code) setCustomerPostal(addr.postal_code);
+                            if (addr.country_iso2) setCustomerCountry(addr.country_iso2);
+                          }
+                        }
+                      }}
+                    />
+                    <datalist id="cpq-customer-list">
+                      {liveCustomers.map((c) => (
+                        <option key={c.id} value={c.data.name || c.id} />
+                      ))}
+                    </datalist>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cpq-part">Part ID</label>
+                    <input
+                      id="cpq-part"
+                      className="input mono"
+                      value={partId}
+                      onChange={(e) => setPartId(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cpq-breaks">Quantity Breaks (comma-separated)</label>
+                    <input
+                      id="cpq-breaks"
+                      className="input mono"
+                      value={qtyBreaksInput}
+                      onChange={(e) => {
+                        setQtyBreaksInput(e.target.value);
+                        setLiveMatrixTiers(null);
+                      }}
+                      placeholder="1, 10, 50, 250"
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cpq-setup">Setup &amp; Programming ($)</label>
+                    <input
+                      id="cpq-setup"
+                      type="number"
+                      className="input mono num"
+                      value={setupCost}
+                      onChange={(e) => {
+                        setSetupCost(Number(e.target.value) || 0);
+                        setLiveMatrixTiers(null);
+                      }}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cpq-cam-nre">CAM / Fixturing NRE ($)</label>
+                    <input
+                      id="cpq-cam-nre"
+                      type="number"
+                      className="input mono num"
+                      value={camNreFlat}
+                      onChange={(e) => {
+                        setCamNreFlat(Number(e.target.value) || 0);
+                        setLiveMatrixTiers(null);
+                      }}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cpq-mat-pc">Material / pc incl. Kerf ($)</label>
+                    <input
+                      id="cpq-mat-pc"
+                      type="number"
+                      step={0.5}
+                      className="input mono num"
+                      value={materialPerPc}
+                      onChange={(e) => {
+                        setMaterialPerPc(Number(e.target.value) || 0);
+                        setLiveMatrixTiers(null);
+                      }}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cpq-cycle-min">Cycle Time (min / pc) @ $/hr</label>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <input
+                        id="cpq-cycle-min"
+                        type="number"
+                        className="input mono num"
+                        value={cycleMinutesPerPc}
+                        onChange={(e) => {
+                          setCycleMinutesPerPc(Number(e.target.value) || 0);
+                          setLiveMatrixTiers(null);
+                        }}
+                        aria-label="Cycle minutes per piece"
+                      />
+                      <input
+                        type="number"
+                        className="input mono num"
+                        value={machineRatePerHr}
+                        onChange={(e) => {
+                          setMachineRatePerHr(Number(e.target.value) || 0);
+                          setLiveMatrixTiers(null);
+                        }}
+                        aria-label="Machine rate per hour"
+                      />
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cpq-outside-min">Outside Process Min Lot / Per-Pc ($)</label>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <input
+                        id="cpq-outside-min"
+                        type="number"
+                        className="input mono num"
+                        value={outsideMinLot}
+                        onChange={(e) => {
+                          setOutsideMinLot(Number(e.target.value) || 0);
+                          setLiveMatrixTiers(null);
+                        }}
+                        aria-label="Outside process minimum lot charge"
+                      />
+                      <input
+                        type="number"
+                        step={0.25}
+                        className="input mono num"
+                        value={outsidePerPc}
+                        onChange={(e) => {
+                          setOutsidePerPc(Number(e.target.value) || 0);
+                          setLiveMatrixTiers(null);
+                        }}
+                        aria-label="Outside process per-piece rate"
+                      />
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cpq-margin">Target Gross Margin (%) / Scrap (%)</label>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <input
+                        id="cpq-margin"
+                        type="number"
+                        min={5}
+                        max={75}
+                        className="input mono num"
+                        value={marginPct}
+                        onChange={(e) => {
+                          setMarginPct(Math.min(75, Math.max(5, Number(e.target.value) || 30)));
+                          setLiveMatrixTiers(null);
+                        }}
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        max={40}
+                        className="input mono num"
+                        value={scrapPct}
+                        onChange={(e) => {
+                          setScrapPct(Math.min(40, Math.max(0, Number(e.target.value) || 0)));
+                          setLiveMatrixTiers(null);
+                        }}
+                        aria-label="Scrap allowance percent"
+                      />
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cpq-spec">Material &amp; Finish Spec</label>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <input
+                        id="cpq-spec"
+                        className="input"
+                        value={materialSpec}
+                        onChange={(e) => setMaterialSpec(e.target.value)}
+                        placeholder="6061-T6"
+                      />
+                      <input
+                        className="input"
+                        value={finishSpec}
+                        onChange={(e) => setFinishSpec(e.target.value)}
+                        placeholder="Type III Anodize"
+                        aria-label="Finish specification"
+                      />
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cpq-address">Customer Address</label>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <input
+                        id="cpq-address"
+                        className="input"
+                        value={customerStreet}
+                        onChange={(e) => setCustomerStreet(e.target.value)}
+                        placeholder="Street"
+                      />
+                      <input
+                        className="input"
+                        style={{ width: 96 }}
+                        value={customerCity}
+                        onChange={(e) => setCustomerCity(e.target.value)}
+                        placeholder="City"
+                        aria-label="Customer city"
+                      />
+                      <input
+                        className="input mono"
+                        style={{ width: 54 }}
+                        value={customerState}
+                        onChange={(e) => setCustomerState(e.target.value)}
+                        placeholder="ST"
+                        aria-label="Customer state"
+                      />
+                      <input
+                        className="input mono"
+                        style={{ width: 76 }}
+                        value={customerPostal}
+                        onChange={(e) => setCustomerPostal(e.target.value)}
+                        placeholder="ZIP"
+                        aria-label="Customer postal code"
+                      />
+                    </div>
+                  </div>
+                  <div className="field" style={{ display: "none" }}>
+                    <input value={partDescription} onChange={(e) => setPartDescription(e.target.value)} />
+                    <input value={revision} onChange={(e) => setRevision(e.target.value)} />
+                    <input
+                      value={leadDaysBase}
+                      onChange={(e) => setLeadDaysBase(Number(e.target.value) || 7)}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="card-header">
+                  <h2 className="card-title">
+                    <ShoppingCart size={14} />
+                    <span>Mutually Exclusive Quantity-Break Matrix</span>
+                  </h2>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    {liveMatrixTiers && <span className="badge badge-green">Live Server Matrix</span>}
+                    <span className="badge badge-neutral">Never summed across tiers</span>
+                  </div>
+                </div>
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th className="align-right">Break Qty</th>
+                        <th className="align-right">Setup / pc</th>
+                        <th className="align-right">Material / pc</th>
+                        <th className="align-right">Machining / pc</th>
+                        <th className="align-right">Outside / pc</th>
+                        <th className="align-right">Quoted Unit Price</th>
+                        <th className="align-right">Extended Option Total</th>
+                        <th className="align-right">Lead Time</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {tiers.map((tier) => (
+                        <tr
+                          key={tier.qty}
+                          onClick={() =>
+                            inspect({
+                              id: `${quoteNumber}@QTY-${tier.qty}`,
+                              kind: "Quantity Break Option",
+                              area: "operations",
+                              title: `${partId} · ${tier.qty} pcs for ${customer}`,
+                              status: { label: `${tier.grossMarginPct.toFixed(1)}% GM`, tone: "teal" },
+                              deepLink: `bomcad://${activeTenant}/operations/sales/${quoteNumber}?qty=${tier.qty}`,
+                              sections: [
+                                {
+                                  title: "Pricing Breakdown",
+                                  items: [
+                                    { label: "Unit Price", value: formatMoney(tier.unitPrice), mono: true },
+                                    { label: "Option Total", value: formatMoney(tier.extPrice), mono: true },
+                                    { label: "Setup + NRE Amortized", value: formatMoney(tier.setupAlloc), mono: true },
+                                    { label: "Outside Process / pc", value: formatMoney(tier.outsideUnit), mono: true },
+                                    { label: "Lead Time", value: `${tier.leadDays} business days`, mono: true },
+                                  ],
+                                },
+                              ],
+                            })
+                          }
+                        >
+                          <td className="align-right mono num" style={{ fontWeight: 700 }}>
+                            {tier.qty} EA
+                          </td>
+                          <td className="align-right money">{formatMoney(tier.setupAlloc)}</td>
+                          <td className="align-right money">{formatMoney(tier.materialUnit)}</td>
+                          <td className="align-right money">{formatMoney(tier.machiningUnit)}</td>
+                          <td className="align-right money">{formatMoney(tier.outsideUnit)}</td>
+                          <td className="align-right money" style={{ fontWeight: 700, color: "var(--accent)" }}>
+                            {formatMoney(tier.unitPrice)}
+                          </td>
+                          <td className="align-right money" style={{ fontWeight: 650 }}>
+                            {formatMoney(tier.extPrice)}
+                          </td>
+                          <td className="align-right mono">{tier.leadDays}d</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* Unified Quotes & Mirrored Books Estimates Table */}
+          <div className="card" data-testid="unified-quotes-card">
+            <div className="card-header">
+              <h2 className="card-title">
+                <FileText size={14} />
+                <span>Saved Quotes &amp; Customer Estimates</span>
+              </h2>
+              <span className="badge badge-teal mono">{unifiedQuotes.length} total</span>
+            </div>
+            {unifiedQuotes.length === 0 ? (
+              <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
+                No quotes or estimates saved yet. Save a quote above or create an estimate in Books → Money In.
+              </div>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Quote #</th>
+                      <th>Customer &amp; Title</th>
+                      <th>Type</th>
+                      <th className="align-right">Value / Tiers</th>
+                      <th>Status</th>
+                      <th className="align-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {unifiedQuotes.map((q) => {
+                      const alreadyConverted =
+                        q.status === "converted" || Boolean(q.convertedSoId);
+                      return (
+                        <tr
+                          key={q.id}
+                          onClick={() =>
+                            inspect({
+                              id: q.id,
+                              kind:
+                                q.source === "books_estimate"
+                                  ? "Customer Estimate"
+                                  : "Sales Quote",
+                              area: "operations",
+                              title: q.title,
+                              subtitle: q.customerName,
+                              status: {
+                                label: q.status,
+                                tone: alreadyConverted ? "green" : "teal",
+                              },
+                              deepLink: `bomcad://${activeTenant}/operations/sales/quotes/${q.id}`,
+                              sections: [
+                                {
+                                  title: "Quote Details",
+                                  items: [
+                                    { label: "Customer", value: q.customerName },
+                                    { label: "Quote Date", value: q.date || "—", mono: true },
+                                    { label: "Valid Until", value: q.validUntil || "—", mono: true },
+                                    { label: "Pricing", value: q.totalDisplay, mono: true },
+                                    ...(q.convertedSoId
+                                      ? [{ label: "Linked Sales Order", value: q.convertedSoId, mono: true }]
+                                      : []),
+                                  ],
+                                },
+                              ],
+                            })
+                          }
+                        >
+                          <td className="mono" style={{ fontWeight: 700 }}>
+                            {q.id}
+                          </td>
+                          <td>
+                            <div style={{ fontWeight: 600 }}>{q.title}</div>
+                            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                              {q.customerName}
+                              {q.date ? ` · ${q.date}` : ""}
+                              {q.convertedSoId ? ` · Order ${q.convertedSoId}` : ""}
+                            </div>
+                          </td>
+                          <td>
+                            <span
+                              className={`badge ${
+                                q.source === "books_estimate"
+                                  ? "badge-blue"
+                                  : q.mode === "mutually_exclusive_qty_breaks"
+                                    ? "badge-teal"
+                                    : "badge-neutral"
+                              }`}
+                            >
+                              {q.source === "books_estimate"
+                                ? "Books Estimate"
+                                : q.mode === "mutually_exclusive_qty_breaks"
+                                  ? "Qty-Break Quote"
+                                  : "Standard Quote"}
+                            </span>
+                          </td>
+                          <td className="align-right mono money">{q.totalDisplay}</td>
+                          <td>
+                            <span
+                              className={`badge ${
+                                alreadyConverted || q.status === "approved"
+                                  ? "badge-green"
+                                  : "badge-neutral"
+                              }`}
+                            >
+                              {q.status}
+                            </span>
+                          </td>
+                          <td className="align-right">
+                            <div
+                              style={{ display: "inline-flex", gap: 4 }}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                disabled={alreadyConverted || !isLiveServerConnected}
+                                onClick={() => {
+                                  setAwardQuoteTarget({
+                                    id: q.id,
+                                    title: q.title,
+                                    source: q.source,
+                                    mode: q.mode,
+                                    customerId: q.customerId,
+                                    lines: q.lines,
+                                    options: q.qtyOptions,
+                                  });
+                                  if (q.qtyOptions[0]) setAwardSelectedQty(q.qtyOptions[0].qty);
+                                  else setAwardSelectedQty(q.lines[0]?.qty ?? "1");
+                                  setAwardCreateWo(q.mode === "mutually_exclusive_qty_breaks");
+                                }}
+                              >
+                                <Award size={11} />
+                                <span>Award</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn"
+                                onClick={async () => {
+                                  try {
+                                    const isMaster = (quotesQuery.data?.quotes ?? []).some(
+                                      (mq) => String(mq.id ?? "") === q.id,
+                                    );
+                                    if (isMaster) {
+                                      const pdf = await bomcadApi.downloadSalesQuotePdf(
+                                        activeTenant,
+                                        q.id,
+                                        { company: activeCompany },
+                                      );
+                                      triggerBlobDownload(pdf.blob, pdf.filename);
+                                      pushToast({ tone: "ok", title: `Downloaded ${pdf.filename}` });
+                                    } else {
+                                      const custObj = customerMap.get(q.customerId);
+                                      const addr =
+                                        custObj?.billing_address ?? custObj?.shipping_address;
+                                      const pdf = await bomcadApi.downloadQuotePdf(activeTenant, {
+                                        quote_number: q.id,
+                                        quote_date: q.date || todayIsoDate(),
+                                        valid_until: q.validUntil || addDaysIso(todayIsoDate(), 30),
+                                        currency: "USD",
+                                        customer: {
+                                          name: q.customerName || "Customer",
+                                          street: addr?.street || "100 Main St",
+                                          city: addr?.city || "Austin",
+                                          state: addr?.state || "TX",
+                                          postal_code: addr?.postal_code || "78701",
+                                          country_iso2: addr?.country_iso2 || "US",
+                                        },
+                                        project_title: q.title,
+                                        pricing: {
+                                          mode: "line_items",
+                                          lines: q.lines.map((l, idx) => ({
+                                            line_no: l.line_no || (idx + 1) * 10,
+                                            item_code: l.item_id,
+                                            description: l.description || q.title,
+                                            quantity: l.qty || "1",
+                                            unit: l.unit.toUpperCase(),
+                                            unit_price: parseDecimal(l.unit_price).toFixed(2),
+                                            taxable: true,
+                                          })),
+                                        },
+                                      });
+                                      triggerBlobDownload(pdf.blob, pdf.filename);
+                                      pushToast({ tone: "ok", title: `Downloaded ${pdf.filename}` });
+                                    }
+                                  } catch (err) {
+                                    reportApiError(`Download quote ${q.id} PDF`, err);
+                                  }
+                                }}
+                              >
+                                <Download size={11} />
+                                <span>PDF</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+       * TAB 3: 3D VARIANT CONFIGURATOR
+       * ===================================================================== */}
+      {subtab === "configurator" && (
+        <div
+          data-testid="sales-configurator-panel"
+          style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
+        >
+          {!isLiveServerConnected ? (
+            <div className="card">
+              <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
+                Connect to your live workspace to configure product variants, run real 3D fit &amp; clearance checks, and generate configured sales orders.
+              </div>
+            </div>
+          ) : configuratorFamiliesQuery.isLoading ? (
+            <div className="card">
+              <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
+                Loading configurable product families…
+              </div>
+            </div>
+          ) : configuratorFamilies.length === 0 ? (
+            <div className="card">
+              <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
+                No configurable product families are available in this workspace yet.
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Product Family Selector Cards */}
+              <div className="kpi-grid">
+                {configuratorFamilies.map((fam) => {
+                  const selected = fam.family_id === activeFamily?.family_id;
+                  return (
+                    <div
+                      key={fam.family_id}
+                      className={`kpi-card${selected ? " selected" : ""}`}
+                      data-testid={`configurator-family-${fam.family_id}`}
+                      onClick={() => handleSelectFamily(fam.family_id)}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", gap: 6, alignItems: "center" }}>
+                        <span className="mono" style={{ fontWeight: 700, fontSize: "var(--text-md)" }}>
+                          {fam.family_id}
+                        </span>
+                        <span className="badge badge-teal mono">Rev {fam.revision}</span>
+                      </div>
+                      <div style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>{fam.name}</div>
+                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                        {fam.description}
+                      </div>
+                      <div className="kpi-sub mono">
+                        Base {formatMoney(fam.base_price, fam.currency)} · {fam.super_bom_items} BOM parts ·{" "}
+                        {fam.super_routing_ops} ops
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Dynamic Option Pickers */}
+              {activeFamily && (
+                <div className="card">
+                  <div className="card-header">
+                    <h2 className="card-title">
+                      <Sliders size={14} />
+                      <span>Configure {activeFamily.name}</span>
+                    </h2>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      data-testid="configurator-run-btn"
+                      disabled={configuringVariant}
+                      onClick={() => void handleRunConfigurator()}
+                    >
+                      <Box size={13} />
+                      <span>
+                        {configuringVariant ? "Checking 3D Fit…" : "Configure & Check 3D Fit"}
+                      </span>
+                    </button>
+                  </div>
+                  <div className="card-body form-grid">
+                    {parsedFamilyCharacteristics.map((ch) => {
+                      const curVal = configSelections[ch.name] ?? ch.defaultValue;
+                      return (
+                        <div className="field" key={ch.name}>
+                          <label htmlFor={`cfg-opt-${ch.name}`}>
+                            {ch.label}
+                            {ch.unit ? ` (${ch.unit})` : ""}
+                          </label>
+                          {ch.kind === "enum" ? (
+                            <select
+                              id={`cfg-opt-${ch.name}`}
+                              data-testid={`cfg-opt-${ch.name}`}
+                              className="select"
+                              value={String(curVal)}
+                              onChange={(e) =>
+                                setConfigSelections((prev) => ({
+                                  ...prev,
+                                  [ch.name]: e.target.value,
+                                }))
+                              }
+                            >
+                              {ch.enumOptions.map((opt) => (
+                                <option key={opt} value={opt}>
+                                  {opt}
+                                </option>
+                              ))}
+                            </select>
+                          ) : ch.kind === "bool" ? (
+                            <label
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 8,
+                                paddingTop: 6,
+                                fontWeight: 500,
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              <input
+                                id={`cfg-opt-${ch.name}`}
+                                data-testid={`cfg-opt-${ch.name}`}
+                                type="checkbox"
+                                checked={Boolean(curVal)}
+                                onChange={(e) =>
+                                  setConfigSelections((prev) => ({
+                                    ...prev,
+                                    [ch.name]: e.target.checked,
+                                  }))
+                                }
+                              />
+                              <span>{Boolean(curVal) ? "Included" : "Not included"}</span>
+                            </label>
+                          ) : (
+                            <div>
+                              <input
+                                id={`cfg-opt-${ch.name}`}
+                                data-testid={`cfg-opt-${ch.name}`}
+                                type="number"
+                                min={ch.min}
+                                max={ch.max}
+                                step={ch.step ?? (ch.kind === "int_range" ? 1 : "any")}
+                                className="input mono num"
+                                value={String(curVal)}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  setConfigSelections((prev) => ({
+                                    ...prev,
+                                    [ch.name]:
+                                      ch.kind === "int_range"
+                                        ? Number.parseInt(raw, 10) || ch.min || 0
+                                        : Number.parseFloat(raw) || ch.min || 0,
+                                  }));
+                                }}
+                              />
+                              {ch.min !== undefined && ch.max !== undefined && (
+                                <div
+                                  style={{
+                                    fontSize: "var(--text-xs)",
+                                    color: "var(--text-muted)",
+                                    marginTop: 2,
+                                  }}
+                                >
+                                  Range: {ch.min} – {ch.max}
+                                  {ch.unit ? ` ${ch.unit}` : ""}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+
+                    <div className="field">
+                      <label htmlFor="cfg-qty">Order Quantity</label>
+                      <input
+                        id="cfg-qty"
+                        data-testid="configurator-qty-input"
+                        type="number"
+                        min={1}
+                        className="input mono num"
+                        value={configQty}
+                        onChange={(e) => setConfigQty(Math.max(1, Number(e.target.value) || 1))}
+                      />
+                    </div>
+
+                    <div className="field">
+                      <label htmlFor="cfg-customer">Customer (Optional)</label>
+                      <select
+                        id="cfg-customer"
+                        className="select"
+                        value={configCustomerId}
+                        onChange={(e) => setConfigCustomerId(e.target.value)}
+                      >
+                        <option value="">Select customer later…</option>
+                        {liveCustomers.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.data.name} ({c.data.code || c.id})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Live Configuration Result: 3D Model + Commercial Summary + Fit & BOM */}
+              {configResult && (
+                <div
+                  data-testid="configurator-result-panel"
+                  style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
+                >
+                  {/* Verdict Banner */}
+                  {configResult.status === "verified" ? (
+                    <div
+                      className="blocker-banner blocker-banner--ok"
+                      data-testid="configurator-verdict-verified"
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <ShieldCheck size={16} style={{ color: "var(--status-green)", flexShrink: 0 }} />
+                        <div>
+                          <div className="blocker-banner-title">
+                            3D Fit &amp; Product Rules Passed — {configResult.configured_sku}
+                          </div>
+                          <div className="blocker-banner-detail">
+                            All geometry clearance checks passed ({(configResult.fit_results ?? []).length} check
+                            {(configResult.fit_results ?? []).length === 1 ? "" : "s"}). Ready to create a Sales Order.
+                          </div>
+                        </div>
+                      </div>
+                      <div className="blocker-banner-actions">
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          data-testid="configurator-create-order-btn"
+                          onClick={handleCreateOrderFromConfig}
+                        >
+                          <ShoppingCart size={13} />
+                          <span>Create Order from Configuration</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div
+                      className="blocker-banner blocker-banner--error"
+                      data-testid="configurator-verdict-blocked"
+                    >
+                      <div style={{ flex: 1 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <AlertTriangle size={15} style={{ color: "var(--status-red)" }} />
+                          <span className="blocker-banner-title">
+                            {configResult.status === "blocked_by_geometry"
+                              ? "3D Fit Issue Found — Assembly Cannot Be Ordered As Configured"
+                              : "Incompatible Option Combination"}
+                          </span>
+                        </div>
+                        {configResult.error && (
+                          <div className="blocker-banner-detail">{configResult.error}</div>
+                        )}
+                        {(configResult.violations ?? []).map((v, idx) => (
+                          <div key={idx} className="blocker-banner-detail" style={{ marginTop: 4 }}>
+                            <strong>{String(v.name ?? v.rule_id ?? "Issue")}:</strong>{" "}
+                            {String(v.summary ?? v.explanation ?? "")}
+                            {v.recommendation ? ` — ${String(v.recommendation)}` : ""}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 3D Viewer + Commercial Breakdown */}
+                  <div className="grid-2">
+                    <div className="card">
+                      <div className="card-header">
+                        <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
+                          <Box size={13} />
+                          <span>Live 3D Configured Assembly</span>
+                        </h3>
+                        {configResult.solid_count != null && (
+                          <span className="badge badge-neutral mono">
+                            {configResult.solid_count} solids · {configResult.triangle_count ?? 0} tris
+                          </span>
+                        )}
+                      </div>
+                      <div className="card-body" style={{ padding: 0 }}>
+                        {configResult.mesh_url || configResult.file_id ? (
+                          <BomcadViewer3D
+                            src={configResult.mesh_url ?? undefined}
+                            tenant={activeTenant}
+                            fileId={configResult.file_id ?? undefined}
+                            fileName={`${configResult.configured_sku ?? configResult.family_id}.mesh`}
+                            theme={theme}
+                            selectedSolid={selectedConfigSolid}
+                            height={380}
+                            onSelectSolid={(detail) => {
+                              setSelectedConfigSolid(detail.solid);
+                              if (detail.solid) {
+                                inspect({
+                                  id: `${configResult.configured_sku ?? configResult.family_id}:${detail.solid}`,
+                                  kind: "Configured 3D Solid",
+                                  area: "operations",
+                                  title: detail.solid,
+                                  status: {
+                                    label: configResult.status === "verified" ? "Verified" : "Check Fit",
+                                    tone: configResult.status === "verified" ? "green" : "red",
+                                  },
+                                  deepLink: `bomcad://${activeTenant}/operations/sales/configurator/${configResult.family_id}/${detail.solid}`,
+                                  sections: [
+                                    {
+                                      title: "3D Component",
+                                      items: [
+                                        { label: "Solid Name", value: detail.solid, mono: true },
+                                        {
+                                          label: "Triangles",
+                                          value: String(detail.triangles ?? "—"),
+                                          mono: true,
+                                        },
+                                      ],
+                                    },
+                                  ],
+                                });
+                              }
+                            }}
+                          />
+                        ) : (
+                          <div
+                            style={{
+                              height: 320,
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              padding: 24,
+                              color: "var(--text-muted)",
+                              fontSize: "var(--text-sm)",
+                              textAlign: "center",
+                            }}
+                          >
+                            Adjust the conflicting option selections above and click Configure &amp; Check 3D Fit to generate the 3D assembly.
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="card">
+                      <div className="card-header">
+                        <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
+                          <Calculator size={13} />
+                          <span>Pricing, Margin &amp; Delivery</span>
+                        </h3>
+                        {configResult.configured_sku && (
+                          <span className="badge badge-teal mono" data-testid="configurator-sku">
+                            {configResult.configured_sku}
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        className="card-body"
+                        style={{ display: "flex", flexDirection: "column", gap: 12 }}
+                      >
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                            gap: 10,
+                          }}
+                        >
+                          <div className="kpi-card" style={{ cursor: "default" }}>
+                            <span className="kpi-label">Unit Price</span>
+                            <span className="kpi-value mono money">
+                              {configResult.unit_price
+                                ? fmtCcy(configResult.unit_price, configResult.currency)
+                                : "—"}
+                            </span>
+                            <span className="kpi-sub">
+                              Qty {configResult.qty} {configResult.currency}
+                            </span>
+                          </div>
+                          <div className="kpi-card" style={{ cursor: "default" }}>
+                            <span className="kpi-label">Extended Price</span>
+                            <span className="kpi-value mono money" style={{ color: "var(--accent)" }}>
+                              {configResult.extended_price
+                                ? fmtCcy(configResult.extended_price, configResult.currency)
+                                : "—"}
+                            </span>
+                            <span className="kpi-sub">
+                              {configResult.extended_cost
+                                ? `Est. Cost ${fmtCcy(configResult.extended_cost, configResult.currency)}`
+                                : "Configured total"}
+                            </span>
+                          </div>
+                          <div className="kpi-card" style={{ cursor: "default" }}>
+                            <span className="kpi-label">Gross Margin</span>
+                            <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
+                              {configResult.margin_pct
+                                ? `${parseDecimal(configResult.margin_pct).toFixed(1)}%`
+                                : "—"}
+                            </span>
+                            <span className="kpi-sub">Live BOM + routing roll-up</span>
+                          </div>
+                          <div className="kpi-card" style={{ cursor: "default" }}>
+                            <span className="kpi-label">Estimated Lead Time</span>
+                            <span className="kpi-value mono num">
+                              {configResult.lead_days != null ? `${configResult.lead_days} days` : "—"}
+                            </span>
+                            <span className="kpi-sub">
+                              {configResult.shop_lead_days != null
+                                ? `Includes ${configResult.shop_lead_days} shop days`
+                                : "Procurement + shop floor"}
+                            </span>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={!configResult.configured_sku || configResult.status !== "verified"}
+                          title={
+                            configResult.status !== "verified"
+                              ? "Resolve 3D fit or rule issues before creating an order."
+                              : "Pre-fill a new sales order with this configured SKU"
+                          }
+                          onClick={handleCreateOrderFromConfig}
+                        >
+                          <ShoppingCart size={14} />
+                          <span>Create Order from Configuration</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 3D Fit Checks Table */}
+                  {(configResult.fit_results ?? []).length > 0 && (
+                    <div className="card">
+                      <div className="card-header">
+                        <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
+                          <ShieldCheck size={13} />
+                          <span>3D Fit &amp; Clearance Checks</span>
+                        </h3>
+                        <span className="badge badge-neutral mono">
+                          {(configResult.fit_results ?? []).length} check
+                          {(configResult.fit_results ?? []).length === 1 ? "" : "s"}
+                        </span>
+                      </div>
+                      <div className="table-wrap">
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>Check</th>
+                              <th>Components</th>
+                              <th className="align-right">Measured Gap</th>
+                              <th>Verdict</th>
+                              <th>Summary</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {(configResult.fit_results ?? []).map((f, idx) => {
+                              const passed = Boolean(f.passed);
+                              const gapMm = Number(f.gap_mm ?? 0);
+                              const sideA = Array.isArray(f.side_a) ? f.side_a.join(", ") : "";
+                              const sideB = Array.isArray(f.side_b) ? f.side_b.join(", ") : "";
+                              return (
+                                <tr key={`${String(f.spec_id ?? idx)}`}>
+                                  <td style={{ fontWeight: 600 }}>{String(f.name ?? f.spec_id ?? `Check ${idx + 1}`)}</td>
+                                  <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                                    {sideA} ↔ {sideB}
+                                  </td>
+                                  <td className="align-right mono num">{gapMm.toFixed(2)} mm</td>
+                                  <td>
+                                    <span className={`badge ${passed ? "badge-green" : "badge-red"}`}>
+                                      {passed ? "Pass" : String(f.fit_state ?? "Clash")}
+                                    </span>
+                                  </td>
+                                  <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                                    {String(f.summary ?? "")}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Exploded BOM Lines */}
+                  {(configResult.bom_lines ?? []).length > 0 && (
+                    <div className="card">
+                      <div className="card-header">
+                        <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
+                          <Layers size={13} />
+                          <span>Exploded Variant Bill of Materials</span>
+                        </h3>
+                        <span className="badge badge-teal mono">
+                          {(configResult.bom_lines ?? []).length} component
+                          {(configResult.bom_lines ?? []).length === 1 ? "" : "s"}
+                        </span>
+                      </div>
+                      <div className="table-wrap">
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>Item</th>
+                              <th>Part</th>
+                              <th>Description</th>
+                              <th>Category</th>
+                              <th className="align-right">Qty</th>
+                              <th className="align-right">Unit Cost</th>
+                              <th className="align-right">Extended Cost</th>
+                              <th className="align-right">Lead</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {(configResult.bom_lines ?? []).map((bl, idx) => {
+                              const solidName =
+                                typeof bl.solid_name === "string" ? bl.solid_name : null;
+                              return (
+                                <tr
+                                  key={`${String(bl.item_no ?? idx)}-${String(bl.part_id ?? idx)}`}
+                                  onClick={() => {
+                                    if (solidName) setSelectedConfigSolid(solidName);
+                                  }}
+                                >
+                                  <td className="mono">{String(bl.item_no ?? (idx + 1) * 10)}</td>
+                                  <td className="mono" style={{ fontWeight: 650 }}>
+                                    {String(bl.part_id ?? "")}
+                                  </td>
+                                  <td>{String(bl.description ?? "")}</td>
+                                  <td>
+                                    <span className="badge badge-neutral">
+                                      {String(bl.category ?? "Component")}
+                                    </span>
+                                  </td>
+                                  <td className="align-right mono num">{formatQtyField(bl.qty)}</td>
+                                  <td className="align-right money">
+                                    {fmtCcy(bl.unit_cost, configResult.currency)}
+                                  </td>
+                                  <td className="align-right money" style={{ fontWeight: 650 }}>
+                                    {fmtCcy(bl.extended_cost, configResult.currency)}
+                                  </td>
+                                  <td className="align-right mono">
+                                    {bl.lead_time_days != null ? `${String(bl.lead_time_days)}d` : "—"}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* =====================================================================
+       * TAB 4: SAP SD SANDBOX (ONLY WHEN profileConfig.showHanaTabs IS TRUE)
+       * ===================================================================== */}
+      {subtab === "hana-sd" && profileConfig.showHanaTabs && (
+        <div
+          data-testid="hana-sales-panel"
+          style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
+        >
+          {hanaOrders.length === 0 || !selectedHanaOrder ? (
             <div className="card">
               <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
                 {hanaSalesQuery.isLoading
@@ -1788,7 +5607,7 @@ export function SalesCpqView() {
               {/* Order Selector Cards */}
               <div className="grid-3">
                 {hanaOrders.map((order) => {
-                  const active = order.vbeln === selectedOrder.vbeln;
+                  const active = order.vbeln === selectedHanaOrder.vbeln;
                   const released = isCreditReleased(order);
                   return (
                     <div
@@ -1797,7 +5616,9 @@ export function SalesCpqView() {
                       data-testid={`hana-so-card-${order.vbeln}`}
                       onClick={() => {
                         setSelectedOrderId(order.vbeln);
-                        if (order.lines[0]) inspectOrderLine(order, order.lines[0].posnr);
+                        const firstPosnr = order.lines[0]?.posnr ?? "000010";
+                        setSelectedHanaLinePosnr(firstPosnr);
+                        if (order.lines[0]) inspectHanaOrderLine(order, firstPosnr);
                       }}
                     >
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
@@ -1808,7 +5629,9 @@ export function SalesCpqView() {
                           {order.auart === "RE" ? "RETURN (RE)" : `${order.company} · ${order.currency}`}
                         </span>
                       </div>
-                      <div style={{ fontSize: "var(--text-sm)", fontWeight: 600 }}>{order.customerName}</div>
+                      <div style={{ fontSize: "var(--text-sm)", fontWeight: 600 }}>
+                        {order.customerName}
+                      </div>
                       <div className="mono num" style={{ fontSize: "var(--text-lg)", fontWeight: 700 }}>
                         {order.orderNetTotal}
                       </div>
@@ -1824,71 +5647,80 @@ export function SalesCpqView() {
                         {order.lifsk && <span className="badge badge-orange">LIFSK {order.lifsk}</span>}
                         {order.faksk && <span className="badge badge-amber">FAKSK {order.faksk}</span>}
                         {order.kmatConfig && <span className="badge badge-blue">KMAT · 4-Party VBPA</span>}
-                        {order.returnInfo && <span className="badge badge-orange">BWART 651 · ABGRU 04</span>}
+                        {order.returnInfo && (
+                          <span className="badge badge-orange">BWART 651 · ABGRU 04</span>
+                        )}
                       </div>
                     </div>
                   );
                 })}
               </div>
 
-              {/* Selected Order Header + Hold Badges + Simulate Release */}
+              {/* Selected Order Header + Hold Badges + Honest Simulate Release */}
               <div className="card">
                 <div className="card-header">
                   <div>
                     <h2 className="card-title">
                       <ShoppingCart size={14} />
                       <span>
-                        {selectedOrder.auart === "RE"
-                          ? `Return Order ${selectedOrder.vbeln}`
-                          : `Sales Order ${selectedOrder.vbeln}`}{" "}
-                        — {selectedOrder.customerName}
+                        {selectedHanaOrder.auart === "RE"
+                          ? `Return Order ${selectedHanaOrder.vbeln}`
+                          : `Sales Order ${selectedHanaOrder.vbeln}`}{" "}
+                        — {selectedHanaOrder.customerName}
                       </span>
                     </h2>
                     <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
-                      VKORG {selectedOrder.vkorg} · KNUMV {selectedOrder.knumv}
-                      {selectedOrder.vgbel ? ` · Ref Doc ${selectedOrder.vgbel}` : ""}
-                      {selectedOrder.zzEndUseProject
-                        ? ` · ZZ_END_USE_PROJECT=${selectedOrder.zzEndUseProject}`
+                      VKORG {selectedHanaOrder.vkorg} · KNUMV {selectedHanaOrder.knumv}
+                      {selectedHanaOrder.vgbel ? ` · Ref Doc ${selectedHanaOrder.vgbel}` : ""}
+                      {selectedHanaOrder.zzEndUseProject
+                        ? ` · ZZ_END_USE_PROJECT=${selectedHanaOrder.zzEndUseProject}`
                         : ""}
                     </div>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    {(selectedOrder.cmgst || selectedOrder.creditBlocked) &&
-                      (isCreditReleased(selectedOrder) ? (
+                    {(selectedHanaOrder.cmgst || selectedHanaOrder.creditBlocked) &&
+                      (isCreditReleased(selectedHanaOrder) ? (
                         <span className="badge badge-green" data-testid="hana-credit-status-badge">
                           <CheckCircle2 size={12} />
                           <span>CREDIT RELEASED (SANDBOX)</span>
                         </span>
-                      ) : selectedOrder.creditBlocked ? (
+                      ) : selectedHanaOrder.creditBlocked ? (
                         <span className="badge badge-red" data-testid="hana-credit-status-badge">
                           <ShieldAlert size={12} />
                           <span>
                             CREDIT BLOCKED
-                            {selectedOrder.creditOverLimit
-                              ? ` (${selectedOrder.creditOverLimit} over ${selectedOrder.creditLimit ?? ""})`
+                            {selectedHanaOrder.creditOverLimit
+                              ? ` (${selectedHanaOrder.creditOverLimit} over ${selectedHanaOrder.creditLimit ?? ""})`
                               : ""}
                           </span>
                         </span>
                       ) : null)}
-                    {selectedOrder.lifsk && (
-                      <span className="badge badge-orange">DELIVERY BLOCK {selectedOrder.lifsk}</span>
+                    {selectedHanaOrder.lifsk && (
+                      <span className="badge badge-orange">
+                        DELIVERY BLOCK {selectedHanaOrder.lifsk}
+                      </span>
                     )}
-                    {selectedOrder.faksk && (
-                      <span className="badge badge-amber">BILLING BLOCK {selectedOrder.faksk}</span>
+                    {selectedHanaOrder.faksk && (
+                      <span className="badge badge-amber">
+                        BILLING BLOCK {selectedHanaOrder.faksk}
+                      </span>
                     )}
-                    {(selectedOrder.cmgst || selectedOrder.creditBlocked) && (
+                    {(selectedHanaOrder.cmgst || selectedHanaOrder.creditBlocked) && (
                       <button
                         type="button"
                         className="btn btn-primary"
-                        data-testid={`simulate-credit-release-${selectedOrder.vbeln}`}
-                        disabled={isCreditReleased(selectedOrder) || releasingId === selectedOrder.vbeln}
-                        onClick={() => void handleSimulateRelease(selectedOrder)}
+                        data-testid={`simulate-credit-release-${selectedHanaOrder.vbeln}`}
+                        disabled={
+                          isCreditReleased(selectedHanaOrder) ||
+                          releasingId === selectedHanaOrder.vbeln
+                        }
+                        onClick={() => void handleSimulateRelease(selectedHanaOrder)}
                       >
                         <Unlock size={13} />
                         <span>
-                          {isCreditReleased(selectedOrder)
+                          {isCreditReleased(selectedHanaOrder)
                             ? "Credit Released"
-                            : releasingId === selectedOrder.vbeln
+                            : releasingId === selectedHanaOrder.vbeln
                               ? "Releasing…"
                               : "Simulate Release"}
                         </span>
@@ -1897,7 +5729,7 @@ export function SalesCpqView() {
                   </div>
                 </div>
 
-                {/* Order Lines Table (with struck-through ABGRU rejected line!) */}
+                {/* Order Lines Table (clicking ANY line updates selectedHanaLinePosnr + PRCD_ELEMENTS!) */}
                 <div className="table-wrap">
                   <table className="data-table">
                     <thead>
@@ -1913,98 +5745,142 @@ export function SalesCpqView() {
                       </tr>
                     </thead>
                     <tbody>
-                      {selectedOrder.lines.map((line) => (
-                        <tr
-                          key={line.posnr}
-                          className={line.rejectionCode ? "row-rejected" : undefined}
-                          data-testid={`hana-so-line-${selectedOrder.vbeln}-${line.posnr}`}
-                          onClick={() => inspectOrderLine(selectedOrder, line.posnr)}
-                        >
-                          <td className="mono">{line.posnr}</td>
-                          <td className="mono" style={{ fontWeight: 700 }}>{line.matnr}</td>
-                          <td>{line.description}</td>
-                          <td className="align-right mono num">{line.orderedQty} {line.unit}</td>
-                          <td className="align-right mono num">{line.shippedQty} {line.unit}</td>
-                          <td className="align-right mono num" style={{ fontWeight: 700 }}>{line.openQty} {line.unit}</td>
-                          <td className="align-right money" style={{ fontWeight: 700 }}>{line.netValue}</td>
-                          <td>
-                            <div className="no-strike" style={{ gap: 4, flexWrap: "wrap" }}>
-                              {line.rejectionCode && (
-                                <span className="badge badge-red mono">{line.rejectionLabel}</span>
-                              )}
-                              {line.deliveryBlock && (
-                                <span className="badge badge-orange mono">{line.deliveryBlock}</span>
-                              )}
-                              {line.zzTagNo && (
-                                <span className="badge badge-teal mono">ZZ_TAG_NO={line.zzTagNo}</span>
-                              )}
-                              {!line.rejectionCode && !line.deliveryBlock && !line.zzTagNo && (
-                                <span className="badge badge-green">Click for Waterfall</span>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
+                      {selectedHanaOrder.lines.map((line) => {
+                        const isLineSelected = activeHanaLine?.posnr === line.posnr;
+                        const rowClasses = [
+                          line.rejectionCode ? "row-rejected" : "",
+                          isLineSelected ? "selected" : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" ");
+                        return (
+                          <tr
+                            key={line.posnr}
+                            className={rowClasses || undefined}
+                            data-testid={`hana-so-line-${selectedHanaOrder.vbeln}-${line.posnr}`}
+                            onClick={() => inspectHanaOrderLine(selectedHanaOrder, line.posnr)}
+                          >
+                            <td className="mono">{line.posnr}</td>
+                            <td className="mono" style={{ fontWeight: 700 }}>
+                              {line.matnr}
+                            </td>
+                            <td>{line.description}</td>
+                            <td className="align-right mono num">
+                              {line.orderedQty} {line.unit}
+                            </td>
+                            <td className="align-right mono num">
+                              {line.shippedQty} {line.unit}
+                            </td>
+                            <td className="align-right mono num" style={{ fontWeight: 700 }}>
+                              {line.openQty} {line.unit}
+                            </td>
+                            <td className="align-right money" style={{ fontWeight: 700 }}>
+                              {line.netValue}
+                            </td>
+                            <td>
+                              <div className="no-strike" style={{ gap: 4, flexWrap: "wrap" }}>
+                                {line.rejectionCode && (
+                                  <span className="badge badge-red mono">{line.rejectionLabel}</span>
+                                )}
+                                {line.deliveryBlock && (
+                                  <span className="badge badge-orange mono">
+                                    {line.deliveryBlock}
+                                  </span>
+                                )}
+                                {line.zzTagNo && (
+                                  <span className="badge badge-teal mono">
+                                    ZZ_TAG_NO={line.zzTagNo}
+                                  </span>
+                                )}
+                                {!line.rejectionCode && !line.deliveryBlock && !line.zzTagNo && (
+                                  <span
+                                    className={`badge ${isLineSelected ? "badge-teal" : "badge-green"}`}
+                                  >
+                                    {isLineSelected ? "Viewing Waterfall" : "Click for Waterfall"}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
               </div>
 
               {/* Return & Credit Memo Dispute Card */}
-              {selectedOrder.returnInfo && (
+              {selectedHanaOrder.returnInfo && (
                 <div className="card" data-testid="hana-return-dispute-card">
                   <div className="card-header">
                     <h2 className="card-title">
                       <AlertTriangle size={14} style={{ color: "var(--status-orange)" }} />
                       <span>
-                        Return Disposition (BWART {selectedOrder.returnInfo.bwart}) &amp; Disputed Credit Memo ({selectedOrder.returnInfo.creditMemoId})
+                        Return Disposition (BWART {selectedHanaOrder.returnInfo.bwart}) &amp;
+                        Disputed Credit Memo ({selectedHanaOrder.returnInfo.creditMemoId})
                       </span>
                     </h2>
                     <span className="badge badge-green mono">
-                      Outbound MRP Demand: {selectedOrder.returnInfo.mrpOutboundDemand}
+                      Outbound MRP Demand: {selectedHanaOrder.returnInfo.mrpOutboundDemand}
                     </span>
                   </div>
                   <div className="card-body grid-3">
                     <div className="kpi-card">
                       <span className="kpi-label">Returns Stock Bucket</span>
                       <span className="kpi-value" style={{ fontSize: "var(--text-md)" }}>
-                        {selectedOrder.returnInfo.stockBucket}
+                        {selectedHanaOrder.returnInfo.stockBucket}
                       </span>
                       <span className="kpi-sub mono">
-                        Return Delivery {selectedOrder.returnInfo.returnDelivery} · Ref Invoice {selectedOrder.returnInfo.originalInvoice}
+                        Return Delivery {selectedHanaOrder.returnInfo.returnDelivery} · Ref Invoice{" "}
+                        {selectedHanaOrder.returnInfo.originalInvoice}
                       </span>
                     </div>
                     <div className="kpi-card">
                       <span className="kpi-label">Claimed vs Approved Net</span>
                       <span className="kpi-value mono num">
-                        {selectedOrder.returnInfo.claimedAmount} → {selectedOrder.returnInfo.netAfterRestock}
+                        {selectedHanaOrder.returnInfo.claimedAmount} →{" "}
+                        {selectedHanaOrder.returnInfo.netAfterRestock}
                       </span>
-                      <span className="kpi-sub mono">{selectedOrder.returnInfo.restockCondition}</span>
+                      <span className="kpi-sub mono">
+                        {selectedHanaOrder.returnInfo.restockCondition}
+                      </span>
                     </div>
                     <div className="kpi-card">
-                      <span className="kpi-label">Active ZRSK Dispute ({selectedOrder.returnInfo.creditMemoFaksk})</span>
-                      <span className="kpi-value mono num" style={{ color: "var(--status-red)" }}>
-                        {selectedOrder.returnInfo.disputeAmount}
+                      <span className="kpi-label">
+                        Active ZRSK Dispute ({selectedHanaOrder.returnInfo.creditMemoFaksk})
                       </span>
-                      <span className="kpi-sub mono">Pending QA verdict → VBRK {selectedOrder.returnInfo.pendingVbrk}</span>
+                      <span className="kpi-value mono num" style={{ color: "var(--status-red)" }}>
+                        {selectedHanaOrder.returnInfo.disputeAmount}
+                      </span>
+                      <span className="kpi-sub mono">
+                        Pending QA verdict → VBRK {selectedHanaOrder.returnInfo.pendingVbrk}
+                      </span>
                     </div>
                   </div>
                 </div>
               )}
 
-              {/* PRCD_ELEMENTS Pricing Waterfall + 4-Party VBPA Partner Strip */}
+              {/* Per-Line PRCD_ELEMENTS Pricing Waterfall + 4-Party VBPA Partner Strip */}
               <div className="grid-2">
                 <div className="card" data-testid="hana-pricing-waterfall">
                   <div className="card-header">
                     <h2 className="card-title">
                       <Layers size={14} />
-                      <span>PRCD_ELEMENTS Pricing Waterfall (KNUMV {selectedOrder.knumv})</span>
-                    </h2>
-                    {selectedOrder.marginPct && (
-                      <span className="badge badge-green mono num">
-                        VPRS Margin {selectedOrder.marginPct} ({selectedOrder.marginAmount})
+                      <span>
+                        PRCD_ELEMENTS Pricing Waterfall (KNUMV {selectedHanaOrder.knumv}
+                        {activeHanaLine ? ` · Line ${activeHanaLine.posnr}` : ""})
                       </span>
-                    )}
+                    </h2>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                      {activeHanaVprsCost && (
+                        <span className="badge badge-neutral mono">VPRS {activeHanaVprsCost}</span>
+                      )}
+                      {activeHanaMarginPct && (
+                        <span className="badge badge-green mono num">
+                          VPRS Margin {activeHanaMarginPct} ({activeHanaMarginAmount})
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <div className="table-wrap">
                     <table className="data-table">
@@ -2018,13 +5894,13 @@ export function SalesCpqView() {
                         </tr>
                       </thead>
                       <tbody>
-                        {selectedOrder.pricingWaterfall.map((step, idx) => (
+                        {activeHanaWaterfall.map((step, idx) => (
                           <tr
-                            key={`${step.step}-${step.kschl}-${idx}`}
+                            key={`${activeHanaLine?.posnr ?? "0"}-${step.step}-${step.kschl}-${idx}`}
                             className={step.isTotal ? "stmt-grand-row" : undefined}
                             onClick={() =>
-                              selectedOrder.lines[0] &&
-                              inspectOrderLine(selectedOrder, selectedOrder.lines[0].posnr)
+                              activeHanaLine &&
+                              inspectHanaOrderLine(selectedHanaOrder, activeHanaLine.posnr)
                             }
                           >
                             <td className="mono num">{step.step}</td>
@@ -2040,7 +5916,11 @@ export function SalesCpqView() {
                             <td className="align-right mono num">{step.rate}</td>
                             <td
                               className={`align-right money ${
-                                step.amount.startsWith("-") ? "money-neg" : step.isTotal ? "money-pos" : ""
+                                step.amount.startsWith("-")
+                                  ? "money-neg"
+                                  : step.isTotal
+                                    ? "money-pos"
+                                    : ""
                               }`}
                               style={{ fontWeight: step.isTotal ? 750 : 600 }}
                             >
@@ -2060,26 +5940,28 @@ export function SalesCpqView() {
                       <Users size={14} />
                       <span>4-Party VBPA Partner Functions (AG / WE / RE / RG)</span>
                     </h2>
-                    <span className="badge badge-teal mono">{selectedOrder.partners.length} roles</span>
+                    <span className="badge badge-teal mono">
+                      {selectedHanaOrder.partners.length} roles
+                    </span>
                   </div>
                   <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    {selectedOrder.partners.map((p, idx) => (
+                    {selectedHanaOrder.partners.map((p, idx) => (
                       <div
                         key={`${p.parvw}-${p.partnerId}-${idx}`}
                         onClick={() =>
                           inspect({
-                            id: `${selectedOrder.vbeln}:${p.parvw}:${p.partnerId}`,
+                            id: `${selectedHanaOrder.vbeln}:${p.parvw}:${p.partnerId}`,
                             kind: `VBPA Partner · ${p.role}`,
                             area: "operations",
                             title: `${p.parvw} ${p.role} — ${p.name}`,
                             status: { label: p.city, tone: "teal" },
-                            deepLink: `bomcad://${activeTenant}/operations/sales/vbpa/${selectedOrder.vbeln}/${p.parvw}`,
+                            deepLink: `bomcad://${activeTenant}/operations/sales/vbpa/${selectedHanaOrder.vbeln}/${p.parvw}`,
                             hanaLineageRef: isLiveServerConnected
-                              ? { entity: "sales_order", id: selectedOrder.vbeln }
+                              ? { entity: "sales_order", id: selectedHanaOrder.vbeln }
                               : undefined,
                             sapLineage: {
                               sourceTable: "VBPA / BUT000 / KNA1",
-                              sapKey: `${selectedOrder.vbeln} / ${p.parvw} / ${p.partnerId}`,
+                              sapKey: `${selectedHanaOrder.vbeln} / ${p.parvw} / ${p.partnerId}`,
                               mandt: isLiveServerConnected ? hanaMeta.mandt || "—" : "100",
                               zzExtensions: {
                                 PARVW: p.parvw,
@@ -2114,7 +5996,10 @@ export function SalesCpqView() {
                           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                             <span className="badge badge-teal mono">{p.parvw}</span>
                             <strong>{p.role}</strong>
-                            <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                            <span
+                              className="mono"
+                              style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
+                            >
                               {p.partnerId}
                             </span>
                           </div>
@@ -2129,19 +6014,21 @@ export function SalesCpqView() {
                 </div>
               </div>
 
-              {/* VBEP Schedule Lines + VBRK/VBRP Billing + FPLA/FPLT Milestones (live HANA data) */}
-              {(selectedOrder.scheduleLines.length > 0 ||
-                selectedOrder.billingDocs.length > 0 ||
-                selectedOrder.milestonePlans.length > 0) && (
+              {/* VBEP Schedule Lines + VBRK/VBRP Billing + FPLA/FPLT Milestones */}
+              {(selectedHanaOrder.scheduleLines.length > 0 ||
+                selectedHanaOrder.billingDocs.length > 0 ||
+                selectedHanaOrder.milestonePlans.length > 0) && (
                 <div className="grid-2">
-                  {selectedOrder.scheduleLines.length > 0 && (
+                  {selectedHanaOrder.scheduleLines.length > 0 && (
                     <div className="card" data-testid="hana-vbep-schedule">
                       <div className="card-header">
                         <h2 className="card-title">
                           <Calendar size={14} />
                           <span>VBEP Schedule Lines</span>
                         </h2>
-                        <span className="badge badge-teal mono">{selectedOrder.scheduleLines.length} lines</span>
+                        <span className="badge badge-teal mono">
+                          {selectedHanaOrder.scheduleLines.length} lines
+                        </span>
                       </div>
                       <div className="table-wrap">
                         <table className="data-table">
@@ -2155,9 +6042,11 @@ export function SalesCpqView() {
                             </tr>
                           </thead>
                           <tbody>
-                            {selectedOrder.scheduleLines.map((sl, idx) => (
+                            {selectedHanaOrder.scheduleLines.map((sl, idx) => (
                               <tr key={`${sl.posnr}-${sl.etenr}-${idx}`}>
-                                <td className="mono">{sl.posnr} / {sl.etenr}</td>
+                                <td className="mono">
+                                  {sl.posnr} / {sl.etenr}
+                                </td>
                                 <td className="mono">{sl.edatu}</td>
                                 <td className="align-right mono num">{sl.wmeng}</td>
                                 <td className="align-right mono num">{sl.bmeng}</td>
@@ -2170,7 +6059,8 @@ export function SalesCpqView() {
                     </div>
                   )}
 
-                  {(selectedOrder.billingDocs.length > 0 || selectedOrder.milestonePlans.length > 0) && (
+                  {(selectedHanaOrder.billingDocs.length > 0 ||
+                    selectedHanaOrder.milestonePlans.length > 0) && (
                     <div className="card" data-testid="hana-billing-milestones">
                       <div className="card-header">
                         <h2 className="card-title">
@@ -2178,7 +6068,8 @@ export function SalesCpqView() {
                           <span>VBRK / VBRP Billing &amp; FPLA / FPLT Milestones</span>
                         </h2>
                         <span className="badge badge-neutral mono">
-                          {selectedOrder.billingDocs.length} VBRK · {selectedOrder.milestonePlans.length} FPLT
+                          {selectedHanaOrder.billingDocs.length} VBRK ·{" "}
+                          {selectedHanaOrder.milestonePlans.length} FPLT
                         </span>
                       </div>
                       <div className="table-wrap">
@@ -2193,22 +6084,32 @@ export function SalesCpqView() {
                             </tr>
                           </thead>
                           <tbody>
-                            {selectedOrder.billingDocs.map((b) => (
+                            {selectedHanaOrder.billingDocs.map((b) => (
                               <tr key={b.vbeln}>
-                                <td className="mono" style={{ fontWeight: 650 }}>{b.vbeln}</td>
+                                <td className="mono" style={{ fontWeight: 650 }}>
+                                  {b.vbeln}
+                                </td>
                                 <td>VBRK {b.fkart}</td>
                                 <td className="mono">{b.fkdat}</td>
                                 <td className="align-right money">{b.netwr}</td>
-                                <td><span className="badge badge-green">{b.status}</span></td>
+                                <td>
+                                  <span className="badge badge-green">{b.status}</span>
+                                </td>
                               </tr>
                             ))}
-                            {selectedOrder.milestonePlans.map((m) => (
+                            {selectedHanaOrder.milestonePlans.map((m) => (
                               <tr key={`${m.fplnr}-${m.fpltr}`}>
-                                <td className="mono" style={{ fontWeight: 650 }}>{m.fplnr}/{m.fpltr}</td>
-                                <td>{m.description} ({m.pct})</td>
+                                <td className="mono" style={{ fontWeight: 650 }}>
+                                  {m.fplnr}/{m.fpltr}
+                                </td>
+                                <td>
+                                  {m.description} ({m.pct})
+                                </td>
                                 <td className="mono">{m.afdat}</td>
                                 <td className="align-right money">{m.amount}</td>
-                                <td><span className="badge badge-teal">{m.status}</span></td>
+                                <td>
+                                  <span className="badge badge-teal">{m.status}</span>
+                                </td>
                               </tr>
                             ))}
                           </tbody>
@@ -2219,45 +6120,52 @@ export function SalesCpqView() {
                 </div>
               )}
 
-              {/* KMAT Variant Configuration (CUOBJ / AUSP) */}
-              {selectedOrder.kmatConfig && (
+              {/* KMAT Variant Configuration */}
+              {selectedHanaOrder.kmatConfig && (
                 <div className="card" data-testid="hana-kmat-config">
                   <div className="card-header">
                     <h2 className="card-title">
                       <Sliders size={14} />
                       <span>
-                        CUOBJ / AUSP Variant Configuration — {selectedOrder.kmatConfig.material}
+                        CUOBJ / AUSP Variant Configuration — {selectedHanaOrder.kmatConfig.material}
                       </span>
                     </h2>
                     <div style={{ display: "flex", gap: 6 }}>
-                      <span className="badge badge-blue mono">CUOBJ {selectedOrder.kmatConfig.cuobj}</span>
-                      <span className="badge badge-teal mono">ZZ_TAG_NO={selectedOrder.kmatConfig.zzTagNo}</span>
+                      <span className="badge badge-blue mono">
+                        CUOBJ {selectedHanaOrder.kmatConfig.cuobj}
+                      </span>
+                      <span className="badge badge-teal mono">
+                        ZZ_TAG_NO={selectedHanaOrder.kmatConfig.zzTagNo}
+                      </span>
                     </div>
                   </div>
                   <div className="card-body kpi-grid">
-                    {selectedOrder.kmatConfig.characteristics.map((ch) => (
+                    {selectedHanaOrder.kmatConfig.characteristics.map((ch) => (
                       <div
                         key={ch.name}
                         className="kpi-card"
                         onClick={() =>
                           inspect({
-                            id: `${selectedOrder.kmatConfig!.cuobj}:${ch.name}`,
+                            id: `${selectedHanaOrder.kmatConfig!.cuobj}:${ch.name}`,
                             kind: "KMAT Characteristic (AUSP)",
                             area: "operations",
                             title: `${ch.name} = ${ch.value}`,
-                            status: { label: ch.surcharge ?? "Standard Spec", tone: ch.surcharge ? "orange" : "teal" },
-                            deepLink: `bomcad://${activeTenant}/operations/sales/kmat/${selectedOrder.kmatConfig!.cuobj}/${ch.name}`,
+                            status: {
+                              label: ch.surcharge ?? "Standard Spec",
+                              tone: ch.surcharge ? "orange" : "teal",
+                            },
+                            deepLink: `bomcad://${activeTenant}/operations/sales/kmat/${selectedHanaOrder.kmatConfig!.cuobj}/${ch.name}`,
                             hanaLineageRef: isLiveServerConnected
-                              ? { entity: "sales_order", id: selectedOrder.vbeln }
+                              ? { entity: "sales_order", id: selectedHanaOrder.vbeln }
                               : undefined,
                             sapLineage: {
                               sourceTable: "CABN / AUSP / INOB",
-                              sapKey: `CUOBJ ${selectedOrder.kmatConfig!.cuobj} · ${ch.name}`,
+                              sapKey: `CUOBJ ${selectedHanaOrder.kmatConfig!.cuobj} · ${ch.name}`,
                               mandt: isLiveServerConnected ? hanaMeta.mandt || "—" : "100",
                               zzExtensions: {
-                                ZZ_TAG_NO: selectedOrder.kmatConfig!.zzTagNo,
-                                ...(selectedOrder.zzEndUseProject
-                                  ? { ZZ_END_USE_PROJECT: selectedOrder.zzEndUseProject }
+                                ZZ_TAG_NO: selectedHanaOrder.kmatConfig!.zzTagNo,
+                                ...(selectedHanaOrder.zzEndUseProject
+                                  ? { ZZ_END_USE_PROJECT: selectedHanaOrder.zzEndUseProject }
                                   : {}),
                                 [ch.name]: ch.value,
                               },
@@ -2291,36 +6199,56 @@ export function SalesCpqView() {
                 <div className="card-header">
                   <h2 className="card-title">
                     <GitBranch size={14} />
-                    <span>VBFA Document Flow ({selectedOrder.vbfaFlow.length}-Hop Clickable Chain)</span>
+                    <span>
+                      VBFA Document Flow ({selectedHanaOrder.vbfaFlow.length}-Hop Clickable Chain)
+                    </span>
                   </h2>
-                  <span className="badge badge-neutral">Click any node to load SAP Lineage in Inspector</span>
+                  <span className="badge badge-neutral">
+                    Click any node to load SAP Lineage in Inspector
+                  </span>
                 </div>
                 <div className="card-body">
                   <div className="vbfa-chain">
-                    {selectedOrder.vbfaFlow.map((hop, idx) => (
+                    {selectedHanaOrder.vbfaFlow.map((hop, idx) => (
                       <div key={`${hop.docNumber}-${idx}`} style={{ display: "contents" }}>
                         <button
                           type="button"
                           className={`vbfa-node${selectedVbfaDoc === hop.docNumber ? " active" : ""}`}
                           data-testid={`vbfa-node-${hop.docNumber}`}
-                          onClick={() => inspectVbfaNode(selectedOrder, hop)}
+                          onClick={() => inspectVbfaNode(selectedHanaOrder, hop)}
                         >
-                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
-                            <span className="badge badge-teal mono">#{hop.seq} · {hop.vbtyp}</span>
-                            <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                          <div
+                            style={{
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              gap: 4,
+                            }}
+                          >
+                            <span className="badge badge-teal mono">
+                              #{hop.seq} · {hop.vbtyp}
+                            </span>
+                            <span
+                              className="mono"
+                              style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
+                            >
                               {hop.table}
                             </span>
                           </div>
                           <div className="mono" style={{ fontWeight: 700, fontSize: "var(--text-sm)" }}>
                             {hop.docNumber}
                           </div>
-                          <div style={{ fontWeight: 600, fontSize: "var(--text-xs)" }}>{hop.docType}</div>
+                          <div style={{ fontWeight: 600, fontSize: "var(--text-xs)" }}>
+                            {hop.docType}
+                          </div>
                           <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                             {hop.detail}
                           </div>
                         </button>
-                        {idx < selectedOrder.vbfaFlow.length - 1 && (
-                          <span className="vbfa-arrow" aria-hidden="true">→</span>
+                        {idx < selectedHanaOrder.vbfaFlow.length - 1 && (
+                          <span className="vbfa-arrow" aria-hidden="true">
+                            →
+                          </span>
                         )}
                       </div>
                     ))}
@@ -2332,12 +6260,306 @@ export function SalesCpqView() {
         </div>
       )}
 
-      {/* Award Quote -> Sales Order + Work Order + 50% Deposit Drawer */}
+      {/* =====================================================================
+       * MODALS & DRAWERS
+       * ===================================================================== */}
+
+      {/* Create / Edit Multi-Line Sales Order Modal */}
+      <SalesOrderModal
+        open={soModalOpen}
+        onClose={() => {
+          setSoModalOpen(false);
+          setEditingOrderEntry(null);
+          setSoPrefill(null);
+        }}
+        tenant={activeTenant}
+        company={activeCompany}
+        isLiveServerConnected={isLiveServerConnected}
+        customers={liveCustomers}
+        items={liveItems}
+        plants={livePlants}
+        editingOrder={editingOrderEntry}
+        prefill={soPrefill}
+        existingOrderCount={salesOrderEntries.length}
+        onSaved={(savedOrder, isEdit) => {
+          if (!isLiveServerConnected) {
+            setPreviewOrders((prev) =>
+              isEdit
+                ? prev.map((o) => (o.id === savedOrder.id ? savedOrder : o))
+                : [savedOrder, ...prev],
+            );
+          } else {
+            void Promise.all([
+              queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+              queryClient.invalidateQueries({
+                queryKey: ["sales-order-diagnostics", activeTenant],
+              }),
+              queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+            ]);
+          }
+          setSelectedSoId(savedOrder.id);
+          setSubtab("orders");
+          inspectSalesOrder(savedOrder);
+          pushToast({
+            tone: "ok",
+            title: isEdit
+              ? `Updated Sales Order ${savedOrder.id}`
+              : `Created Sales Order ${savedOrder.id}`,
+            detail: `${savedOrder.lines.length} line(s) · ${formatMoney(
+              computeOrderTotal(savedOrder),
+              savedOrder.currency,
+            )}`,
+          });
+        }}
+        onError={reportApiError}
+      />
+
+      {/* Manage Blocks & Credit Hold Drawer */}
+      <DrawerModal
+        open={Boolean(blocksTarget)}
+        onClose={() => setBlocksTarget(null)}
+        title={`Release Credit & Manage Holds — ${blocksTarget?.id ?? ""}`}
+        subtitle="Update delivery block, billing block, or credit release status. Every change is logged automatically in the order's notes."
+        width="sm"
+        testId="so-blocks-drawer"
+        footer={
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setBlocksTarget(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="so-blocks-form"
+              className="btn btn-primary"
+              data-testid="so-blocks-save-btn"
+              disabled={submittingBlocks}
+            >
+              <Unlock size={13} />
+              <span>{submittingBlocks ? "Saving…" : "Save Hold Changes"}</span>
+            </button>
+          </div>
+        }
+      >
+        <form
+          id="so-blocks-form"
+          onSubmit={(e) => void handleSaveBlocks(e)}
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
+        >
+          <div style={{ display: "flex", justifyContent: "flex-end" }}>
+            <button
+              type="button"
+              className="btn"
+              data-testid="so-blocks-clear-all-btn"
+              onClick={() => {
+                setBlockDeliveryInput("");
+                setBlockBillingInput("");
+                setBlockCreditStatus("released");
+                setBlockDepartment("Finance");
+                if (!blockReason.trim()) {
+                  setBlockReason("Cleared delivery/billing blocks and approved credit release.");
+                }
+              }}
+            >
+              <ShieldCheck size={13} />
+              <span>Clear All Holds &amp; Release Credit</span>
+            </button>
+          </div>
+          <div className="field">
+            <label htmlFor="so-block-credit-select">Credit Status</label>
+            <select
+              id="so-block-credit-select"
+              data-testid="so-block-credit-select"
+              className="select"
+              value={blockCreditStatus}
+              onChange={(e) =>
+                setBlockCreditStatus(e.target.value as "" | "ok" | "blocked" | "released")
+              }
+            >
+              <option value="">Default (Check customer credit limit)</option>
+              <option value="ok">OK — Clear order credit hold</option>
+              <option value="released">Released — Finance approved override</option>
+              <option value="blocked">Blocked — Hold order for credit review</option>
+            </select>
+          </div>
+
+          <div className="field">
+            <label htmlFor="so-block-delivery-input">Delivery Block</label>
+            <input
+              id="so-block-delivery-input"
+              data-testid="so-block-delivery-input"
+              className="input"
+              value={blockDeliveryInput}
+              onChange={(e) => setBlockDeliveryInput(e.target.value)}
+              placeholder="Leave blank to clear delivery block"
+            />
+            <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ fontSize: "var(--text-xs)", padding: "2px 6px" }}
+                onClick={() => setBlockDeliveryInput("")}
+              >
+                Clear block
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ fontSize: "var(--text-xs)", padding: "2px 6px" }}
+                onClick={() => setBlockDeliveryInput("Engineering Sign-Off Required")}
+              >
+                Engineering Sign-Off
+              </button>
+            </div>
+          </div>
+
+          <div className="field">
+            <label htmlFor="so-block-billing-input">Billing Block</label>
+            <input
+              id="so-block-billing-input"
+              data-testid="so-block-billing-input"
+              className="input"
+              value={blockBillingInput}
+              onChange={(e) => setBlockBillingInput(e.target.value)}
+              placeholder="Leave blank to clear billing block"
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="so-block-dept">Department</label>
+            <select
+              id="so-block-dept"
+              className="select"
+              value={blockDepartment}
+              onChange={(e) => setBlockDepartment(e.target.value)}
+            >
+              <option value="Finance">Finance</option>
+              <option value="Operations">Operations</option>
+              <option value="Sales">Sales</option>
+              <option value="Engineering">Engineering</option>
+            </select>
+          </div>
+
+          <div className="field">
+            <label htmlFor="so-block-reason">Reason (Recorded in Order Notes)</label>
+            <textarea
+              id="so-block-reason"
+              data-testid="so-block-reason-input"
+              className="textarea"
+              rows={3}
+              value={blockReason}
+              onChange={(e) => setBlockReason(e.target.value)}
+              placeholder="e.g. Wire deposit received; Finance approved shipment"
+            />
+          </div>
+        </form>
+      </DrawerModal>
+
+      {/* Reschedule Sales Order Drawer */}
+      <DrawerModal
+        open={Boolean(rescheduleTarget)}
+        onClose={() => setRescheduleTarget(null)}
+        title={`Reschedule ${rescheduleTarget?.id ?? ""}`}
+        subtitle="Update the requested ship date across this order and its line items."
+        width="sm"
+        testId="so-reschedule-drawer"
+        footer={
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setRescheduleTarget(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="so-reschedule-form"
+              className="btn btn-primary"
+              data-testid="so-reschedule-save-btn"
+              disabled={submittingReschedule}
+            >
+              <Calendar size={13} />
+              <span>{submittingReschedule ? "Saving…" : "Update Ship Date"}</span>
+            </button>
+          </div>
+        }
+      >
+        <form
+          id="so-reschedule-form"
+          onSubmit={(e) => void handleRescheduleOrder(e)}
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
+        >
+          <div className="field">
+            <label htmlFor="so-resched-date">New Requested Ship Date</label>
+            <input
+              id="so-resched-date"
+              data-testid="so-reschedule-date-input"
+              type="date"
+              className="input mono"
+              required
+              value={rescheduleDate}
+              onChange={(e) => setRescheduleDate(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="so-resched-reason">Reason (Optional)</label>
+            <input
+              id="so-resched-reason"
+              className="input"
+              value={rescheduleReason}
+              onChange={(e) => setRescheduleReason(e.target.value)}
+              placeholder="e.g. Customer requested later dock delivery"
+            />
+          </div>
+        </form>
+      </DrawerModal>
+
+      {/* Cancel Sales Order Confirmation Drawer */}
+      <DrawerModal
+        open={Boolean(cancelTarget)}
+        onClose={() => setCancelTarget(null)}
+        title={`Cancel Sales Order ${cancelTarget?.id ?? ""}`}
+        subtitle="Marks this order as cancelled. Orders with already-shipped quantities cannot be cancelled."
+        width="sm"
+        testId="so-cancel-drawer"
+        footer={
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setCancelTarget(null)}>
+              Keep Order
+            </button>
+            <button
+              type="submit"
+              form="so-cancel-form"
+              className="btn btn-danger"
+              data-testid="so-cancel-confirm-btn"
+              disabled={submittingCancel}
+            >
+              <XCircle size={13} />
+              <span>{submittingCancel ? "Cancelling…" : "Confirm Cancel Order"}</span>
+            </button>
+          </div>
+        }
+      >
+        <form
+          id="so-cancel-form"
+          onSubmit={(e) => void handleCancelOrder(e)}
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
+        >
+          <div className="field">
+            <label htmlFor="so-cancel-reason">Cancellation Reason</label>
+            <input
+              id="so-cancel-reason"
+              className="input"
+              value={cancelReason}
+              onChange={(e) => setCancelReason(e.target.value)}
+              placeholder="e.g. Customer cancelled purchase order"
+            />
+          </div>
+        </form>
+      </DrawerModal>
+
+      {/* Award Quote -> Sales Order + Optional Work Order Drawer */}
       <DrawerModal
         open={Boolean(awardQuoteTarget)}
         onClose={() => setAwardQuoteTarget(null)}
         title={`Award Quote ${awardQuoteTarget?.id ?? ""}`}
-        subtitle="Converts selected quantity tier into a Sales Order, optional Work Order, and deposit invoice."
+        subtitle="Converts this quote into a Sales Order with customer addresses and optional production work order."
         width="sm"
         testId="award-quote-drawer"
         footer={
@@ -2352,15 +6574,21 @@ export function SalesCpqView() {
               disabled={submittingAward}
             >
               <Award size={13} />
-              <span>{submittingAward ? "Awarding…" : "Award & Create SO + WO"}</span>
+              <span>
+                {submittingAward
+                  ? "Awarding…"
+                  : awardCreateWo
+                    ? "Award & Create SO + WO"
+                    : "Award & Create Sales Order"}
+              </span>
             </button>
           </div>
         }
       >
         <form id="award-quote-form" onSubmit={(e) => void handleAwardQuote(e)} className="form-grid">
-          <div className="field" style={{ gridColumn: "1 / -1" }}>
-            <label htmlFor="award-qty">Selected Break Quantity</label>
-            {awardQuoteTarget && awardQuoteTarget.options.length > 0 ? (
+          {awardQuoteTarget && awardQuoteTarget.options.length > 0 ? (
+            <div className="field" style={{ gridColumn: "1 / -1" }}>
+              <label htmlFor="award-qty">Selected Break Quantity</label>
               <select
                 id="award-qty"
                 className="input mono"
@@ -2373,16 +6601,31 @@ export function SalesCpqView() {
                   </option>
                 ))}
               </select>
-            ) : (
+            </div>
+          ) : (
+            <div className="field" style={{ gridColumn: "1 / -1" }}>
+              <label htmlFor="award-qty">Order Summary</label>
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-hairline)",
+                  fontSize: "var(--text-sm)",
+                }}
+              >
+                {awardQuoteTarget?.title} ({awardQuoteTarget?.lines.length ?? 0} line
+                {(awardQuoteTarget?.lines.length ?? 0) === 1 ? "" : "s"})
+              </div>
               <input
                 id="award-qty"
-                className="input mono num"
-                required
+                type="hidden"
                 value={awardSelectedQty}
                 onChange={(e) => setAwardSelectedQty(e.target.value)}
               />
-            )}
-          </div>
+            </div>
+          )}
+
           <div className="field" style={{ gridColumn: "1 / -1" }}>
             <label htmlFor="award-po">Customer PO Number</label>
             <input
@@ -2392,8 +6635,9 @@ export function SalesCpqView() {
               onChange={(e) => setAwardCustomerPo(e.target.value)}
             />
           </div>
+
           <div className="field">
-            <label htmlFor="award-deposit">Deposit Invoice (%)</label>
+            <label htmlFor="award-deposit">Customer Deposit (%)</label>
             <input
               id="award-deposit"
               type="number"
@@ -2404,6 +6648,7 @@ export function SalesCpqView() {
               onChange={(e) => setAwardDepositPct(e.target.value)}
             />
           </div>
+
           <div className="field" style={{ gridColumn: "1 / -1" }}>
             <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
               <input
@@ -2417,34 +6662,65 @@ export function SalesCpqView() {
         </form>
       </DrawerModal>
 
-      {/* Ship Sales Order Drawer (`POST /sales/orders/{id}/ship`) */}
+      {/* Ship Sales Order Drawer */}
       <DrawerModal
         open={Boolean(shipOrderTarget)}
-        onClose={() => setShipOrderTarget(null)}
+        onClose={() => {
+          setShipOrderTarget(null);
+          setShipErrorBanner(null);
+        }}
         title={`Ship Sales Order ${shipOrderTarget?.id ?? ""}`}
-        subtitle="Posts 601 goods issue, updates shipped quantities, and posts COGS GL entries atomically."
+        subtitle="Posts outbound shipment, reduces on-hand inventory, and records cost of goods sold."
         width="md"
         testId="ship-sales-order-drawer"
         footer={
           <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-            <button type="button" className="btn" onClick={() => setShipOrderTarget(null)}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setShipOrderTarget(null);
+                setShipErrorBanner(null);
+              }}
+            >
               Cancel
             </button>
             <button
               type="submit"
               form="ship-so-form"
               className="btn btn-primary"
+              data-testid="ship-so-submit-btn"
               disabled={submittingShip}
             >
               <Truck size={13} />
-              <span>{submittingShip ? "Shipping…" : "Post Shipment (601)"}</span>
+              <span>{submittingShip ? "Shipping…" : "Post Shipment"}</span>
             </button>
           </div>
         }
       >
         <form id="ship-so-form" onSubmit={(e) => void handleShipSalesOrder(e)} className="form-grid">
+          {shipErrorBanner && (
+            <div
+              className="blocker-banner blocker-banner--error"
+              role="alert"
+              style={{ gridColumn: "1 / -1" }}
+              data-testid="ship-order-error-banner"
+            >
+              <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+                <AlertTriangle
+                  size={15}
+                  style={{ color: "var(--status-red)", marginTop: 2, flexShrink: 0 }}
+                />
+                <div>
+                  <div className="blocker-banner-title">Shipment cannot be posted yet</div>
+                  <div className="blocker-banner-detail">{shipErrorBanner}</div>
+                </div>
+              </div>
+            </div>
+          )}
+
           <div className="field">
-            <label htmlFor="ship-date">Posting Date</label>
+            <label htmlFor="ship-date">Ship Date</label>
             <input
               id="ship-date"
               type="date"
@@ -2475,7 +6751,7 @@ export function SalesCpqView() {
               </thead>
               <tbody>
                 {(shipOrderTarget?.lines ?? []).map((l) => (
-                  <tr key={l.line_no}>
+                  <tr key={l.line_no} style={{ cursor: "default" }}>
                     <td className="mono">{l.line_no}</td>
                     <td className="mono">{l.item_id}</td>
                     <td className="align-right mono num">{l.qty_ordered}</td>
@@ -2484,6 +6760,7 @@ export function SalesCpqView() {
                       <input
                         type="number"
                         min={0}
+                        step="any"
                         className="input mono num"
                         style={{ width: 88 }}
                         value={shipLineQtys[l.line_no] ?? "0"}

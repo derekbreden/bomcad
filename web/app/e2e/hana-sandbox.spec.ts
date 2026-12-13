@@ -88,9 +88,9 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
     await expect(page.locator("main")).toContainText("PCL2");
 
     // =========================================================================
-    // 2. ELENA (Sales SD) — Operations -> Sales & CPQ
+    // 2. ELENA (Sales SD) — Operations -> Sales & Orders
     // =========================================================================
-    await opsNav.getByRole("button", { name: /Sales & CPQ/i }).click();
+    await opsNav.getByRole("button", { name: /Sales & Orders/i }).click();
     const salesPanel = page.getByTestId("hana-sales-panel");
     await expect(salesPanel).toBeVisible();
 
@@ -150,7 +150,7 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
     // =========================================================================
     // 3. KENJI (MRP/MM/PP/QM) — Inventory MMBE & Planning MD04 / EKBE / EORD
     // =========================================================================
-    await opsNav.getByRole("button", { name: /Inventory & Remnants/i }).click();
+    await opsNav.getByRole("button", { name: /Parts & Inventory/i }).click();
     const mmbeMatrix = page.getByTestId("hana-mmbe-matrix");
     await expect(mmbeMatrix).toBeVisible();
     await expect(page.getByTestId("batch-expired-B2025-041")).toHaveText("EXPIRED 2026-05-31");

@@ -47,6 +47,12 @@ export interface ProfileWorkspaceConfig {
   hiddenByDefaultRoutes: DestinationId[];
   primaryDestinationsByArea: Record<BomcadArea, DestinationId[]>;
   secondaryDestinationsByArea: Record<BomcadArea, DestinationId[]>;
+  /** True when the workspace uses the calm Books-first shell (`ag_farm` / `local_service` unless `showAllWorkspaces`). */
+  isCalmBooksFirst: boolean;
+  /** True when the company code badge (e.g. `US01`) should be shown in the sidebar header. */
+  showCompanyCodeBadge: boolean;
+  /** True when the Topbar `Agents` button should be displayed directly instead of inside the user menu. */
+  showTopbarAgentsButton: boolean;
   /** True when SAP HANA sandbox tabs should be visible for this tenant/profile. */
   showHanaTabs: boolean;
   /** True when the "(21)" entity count badge should be shown on Master Data. */
@@ -271,6 +277,8 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
       "books.assets-tax",
       "ops.overview",
       "ops.review",
+      "ops.inventory",
+      "ops.sales",
       "ops.master",
       "ops.integrations",
     ],
@@ -309,6 +317,7 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
       "ops.review",
       "ops.inventory",
       "ops.mes",
+      "ops.sales",
       "ops.master",
       "ops.integrations",
       "books.overview",
@@ -351,6 +360,7 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
       "eng.eco",
       "ops.overview",
       "ops.review",
+      "ops.planning",
       "ops.inventory",
       "ops.mes",
       "ops.quality",
@@ -448,6 +458,16 @@ export function getProfileConfig(
   // HANA tabs are visible ONLY when a live HANA sandbox is active or in offline HANA preview.
   const showHanaTabs = hasHanaSandbox || (!isLive && isOfflineHanaTenant);
 
+  const isCalmBooksFirst =
+    !showAll && (profile === "ag_farm" || profile === "local_service");
+  const showCompanyCodeBadge = showAll || profile === "enterprise_mfg";
+  const showTopbarAgentsButton =
+    !isLive ||
+    showAll ||
+    profile === "hardware_d2c" ||
+    profile === "cnc_job_shop" ||
+    profile === "enterprise_mfg";
+
   // Preserve offline preview default `"batch"` / `"routes"` on Money In for existing tests.
   const defaultMoneyInTab = !isLive ? "routes" : spec.defaultMoneyInTab;
   const defaultMoneyInSubtab = !isLive ? "batch" : spec.defaultMoneyInSubtab;
@@ -471,6 +491,9 @@ export function getProfileConfig(
       operations: ops.secondary,
       books: books.secondary,
     },
+    isCalmBooksFirst,
+    showCompanyCodeBadge,
+    showTopbarAgentsButton,
     showHanaTabs,
     showMasterCountBadge: !isLive || spec.showMasterCountBadge,
     showFuelTaxCredit: !isLive || spec.showFuelTaxCredit,

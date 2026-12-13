@@ -8,12 +8,14 @@ import {
   Ban,
   CheckCircle2,
   Database,
+  Flame,
   GitBranch,
   Lock,
   PackageCheck,
   Play,
   Plus,
   RefreshCw,
+  Split,
   Unlock,
   Wrench,
 } from "lucide-react";
@@ -110,6 +112,8 @@ interface Cm25Bar {
   dueDate?: string;
   outageId?: string;
   active?: boolean;
+  priority?: string;
+  isRush?: boolean;
 }
 
 interface Cm25WorkCenterRow {
@@ -734,14 +738,24 @@ function extractLiveCm25Board(
       String(op.plant_id ?? op.plant ?? ""),
       op.utilization_pct !== undefined ? parseDecimal(String(op.utilization_pct)) : undefined,
     );
-    const woId = op.work_order_id ? String(op.work_order_id) : undefined;
-    const ploId = op.planned_order_id ? String(op.planned_order_id) : undefined;
+    const woId = op.work_order_id
+      ? String(op.work_order_id)
+      : op.is_firm_work_order && op.order_id
+        ? String(op.order_id)
+        : undefined;
+    const ploId = op.planned_order_id
+      ? String(op.planned_order_id)
+      : !op.is_firm_work_order && op.order_id
+        ? String(op.order_id)
+        : undefined;
     const opSeq = op.op_seq !== undefined ? Number(op.op_seq) : op.seq !== undefined ? Number(op.seq) : 10;
     const docId = woId ?? ploId ?? String(op.order_id ?? op.id ?? `OP-${idx + 1}`);
     const partId = String(op.part_id ?? op.item_id ?? "");
     const startDate = String(op.start_date ?? op.scheduled_start ?? "");
     const dueDate = String(op.due_date ?? op.end_date ?? op.scheduled_end ?? "");
-    const durationMin = Number(op.duration_minutes ?? op.total_minutes ?? op.load_minutes ?? 0);
+    const durationMin = Number(op.duration_minutes ?? op.total_minutes ?? op.load_minutes ?? op.active_minutes ?? 0);
+    const priority = typeof op.priority === "string" ? op.priority : undefined;
+    const isRush = Boolean(op.is_rush) || (priority?.toLowerCase() === "rush");
     const barIndex = wc.bars.filter((b) => b.kind === "job").length;
     const startPct = Math.min(72, 4 + barIndex * 22);
     const widthPct = Math.max(14, Math.min(34, durationMin > 0 ? Math.round(durationMin / 20) : 20));
@@ -751,12 +765,14 @@ function extractLiveCm25Board(
       startPct,
       widthPct,
       kind: "job",
-      detail: `${startDate || "TBD"} → ${dueDate || "TBD"}${durationMin > 0 ? ` · ${durationMin} min` : ""}`,
+      detail: `${startDate || "TBD"} → ${dueDate || "TBD"}${durationMin > 0 ? ` · ${durationMin} min` : ""}${isRush ? " · RUSH" : ""}`,
       workOrderId: woId,
       plannedOrderId: ploId,
       opSeq,
       startDate,
       dueDate,
+      priority,
+      isRush,
     });
     if (wc.utilizationPct === 0) {
       wc.utilizationPct = Math.min(100, Math.round(35 + wc.bars.length * 18));
@@ -954,6 +970,12 @@ export function PlanningApsView() {
   } | null>(null);
   const [dispatchAltWc, setDispatchAltWc] = useState("");
   const [submittingDispatch, setSubmittingDispatch] = useState(false);
+
+  // Split Planned Order modal state (`POST /mrp/planned-orders/{id}/split`)
+  const [splittingRow, setSplittingRow] = useState<PlanningMd04Row | null>(null);
+  const [splitQty, setSplitQty] = useState("");
+  const [splitSecondDueDate, setSplitSecondDueDate] = useState("");
+  const [submittingSplit, setSubmittingSplit] = useState(false);
 
   // Forked What-If simulator parameters
   const [demandDeltaPct, setDemandDeltaPct] = useState(25);
@@ -1498,6 +1520,63 @@ export function PlanningApsView() {
     }
   };
 
+  const openSplitPlannedOrderModal = (row: PlanningMd04Row) => {
+    const total = Math.abs(row.deltaQty);
+    const half = Math.max(1, Math.floor(total / 2));
+    setSplittingRow(row);
+    setSplitQty(String(half));
+    setSplitSecondDueDate(row.date || addDaysIso(planningDate || todayIsoDate(), 5));
+  };
+
+  const handleSplitPlannedOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!splittingRow) return;
+    const total = Math.abs(splittingRow.deltaQty);
+    const splitNum = parseDecimal(splitQty);
+    if (splitNum <= 0 || splitNum >= total) {
+      pushToast({
+        tone: "error",
+        title: `Split quantity must be greater than 0 and less than ${total}`,
+      });
+      return;
+    }
+
+    setSubmittingSplit(true);
+    try {
+      if (isLiveServerConnected) {
+        const res = await bomcadApi.splitPlannedOrder(activeTenant, splittingRow.docRef, {
+          company: activeCompany,
+          plant: splittingRow.plant || plantFilter || undefined,
+          planning_date: planningDate || undefined,
+          split_qty: splitNum.toString(),
+          second_due_date: splitSecondDueDate.trim() || undefined,
+        });
+        await invalidatePlanningQueries();
+        const splitId = String(
+          res.split_planned_order_id ??
+            (res.split_planned_order as Record<string, unknown> | undefined)?.id ??
+            `${splittingRow.docRef}-S01`,
+        );
+        pushToast({
+          tone: "ok",
+          title: `Split ${splittingRow.docRef} → ${splitId}`,
+          detail: `Kept ${total - splitNum} EA on ${splittingRow.docRef} and moved ${splitNum} EA to ${splitId} (due ${splitSecondDueDate || splittingRow.date}).`,
+        });
+      } else {
+        pushToast({
+          tone: "ok",
+          title: `Split ${splittingRow.docRef} (${total - splitNum} + ${splitNum} EA)`,
+          detail: `Preview split scheduled for ${splitSecondDueDate || splittingRow.date}.`,
+        });
+      }
+      setSplittingRow(null);
+    } catch (err) {
+      reportApiError(`Split ${splittingRow.docRef}`, err);
+    } finally {
+      setSubmittingSplit(false);
+    }
+  };
+
   const handleBatchConvertSelected = async () => {
     const rowsToConvert = md04Rows.filter(
       (r) => r.mrpElement === "PlannedOrder" && selectedPloIds.has(r.docRef) && !convertedOrders.has(r.docRef),
@@ -2017,6 +2096,18 @@ export function PlanningApsView() {
                     <span>{r.firmed ? "Unfirm" : "Firm"}</span>
                   </button>
                 )}
+                {Math.abs(r.deltaQty) > 1 && (
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid={`split-plo-btn-${r.docRef}`}
+                    title="Split planned order into two lots"
+                    onClick={() => openSplitPlannedOrderModal(r)}
+                  >
+                    <Split size={11} />
+                    <span>Split</span>
+                  </button>
+                )}
               </div>
             );
           }
@@ -2313,6 +2404,10 @@ export function PlanningApsView() {
           <div className="card-header">
             <h2 className="card-title">CM25 Finite-Capacity Work Center Dispatch Board</h2>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <span className="rush-pill">
+                <Flame size={10} />
+                <span>RUSH Expedite</span>
+              </span>
               <span className="badge badge-teal">Scheduled Job</span>
               <span className="badge badge-red">Persistent PM Breakdown / Outage</span>
             </div>
@@ -2324,22 +2419,25 @@ export function PlanningApsView() {
               </div>
             ) : (
               ganttRows.map((wc) => {
-                const jobBars = wc.bars.filter((b) => b.kind === "job");
+                const jobBars = wc.bars
+                  .filter((b) => b.kind === "job")
+                  .sort((a, b) => Number(Boolean(b.isRush || b.priority?.toLowerCase() === "rush")) - Number(Boolean(a.isRush || a.priority?.toLowerCase() === "rush")));
                 const outageBars = wc.bars.filter((b) => b.kind === "pm-outage");
                 const renderSwimlaneBar = (bar: Cm25Bar) => {
                   const isOutage = bar.kind === "pm-outage";
+                  const isRush = !isOutage && Boolean(bar.isRush || bar.priority?.toLowerCase() === "rush");
                   const barLeft = Math.max(0, Math.min(92, bar.startPct));
                   const barWidth = Math.max(8, Math.min(100 - barLeft, bar.widthPct));
                   const onInspectBar = () => {
                     setSelectedId(bar.id);
                     inspect({
                       id: bar.id,
-                      kind: isOutage ? "Maintenance Breakdown" : "Scheduled Operation",
+                      kind: isOutage ? "Maintenance Breakdown" : isRush ? "Rush Scheduled Operation" : "Scheduled Operation",
                       area: "operations",
                       title: bar.label,
                       status: {
-                        label: isOutage ? "Machine Down" : "Scheduled",
-                        tone: isOutage ? "red" : "teal",
+                        label: isOutage ? "Machine Down" : isRush ? "RUSH" : "Scheduled",
+                        tone: isOutage || isRush ? "red" : "teal",
                       },
                       deepLink: `bomcad://${activeTenant}/operations/planning/cm25/${bar.id}`,
                       sections: [
@@ -2349,6 +2447,7 @@ export function PlanningApsView() {
                             { label: "Work Center", value: wc.workCenterId, mono: true },
                             { label: "Plant", value: wc.plant, mono: true },
                             { label: "Utilization", value: `${wc.utilizationPct}%`, mono: true },
+                            ...(isRush ? [{ label: "Priority", value: "RUSH — Top of Queue", tone: "red" as const }] : []),
                             { label: "Detail", value: bar.detail },
                           ],
                         },
@@ -2369,7 +2468,7 @@ export function PlanningApsView() {
                         border:
                           selectedId === bar.id
                             ? "1.5px solid var(--selection-amber)"
-                            : isOutage
+                            : isOutage || isRush
                               ? "1px solid var(--status-red)"
                               : "1px solid var(--border-hairline)",
                         background: isOutage ? "var(--bg-elevated)" : "var(--bg-card)",
@@ -2386,6 +2485,16 @@ export function PlanningApsView() {
                         }}
                       >
                         <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                          {isRush && (
+                            <span
+                              className="rush-pill"
+                              data-testid={`cm25-rush-pill-${bar.id}`}
+                              style={{ flexShrink: 0 }}
+                            >
+                              <Flame size={10} />
+                              <span>RUSH</span>
+                            </span>
+                          )}
                           <span
                             className={`badge ${isOutage ? "badge-red" : "badge-teal"}`}
                             style={{ flexShrink: 0, fontSize: 10 }}
@@ -2457,6 +2566,7 @@ export function PlanningApsView() {
                             top: 1,
                             bottom: 1,
                             padding: 0,
+                            ...(isRush ? { background: "var(--status-red)" } : {}),
                           }}
                         />
                       </div>
@@ -3745,6 +3855,69 @@ export function PlanningApsView() {
             />
           </div>
         </form>
+      </DrawerModal>
+
+      {/* Split Planned Order Modal (`POST /mrp/planned-orders/{id}/split`) */}
+      <DrawerModal
+        open={Boolean(splittingRow)}
+        onClose={() => setSplittingRow(null)}
+        title={splittingRow ? `Split Planned Order · ${splittingRow.docRef}` : "Split Planned Order"}
+        subtitle={
+          splittingRow
+            ? `${splittingRow.partId} · Total quantity ${Math.abs(splittingRow.deltaQty)} EA (Plant ${splittingRow.plant})`
+            : undefined
+        }
+        variant="modal"
+        width="sm"
+        testId="split-planned-order-modal"
+        footer={
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setSplittingRow(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="split-plo-form"
+              className="btn btn-primary"
+              data-testid="confirm-split-plo-btn"
+              disabled={submittingSplit}
+            >
+              <Split size={13} />
+              <span>{submittingSplit ? "Splitting…" : "Split Order"}</span>
+            </button>
+          </div>
+        }
+      >
+        {splittingRow && (
+          <form id="split-plo-form" onSubmit={(e) => void handleSplitPlannedOrder(e)} className="form-grid">
+            <div className="field" style={{ gridColumn: "1 / -1" }}>
+              <label htmlFor="split-plo-qty">Split Quantity for New Lot (must be &lt; {Math.abs(splittingRow.deltaQty)})</label>
+              <input
+                id="split-plo-qty"
+                className="input mono num"
+                required
+                value={splitQty}
+                onChange={(e) => setSplitQty(e.target.value)}
+              />
+              <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                Remaining on {splittingRow.docRef}:{" "}
+                <strong className="mono">
+                  {Math.max(0, Math.abs(splittingRow.deltaQty) - parseDecimal(splitQty))} EA
+                </strong>
+              </span>
+            </div>
+            <div className="field" style={{ gridColumn: "1 / -1" }}>
+              <label htmlFor="split-plo-due">Due Date for Split Lot</label>
+              <input
+                id="split-plo-due"
+                type="date"
+                className="input mono"
+                value={splitSecondDueDate}
+                onChange={(e) => setSplitSecondDueDate(e.target.value)}
+              />
+            </div>
+          </form>
+        )}
       </DrawerModal>
     </>
   );

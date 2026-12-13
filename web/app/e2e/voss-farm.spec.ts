@@ -65,7 +65,7 @@ test.describe("Voss Family Farm — Hierarchy, Dynamic P&L/BS, Inspector & 2x2 M
     await expect(totalOpexRow).toContainText("$113,450.00");
 
     // Full Expanded Balance Sheet: verify required GL accounts & balanced equation
-    await page.getByRole("button", { name: /^Balance Sheet$/i }).click();
+    await page.getByRole("tab", { name: /^Balance Sheet$/i }).click();
     const bsCard = page.getByTestId("balance-sheet-statement");
     await expect(bsCard).toBeVisible();
     await expect(bsCard).toContainText("Balanced: Assets == Liabilities + Equity");

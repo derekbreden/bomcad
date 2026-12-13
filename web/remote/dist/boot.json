@@ -1,5 +1,5 @@
 {
-  "version": "8f865905d8f9",
+  "version": "aaa156fe6816",
   "files": {
     "css": "/app/remote.css",
     "js": "/app/remote.js",
@@ -10,9 +10,9 @@
     "entry": "/app/web-app/index.html",
     "e2eeFrame": "/app/web-app/e2ee-frame.html",
     "files": [
-      "/app/web-app/assets/index-DCcjNqIC.css",
-      "/app/web-app/assets/index-Dq3u2l_T.js",
-      "/app/web-app/assets/vendor-icons-DJJDmQPc.js",
+      "/app/web-app/assets/index-DJrjj9ZI.css",
+      "/app/web-app/assets/index-DQJgTISW.js",
+      "/app/web-app/assets/vendor-icons-eS9_0OBz.js",
       "/app/web-app/assets/vendor-react-4vRT9Rwt.js",
       "/app/web-app/assets/vendor-tanstack-Ba1nPGsO.js",
       "/app/web-app/icon.svg",

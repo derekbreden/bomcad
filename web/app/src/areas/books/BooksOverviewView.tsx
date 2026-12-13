@@ -1,12 +1,18 @@
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
+  BookOpen,
   CheckCircle2,
+  Download,
   FileBarChart2,
+  FileSpreadsheet,
   Landmark,
+  ListTree,
   LogIn,
+  Receipt,
   RefreshCw,
   Scale,
   WifiOff,
@@ -14,9 +20,16 @@ import {
 import { bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DEMO_ACCOUNT_LINES, DEMO_BILLS, DEMO_INVOICES } from "../../data/demoWorkspace";
-import { formatMoney, parseDecimal, todayIsoDate, yearStartIsoDate } from "../../lib/format";
+import {
+  formatMoney,
+  parseDecimal,
+  todayIsoDate,
+  triggerBlobDownload,
+  yearStartIsoDate,
+} from "../../lib/format";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState } from "../../state/AppStateContext";
+import { QuickBooksImportModal } from "./components/QuickBooksImportModal";
 
 interface BooksOverviewViewProps {
   offlineQueuedCount: number;
@@ -32,7 +45,12 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
     liveAuthenticated,
     authUser,
     setAuthModalOpen,
+    pushToast,
+    reportApiError,
   } = useAppState();
+
+  const [downloadingBackup, setDownloadingBackup] = useState(false);
+  const [qbImportOpen, setQbImportOpen] = useState(false);
 
   const activeTenantObj = tenants.find((t) => t.slug === activeTenant);
   const profileConfig = getProfileConfig(activeTenantObj?.business_profile, {
@@ -210,23 +228,74 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
     ? profileConfig.copy.booksOverviewActionRoute
     : "books.money-in";
 
+  const handleDownloadBackup = async () => {
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: "Local backup requires a live workspace",
+        detail: "Sign in to your local Bomcad workspace to download a verified .tar.gz backup.",
+      });
+      return;
+    }
+    setDownloadingBackup(true);
+    try {
+      const res = await bomcadApi.downloadTenantBackup(activeTenant);
+      triggerBlobDownload(res.blob, res.filename);
+      pushToast({
+        tone: "ok",
+        title: `Downloaded Backup (${res.filename})`,
+        detail: res.sha256
+          ? `SHA-256: ${res.sha256.slice(0, 16)}… · Full workspace archive saved locally.`
+          : "Full workspace archive saved locally.",
+      });
+    } catch (err) {
+      reportApiError("Download local backup", err);
+    } finally {
+      setDownloadingBackup(false);
+    }
+  };
+
+  const openChartOfAccounts = () => {
+    try {
+      sessionStorage.setItem("bomcad.books.reportsTab", "chart-of-accounts");
+    } catch {
+      // Ignore storage restrictions
+    }
+    navigate("books.reports");
+  };
+
   return (
     <>
       <div className="view-header">
         <div>
           <h1 className="view-title">Books Overview</h1>
           <p className="view-subtitle">
-            Real-time double-entry ledger, cash position, receivables/payables, and CPA-ready financial statements.
+            Your everyday checkbook, open invoices and bills, financial reports, and local company backups.
           </p>
         </div>
-        <div className="view-actions">
-          <button type="button" className="btn" onClick={() => navigate(secondaryActionRoute)}>
-            <ArrowDownLeft size={13} />
-            <span>{secondaryActionLabel}</span>
+        <div className="view-actions" style={{ flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn"
+            disabled={downloadingBackup}
+            onClick={() => void handleDownloadBackup()}
+            data-testid="books-overview-backup-btn"
+          >
+            <Download size={13} />
+            <span>{downloadingBackup ? "Saving Backup…" : "Download Backup"}</span>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setQbImportOpen(true)}
+            data-testid="books-overview-qb-import-btn"
+          >
+            <FileSpreadsheet size={13} />
+            <span>Import from QuickBooks</span>
           </button>
           <button type="button" className="btn btn-primary" onClick={() => navigate("books.reports")}>
             <FileBarChart2 size={13} />
-            <span>Open P&L & Balance Sheet</span>
+            <span>Open P&amp;L &amp; Balance Sheet</span>
           </button>
         </div>
       </div>
@@ -251,8 +320,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
             <div>
-              <strong>Unable to load live Books overview ({formatApiError(liveError).title})</strong> —{" "}
-              {formatApiError(liveError).message}
+              <strong>Unable to load live Books overview</strong> — {formatApiError(liveError).message}
             </div>
           </div>
           <button
@@ -291,12 +359,13 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
             </div>
           </div>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <button type="button" className="btn" onClick={() => navigate("ops.integrations")}>
-              <span>Import QuickBooks</span>
+            <button type="button" className="btn" onClick={() => setQbImportOpen(true)}>
+              <FileSpreadsheet size={13} />
+              <span>Import from QuickBooks</span>
             </button>
             <button type="button" className="btn" onClick={() => navigate("books.banking")}>
               <Landmark size={13} />
-              <span>Import Bank CSV</span>
+              <span>Open Checkbook &amp; Bank</span>
             </button>
             <button type="button" className="btn btn-primary" onClick={() => navigate("books.money-in")}>
               <ArrowDownLeft size={13} />
@@ -358,6 +427,118 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
         </div>
       )}
 
+      {/* Calm Everyday Quick-Jump Actions */}
+      <div className="card" data-testid="books-quick-actions">
+        <div className="card-header">
+          <h2 className="card-title">Everyday Shortcuts</h2>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => navigate(secondaryActionRoute)}
+          >
+            <span>{secondaryActionLabel}</span>
+            <ArrowUpRight size={12} />
+          </button>
+        </div>
+        <div
+          className="card-body"
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+            gap: 10,
+          }}
+        >
+          <button
+            type="button"
+            className="btn"
+            style={{
+              height: "auto",
+              padding: "10px 12px",
+              justifyContent: "flex-start",
+              alignItems: "flex-start",
+              textAlign: "left",
+              gap: 10,
+            }}
+            onClick={() => navigate("books.banking")}
+            data-testid="books-quick-checkbook"
+          >
+            <BookOpen size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
+            <div>
+              <div style={{ fontWeight: 600 }}>Checkbook Register</div>
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", fontWeight: 400 }}>
+                Running balance, checks, deposits &amp; transfers
+              </div>
+            </div>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            style={{
+              height: "auto",
+              padding: "10px 12px",
+              justifyContent: "flex-start",
+              alignItems: "flex-start",
+              textAlign: "left",
+              gap: 10,
+            }}
+            onClick={openChartOfAccounts}
+            data-testid="books-quick-coa"
+          >
+            <ListTree size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
+            <div>
+              <div style={{ fontWeight: 600 }}>Chart of Accounts</div>
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", fontWeight: 400 }}>
+                Manage categories, balances &amp; account registers
+              </div>
+            </div>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            style={{
+              height: "auto",
+              padding: "10px 12px",
+              justifyContent: "flex-start",
+              alignItems: "flex-start",
+              textAlign: "left",
+              gap: 10,
+            }}
+            onClick={() => navigate("books.money-in")}
+            data-testid="books-quick-invoice"
+          >
+            <ArrowDownLeft size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
+            <div>
+              <div style={{ fontWeight: 600 }}>Send Invoice</div>
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", fontWeight: 400 }}>
+                Bill customers, record payments &amp; receipts
+              </div>
+            </div>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            style={{
+              height: "auto",
+              padding: "10px 12px",
+              justifyContent: "flex-start",
+              alignItems: "flex-start",
+              textAlign: "left",
+              gap: 10,
+            }}
+            onClick={() => navigate("books.money-out")}
+            data-testid="books-quick-bill-check"
+          >
+            <Receipt size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
+            <div>
+              <div style={{ fontWeight: 600 }}>Enter Bill / Write Check</div>
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", fontWeight: 400 }}>
+                Record supplier bills, pay checks &amp; track 1099s
+              </div>
+            </div>
+          </button>
+        </div>
+      </div>
+
       {offlineQueuedCount > 0 && (
         <div className="banner banner-warn">
           <WifiOff size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
@@ -383,30 +564,35 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
         </div>
         <div className="card">
           <div className="card-header">
-            <h2 className="card-title"><Landmark size={14} /><span>Banking & Recon</span></h2>
+            <h2 className="card-title"><Landmark size={14} /><span>Checkbook &amp; Bank</span></h2>
           </div>
           <div className="card-body">
             <p style={{ margin: "0 0 10px", fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              Undeposited Funds (1120) deposit batching ({formatMoney(undeposited)}) and bank, card, and LOC feed matching.
+              Checkbook register, Undeposited Funds (1120) batching ({formatMoney(undeposited)}), and bank or card statement reconciliation.
             </p>
-            <button type="button" className="btn" onClick={() => navigate("books.banking")}>Open Banking</button>
+            <button type="button" className="btn" onClick={() => navigate("books.banking")}>Open Checkbook &amp; Bank</button>
           </div>
         </div>
         <div className="card">
           <div className="card-header">
-            <h2 className="card-title"><Scale size={14} /><span>Assets, Loans & Tax</span></h2>
+            <h2 className="card-title"><Scale size={14} /><span>Assets, Loans &amp; Tax</span></h2>
           </div>
           <div className="card-body">
             <p style={{ margin: "0 0 10px", fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              MACRS fixed assets, term loans + LOC 2310, payroll tax liability 2230, and 50-state sales tax nexus.
+              Equipment depreciation, loans &amp; lines of credit, payroll tax liabilities, and multi-state sales tax tracking.
             </p>
             <button type="button" className="btn" onClick={() => navigate("books.assets-tax")}>
               <ArrowUpRight size={13} />
-              <span>Open Assets & Tax</span>
+              <span>Open Assets &amp; Tax</span>
             </button>
           </div>
         </div>
       </div>
+
+      <QuickBooksImportModal
+        open={qbImportOpen}
+        onClose={() => setQbImportOpen(false)}
+      />
     </>
   );
 }

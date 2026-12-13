@@ -423,30 +423,34 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
 
     renderLiveOps("ridgeway-cnc", "cnc_job_shop", <InventoryRemnantsView />);
 
+    // Screen 1 is now plain "Parts & Stock on Shelf" with honest non-lying restricted bucket badges
+    const shelfPanel = await screen.findByTestId("inv-shelf-panel");
     await waitFor(() => {
-      expect(screen.getByText("PART-QUAR-1")).toBeInTheDocument();
+      expect(within(shelfPanel).getByTestId("shelf-row-PART-QUAR-1")).toBeInTheDocument();
     });
 
     // Every restricted bucket decodes accurately and is NEVER mislabeled "Unrestricted"
-    const quarRow = screen.getByText("PART-QUAR-1").closest("tr")!;
+    const quarRow = within(shelfPanel).getByTestId("shelf-row-PART-QUAR-1");
     expect(quarRow.textContent).toContain("Quarantine");
     expect(quarRow.textContent).not.toContain("Unrestricted");
 
-    const estockRow = screen.getByText("PART-ESTOCK-2").closest("tr")!;
+    const estockRow = within(shelfPanel).getByTestId("shelf-row-PART-ESTOCK-2");
     expect(estockRow.textContent).toContain("Sales Order E-Stock");
     expect(estockRow.textContent).toContain("SO-7788");
     expect(estockRow.textContent).not.toContain("Unrestricted");
 
-    const subconRow = screen.getByText("PART-SUBCON-3").closest("tr")!;
+    const subconRow = within(shelfPanel).getByTestId("shelf-row-PART-SUBCON-3");
     expect(subconRow.textContent).toContain("At Subcontractor (O)");
     expect(subconRow.textContent).toContain("V-ANODIZE");
     expect(subconRow.textContent).not.toContain("Unrestricted");
 
-    // Honest Missing MTR badge when mtr_attachment_id is null
-    const noMtrRow = screen.getByText("REM-NO-MTR").closest("tr")!;
+    // Switch to Bar Remnants tab to verify honest Missing MTR badge & saw-cut wire contract
+    fireEvent.click(screen.getByTestId("inv-tab-remnants"));
+    const remnantsPanel = await screen.findByTestId("inv-remnants-panel");
+    const noMtrRow = (await within(remnantsPanel).findByText("REM-NO-MTR")).closest("tr")!;
     expect(noMtrRow.textContent).toContain("Missing MTR");
 
-    const withMtrRow = screen.getByText("REM-WITH-MTR").closest("tr")!;
+    const withMtrRow = within(remnantsPanel).getByText("REM-WITH-MTR").closest("tr")!;
     expect(withMtrRow.textContent).toContain("MTR-2026-88");
     expect(withMtrRow.textContent).not.toContain("Missing MTR");
 

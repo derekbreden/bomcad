@@ -5,10 +5,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AppStateProvider, useAppState } from "../../state/AppStateContext";
 import { ToastStack } from "../../components/ToastStack";
 import { BankingReconView } from "./BankingReconView";
+import { BooksOverviewView } from "./BooksOverviewView";
 import { MoneyOutView } from "./MoneyOutView";
 import { MoneyInView } from "./MoneyInView";
 import { AssetsLoansTaxView } from "./AssetsLoansTaxView";
 import { ReportsCpaView } from "./ReportsCpaView";
+import { AgDomainQuickPanel } from "./components/InvoiceModals";
+import { DisposeAssetModal } from "./components/AssetLoanFuelModals";
 import type { OfflineSyncState } from "../../offline/useOfflineSync";
 import type { BusinessProfile, TenantSummary } from "../../types/domain";
 
@@ -193,6 +196,10 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
 
     const { container } = renderLiveView("callahan-farm", "ag_farm", <BankingReconView />);
+
+    // Default Screen 1 is Checkbook Register; switch to Bank Feed & Recon tab to test statement matching
+    expect(screen.getByTestId("tab-checkbook-register")).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getByTestId("tab-bank-feed-recon"));
 
     await waitFor(() => {
       expect(screen.getByText("McMaster Supply (1100)")).toBeInTheDocument();
@@ -723,5 +730,431 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     const zipReq = requests.find((r) => r.path.endsWith("/exports/accountant/download"))!;
     const params = new URLSearchParams(zipReq.search);
     expect(params.get("profile")).toBe("ag_farm");
+  });
+
+  it("BankingReconView Screen 1 Checkbook Register queries /finance/journal and posts Check + Transfer", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
+
+      if (url.pathname.endsWith("/books/op/books.accounts.list")) {
+        return jsonResp({
+          ok: true,
+          data: [
+            { code: "1100", name: "Operating Checking", role: "bank", account_type: "asset", balance: "92500.00", active: true },
+            { code: "1110", name: "Farm Reserve", role: "bank", account_type: "asset", balance: "25000.00", active: true },
+            { code: "6320", name: "Shop Supplies", role: "expense", account_type: "expense", balance: "1200.00", active: true },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/finance/journal")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            account: "1100",
+            opening_balance: "95000.00",
+            closing_balance: "92500.00",
+            total: 1,
+            entries: [
+              {
+                id: "JE-CHK-1055",
+                date: "2026-04-18",
+                description: "Frontier Co-op — Seed Corn",
+                reference: "CHK #1055",
+                is_reversed: false,
+                total_debit: "2500.00",
+                total_credit: "2500.00",
+                account_delta: "-2500.00",
+                running_balance: "92500.00",
+                lines: [
+                  { account: "6320", account_name: "Shop Supplies", debit: "2500.00", credit: "0.00", memo: "Seed" },
+                  { account: "1100", account_name: "Operating Checking", debit: "0.00", credit: "2500.00", memo: "Check 1055" },
+                ],
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.checks.next_number")) {
+        return jsonResp({ ok: true, data: { next_check_number: "1056" } });
+      }
+      if (url.pathname.endsWith("/books/op/books.checks.write")) {
+        return jsonResp({ ok: true, data: { check_number: "1056" } });
+      }
+      if (url.pathname.endsWith("/books/op/books.transfer.record")) {
+        return jsonResp({ ok: true, data: { id: "XFER-1" } });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    renderLiveView("callahan-farm", "ag_farm", <BankingReconView />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("checkbook-register-table")).toHaveTextContent("Frontier Co-op — Seed Corn");
+    });
+    expect(screen.getByTestId("checkbook-current-balance")).toHaveTextContent("$92,500.00");
+    expect(screen.getByTestId("checkbook-opening-balance")).toHaveTextContent("$95,000.00");
+    expect(
+      requests.some(
+        (r) =>
+          r.path.endsWith("/finance/journal") &&
+          new URLSearchParams(r.search).get("account") === "1100",
+      ),
+    ).toBe(true);
+
+    // Quick Write Check modal
+    fireEvent.click(screen.getByTestId("checkbook-write-check-btn"));
+    const chkDrawer = await screen.findByTestId("checkbook-write-check-drawer");
+    fireEvent.change(within(chkDrawer).getByLabelText(/Pay to the Order of/i), {
+      target: { value: "Custer Co-op" },
+    });
+    fireEvent.change(within(chkDrawer).getByLabelText(/Amount/i), { target: { value: "410.00" } });
+    fireEvent.click(within(chkDrawer).getByTestId("checkbook-write-check-submit"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.checks.write"))).toBe(true);
+    });
+    const chkReq = requests.find((r) => r.path.endsWith("/books/op/books.checks.write"))!;
+    expect(chkReq.body).toMatchObject({
+      bank_account_code: "1100",
+      payee_name: "Custer Co-op",
+      lines: [{ account_code: "6320", amount: "410.00" }],
+    });
+
+    // Quick Transfer modal
+    fireEvent.click(screen.getByTestId("checkbook-transfer-btn"));
+    const xferDrawer = await screen.findByTestId("checkbook-transfer-drawer");
+    fireEvent.change(within(xferDrawer).getByLabelText(/Amount/i), { target: { value: "5000.00" } });
+    fireEvent.click(within(xferDrawer).getByTestId("checkbook-transfer-submit"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.transfer.record"))).toBe(true);
+    });
+    const xferReq = requests.find((r) => r.path.endsWith("/books/op/books.transfer.record"))!;
+    expect(xferReq.body).toMatchObject({
+      from_account: "1100",
+      to_account: "1110",
+      amount: "5000.00",
+    });
+  });
+
+  it("ReportsCpaView Chart of Accounts CRUD, View Register -> General Ledger, Backup (.tar.gz), and CPA & Close", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
+
+      if (url.pathname.endsWith("/books/op/books.accounts.list")) {
+        return jsonResp({
+          ok: true,
+          data: [
+            { code: "1100", name: "Operating Checking", role: "bank", account_type: "asset", balance: "50000.00", active: true },
+            { code: "6400", name: "Fuel & Oil", role: "fuel", account_type: "expense", balance: "4140.00", active: true, tax_line_hint: "Schedule F Line 19" },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.accounts.create")) {
+        return jsonResp({ ok: true, data: { code: "6415", name: "Crop Insurance" } });
+      }
+      if (url.pathname.endsWith("/books/op/books.accounts.rename")) {
+        return jsonResp({ ok: true, data: { code: "6400", name: "Diesel & Fuel" } });
+      }
+      if (url.pathname.endsWith("/books/op/books.accounts.deactivate")) {
+        return jsonResp({ ok: true, data: { code: "6400", active: false } });
+      }
+      if (url.pathname.endsWith("/finance/journal")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            account: "6400",
+            opening_balance: "0.00",
+            closing_balance: "4140.00",
+            total: 1,
+            entries: [
+              {
+                id: "JE-FUEL-01",
+                date: "2026-05-15",
+                description: "Bulk Off-Road Diesel",
+                reference: "FUEL-01",
+                is_reversed: false,
+                total_debit: "4140.00",
+                total_credit: "4140.00",
+                account_delta: "4140.00",
+                running_balance: "4140.00",
+                lines: [
+                  { account: "6400", account_name: "Fuel & Oil", debit: "4140.00", credit: "0.00", memo: "Diesel" },
+                  { account: "1100", account_name: "Operating Checking", debit: "0.00", credit: "4140.00", memo: "Diesel" },
+                ],
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/backup")) {
+        return new Response(new Uint8Array([0x1f, 0x8b, 0x08, 0x00]), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/gzip",
+            "Content-Disposition": 'attachment; filename="callahan-farm-backup.tar.gz"',
+            "x-bomcad-sha256": "abcdef0123456789abcdef0123456789",
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    renderLiveView("callahan-farm", "ag_farm", <ReportsCpaView />);
+
+    // Controller close buttons are NOT cluttering the top of P&L
+    expect(screen.queryByTestId("open-manual-je-btn")).not.toBeInTheDocument();
+
+    // 1-Click Local Backup button
+    fireEvent.click(screen.getByTestId("books-download-backup-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/tenants/callahan-farm/backup"))).toBe(true);
+    });
+
+    // Switch to Chart of Accounts tab
+    fireEvent.click(screen.getByTestId("tab-chart-of-accounts"));
+    await waitFor(() => {
+      expect(screen.getByText("Fuel & Oil")).toBeInTheDocument();
+    });
+
+    // Create Account sends lowercase snake_case account_type & role
+    fireEvent.click(screen.getByTestId("coa-add-account-btn"));
+    const addForm = screen.getByTestId("coa-add-account-form");
+    fireEvent.change(within(addForm).getByLabelText(/Account Code/i), { target: { value: "6415" } });
+    fireEvent.change(within(addForm).getByLabelText(/Account Name/i), { target: { value: "Crop Insurance" } });
+    fireEvent.change(within(addForm).getByLabelText(/Schedule F Line/i), { target: { value: "Schedule F Line 20" } });
+    fireEvent.click(screen.getByTestId("coa-create-submit-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.accounts.create"))).toBe(true);
+    });
+    const createAcctReq = requests.find((r) => r.path.endsWith("/books/op/books.accounts.create"))!;
+    expect(createAcctReq.body).toEqual({
+      code: "6415",
+      name: "Crop Insurance",
+      account_type: "expense",
+      role: "expense",
+      tax_line_hint: "Schedule F Line 20",
+    });
+
+    // Click View Register -> switches straight to General Ledger filtered to 6400
+    fireEvent.click(screen.getByTestId("coa-view-register-6400"));
+    await waitFor(() => {
+      expect(screen.getByTestId("general-ledger-panel")).toHaveTextContent("Bulk Off-Road Diesel");
+    });
+    expect(screen.getByTestId("gl-account-select")).toHaveValue("6400");
+
+    // Controller Close actions live cleanly inside CPA & Close subtab
+    fireEvent.click(screen.getByTestId("tab-cpa-close"));
+    expect(screen.getByTestId("open-manual-je-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("open-period-close-btn")).toBeInTheDocument();
+  });
+
+  it("BooksOverviewView triggers local backup download and inline 2-step QuickBooks import", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
+
+      if (url.pathname.endsWith("/backup")) {
+        return new Response(new Uint8Array([0x1f, 0x8b, 0x08, 0x00]), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/gzip",
+            "Content-Disposition": 'attachment; filename="callahan-farm-backup.tar.gz"',
+            "x-bomcad-sha256": "1122334455667788",
+          },
+        });
+      }
+      if (url.pathname.endsWith("/migrations/quickbooks")) {
+        const isCommit = Boolean((parsedBody as Record<string, unknown>)?.commit);
+        return jsonResp({
+          ok: true,
+          data: {
+            balanced: true,
+            committed: isCommit,
+            accounts_mapped: 14,
+            customers: 5,
+            vendors: 8,
+            transactions: 22,
+            trial_balance_debits: "120000.00",
+            trial_balance_credits: "120000.00",
+            trial_balance_variance: "0.00",
+            warnings: [],
+            errors: [],
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    renderLiveView("callahan-farm", "ag_farm", <BooksOverviewView offlineQueuedCount={0} />);
+
+    // Download Backup button
+    fireEvent.click(screen.getByTestId("books-overview-backup-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/tenants/callahan-farm/backup"))).toBe(true);
+    });
+
+    // Inline 2-step QuickBooks import modal
+    fireEvent.click(screen.getByTestId("books-overview-qb-import-btn"));
+    const modal = await screen.findByTestId("books-qb-import-modal");
+    const fileInput = within(modal).getByTestId("books-qb-file-input") as HTMLInputElement;
+    const qbCsv = "Date,Account,Debit,Credit\n2026-01-01,1100,1000.00,0.00\n2026-01-01,3000,0.00,1000.00\n";
+    const qbFile = new File([qbCsv], "Callahan_QB.csv", { type: "text/csv" });
+    Object.defineProperty(qbFile, "text", { value: async () => qbCsv });
+    fireEvent.change(fileInput, { target: { files: [qbFile] } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("books-qb-dry-run-summary")).toHaveTextContent("$0.00 Variance");
+    });
+    const dryRunReq = requests.find((r) => r.path.endsWith("/migrations/quickbooks"))!;
+    expect((dryRunReq.body as Record<string, unknown>).commit).toBe(false);
+
+    fireEvent.click(screen.getByTestId("books-qb-commit-btn"));
+    await waitFor(() => {
+      expect(requests.filter((r) => r.path.endsWith("/migrations/quickbooks"))).toHaveLength(2);
+    });
+    const commitReq = requests.filter((r) => r.path.endsWith("/migrations/quickbooks"))[1];
+    expect((commitReq.body as Record<string, unknown>).commit).toBe(true);
+  });
+
+  it("Fixes Jerry's 3 live UI landmines: AgDomainQuickPanel 4 ops, DisposeAssetModal culled_head_count, and MoneyOutView 1099 IRIS Mode 2", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
+
+      if (url.pathname.endsWith("/integrations/1099/iris")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            content: "TIN,NAME,AMOUNT\n",
+            reportable_count: 2,
+            missing_w9_vendor_ids: ["V-LANDLORD-9"],
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    // 1. AgDomainQuickPanel — all 4 exact Rust op names & fields
+    const agView = renderLiveView("callahan-farm", "ag_farm", <AgDomainQuickPanel />);
+
+    // 1a. Grain Scale Ticket -> books.ag.grain.ticket.record
+    fireEvent.click(screen.getByTestId("ag-scale-ticket-btn"));
+    fireEvent.click(screen.getByTestId("ag-domain-submit-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.ag.grain.ticket.record"))).toBe(true);
+    });
+    const ticketReq = requests.find((r) => r.path.endsWith("/books/op/books.ag.grain.ticket.record"))!;
+    expect(ticketReq.body).toMatchObject({
+      elevator_name: "Cargill Grain Elevator",
+      commodity: "corn",
+      drying_charge: "145.00",
+      checkoff_assessment: "10.28",
+      hauling_deduction: "0.00",
+    });
+    expect(ticketReq.body as Record<string, unknown>).toHaveProperty("shrink_bushels");
+    expect(ticketReq.body as Record<string, unknown>).toHaveProperty("crop_year");
+
+    // 1b. IRC §451(d) Deferred Contract -> books.ag.grain.contract.upsert
+    fireEvent.click(screen.getByTestId("ag-deferred-contract-btn"));
+    fireEvent.click(screen.getByTestId("ag-domain-submit-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.ag.grain.contract.upsert"))).toBe(true);
+    });
+    const contractReq = requests.find((r) => r.path.endsWith("/books/op/books.ag.grain.contract.upsert"))!;
+    expect(contractReq.body).toMatchObject({
+      buyer_name: "Cargill Grain Elevator",
+      contract_kind: "deferred_payment_sec451d",
+      contracted_bushels: "1050.00",
+      cash_price: "4.4500",
+    });
+    expect(String((contractReq.body as Record<string, unknown>).deferred_payment_date)).toMatch(/-01-15$/);
+
+    // 1c. 1099-PATR Co-op Patronage -> books.ag.patronage.record
+    fireEvent.click(screen.getByTestId("ag-patronage-btn"));
+    fireEvent.click(screen.getByTestId("ag-domain-submit-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.ag.patronage.record"))).toBe(true);
+    });
+    const patrReq = requests.find((r) => r.path.endsWith("/books/op/books.ag.patronage.record"))!;
+    expect(patrReq.body).toMatchObject({
+      coop_name: "Frontier Ag Co-op",
+      cash_amount: "4200.00",
+      qualified_retained_equity: "2800.00",
+      section_199a_g_dpad: "650.00",
+    });
+    expect(patrReq.body as Record<string, unknown>).toHaveProperty("dividend_id");
+
+    // 1d. USDA CCC Loan -> books.ag.ccc_loan.record
+    fireEvent.click(screen.getByTestId("ag-ccc-loan-btn"));
+    fireEvent.change(screen.getByLabelText(/Tax Election/i), { target: { value: "section77_income" } });
+    fireEvent.click(screen.getByTestId("ag-domain-submit-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.ag.ccc_loan.record"))).toBe(true);
+    });
+    const cccReq = requests.find((r) => r.path.endsWith("/books/op/books.ag.ccc_loan.record"))!;
+    expect(cccReq.body).toMatchObject({
+      pledged_bushels: "20000.00",
+      loan_rate_per_bushel: "2.2000",
+      principal_amount: "44000.00",
+      tax_election: "section77_income",
+    });
+    expect(cccReq.body as Record<string, unknown>).toHaveProperty("maturity_date");
+    agView.unmount();
+
+    // 2. DisposeAssetModal -> sends culled_head_count (NOT head_count_disposed)
+    const dispView = renderLiveView(
+      "callahan-farm",
+      "ag_farm",
+      <DisposeAssetModal
+        open={true}
+        onClose={() => {}}
+        asset={{ id: "HERD-01", name: "Angus Cows (50 head)", costBasis: "75000.00", netBookValue: "50000.00" }}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText(/Cull Head Count/i), { target: { value: "12" } });
+    fireEvent.click(screen.getByRole("button", { name: /Post Form 4797 Disposal/i }));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.assets.dispose"))).toBe(true);
+    });
+    const dispReq = requests.find((r) => r.path.endsWith("/books/op/books.assets.dispose"))!;
+    expect((dispReq.body as Record<string, unknown>).culled_head_count).toBe(12);
+    expect(dispReq.body as Record<string, unknown>).not.toHaveProperty("head_count_disposed");
+    dispView.unmount();
+
+    // 3. MoneyOutView 1099 IRIS Mode 2 -> zero hardcoded Omaha strings + missing_w9_vendor_ids toast
+    renderLiveView("callahan-farm", "ag_farm", <MoneyOutView />);
+    fireEvent.click(screen.getByRole("button", { name: /1099-NEC Summary/i }));
+    fireEvent.click(screen.getByRole("button", { name: /IRIS CSV/i }));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/integrations/1099/iris"))).toBe(true);
+    });
+    const irisReq = requests.find((r) => r.path.endsWith("/integrations/1099/iris"))!;
+    expect(irisReq.body).toEqual({
+      company: "US01",
+      format: "csv",
+      tax_year: new Date().getFullYear(),
+    });
+    expect(JSON.stringify(irisReq.body)).not.toContain("Omaha");
+    expect(JSON.stringify(irisReq.body)).not.toContain("12-3456789");
+    await waitFor(() => {
+      expect(document.body.textContent).toContain("V-LANDLORD-9");
+    });
   });
 });

@@ -234,11 +234,11 @@ test.describe("Live Server API Contract, Fail-Closed Error Toasts & Desktop Rout
     await expect(page.getByText("Saved locally")).toBeVisible();
 
     // Verify live Dimension P&L & Cash Flow (zero hardcoded demo numbers)
-    await page.getByRole("button", { name: /^By Enterprise$/i }).click();
+    await page.getByRole("tab", { name: /^By Enterprise$/i }).click();
     await expect(page.getByTestId("dimension-pnl-statement")).toContainText("Live Aerospace Cell");
     await expect(page.getByTestId("dimension-pnl-statement")).toContainText("$40,000.00");
 
-    await page.getByRole("button", { name: /^Cash Flow$/i }).click();
+    await page.getByRole("tab", { name: /^Cash Flow$/i }).click();
     await expect(page.getByTestId("cash-flow-ending-cash")).toContainText("$50,000.00");
     await expect(page.getByTestId("cash-flow-statement")).not.toContainText("$181,340.50");
 

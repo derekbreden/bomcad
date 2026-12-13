@@ -167,16 +167,16 @@ export const DESTINATIONS: DestinationDef[] = [
   {
     id: "ops.inventory",
     area: "operations",
-    label: "Inventory & Remnants",
-    shortLabel: "Inventory",
+    label: "Parts & Inventory",
+    shortLabel: "Parts & Inventory",
     route: "/operations/inventory",
     description: "Stock buckets (Unrestricted, Q-Stock, Subcontract) and 6-dp heat-tracked bar remnants",
   },
   {
     id: "ops.mes",
     area: "operations",
-    label: "Shop Floor (MES)",
-    shortLabel: "Shop Floor",
+    label: "Work Orders & Shop",
+    shortLabel: "Work Orders & Shop",
     route: "/operations/mes",
     description: "Work center clocking, scrap & remake, live job costing, and serial genealogy",
   },
@@ -191,8 +191,8 @@ export const DESTINATIONS: DestinationDef[] = [
   {
     id: "ops.sales",
     area: "operations",
-    label: "Sales & CPQ",
-    shortLabel: "Sales & CPQ",
+    label: "Sales & Orders",
+    shortLabel: "Sales & Orders",
     route: "/operations/sales",
     description: "CNC quantity-break quoting, white-label PDF quotes, sales orders, and ATP",
   },
@@ -240,8 +240,8 @@ export const DESTINATIONS: DestinationDef[] = [
   {
     id: "books.banking",
     area: "books",
-    label: "Banking & Recon",
-    shortLabel: "Banking & Recon",
+    label: "Checkbook & Bank",
+    shortLabel: "Checkbook & Bank",
     route: "/books/banking",
     description: "OFX/CSV upload, undeposited funds batches, payee rules, splits, unmatch, and recon",
   },
@@ -702,6 +702,16 @@ export interface SalesOrderLineRecord {
   wbs_id?: string;
 }
 
+export interface SalesOrderNoteRecord {
+  id: string;
+  created_at: string;
+  author: string;
+  department?: string;
+  kind: "note" | "escalation" | "workaround" | string;
+  body: string;
+  resolved: boolean;
+}
+
 export interface SalesOrderRecord {
   id: string;
   company: string;
@@ -716,6 +726,10 @@ export interface SalesOrderRecord {
   ship_to?: PostalAddress;
   status?: SalesOrderStatus;
   lines: SalesOrderLineRecord[];
+  delivery_block?: string | null;
+  billing_block?: string | null;
+  credit_status?: "ok" | "blocked" | "released" | string | null;
+  notes?: SalesOrderNoteRecord[];
 }
 
 export type QuoteMode = "standard_lines" | "mutually_exclusive_qty_breaks";
@@ -771,6 +785,14 @@ export type WorkOrderStatus =
   | "closed"
   | "cancelled";
 
+export interface WorkOrderComponentRecord {
+  part_id: string;
+  description: string;
+  qty_required: string;
+  qty_issued?: string;
+  unit: string;
+}
+
 export interface WorkOrderRecord {
   id: string;
   company: string;
@@ -795,6 +817,9 @@ export interface WorkOrderRecord {
   actual_overhead_cost?: string;
   actual_outside_cost?: string;
   actual_scrap_cost?: string;
+  priority?: string;
+  is_rush?: boolean;
+  components?: WorkOrderComponentRecord[];
 }
 
 export type PurchaseOrderStatus =
@@ -1410,6 +1435,15 @@ export interface CadMaterialsOverlayResponse {
   [key: string]: unknown;
 }
 
+export interface EcoBomChangeDto {
+  action: "add" | "remove" | "change_qty" | "replace_part" | string;
+  part_id: string;
+  replacement_part_id?: string;
+  qty_per?: string | number;
+  unit?: string;
+  note?: string;
+}
+
 export interface EcoRecordDto {
   eco_id: string;
   part_id: string;
@@ -1421,6 +1455,7 @@ export interface EcoRecordDto {
   before_file_id?: string;
   after_file_id?: string;
   affected_op_seq?: number;
+  bom_changes?: EcoBomChangeDto[];
   status: string;
   created_at?: string;
   approved_at?: string;
@@ -1429,6 +1464,7 @@ export interface EcoRecordDto {
 }
 
 export interface CreateEcoRequest {
+  company?: string;
   eco_id?: string;
   part_id: string;
   from_rev: string;
@@ -1439,12 +1475,15 @@ export interface CreateEcoRequest {
   before_file_id?: string;
   after_file_id?: string;
   affected_op_seq?: number;
+  bom_changes?: EcoBomChangeDto[];
   wip_op_splits?: Array<Record<string, unknown>>;
 }
 
 export interface ImplementEcoRequest {
+  company?: string;
   place_mes_hold?: boolean;
   bump_item_rev?: boolean;
+  bom_changes?: EcoBomChangeDto[];
 }
 
 export interface ImplementEcoResponse {
@@ -1629,6 +1668,8 @@ export interface CreateWorkOrderRequest {
   sales_order_id?: string;
   bom_id?: string;
   routing_id?: string;
+  priority?: string;
+  is_rush?: boolean;
 }
 
 export interface KitWorkOrderRequest {
@@ -1910,4 +1951,284 @@ export interface HanaWmPmQmResponse {
   quality_notifications?: Array<Record<string, unknown>>;
   inspection_lots?: Array<Record<string, unknown>>;
   [key: string]: unknown;
+}
+
+// ============================================================================
+// Wave 1/Wave 2 Workbench DTOs: Journal, Backup, Configurator, SO Diagnostics,
+// Work Order Components & Stock Ledger Audit
+// ============================================================================
+
+export type FinanceJournalQuery = {
+  company?: string;
+  account?: string;
+  from?: string;
+  to?: string;
+  q?: string;
+  include_reversed?: boolean;
+  order?: "asc" | "desc";
+  limit?: number;
+  offset?: number;
+};
+
+export interface JournalEntryLineView {
+  account: string;
+  account_name: string;
+  debit: string;
+  credit: string;
+  memo: string;
+}
+
+export interface JournalEntryView {
+  id: string;
+  date: string;
+  description: string;
+  reference: string;
+  source_event_id?: string;
+  is_reversed: boolean;
+  reversed_by_id?: string;
+  reverses_entry_id?: string;
+  total_debit: string;
+  total_credit: string;
+  account_delta?: string;
+  running_balance?: string;
+  lines: JournalEntryLineView[];
+}
+
+export interface FinanceJournalResponse {
+  entries: JournalEntryView[];
+  total: number;
+  account?: string;
+  opening_balance?: string;
+  closing_balance?: string;
+}
+
+export interface TenantBackupDownload {
+  blob: Blob;
+  bytes: ArrayBuffer;
+  filename: string;
+  contentType: string;
+  sha256: string | null;
+}
+
+export interface ConfiguratorFamilyInfo {
+  family_id: string;
+  name: string;
+  description: string;
+  revision: string;
+  plant: string;
+  currency: string;
+  base_price: string;
+  characteristics: Array<Record<string, unknown>>;
+  rules: Array<Record<string, unknown>>;
+  super_bom_items: number;
+  super_routing_ops: number;
+  [key: string]: unknown;
+}
+
+export interface ConfiguratorFamiliesResponse {
+  company: string;
+  families: ConfiguratorFamilyInfo[];
+}
+
+export interface ConfigureVariantRequest {
+  company?: string;
+  family_id: string;
+  selections: Record<string, string | number | boolean>;
+  qty?: number;
+  customer_id?: string;
+}
+
+export interface ConfigureVariantResponse {
+  company: string;
+  status: "verified" | "blocked_by_geometry" | "invalid_constraints" | string;
+  family_id: string;
+  configured_sku: string | null;
+  quote_id: string | null;
+  qty: string;
+  customer_id: string | null;
+  customer_name: string | null;
+  currency: string;
+  unit_price: string | null;
+  extended_price: string | null;
+  unit_cost: MoneyDto | null;
+  selling_price: MoneyDto | null;
+  extended_cost: string | null;
+  margin_pct: string | null;
+  lead_days: number | null;
+  shop_lead_days: number | null;
+  file_id: string | null;
+  mesh_url: string | null;
+  solid_count: number | null;
+  triangle_count: number | null;
+  configuration: Record<string, unknown> | null;
+  fit_results: Array<Record<string, unknown>>;
+  bom: Record<string, unknown> | null;
+  bom_lines: Array<Record<string, unknown>>;
+  routing: Record<string, unknown> | null;
+  pricing: Record<string, unknown> | null;
+  violations: Array<Record<string, unknown>>;
+  geometry_violations: Array<Record<string, unknown>>;
+  constraint_violations: Array<Record<string, unknown>>;
+  error: string | null;
+  [key: string]: unknown;
+}
+
+export interface SalesOrderCustomerSummary {
+  id: string;
+  name: string;
+  credit_limit?: string;
+  credit_hold: boolean;
+  open_ar_estimate: string;
+  order_total: string;
+  total_exposure: string;
+  delivery_block?: string;
+  billing_block?: string;
+}
+
+export interface SalesOrderLineAvailability {
+  line_no: number;
+  item_id: string;
+  part_id: string;
+  description: string;
+  unit: string;
+  qty_ordered: string;
+  qty_shipped: string;
+  qty_open: string;
+  on_hand: string;
+  available: string;
+  shortfall: string;
+  status: "available" | "partial" | "short" | string;
+}
+
+export interface SalesOrderBlocker {
+  code: string;
+  severity: "error" | "warning" | string;
+  department: "Finance" | "Engineering" | "Operations" | "Sales" | string;
+  title: string;
+  detail: string;
+  suggested_action: string;
+}
+
+export interface SalesOrderDiagnosticsResponse {
+  company: string;
+  order: SalesOrderRecord;
+  customer: SalesOrderCustomerSummary;
+  line_availability: SalesOrderLineAvailability[];
+  blockers: SalesOrderBlocker[];
+  can_ship: boolean;
+  error_count: number;
+  warning_count: number;
+}
+
+export interface UpdateSalesOrderBlocksRequest {
+  company?: string;
+  delivery_block?: string | null;
+  billing_block?: string | null;
+  credit_status?: "ok" | "blocked" | "released" | null;
+  reason?: string;
+  department?: string;
+}
+
+export interface UpdateSalesOrderBlocksResponse {
+  order: SalesOrderRecord;
+  sales_order: SalesOrderRecord;
+  audit_note: SalesOrderNoteRecord;
+}
+
+export interface AddSalesOrderNoteRequest {
+  company?: string;
+  department?: string;
+  kind?: "note" | "escalation" | "workaround";
+  body: string;
+}
+
+export interface SalesOrderNoteMutationResponse {
+  note: SalesOrderNoteRecord;
+  order: SalesOrderRecord;
+  sales_order: SalesOrderRecord;
+}
+
+export interface ResolveSalesOrderNoteRequest {
+  company?: string;
+  resolved?: boolean;
+}
+
+export interface WorkOrderComponentInput {
+  part_id: string;
+  description?: string;
+  qty_required: string | number;
+  qty_issued?: string | number;
+  unit?: string;
+}
+
+export interface UpdateWorkOrderComponentsRequest {
+  company?: string;
+  components?: WorkOrderComponentInput[];
+  priority?: string;
+  is_rush?: boolean;
+}
+
+export interface UpdateWorkOrderComponentsResponse {
+  work_order: WorkOrderRecord & Record<string, unknown>;
+  record: WorkOrderRecord;
+}
+
+export type LedgerMovementsQuery = {
+  company?: string;
+  plant?: string;
+  part_id?: string;
+  limit?: number;
+};
+
+export interface StockMovementDto {
+  id: string;
+  seq: number;
+  date: string;
+  recorded_at: string;
+  movement_type: string;
+  sap_code: string;
+  part_id: string;
+  plant: string;
+  sloc: string;
+  qty: string;
+  unit: string;
+  unit_cost: string;
+  total_value: string;
+  currency: string;
+  reference?: string | null;
+  order_id?: string | null;
+  lot_id?: string | null;
+  actor: string;
+  reversed: boolean;
+  reason?: string | null;
+  [key: string]: unknown;
+}
+
+export interface LedgerMovementsResponse {
+  company: string;
+  plant_filter?: string | null;
+  part_filter?: string | null;
+  count: number;
+  movements: StockMovementDto[];
+}
+
+export interface LedgerReconcileBucket {
+  account: string;
+  label: string;
+  subledger_value: string;
+  gl_value: string;
+  variance: string;
+  verified: boolean;
+}
+
+export interface LedgerReconcileResponse {
+  company: string;
+  subledger_total: string;
+  subledger_stock_value: string;
+  subledger_wip_value: string;
+  gl_total: string;
+  variance: string;
+  verified: boolean;
+  buckets: LedgerReconcileBucket[];
+  reconciliation?: Record<string, unknown>;
 }

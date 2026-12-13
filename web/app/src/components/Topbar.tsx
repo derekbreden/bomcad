@@ -1,4 +1,6 @@
+import { useEffect, useRef, useState } from "react";
 import {
+  ChevronDown,
   ChevronRight,
   CloudOff,
   Columns2,
@@ -14,7 +16,8 @@ import {
   Wifi,
 } from "lucide-react";
 import { useAppState } from "../state/AppStateContext";
-import { getDestinationDisplayLabel } from "../lib/profiles";
+import { isHanaSandboxTenant } from "../data/hanaSandboxData";
+import { getDestinationDisplayLabel, getProfileConfig } from "../lib/profiles";
 import { DESTINATIONS } from "../types/domain";
 import type { OfflineSyncState } from "../offline/useOfflineSync";
 import type { StreamStatus } from "../api/sse";
@@ -41,10 +44,42 @@ export function Topbar({ offlineSync, streamStatus, isColdStartGate = false }: T
     setAuthModalOpen,
     setAgentConnectOpen,
     authUser,
+    activeTenant,
     activeTenantProfile,
     isLiveServerConnected,
+    hanaMeta,
+    showAllWorkspaces,
     pushToast,
   } = useAppState();
+
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const userMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!userMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (userMenuRef.current && !userMenuRef.current.contains(ev.target as Node)) {
+        setUserMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setUserMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [userMenuOpen]);
+
+  const isOfflineHana = !isLiveServerConnected && isHanaSandboxTenant(activeTenant);
+  const profileConfig = getProfileConfig(activeTenantProfile, {
+    isLive: isLiveServerConnected,
+    hasHanaSandbox: hanaMeta.active,
+    isOfflineHanaTenant: isOfflineHana,
+    showAllWorkspaces,
+  });
 
   const destMeta = DESTINATIONS.find((d) => d.id === destination);
   const destLabel = destMeta
@@ -189,8 +224,8 @@ export function Topbar({ offlineSync, streamStatus, isColdStartGate = false }: T
           </span>
         )}
 
-        {/* Connect External AI Agent (MCP) */}
-        {!isColdStartGate && (
+        {/* Connect External AI Agent (MCP) — shown directly on technical/all-module profiles */}
+        {!isColdStartGate && profileConfig.showTopbarAgentsButton && (
           <button
             type="button"
             className="btn btn-ghost"
@@ -251,16 +286,70 @@ export function Topbar({ offlineSync, streamStatus, isColdStartGate = false }: T
           </button>
         </div>
 
-        {/* Auth Session */}
-        <button
-          type="button"
-          className="btn"
-          onClick={() => setAuthModalOpen(true)}
-          title={authUser ? `Signed in as ${authUser.email}` : "Sign in or connect access token"}
-        >
-          <UserCheck size={13} style={{ flexShrink: 0 }} />
-          <span>{authUser ? authUser.display_name : "Sign In"}</span>
-        </button>
+        {/* Auth Session / Calm User Menu */}
+        {!isColdStartGate && !profileConfig.showTopbarAgentsButton ? (
+          <div className="topbar-menu-wrap" ref={userMenuRef}>
+            <button
+              type="button"
+              className="btn"
+              data-testid="topbar-user-menu-btn"
+              aria-haspopup="menu"
+              aria-expanded={userMenuOpen}
+              onClick={() => setUserMenuOpen((v) => !v)}
+              title={authUser ? `Signed in as ${authUser.email}` : "Account & workspace tools"}
+            >
+              <UserCheck size={13} style={{ flexShrink: 0 }} />
+              <span>{authUser ? authUser.display_name : "Sign In"}</span>
+              <ChevronDown size={12} style={{ opacity: 0.7, flexShrink: 0 }} />
+            </button>
+            {userMenuOpen && (
+              <div className="topbar-menu-popover" role="menu" data-testid="topbar-user-menu">
+                {authUser && (
+                  <div className="topbar-menu-header">
+                    <div className="topbar-menu-header-name">{authUser.display_name}</div>
+                    <div className="topbar-menu-header-email">{authUser.email}</div>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="topbar-menu-item"
+                  onClick={() => {
+                    setUserMenuOpen(false);
+                    setAuthModalOpen(true);
+                  }}
+                >
+                  <UserCheck size={13} style={{ flexShrink: 0 }} />
+                  <span>{authUser ? "Account & Access" : "Sign In"}</span>
+                </button>
+                <div className="topbar-menu-divider" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="topbar-menu-item"
+                  data-testid="topbar-user-menu-agents"
+                  onClick={() => {
+                    setUserMenuOpen(false);
+                    setAgentConnectOpen(true);
+                  }}
+                >
+                  <Terminal size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                  <span>Connect AI Agent (MCP)</span>
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setAuthModalOpen(true)}
+            title={authUser ? `Signed in as ${authUser.email}` : "Sign in or connect access token"}
+          >
+            <UserCheck size={13} style={{ flexShrink: 0 }} />
+            <span>{authUser ? authUser.display_name : "Sign In"}</span>
+          </button>
+        )}
 
         {/* Right-Side Properties Inspector Toggle */}
         {!isColdStartGate && (

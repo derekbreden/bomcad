@@ -1,16 +1,25 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  CalendarClock,
   CheckCircle2,
+  ClipboardCheck,
   DollarSign,
   FileText,
+  Flame,
+  ListChecks,
   Moon,
+  PackageCheck,
+  PackageOpen,
   Play,
+  Plus,
   QrCode,
   RefreshCw,
   RotateCcw,
   Square,
+  Trash2,
   Wrench,
+  XCircle,
 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
@@ -23,20 +32,33 @@ import {
 } from "../../lib/format";
 import { hasNativeBarcodeScanner, scanBarcodeNative } from "../../lib/nativeBridge";
 import { useAppState } from "../../state/AppStateContext";
-import type { ClockAction, MesExecutionDto } from "../../types/domain";
+import type {
+  ClockAction,
+  ItemRecord,
+  MesExecutionDto,
+  PlantRecord,
+  WorkOrderComponentRecord,
+} from "../../types/domain";
 
 type ClockPhase = "setup" | "run" | "unattended_spindle";
+type WoPriority = "normal" | "high" | "rush";
 
 interface MesJob {
   workOrderId: string;
   partId: string;
   revision: string;
   plantId: string;
+  startDate: string;
+  dueDate: string;
+  rawStatus: string;
+  priority: WoPriority;
+  isRush: boolean;
+  components: WorkOrderComponentRecord[];
   opSeq: string;
   routingStepSeq: number;
   station: string;
   operator: string;
-  status: "Running" | "Idle" | "QA Hold" | "Completed";
+  status: "Running" | "Idle" | "QA Hold" | "Completed" | "Cancelled";
   phase: ClockPhase;
   hasActiveExecution: boolean;
   goodQty: number;
@@ -50,12 +72,37 @@ interface MesJob {
   quotedTotal?: string;
 }
 
+interface ComponentDraftRow {
+  part_id: string;
+  description: string;
+  qty_required: string;
+  qty_issued: string;
+  unit: string;
+}
+
+const UNIT_OPTIONS = ["ea", "in", "ft", "mm", "lb", "kg", "hr", "set", "pack", "gal", "l"] as const;
+
+function addDaysIso(isoDate: string, days: number): string {
+  const base = isoDate && /^\d{4}-\d{2}-\d{2}$/.test(isoDate) ? new Date(`${isoDate}T00:00:00Z`) : new Date();
+  base.setUTCDate(base.getUTCDate() + days);
+  return base.toISOString().slice(0, 10);
+}
+
 const INITIAL_JOBS: MesJob[] = [
   {
     workOrderId: "WO-8821",
     partId: "PRT-MNT-401",
     revision: "C",
     plantId: "US01-01",
+    startDate: "2026-05-12",
+    dueDate: "2026-05-18",
+    rawStatus: "in_progress",
+    priority: "normal",
+    isRush: false,
+    components: [
+      { part_id: "RAW-AL6061-4X2", description: "6061-T6 Aluminum Flat Bar", qty_required: "12", qty_issued: "12", unit: "ea" },
+      { part_id: "PRT-BRG-6004", description: "Deep-Groove Ball Bearing 6004-2RS", qty_required: "24", qty_issued: "24", unit: "ea" },
+    ],
     opSeq: "OP10 · Rough & Finish Mill",
     routingStepSeq: 10,
     station: "WC-HAAS-VF4",
@@ -78,6 +125,14 @@ const INITIAL_JOBS: MesJob[] = [
     partId: "PRT-SHF-405",
     revision: "D",
     plantId: "US01-01",
+    startDate: "2026-05-11",
+    dueDate: "2026-05-16",
+    rawStatus: "on_hold",
+    priority: "rush",
+    isRush: true,
+    components: [
+      { part_id: "BAR-174PH-175", description: "17-4PH Stainless Round Bar", qty_required: "15", qty_issued: "15", unit: "ea" },
+    ],
     opSeq: "OP20 · OD Grind & Inspect",
     routingStepSeq: 20,
     station: "WC-DMG-NLX",
@@ -110,10 +165,36 @@ function normalizePhase(raw: unknown): ClockPhase {
   return "run";
 }
 
-function normalizeJobStatus(
-  woStatus: unknown,
-  execStatus?: unknown,
-): MesJob["status"] {
+function normalizePriority(rawPriority: unknown, rawRush: unknown): { priority: WoPriority; isRush: boolean } {
+  const p = String(rawPriority ?? "normal").trim().toLowerCase();
+  if (Boolean(rawRush) || p === "rush") {
+    return { priority: "rush", isRush: true };
+  }
+  if (p === "high") {
+    return { priority: "high", isRush: false };
+  }
+  return { priority: "normal", isRush: false };
+}
+
+function normalizeComponents(raw: unknown): WorkOrderComponentRecord[] {
+  if (!Array.isArray(raw)) return [];
+  return (raw as Array<Record<string, unknown>>)
+    .filter((c) => c && typeof c === "object" && String(c.part_id ?? c.item_id ?? "").trim().length > 0)
+    .map((c) => ({
+      part_id: String(c.part_id ?? c.item_id ?? ""),
+      description: String(c.description ?? c.part_id ?? c.item_id ?? ""),
+      qty_required: String(c.qty_required ?? c.qty ?? "1"),
+      qty_issued: String(c.qty_issued ?? "0"),
+      unit: String(c.unit ?? "ea"),
+    }));
+}
+
+function normalizeJobStatus(woStatus: unknown, execStatus?: unknown): MesJob["status"] {
+  const s = String(woStatus ?? "").toLowerCase();
+  if (s === "cancelled" || s === "canceled") return "Cancelled";
+  if (s === "completed" || s === "closed") return "Completed";
+  if (s === "on_hold" || s.includes("hold")) return "QA Hold";
+
   const execStr = String(execStatus ?? "").toLowerCase();
   if (execStr.includes("active") || execStr.includes("running") || execStr.includes("in_progress")) {
     return "Running";
@@ -124,10 +205,7 @@ function normalizeJobStatus(
   if (execStr.includes("completed")) {
     return "Completed";
   }
-  const s = String(woStatus ?? "").toLowerCase();
-  if (s === "on_hold" || s.includes("hold")) return "QA Hold";
   if (s === "in_progress") return "Running";
-  if (s === "completed" || s === "closed") return "Completed";
   return "Idle";
 }
 
@@ -149,23 +227,31 @@ function mapLiveWorkOrdersToJobs(
       const d = item.data ?? {};
       const woId = String(d.id ?? item.id);
       const exec = execByWo.get(woId);
-      const plantId = String(d.plant_id ?? "US01-01");
+      const plantId = String(d.plant_id ?? d.plant ?? "US01-01");
       const routingStepSeq = Number(exec?.routing_step_seq ?? 10) || 10;
       const station = String(exec?.station_id ?? `WC-${plantId}-SHOP`);
       const phase = normalizePhase(exec?.phase ?? (d.status === "in_progress" ? "run" : "setup"));
-      const status = normalizeJobStatus(d.status, exec?.status);
+      const rawStatus = String(d.status ?? "released").toLowerCase();
+      const status = normalizeJobStatus(rawStatus, exec?.status);
       const execStatusLower = String(exec?.status ?? "").toLowerCase();
       const hasActiveExecution = Boolean(
         exec &&
           !execStatusLower.includes("completed") &&
           !execStatusLower.includes("cancelled"),
       );
+      const { priority, isRush } = normalizePriority(d.priority, d.is_rush);
 
       return {
         workOrderId: woId,
         partId: String(d.item_id ?? d.part_id ?? "PART"),
         revision: String(d.revision ?? "A"),
         plantId,
+        startDate: String(d.start_date ?? d.planned_start ?? ""),
+        dueDate: String(d.due_date ?? d.planned_due ?? ""),
+        rawStatus,
+        priority,
+        isRush,
+        components: normalizeComponents(d.components),
         opSeq: `OP${routingStepSeq} · ${String(d.routing_id ?? `RT-${String(d.item_id ?? woId)}`)}`,
         routingStepSeq,
         station,
@@ -173,14 +259,22 @@ function mapLiveWorkOrdersToJobs(
         status,
         phase,
         hasActiveExecution,
-        goodQty: parseDecimal(String(exec?.good_qty ?? d.qty_completed ?? "0")),
-        scrapQty: parseDecimal(String(exec?.scrap_qty ?? d.qty_scrapped ?? "0")),
-        targetQty: parseDecimal(String(d.qty_ordered ?? "1")),
-        actualLabor: String(d.actual_labor_cost ?? "0.00"),
-        actualMaterial: String(d.actual_material_cost ?? "0.00"),
-        actualOverhead: String(d.actual_overhead_cost ?? "0.00"),
+        goodQty: parseDecimal(String(exec?.good_qty ?? d.qty_completed ?? d.completed_qty ?? "0")),
+        scrapQty: parseDecimal(String(exec?.scrap_qty ?? d.qty_scrapped ?? d.scrapped_qty ?? "0")),
+        targetQty: parseDecimal(
+          String(
+            d.qty_ordered ??
+              (d.planned_qty && typeof d.planned_qty === "object"
+                ? (d.planned_qty as { value?: string }).value
+                : d.planned_qty) ??
+              "1",
+          ),
+        ),
+        actualLabor: String(d.actual_labor_cost ?? d.wip_labor_cost ?? "0.00"),
+        actualMaterial: String(d.actual_material_cost ?? d.wip_material_cost ?? "0.00"),
+        actualOverhead: String(d.actual_overhead_cost ?? d.wip_machine_cost ?? "0.00"),
         actualOutside: String(d.actual_outside_cost ?? "0.00"),
-        actualScrap: String(d.actual_scrap_cost ?? "0.00"),
+        actualScrap: String(d.actual_scrap_cost ?? d.wip_scrapped_cost ?? "0.00"),
         quotedTotal: d.quoted_total !== undefined && d.quoted_total !== null ? String(d.quoted_total) : undefined,
       };
     });
@@ -210,10 +304,62 @@ export function ShopFloorMesView() {
   const [previewJobs, setPreviewJobs] = useState<MesJob[]>(INITIAL_JOBS);
   const [liveOverrides, setLiveOverrides] = useState<Record<string, Partial<MesJob>>>({});
   const [selectedWo, setSelectedWo] = useState<string>(INITIAL_JOBS[0].workOrderId);
+
+  // MES Complete Op modal
   const [completingJob, setCompletingJob] = useState<MesJob | null>(null);
   const [completeGoodQty, setCompleteGoodQty] = useState("1");
   const [completeScrapQty, setCompleteScrapQty] = useState("0");
   const [completeOpSeq, setCompleteOpSeq] = useState("10");
+
+  // Modal: + New Work Order (`POST /ops/work-orders`)
+  const [newWoOpen, setNewWoOpen] = useState(false);
+  const [newWoPartId, setNewWoPartId] = useState("");
+  const [newWoRevision, setNewWoRevision] = useState("A");
+  const [newWoQty, setNewWoQty] = useState("10");
+  const [newWoPlantId, setNewWoPlantId] = useState("");
+  const [newWoStartDate, setNewWoStartDate] = useState(() => todayIsoDate());
+  const [newWoDueDate, setNewWoDueDate] = useState(() => addDaysIso(todayIsoDate(), 7));
+  const [newWoPriority, setNewWoPriority] = useState<WoPriority>("normal");
+  const [newWoIsRush, setNewWoIsRush] = useState(false);
+  const [submittingNewWo, setSubmittingNewWo] = useState(false);
+
+  // Modal: Edit Components & Rush (`PUT /ops/work-orders/{id}/components` - CO02)
+  const [editingCompJob, setEditingCompJob] = useState<MesJob | null>(null);
+  const [compDrafts, setCompDrafts] = useState<ComponentDraftRow[]>([]);
+  const [compPriority, setCompPriority] = useState<WoPriority>("normal");
+  const [compIsRush, setCompIsRush] = useState(false);
+  const [submittingComps, setSubmittingComps] = useState(false);
+
+  // Modal: Confirm Work Order Operation (`POST /ops/work-orders/{id}/confirm`)
+  const [confirmingWoJob, setConfirmingWoJob] = useState<MesJob | null>(null);
+  const [confirmSeq, setConfirmSeq] = useState("10");
+  const [confirmGoodQty, setConfirmGoodQty] = useState("1");
+  const [confirmScrapQty, setConfirmScrapQty] = useState("0");
+  const [confirmSetupMin, setConfirmSetupMin] = useState("15");
+  const [confirmRunMin, setConfirmRunMin] = useState("30");
+  const [submittingConfirm, setSubmittingConfirm] = useState(false);
+
+  // Modal: Complete Work Order FG Receipt (`POST /ops/work-orders/{id}/complete`)
+  const [completingWoJob, setCompletingWoJob] = useState<MesJob | null>(null);
+  const [woCompleteGoodQty, setWoCompleteGoodQty] = useState("1");
+  const [woCompleteScrapQty, setWoCompleteScrapQty] = useState("0");
+  const [woCompleteSloc, setWoCompleteSloc] = useState("MAIN");
+  const [woCompleteClose, setWoCompleteClose] = useState(true);
+  const [submittingWoComplete, setSubmittingWoComplete] = useState(false);
+
+  // Modal: Reschedule Work Order (`POST /ops/work-orders/{id}/reschedule`)
+  const [reschedulingJob, setReschedulingJob] = useState<MesJob | null>(null);
+  const [reschedStartDate, setReschedStartDate] = useState("");
+  const [reschedDueDate, setReschedDueDate] = useState("");
+  const [reschedReason, setReschedReason] = useState("Shop schedule update");
+  const [submittingResched, setSubmittingResched] = useState(false);
+
+  // Modal: Cancel Work Order (`POST /ops/work-orders/{id}/cancel`)
+  const [cancellingJob, setCancellingJob] = useState<MesJob | null>(null);
+  const [cancelReason, setCancelReason] = useState("Customer cancelled or superseded");
+  const [submittingCancel, setSubmittingCancel] = useState(false);
+
+  const [busyActionWoId, setBusyActionWoId] = useState<string | null>(null);
 
   const workOrdersQuery = useQuery({
     queryKey: ["master", activeTenant, "work-orders"],
@@ -236,6 +382,20 @@ export function ShopFloorMesView() {
     retry: false,
   });
 
+  const itemsQuery = useQuery({
+    queryKey: ["master", activeTenant, "items"],
+    queryFn: () => bomcadApi.listMaster<ItemRecord>(activeTenant, "items", { include_archived: false }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const plantsQuery = useQuery({
+    queryKey: ["master", activeTenant, "plants"],
+    queryFn: () => bomcadApi.listMaster<PlantRecord>(activeTenant, "plants", { include_archived: false }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
   useQueryErrorToast("Work orders", workOrdersQuery.error, liveAuthenticated);
   useQueryErrorToast("Ops work orders", opsWorkOrdersQuery.error, liveAuthenticated, {
     ignoreStatuses: [404, 405],
@@ -244,46 +404,55 @@ export function ShopFloorMesView() {
     ignoreStatuses: [404, 405],
   });
 
+  const itemsList = useMemo<ItemRecord[]>(
+    () => (itemsQuery.data?.items ?? []).filter((i) => !i.archived).map((i) => i.data),
+    [itemsQuery.data],
+  );
+  const plantsList = useMemo<PlantRecord[]>(
+    () => (plantsQuery.data?.items ?? []).filter((p) => !p.archived).map((p) => p.data),
+    [plantsQuery.data],
+  );
+  const defaultPlantId = plantsList[0]?.plant_id ?? `${activeCompany}-01`;
+
   const jobs = useMemo<MesJob[]>(() => {
     if (!isLiveServerConnected) return previewJobs;
     const masterItems = workOrdersQuery.data?.items ?? [];
-    const seenIds = new Set(masterItems.map((it) => String(it.data?.id ?? it.id)));
-    const extraOpsItems = (
-      Array.isArray(opsWorkOrdersQuery.data?.work_orders)
-        ? opsWorkOrdersQuery.data.work_orders
-        : []
-    )
-      .filter((wo) => {
-        const id = String(wo.id ?? "");
-        return id.length > 0 && !seenIds.has(id);
-      })
-      .map((wo) => ({
-        id: String(wo.id),
+    const opsList = Array.isArray(opsWorkOrdersQuery.data?.work_orders)
+      ? opsWorkOrdersQuery.data.work_orders
+      : [];
+
+    const opsById = new Map<string, Record<string, unknown>>();
+    for (const wo of opsList) {
+      const id = String(wo.id ?? "");
+      if (id) opsById.set(id, wo);
+    }
+
+    const mergedItems: Array<{ id: string; version: number; archived: boolean; data: Record<string, unknown> }> = [];
+    const seenIds = new Set<string>();
+
+    for (const item of masterItems) {
+      const id = String(item.data?.id ?? item.id);
+      seenIds.add(id);
+      const opsOverlay = opsById.get(id);
+      mergedItems.push({
+        ...item,
+        data: opsOverlay ? { ...item.data, ...opsOverlay } : item.data,
+      });
+    }
+
+    for (const wo of opsList) {
+      const id = String(wo.id ?? "");
+      if (!id || seenIds.has(id)) continue;
+      mergedItems.push({
+        id,
         version: 1,
         archived: false,
-        data: {
-          ...wo,
-          item_id: wo.item_id ?? wo.part_id,
-          plant_id: wo.plant_id ?? wo.plant,
-          qty_ordered:
-            wo.qty_ordered ??
-            (wo.planned_qty && typeof wo.planned_qty === "object"
-              ? (wo.planned_qty as { value?: string }).value
-              : wo.planned_qty) ??
-            "1",
-          qty_completed: wo.qty_completed ?? wo.completed_qty ?? "0",
-          qty_scrapped: wo.qty_scrapped ?? wo.scrapped_qty ?? "0",
-          actual_material_cost: wo.actual_material_cost ?? wo.wip_material_cost ?? "0.00",
-          actual_labor_cost: wo.actual_labor_cost ?? wo.wip_labor_cost ?? "0.00",
-          actual_overhead_cost: wo.actual_overhead_cost ?? wo.wip_machine_cost ?? "0.00",
-          actual_scrap_cost: wo.actual_scrap_cost ?? wo.wip_scrapped_cost ?? "0.00",
-        },
-      }));
-    const rawItems = [...masterItems, ...extraOpsItems];
-    const execs = Array.isArray(executionsQuery.data?.executions)
-      ? executionsQuery.data.executions
-      : [];
-    return mapLiveWorkOrdersToJobs(rawItems, execs, operatorLabel).map((job) => ({
+        data: wo,
+      });
+    }
+
+    const execs = Array.isArray(executionsQuery.data?.executions) ? executionsQuery.data.executions : [];
+    return mapLiveWorkOrdersToJobs(mergedItems, execs, operatorLabel).map((job) => ({
       ...job,
       ...(liveOverrides[job.workOrderId] ?? {}),
     }));
@@ -329,19 +498,432 @@ export function ShopFloorMesView() {
     { ignoreStatuses: [404] },
   );
 
-  const invalidateLiveMes = async (woId: string) => {
+  const invalidateLiveMes = async (woId?: string) => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] }),
       queryClient.invalidateQueries({ queryKey: ["ops-work-orders", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mes-executions", activeTenant] }),
-      queryClient.invalidateQueries({ queryKey: ["wo-costing", activeTenant, woId] }),
+      queryClient.invalidateQueries({ queryKey: ["mrp-cm25", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["mrp-md04", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+      ...(woId ? [queryClient.invalidateQueries({ queryKey: ["wo-costing", activeTenant, woId] })] : []),
     ]);
   };
 
-  /**
-   * C8: Sends exact internally-tagged Rust `ClockAction` variants matching
-   * `crates/mes/src/execution.rs:403-520`.
-   */
+  // =========================================================================
+  // Work Order Creation & Execution Handlers (CO01/CO02/MIGO/CO11N/CO15)
+  // =========================================================================
+
+  const openNewWoModal = () => {
+    setNewWoPartId(itemsList[0]?.id ?? "");
+    setNewWoRevision("A");
+    setNewWoQty("10");
+    setNewWoPlantId(defaultPlantId);
+    const today = todayIsoDate();
+    setNewWoStartDate(today);
+    setNewWoDueDate(addDaysIso(today, 7));
+    setNewWoPriority("normal");
+    setNewWoIsRush(false);
+    setNewWoOpen(true);
+  };
+
+  const handleCreateWorkOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const itemId = newWoPartId.trim();
+    const qtyNum = parseDecimal(newWoQty);
+    if (!itemId || qtyNum <= 0) {
+      pushToast({ tone: "error", title: "Part ID and a positive quantity are required" });
+      return;
+    }
+    const effectiveRush = newWoIsRush || newWoPriority === "rush";
+    const effectivePriority: WoPriority = effectiveRush ? "rush" : newWoPriority;
+
+    setSubmittingNewWo(true);
+    try {
+      if (isLiveServerConnected) {
+        const res = await bomcadApi.createWorkOrder(activeTenant, {
+          company: activeCompany,
+          plant_id: newWoPlantId.trim() || defaultPlantId,
+          item_id: itemId,
+          revision: newWoRevision.trim() || "A",
+          qty_ordered: String(qtyNum),
+          start_date: newWoStartDate || todayIsoDate(),
+          due_date: newWoDueDate || addDaysIso(newWoStartDate || todayIsoDate(), 7),
+          priority: effectivePriority,
+          is_rush: effectiveRush,
+        });
+        const createdId = String(
+          (res.record as Record<string, unknown> | undefined)?.id ??
+            (res.work_order as Record<string, unknown> | undefined)?.id ??
+            "",
+        );
+        await invalidateLiveMes(createdId);
+        if (createdId) setSelectedWo(createdId);
+        pushToast({
+          tone: "ok",
+          title: `Created Work Order${createdId ? ` ${createdId}` : ""}${effectiveRush ? " (RUSH)" : ""}`,
+          detail: `${qtyNum} EA of ${itemId} · Due ${newWoDueDate}.`,
+        });
+      } else {
+        const woId = `WO-${String(Date.now()).slice(-4)}`;
+        const created: MesJob = {
+          workOrderId: woId,
+          partId: itemId,
+          revision: newWoRevision.trim() || "A",
+          plantId: newWoPlantId.trim() || defaultPlantId,
+          startDate: newWoStartDate,
+          dueDate: newWoDueDate,
+          rawStatus: "released",
+          priority: effectivePriority,
+          isRush: effectiveRush,
+          components: [],
+          opSeq: `OP10 · Machining ${itemId}`,
+          routingStepSeq: 10,
+          station: "WC-HAAS-VF4",
+          operator: operatorLabel,
+          status: "Idle",
+          phase: "setup",
+          hasActiveExecution: false,
+          goodQty: 0,
+          scrapQty: 0,
+          targetQty: qtyNum,
+          actualLabor: "0.00",
+          actualMaterial: "0.00",
+          actualOverhead: "0.00",
+          actualOutside: "0.00",
+          actualScrap: "0.00",
+        };
+        setPreviewJobs((prev) => [created, ...prev]);
+        setSelectedWo(woId);
+        pushToast({
+          tone: "ok",
+          title: `Created Work Order ${woId}${effectiveRush ? " (RUSH)" : ""}`,
+          detail: `${qtyNum} EA of ${itemId} · Due ${newWoDueDate}.`,
+        });
+      }
+      setNewWoOpen(false);
+    } catch (err) {
+      reportApiError("Create Work Order", err);
+    } finally {
+      setSubmittingNewWo(false);
+    }
+  };
+
+  const handleKitWorkOrder = async (job: MesJob) => {
+    setBusyActionWoId(job.workOrderId);
+    try {
+      const unissuedLines = job.components
+        .map((c) => ({
+          item_id: c.part_id,
+          rem: Math.max(0, parseDecimal(c.qty_required) - parseDecimal(c.qty_issued ?? "0")),
+        }))
+        .filter((l) => l.rem > 0)
+        .map((l) => ({ item_id: l.item_id, qty: String(l.rem) }));
+
+      if (isLiveServerConnected) {
+        await bomcadApi.kitWorkOrder(activeTenant, job.workOrderId, {
+          company: activeCompany,
+          posting_date: todayIsoDate(),
+          storage_location: "MAIN",
+          ...(unissuedLines.length > 0 ? { lines: unissuedLines } : {}),
+        });
+        await invalidateLiveMes(job.workOrderId);
+      } else {
+        setPreviewJobs((prev) =>
+          prev.map((j) =>
+            j.workOrderId === job.workOrderId
+              ? {
+                  ...j,
+                  rawStatus: "in_progress",
+                  components: j.components.map((c) => ({ ...c, qty_issued: c.qty_required })),
+                }
+              : j,
+          ),
+        );
+      }
+      pushToast({
+        tone: "ok",
+        title: `Issued material kit to ${job.workOrderId}`,
+        detail:
+          unissuedLines.length > 0
+            ? `${unissuedLines.length} component line(s) issued from stock to WIP.`
+            : "BOM reservations issued from stock to WIP.",
+      });
+    } catch (err) {
+      reportApiError(`Kit ${job.workOrderId}`, err);
+    } finally {
+      setBusyActionWoId(null);
+    }
+  };
+
+  const openEditComponentsModal = (job: MesJob) => {
+    setEditingCompJob(job);
+    setCompPriority(job.priority);
+    setCompIsRush(job.isRush);
+    setCompDrafts(
+      job.components.length > 0
+        ? job.components.map((c) => ({
+            part_id: c.part_id,
+            description: c.description || c.part_id,
+            qty_required: c.qty_required,
+            qty_issued: c.qty_issued ?? "0",
+            unit: c.unit || "ea",
+          }))
+        : [],
+    );
+  };
+
+  const handleSaveComponents = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingCompJob) return;
+    const cleaned = compDrafts
+      .filter((c) => c.part_id.trim().length > 0)
+      .map((c) => ({
+        part_id: c.part_id.trim(),
+        description: c.description.trim() || c.part_id.trim(),
+        qty_required: String(Math.max(0.0001, parseDecimal(c.qty_required) || 1)),
+        qty_issued: String(Math.max(0, parseDecimal(c.qty_issued) || 0)),
+        unit: (c.unit || "ea").toLowerCase(),
+      }));
+    const effectiveRush = compIsRush || compPriority === "rush";
+    const effectivePriority: WoPriority = effectiveRush ? "rush" : compPriority;
+
+    setSubmittingComps(true);
+    try {
+      if (isLiveServerConnected) {
+        await bomcadApi.updateWorkOrderComponents(activeTenant, editingCompJob.workOrderId, {
+          company: activeCompany,
+          components: cleaned,
+          priority: effectivePriority,
+          is_rush: effectiveRush,
+        });
+        setLiveOverrides((prev) => {
+          const next = { ...prev };
+          delete next[editingCompJob.workOrderId];
+          return next;
+        });
+        await invalidateLiveMes(editingCompJob.workOrderId);
+      } else {
+        setPreviewJobs((prev) =>
+          prev.map((j) =>
+            j.workOrderId === editingCompJob.workOrderId
+              ? {
+                  ...j,
+                  components: cleaned,
+                  priority: effectivePriority,
+                  isRush: effectiveRush,
+                }
+              : j,
+          ),
+        );
+      }
+      pushToast({
+        tone: "ok",
+        title: `Updated components & priority for ${editingCompJob.workOrderId}`,
+        detail: `${cleaned.length} component line(s)${effectiveRush ? " · Marked RUSH" : ""}.`,
+      });
+      setEditingCompJob(null);
+    } catch (err) {
+      reportApiError(`Edit components on ${editingCompJob.workOrderId}`, err);
+    } finally {
+      setSubmittingComps(false);
+    }
+  };
+
+  const openConfirmWoModal = (job: MesJob) => {
+    setConfirmingWoJob(job);
+    setConfirmSeq(String(job.routingStepSeq || 10));
+    setConfirmGoodQty(String(Math.max(1, job.targetQty - job.goodQty)));
+    setConfirmScrapQty("0");
+    setConfirmSetupMin("15");
+    setConfirmRunMin("30");
+  };
+
+  const handleConfirmWoSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!confirmingWoJob) return;
+    setSubmittingConfirm(true);
+    try {
+      const goodNum = Math.max(0, parseDecimal(confirmGoodQty));
+      const scrapNum = Math.max(0, parseDecimal(confirmScrapQty));
+      const seqNum = Math.max(1, Number.parseInt(confirmSeq, 10) || 10);
+      if (isLiveServerConnected) {
+        await bomcadApi.confirmWorkOrder(activeTenant, confirmingWoJob.workOrderId, {
+          company: activeCompany,
+          seq: seqNum,
+          good_qty: String(goodNum),
+          scrap_qty: String(scrapNum),
+          actual_setup_minutes: confirmSetupMin.trim() || "0",
+          actual_run_minutes: confirmRunMin.trim() || "0",
+          confirmed_at: todayIsoDate(),
+        });
+        await invalidateLiveMes(confirmingWoJob.workOrderId);
+      } else {
+        setPreviewJobs((prev) =>
+          prev.map((j) =>
+            j.workOrderId === confirmingWoJob.workOrderId
+              ? { ...j, goodQty: j.goodQty + goodNum, scrapQty: j.scrapQty + scrapNum }
+              : j,
+          ),
+        );
+      }
+      pushToast({
+        tone: "ok",
+        title: `Confirmed Op ${seqNum} on ${confirmingWoJob.workOrderId}`,
+        detail: `Recorded ${goodNum} good / ${scrapNum} scrap · Setup ${confirmSetupMin}m · Run ${confirmRunMin}m.`,
+      });
+      setConfirmingWoJob(null);
+    } catch (err) {
+      reportApiError(`Confirm ${confirmingWoJob.workOrderId}`, err);
+    } finally {
+      setSubmittingConfirm(false);
+    }
+  };
+
+  const openCompleteWoModal = (job: MesJob) => {
+    setCompletingWoJob(job);
+    setWoCompleteGoodQty(String(Math.max(1, job.targetQty - job.goodQty)));
+    setWoCompleteScrapQty("0");
+    setWoCompleteSloc("MAIN");
+    setWoCompleteClose(true);
+  };
+
+  const handleCompleteWoSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!completingWoJob) return;
+    const goodNum = parseDecimal(woCompleteGoodQty);
+    const scrapNum = Math.max(0, parseDecimal(woCompleteScrapQty));
+    if (goodNum <= 0) {
+      pushToast({ tone: "error", title: "Good quantity to complete must be positive" });
+      return;
+    }
+    setSubmittingWoComplete(true);
+    try {
+      if (isLiveServerConnected) {
+        await bomcadApi.completeWorkOrder(activeTenant, completingWoJob.workOrderId, {
+          company: activeCompany,
+          good_qty: String(goodNum),
+          scrap_qty: String(scrapNum),
+          completion_date: todayIsoDate(),
+          storage_location: woCompleteSloc.trim() || "MAIN",
+          close_when_complete: woCompleteClose,
+        });
+        setLiveOverrides((prev) => {
+          const next = { ...prev };
+          delete next[completingWoJob.workOrderId];
+          return next;
+        });
+        await invalidateLiveMes(completingWoJob.workOrderId);
+      } else {
+        setPreviewJobs((prev) =>
+          prev.map((j) =>
+            j.workOrderId === completingWoJob.workOrderId
+              ? {
+                  ...j,
+                  rawStatus: "completed",
+                  status: "Completed",
+                  hasActiveExecution: false,
+                  goodQty: j.goodQty + goodNum,
+                  scrapQty: j.scrapQty + scrapNum,
+                }
+              : j,
+          ),
+        );
+      }
+      pushToast({
+        tone: "ok",
+        title: `Completed Work Order ${completingWoJob.workOrderId}`,
+        detail: `Received ${goodNum} EA of ${completingWoJob.partId} into finished goods stock.`,
+      });
+      setCompletingWoJob(null);
+    } catch (err) {
+      reportApiError(`Complete ${completingWoJob.workOrderId}`, err);
+    } finally {
+      setSubmittingWoComplete(false);
+    }
+  };
+
+  const openRescheduleModal = (job: MesJob) => {
+    setReschedulingJob(job);
+    setReschedStartDate(job.startDate || todayIsoDate());
+    setReschedDueDate(job.dueDate || addDaysIso(todayIsoDate(), 7));
+    setReschedReason("Updated shop schedule");
+  };
+
+  const handleRescheduleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reschedulingJob || !reschedDueDate.trim()) return;
+    setSubmittingResched(true);
+    try {
+      if (isLiveServerConnected) {
+        await bomcadApi.rescheduleWorkOrder(activeTenant, reschedulingJob.workOrderId, {
+          company: activeCompany,
+          start_date: reschedStartDate.trim() || undefined,
+          due_date: reschedDueDate.trim(),
+          reason: reschedReason.trim() || "Rescheduled on shop floor",
+        });
+        await invalidateLiveMes(reschedulingJob.workOrderId);
+      } else {
+        setPreviewJobs((prev) =>
+          prev.map((j) =>
+            j.workOrderId === reschedulingJob.workOrderId
+              ? { ...j, startDate: reschedStartDate.trim(), dueDate: reschedDueDate.trim() }
+              : j,
+          ),
+        );
+      }
+      pushToast({
+        tone: "ok",
+        title: `Rescheduled ${reschedulingJob.workOrderId}`,
+        detail: `New due date: ${reschedDueDate.trim()}.`,
+      });
+      setReschedulingJob(null);
+    } catch (err) {
+      reportApiError(`Reschedule ${reschedulingJob.workOrderId}`, err);
+    } finally {
+      setSubmittingResched(false);
+    }
+  };
+
+  const handleCancelWoSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cancellingJob) return;
+    setSubmittingCancel(true);
+    try {
+      if (isLiveServerConnected) {
+        await bomcadApi.cancelWorkOrder(activeTenant, cancellingJob.workOrderId, {
+          company: activeCompany,
+          reason: cancelReason.trim() || "Cancelled from shop floor",
+        });
+        setLiveOverrides((prev) => {
+          const next = { ...prev };
+          delete next[cancellingJob.workOrderId];
+          return next;
+        });
+        await invalidateLiveMes(cancellingJob.workOrderId);
+      } else {
+        setPreviewJobs((prev) =>
+          prev.map((j) =>
+            j.workOrderId === cancellingJob.workOrderId
+              ? { ...j, rawStatus: "cancelled", status: "Cancelled", hasActiveExecution: false }
+              : j,
+          ),
+        );
+      }
+      pushToast({ tone: "info", title: `Cancelled Work Order ${cancellingJob.workOrderId}` });
+      setCancellingJob(null);
+    } catch (err) {
+      reportApiError(`Cancel ${cancellingJob.workOrderId}`, err);
+    } finally {
+      setSubmittingCancel(false);
+    }
+  };
+
+  // =========================================================================
+  // Existing MES Clocking & Scrap/Remake Handlers (Preserved 100%)
+  // =========================================================================
+
   const sendClockAction = async (
     job: MesJob,
     intent: "start_setup" | "start_run" | "start_unattended_spindle" | "pause" | "resume",
@@ -378,7 +960,6 @@ export function ShopFloorMesView() {
         toastTitle = `Clocked In (RUN) · ${job.workOrderId}`;
         break;
       case "start_unattended_spindle":
-        // C8: StartUnattendedSpindleInput takes NO `station_id`!
         payload = {
           action: "start_unattended_spindle",
           work_order_id: job.workOrderId,
@@ -390,7 +971,6 @@ export function ShopFloorMesView() {
         toastTitle = `Unattended Spindle Active · ${job.workOrderId}`;
         break;
       case "pause":
-        // C8: PauseOperationInput requires `paused_at` + `reason`!
         payload = {
           action: "pause",
           work_order_id: job.workOrderId,
@@ -402,7 +982,6 @@ export function ShopFloorMesView() {
         toastTitle = `Clocked Out (Paused) · ${job.workOrderId}`;
         break;
       case "resume":
-        // C8: ResumeOperationInput requires `resumed_at`!
         payload = {
           action: "resume",
           work_order_id: job.workOrderId,
@@ -527,10 +1106,6 @@ export function ShopFloorMesView() {
     setCompletingJob(null);
   };
 
-  /**
-   * Matches `ScrapRemakeBody` + `ScrapAndRemakeInput` (`crates/ops/src/work_order.rs:380-399`,
-   * `crates/server/src/v2/ops_routes.rs:1418-1458`).
-   */
   const handleScrapRemake = async (job: MesJob) => {
     const scrapDate = todayIsoDate();
     if (isLiveServerConnected) {
@@ -621,17 +1196,26 @@ export function ShopFloorMesView() {
         <div>
           <h1 className="view-title">Shop Floor Execution (MES)</h1>
           <p className="view-subtitle">
-            Station timers (Setup / Run / Unattended Spindle), real-time work-order costing, and scrap/remake disposition.
+            Create and run work orders, kit materials, manage rush priorities &amp; components, clock station time, and complete finished goods.
           </p>
         </div>
-        {hasNativeBarcodeScanner() && (
-          <div className="view-actions">
+        <div className="view-actions" style={{ flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            data-testid="new-work-order-btn"
+            onClick={openNewWoModal}
+          >
+            <Plus size={13} />
+            <span>New Work Order</span>
+          </button>
+          {hasNativeBarcodeScanner() && (
             <button type="button" className="btn" onClick={() => void handleNativeBarcodeScan()}>
               <QrCode size={13} />
               <span>Scan Traveler</span>
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
       {isLiveServerConnected && workOrdersQuery.isLoading ? (
@@ -659,15 +1243,16 @@ export function ShopFloorMesView() {
             <div>
               <strong>No active Work Orders in {activeTenant}</strong>
               <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 4 }}>
-                Create a Work Order in Master Data or convert a Planned Order from MD04 Planning to start MES clocking.
+                Create a Work Order right here or convert a Planned Order from Planning to start shop floor execution.
               </div>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
-              <button type="button" className="btn btn-primary" onClick={() => navigate("ops.master")}>
-                <span>Open Master Data</span>
+              <button type="button" className="btn btn-primary" onClick={openNewWoModal}>
+                <Plus size={13} />
+                <span>New Work Order</span>
               </button>
               <button type="button" className="btn" onClick={() => navigate("ops.planning")}>
-                <span>Open MD04 Planning</span>
+                <span>Open Planning</span>
               </button>
             </div>
           </div>
@@ -680,10 +1265,19 @@ export function ShopFloorMesView() {
               parseDecimal(job.actualMaterial) +
               parseDecimal(job.actualOverhead) +
               parseDecimal(job.actualOutside);
+            const isClosedOrCancelled =
+              job.rawStatus === "completed" ||
+              job.rawStatus === "closed" ||
+              job.rawStatus === "cancelled" ||
+              job.status === "Completed" ||
+              job.status === "Cancelled";
+            const isBusy = busyActionWoId === job.workOrderId;
+
             return (
               <div
                 key={job.workOrderId}
                 className="card"
+                data-testid={`wo-card-${job.workOrderId}`}
                 onClick={() => {
                   setSelectedWo(job.workOrderId);
                   inspect({
@@ -692,18 +1286,29 @@ export function ShopFloorMesView() {
                     area: "operations",
                     title: `${job.partId} · ${job.opSeq}`,
                     status: {
-                      label: job.status,
+                      label: job.isRush ? `${job.status} · RUSH` : job.status,
                       tone:
-                        job.status === "Running"
-                          ? "green"
-                          : job.status === "QA Hold"
-                            ? "red"
-                            : job.status === "Completed"
-                              ? "blue"
-                              : "neutral",
+                        job.isRush
+                          ? "red"
+                          : job.status === "Running"
+                            ? "green"
+                            : job.status === "QA Hold" || job.status === "Cancelled"
+                              ? "red"
+                              : job.status === "Completed"
+                                ? "blue"
+                                : "neutral",
                     },
                     deepLink: `bomcad://${activeTenant}/operations/mes/${job.workOrderId}`,
                     sections: [
+                      {
+                        title: "Schedule & Priority",
+                        items: [
+                          { label: "Priority", value: job.isRush ? "RUSH" : job.priority.toUpperCase(), tone: job.isRush ? "red" : undefined },
+                          { label: "Due Date", value: job.dueDate || "—", mono: true },
+                          { label: "Start Date", value: job.startDate || "—", mono: true },
+                          { label: "Components", value: `${job.components.length} line(s)`, mono: true },
+                        ],
+                      },
                       {
                         title: "Live Job Costing",
                         items: [
@@ -721,12 +1326,29 @@ export function ShopFloorMesView() {
                           { label: "Total Actual WIP", value: formatMoney(totalCost), mono: true },
                         ],
                       },
+                      ...(job.components.length > 0
+                        ? [
+                            {
+                              title: `Work Order Components (${job.components.length})`,
+                              items: job.components.map((c) => ({
+                                label: c.description || c.part_id,
+                                value: `${c.qty_issued ?? "0"}/${c.qty_required} ${c.unit} (${c.part_id})`,
+                                mono: true,
+                              })),
+                            },
+                          ]
+                        : []),
                     ],
                   });
                 }}
                 style={{
                   cursor: "pointer",
-                  borderColor: selectedWo === job.workOrderId ? "var(--selection-amber)" : undefined,
+                  borderColor:
+                    selectedWo === job.workOrderId
+                      ? "var(--selection-amber)"
+                      : job.isRush && !isClosedOrCancelled
+                        ? "var(--status-red)"
+                        : undefined,
                 }}
               >
                 <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
@@ -734,11 +1356,20 @@ export function ShopFloorMesView() {
                     <Wrench size={14} style={{ color: "var(--accent)" }} />
                     <span className="mono" style={{ fontWeight: 700 }}>{job.workOrderId}</span>
                     <span>· {job.partId}</span>
+                    {job.isRush && (
+                      <span className="rush-pill" data-testid={`wo-rush-pill-${job.workOrderId}`}>
+                        <Flame size={10} />
+                        <span>RUSH</span>
+                      </span>
+                    )}
+                    {!job.isRush && job.priority === "high" && (
+                      <span className="badge badge-amber">HIGH PRIORITY</span>
+                    )}
                     <span
                       className={`badge ${
                         job.status === "Running"
                           ? "badge-green"
-                          : job.status === "QA Hold"
+                          : job.status === "QA Hold" || job.status === "Cancelled"
                             ? "badge-red"
                             : job.status === "Completed"
                               ? "badge-blue"
@@ -748,6 +1379,11 @@ export function ShopFloorMesView() {
                       {job.status}
                     </span>
                     <span className="badge badge-teal mono">{formatPhaseLabel(job.phase)}</span>
+                    {job.dueDate && (
+                      <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                        Due {job.dueDate}
+                      </span>
+                    )}
                   </div>
                   <div
                     style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}
@@ -820,6 +1456,89 @@ export function ShopFloorMesView() {
                     </button>
                   </div>
                 </div>
+
+                {/* Work Order Execution Bar (Kit, Edit Components / Rush, Confirm, Complete, Reschedule, Cancel) */}
+                {!isClosedOrCancelled && (
+                  <div
+                    className="frontline-table-toolbar"
+                    style={{ padding: "7px var(--card-pad)", justifyContent: "space-between" }}
+                  >
+                    <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                      Work Order Controls ·{" "}
+                      <span className="mono">{job.components.length} component(s)</span>
+                      {job.dueDate ? (
+                        <>
+                          {" "}
+                          · Due <strong className="mono">{job.dueDate}</strong>
+                        </>
+                      ) : null}
+                    </span>
+                    <div
+                      style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid={`wo-kit-btn-${job.workOrderId}`}
+                        disabled={isBusy}
+                        onClick={() => void handleKitWorkOrder(job)}
+                      >
+                        <PackageOpen size={12} />
+                        <span>{isBusy ? "Kitting…" : "Kit"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid={`wo-edit-components-btn-${job.workOrderId}`}
+                        onClick={() => openEditComponentsModal(job)}
+                      >
+                        <ListChecks size={12} />
+                        <span>Edit Components</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid={`wo-confirm-btn-${job.workOrderId}`}
+                        onClick={() => openConfirmWoModal(job)}
+                      >
+                        <ClipboardCheck size={12} />
+                        <span>Confirm</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        data-testid={`wo-complete-btn-${job.workOrderId}`}
+                        onClick={() => openCompleteWoModal(job)}
+                      >
+                        <PackageCheck size={12} />
+                        <span>Complete</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid={`wo-reschedule-btn-${job.workOrderId}`}
+                        onClick={() => openRescheduleModal(job)}
+                      >
+                        <CalendarClock size={12} />
+                        <span>Reschedule</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid={`wo-cancel-btn-${job.workOrderId}`}
+                        onClick={() => {
+                          setCancellingJob(job);
+                          setCancelReason("Order cancelled on shop floor");
+                        }}
+                      >
+                        <XCircle size={12} />
+                        <span>Cancel</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="card-body">
                   <div className="kpi-grid">
                     <div>
@@ -827,6 +1546,15 @@ export function ShopFloorMesView() {
                       <div className="mono" style={{ fontWeight: 600 }}>{job.station}</div>
                       <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                         {job.opSeq}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="kpi-label">Due Date &amp; Components</div>
+                      <div className="mono" style={{ fontWeight: 650 }}>
+                        {job.dueDate || "Not scheduled"}
+                      </div>
+                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                        {job.components.length} component(s) · {job.isRush ? "Rush Priority" : `${job.priority.toUpperCase()} priority`}
                       </div>
                     </div>
                     <div>
@@ -947,7 +1675,609 @@ export function ShopFloorMesView() {
         </section>
       )}
 
-      {/* Complete Operation Drawer */}
+      {/* Shared part datalist */}
+      <datalist id="mes-part-options">
+        {itemsList.map((it) => (
+          <option key={it.id} value={it.id}>
+            {it.name}
+          </option>
+        ))}
+      </datalist>
+
+      {/* ===================================================================== */}
+      {/* MODAL: + New Work Order (`POST /ops/work-orders`)                     */}
+      {/* ===================================================================== */}
+      <DrawerModal
+        open={newWoOpen}
+        onClose={() => setNewWoOpen(false)}
+        title="New Work Order"
+        subtitle="Release a new shop-floor build order with optional Rush priority for CM25 dispatch."
+        variant="modal"
+        width="md"
+        testId="new-work-order-modal"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setNewWoOpen(false)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="new-wo-form"
+              className="btn btn-primary"
+              data-testid="submit-new-wo-btn"
+              disabled={submittingNewWo}
+            >
+              <Plus size={13} />
+              <span>{submittingNewWo ? "Creating…" : "Create Work Order"}</span>
+            </button>
+          </>
+        }
+      >
+        <form id="new-wo-form" onSubmit={(e) => void handleCreateWorkOrder(e)} className="form-grid">
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label htmlFor="new-wo-part">Part to Build</label>
+            <input
+              id="new-wo-part"
+              list="mes-part-options"
+              className="input mono"
+              required
+              placeholder="Choose or enter part ID"
+              value={newWoPartId}
+              onChange={(e) => setNewWoPartId(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="new-wo-qty">Quantity</label>
+            <input
+              id="new-wo-qty"
+              className="input mono num"
+              required
+              value={newWoQty}
+              onChange={(e) => setNewWoQty(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="new-wo-rev">Revision</label>
+            <input
+              id="new-wo-rev"
+              className="input mono"
+              value={newWoRevision}
+              onChange={(e) => setNewWoRevision(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="new-wo-plant">Plant</label>
+            {plantsList.length > 0 ? (
+              <select
+                id="new-wo-plant"
+                className="select mono"
+                value={newWoPlantId}
+                onChange={(e) => setNewWoPlantId(e.target.value)}
+              >
+                {plantsList.map((p) => (
+                  <option key={p.plant_id} value={p.plant_id}>
+                    {p.name} ({p.plant_id})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                id="new-wo-plant"
+                className="input mono"
+                value={newWoPlantId}
+                onChange={(e) => setNewWoPlantId(e.target.value)}
+              />
+            )}
+          </div>
+          <div className="field">
+            <label htmlFor="new-wo-priority">Priority</label>
+            <select
+              id="new-wo-priority"
+              className="select"
+              value={newWoPriority}
+              onChange={(e) => {
+                const next = e.target.value as WoPriority;
+                setNewWoPriority(next);
+                setNewWoIsRush(next === "rush");
+              }}
+            >
+              <option value="normal">Normal</option>
+              <option value="high">High</option>
+              <option value="rush">Rush (Expedite)</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="new-wo-start">Start Date</label>
+            <input
+              id="new-wo-start"
+              type="date"
+              className="input mono"
+              required
+              value={newWoStartDate}
+              onChange={(e) => setNewWoStartDate(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="new-wo-due">Due Date</label>
+            <input
+              id="new-wo-due"
+              type="date"
+              className="input mono"
+              required
+              value={newWoDueDate}
+              onChange={(e) => setNewWoDueDate(e.target.value)}
+            />
+          </div>
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label
+              htmlFor="new-wo-rush"
+              style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}
+            >
+              <input
+                id="new-wo-rush"
+                type="checkbox"
+                checked={newWoIsRush}
+                onChange={(e) => {
+                  setNewWoIsRush(e.target.checked);
+                  setNewWoPriority(e.target.checked ? "rush" : "normal");
+                }}
+              />
+              <span>
+                <strong>Rush Order</strong> — pin to top of CM25 dispatch queue
+              </span>
+            </label>
+          </div>
+        </form>
+      </DrawerModal>
+
+      {/* ===================================================================== */}
+      {/* MODAL: Edit Work Order Components & Rush (CO02)                       */}
+      {/* ===================================================================== */}
+      <DrawerModal
+        open={Boolean(editingCompJob)}
+        onClose={() => setEditingCompJob(null)}
+        title={editingCompJob ? `Edit Components & Priority · ${editingCompJob.workOrderId}` : "Edit Components"}
+        subtitle="Add, swap, or adjust component quantities on this open work order and toggle Rush priority."
+        variant="drawer"
+        width="lg"
+        testId="wo-components-modal"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setEditingCompJob(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="wo-components-form"
+              className="btn btn-primary"
+              data-testid="save-wo-components-btn"
+              disabled={submittingComps}
+            >
+              <ListChecks size={13} />
+              <span>{submittingComps ? "Saving…" : "Save Components"}</span>
+            </button>
+          </>
+        }
+      >
+        {editingCompJob && (
+          <form
+            id="wo-components-form"
+            onSubmit={(e) => void handleSaveComponents(e)}
+            style={{ display: "flex", flexDirection: "column", gap: 14 }}
+          >
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="comp-priority-select">Order Priority</label>
+                <select
+                  id="comp-priority-select"
+                  className="select"
+                  value={compPriority}
+                  onChange={(e) => {
+                    const next = e.target.value as WoPriority;
+                    setCompPriority(next);
+                    setCompIsRush(next === "rush");
+                  }}
+                >
+                  <option value="normal">Normal</option>
+                  <option value="high">High</option>
+                  <option value="rush">Rush</option>
+                </select>
+              </div>
+              <div className="field" style={{ justifyContent: "flex-end" }}>
+                <label
+                  htmlFor="comp-rush-toggle"
+                  style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer", paddingBottom: 6 }}
+                >
+                  <input
+                    id="comp-rush-toggle"
+                    type="checkbox"
+                    checked={compIsRush}
+                    onChange={(e) => {
+                      setCompIsRush(e.target.checked);
+                      setCompPriority(e.target.checked ? "rush" : "normal");
+                    }}
+                  />
+                  <span>Rush Order</span>
+                </label>
+              </div>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <strong style={{ fontSize: "var(--text-sm)" }}>Component List ({compDrafts.length})</strong>
+              <button
+                type="button"
+                className="btn"
+                data-testid="wo-add-component-btn"
+                onClick={() =>
+                  setCompDrafts((prev) => [
+                    ...prev,
+                    { part_id: "", description: "", qty_required: "1", qty_issued: "0", unit: "ea" },
+                  ])
+                }
+              >
+                <Plus size={12} />
+                <span>Add Component</span>
+              </button>
+            </div>
+
+            {compDrafts.length === 0 ? (
+              <div style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                No components attached yet. Click Add Component to specify required parts or raw stock.
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {compDrafts.map((row, idx) => (
+                  <div
+                    key={idx}
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "1.4fr 1.5fr 0.7fr 0.7fr auto",
+                      gap: 8,
+                      alignItems: "end",
+                      padding: 8,
+                      borderRadius: "var(--radius-sm)",
+                      border: "1px solid var(--border-hairline)",
+                      background: "var(--bg-panel)",
+                    }}
+                  >
+                    <div className="field">
+                      <label>Part ID</label>
+                      <input
+                        className="input mono"
+                        list="mes-part-options"
+                        required
+                        value={row.part_id}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          const matched = itemsList.find((it) => it.id === val || it.sku === val);
+                          setCompDrafts((prev) =>
+                            prev.map((c, i) =>
+                              i === idx
+                                ? {
+                                    ...c,
+                                    part_id: val,
+                                    ...(matched ? { description: matched.name, unit: matched.base_unit || c.unit } : {}),
+                                  }
+                                : c,
+                            ),
+                          );
+                        }}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Description</label>
+                      <input
+                        className="input"
+                        value={row.description}
+                        onChange={(e) =>
+                          setCompDrafts((prev) =>
+                            prev.map((c, i) => (i === idx ? { ...c, description: e.target.value } : c)),
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Qty Req</label>
+                      <input
+                        className="input mono num"
+                        required
+                        value={row.qty_required}
+                        onChange={(e) =>
+                          setCompDrafts((prev) =>
+                            prev.map((c, i) => (i === idx ? { ...c, qty_required: e.target.value } : c)),
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Unit</label>
+                      <select
+                        className="select mono"
+                        value={row.unit}
+                        onChange={(e) =>
+                          setCompDrafts((prev) =>
+                            prev.map((c, i) => (i === idx ? { ...c, unit: e.target.value } : c)),
+                          )
+                        }
+                      >
+                        {UNIT_OPTIONS.map((u) => (
+                          <option key={u} value={u}>
+                            {u}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-icon btn-ghost"
+                      title="Remove component"
+                      aria-label={`Remove component ${idx + 1}`}
+                      onClick={() => setCompDrafts((prev) => prev.filter((_, i) => i !== idx))}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </form>
+        )}
+      </DrawerModal>
+
+      {/* ===================================================================== */}
+      {/* MODAL: Confirm Work Order Operation (`POST /ops/work-orders/{id}/confirm`) */}
+      {/* ===================================================================== */}
+      <DrawerModal
+        open={Boolean(confirmingWoJob)}
+        onClose={() => setConfirmingWoJob(null)}
+        title={confirmingWoJob ? `Confirm Operation · ${confirmingWoJob.workOrderId}` : "Confirm Operation"}
+        subtitle="Record good quantity, scrap, and setup/run minutes for this work order step."
+        variant="modal"
+        width="sm"
+        testId="wo-confirm-modal"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setConfirmingWoJob(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="wo-confirm-form"
+              className="btn btn-primary"
+              disabled={submittingConfirm}
+            >
+              <ClipboardCheck size={13} />
+              <span>{submittingConfirm ? "Confirming…" : "Post Confirmation"}</span>
+            </button>
+          </>
+        }
+      >
+        <form id="wo-confirm-form" onSubmit={(e) => void handleConfirmWoSubmit(e)} className="form-grid">
+          <div className="field">
+            <label htmlFor="wo-conf-seq">Op Sequence</label>
+            <input
+              id="wo-conf-seq"
+              type="number"
+              min={1}
+              className="input mono num"
+              value={confirmSeq}
+              onChange={(e) => setConfirmSeq(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="wo-conf-good">Good Qty</label>
+            <input
+              id="wo-conf-good"
+              className="input mono num"
+              required
+              value={confirmGoodQty}
+              onChange={(e) => setConfirmGoodQty(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="wo-conf-scrap">Scrap Qty</label>
+            <input
+              id="wo-conf-scrap"
+              className="input mono num"
+              value={confirmScrapQty}
+              onChange={(e) => setConfirmScrapQty(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="wo-conf-setup">Setup Minutes</label>
+            <input
+              id="wo-conf-setup"
+              className="input mono num"
+              value={confirmSetupMin}
+              onChange={(e) => setConfirmSetupMin(e.target.value)}
+            />
+          </div>
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label htmlFor="wo-conf-run">Run Minutes</label>
+            <input
+              id="wo-conf-run"
+              className="input mono num"
+              value={confirmRunMin}
+              onChange={(e) => setConfirmRunMin(e.target.value)}
+            />
+          </div>
+        </form>
+      </DrawerModal>
+
+      {/* ===================================================================== */}
+      {/* MODAL: Complete Work Order FG Receipt (`POST /ops/work-orders/{id}/complete`) */}
+      {/* ===================================================================== */}
+      <DrawerModal
+        open={Boolean(completingWoJob)}
+        onClose={() => setCompletingWoJob(null)}
+        title={completingWoJob ? `Complete Work Order · ${completingWoJob.workOrderId}` : "Complete Work Order"}
+        subtitle="Receives finished goods onto the shelf and settles Work in Process (WIP) automatically."
+        variant="modal"
+        width="sm"
+        testId="wo-complete-modal"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setCompletingWoJob(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="wo-complete-form"
+              className="btn btn-primary"
+              data-testid="confirm-complete-wo-btn"
+              disabled={submittingWoComplete}
+            >
+              <PackageCheck size={13} />
+              <span>{submittingWoComplete ? "Completing…" : "Receive Finished Goods"}</span>
+            </button>
+          </>
+        }
+      >
+        <form id="wo-complete-form" onSubmit={(e) => void handleCompleteWoSubmit(e)} className="form-grid">
+          <div className="field">
+            <label htmlFor="wo-fg-good">Good Quantity Completed</label>
+            <input
+              id="wo-fg-good"
+              className="input mono num"
+              required
+              value={woCompleteGoodQty}
+              onChange={(e) => setWoCompleteGoodQty(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="wo-fg-scrap">Scrap Quantity</label>
+            <input
+              id="wo-fg-scrap"
+              className="input mono num"
+              value={woCompleteScrapQty}
+              onChange={(e) => setWoCompleteScrapQty(e.target.value)}
+            />
+          </div>
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label htmlFor="wo-fg-sloc">Finished Goods Location</label>
+            <input
+              id="wo-fg-sloc"
+              className="input mono"
+              value={woCompleteSloc}
+              onChange={(e) => setWoCompleteSloc(e.target.value)}
+            />
+          </div>
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={woCompleteClose}
+                onChange={(e) => setWoCompleteClose(e.target.checked)}
+              />
+              <span>Close work order once full quantity is completed</span>
+            </label>
+          </div>
+        </form>
+      </DrawerModal>
+
+      {/* ===================================================================== */}
+      {/* MODAL: Reschedule Work Order                                          */}
+      {/* ===================================================================== */}
+      <DrawerModal
+        open={Boolean(reschedulingJob)}
+        onClose={() => setReschedulingJob(null)}
+        title={reschedulingJob ? `Reschedule ${reschedulingJob.workOrderId}` : "Reschedule Work Order"}
+        variant="modal"
+        width="sm"
+        testId="wo-reschedule-modal"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setReschedulingJob(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="wo-reschedule-form"
+              className="btn btn-primary"
+              disabled={submittingResched}
+            >
+              <CalendarClock size={13} />
+              <span>{submittingResched ? "Saving…" : "Save Schedule"}</span>
+            </button>
+          </>
+        }
+      >
+        <form id="wo-reschedule-form" onSubmit={(e) => void handleRescheduleSubmit(e)} className="form-grid">
+          <div className="field">
+            <label htmlFor="wo-resched-start">Start Date</label>
+            <input
+              id="wo-resched-start"
+              type="date"
+              className="input mono"
+              value={reschedStartDate}
+              onChange={(e) => setReschedStartDate(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="wo-resched-due">Due Date</label>
+            <input
+              id="wo-resched-due"
+              type="date"
+              className="input mono"
+              required
+              value={reschedDueDate}
+              onChange={(e) => setReschedDueDate(e.target.value)}
+            />
+          </div>
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label htmlFor="wo-resched-reason">Reason</label>
+            <input
+              id="wo-resched-reason"
+              className="input"
+              value={reschedReason}
+              onChange={(e) => setReschedReason(e.target.value)}
+            />
+          </div>
+        </form>
+      </DrawerModal>
+
+      {/* ===================================================================== */}
+      {/* MODAL: Cancel Work Order                                              */}
+      {/* ===================================================================== */}
+      <DrawerModal
+        open={Boolean(cancellingJob)}
+        onClose={() => setCancellingJob(null)}
+        title={cancellingJob ? `Cancel Work Order ${cancellingJob.workOrderId}` : "Cancel Work Order"}
+        subtitle="Stops shop-floor execution and releases remaining open demand."
+        variant="modal"
+        width="sm"
+        testId="wo-cancel-modal"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setCancellingJob(null)}>
+              Keep Open
+            </button>
+            <button
+              type="submit"
+              form="wo-cancel-form"
+              className="btn btn-danger"
+              disabled={submittingCancel}
+            >
+              <XCircle size={13} />
+              <span>{submittingCancel ? "Cancelling…" : "Cancel Work Order"}</span>
+            </button>
+          </>
+        }
+      >
+        <form id="wo-cancel-form" onSubmit={(e) => void handleCancelWoSubmit(e)} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="field">
+            <label htmlFor="wo-cancel-reason">Cancellation Reason</label>
+            <input
+              id="wo-cancel-reason"
+              className="input"
+              value={cancelReason}
+              onChange={(e) => setCancelReason(e.target.value)}
+            />
+          </div>
+        </form>
+      </DrawerModal>
+
+      {/* Complete Operation Drawer (MES Clocking) */}
       <DrawerModal
         open={Boolean(completingJob)}
         onClose={() => setCompletingJob(null)}

@@ -119,13 +119,13 @@ test.describe("Marcus MRP — Planning (MD04/MD07/CM25/What-If), Pending Review,
     await cmdInput.fill("MM01");
     await expect(cmdDialog).toContainText("No matching views or records.");
 
-    await cmdInput.fill("Inventory & Remnants");
-    await expect(cmdDialog.locator(".cmd-item").first()).toContainText("Inventory & Remnants");
+    await cmdInput.fill("Parts & Inventory");
+    await expect(cmdDialog.locator(".cmd-item").first()).toContainText("Parts & Inventory");
     await cmdInput.press("Enter");
 
     await expect(cmdDialog).toHaveCount(0);
     await expect(
-      page.getByRole("heading", { name: /Inventory Buckets & 6-dp Bar Remnants/i }),
+      page.getByRole("heading", { name: /Parts & Stock on Shelf/i }),
     ).toBeVisible();
   });
 });

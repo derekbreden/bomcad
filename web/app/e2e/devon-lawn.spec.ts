@@ -35,11 +35,11 @@ test.describe("Devon Lawn — 1-Click Friday Batch (42), Banking 1120/Split/Unma
     await page.getByRole("button", { name: /Invoices & Credit Memos/i }).click();
     await expect(page.getByText("Friday Batch (42 recurring properties)")).toBeVisible();
 
-    // 2. Books -> Banking & Recon -> 1120 Undeposited Funds batch clear + Split & Unmatch controls
-    await booksNav.getByRole("button", { name: /Banking & Recon/i }).click();
-    await expect(
-      page.getByRole("heading", { name: /Banking, Undeposited Funds & Reconciliation/i }),
-    ).toBeVisible();
+    // 2. Books -> Checkbook & Bank -> Bank Feed & Recon (1120 Undeposited Funds + Split & Unmatch)
+    await booksNav.getByRole("button", { name: /Checkbook & Bank/i }).click();
+    await expect(page.getByTestId("checkbook-register-view")).toBeVisible();
+    await page.getByTestId("tab-bank-feed-recon").click();
+    await page.getByTestId("banking-account-select").selectOption("ALL");
 
     const undepositedRow = page.locator("tr", { hasText: "MOBILE CHECK DEPOSIT BATCH" });
     await expect(undepositedRow).toContainText("Undeposited Batch");

@@ -692,7 +692,7 @@ export function MoneyOutView() {
       pushToast({
         tone: "info",
         title: `Prepared IRS 1099 IRIS ${format.toUpperCase()} (${taxYear})`,
-        detail: "Connect live server to generate SHA-256 verified IRS IRIS submission.",
+        detail: "Connect your live workspace to generate a verified IRS 1099 IRIS file.",
       });
       return;
     }
@@ -702,33 +702,6 @@ export function MoneyOutView() {
         company: activeTenantObj?.companies?.[0],
         format,
         tax_year: taxYear,
-        payer: {
-          legal_name: activeTenantObj?.legal_name || activeTenant,
-          tin: "12-3456789",
-          street: "100 Main St",
-          city: "Omaha",
-          state: "NE",
-          postal_code: "68102",
-        },
-        recipients: vendors1099.map((v) => ({
-          vendor_id: v.id,
-          legal_name: v.vendor,
-          tin: v.tin || "00-0000000",
-          street: "100 Contractor Way",
-          city: "Omaha",
-          state: "NE",
-          postal_code: "68102",
-          is_exempt_corporation: false,
-          is_attorney_or_medical: false,
-          payments: [
-            {
-              payment_id: `YTD-${v.id}`,
-              date: `${taxYear}-12-15`,
-              amount: parseDecimal(v.amount).toFixed(2),
-              method: "check",
-            },
-          ],
-        })),
       };
       const res = await bomcadApi.export1099Iris(activeTenant, payload, {
         company: activeTenantObj?.companies?.[0],
@@ -737,11 +710,23 @@ export function MoneyOutView() {
       const content = String(res.content ?? "");
       const mime = format === "xml" ? "application/xml" : "text/csv";
       triggerBlobDownload(new Blob([content], { type: mime }), `iris-1099-${taxYear}.${format}`);
-      pushToast({
-        tone: "ok",
-        title: `Downloaded IRS 1099 IRIS ${format.toUpperCase()} (${taxYear})`,
-        detail: `${Number(res.reportable_count ?? vendors1099.length)} reportable recipient(s).`,
-      });
+      const reportableCount = Number(res.reportable_count ?? 0);
+      const missingW9Ids = Array.isArray(res.missing_w9_vendor_ids)
+        ? (res.missing_w9_vendor_ids as unknown[]).map((id) => String(id)).filter(Boolean)
+        : [];
+      if (missingW9Ids.length > 0) {
+        pushToast({
+          tone: "warn",
+          title: `Downloaded IRS 1099 IRIS ${format.toUpperCase()} (${taxYear}) — ${missingW9Ids.length} vendor(s) missing W-9`,
+          detail: `${reportableCount} reportable vendor(s) included. Missing W-9 on file for: ${missingW9Ids.join(", ")}.`,
+        });
+      } else {
+        pushToast({
+          tone: "ok",
+          title: `Downloaded IRS 1099 IRIS ${format.toUpperCase()} (${taxYear})`,
+          detail: `${reportableCount} reportable vendor(s) exported from your company records.`,
+        });
+      }
     } catch (err) {
       reportApiError("Download 1099 IRIS export", err);
     } finally {

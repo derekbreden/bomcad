@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
-import { Archive, Database, Pencil, Plus, RotateCcw } from "lucide-react";
+import { Archive, Database, Pencil, Plus, RotateCcw, Trash2 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { DrawerModal } from "../../components/DrawerModal";
 import { apiRequest, bomcadApi } from "../../api/client";
@@ -11,8 +11,111 @@ import { todayIsoDate } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 import {
   MASTER_ENTITY_KINDS,
+  type ItemRecord,
   type MasterEntitySlug,
+  type PlantRecord,
 } from "../../types/domain";
+
+interface OrderLineDraft {
+  line_no: number;
+  item_id: string;
+  description: string;
+  qty_ordered: string;
+  unit: string;
+  unit_amount: string;
+  item_category: "stock" | "non_stock" | "service";
+  expense_account: string;
+  vendor_promise_date: string;
+  requested_date: string;
+  preserved?: Record<string, unknown>;
+}
+
+function createEmptyOrderLine(lineNo: number): OrderLineDraft {
+  return {
+    line_no: lineNo,
+    item_id: "",
+    description: "",
+    qty_ordered: "1",
+    unit: "ea",
+    unit_amount: "0.00",
+    item_category: "stock",
+    expense_account: "",
+    vendor_promise_date: "",
+    requested_date: "",
+  };
+}
+
+function extractOrderLinesFromRaw(
+  raw: Record<string, unknown>,
+  kind: "sales-orders" | "purchase-orders",
+): OrderLineDraft[] {
+  if (!Array.isArray(raw.lines)) return [];
+  return (raw.lines as Array<Record<string, unknown>>).map((l, idx) => {
+    const rawCat = String(l.item_category ?? "stock").toLowerCase();
+    const itemCategory: OrderLineDraft["item_category"] =
+      rawCat === "non_stock" ? "non_stock" : rawCat === "service" ? "service" : "stock";
+    return {
+      line_no: Number(l.line_no ?? (idx + 1) * 10),
+      item_id: String(l.item_id ?? ""),
+      description: String(l.description ?? ""),
+      qty_ordered: String(l.qty_ordered ?? "1"),
+      unit: String(l.unit ?? "ea"),
+      unit_amount: String(kind === "sales-orders" ? (l.unit_price ?? "0.00") : (l.unit_cost ?? "0.00")),
+      item_category: itemCategory,
+      expense_account: String(l.expense_account ?? ""),
+      vendor_promise_date: String(l.vendor_promise_date ?? ""),
+      requested_date: String(l.requested_date ?? ""),
+      preserved: l,
+    };
+  });
+}
+
+function buildOrderLinesPayload(
+  drafts: OrderLineDraft[],
+  kind: "sales-orders" | "purchase-orders",
+): Array<Record<string, unknown>> {
+  return drafts
+    .filter((d) => d.item_id.trim().length > 0 || d.description.trim().length > 0)
+    .map((d, idx) => {
+      const base = d.preserved ? { ...d.preserved } : {};
+      const itemId = d.item_id.trim() || `ITEM-${idx + 1}`;
+      const desc = d.description.trim() || itemId;
+      const lineNo = d.line_no > 0 ? d.line_no : (idx + 1) * 10;
+      const qtyOrdered = decVal(d.qty_ordered, "1");
+      const unit = strVal(d.unit, "ea").toLowerCase();
+      const unitAmount = decVal(d.unit_amount, "0.00");
+
+      if (kind === "sales-orders") {
+        return {
+          ...base,
+          line_no: lineNo,
+          item_id: itemId,
+          description: desc,
+          qty_ordered: qtyOrdered,
+          qty_shipped: base.qty_shipped !== undefined ? String(base.qty_shipped) : "0",
+          unit,
+          unit_price: unitAmount,
+          ...(d.requested_date.trim() ? { requested_date: d.requested_date.trim() } : {}),
+        };
+      }
+
+      const isExpense = d.item_category === "non_stock" || d.item_category === "service";
+      return {
+        ...base,
+        line_no: lineNo,
+        item_id: itemId,
+        description: desc,
+        qty_ordered: qtyOrdered,
+        qty_received: base.qty_received !== undefined ? String(base.qty_received) : "0",
+        unit,
+        unit_cost: unitAmount,
+        require_mtr_cert: Boolean(base.require_mtr_cert ?? false),
+        item_category: d.item_category,
+        ...(isExpense && d.expense_account.trim() ? { expense_account: d.expense_account.trim() } : {}),
+        ...(d.vendor_promise_date.trim() ? { vendor_promise_date: d.vendor_promise_date.trim() } : {}),
+      };
+    });
+}
 
 interface MasterRow {
   id: string;
@@ -58,6 +161,7 @@ interface EntityFormSchema {
     existing: Record<string, unknown>,
     displayName: string,
     values: Record<string, string | boolean>,
+    defaultPlant?: string,
   ) => Record<string, unknown>;
 }
 
@@ -438,20 +542,24 @@ const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
         },
       };
     },
-    applyEditPayload: (existing, displayName, values) => {
+    applyEditPayload: (existing, displayName, values, defaultPlant) => {
       const existingMrp =
         existing.plant_mrp && typeof existing.plant_mrp === "object"
           ? { ...(existing.plant_mrp as Record<string, Record<string, unknown>>) }
           : {};
-      const firstPlantKey = Object.keys(existingMrp)[0];
-      if (firstPlantKey) {
-        existingMrp[firstPlantKey] = {
-          ...existingMrp[firstPlantKey],
-          lot_sizing: strVal(values.mrp_lot_sizing, "EX"),
-          lead_time_days: intVal(values.mrp_lead_time_days, 5),
-          safety_stock: decVal(values.mrp_safety_stock, "0"),
-        };
-      }
+      const targetPlantKey = Object.keys(existingMrp)[0] ?? (defaultPlant || "P100");
+      const basePlantMrp = existingMrp[targetPlantKey] ?? {
+        mrp_type: "PD",
+        mrp_controller: "001",
+        assembly_scrap_pct: "0",
+        special_procurement: "none",
+      };
+      existingMrp[targetPlantKey] = {
+        ...basePlantMrp,
+        lot_sizing: strVal(values.mrp_lot_sizing, "EX"),
+        lead_time_days: intVal(values.mrp_lead_time_days, 5),
+        safety_stock: decVal(values.mrp_safety_stock, "0"),
+      };
       return {
         ...existing,
         name: displayName,
@@ -1324,9 +1432,32 @@ export function MasterDataView() {
     [tenants, activeTenant],
   );
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
-  const defaultPlant = `${activeCompany}-01`;
+
+  const plantsQuery = useQuery({
+    queryKey: ["master", activeTenant, "plants"],
+    queryFn: () => bomcadApi.listMaster<PlantRecord>(activeTenant, "plants", { include_archived: false }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const catalogItemsQuery = useQuery({
+    queryKey: ["master", activeTenant, "items"],
+    queryFn: () => bomcadApi.listMaster<ItemRecord>(activeTenant, "items", { include_archived: false }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const tenantPlants = (activeTenantObj as (typeof activeTenantObj & { plants?: string[] }) | undefined)?.plants;
+  const liveFirstPlant = plantsQuery.data?.items?.find((p) => !p.archived)?.id;
+  const defaultPlant = tenantPlants?.[0] ?? liveFirstPlant ?? "P100";
+
+  const catalogItems = useMemo<ItemRecord[]>(
+    () => (catalogItemsQuery.data?.items ?? []).filter((i) => !i.archived).map((i) => i.data),
+    [catalogItemsQuery.data],
+  );
 
   const [kind, setKind] = useState<MasterEntitySlug>("customers");
+  const isOrderKind = kind === "sales-orders" || kind === "purchase-orders";
   const [previewRowsByKind, setPreviewRowsByKind] =
     useState<Record<MasterEntitySlug, MasterRow[]>>(DEMO_MASTER_ROWS);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -1335,16 +1466,19 @@ export function MasterDataView() {
   const [extraValues, setExtraValues] = useState<Record<string, string | boolean>>(() =>
     defaultFieldValuesForKind("customers", defaultPlant),
   );
+  const [createOrderLines, setCreateOrderLines] = useState<OrderLineDraft[]>(() => [createEmptyOrderLine(10)]);
 
-  // Edit Drawer state (typed fields + optional raw JSON editor for nested records)
+  // Edit Drawer state (typed fields + multi-line order builder + optional raw JSON editor)
   const [editingRow, setEditingRow] = useState<MasterRow | null>(null);
   const [editName, setEditName] = useState("");
   const [editValues, setEditValues] = useState<Record<string, string | boolean>>({});
+  const [editOrderLines, setEditOrderLines] = useState<OrderLineDraft[]>([]);
   const [editJsonMode, setEditJsonMode] = useState(false);
   const [editJsonText, setEditJsonText] = useState("");
 
   useEffect(() => {
     setExtraValues(defaultFieldValuesForKind(kind, defaultPlant));
+    setCreateOrderLines([createEmptyOrderLine(10)]);
   }, [kind, defaultPlant]);
 
   const masterQuery = useQuery({
@@ -1376,6 +1510,12 @@ export function MasterDataView() {
     const extracted = currentSchema.extractEditValues(raw, row.name);
     setEditName(extracted.displayName);
     setEditValues(extracted.values);
+    if (kind === "sales-orders" || kind === "purchase-orders") {
+      const existingLines = extractOrderLinesFromRaw(raw, kind);
+      setEditOrderLines(existingLines.length > 0 ? existingLines : [createEmptyOrderLine(10)]);
+    } else {
+      setEditOrderLines([]);
+    }
     setEditJsonText(JSON.stringify(raw, null, 2));
   };
 
@@ -1385,7 +1525,7 @@ export function MasterDataView() {
     const code = (
       newCode.trim() || `${kind.slice(0, 3).toUpperCase()}-${rows.length + 1}`
     ).toUpperCase();
-    const payload = currentSchema.buildCreatePayload({
+    const basePayload = currentSchema.buildCreatePayload({
       id: code,
       code,
       name: newName.trim(),
@@ -1393,6 +1533,13 @@ export function MasterDataView() {
       defaultPlant,
       values: extraValues,
     });
+    const payload =
+      kind === "sales-orders" || kind === "purchase-orders"
+        ? {
+            ...basePayload,
+            lines: buildOrderLinesPayload(createOrderLines, kind),
+          }
+        : basePayload;
 
     if (isLiveServerConnected) {
       try {
@@ -1401,6 +1548,7 @@ export function MasterDataView() {
         setNewCode("");
         setNewName("");
         setExtraValues(defaultFieldValuesForKind(kind, defaultPlant));
+        setCreateOrderLines([createEmptyOrderLine(10)]);
         pushToast({ tone: "ok", title: `Created ${currentKindMeta.label} record ${code}` });
       } catch (err) {
         reportApiError(`Create ${currentKindMeta.label}`, err);
@@ -1420,6 +1568,7 @@ export function MasterDataView() {
     setPreviewRowsByKind((prev) => ({ ...prev, [kind]: [created, ...(prev[kind] ?? [])] }));
     setNewCode("");
     setNewName("");
+    setCreateOrderLines([createEmptyOrderLine(10)]);
     pushToast({ tone: "ok", title: `Created ${currentKindMeta.label} record ${code}` });
   };
 
@@ -1465,7 +1614,16 @@ export function MasterDataView() {
           defaultPlant,
           values: editValues,
         });
-      payloadToSave = currentSchema.applyEditPayload(base, editName.trim(), editValues);
+      const editedPayload = currentSchema.applyEditPayload(base, editName.trim(), editValues, defaultPlant);
+      if (kind === "sales-orders" || kind === "purchase-orders") {
+        const builtLines = buildOrderLinesPayload(editOrderLines, kind);
+        payloadToSave = {
+          ...editedPayload,
+          lines: builtLines.length > 0 ? builtLines : Array.isArray(base.lines) ? base.lines : [],
+        };
+      } else {
+        payloadToSave = editedPayload;
+      }
     }
 
     if (isLiveServerConnected) {
@@ -1719,8 +1877,191 @@ export function MasterDataView() {
     );
   };
 
+  const renderOrderLinesEditor = (
+    orderKind: "sales-orders" | "purchase-orders",
+    lines: OrderLineDraft[],
+    setLines: React.Dispatch<React.SetStateAction<OrderLineDraft[]>>,
+    prefix: "create" | "edit",
+  ) => (
+    <div
+      data-testid={`md-${prefix}-order-lines`}
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+        width: "100%",
+        paddingTop: 10,
+        borderTop: "1px solid var(--border-hairline)",
+      }}
+    >
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <span style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-secondary)" }}>
+          {orderKind === "sales-orders" ? "Sales Order Line Items" : "Purchase Order Line Items"} ({lines.length})
+        </span>
+        <button
+          type="button"
+          className="btn"
+          data-testid={`md-${prefix}-add-line-btn`}
+          onClick={() =>
+            setLines((prev) => [
+              ...prev,
+              createEmptyOrderLine((prev[prev.length - 1]?.line_no ?? 0) + 10),
+            ])
+          }
+        >
+          <Plus size={12} />
+          <span>+ Add Line</span>
+        </button>
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        {lines.map((line, idx) => (
+          <div
+            key={`${prefix}-line-${idx}`}
+            style={{
+              display: "grid",
+              gridTemplateColumns:
+                orderKind === "purchase-orders"
+                  ? "1.1fr 1.3fr 1.4fr 0.65fr 0.75fr 0.85fr auto"
+                  : "1.3fr 1.5fr 0.7fr 0.8fr 0.9fr auto",
+              gap: 6,
+              alignItems: "end",
+            }}
+          >
+            {orderKind === "purchase-orders" && (
+              <div className="field">
+                <label>Category</label>
+                <select
+                  className="select"
+                  value={line.item_category}
+                  onChange={(e) =>
+                    setLines((prev) =>
+                      prev.map((l, i) =>
+                        i === idx
+                          ? { ...l, item_category: e.target.value as OrderLineDraft["item_category"] }
+                          : l,
+                      ),
+                    )
+                  }
+                >
+                  <option value="stock">Stock</option>
+                  <option value="non_stock">Non-Stock</option>
+                  <option value="service">Service</option>
+                </select>
+              </div>
+            )}
+            <div className="field">
+              <label>Part ID</label>
+              <input
+                className="input mono"
+                list="md-catalog-item-options"
+                placeholder="PRT-001"
+                value={line.item_id}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const matched = catalogItems.find((it) => it.id === val || it.sku === val);
+                  setLines((prev) =>
+                    prev.map((l, i) =>
+                      i === idx
+                        ? {
+                            ...l,
+                            item_id: val,
+                            ...(matched
+                              ? {
+                                  description: matched.name,
+                                  unit: matched.base_unit || l.unit,
+                                  unit_amount:
+                                    orderKind === "sales-orders"
+                                      ? matched.default_sell_price || l.unit_amount
+                                      : matched.standard_unit_cost_6dp || l.unit_amount,
+                                }
+                              : {}),
+                          }
+                        : l,
+                    ),
+                  );
+                }}
+              />
+            </div>
+            <div className="field">
+              <label>Description</label>
+              <input
+                className="input"
+                placeholder="Line description"
+                value={line.description}
+                onChange={(e) =>
+                  setLines((prev) =>
+                    prev.map((l, i) => (i === idx ? { ...l, description: e.target.value } : l)),
+                  )
+                }
+              />
+            </div>
+            <div className="field">
+              <label>Qty</label>
+              <input
+                className="input mono num"
+                value={line.qty_ordered}
+                onChange={(e) =>
+                  setLines((prev) =>
+                    prev.map((l, i) => (i === idx ? { ...l, qty_ordered: e.target.value } : l)),
+                  )
+                }
+              />
+            </div>
+            <div className="field">
+              <label>Unit</label>
+              <select
+                className="select mono"
+                value={line.unit}
+                onChange={(e) =>
+                  setLines((prev) =>
+                    prev.map((l, i) => (i === idx ? { ...l, unit: e.target.value } : l)),
+                  )
+                }
+              >
+                {UNIT_OPTIONS.map((u) => (
+                  <option key={u.value} value={u.value}>
+                    {u.value}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label>{orderKind === "sales-orders" ? "Unit Price" : "Unit Cost"}</label>
+              <input
+                className="input mono num"
+                value={line.unit_amount}
+                onChange={(e) =>
+                  setLines((prev) =>
+                    prev.map((l, i) => (i === idx ? { ...l, unit_amount: e.target.value } : l)),
+                  )
+                }
+              />
+            </div>
+            <button
+              type="button"
+              className="btn btn-icon btn-ghost"
+              disabled={lines.length <= 1}
+              title="Remove line"
+              aria-label={`Remove line ${idx + 1}`}
+              onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
+            >
+              <Trash2 size={13} />
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+
   return (
     <>
+      <datalist id="md-catalog-item-options">
+        {catalogItems.map((it) => (
+          <option key={it.id} value={it.id}>
+            {it.name}
+          </option>
+        ))}
+      </datalist>
       <div className="view-header">
         <div>
           <h1 className="view-title">Master Data &amp; Contacts</h1>
@@ -1796,6 +2137,13 @@ export function MasterDataView() {
             <Plus size={14} />
             <span>Add Record</span>
           </button>
+          {isOrderKind &&
+            renderOrderLinesEditor(
+              kind as "sales-orders" | "purchase-orders",
+              createOrderLines,
+              setCreateOrderLines,
+              "create",
+            )}
         </div>
       </form>
 
@@ -1838,7 +2186,24 @@ export function MasterDataView() {
                   className={editJsonMode ? "active" : ""}
                   onClick={() => {
                     const base = editingRow.rawData ?? {};
-                    const merged = currentSchema.applyEditPayload(base, editName.trim() || editingRow.name, editValues);
+                    const mergedBase = currentSchema.applyEditPayload(
+                      base,
+                      editName.trim() || editingRow.name,
+                      editValues,
+                      defaultPlant,
+                    );
+                    const merged =
+                      kind === "sales-orders" || kind === "purchase-orders"
+                        ? {
+                            ...mergedBase,
+                            lines:
+                              buildOrderLinesPayload(editOrderLines, kind).length > 0
+                                ? buildOrderLinesPayload(editOrderLines, kind)
+                                : Array.isArray(base.lines)
+                                  ? base.lines
+                                  : [],
+                          }
+                        : mergedBase;
                     setEditJsonText(JSON.stringify(merged, null, 2));
                     setEditJsonMode(true);
                   }}
@@ -1863,6 +2228,13 @@ export function MasterDataView() {
                 {currentSchema.extraFields.map((field) =>
                   renderSchemaField(field, editValues, setEditValues, "md-edit"),
                 )}
+                {isOrderKind &&
+                  renderOrderLinesEditor(
+                    kind as "sales-orders" | "purchase-orders",
+                    editOrderLines,
+                    setEditOrderLines,
+                    "edit",
+                  )}
               </div>
             ) : (
               <div className="field">

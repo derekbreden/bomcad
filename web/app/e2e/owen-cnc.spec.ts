@@ -36,15 +36,14 @@ test.describe("Owen CNC — G-Code, Subtractive ECO, 6-dp Remnants, MES Setup/Ru
     await expect(page.getByTestId("inspector-record-id")).toHaveText("ECO-2026-09");
     await expect(page.getByTestId("properties-inspector")).toContainText("Subtractive (CNC Turning)");
 
-    // 3. Operations -> Inventory & Remnants (6-dp bar stock, heat/MTR remnant)
+    // 3. Operations -> Parts & Inventory (Stock on Shelf first, then Bar Remnants tab)
     await page.getByRole("tab", { name: "Operations" }).click();
     const opsNav = page.getByRole("navigation", { name: "Operations destinations" });
-    await opsNav.getByRole("button", { name: /Inventory & Remnants/i }).click();
+    await opsNav.getByRole("button", { name: /Parts & Inventory/i }).click();
 
-    await expect(
-      page.getByRole("heading", { name: /Inventory Buckets & 6-dp Bar Remnants/i }),
-    ).toBeVisible();
-    await expect(page.getByText("144.250000")).toBeVisible();
+    await expect(page.getByRole("heading", { name: /Parts & Stock on Shelf/i })).toBeVisible();
+    await page.getByTestId("inv-tab-remnants").click();
+    await expect(page.getByTestId("inv-remnants-panel")).toBeVisible();
 
     const remRow = page.locator("tr", { hasText: "REM-6061-014" });
     await expect(remRow).toContainText("HT-AL6061-8841");
@@ -55,8 +54,8 @@ test.describe("Owen CNC — G-Code, Subtractive ECO, 6-dp Remnants, MES Setup/Ru
     await remRow.getByRole("button", { name: /Cut 6\.250"/i }).click();
     await expect(remRow).toContainText("32.375000");
 
-    // 4. Operations -> Shop Floor (MES) (Setup vs Run clocking & job costing)
-    await opsNav.getByRole("button", { name: /Shop Floor \(MES\)/i }).click();
+    // 4. Operations -> Work Orders & Shop (Setup vs Run clocking & job costing)
+    await opsNav.getByRole("button", { name: /Work Orders & Shop/i }).click();
     await expect(page.getByRole("heading", { name: /Shop Floor Execution \(MES\)/i })).toBeVisible();
 
     const wo8821Card = page.locator(".card", { hasText: "WO-8821" });
@@ -68,7 +67,7 @@ test.describe("Owen CNC — G-Code, Subtractive ECO, 6-dp Remnants, MES Setup/Ru
     await phaseGroup.getByRole("button", { name: "Setup", exact: true }).click();
     await expect(wo8821Card.locator(".badge-teal")).toHaveText("Setup");
 
-    await wo8821Card.click();
+    await wo8821Card.getByText("WO-8821").click();
     await expect(page.getByTestId("inspector-record-id")).toHaveText("WO-8821");
     await expect(page.getByTestId("properties-inspector")).toContainText("Setup");
     await expect(page.getByTestId("properties-inspector")).toContainText("$1,419.00");
