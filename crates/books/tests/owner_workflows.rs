@@ -196,3 +196,91 @@ fn failed_second_serial_leaves_stock_and_journals_unchanged_and_can_be_retried()
         Decimal::from(50)
     );
 }
+
+#[test]
+fn receipt_approval_clears_the_selected_charge_exactly_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    open_shop(dir);
+    request(dir, "statements.import", json!({
+        "account_code":"1100", "format":"csv", "source_label":"bank.csv", "statement_id":"JUN",
+        "period_start":"2026-06-01", "period_end":"2026-06-30",
+        "opening_balance":"1000", "closing_balance":"1000",
+        "raw_content":"date,id,description,amount\n2026-06-12,1,Parts,-54.00\n2026-06-12,2,Deposit,54.00\n"
+    })).unwrap();
+    let receipt = request(dir, "receipts.ingest", json!({
+        "filename":"shop.txt", "mime_type":"text/plain", "search_statement_account":"1100",
+        "raw_text":"CEDAR SUPPLY\n2026-06-12\nPUMP COMPONENTS\nSubtotal $50.00\nTax $4.00\nTotal $54.00"
+    })).unwrap();
+    assert_eq!(amount(&receipt["extracted"]["total"]), Decimal::from(54));
+    let lines = receipt["extracted"]["candidate_statement_line_ids"]
+        .as_array()
+        .unwrap();
+    assert_eq!(lines.len(), 1);
+    let mut review = json!({
+        "receipt_id":receipt["receipt_id"],"paid_from_account":"1100","date":"2026-06-12",
+        "link_statement_line_id": lines[0], "splits":[{"category_account":"6320","amount":"50.00","memo":"Parts"}]
+    });
+    let count = || request(dir, "vault.summary", json!({})).unwrap()["event_count"].clone();
+    let before = count();
+    assert!(request(dir, "receipts.approve", review.clone()).is_err());
+    review["attach_only_to_journal_id"] = json!("MISSING");
+    assert!(request(dir, "receipts.approve", review.clone()).is_err());
+    assert_eq!(count(), before);
+    review["attach_only_to_journal_id"] = Value::Null;
+    review["splits"][0]["amount"] = json!("54.00");
+    let approved = request(dir, "receipts.approve", review.clone()).unwrap();
+    let after = count();
+    let retry = request(dir, "receipts.approve", review).unwrap();
+    assert_eq!(retry["duplicate_expense_prevented"], true);
+    assert_eq!(count(), after);
+    let rows = request(dir, "statements.list", json!({"account_code":"1100"})).unwrap();
+    let charge = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["line_id"] == lines[0])
+        .unwrap();
+    assert_eq!(charge["matched_journal_id"], approved["journal_entry_id"]);
+    assert_eq!(charge["status"], "matched");
+    let stmts = request(
+        dir,
+        "reports.statements",
+        json!({"from":"2026-06-01","to":"2026-06-30"}),
+    )
+    .unwrap();
+    assert_eq!(amount(&stmts["checking_balance"]), Decimal::from(946));
+
+    let other = request(
+        dir,
+        "receipts.ingest",
+        json!({
+            "filename":"scan.png", "mime_type":"image/png","content_base64":"VG90YWwgJDU0LjAw"
+        }),
+    )
+    .unwrap();
+    assert!(other["extracted"]["total"].is_null());
+    assert_eq!(other["extracted"]["extractor_mode"], "manual_review");
+    let attach = |id: Value| {
+        request(
+            dir,
+            "receipts.approve",
+            json!({
+                "receipt_id":other["receipt_id"], "date":"2026-06-12","link_statement_line_id":lines[0],
+                "attach_only_to_journal_id":id
+            }),
+        )
+    };
+    assert!(attach(json!("OPEN-CAPITAL")).is_err());
+    let linked = attach(approved["journal_entry_id"].clone()).unwrap();
+    assert_eq!(linked["duplicate_expense_prevented"], true);
+    assert_eq!(
+        request(
+            dir,
+            "reports.statements",
+            json!({"from":"2026-06-01","to":"2026-06-30"})
+        )
+        .unwrap(),
+        stmts
+    );
+}

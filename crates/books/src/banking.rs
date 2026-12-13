@@ -677,6 +677,18 @@ pub fn match_statement_line(
     ws: &BooksWorkspace,
     req: MatchLineRequest,
 ) -> ErpResult<BankMatchRecord> {
+    let (record, event) = prepare_statement_match(ws, req, None)?;
+    if let Some(event) = event {
+        ws.store().append_expected("books_statement_match", &record.line_id, 0, &[event])?;
+    }
+    Ok(record)
+}
+
+pub(crate) fn prepare_statement_match(
+    ws: &BooksWorkspace,
+    req: MatchLineRequest,
+    pending: Option<JournalEntry>,
+) -> ErpResult<(BankMatchRecord, Option<EventEnvelope>)> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.statements.match")?;
@@ -697,14 +709,14 @@ pub fn match_statement_line(
     let state = load_statement_state(ws, &line.account_code)?;
     if let Some(prev) = state.matches.get(&line.line_id) {
         if prev.journal_entry_id == req.journal_entry_id.trim() {
-            return Ok(BankMatchRecord {
+            return Ok((BankMatchRecord {
                 line_id: line.line_id,
                 account_code: line.account_code,
                 journal_entry_id: prev.journal_entry_id.clone(),
                 created_new_journal: prev.created_new_journal,
                 duplicate_posting_prevented: true,
                 matched_at: chrono::Utc::now(),
-            });
+            }, None));
         }
         return Err(ErpError::Validation(format!(
             "statement line '{}' is already matched to journal '{}'",
@@ -728,10 +740,13 @@ pub fn match_statement_line(
     let acct = catalog
         .get(&line.account_code)
         .ok_or_else(|| ErpError::NotFound(format!("account '{}' not found", line.account_code.as_str())))?;
-    let gl_entries = load_account_gl_entries(ws, &line.account_code, acct.account_type)?;
-    let je = gl_entries
-        .into_iter()
-        .find(|g| g.journal_entry_id == req.journal_entry_id.trim())
+    let creating = pending.is_some();
+    let je = match pending {
+        Some(entry) => account_movement(entry, &line.account_code, acct.account_type),
+        None => load_account_gl_entries(ws, &line.account_code, acct.account_type)?
+            .into_iter()
+            .find(|g| g.journal_entry_id == req.journal_entry_id.trim()),
+    }
         .ok_or_else(|| {
             ErpError::NotFound(format!(
                 "journal entry '{}' touching account '{}' not found",
@@ -753,7 +768,7 @@ pub fn match_statement_line(
         account_code: line.account_code.clone(),
         journal_entry_id: je.journal_entry_id.clone(),
         matched_signed_impact: je.signed_impact,
-        created_new_journal: false,
+        created_new_journal: creating,
     };
     let ev = EventEnvelope::new(
         ws.company().clone(),
@@ -766,16 +781,15 @@ pub fn match_statement_line(
         serde_json::to_value(&payload)?,
     );
     let now = ev.recorded_at;
-    ws.store().append_expected("books_statement_match", &line.line_id, 0, &[ev])?;
 
-    Ok(BankMatchRecord {
+    Ok((BankMatchRecord {
         line_id: line.line_id,
         account_code: line.account_code,
         journal_entry_id: je.journal_entry_id,
-        created_new_journal: false,
-        duplicate_posting_prevented: true,
+        created_new_journal: creating,
+        duplicate_posting_prevented: !creating,
         matched_at: now,
-    })
+    }, Some(ev)))
 }
 
 /// Posts a new GL entry from an unmatched bank/card line (e.g., `$5.00` Bank Service Fee -> `Dr 6210 / Cr 1100`)
@@ -1217,39 +1231,33 @@ fn load_account_gl_entries(
 ) -> ErpResult<Vec<GlAccountMovement>> {
     let engine = build_finance_engine(ws)?;
     let entries = engine.load_journal_entries(ws.store(), ws.company())?;
-    let mut out = Vec::new();
-    for entry in entries {
-        let mut net_dr = Decimal::ZERO;
-        let mut net_cr = Decimal::ZERO;
-        let mut memo = String::new();
-        let mut touched = false;
-        for l in &entry.lines {
-            if &l.account == account {
-                touched = true;
-                net_dr += l.functional_debit;
-                net_cr += l.functional_credit;
-                if memo.is_empty() {
-                    memo = l.memo.clone();
-                }
-            }
+    Ok(entries.into_iter()
+        .filter_map(|entry| account_movement(entry, account, acct_type))
+        .collect())
+}
+
+fn account_movement(
+    entry: JournalEntry,
+    account: &AccountCode,
+    acct_type: AccountType,
+) -> Option<GlAccountMovement> {
+    let mut matching = entry.lines.iter().filter(|l| &l.account == account).peekable();
+    matching.peek()?;
+    let mut memo = String::new();
+    let mut net = Decimal::ZERO;
+    for line in matching {
+        if memo.is_empty() {
+            memo = line.memo.clone();
         }
-        if !touched {
-            continue;
-        }
-        let signed = match acct_type {
-            AccountType::Asset => net_dr - net_cr,
-            AccountType::Liability => net_cr - net_dr,
-            _ => net_dr - net_cr,
-        };
-        out.push(GlAccountMovement {
-            journal_entry_id: entry.id,
-            posting_date: entry.posting_date,
-            reference: entry.reference,
-            memo,
-            signed_impact: signed,
-        });
+        net += line.functional_debit - line.functional_credit;
     }
-    Ok(out)
+    Some(GlAccountMovement {
+        journal_entry_id: entry.id,
+        posting_date: entry.posting_date,
+        reference: entry.reference,
+        memo,
+        signed_impact: if acct_type == AccountType::Liability { -net } else { net },
+    })
 }
 
 fn find_reversed_journal_ids(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<BTreeSet<String>> {

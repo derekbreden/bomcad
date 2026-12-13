@@ -14,7 +14,9 @@ use bomcad_erp_core::{
 use crate::accounts::{
     build_finance_engine, load_accounts_catalog, require_active_account, small_biz_accounts,
 };
-use crate::banking::list_statement_lines;
+use crate::banking::{
+    MatchLineRequest, StatementSignConvention, list_statement_lines, prepare_statement_match,
+};
 use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, round_ccy,
 };
@@ -141,9 +143,13 @@ pub fn ingest_receipt(ws: &BooksWorkspace, req: IngestReceiptRequest) -> ErpResu
             let decoded = base64::engine::general_purpose::STANDARD
                 .decode(b64.trim())
                 .map_err(|e| ErpError::Validation(format!("invalid receipt base64: {e}")))?;
-            let txt = opt_txt
-                .clone()
-                .unwrap_or_else(|| String::from_utf8_lossy(&decoded).to_string());
+            let txt = opt_txt.clone().unwrap_or_else(|| {
+                if req.mime_type.starts_with("text/") || req.mime_type == "application/json" {
+                    std::str::from_utf8(&decoded).unwrap_or_default().to_owned()
+                } else {
+                    String::new()
+                }
+            });
             (decoded, txt)
         }
         (None, Some(txt)) => (txt.as_bytes().to_vec(), txt.clone()),
@@ -176,7 +182,11 @@ pub fn ingest_receipt(ws: &BooksWorkspace, req: IngestReceiptRequest) -> ErpResu
         for ac in search_accts {
             if let Ok(lines) = list_statement_lines(ws, &ac) {
                 for l in lines {
-                    if !l.removed && l.amount.abs() == total {
+                    let charge = match l.sign_convention {
+                        StatementSignConvention::BankChecking => -l.amount,
+                        StatementSignConvention::CreditCard => l.amount,
+                    };
+                    if !l.removed && !l.pending && charge == total {
                         extracted.candidate_statement_line_ids.push(l.line_id);
                     }
                 }
@@ -236,8 +246,12 @@ pub fn approve_receipt(
         });
     }
 
-    let (je_id_opt, split_count, staged_je_ev) = if let Some(ref existing_je) = req.attach_only_to_journal_id {
-        (Some(existing_je.trim().to_string()), 0, None)
+    let (journal_id, split_count, staged) = if let Some(ref existing_je) = req.attach_only_to_journal_id {
+        let id = existing_je.trim();
+        if crate::accounts::find_existing_journal(ws, id)?.is_none() {
+            return Err(ErpError::NotFound(format!("journal '{id}' not found")));
+        }
+        (id.to_owned(), 0, None)
     } else {
         if req.splits.is_empty() {
             return Err(ErpError::Validation(
@@ -303,11 +317,11 @@ pub fn approve_receipt(
         };
         let engine = build_finance_engine(ws)?;
         let (posted, je_ev) = engine.prepare_journal(ws.store(), &actor, entry)?;
-        (Some(posted.entry.id), req.splits.len(), Some(je_ev))
+        (je_id, req.splits.len(), Some((posted.entry, je_ev)))
     };
 
     rec.status = "approved".to_string();
-    rec.linked_journal_id = je_id_opt.clone();
+    rec.linked_journal_id = Some(journal_id.clone());
     rec.linked_statement_line_id = req.link_statement_line_id.clone();
 
     let ev = EventEnvelope::new(
@@ -321,19 +335,36 @@ pub fn approve_receipt(
         serde_json::to_value(&rec)?,
     )
     .with_occurred_at(date_to_utc(req.date));
-    if let Some(je_ev) = staged_je_ev {
-        let je_id = je_id_opt.as_deref().unwrap_or("");
-        ws.store()
-            .append_expected_all(&[("journal", je_id, 0)], &[je_ev, ev])?;
-    } else {
-        ws.store().append(&[ev])?;
+    let mut versions = vec![("books_receipt_doc", rec.receipt_id.as_str(), 1)];
+    let mut events = Vec::new();
+    let pending = staged.map(|(entry, journal)| {
+        versions.push(("journal", journal_id.as_str(), 0));
+        events.push(journal);
+        entry
+    });
+    if let Some(line_id) = &rec.linked_statement_line_id {
+        let (_, event) = prepare_statement_match(
+            ws,
+            MatchLineRequest {
+                line_id: line_id.clone(),
+                journal_entry_id: journal_id.clone(),
+                sign_off: req.sign_off,
+            },
+            pending,
+        )?;
+        if let Some(event) = event {
+            versions.push(("books_statement_match", line_id.trim(), 0));
+            events.push(event);
+        }
     }
+    events.push(ev);
+    ws.store().append_expected_all(&versions, &events)?;
 
     Ok(ReceiptApprovalResult {
         receipt_id: rec.receipt_id,
         status: "approved".to_string(),
         duplicate_expense_prevented: req.attach_only_to_journal_id.is_some(),
-        journal_entry_id: je_id_opt,
+        journal_entry_id: Some(journal_id),
         split_count,
     })
 }
@@ -354,7 +385,7 @@ pub fn list_receipts(ws: &BooksWorkspace) -> ErpResult<Vec<ReceiptRecord>> {
     Ok(map.into_values().collect())
 }
 
-/// Deterministic local receipt OCR/text extractor — parses vendor, ISO date, subtotal, tax, and total,
+/// Parses supplied text for vendor, ISO date, subtotal, tax, and total,
 /// and suggests a small-business category with explicit reasoning (zero external network calls).
 pub fn extract_receipt_fields_locally(text: &str) -> ExtractedReceiptFields {
     let lines: Vec<&str> = text
@@ -421,8 +452,8 @@ pub fn extract_receipt_fields_locally(text: &str) -> ExtractedReceiptFields {
         )
     } else if low.contains("mcmaster") || low.contains("pump") || low.contains("valve") || low.contains("hardware") {
         (
-            AccountCode::from(bomcad_erp_core::accounts::GR_IR_CLEARING),
-            "Matched hardware/component supplier keywords (review against PO receipt)".to_string(),
+            AccountCode::from(small_biz_accounts::OFFICE_SHOP_SUPPLIES),
+            "Check for an existing purchase order or stock receipt before expensing shop supplies".to_string(),
         )
     } else {
         (
@@ -443,7 +474,7 @@ pub fn extract_receipt_fields_locally(text: &str) -> ExtractedReceiptFields {
     .to_string();
 
     ExtractedReceiptFields {
-        extractor_mode: "local_deterministic_text_ocr".to_string(),
+        extractor_mode: if text.trim().is_empty() { "manual_review" } else { "local_text" }.into(),
         vendor,
         date,
         subtotal,

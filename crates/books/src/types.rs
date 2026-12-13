@@ -144,7 +144,7 @@ impl Default for ProviderBoundaryStatus {
             statement_import: "live_local (CSV / OFX / QFX / JSON statement files)".to_string(),
             live_bank_feeds: "sandbox_fixture_only (Plaid/Teller credentials & OAuth required for live feeds)".to_string(),
             online_payment_links: "test_sandbox_only (Stripe/processor API keys & webhooks required for live funds)".to_string(),
-            receipt_ocr: "live_local_deterministic (local text/PDF receipt extractor; vision/cloud OCR optional)".to_string(),
+            receipt_ocr: "The Mac app reads photos and PDFs on device. Review extracted fields before posting.".to_string(),
             us_sales_tax: "bounded_local_table (UsSalesTaxPack rate tables; state e-filing & full 50-state updates require external provider)".to_string(),
             payroll: "external_provider_import (imports Gusto/ADP register & reconciles withdrawals; payroll execution & W-2/941 filings stay external)".to_string(),
             live_money_connected: false,
