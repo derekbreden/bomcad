@@ -574,19 +574,23 @@ pub fn plan_cartonization(
                 let rem_v = (max_vol_m3 - *used_vol).max(Decimal::ZERO);
                 let fit_w = if line.unit_weight_kg.is_zero() {
                     remaining
+                } else if rem_w.is_zero() {
+                    0
                 } else {
-                    (rem_w / line.unit_weight_kg)
-                        .floor()
-                        .to_u64()
-                        .unwrap_or(0)
+                    rem_w
+                        .checked_div(line.unit_weight_kg)
+                        .and_then(|q| q.floor().to_u64())
+                        .unwrap_or(remaining)
                 };
                 let fit_v = if line.unit_volume_m3.is_zero() {
                     remaining
+                } else if rem_v.is_zero() {
+                    0
                 } else {
-                    (rem_v / line.unit_volume_m3)
-                        .floor()
-                        .to_u64()
-                        .unwrap_or(0)
+                    rem_v
+                        .checked_div(line.unit_volume_m3)
+                        .and_then(|q| q.floor().to_u64())
+                        .unwrap_or(remaining)
                 };
                 let take = remaining.min(fit_w).min(fit_v);
                 if take > 0 {
@@ -763,4 +767,102 @@ pub fn build_shipment_manifest(
         total_units_by_part,
         generated_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rt4_p1_02_plan_cartonization_saturates_tiny_unit_weight_and_volume_to_remaining() {
+        let dims = CartonDimensionsCm::new(
+            Decimal::from(50),
+            Decimal::from(40),
+            Decimal::from(30),
+        )
+        .unwrap();
+        let spec = CartonSpec::new(
+            "CTN-STD",
+            HandlingUnitKind::Carton,
+            dims,
+            Decimal::from(1),
+            Decimal::from(21),
+        )
+        .unwrap();
+
+        let lines = vec![
+            // 20 / 1e-28 overflows Decimal -> checked_div returns None -> must saturate to remaining, NOT 0!
+            CartonizeLine {
+                part_id: PartId::new("MICRO-SHIM"),
+                bucket: StockBucket::Unrestricted,
+                lot_id: None,
+                unit: Unit::Ea,
+                qty_units: 500,
+                unit_weight_kg: Decimal::new(1, 28),
+                unit_volume_m3: Decimal::new(1, 28),
+                wave_id: None,
+            },
+            // 0.06 / 1e-22 = 6e20 > u64::MAX -> to_u64() returns None -> must saturate to remaining, NOT 0!
+            CartonizeLine {
+                part_id: PartId::new("MICRO-WASHER"),
+                bucket: StockBucket::Unrestricted,
+                lot_id: None,
+                unit: Unit::Ea,
+                qty_units: 250,
+                unit_weight_kg: Decimal::new(1, 22),
+                unit_volume_m3: Decimal::new(1, 22),
+                wave_id: None,
+            },
+        ];
+
+        let cartons = plan_cartonization(
+            "US01",
+            "US-01",
+            "0012345",
+            1,
+            &spec,
+            &lines,
+            Utc::now(),
+        )
+        .expect("tiny weight/volume items must pack cleanly without overflow or infinite loop");
+        assert_eq!(cartons.len(), 1);
+        assert_eq!(cartons[0].total_units(), Decimal::from(750));
+
+        // Full carton (rem_w == 0) must still spill subsequent items cleanly into a second carton.
+        let spill_lines = vec![
+            CartonizeLine {
+                part_id: PartId::new("HEAVY-BLOCK"),
+                bucket: StockBucket::Unrestricted,
+                lot_id: None,
+                unit: Unit::Ea,
+                qty_units: 1,
+                unit_weight_kg: Decimal::from(20),
+                unit_volume_m3: Decimal::new(1, 3),
+                wave_id: None,
+            },
+            CartonizeLine {
+                part_id: PartId::new("MICRO-SHIM-2"),
+                bucket: StockBucket::Unrestricted,
+                lot_id: None,
+                unit: Unit::Ea,
+                qty_units: 10,
+                unit_weight_kg: Decimal::new(1, 28),
+                unit_volume_m3: Decimal::new(1, 28),
+                wave_id: None,
+            },
+        ];
+        let spill_cartons = plan_cartonization(
+            "US01",
+            "US-01",
+            "0012345",
+            10,
+            &spec,
+            &spill_lines,
+            Utc::now(),
+        )
+        .expect("spill after full carton must pack cleanly into 2nd carton");
+        assert_eq!(spill_cartons.len(), 2);
+        assert_eq!(spill_cartons[0].total_units(), Decimal::from(1));
+        assert_eq!(spill_cartons[1].total_units(), Decimal::from(10));
+    }
 }

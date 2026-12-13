@@ -736,12 +736,12 @@ async fn test_phase2_seven_country_compliance_validation() {
             }],
         })
         .unwrap();
-    fs::write(comp_dir.join("fr-fec-2026.txt"), &fec.content).unwrap();
+    fs::write(comp_dir.join(&fec.filename), &fec.content).unwrap();
     records.push(ComplianceRecord {
         id: "COMP-FR-FEC".into(),
         jurisdiction: "FR".into(),
         format: "fr-fec-txt".into(),
-        filename: "compliance/fr-fec-2026.txt".into(),
+        filename: format!("compliance/{}", fec.filename),
         invoice_id: fec.filename,
         company: "FR01".into(),
         ..Default::default()

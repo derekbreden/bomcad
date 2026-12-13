@@ -22,6 +22,7 @@ import {
   emptyState,
   errorBanner,
   kpiCard,
+  partLink,
   viewerHostHtml,
 } from "../lib/ui.js";
 
@@ -457,7 +458,7 @@ export async function renderConfigurator(stage, ctx, isStale) {
               ${lines.map((l) => `
                 <tr ${l.solid_name ? `class="clickable" data-select-solid="${esc(l.solid_name)}" title="Select solid in 3D viewer"` : ""}>
                   <td class="mono muted">${esc(l.item_no ?? "")}</td>
-                  <td class="mono"><strong>${esc(l.part_id || "")}</strong></td>
+                  <td class="mono">${partLink(l.part_id)}</td>
                   <td>${esc(l.description || "")}</td>
                   <td>${badge(l.category || "Part", "neutral")}</td>
                   <td class="num mono">${esc(fmtQty(l.qty))}</td>
@@ -622,7 +623,8 @@ export async function renderConfigurator(stage, ctx, isStale) {
     });
 
     stage.querySelectorAll("[data-select-solid]").forEach((row) => {
-      row.addEventListener("click", () => {
+      row.addEventListener("click", (ev) => {
+        if (ev.target?.closest?.("[data-part-360]")) return;
         const solid = row.dataset.selectSolid;
         if (solid && viewer) {
           viewer.clear?.();

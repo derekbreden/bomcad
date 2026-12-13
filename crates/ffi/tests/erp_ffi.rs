@@ -2518,8 +2518,8 @@ fn erp_ffi_wave9_parity_fec_consolidation_date_and_sap_cad_drift() {
         )
         .unwrap();
 
-    // 2. Valid FR DGFiP FEC written to non-canonical disk filename `fr-fec-2026.txt`, with canonical
-    //    FEC filename carried in `compliance_records[].invoice_id` (matching volttrack-workspace).
+    // 2. Valid FR DGFiP FEC written to canonical statutory DGFiP disk filename `<SIREN>FEC<YYYYMMDD>.txt`
+    //    (matching volttrack-workspace; non-canonical disk names are rejected even if metadata hints exist).
     let fec_je = JournalEntry {
         id: "JE-FR-FEC-01".into(),
         company: CompanyCode::new("FR01"),
@@ -2557,7 +2557,7 @@ fn erp_ffi_wave9_parity_fec_consolidation_date_and_sap_cad_drift() {
     })
     .unwrap();
     assert_eq!(fec_bundle.filename, "732829320FEC20261231.txt");
-    fs::write(comp_dir.join("fr-fec-2026.txt"), &fec_bundle.content).unwrap();
+    fs::write(comp_dir.join(&fec_bundle.filename), &fec_bundle.content).unwrap();
 
     // 3. Live SAP S/4 CSV with 1 master-data anomaly + state sap_audit carrying the same CSV
     //    anomaly plus 3 CAD-drift anomalies (which cannot be derived from CSVs alone).
@@ -2662,7 +2662,7 @@ fn erp_ffi_wave9_parity_fec_consolidation_date_and_sap_cad_drift() {
                 "id": "COMP-FR-FEC",
                 "jurisdiction": "FR",
                 "format": "fr-fec-txt",
-                "filename": "compliance/fr-fec-2026.txt",
+                "filename": "compliance/732829320FEC20261231.txt",
                 "invoice_id": "732829320FEC20261231.txt",
                 "company": "FR01",
                 "valid": true,

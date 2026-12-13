@@ -1432,9 +1432,9 @@ fn generate_fr_fec_package(
         fec_bundle.validation.errors
     );
 
-    let fr_fec_name = "fr-fec-2026.txt";
+    let fr_fec_name = fec_bundle.filename.as_str();
     fs::write(comp_dir.join(fr_fec_name), &fec_bundle.content)
-        .context("write compliance/fr-fec-2026.txt")?;
+        .with_context(|| format!("write compliance/{fr_fec_name}"))?;
 
     Ok(ComplianceRecord {
         id: "COMP-FR-FEC".into(),

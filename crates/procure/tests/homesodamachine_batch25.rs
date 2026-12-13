@@ -442,9 +442,19 @@ fn derive_stock_balance(
         return StockBalance::Unknown;
     }
 
+    let valid_reported = match res.reported.as_ref() {
+        Some(rep) if rep.on_hand < Decimal::ZERO => None,
+        Some(rep) => Some(rep),
+        None => None,
+    };
+    if res.reported.is_some() && valid_reported.is_none() {
+        return StockBalance::Unknown;
+    }
+
     let mut matched: BTreeMap<String, (&PurchaseRow, Decimal)> = BTreeMap::new();
 
     if let Some(ref mt) = res.asin_match {
+        let match_pack_valid = !mt.pack_size.is_some_and(|ps| ps <= Decimal::ZERO);
         let mut asins = mt.asins.clone();
         if let Some(ref a) = mt.asin {
             if !asins.contains(a) {
@@ -466,9 +476,22 @@ fn derive_stock_balance(
                         continue;
                     }
                     let qty = if let Some(ov) = mt.overrides.get(pid) {
-                        parse_override_decimal_val(ov)
-                            .unwrap_or_else(|| p.quantity.unwrap_or(Decimal::ONE) * pack_size)
+                        match parse_override_decimal_val(ov) {
+                            Some(q) if q < Decimal::ZERO => continue,
+                            Some(q) => q,
+                            None => {
+                                if !match_pack_valid
+                                    || p.quantity.is_some_and(|pq| pq < Decimal::ZERO)
+                                {
+                                    continue;
+                                }
+                                p.quantity.unwrap_or(Decimal::ONE) * pack_size
+                            }
+                        }
                     } else {
+                        if !match_pack_valid || p.quantity.is_some_and(|pq| pq < Decimal::ZERO) {
+                            continue;
+                        }
                         p.quantity.unwrap_or(Decimal::ONE) * pack_size
                     };
                     matched.insert(pid.clone(), (p, qty));
@@ -478,17 +501,30 @@ fn derive_stock_balance(
     }
 
     for entry in &res.purchases {
+        if entry.pack_size.is_some_and(|ps| ps <= Decimal::ZERO)
+            || entry.quantity.is_some_and(|q| q < Decimal::ZERO)
+        {
+            continue;
+        }
         if let Some(&p) = by_id.get(&entry.id) {
             let qty = match entry.quantity {
                 Some(q) => q,
-                None => p.quantity.unwrap_or(Decimal::ONE) * entry.pack_size.unwrap_or(Decimal::ONE),
+                None => {
+                    if p.quantity.is_some_and(|pq| pq < Decimal::ZERO) {
+                        continue;
+                    }
+                    p.quantity.unwrap_or(Decimal::ONE) * entry.pack_size.unwrap_or(Decimal::ONE)
+                }
             };
             matched.insert(entry.id.clone(), (p, qty));
         }
     }
 
-    let reserved = res.reserved.unwrap_or(Decimal::ZERO);
-    if let Some(ref rep) = res.reported {
+    let reserved = res
+        .reserved
+        .filter(|r| *r >= Decimal::ZERO)
+        .unwrap_or(Decimal::ZERO);
+    if let Some(rep) = valid_reported {
         let through = rep
             .through
             .as_deref()
@@ -520,7 +556,10 @@ fn derive_stock_balance(
                 incoming += *q;
             }
         }
-        let deducted = res.deducted.unwrap_or(Decimal::ZERO);
+        let deducted = res
+            .deducted
+            .filter(|d| *d >= Decimal::ZERO)
+            .unwrap_or(Decimal::ZERO);
         // Signed balance preserved honestly (never silently clamped to 0!).
         StockBalance::Known {
             on_hand: acquired - deducted - reserved,
@@ -541,7 +580,10 @@ fn derive_all_stock_balances(
     let mut raw_reserved: BTreeMap<String, Decimal> = BTreeMap::new();
 
     for res in &stock_doc.resources {
-        let rsv = res.reserved.unwrap_or(Decimal::ZERO);
+        let rsv = res
+            .reserved
+            .filter(|r| *r >= Decimal::ZERO)
+            .unwrap_or(Decimal::ZERO);
         raw_reserved.insert(res.id.clone(), rsv);
         match derive_stock_balance(res, by_id, by_asin) {
             StockBalance::Unknown => {
@@ -564,12 +606,20 @@ fn derive_all_stock_balances(
                     ev.get("resource").and_then(|v| v.as_str()),
                     ev.get("quantity").and_then(parse_json_decimal_val),
                 ) {
-                    if raw_on_hand.contains_key(rid) {
+                    if q >= Decimal::ZERO && raw_on_hand.contains_key(rid) {
                         raw_on_hand.insert(rid.to_string(), Some(q));
-                        if let Some(inc) = ev.get("incoming").and_then(parse_json_decimal_val) {
+                        if let Some(inc) = ev
+                            .get("incoming")
+                            .and_then(parse_json_decimal_val)
+                            .filter(|v| *v >= Decimal::ZERO)
+                        {
                             raw_incoming.insert(rid.to_string(), Some(inc));
                         }
-                        if let Some(rsv) = ev.get("reserved").and_then(parse_json_decimal_val) {
+                        if let Some(rsv) = ev
+                            .get("reserved")
+                            .and_then(parse_json_decimal_val)
+                            .filter(|v| *v >= Decimal::ZERO)
+                        {
                             raw_reserved.insert(rid.to_string(), rsv);
                         }
                     }
@@ -2342,8 +2392,10 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
             continue;
         }
         active_kit_res_ids.push(kit_res_id.clone());
-        for (idx, mid) in active_members.into_iter().enumerate() {
-            kit_member_info.insert(mid.clone(), (kit_res_id.clone(), idx == 0));
+        let primary_mid = select_primary_kit_member(&active_members, &gross_per_unit);
+        for mid in active_members {
+            let is_primary = primary_mid == Some(mid.as_str());
+            kit_member_info.insert(mid.clone(), (kit_res_id.clone(), is_primary));
         }
     }
 
@@ -4008,4 +4060,186 @@ fn rt5_p3_p1_04_derive_all_stock_balances_honors_reserved_events_and_string_obje
     );
     // Unknown baseline stays Unknown even after receipt event!
     assert_eq!(bals["RES-UNK"], StockBalance::Unknown);
+}
+
+/// Selects the governing primary donor kit member by maximum `gross_per_unit[mid]` with a
+/// deterministic lexicographical tie-break on smallest member ID so MRP orders enough donor kits
+/// for the highest-demand harvested component regardless of `stock.json` array order.
+fn select_primary_kit_member<'a>(
+    active_members: &[&'a String],
+    gross_per_unit: &BTreeMap<String, Decimal>,
+) -> Option<&'a str> {
+    active_members
+        .iter()
+        .copied()
+        .max_by(|a, b| {
+            let ga = gross_per_unit
+                .get(a.as_str())
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            let gb = gross_per_unit
+                .get(b.as_str())
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            ga.cmp(&gb).then_with(|| b.as_str().cmp(a.as_str()))
+        })
+        .map(String::as_str)
+}
+
+#[test]
+fn rt5_p1_batch25_negative_field_parity_and_primary_kit_member_by_max_gross_per_unit() {
+    // 1. Full negative-field parity between derive_stock_balance/derive_all_stock_balances and
+    //    reconcile_homesodamachine: negative reported.onHand, negative count qty/incoming/reserved,
+    //    negative reserved/deducted/packSize/overrides/purchase qty all rejected cleanly.
+    let stock_doc: StockDoc = serde_json::from_str(
+        r#"{
+            "resources": [
+                {
+                    "id": "R-NEG-REP",
+                    "name": "Negative Reported",
+                    "unit": "pieces",
+                    "materials": ["P1"],
+                    "reported": { "onHand": -10, "asOf": "2026-10-01" }
+                },
+                {
+                    "id": "R-NEG-RSV-DED",
+                    "name": "Negative Reserved + Deducted + Purchase Qty",
+                    "unit": "pieces",
+                    "materials": ["P1"],
+                    "reserved": -50,
+                    "deducted": -25,
+                    "purchases": [
+                        { "id": "pur-neg", "packSize": 2 },
+                        { "id": "pur-bad-ps", "packSize": -5 },
+                        { "id": "pur-bad-q", "quantity": -4 },
+                        { "id": "pur-ok", "packSize": 2 }
+                    ]
+                },
+                {
+                    "id": "R-NEG-MATCH",
+                    "name": "Negative Match PackSize & Overrides",
+                    "unit": "pieces",
+                    "materials": ["P1"],
+                    "match": {
+                        "asin": "B0PARITY01",
+                        "packSize": -10,
+                        "overrides": { "pur-ok": -3 }
+                    }
+                },
+                {
+                    "id": "R-NEG-COUNT-TARGET",
+                    "name": "Known Resource Hit By Negative Count",
+                    "unit": "pieces",
+                    "materials": ["P1"],
+                    "reported": { "onHand": 7, "asOf": "2026-10-01" }
+                },
+                {
+                    "id": "R-UNK-COUNT-TARGET",
+                    "name": "Unknown Resource Hit By Negative Count",
+                    "unit": "pieces",
+                    "materials": ["P1"],
+                    "balanceUnknown": true
+                }
+            ],
+            "events": [
+                {
+                    "id": "ev-neg-count-known",
+                    "kind": "count",
+                    "resource": "R-NEG-COUNT-TARGET",
+                    "quantity": -20,
+                    "incoming": -5,
+                    "reserved": -10
+                },
+                {
+                    "id": "ev-neg-count-unk",
+                    "kind": "count",
+                    "resource": "R-UNK-COUNT-TARGET",
+                    "quantity": -1
+                },
+                {
+                    "id": "ev-pos-count-neg-subfields",
+                    "kind": "count",
+                    "resource": "R-NEG-COUNT-TARGET",
+                    "quantity": 9,
+                    "incoming": -4,
+                    "reserved": -8
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let p_neg = PurchaseRow {
+        purchase_id: "pur-neg".into(),
+        fulfillment: "ACQUIRED".into(),
+        record_role: "purchase".into(),
+        quantity: Some(Decimal::from(-6)),
+        delivery_date: None,
+        receipt_date: None,
+        order_date: None,
+        row_date: None,
+    };
+    let p_ok = PurchaseRow {
+        purchase_id: "pur-ok".into(),
+        fulfillment: "ACQUIRED".into(),
+        record_role: "purchase".into(),
+        quantity: Some(Decimal::from(3)),
+        delivery_date: None,
+        receipt_date: None,
+        order_date: None,
+        row_date: None,
+    };
+    let by_id = BTreeMap::from([
+        ("pur-neg".into(), &p_neg),
+        ("pur-bad-ps".into(), &p_ok),
+        ("pur-bad-q".into(), &p_ok),
+        ("pur-ok".into(), &p_ok),
+    ]);
+    let by_asin = BTreeMap::from([("B0PARITY01".into(), vec!["pur-ok".into()])]);
+
+    let bals = derive_all_stock_balances(&stock_doc, &by_id, &by_asin);
+    assert_eq!(bals["R-NEG-REP"], StockBalance::Unknown);
+    assert_eq!(
+        bals["R-NEG-RSV-DED"],
+        StockBalance::Known {
+            on_hand: Decimal::from(6), // only pur-ok (3 * 2 = 6); negative reserved/deducted/purchase skipped!
+            incoming: Decimal::ZERO,
+        }
+    );
+    assert_eq!(
+        bals["R-NEG-MATCH"],
+        StockBalance::Known {
+            on_hand: Decimal::ZERO,
+            incoming: Decimal::ZERO,
+        }
+    );
+    // Negative count ignored; subsequent valid count sets on_hand = 9 while ignoring negative incoming/reserved!
+    assert_eq!(
+        bals["R-NEG-COUNT-TARGET"],
+        StockBalance::Known {
+            on_hand: Decimal::from(9),
+            incoming: Decimal::ZERO,
+        }
+    );
+    // Negative count on unknown resource must NOT clear Unknown!
+    assert_eq!(bals["R-UNK-COUNT-TARGET"], StockBalance::Unknown);
+
+    // 2. Primary MRP kit donor member selected by max gross_per_unit[mid] with deterministic ID tie-break!
+    let m1 = "HSM-0038".to_string();
+    let m2 = "HSM-0179".to_string();
+    let m3 = "HSM-0288".to_string();
+    let gross = BTreeMap::from([
+        (m1.clone(), Decimal::from(1)),
+        (m2.clone(), Decimal::from(3)),
+        (m3.clone(), Decimal::from(3)),
+    ]);
+    // Regardless of member order, max gross_per_unit (3) beats idx == 0 (1), and tie breaks to "HSM-0179" < "HSM-0288"!
+    assert_eq!(
+        select_primary_kit_member(&[&m1, &m3, &m2], &gross),
+        Some("HSM-0179")
+    );
+    assert_eq!(
+        select_primary_kit_member(&[&m3, &m1, &m2], &gross),
+        Some("HSM-0179")
+    );
 }

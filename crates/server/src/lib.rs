@@ -10,6 +10,7 @@ pub mod ops_api;
 pub mod phase2_ops;
 pub mod phase2_routes;
 pub mod phase2_state;
+pub mod phase3_routes;
 pub mod rbac;
 pub mod routes;
 pub mod state;

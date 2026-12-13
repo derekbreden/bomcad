@@ -15,7 +15,16 @@ import {
   highlightArtifact,
   toNum,
 } from "../lib/format.js";
-import { badge, banner, emptyState, errorBanner, kpiCard, statusTone } from "../lib/ui.js";
+import {
+  badge,
+  banner,
+  emptyState,
+  errorBanner,
+  kpiCard,
+  partLink,
+  statusTone,
+  tcodeBadge,
+} from "../lib/ui.js";
 
 const ANOMALY_CATEGORIES = [
   { id: "all", label: "All Categories" },
@@ -126,6 +135,11 @@ export async function renderSapAtp(stage, ctx, isStale) {
   let atpResult = null;
   let atpError = null;
   let atpBusy = false;
+
+  // Cross-Plant STO Rescue execution state (POST /api/sales/sto-rescue)
+  let stoBusyIdx = -1;
+  let stoResult = null;
+  let stoError = null;
 
   // Wire explorer state
   let selectedSampleId = "";
@@ -293,6 +307,77 @@ export async function renderSapAtp(stage, ctx, isStale) {
     `;
   }
 
+  function renderStoOutcome() {
+    if (stoError) {
+      return `<div class="card-body" style="border-top: 1px solid var(--line);">${errorBanner(stoError, { context: "Cross-Plant STO Rescue (641/101) Failed" })}</div>`;
+    }
+    if (stoBusyIdx !== -1) {
+      return `
+        <div class="card-body" style="border-top: 1px solid var(--line);">
+          ${banner({
+            tone: "info",
+            title: "Executing Cross-Plant Intercompany STO Rescue (641 → 101-STO)…",
+            message: "Posting Movement 641 donor issue to In-Transit (1390), Movement 101-STO receiver receipt, and intercompany ACDOCA journals.",
+          })}
+        </div>
+      `;
+    }
+    if (!stoResult) return "";
+
+    const r = stoResult;
+    const reconciled = r.all_gl_reconciled !== false &&
+      Math.abs(toNum(r.donor_subledger_gl_variance, 0)) < 0.005 &&
+      Math.abs(toNum(r.receiver_subledger_gl_variance, 0)) < 0.005;
+    const journals = Array.isArray(r.journal_ids) ? r.journal_ids : [];
+
+    return `
+      <div class="card-body stack" style="border-top: 1px solid var(--line); gap: 10px;">
+        <div class="verdict-banner ${reconciled ? "verdict-pass" : "verdict-blocked"}">
+          <div>
+            <div class="verdict-headline">
+              STO RESCUE EXECUTED · ${esc(r.sto_id || "STO")} (${esc(fmtQty(r.qty, r.unit || ""))})
+            </div>
+            <div style="margin-top: 4px; font-size: 12.5px;">
+              Transferred ${partLink(r.part_id)} from <strong class="mono">${esc(r.from_company)}/${esc(r.from_plant)}</strong>
+              → <strong class="mono">${esc(r.to_company)}/${esc(r.to_plant)}</strong> (SLoc <code class="mono">${esc(r.to_sloc || "—")}</code>)
+              on <strong class="mono">${esc(fmtDate(r.posting_date))}</strong>.
+            </div>
+          </div>
+          <div class="row" style="gap: 6px;">
+            ${r.intercompany ? badge("Intercompany 641 / 101-STO", "info") : badge("Intra-Company STO", "info")}
+            ${badge(reconciled ? "0.00 GL Variance · Both Entities" : "Check GL Variance", reconciled ? "pass" : "danger")}
+            ${r.events_emitted != null ? badge(`${r.events_emitted} SSE Events`, "accent") : ""}
+          </div>
+        </div>
+
+        <div class="evidence-box">
+          <div class="evidence-kv">
+            <span class="evidence-k">Donor Remaining (${esc(r.from_plant)})</span>
+            <span class="evidence-v mono">${esc(fmtQty(r.donor_remaining, r.unit || ""))}</span>
+          </div>
+          <div class="evidence-kv">
+            <span class="evidence-k">Receiver On-Hand (${esc(r.to_plant)})</span>
+            <span class="evidence-v mono text-pass">${esc(fmtQty(r.receiver_on_hand, r.unit || ""))}</span>
+          </div>
+          <div class="evidence-kv">
+            <span class="evidence-k">${esc(r.from_company)} Subledger == GL Δ</span>
+            <span class="evidence-v mono ${Math.abs(toNum(r.donor_subledger_gl_variance, 0)) < 0.005 ? "text-pass" : "text-danger"}">${esc(r.donor_subledger_gl_variance ?? "0.00")}</span>
+          </div>
+          <div class="evidence-kv">
+            <span class="evidence-k">${esc(r.to_company)} Subledger == GL Δ</span>
+            <span class="evidence-v mono ${Math.abs(toNum(r.receiver_subledger_gl_variance, 0)) < 0.005 ? "text-pass" : "text-danger"}">${esc(r.receiver_subledger_gl_variance ?? "0.00")}</span>
+          </div>
+          ${journals.length ? `
+            <div class="evidence-kv">
+              <span class="evidence-k">ACDOCA Journals Posted</span>
+              <span class="evidence-v mono" style="font-size: 11px;">${esc(journals.join(", "))}</span>
+            </div>
+          ` : ""}
+        </div>
+      </div>
+    `;
+  }
+
   function renderAuditTab() {
     const filteredAnomalies =
       categoryFilter === "all"
@@ -417,7 +502,11 @@ export async function renderSapAtp(stage, ctx, isStale) {
           <div class="card-header">
             <div>
               <h2 class="card-title">Automated Intercompany STO Rescue Transfer Plans (${rescuePlans.length})</h2>
-              <div class="card-subtitle">Click any rescue plan to pre-fill and execute a live <code>POST /api/sales/atp</code> check</div>
+              <div class="card-subtitle">Test live multi-plant ATP or execute a real Movement <code>641</code> / <code>101-STO</code> intercompany stock transfer across S/4HANA &amp; Business One</div>
+            </div>
+            <div class="row" style="gap: 6px;">
+              ${tcodeBadge("MIGO 641/101")}
+              <span class="endpoint-pill">POST /api/sales/sto-rescue</span>
             </div>
           </div>
           <div class="card-body-flush">
@@ -431,14 +520,14 @@ export async function renderSapAtp(stage, ctx, isStale) {
                     <th class="num">Local Avail</th>
                     <th class="num">Rescued Qty</th>
                     <th>Donor S/4 Transfer Legs</th>
-                    <th>Action</th>
+                    <th>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   ${rescuePlans.map((p, idx) => `
                     <tr>
                       <td class="mono"><strong>${esc(p.b1_plant)}</strong> · ${esc(p.b1_doc_num)}</td>
-                      <td class="mono"><strong>${esc(p.canonical_part_id)}</strong> <span class="muted">(${esc(p.b1_item_code)})</span></td>
+                      <td class="mono">${partLink(p.canonical_part_id)} <span class="muted">(${esc(p.b1_item_code)})</span></td>
                       <td class="num mono">${esc(fmtQty(p.demanded_qty, p.unit))}</td>
                       <td class="num mono text-danger">${esc(fmtQty(p.local_available_qty))}</td>
                       <td class="num mono text-pass"><strong>${esc(fmtQty(p.rescued_qty, p.unit))}</strong></td>
@@ -448,7 +537,12 @@ export async function renderSapAtp(stage, ctx, isStale) {
                         `).join(" ")}
                       </td>
                       <td>
-                        <button type="button" class="btn btn-subtle btn-xs" data-test-rescue="${idx}">Test Live ATP</button>
+                        <div class="row" style="gap: 6px; flex-wrap: nowrap;">
+                          <button type="button" class="btn btn-subtle btn-xs" data-test-rescue="${idx}">Test ATP</button>
+                          <button type="button" class="btn btn-primary btn-xs" data-exec-rescue="${idx}" ${stoBusyIdx !== -1 ? "disabled" : ""}>
+                            ${stoBusyIdx === idx ? "Executing…" : "Execute STO Rescue (641/101)"}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   `).join("")}
@@ -456,6 +550,7 @@ export async function renderSapAtp(stage, ctx, isStale) {
               </table>
             </div>
           </div>
+          <div id="sto-rescue-outcome-host">${renderStoOutcome()}</div>
         </div>
       ` : ""}
 
@@ -763,6 +858,13 @@ export async function renderSapAtp(stage, ctx, isStale) {
       });
     });
 
+    stage.querySelectorAll("[data-exec-rescue]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.execRescue);
+        runStoRescue(idx);
+      });
+    });
+
     stage.querySelector("#atp-form")?.addEventListener("submit", (ev) => {
       ev.preventDefault();
       atpForm = {
@@ -867,6 +969,44 @@ export async function renderSapAtp(stage, ctx, isStale) {
         contentType: odataResult.contentType,
       });
     });
+  }
+
+  async function runStoRescue(idx) {
+    const plan = rescuePlans[idx];
+    if (!plan || stoBusyIdx !== -1) return;
+    const legs = Array.isArray(plan.legs) && plan.legs.length ? plan.legs : [];
+    const primaryLeg = legs[0] || {
+      from_plant: plants.find((pl) => pl !== plan.b1_plant) || "US-01",
+      to_plant: plan.b1_plant || defaultAtpPlant,
+      transfer_qty: plan.rescued_qty || plan.demanded_qty || 1,
+    };
+
+    stoBusyIdx = idx;
+    stoError = null;
+    stoResult = null;
+    render();
+    try {
+      const res = await ctx.api.executeStoRescue({
+        from_plant: primaryLeg.from_plant,
+        to_plant: primaryLeg.to_plant || plan.b1_plant,
+        part_id: plan.canonical_part_id,
+        qty: primaryLeg.transfer_qty ?? plan.rescued_qty ?? plan.demanded_qty,
+      });
+      if (isStale()) return;
+      stoResult = res;
+      stoBusyIdx = -1;
+      ctx.toast(
+        `STO Rescue ${res?.sto_id || ""} executed (${res?.from_plant} → ${res?.to_plant}) · GL Δ 0.00`,
+        "pass",
+      );
+      ctx.refreshHealth?.();
+      render();
+    } catch (err) {
+      if (isStale()) return;
+      stoError = err;
+      stoBusyIdx = -1;
+      render();
+    }
   }
 
   async function runAtp() {

@@ -6361,5 +6361,507 @@ E1EDS01|SUMID=011|SUMME=1000000";
     }
 }
 
+#[test]
+fn rt4_p0_01_ubl_comment_and_cdata_cannot_smuggle_credit_note_or_spoof_seller_tax_id() {
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let tol = MatchTolerance::strict();
+
+    let po = build_received_po(
+        "PO-UBL-SMUG-1",
+        "DE01",
+        "DE-01",
+        "V-ANTRIEB-DE",
+        Currency::EUR,
+        "VT-SLIPRING-8P",
+        dec("10"),
+        dec("100.00"),
+        &store,
+    );
+    let tax_inv = sample_de_tax_invoice(
+        "INV-UBL-SMUG-1",
+        "PO-UBL-SMUG-1",
+        "VT-SLIPRING-8P",
+        dec("10"),
+        dec("100.00"),
+    );
+    let base_art = DeEuCompliancePack::default()
+        .generate_einvoice(&tax_inv)
+        .expect("generate baseline valid UBL 2.1 invoice");
+    let base_xml = String::from_utf8(base_art.content).unwrap();
+    let tax_map = BTreeMap::from([("DE123456789".into(), VendorId::new("V-ANTRIEB-DE"))]);
+
+    // 1. Comment-split Credit Note smuggling: <cbc:InvoiceTypeCode>38<!--x-->1</cbc:InvoiceTypeCode>
+    let comment_cn = base_xml.replace(
+        "<cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode>",
+        "<cbc:InvoiceTypeCode>38<!--x-->1</cbc:InvoiceTypeCode>",
+    );
+    assert_ne!(comment_cn, base_xml);
+    let rep_comment_cn = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("DE01"),
+            plant: Some(PlantId::new("DE-01")),
+            functional_currency: Currency::EUR,
+            posting_date: d(2026, 4, 15),
+            tolerance: tol.clone(),
+            payload: IncomingInvoicePayload::XRechnungUblXml(comment_cn.into_bytes()),
+            purchase_orders: vec![po.clone()],
+            po_id_hint: None,
+            vendor_id_override: None,
+            vendor_tax_id_map: tax_map.clone(),
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .unwrap();
+    assert!(!rep_comment_cn.approved_for_posting_proposal);
+    assert!(matches!(
+        rep_comment_cn.proposal.action_payload,
+        ProposalAction::BlockInvoiceException {
+            ref match_block_reasons,
+            ..
+        } if match_block_reasons.iter().any(|r| r.contains("credit note") && r.contains("381"))
+    ), "comment-split 38<!--x-->1 must be detected as credit note 381: {:?}", rep_comment_cn.proposal.action_payload);
+
+    // 2. CDATA Credit Note smuggling: <cbc:InvoiceTypeCode><![CDATA[381]]></cbc:InvoiceTypeCode>
+    let cdata_cn = base_xml.replace(
+        "<cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode>",
+        "<cbc:InvoiceTypeCode><![CDATA[381]]></cbc:InvoiceTypeCode>",
+    );
+    let rep_cdata_cn = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("DE01"),
+            plant: Some(PlantId::new("DE-01")),
+            functional_currency: Currency::EUR,
+            posting_date: d(2026, 4, 15),
+            tolerance: tol.clone(),
+            payload: IncomingInvoicePayload::XRechnungUblXml(cdata_cn.into_bytes()),
+            purchase_orders: vec![po.clone()],
+            po_id_hint: None,
+            vendor_id_override: None,
+            vendor_tax_id_map: tax_map.clone(),
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .unwrap();
+    assert!(!rep_cdata_cn.approved_for_posting_proposal);
+    assert!(matches!(
+        rep_cdata_cn.proposal.action_payload,
+        ProposalAction::BlockInvoiceException {
+            ref match_block_reasons,
+            ..
+        } if match_block_reasons.iter().any(|r| r.contains("credit note") && r.contains("381"))
+    ), "CDATA <![CDATA[381]]> must be detected as credit note 381: {:?}", rep_cdata_cn.proposal.action_payload);
+
+    // 3. Comment-split & CDATA seller_tax_id spoofing:
+    //    `EVIL<!--x-->DE123456789` must NOT drop prefix to match `DE123456789`, and
+    //    `<![CDATA[DE999999999]]>` must NOT be ignored!
+    for spoofed_tax in [
+        "<cbc:CompanyID>EVIL<!--x-->DE123456789</cbc:CompanyID>",
+        "<cbc:CompanyID><![CDATA[DE999999999]]></cbc:CompanyID>",
+    ] {
+        let spoof_xml = base_xml.replacen(
+            "<cbc:CompanyID>DE123456789</cbc:CompanyID>",
+            spoofed_tax,
+            1,
+        );
+        let rep_spoof = run_invoice_match_copilot(
+            &InvoiceMatchRequest {
+                company: CompanyCode::new("DE01"),
+                plant: Some(PlantId::new("DE-01")),
+                functional_currency: Currency::EUR,
+                posting_date: d(2026, 4, 15),
+                tolerance: tol.clone(),
+                payload: IncomingInvoicePayload::XRechnungUblXml(spoof_xml.into_bytes()),
+                purchase_orders: vec![po.clone()],
+                po_id_hint: None,
+                vendor_id_override: None,
+                vendor_tax_id_map: tax_map.clone(),
+                fx_rate_override: None,
+            },
+            &mut queue,
+            &store,
+            &agent,
+        )
+        .unwrap();
+        assert!(
+            !rep_spoof.approved_for_posting_proposal,
+            "spoofed tax id {spoofed_tax} must NEVER approve PostApInvoice"
+        );
+        assert!(matches!(
+            rep_spoof.proposal.action_payload,
+            ProposalAction::BlockInvoiceException { .. }
+        ));
+        let seen_tax = rep_spoof.proposal.evidence["seller_tax_id"].as_str().unwrap_or("");
+        assert_ne!(
+            seen_tax, "DE123456789",
+            "spoofed tax id {spoofed_tax} must not resolve to legitimate DE123456789"
+        );
+        assert!(
+            !seen_tax.is_empty(),
+            "CDATA/comment tax id {spoofed_tax} must be accumulated, not dropped"
+        );
+    }
+}
+
+#[test]
+fn rt4_p0_02_ubl_allowance_charge_lmt_and_cfdi_descuento_fail_closed_to_block_proposal() {
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let tol = MatchTolerance::strict();
+
+    let po_de = build_received_po(
+        "PO-ADJ-DE-1",
+        "DE01",
+        "DE-01",
+        "V-ANTRIEB-DE",
+        Currency::EUR,
+        "VT-SLIPRING-8P",
+        dec("10"),
+        dec("100.00"),
+        &store,
+    );
+    let tax_inv = sample_de_tax_invoice(
+        "INV-ADJ-DE-1",
+        "PO-ADJ-DE-1",
+        "VT-SLIPRING-8P",
+        dec("10"),
+        dec("100.00"),
+    );
+    let base_xml = String::from_utf8(
+        DeEuCompliancePack::default()
+            .generate_einvoice(&tax_inv)
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    let tax_map_de = BTreeMap::from([("DE123456789".into(), VendorId::new("V-ANTRIEB-DE"))]);
+
+    // 1. UBL with document-level AllowanceCharge (100.00 EUR discount) + AllowanceTotalAmount + adjusted PayableAmount
+    let discounted_ubl = base_xml
+        .replace(
+            "  <cac:TaxTotal>",
+            "  <cac:AllowanceCharge>\n    <cbc:ChargeIndicator>false</cbc:ChargeIndicator>\n    <cbc:Amount currencyID=\"EUR\">100.00</cbc:Amount>\n    <cac:TaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>19.00</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:TaxCategory>\n  </cac:AllowanceCharge>\n  <cac:TaxTotal>",
+        )
+        .replace(
+            "<cbc:TaxAmount currencyID=\"EUR\">190.00</cbc:TaxAmount>",
+            "<cbc:TaxAmount currencyID=\"EUR\">171.00</cbc:TaxAmount>",
+        )
+        .replace(
+            "<cbc:TaxableAmount currencyID=\"EUR\">1000.00</cbc:TaxableAmount>",
+            "<cbc:TaxableAmount currencyID=\"EUR\">900.00</cbc:TaxableAmount>",
+        )
+        .replace(
+            "<cbc:TaxExclusiveAmount currencyID=\"EUR\">1000.00</cbc:TaxExclusiveAmount>",
+            "<cbc:AllowanceTotalAmount currencyID=\"EUR\">100.00</cbc:AllowanceTotalAmount>\n    <cbc:TaxExclusiveAmount currencyID=\"EUR\">900.00</cbc:TaxExclusiveAmount>",
+        )
+        .replace(
+            "<cbc:TaxInclusiveAmount currencyID=\"EUR\">1190.00</cbc:TaxInclusiveAmount>",
+            "<cbc:TaxInclusiveAmount currencyID=\"EUR\">1071.00</cbc:TaxInclusiveAmount>",
+        )
+        .replace(
+            "<cbc:PayableAmount currencyID=\"EUR\">1190.00</cbc:PayableAmount>",
+            "<cbc:PayableAmount currencyID=\"EUR\">1071.00</cbc:PayableAmount>",
+        );
+
+    let rep_ubl_disc = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("DE01"),
+            plant: Some(PlantId::new("DE-01")),
+            functional_currency: Currency::EUR,
+            posting_date: d(2026, 4, 15),
+            tolerance: tol.clone(),
+            payload: IncomingInvoicePayload::XRechnungUblXml(discounted_ubl.into_bytes()),
+            purchase_orders: vec![po_de.clone()],
+            po_id_hint: None,
+            vendor_id_override: None,
+            vendor_tax_id_map: tax_map_de.clone(),
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .unwrap();
+    assert!(!rep_ubl_disc.approved_for_posting_proposal);
+    assert!(matches!(
+        rep_ubl_disc.proposal.action_payload,
+        ProposalAction::BlockInvoiceException {
+            ref match_block_reasons,
+            ..
+        } if match_block_reasons.iter().any(|r| r.contains("AllowanceTotalAmount") || r.contains("allowance/discount"))
+            && match_block_reasons.iter().any(|r| r.contains("PayableAmount"))
+    ), "UBL discount must fail closed into BlockInvoiceException: {:?}", rep_ubl_disc.proposal.action_payload);
+
+    // 2. UBL with divergent PayableAmount (no AllowanceCharge, just mismatched PayableAmount)
+    let bad_payable_ubl = base_xml.replace(
+        "<cbc:PayableAmount currencyID=\"EUR\">1190.00</cbc:PayableAmount>",
+        "<cbc:PayableAmount currencyID=\"EUR\">1250.00</cbc:PayableAmount>",
+    );
+    let rep_ubl_pay = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("DE01"),
+            plant: Some(PlantId::new("DE-01")),
+            functional_currency: Currency::EUR,
+            posting_date: d(2026, 4, 15),
+            tolerance: tol.clone(),
+            payload: IncomingInvoicePayload::XRechnungUblXml(bad_payable_ubl.into_bytes()),
+            purchase_orders: vec![po_de],
+            po_id_hint: None,
+            vendor_id_override: None,
+            vendor_tax_id_map: tax_map_de,
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .unwrap();
+    assert!(!rep_ubl_pay.approved_for_posting_proposal);
+    assert!(matches!(
+        rep_ubl_pay.proposal.action_payload,
+        ProposalAction::BlockInvoiceException {
+            ref match_block_reasons,
+            ..
+        } if match_block_reasons.iter().any(|r| r.contains("PayableAmount"))
+    ));
+
+    // 3. CFDI 4.0 with non-zero Comprobante/@Descuento and Concepto/@Descuento -> BlockInvoiceException!
+    let po_mx = build_received_po(
+        "PO-ADJ-MX-1",
+        "MX01",
+        "MX-01",
+        "V-ACERO-MX",
+        Currency::MXN,
+        "VT-DRUM-600",
+        dec("4"),
+        dec("1500.00"),
+        &store,
+    );
+    let cfdi_discounted = r#"<?xml version="1.0" encoding="UTF-8"?>
+<cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4"
+                  Version="4.0" Serie="FA" Folio="9001" Fecha="2026-04-14T14:30:00"
+                  FormaPago="03" SubTotal="6000.00" Descuento="500.00" Moneda="MXN"
+                  Total="6380.00" TipoDeComprobante="I" Exportacion="01" MetodoPago="PUE"
+                  LugarExpedicion="64000">
+  <cfdi:Emisor Rfc="ACM200101AB1" Nombre="ACERO MONTERREY SA DE CV" RegimenFiscal="601"/>
+  <cfdi:Receptor Rfc="VTM200101CD2" Nombre="VOLTTRACK MEXICO SA DE CV" DomicilioFiscalReceptor="66000" RegimenFiscalReceptor="601" UsoCFDI="G01"/>
+  <cfdi:Conceptos>
+    <cfdi:Concepto ClaveProdServ="26121600" NoIdentificacion="VT-DRUM-600" Cantidad="4" ClaveUnidad="H87" Descripcion="Drum" ValorUnitario="1500.00" Importe="6000.00" Descuento="500.00" ObjetoImp="02"/>
+  </cfdi:Conceptos>
+  <cfdi:Impuestos TotalImpuestosTrasladados="880.00"/>
+</cfdi:Comprobante>"#;
+    let rep_cfdi_disc = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("MX01"),
+            plant: Some(PlantId::new("MX-01")),
+            functional_currency: Currency::MXN,
+            posting_date: d(2026, 4, 15),
+            tolerance: tol,
+            payload: IncomingInvoicePayload::Cfdi40Xml(cfdi_discounted.as_bytes().to_vec()),
+            purchase_orders: vec![po_mx],
+            po_id_hint: Some("PO-ADJ-MX-1".into()),
+            vendor_id_override: Some(VendorId::new("V-ACERO-MX")),
+            vendor_tax_id_map: BTreeMap::from([("ACM200101AB1".into(), VendorId::new("V-ACERO-MX"))]),
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .unwrap();
+    assert!(!rep_cfdi_disc.approved_for_posting_proposal);
+    assert!(matches!(
+        rep_cfdi_disc.proposal.action_payload,
+        ProposalAction::BlockInvoiceException {
+            ref match_block_reasons,
+            ..
+        } if match_block_reasons.iter().any(|r| r.contains("Comprobante/@Descuento"))
+            && match_block_reasons.iter().any(|r| r.contains("Concepto") && r.contains("@Descuento"))
+    ), "CFDI Descuento must fail closed into BlockInvoiceException: {:?}", rep_cfdi_disc.proposal.action_payload);
+}
+
+#[test]
+fn rt4_p1_04_shortage_copilot_po_ids_include_sanitized_vendor_and_never_collide() {
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = agent_actor("US01");
+    let buyer = human_actor("alice-buyer", vec![Role::Buyer], vec!["US01"]);
+
+    let build_mrp = |planning_date: NaiveDate| MrpInput {
+        planning_date,
+        calendar: BusinessCalendar::standard_mon_fri("US-STD"),
+        parts: vec![
+            MrpPart {
+                part_id: PartId::new("ASM-TOP"),
+                plant: PlantId::new("US-01"),
+                lead_days: 2,
+                safety_stock: Decimal::ZERO,
+                lot_sizing: LotSizingRule::LotForLot,
+                make_or_buy: MakeOrBuy::Make,
+                unit_cost: dec("500"),
+            },
+            MrpPart {
+                part_id: PartId::new("PART-SHORT"),
+                plant: PlantId::new("US-01"),
+                lead_days: 20,
+                safety_stock: Decimal::ZERO,
+                lot_sizing: LotSizingRule::LotForLot,
+                make_or_buy: MakeOrBuy::Buy,
+                unit_cost: dec("100"),
+            },
+        ],
+        bom_edges: vec![BomEdge::new("ASM-TOP", "PART-SHORT", Decimal::ONE)],
+        initial_stock: BTreeMap::new(),
+        scheduled_receipts: Vec::new(),
+        independent_demands: vec![IndependentDemand {
+            id: "SO-1".into(),
+            part_id: PartId::new("ASM-TOP"),
+            plant: PlantId::new("US-01"),
+            source: DemandSource::SalesOrder,
+            due_date: planning_date + chrono::Duration::days(5),
+            qty: dec("5"),
+        }],
+    };
+
+    // 1. Two expedite vendors for the SAME shortage part in the SAME run -> distinct vendor-tagged PO-EXP IDs!
+    let rep_exp = run_shortage_copilot(
+        &ShortageCopilotRequest {
+            company: CompanyCode::new("US01"),
+            plant: PlantId::new("US-01"),
+            functional_currency: Currency::USD,
+            mrp_input: build_mrp(d(2026, 4, 1)),
+            baseline_mrp: None,
+            aps_config: None,
+            cross_plant_options: Vec::new(),
+            expedite_options: vec![
+                ExpediteOption {
+                    part_id: PartId::new("PART-SHORT"),
+                    vendor_id: VendorId::new("V-FAST/AIR"),
+                    description: "Air freight expedite".into(),
+                    unit: Unit::Ea,
+                    expedited_lead_days: 2,
+                    expedited_unit_price: dec("120"),
+                    currency: Currency::USD,
+                    fx_rate_to_functional: Decimal::ONE,
+                },
+                ExpediteOption {
+                    part_id: PartId::new("PART-SHORT"),
+                    vendor_id: VendorId::new("V-BACKUP 02"),
+                    description: "Backup courier".into(),
+                    unit: Unit::Ea,
+                    expedited_lead_days: 3,
+                    expedited_unit_price: dec("115"),
+                    currency: Currency::USD,
+                    fx_rate_to_functional: Decimal::ONE,
+                },
+            ],
+            substitute_candidates: Vec::new(),
+            fit_options: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .unwrap();
+
+    let exp_po_ids: Vec<String> = rep_exp
+        .proposals
+        .iter()
+        .filter_map(|p| match &p.action_payload {
+            ProposalAction::DraftPo { po_id, .. } => Some(po_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(exp_po_ids.len(), 2);
+    assert_ne!(exp_po_ids[0], exp_po_ids[1], "expedite vendors must not collide");
+    assert!(exp_po_ids[0].contains("V-FAST_AIR") && exp_po_ids[0].contains("20260401"));
+    assert!(exp_po_ids[1].contains("V-BACKUP_02") && exp_po_ids[1].contains("20260401"));
+
+    // Both expedite proposals execute cleanly without duplicate (company, po_id) conflict!
+    for p in &rep_exp.proposals {
+        queue.approve(&store, &p.id, &buyer, None).unwrap();
+        queue.execute(&store, &p.id, &buyer).unwrap();
+    }
+
+    // 2. Repeat MRP fallback cycles on SAME planning date and NEXT planning date produce unique PO-MRP-* IDs!
+    let mut mrp_po_ids = std::collections::BTreeSet::new();
+    for plan_dt in [d(2026, 4, 1), d(2026, 4, 1), d(2026, 4, 2)] {
+        let rep = run_shortage_copilot(
+            &ShortageCopilotRequest {
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                functional_currency: Currency::USD,
+                mrp_input: build_mrp(plan_dt),
+                baseline_mrp: None,
+                aps_config: None,
+                cross_plant_options: Vec::new(),
+                expedite_options: Vec::new(),
+                substitute_candidates: Vec::new(),
+                fit_options: None,
+            },
+            &mut queue,
+            &store,
+            &agent,
+        )
+        .unwrap();
+        for p in &rep.proposals {
+            if let ProposalAction::DraftPo { po_id, .. } = &p.action_payload {
+                assert!(po_id.starts_with("PO-MRP-") && po_id.contains("V-PRIMARY"));
+                assert!(mrp_po_ids.insert(po_id.clone()), "duplicate PO-MRP ID {po_id}");
+                queue.approve(&store, &p.id, &buyer, None).unwrap();
+                queue.execute(&store, &p.id, &buyer).unwrap();
+            }
+        }
+    }
+    assert_eq!(mrp_po_ids.len(), 3);
+}
+
+#[test]
+fn rt3_p0_05_06_approval_queue_rejects_agent_and_auditor_before_proposal_lookup() {
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = agent_actor("US01");
+    let auditor = human_actor("auditor-ro", vec![Role::Auditor], vec!["US01"]);
+
+    // Nonexistent proposal ID must return Unauthorized (NOT NotFound!) for BOTH Agent & Auditor,
+    // eliminating the proposal existence oracle across approve / reject / execute!
+    let missing_id = "PROP-DOES-NOT-EXIST-999";
+    for unauthorized_actor in [&agent, &auditor] {
+        assert!(
+            matches!(
+                queue.approve(&store, missing_id, unauthorized_actor, None),
+                Err(ErpError::Unauthorized { .. })
+            ),
+            "approve must fail with Unauthorized before lookup for {}",
+            unauthorized_actor.id
+        );
+        assert!(
+            matches!(
+                queue.reject(&store, missing_id, unauthorized_actor, "nope"),
+                Err(ErpError::Unauthorized { .. })
+            ),
+            "reject must fail with Unauthorized before lookup for {}",
+            unauthorized_actor.id
+        );
+        assert!(
+            matches!(
+                queue.execute(&store, missing_id, unauthorized_actor),
+                Err(ErpError::Unauthorized { .. })
+            ),
+            "execute must fail with Unauthorized before lookup for {}",
+            unauthorized_actor.id
+        );
+    }
+}
+
+
 
 

@@ -650,6 +650,19 @@ impl StockLedger {
 
         let difference = subledger_total_value - gl_inventory_total;
 
+        let sub_for = |code: &str| {
+            subledger_by_account
+                .get(&AccountCode::from(code))
+                .copied()
+                .unwrap_or(Decimal::ZERO)
+        };
+        let per_account_reconciled = sub_for(accounts::INVENTORY_RAW) == gl_raw_1300
+            && sub_for(accounts::INVENTORY_WIP) == gl_wip_1310
+            && sub_for(accounts::INVENTORY_FG) == gl_fg_1320
+            && sub_for(accounts::INVENTORY_Q_STOCK) == gl_q_stock_1330
+            && sub_for(accounts::INVENTORY_QUARANTINE) == gl_quarantine_1340
+            && sub_for(accounts::INTERCOMPANY_IN_TRANSIT) == gl_in_transit_1390;
+
         InventoryReconciliation {
             company: self.company.clone(),
             subledger_stock_value,
@@ -664,7 +677,7 @@ impl StockLedger {
             gl_in_transit_1390,
             gl_inventory_total,
             difference,
-            is_reconciled: difference.is_zero(),
+            is_reconciled: difference.is_zero() && per_account_reconciled,
         }
     }
 
@@ -909,5 +922,359 @@ impl StockLedger {
             .map(|(env, _)| env.occurred_at)
             .filter(|dt| dt.date_naive() == date)
             .max()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::LedgerService;
+    use crate::types::{LedgerPolicy, MovementRequest, PartValuationConfig};
+    use bomcad_erp_core::{Actor, FiscalPeriod, InMemoryEventStore, JournalLine, Qty};
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).expect("valid date")
+    }
+
+    fn dec(s: &str) -> Decimal {
+        s.parse::<Decimal>().expect("valid decimal")
+    }
+
+    #[test]
+    fn rt_p0_04_company_parts_policy_isolates_class_and_standard_cost() {
+        let us01 = CompanyCode::new("US01");
+        let mx01 = CompanyCode::new("MX01");
+        let de01 = CompanyCode::new("DE01");
+        let part = PartId::new("VT-DUAL-01");
+
+        let policy = LedgerPolicy::new(Currency::USD)
+            .with_company_currency(us01.clone(), Currency::USD)
+            .with_company_currency(mx01.clone(), Currency::MXN)
+            .with_company_currency(de01.clone(), Currency::EUR)
+            .with_part(PartValuationConfig::new(
+                part.clone(),
+                Unit::Ea,
+                ValuationMethod::Fifo,
+                InventoryClass::Raw,
+                Currency::EUR,
+            ))
+            .with_company_part(
+                us01.clone(),
+                PartValuationConfig::new(
+                    part.clone(),
+                    Unit::Ea,
+                    ValuationMethod::StandardCost {
+                        standard_unit_cost: dec("100.00"),
+                    },
+                    InventoryClass::FinishedGoods,
+                    Currency::USD,
+                ),
+            )
+            .with_company_part(
+                mx01.clone(),
+                PartValuationConfig::new(
+                    part.clone(),
+                    Unit::Ea,
+                    ValuationMethod::StandardCost {
+                        standard_unit_cost: dec("2000.00"),
+                    },
+                    InventoryClass::Raw,
+                    Currency::MXN,
+                ),
+            );
+
+        let us_cfg = policy.part_config_for(&us01, &part);
+        assert_eq!(us_cfg.inventory_class, InventoryClass::FinishedGoods);
+        assert_eq!(
+            us_cfg.valuation_method,
+            ValuationMethod::StandardCost {
+                standard_unit_cost: dec("100.00"),
+            }
+        );
+        assert_eq!(us_cfg.currency, Currency::USD);
+
+        let mx_cfg = policy.part_config(&mx01, &part);
+        assert_eq!(mx_cfg.inventory_class, InventoryClass::Raw);
+        assert_eq!(
+            mx_cfg.valuation_method,
+            ValuationMethod::StandardCost {
+                standard_unit_cost: dec("2000.00"),
+            }
+        );
+        assert_eq!(mx_cfg.currency, Currency::MXN);
+
+        // Unlisted company falls back to `parts` with its own functional currency
+        let de_cfg = policy.part_config_for(&de01, &part);
+        assert_eq!(de_cfg.inventory_class, InventoryClass::Raw);
+        assert_eq!(de_cfg.valuation_method, ValuationMethod::Fifo);
+        assert_eq!(de_cfg.currency, Currency::EUR);
+
+        // JSON serde round-trip preserves `company_parts`
+        let serialized = serde_json::to_string(&policy).expect("serialize LedgerPolicy");
+        let roundtrip: LedgerPolicy =
+            serde_json::from_str(&serialized).expect("deserialize LedgerPolicy");
+        assert_eq!(roundtrip.part_config_for(&us01, &part), us_cfg);
+        assert_eq!(roundtrip.part_config_for(&mx01, &part), mx_cfg);
+    }
+
+    #[test]
+    fn rt_p0_04_depletion_credits_position_inventory_class_across_all_5_depletion_movements() {
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("ledger-audit");
+        let us01 = CompanyCode::new("US01");
+        let plant = PlantId::new("US-01");
+        let part = PartId::new("VT-FG-DEP-01");
+
+        // Receive 20 units classified as FinishedGoods (GL 1320)
+        let fg_policy = LedgerPolicy::new(Currency::USD)
+            .with_company_currency(us01.clone(), Currency::USD)
+            .with_part(PartValuationConfig::new(
+                part.clone(),
+                Unit::Ea,
+                ValuationMethod::Fifo,
+                InventoryClass::FinishedGoods,
+                Currency::USD,
+            ));
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &fg_policy,
+            MovementRequest::goods_receipt_po(
+                us01.clone(),
+                plant.clone(),
+                "FG01",
+                part.clone(),
+                Qty::new(dec("20"), Unit::Ea),
+                dec("50.00"),
+                d(2026, 1, 5),
+                "PO-FG-1",
+            ),
+        )
+        .expect("initial FG receipt");
+
+        // Now pass a mismatched policy claiming InventoryClass::Raw (1300) for all 5 depletions!
+        let drifted_raw_policy = LedgerPolicy::new(Currency::USD)
+            .with_company_currency(us01.clone(), Currency::USD)
+            .with_part(PartValuationConfig::new(
+                part.clone(),
+                Unit::Ea,
+                ValuationMethod::Fifo,
+                InventoryClass::Raw,
+                Currency::USD,
+            ));
+
+        // 1. GoodsIssueToOrder (261)
+        let r261 = LedgerService::post_movement(
+            &store,
+            &admin,
+            &drifted_raw_policy,
+            MovementRequest::goods_issue_to_order(
+                us01.clone(),
+                plant.clone(),
+                "FG01",
+                part.clone(),
+                Qty::new(dec("2"), Unit::Ea),
+                d(2026, 1, 6),
+                "WO-1",
+            ),
+        )
+        .expect("261 issue");
+        assert!(
+            r261.journal_entry
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .any(|l| l.account.as_str() == accounts::INVENTORY_FG && l.credit == dec("100.00")),
+            "261 must credit 1320 FG matching depleted position class"
+        );
+
+        // 2. SalesDelivery (601)
+        let r601 = LedgerService::post_movement(
+            &store,
+            &admin,
+            &drifted_raw_policy,
+            MovementRequest::sales_delivery(
+                us01.clone(),
+                plant.clone(),
+                "FG01",
+                part.clone(),
+                Qty::new(dec("3"), Unit::Ea),
+                d(2026, 1, 7),
+                "SO-1",
+            ),
+        )
+        .expect("601 delivery");
+        assert!(
+            r601.journal_entry
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .any(|l| l.account.as_str() == accounts::INVENTORY_FG && l.credit == dec("150.00")),
+            "601 must credit 1320 FG matching depleted position class"
+        );
+
+        // 3. Scrap (551)
+        let r551 = LedgerService::post_movement(
+            &store,
+            &admin,
+            &drifted_raw_policy,
+            MovementRequest::scrap(
+                us01.clone(),
+                plant.clone(),
+                "FG01",
+                part.clone(),
+                Qty::new(dec("1"), Unit::Ea),
+                d(2026, 1, 8),
+                "SCRAP-1",
+            ),
+        )
+        .expect("551 scrap");
+        assert!(
+            r551.journal_entry
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .any(|l| l.account.as_str() == accounts::INVENTORY_FG && l.credit == dec("50.00")),
+            "551 must credit 1320 FG matching depleted position class"
+        );
+
+        // 4. CycleCountAdjustment negative (702)
+        let r702 = LedgerService::post_movement(
+            &store,
+            &admin,
+            &drifted_raw_policy,
+            MovementRequest::cycle_count(
+                us01.clone(),
+                plant.clone(),
+                "FG01",
+                part.clone(),
+                Qty::new(dec("-2"), Unit::Ea),
+                d(2026, 1, 9),
+                "CC-702",
+            ),
+        )
+        .expect("702 cycle count loss");
+        assert!(
+            r702.journal_entry
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .any(|l| l.account.as_str() == accounts::INVENTORY_FG && l.credit == dec("100.00")),
+            "702 must credit 1320 FG matching depleted position class"
+        );
+
+        // 5. Value-preserving transfer (StoShip 641)
+        let r641 = LedgerService::post_movement(
+            &store,
+            &admin,
+            &drifted_raw_policy,
+            MovementRequest::sto_ship(
+                us01.clone(),
+                plant.clone(),
+                "FG01",
+                plant.clone(),
+                "FG01",
+                part.clone(),
+                Qty::new(dec("4"), Unit::Ea),
+                d(2026, 1, 10),
+                "STO-641",
+            ),
+        )
+        .expect("641 sto ship");
+        assert!(
+            r641.journal_entry
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .any(|l| l.account.as_str() == accounts::INVENTORY_FG && l.credit == dec("200.00")),
+            "641 must credit 1320 FG matching depleted position class"
+        );
+
+        let ledger = StockLedger::project(&store, &us01).expect("project");
+        let recon = ledger.reconcile();
+        assert!(
+            recon.is_reconciled,
+            "all 6 inventory accounts must reconcile per-account: {recon:?}"
+        );
+        assert_eq!(recon.difference, Decimal::ZERO);
+        assert_eq!(recon.gl_raw_1300, Decimal::ZERO);
+        assert_eq!(recon.gl_wip_1310, dec("100.00"));
+        assert_eq!(recon.gl_fg_1320, dec("400.00"));
+        assert_eq!(recon.gl_in_transit_1390, dec("200.00"));
+    }
+
+    #[test]
+    fn rt_p0_04_reconcile_requires_per_account_equality_across_all_6_inventory_accounts() {
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("ledger-audit");
+        let us01 = CompanyCode::new("US01");
+        let plant = PlantId::new("US-01");
+        let policy = LedgerPolicy::new(Currency::USD)
+            .with_company_currency(us01.clone(), Currency::USD);
+
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                us01.clone(),
+                plant,
+                "RAW1",
+                "RAW-PART",
+                Qty::new(dec("10"), Unit::Ea),
+                dec("10.00"),
+                d(2026, 1, 5),
+                "PO-RAW-1",
+            ),
+        )
+        .expect("receipt");
+
+        let recon_ok = StockLedger::project(&store, &us01).unwrap().reconcile();
+        assert!(recon_ok.is_reconciled);
+
+        // Inject offsetting misclassification between 1300 and 1320 (total GL inventory stays 100.00!)
+        let reclass = JournalEntry {
+            id: "JE-MISCLASS-1".into(),
+            company: us01.clone(),
+            posting_date: d(2026, 1, 6),
+            document_date: d(2026, 1, 6),
+            period: FiscalPeriod::new(2026, 1).unwrap(),
+            reference: "MISCLASS".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            posted_by: admin.id.clone(),
+            lines: vec![
+                JournalLine::debit(accounts::INVENTORY_FG, dec("100.00"), Currency::USD, "Dr FG"),
+                JournalLine::credit(
+                    accounts::INVENTORY_RAW,
+                    dec("100.00"),
+                    Currency::USD,
+                    "Cr Raw",
+                ),
+            ],
+        };
+        let env = EventEnvelope::new(
+            us01.clone(),
+            None,
+            &admin.id,
+            "test",
+            "journal",
+            &reclass.id,
+            "journal.posted",
+            serde_json::to_value(&reclass).unwrap(),
+        );
+        store.append(&[env]).unwrap();
+
+        let recon_bad = StockLedger::project(&store, &us01).unwrap().reconcile();
+        assert_eq!(recon_bad.difference, Decimal::ZERO);
+        assert!(
+            !recon_bad.is_reconciled,
+            "offsetting 1300 vs 1320 mismatch must fail per-account reconciliation"
+        );
     }
 }

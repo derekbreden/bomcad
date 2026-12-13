@@ -110,6 +110,8 @@ pub struct ServerState {
     pub compliance_records: RwLock<Vec<ComplianceRecord>>,
     pub hsm_cache: RwLock<Option<HsmReconciliationReport>>,
     pub sse_tx: broadcast::Sender<EventEnvelope>,
+    /// Serializes Phase 3 validate -> append critical sections to prevent TOCTOU races.
+    pub write_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -202,6 +204,7 @@ impl AppState {
                 compliance_records: RwLock::new(compliance_records),
                 hsm_cache: RwLock::new(None),
                 sse_tx,
+                write_lock: tokio::sync::Mutex::new(()),
             }),
         })
     }

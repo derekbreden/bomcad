@@ -1010,3 +1010,780 @@ private func scriptedRequests(_ replies: [String: String]) -> Requests {
     model.toggleProposalEvidence("PROP-001")
     #expect(!model.expandedProposalIds.contains("PROP-001"))
 }
+
+// MARK: - Wave 11 Density, Appearance & Live Wave 10 FFI Model Fixtures + Unit Tests
+
+private let part360Fixture = #"""
+{
+  "ok": true,
+  "result": {
+    "workspace": "/tmp/volttrack",
+    "part_id": "VT-DRUM-600",
+    "mesh_path": null,
+    "mesh_source": null,
+    "parent_mesh_path": "/tmp/volttrack/cad/vt-reel-600.mesh",
+    "parent_mesh_part_id": "VT-REEL-600",
+    "cad_solids": ["reel_drum", "frame_base"],
+    "material_master": {
+      "part_id": "VT-DRUM-600",
+      "description": "600mm Fabricated Steel Cable Reel Drum",
+      "kind": "bought",
+      "material_type": "ROH",
+      "base_unit": "EA",
+      "make_or_buy": "buy",
+      "inventory_class": "raw",
+      "valuation_method": "fifo",
+      "unit_cost": "420.00",
+      "currency": "USD",
+      "lead_days": 10,
+      "safety_stock": "2",
+      "lot_sizing": "lot_for_lot",
+      "gross_weight": "48.5",
+      "weight_unit": "kg",
+      "plants": [
+        {
+          "plant": "US-01",
+          "company": "US01",
+          "mrp_type": "PD",
+          "procurement_type": "F",
+          "make_or_buy": "buy",
+          "lead_days": 10,
+          "safety_stock": "2",
+          "lot_sizing": "lot_for_lot",
+          "unit_cost": "420.00",
+          "source": "mrp_and_sap_marc"
+        }
+      ],
+      "sap_b1_mappings": [
+        {
+          "company": "MX01",
+          "plant": "MX-01",
+          "item_code": "MX-DRUM-600",
+          "item_name": "Tambor Acero 600mm",
+          "corp_matnr": "VT-DRUM-600",
+          "inventory_uom": "EA",
+          "buy_uom": "EA",
+          "avg_price": "7980.00",
+          "b1_on_hand": "0"
+        }
+      ],
+      "approved_vendors": [
+        {
+          "vendor_id": "V-MIDWEST",
+          "vendor_name": "Midwest Heavy Fab LLC",
+          "vendor_part_number": "MWF-DRUM-600",
+          "unit_price": "420.00",
+          "currency": "USD",
+          "lead_days": 10,
+          "po_reference": "PO-US-2026-001",
+          "source": "purchase_order"
+        }
+      ],
+      "routings": [],
+      "ecos": [
+        {
+          "eco_id": "ECO-2026-014",
+          "company": "US01",
+          "plant": "US-01",
+          "part_id": "VT-REEL-600",
+          "from_rev": "A",
+          "to_rev": "B",
+          "title": "Reinforce flange weld gussets",
+          "status": "approved",
+          "effective_date": "2026-05-01"
+        }
+      ]
+    },
+    "bom": {
+      "parent_part_id": "VT-DRUM-600",
+      "component_count": 1,
+      "rolled_up_material_cost": "185.00",
+      "components": [
+        {
+          "child_part_id": "STEEL-PLATE-6MM",
+          "description": "A36 6mm Structural Steel Plate",
+          "qty_per": "1",
+          "unit": "EA",
+          "scrap_rate": "0.05",
+          "make_or_buy": "buy",
+          "unit_cost": "176.19",
+          "extended_cost": "185.00",
+          "on_hand_qty": "24",
+          "available_qty": "20",
+          "source": "mrp_bom"
+        }
+      ]
+    },
+    "where_used": [
+      {
+        "parent_part_id": "VT-REEL-600",
+        "parent_description": "VoltTrack 600mm Motorized Cable Reel",
+        "via_child_part_id": "VT-DRUM-600",
+        "level": 1,
+        "qty_per": "1",
+        "unit": "EA",
+        "scrap_rate": "0",
+        "source": "mrp_bom"
+      }
+    ],
+    "stock": {
+      "total_on_hand": "10",
+      "total_reserved": "0",
+      "total_available": "10",
+      "total_unrestricted": "10",
+      "total_q_stock": "0",
+      "total_quarantine": "0",
+      "total_in_transit": "0",
+      "total_blocked": "0",
+      "fifo_layer_count": 1,
+      "valuation_by_currency": { "USD": "4200.00" },
+      "by_company": [
+        {
+          "company": "US01",
+          "legal_name": "VoltTrack Motion Systems Inc.",
+          "currency": "USD",
+          "unrestricted": "10",
+          "reserved": "0",
+          "available": "10",
+          "q_stock": "0",
+          "quarantine": "0",
+          "in_transit": "0",
+          "blocked": "0",
+          "total_on_hand": "10",
+          "fifo_layer_value": "4200.00",
+          "total_value": "4200.00"
+        }
+      ],
+      "positions": [
+        {
+          "company": "US01",
+          "plant": "US-01",
+          "storage_location": "RAW",
+          "bucket": "unrestricted",
+          "wbs_id": null,
+          "lot_id": "LOT-2026-01",
+          "serial_no": null,
+          "on_hand": "10",
+          "reserved": "0",
+          "available": "10",
+          "unit": "EA",
+          "inventory_class": "raw",
+          "valuation_method": "fifo",
+          "gl_account": "1300",
+          "total_value": "4200.00",
+          "average_unit_cost": "420.00",
+          "currency": "USD",
+          "fifo_layers_count": 1,
+          "fifo_layers": [
+            {
+              "company": "US01",
+              "plant": "US-01",
+              "storage_location": "RAW",
+              "bucket": "unrestricted",
+              "layer_id": "FIFO-0001",
+              "received_at": "2026-02-15T10:00:00Z",
+              "source_event_id": "ev-001",
+              "lot_id": "LOT-2026-01",
+              "serial_no": null,
+              "unit_cost": "420.00",
+              "remaining_qty": "10",
+              "remaining_value": "4200.00",
+              "currency": "USD"
+            }
+          ]
+        }
+      ],
+      "fifo_layers": [
+        {
+          "company": "US01",
+          "plant": "US-01",
+          "storage_location": "RAW",
+          "bucket": "unrestricted",
+          "layer_id": "FIFO-0001",
+          "received_at": "2026-02-15T10:00:00Z",
+          "source_event_id": "ev-001",
+          "lot_id": "LOT-2026-01",
+          "serial_no": null,
+          "unit_cost": "420.00",
+          "remaining_qty": "10",
+          "remaining_value": "4200.00",
+          "currency": "USD"
+        }
+      ],
+      "recent_movements": [
+        {
+          "event_seq": 42,
+          "event_id": "ev-001",
+          "event_type": "stock.goods_receipt",
+          "company": "US01",
+          "plant": "US-01",
+          "posting_date": "2026-02-15",
+          "movement_type": "goodsreceiptpo",
+          "sap_code": "101",
+          "qty": "10",
+          "unit": "EA",
+          "total_value": "4200.00",
+          "currency": "USD",
+          "reference": "GR-PO-US-2026-001",
+          "order_id": "PO-US-2026-001",
+          "lot_id": "LOT-2026-01",
+          "serial_no": null,
+          "is_reversed": false
+        }
+      ]
+    },
+    "open_purchase_orders": [
+      {
+        "po_id": "PO-LATE-01",
+        "company": "US01",
+        "plant": "US-01",
+        "vendor_id": "V-MIDWEST",
+        "vendor_name": "Midwest Heavy Fab LLC",
+        "status": "approved",
+        "line_no": 1,
+        "ordered_qty": "5",
+        "received_qty": "0",
+        "open_qty": "5",
+        "unit": "EA",
+        "unit_price": "420.00",
+        "currency": "USD",
+        "expected_delivery": "2026-04-24",
+        "wbs_id": null,
+        "source": "purchase_order"
+      }
+    ],
+    "open_work_orders": [],
+    "open_sales_orders": [],
+    "documents_summary": {
+      "open_po_count": 1,
+      "total_po_count": 2,
+      "open_po_qty": "5",
+      "open_wo_count": 0,
+      "total_wo_count": 0,
+      "open_wo_qty": "0",
+      "open_so_count": 0,
+      "total_so_count": 0,
+      "open_so_qty": "0"
+    },
+    "md04": {
+      "has_mrp_data": true,
+      "planning_date": "2026-04-01",
+      "plant": "US-01",
+      "llc": 1,
+      "safety_stock": "2",
+      "starting_stock": "10",
+      "projected_ending_available": "15",
+      "min_available_qty": "10",
+      "total_demand_qty": "0",
+      "total_supply_qty": "5",
+      "planned_orders_count": 0,
+      "exceptions_count": 1,
+      "planned_orders": [],
+      "exceptions": [
+        {
+          "part_id": "VT-DRUM-600",
+          "kind": "expedite",
+          "reference_id": "PO-LATE-01",
+          "date": "2026-04-24",
+          "recommended_date": "2026-04-09",
+          "qty": "5",
+          "message": "Expedite PO-LATE-01"
+        }
+      ],
+      "rows": [
+        {
+          "plant": "US-01",
+          "date": "2026-04-01",
+          "kind": "stock",
+          "reference_id": "STOCK",
+          "change_qty": "10",
+          "available_qty": "10",
+          "exception_kinds": []
+        },
+        {
+          "plant": "US-01",
+          "date": "2026-04-24",
+          "kind": "po_receipt",
+          "reference_id": "PO-LATE-01",
+          "change_qty": "5",
+          "available_qty": "15",
+          "exception_kinds": ["expedite"]
+        }
+      ],
+      "lists": [],
+      "order_ctps": []
+    },
+    "sap_anomalies": [],
+    "sap_anomalies_count": 0
+  }
+}
+"""#
+
+private let journalFixture = #"""
+{
+  "ok": true,
+  "result": {
+    "workspace": "/tmp/volttrack",
+    "mode": "enterprise_server",
+    "fiscal_year": 2026,
+    "filters": {
+      "company": null,
+      "account": null,
+      "period": null,
+      "q": null,
+      "limit": 250
+    },
+    "summary": {
+      "total_entries_in_store": 2,
+      "matched_entries": 2,
+      "returned_entries": 2,
+      "truncated": false,
+      "total_lines": 4,
+      "all_balanced": true,
+      "unbalanced_entries": 0,
+      "totals_by_currency": {
+        "USD": { "debits": "4200.00", "credits": "4200.00", "difference": "0.00", "balanced": true },
+        "EUR": { "debits": "3000.00", "credits": "3000.00", "difference": "0.00", "balanced": true }
+      },
+      "total_functional_debits": "7200.00",
+      "total_functional_credits": "7200.00",
+      "difference": "0.00"
+    },
+    "entries": [
+      {
+        "id": "JE-US01-0001",
+        "event_seq": 101,
+        "event_id": "ev-je-101",
+        "event_type": "journal.posted",
+        "company": "US01",
+        "posting_date": "2026-02-15",
+        "document_date": "2026-02-15",
+        "period": "2026-02",
+        "fiscal_year": 2026,
+        "period_no": 2,
+        "reference": "GR-PO-US-2026-001",
+        "posted_by": "bomcad-ledger",
+        "source_event_id": "ev-001",
+        "reverses_entry_id": null,
+        "is_reversal": false,
+        "currency": "USD",
+        "functional_currency": "USD",
+        "total_debit": "4200.00",
+        "total_credit": "4200.00",
+        "total_functional_debit": "4200.00",
+        "total_functional_credit": "4200.00",
+        "is_balanced": true,
+        "line_count": 2,
+        "lines": [
+          {
+            "line_no": 1,
+            "account": "1300",
+            "account_name": "Raw Material Inventory",
+            "account_type": "asset",
+            "side": "debit",
+            "debit": "4200.00",
+            "credit": "0.00",
+            "currency": "USD",
+            "functional_debit": "4200.00",
+            "functional_credit": "0.00",
+            "functional_currency": "USD",
+            "cost_center": null,
+            "wbs": null,
+            "partner_company": null,
+            "part_id": "VT-DRUM-600",
+            "lot_id": "LOT-2026-01",
+            "memo": "GR 10 EA VT-DRUM-600"
+          },
+          {
+            "line_no": 2,
+            "account": "2110",
+            "account_name": "GR/IR Clearing",
+            "account_type": "liability",
+            "side": "credit",
+            "debit": "0.00",
+            "credit": "4200.00",
+            "currency": "USD",
+            "functional_debit": "0.00",
+            "functional_credit": "4200.00",
+            "functional_currency": "USD",
+            "cost_center": null,
+            "wbs": null,
+            "partner_company": null,
+            "part_id": "VT-DRUM-600",
+            "lot_id": null,
+            "memo": "GR/IR accrual PO-US-2026-001"
+          }
+        ]
+      },
+      {
+        "id": "JE-DE01-0001",
+        "event_seq": 102,
+        "event_id": "ev-je-102",
+        "event_type": "journal.posted",
+        "company": "DE01",
+        "posting_date": "2026-03-10",
+        "document_date": "2026-03-10",
+        "period": "2026-03",
+        "fiscal_year": 2026,
+        "period_no": 3,
+        "reference": "GR-PO-DE-2026-004",
+        "posted_by": "bomcad-ledger",
+        "source_event_id": "ev-002",
+        "reverses_entry_id": null,
+        "is_reversal": false,
+        "currency": "EUR",
+        "functional_currency": "EUR",
+        "total_debit": "3000.00",
+        "total_credit": "3000.00",
+        "total_functional_debit": "3000.00",
+        "total_functional_credit": "3000.00",
+        "is_balanced": true,
+        "line_count": 2,
+        "lines": [
+          {
+            "line_no": 1,
+            "account": "1300",
+            "account_name": "Raw Material Inventory",
+            "account_type": "asset",
+            "side": "debit",
+            "debit": "3000.00",
+            "credit": "0.00",
+            "currency": "EUR",
+            "functional_debit": "3000.00",
+            "functional_credit": "0.00",
+            "functional_currency": "EUR",
+            "cost_center": "CC-DE-OPS",
+            "wbs": null,
+            "partner_company": null,
+            "part_id": "VT-MOTOR-IEC100",
+            "lot_id": null,
+            "memo": "GR IEC100 motor"
+          },
+          {
+            "line_no": 2,
+            "account": "2110",
+            "account_name": "GR/IR Clearing",
+            "account_type": "liability",
+            "side": "credit",
+            "debit": "0.00",
+            "credit": "3000.00",
+            "currency": "EUR",
+            "functional_debit": "0.00",
+            "functional_credit": "3000.00",
+            "functional_currency": "EUR",
+            "cost_center": null,
+            "wbs": null,
+            "partner_company": null,
+            "part_id": null,
+            "lot_id": null,
+            "memo": "GR/IR offset"
+          }
+        ]
+      }
+    ],
+    "ob52": {
+      "fiscal_year": 2026,
+      "next_fiscal_year": 2027,
+      "periods": ["2026-01", "2026-02", "2026-03", "2027-01"],
+      "companies": [
+        {
+          "company": "US01",
+          "legal_name": "VoltTrack Motion Systems Inc.",
+          "functional_currency": "USD",
+          "fy_closed_count": 12,
+          "fy_soft_closed_count": 0,
+          "fy_open_count": 0,
+          "next_fy_p01_status": "open",
+          "periods": [
+            { "period": "2026-01", "fiscal_year": 2026, "period_no": 1, "label": "P01", "status": "closed", "posting_allowed": false, "entry_count": 0, "closed_by": "controller-us", "closed_at": "2026-02-02T00:00:00Z" },
+            { "period": "2026-02", "fiscal_year": 2026, "period_no": 2, "label": "P02", "status": "closed", "posting_allowed": false, "entry_count": 1, "closed_by": "controller-us", "closed_at": "2026-03-02T00:00:00Z" },
+            { "period": "2027-01", "fiscal_year": 2027, "period_no": 1, "label": "FY27-P01", "status": "open", "posting_allowed": true, "entry_count": 0, "closed_by": null, "closed_at": null }
+          ]
+        },
+        {
+          "company": "DE01",
+          "legal_name": "VoltTrack Antriebstechnik GmbH",
+          "functional_currency": "EUR",
+          "fy_closed_count": 12,
+          "fy_soft_closed_count": 0,
+          "fy_open_count": 0,
+          "next_fy_p01_status": "open",
+          "periods": [
+            { "period": "2026-03", "fiscal_year": 2026, "period_no": 3, "label": "P03", "status": "closed", "posting_allowed": false, "entry_count": 1, "closed_by": "controller-de", "closed_at": "2026-04-02T00:00:00Z" },
+            { "period": "2027-01", "fiscal_year": 2027, "period_no": 1, "label": "FY27-P01", "status": "open", "posting_allowed": true, "entry_count": 0, "closed_by": null, "closed_at": null }
+          ]
+        }
+      ]
+    }
+  }
+}
+"""#
+
+private let copilotApproveFixture = #"""
+{
+  "ok": true,
+  "result": {
+    "workspace": "/tmp/volttrack",
+    "decision": "approve",
+    "actor": "bomcad-native-buyer",
+    "role": "buyer",
+    "events_emitted": 1,
+    "proposal": {
+      "id": "PROP-001",
+      "copilot_kind": "shortage_reschedule",
+      "company": "US01",
+      "plant": "US-01",
+      "title": "Expedite 5 EA VT-DRUM-600 for SO-2026-010",
+      "summary": "Expedited PO closes April 14 shortage.",
+      "severity": "high",
+      "required_human_roles": ["buyer", "planner"],
+      "proposed_by_actor": "bomcad-copilot-agent",
+      "proposed_at": "2026-04-01T12:00:00Z",
+      "status": "approved",
+      "action_kind": "draft_po",
+      "decided_by": "bomcad-native-buyer",
+      "decided_at": "2026-04-01T13:00:00Z",
+      "decision_note": "Approved in Bomcad.app",
+      "executed_by": null,
+      "executed_at": null,
+      "execution_result": null
+    },
+    "summary": {
+      "total": 2,
+      "pending_approval": 0,
+      "approved": 2,
+      "executed": 0,
+      "rejected": 0
+    }
+  }
+}
+"""#
+
+private let copilotExecuteFixture = #"""
+{
+  "ok": true,
+  "result": {
+    "workspace": "/tmp/volttrack",
+    "decision": "execute",
+    "actor": "bomcad-native-buyer",
+    "role": "buyer",
+    "events_emitted": 2,
+    "proposal": {
+      "id": "PROP-001",
+      "copilot_kind": "shortage_reschedule",
+      "company": "US01",
+      "plant": "US-01",
+      "title": "Expedite 5 EA VT-DRUM-600 for SO-2026-010",
+      "summary": "Expedited PO closes April 14 shortage.",
+      "severity": "high",
+      "required_human_roles": ["buyer", "planner"],
+      "proposed_by_actor": "bomcad-copilot-agent",
+      "proposed_at": "2026-04-01T12:00:00Z",
+      "status": "executed",
+      "action_kind": "draft_po",
+      "decided_by": "bomcad-native-buyer",
+      "decided_at": "2026-04-01T13:00:00Z",
+      "decision_note": "Approved in Bomcad.app",
+      "executed_by": "bomcad-native-buyer",
+      "executed_at": "2026-04-01T13:02:00Z",
+      "execution_result": { "po_id": "PO-COPILOT-001", "qty": "5" }
+    },
+    "summary": {
+      "total": 2,
+      "pending_approval": 0,
+      "approved": 1,
+      "executed": 1,
+      "rejected": 0
+    }
+  }
+}
+"""#
+
+private let copilotAgentForbiddenFixture = #"""
+{
+  "ok": false,
+  "error": {
+    "code": "forbidden",
+    "message": "unauthorized: actor 'bomcad-native-agent' with Role::Agent cannot approve copilot proposals; human approval is required"
+  }
+}
+"""#
+
+@MainActor
+@Test func erpWave11DensityMetricsAppearanceAndUserDefaultsPersistence() throws {
+    let suiteName = "bomcad.erp.tests.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    // Verify ErpMetrics ergonomic calibration: Comfortable vs Dense
+    let comfortable = ErpDensity.comfortable.metrics
+    let dense = ErpDensity.dense.metrics
+
+    #expect(comfortable.rowVerticalPadding == 10)
+    #expect(comfortable.minRowHeight >= 42)
+    #expect(comfortable.cardPadding == 18)
+    #expect(comfortable.sectionSpacing == 18)
+    #expect(comfortable.bodySize == 13)
+    #expect(comfortable.monoSize == 12.5)
+    #expect(!comfortable.usesZebraStriping)
+
+    #expect(dense.rowVerticalPadding == 3.5)
+    #expect(dense.minRowHeight <= 28)
+    #expect(dense.cardPadding == 11)
+    #expect(dense.sectionSpacing == 10)
+    #expect(dense.bodySize == 11.5)
+    #expect(dense.monoSize == 11.5)
+    #expect(dense.kpiCardPadding == 8)
+    #expect(dense.kpiGridGap == 8)
+    #expect(dense.usesZebraStriping)
+    #expect(dense.zebraOpacity == 0.03)
+
+    // Verify ErpAppearance ColorScheme mapping and symbols
+    #expect(ErpAppearance.light.colorScheme == .light)
+    #expect(ErpAppearance.dark.colorScheme == .dark)
+    #expect(ErpAppearance.system.colorScheme == nil)
+    #expect(ErpAppearance.light.symbol == "☀")
+    #expect(ErpAppearance.dark.symbol == "☾")
+    #expect(ErpAppearance.system.symbol == "◐")
+
+    // Verify default values and live UserDefaults persistence round-trip
+    let model1 = ErpWorkbenchModel(
+        workspacePath: "/tmp/volttrack",
+        requests: scriptedRequests([:]),
+        userDefaults: defaults
+    )
+    #expect(model1.density == .comfortable)
+    #expect(model1.appearance == .system)
+
+    model1.density = .dense
+    model1.appearance = .dark
+    #expect(defaults.string(forKey: ErpWorkbenchModel.densityDefaultsKey) == "dense")
+    #expect(defaults.string(forKey: ErpWorkbenchModel.appearanceDefaultsKey) == "dark")
+
+    // Reloading a fresh model restores persisted density and appearance
+    let model2 = ErpWorkbenchModel(
+        workspacePath: "/tmp/volttrack",
+        requests: scriptedRequests([:]),
+        userDefaults: defaults
+    )
+    #expect(model2.density == .dense)
+    #expect(model2.appearance == .dark)
+}
+
+@MainActor
+@Test func erpWave11DecodesAndDrivesPart360JournalAndCopilotRbacFlows() async throws {
+    let suiteName = "bomcad.erp.wave11.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    // Dynamic request router simulating live erp.copilot_decide RBAC + erp.journal + erp.part_360
+    let requests = Requests { op, requestJSON in
+        switch op {
+        case "erp.copilots":
+            return Data(copilotsFixture.utf8)
+        case "erp.copilot_decide":
+            if requestJSON.contains("\"role\":\"agent\"") {
+                return Data(copilotAgentForbiddenFixture.utf8)
+            }
+            if requestJSON.contains("\"decision\":\"execute\"") {
+                return Data(copilotExecuteFixture.utf8)
+            }
+            return Data(copilotApproveFixture.utf8)
+        case "erp.journal":
+            return Data(journalFixture.utf8)
+        case "erp.part_360":
+            return Data(part360Fixture.utf8)
+        default:
+            return Data(#"{"ok":false,"error":{"code":"not_found","message":"unexpected op"}}"#.utf8)
+        }
+    }
+
+    let model = ErpWorkbenchModel(
+        workspacePath: "/tmp/volttrack",
+        requests: requests,
+        userDefaults: defaults
+    )
+
+    // 1. Live Copilot Approval Queue RBAC Guardrail (`Role::Agent` blocked -> Buyer Approve -> Execute)
+    await model.loadCopilots()
+    #expect(model.copilots.value?.summary.pendingApproval == 1)
+
+    model.selectedRbacRole = .agent
+    let denied = await model.decideCopilotProposal(id: "PROP-001", decision: "approve")
+    #expect(denied == nil)
+    let forbiddenBanner = try #require(model.copilotDecisionFeedback)
+    #expect(forbiddenBanner.isError)
+    #expect(forbiddenBanner.isForbidden)
+    #expect(forbiddenBanner.message.contains("Role::Agent cannot approve, reject, or execute its own proposals"))
+
+    // Switch to human Buyer -> Approve -> Execute updates queue live!
+    model.selectedRbacRole = .buyer
+    let approved = try #require(await model.decideCopilotProposal(id: "PROP-001", decision: "approve"))
+    #expect(approved.proposal.status == "approved")
+    #expect(approved.eventsEmitted == 1)
+    #expect(model.copilots.value?.summary.pendingApproval == 0)
+    #expect(model.copilots.value?.summary.approved == 2)
+
+    let executed = try #require(await model.decideCopilotProposal(id: "PROP-001", decision: "execute"))
+    #expect(executed.proposal.status == "executed")
+    #expect(executed.proposal.executedBy == "bomcad-native-buyer")
+    #expect(executed.proposal.executionResult != nil)
+    #expect(model.copilots.value?.summary.executed == 1)
+    #expect(model.copilotDecisionFeedback?.isError == false)
+
+    // 2. Live ACDOCA Universal Journal & OB52 12-Period Matrix
+    model.section = .ledgerMrp
+    model.ledgerSubTab = .journalOb52
+    await model.loadCurrentSection()
+    let journal = try #require(model.journal.value)
+    #expect(journal.summary.allBalanced)
+    #expect(journal.summary.totalsByCurrency["USD"]?.balanced == true)
+    #expect(journal.summary.totalsByCurrency["EUR"]?.balanced == true)
+    #expect(journal.summary.perCurrencyVolumeLabel.contains("USD"))
+    #expect(journal.summary.perCurrencyVolumeLabel.contains("EUR"))
+    #expect(journal.ob52.fiscalYear == 2026)
+    #expect(journal.ob52.nextFiscalYear == 2027)
+    #expect(journal.ob52.companies.count == 2)
+    #expect(journal.ob52.companies[0].fyClosedCount == 12)
+    #expect(journal.ob52.companies[0].nextFyP01Status == "open")
+    #expect(model.filteredJournalEntries.count == 2)
+
+    // Filter via OB52 period cell click & toggle expandable entry legs
+    await model.selectOb52Cell(company: "US01", period: "2026-02")
+    #expect(model.journalCompanyFilter == "US01")
+    #expect(model.journalPeriodFilter == "2026-02")
+    #expect(model.filteredJournalEntries.map(\.id) == ["JE-US01-0001"])
+
+    model.toggleJournalEntry("JE-US01-0001")
+    #expect(model.expandedJournalEntryIds.contains("JE-US01-0001"))
+
+    // 3. Live Material Master 360° (`MM03 · CS03 · CS15 · MATDOC · MD04`) + 3D Stage ViewSpec
+    await model.loadPart360("VT-DRUM-600")
+    let part = try #require(model.part360.value)
+    #expect(part.partId == "VT-DRUM-600")
+    #expect(part.materialMaster.materialType == "ROH")
+    #expect(part.materialMaster.sapB1Mappings.first?.itemCode == "MX-DRUM-600")
+    #expect(part.bom.componentCount == 1)
+    #expect(part.bom.components.first?.childPartId == "STEEL-PLATE-6MM")
+    #expect(part.whereUsed.first?.parentPartId == "VT-REEL-600")
+    #expect(part.stock.fifoLayerCount == 1)
+    #expect(part.stock.recentMovements.first?.sapCode == "101")
+    #expect(part.documentsSummary.openPoCount == 1)
+    #expect(part.md04.projectedEndingAvailable == "15")
+    #expect(part.isUsingParentMesh)
+
+    let stageSpec = try #require(ErpWorkbenchModel.stageViewSpec(for: part))
+    #expect(stageSpec.view == "3d")
+    #expect(stageSpec.options["file"] == .string("/tmp/volttrack/cad/vt-reel-600.mesh"))
+
+    // Verify Part 360° breadcrumb navigation history
+    model.inspectedPartId = "VT-DRUM-600"
+    model.openPart360("VT-REEL-600")
+    #expect(model.inspectedPartId == "VT-REEL-600")
+    #expect(model.part360History == ["VT-DRUM-600"])
+    model.navigateBackPart360()
+    #expect(model.inspectedPartId == "VT-DRUM-600")
+    #expect(model.part360History.isEmpty)
+    model.closePart360()
+    #expect(model.inspectedPartId == nil)
+}

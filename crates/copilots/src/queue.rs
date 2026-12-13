@@ -583,6 +583,8 @@ impl ApprovalQueue {
         actor: &Actor,
         decision_note: Option<String>,
     ) -> ErpResult<ApprovalProposal> {
+        require_human_decision_role(actor, "copilot_approve")?;
+
         let proposal = self
             .proposals
             .get(proposal_id)
@@ -652,6 +654,8 @@ impl ApprovalQueue {
         actor: &Actor,
         reason: impl Into<String>,
     ) -> ErpResult<ApprovalProposal> {
+        require_human_decision_role(actor, "copilot_reject")?;
+
         let proposal = self
             .proposals
             .get(proposal_id)
@@ -746,6 +750,8 @@ impl ApprovalQueue {
     where
         F: FnOnce(&ApprovalProposal) -> ErpResult<serde_json::Value>,
     {
+        require_human_decision_role(actor, "copilot_execute")?;
+
         let proposal = self
             .proposals
             .get(proposal_id)
@@ -906,11 +912,58 @@ impl ApprovalQueue {
         }
         s
     }
+
+    /// Computes queue status counts strictly scoped to proposals accessible to `actor`.
+    pub fn summary_for_actor(&self, actor: &Actor) -> QueueSummary {
+        let mut s = QueueSummary::default();
+        for p in self.proposals.values() {
+            if !p.is_accessible_to(actor) {
+                continue;
+            }
+            s.total += 1;
+            match p.status {
+                ProposalStatus::PendingApproval => s.pending_approval += 1,
+                ProposalStatus::Approved => s.approved += 1,
+                ProposalStatus::Executed => s.executed += 1,
+                ProposalStatus::Rejected => s.rejected += 1,
+            }
+        }
+        s
+    }
 }
 
 /// Returns `true` when `actor` holds no human roles (empty roles or only `Role::Agent`).
 pub fn is_agent_only_actor(actor: &Actor) -> bool {
     actor.roles.is_empty() || actor.roles.iter().all(|r| *r == Role::Agent)
+}
+
+/// Returns `true` when `actor` holds at least one non-`Agent` human role carrying
+/// `Permission::WriteDraft` (rejecting empty-role, `Role::Agent`-only, and read-only `Role::Auditor`).
+pub fn has_human_decision_role(actor: &Actor) -> bool {
+    actor
+        .roles
+        .iter()
+        .any(|role| *role != Role::Agent && role.permissions().contains(&Permission::WriteDraft))
+}
+
+fn require_human_decision_role(actor: &Actor, action_label: &str) -> ErpResult<()> {
+    if is_agent_only_actor(actor) {
+        return Err(ErpError::Unauthorized {
+            actor: actor.id.clone(),
+            permission: format!("{action_label} (Role::Agent forbidden; human approval required)"),
+            company: "*".to_string(),
+        });
+    }
+    if !has_human_decision_role(actor) {
+        return Err(ErpError::Unauthorized {
+            actor: actor.id.clone(),
+            permission: format!(
+                "{action_label} (read-only role such as Role::Auditor cannot approve, reject, or execute proposals)"
+            ),
+            company: "*".to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn derive_persisted_status(events: &[EventEnvelope]) -> ErpResult<ProposalStatus> {

@@ -22,6 +22,7 @@ import {
   emptyState,
   errorBanner,
   kpiCard,
+  partLink,
   progressBar,
   statusTone,
   viewerHostHtml,
@@ -297,7 +298,7 @@ export async function renderEtoEcm(stage, ctx, isStale) {
                       return `
                         <tr>
                           <td class="mono muted">${esc(l.line_no)}</td>
-                          <td class="mono"><strong>${esc(l.part_id)}</strong></td>
+                          <td class="mono">${partLink(l.part_id)}</td>
                           <td>${esc(l.description)}</td>
                           <td class="mono">${esc(l.wbs_id)}</td>
                           <td>${badge(fmtEnum(l.maturity), matTone)}</td>
@@ -396,6 +397,7 @@ export async function renderEtoEcm(stage, ctx, isStale) {
               ${badge(fmtEnum(eco.status), statusTone(eco.status))}
               ${badge(fmtEnum(eco.reason), eco.reason === "safety" || eco.reason === "quality_defect" ? "danger" : "info")}
               ${badge(fmtEnum(eco.interchangeability), statusTone(eco.interchangeability))}
+              ${eco.part_id ? `<span class="mono" style="font-size: 12px;">Part: ${partLink(eco.part_id)}</span>` : ""}
             </div>
             <div class="segmented" role="group" aria-label="Before or after 3D CAD mesh">
               <button type="button" class="${ecoViewSide === "before" ? "active" : ""}" data-eco-side="before">
@@ -502,7 +504,7 @@ export async function renderEtoEcm(stage, ctx, isStale) {
                     ${affectedStock.map((s) => `
                       <tr>
                         <td class="mono">${esc(s.plant)} / ${esc(s.storage_location)}</td>
-                        <td class="mono"><strong>${esc(s.part_id)}</strong></td>
+                        <td class="mono">${partLink(s.part_id)}</td>
                         <td>${badge(stockBucketLabel(s.bucket), "info")}</td>
                         <td class="num mono">${esc(fmtQty(s.on_hand_qty, s.unit))}</td>
                         <td class="num mono">${esc(fmtMoney(s.inventory_value, s.currency || ccy))}</td>
@@ -535,7 +537,7 @@ export async function renderEtoEcm(stage, ctx, isStale) {
                       ${affectedPos.map((po) => `
                         <tr>
                           <td class="mono"><strong>${esc(po.po_id)}</strong> #${esc(po.line_no)}</td>
-                          <td class="mono">${esc(po.part_id)}</td>
+                          <td class="mono">${partLink(po.part_id)}</td>
                           <td class="num mono">${esc(fmtQty(po.open_qty, po.unit))}</td>
                           <td class="num mono">${esc(fmtMoney(po.open_exposure, po.functional_currency || ccy))}</td>
                           <td>${badge(fmtEnum(po.recommended_disposition), statusTone(po.recommended_disposition))}</td>
@@ -563,7 +565,7 @@ export async function renderEtoEcm(stage, ctx, isStale) {
                       ${affectedWos.map((wo) => `
                         <tr>
                           <td class="mono"><strong>${esc(wo.work_order_id)}</strong></td>
-                          <td class="mono">${esc(wo.part_id)} Rev ${esc(wo.current_revision)}</td>
+                          <td class="mono">${partLink(wo.part_id)} <span class="muted">Rev ${esc(wo.current_revision)}</span></td>
                           <td class="num mono">${esc(fmtQty(wo.remaining_qty))}</td>
                           <td class="num mono">${esc(fmtMoney(wo.wip_balance, wo.currency || ccy))}</td>
                           <td>${badge(fmtEnum(wo.recommended_disposition), statusTone(wo.recommended_disposition))}</td>

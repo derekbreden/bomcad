@@ -175,6 +175,7 @@ struct ParsedInvoiceData {
     seller_name: Option<String>,
     fiscal_uuid: Option<String>,
     lines: Vec<ParsedLine>,
+    adjustment_block_reasons: Vec<String>,
 }
 
 /// Validates an incoming XML/EDI/IDoc supplier invoice, runs real 3-way match against matching PO/GRs,
@@ -309,6 +310,13 @@ fn run_invoice_match_with_parsed(
     if let Some(parsed) = &parsed_opt {
         if let Some(po) = matched_po {
             resolved_vendor_opt = Some(resolve_vendor_id(req, parsed, po));
+        }
+        if !parsed.adjustment_block_reasons.is_empty() {
+            extra_block_reasons.extend(parsed.adjustment_block_reasons.clone());
+            extra_guidance.push(format!(
+                "Invoice '{}' contains non-zero discounts/surcharges or monetary total discrepancies; route to Accounts Payable for manual review and voucher posting instead of automated 3-way match.",
+                invoice_id
+            ));
         }
         match &parsed.document_kind {
             ParsedDocumentKind::CreditNote { source_code } => {
@@ -913,6 +921,7 @@ fn parsed_from_tax_invoice(inv: &TaxInvoice, explicit_fx: Option<Decimal>) -> Pa
                 line_total: Some(l.line_total),
             })
             .collect(),
+        adjustment_block_reasons: Vec::new(),
     }
 }
 
@@ -1074,12 +1083,31 @@ struct UblLineAcc {
     line_total: Option<Decimal>,
 }
 
+#[derive(Default)]
+struct UblPartyTaxSchemeAcc {
+    company_id: Option<String>,
+    tax_scheme_id: Option<String>,
+}
+
+#[derive(Default)]
+struct UblAllowanceChargeAcc {
+    scope: &'static str,
+    charge_indicator: Option<bool>,
+    amount: Option<Decimal>,
+    multiplier_factor: Option<Decimal>,
+    parse_error: Option<String>,
+}
+
 /// Parses an OASIS UBL 2.1 Invoice / CreditNote XML (XRechnung 3.0 / Peppol BIS 3.0) using `quick-xml`.
+///
+/// Accumulates both `Event::Text` and `Event::CData` across XML comments into per-element text
+/// buffers and commits scalar fields on `Event::End` so comment/CDATA splitting can never smuggle
+/// credit notes, spoof `seller_tax_id`, or mask discounts/surcharges.
 fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedInvoiceData, String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut path: Vec<String> = Vec::new();
+    let mut text_stack: Vec<String> = Vec::new();
     let mut buf = Vec::new();
 
     let mut invoice_id = String::new();
@@ -1091,9 +1119,24 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
     let mut currency = Currency::EUR;
     let mut po_id: Option<String> = None;
     let mut seller_tax_id: Option<String> = None;
+    let mut seller_tax_id_is_vat = false;
+    let mut current_seller_pts: Option<UblPartyTaxSchemeAcc> = None;
     let mut seller_name: Option<String> = None;
     let mut lines: Vec<ParsedLine> = Vec::new();
     let mut current_line: Option<UblLineAcc> = None;
+    let mut current_ac: Option<UblAllowanceChargeAcc> = None;
+    let mut current_tax_amount_ccy: Option<String> = None;
+    let mut tax_total_amounts: Vec<(Option<String>, Decimal)> = Vec::new();
+
+    let mut lmt_line_extension: Option<Decimal> = None;
+    let mut lmt_allowance_total: Option<Decimal> = None;
+    let mut lmt_charge_total: Option<Decimal> = None;
+    let mut lmt_tax_exclusive: Option<Decimal> = None;
+    let mut lmt_tax_inclusive: Option<Decimal> = None;
+    let mut lmt_prepaid: Option<Decimal> = None;
+    let mut lmt_payable_rounding: Option<Decimal> = None;
+    let mut lmt_payable: Option<Decimal> = None;
+    let mut adjustment_block_reasons: Vec<String> = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -1109,9 +1152,322 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
                     current_line = Some(UblLineAcc::default());
                 }
                 path.push(name);
+                text_stack.push(String::new());
+
+                let p: Vec<&str> = path.iter().map(String::as_str).collect();
+                match p.as_slice() {
+                    [_root, "AccountingSupplierParty", "Party", "PartyTaxScheme"] => {
+                        current_seller_pts = Some(UblPartyTaxSchemeAcc::default());
+                    }
+                    [_root, "AllowanceCharge"] => {
+                        current_ac = Some(UblAllowanceChargeAcc {
+                            scope: "document",
+                            ..Default::default()
+                        });
+                    }
+                    [_root, "InvoiceLine" | "CreditNoteLine", "AllowanceCharge"] => {
+                        current_ac = Some(UblAllowanceChargeAcc {
+                            scope: "line",
+                            ..Default::default()
+                        });
+                    }
+                    [_root, "InvoiceLine" | "CreditNoteLine", "Price", "AllowanceCharge"] => {
+                        current_ac = Some(UblAllowanceChargeAcc {
+                            scope: "price",
+                            ..Default::default()
+                        });
+                    }
+                    [_root, "TaxTotal", "TaxAmount"] => {
+                        let mut ccy_attr: Option<String> = None;
+                        for attr in e.attributes().flatten() {
+                            if local_name(attr.key.as_ref()) == "currencyID"
+                                && let Ok(v) = attr.unescape_value()
+                            {
+                                let trimmed = v.trim().to_ascii_uppercase();
+                                if !trimmed.is_empty() {
+                                    ccy_attr = Some(trimmed);
+                                }
+                            }
+                        }
+                        current_tax_amount_ccy = ccy_attr;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(e)) => {
+                let chunk = e.unescape().map_err(|err| err.to_string())?;
+                if let Some(slot) = text_stack.last_mut() {
+                    slot.push_str(&chunk);
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let chunk = std::str::from_utf8(e.as_ref())
+                    .map_err(|err| format!("UBL CDATA UTF-8 error: {err}"))?;
+                if let Some(slot) = text_stack.last_mut() {
+                    slot.push_str(chunk);
+                }
             }
             Ok(Event::End(e)) => {
                 let name = local_name(e.name().as_ref());
+                let raw_text = text_stack.pop().unwrap_or_default();
+                let text = raw_text.trim().to_string();
+
+                let p: Vec<&str> = path.iter().map(String::as_str).collect();
+                if !text.is_empty() {
+                    match p.as_slice() {
+                        [_root, "ID"] if invoice_id.is_empty() => invoice_id = text,
+                        [_root, "InvoiceTypeCode"] => {
+                            doc_type_code = Some(text);
+                        }
+                        [_root, "CreditNoteTypeCode"] => {
+                            doc_type_code = Some(text);
+                            saw_credit_note_type_code = true;
+                        }
+                        [_root, "IssueDate"] => {
+                            if let Ok(d) = NaiveDate::parse_from_str(&text, "%Y-%m-%d") {
+                                issue_date = d;
+                            }
+                        }
+                        [_root, "DocumentCurrencyCode"] => {
+                            if let Ok(c) = Currency::new(&text) {
+                                currency = c;
+                            }
+                        }
+                        [_root, "OrderReference", "ID"] => po_id = Some(text),
+                        [_root, "AccountingSupplierParty", "Party", "PartyName", "Name"] => {
+                            seller_name = Some(text);
+                        }
+                        [_root, "AccountingSupplierParty", "Party", "PartyTaxScheme", "CompanyID"] => {
+                            if let Some(pts) = current_seller_pts.as_mut() {
+                                pts.company_id = Some(text);
+                            } else if !seller_tax_id_is_vat {
+                                seller_tax_id = Some(text);
+                            }
+                        }
+                        [_root, "AccountingSupplierParty", "Party", "PartyTaxScheme", "TaxScheme", "ID"] => {
+                            if let Some(pts) = current_seller_pts.as_mut() {
+                                pts.tax_scheme_id = Some(text);
+                            }
+                        }
+                        [_root, "TaxTotal", "TaxAmount"] => {
+                            let ccy_attr = current_tax_amount_ccy.take();
+                            match text.parse::<Decimal>() {
+                                Ok(d) => tax_total_amounts.push((ccy_attr, d)),
+                                Err(_) => adjustment_block_reasons.push(format!(
+                                    "UBL TaxTotal/TaxAmount '{text}' is not a valid decimal"
+                                )),
+                            }
+                        }
+                        [_root, "AllowanceCharge", "ChargeIndicator"]
+                        | [_root, "InvoiceLine" | "CreditNoteLine", "AllowanceCharge", "ChargeIndicator"]
+                        | [_root, "InvoiceLine" | "CreditNoteLine", "Price", "AllowanceCharge", "ChargeIndicator"] => {
+                            if let Some(ac) = current_ac.as_mut() {
+                                ac.charge_indicator = match text.to_ascii_lowercase().as_str() {
+                                    "true" | "1" => Some(true),
+                                    "false" | "0" => Some(false),
+                                    _ => None,
+                                };
+                            }
+                        }
+                        [_root, "AllowanceCharge", "Amount"]
+                        | [_root, "InvoiceLine" | "CreditNoteLine", "AllowanceCharge", "Amount"]
+                        | [_root, "InvoiceLine" | "CreditNoteLine", "Price", "AllowanceCharge", "Amount"] => {
+                            if let Some(ac) = current_ac.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => ac.amount = Some(d),
+                                    Err(_) => {
+                                        ac.parse_error = Some(format!(
+                                            "non-numeric UBL {} AllowanceCharge/Amount '{text}'",
+                                            ac.scope
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        [_root, "AllowanceCharge", "MultiplierFactorNumeric"]
+                        | [_root, "InvoiceLine" | "CreditNoteLine", "AllowanceCharge", "MultiplierFactorNumeric"]
+                        | [_root, "InvoiceLine" | "CreditNoteLine", "Price", "AllowanceCharge", "MultiplierFactorNumeric"] => {
+                            if let Some(ac) = current_ac.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => ac.multiplier_factor = Some(d),
+                                    Err(_) => {
+                                        ac.parse_error = Some(format!(
+                                            "non-numeric UBL {} AllowanceCharge/MultiplierFactorNumeric '{text}'",
+                                            ac.scope
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        [_root, "LegalMonetaryTotal", "LineExtensionAmount"] => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => lmt_line_extension = Some(d),
+                                Err(_) => adjustment_block_reasons.push(format!(
+                                    "UBL LegalMonetaryTotal/LineExtensionAmount '{text}' is not a valid decimal"
+                                )),
+                            }
+                        }
+                        [_root, "LegalMonetaryTotal", "AllowanceTotalAmount"] => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => lmt_allowance_total = Some(d),
+                                Err(_) => adjustment_block_reasons.push(format!(
+                                    "UBL LegalMonetaryTotal/AllowanceTotalAmount '{text}' is not a valid decimal"
+                                )),
+                            }
+                        }
+                        [_root, "LegalMonetaryTotal", "ChargeTotalAmount"] => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => lmt_charge_total = Some(d),
+                                Err(_) => adjustment_block_reasons.push(format!(
+                                    "UBL LegalMonetaryTotal/ChargeTotalAmount '{text}' is not a valid decimal"
+                                )),
+                            }
+                        }
+                        [_root, "LegalMonetaryTotal", "TaxExclusiveAmount"] => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => lmt_tax_exclusive = Some(d),
+                                Err(_) => adjustment_block_reasons.push(format!(
+                                    "UBL LegalMonetaryTotal/TaxExclusiveAmount '{text}' is not a valid decimal"
+                                )),
+                            }
+                        }
+                        [_root, "LegalMonetaryTotal", "TaxInclusiveAmount"] => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => lmt_tax_inclusive = Some(d),
+                                Err(_) => adjustment_block_reasons.push(format!(
+                                    "UBL LegalMonetaryTotal/TaxInclusiveAmount '{text}' is not a valid decimal"
+                                )),
+                            }
+                        }
+                        [_root, "LegalMonetaryTotal", "PrepaidAmount"] => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => lmt_prepaid = Some(d),
+                                Err(_) => adjustment_block_reasons.push(format!(
+                                    "UBL LegalMonetaryTotal/PrepaidAmount '{text}' is not a valid decimal"
+                                )),
+                            }
+                        }
+                        [_root, "LegalMonetaryTotal", "PayableRoundingAmount"] => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => lmt_payable_rounding = Some(d),
+                                Err(_) => adjustment_block_reasons.push(format!(
+                                    "UBL LegalMonetaryTotal/PayableRoundingAmount '{text}' is not a valid decimal"
+                                )),
+                            }
+                        }
+                        [_root, "LegalMonetaryTotal", "PayableAmount"] => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => lmt_payable = Some(d),
+                                Err(_) => adjustment_block_reasons.push(format!(
+                                    "UBL LegalMonetaryTotal/PayableAmount '{text}' is not a valid decimal"
+                                )),
+                            }
+                        }
+                        [_root, "InvoiceLine" | "CreditNoteLine", "ID"] => {
+                            if let Some(l) = current_line.as_mut() {
+                                l.line_no = text.parse::<u32>().ok();
+                            }
+                        }
+                        [_root, "InvoiceLine" | "CreditNoteLine", "InvoicedQuantity" | "CreditedQuantity"] => {
+                            if let Some(l) = current_line.as_mut() {
+                                l.quantity = text.parse::<Decimal>().ok();
+                            }
+                        }
+                        [_root, "InvoiceLine" | "CreditNoteLine", "LineExtensionAmount"] => {
+                            if let Some(l) = current_line.as_mut() {
+                                l.line_total = text.parse::<Decimal>().ok();
+                            }
+                        }
+                        [_root, "InvoiceLine" | "CreditNoteLine", "OrderLineReference", "LineID"] => {
+                            if let Some(l) = current_line.as_mut() {
+                                l.po_line_no = text.parse::<u32>().ok();
+                            }
+                        }
+                        [_root, "InvoiceLine" | "CreditNoteLine", "Item", "SellersItemIdentification", "ID"]
+                        | [_root, "InvoiceLine" | "CreditNoteLine", "Item", "BuyersItemIdentification", "ID"]
+                        | [_root, "InvoiceLine" | "CreditNoteLine", "Item", "StandardItemIdentification", "ID"] => {
+                            if let Some(l) = current_line.as_mut()
+                                && l.part_id.is_none()
+                            {
+                                l.part_id = Some(text);
+                            }
+                        }
+                        [_root, "InvoiceLine" | "CreditNoteLine", "Item", "Name"] => {
+                            if let Some(l) = current_line.as_mut() {
+                                l.fallback_item_name = Some(text);
+                            }
+                        }
+                        [_root, "InvoiceLine" | "CreditNoteLine", "Price", "PriceAmount"] => {
+                            if let Some(l) = current_line.as_mut() {
+                                l.unit_price = text.parse::<Decimal>().ok();
+                            }
+                        }
+                        [_root, "InvoiceLine" | "CreditNoteLine", "Price", "BaseQuantity"] => {
+                            if let Some(l) = current_line.as_mut() {
+                                l.base_qty = text.parse::<Decimal>().ok();
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if matches!(p.as_slice(), [_root, "TaxTotal", "TaxAmount"]) {
+                    current_tax_amount_ccy = None;
+                }
+
+                // Finalize structured containers on closing tag.
+                if matches!(
+                    p.as_slice(),
+                    [_root, "AccountingSupplierParty", "Party", "PartyTaxScheme"]
+                ) && let Some(pts) = current_seller_pts.take()
+                    && let Some(cid) = pts.company_id
+                {
+                    let is_vat = pts
+                        .tax_scheme_id
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("VAT"));
+                    if is_vat {
+                        seller_tax_id = Some(cid);
+                        seller_tax_id_is_vat = true;
+                    } else if seller_tax_id.is_none() {
+                        seller_tax_id = Some(cid);
+                    }
+                }
+
+                if matches!(
+                    p.as_slice(),
+                    [_root, "AllowanceCharge"]
+                        | [_root, "InvoiceLine" | "CreditNoteLine", "AllowanceCharge"]
+                        | [_root, "InvoiceLine" | "CreditNoteLine", "Price", "AllowanceCharge"]
+                ) && let Some(ac) = current_ac.take()
+                {
+                    let kind = match ac.charge_indicator {
+                        Some(true) => "surcharge",
+                        Some(false) => "allowance/discount",
+                        None => "allowance/charge",
+                    };
+                    if let Some(err) = ac.parse_error {
+                        adjustment_block_reasons.push(err);
+                    } else if let Some(amt) = ac.amount {
+                        if !amt.is_zero() {
+                            adjustment_block_reasons.push(format!(
+                                "non-zero UBL {} {} ({amt}) cannot be auto-posted via 3-way match; requires manual AP review",
+                                ac.scope, kind
+                            ));
+                        }
+                    } else if let Some(pct) = ac.multiplier_factor {
+                        if !pct.is_zero() {
+                            adjustment_block_reasons.push(format!(
+                                "non-zero UBL {} {} multiplier ({pct}%) cannot be auto-posted via 3-way match; requires manual AP review",
+                                ac.scope, kind
+                            ));
+                        }
+                    } else {
+                        adjustment_block_reasons.push(format!(
+                            "UBL {} {} missing Amount; requires manual AP review",
+                            ac.scope, kind
+                        ));
+                    }
+                }
+
                 if (name == "InvoiceLine" || name == "CreditNoteLine")
                     && let Some(acc) = current_line.take()
                 {
@@ -1145,86 +1501,6 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
                 }
                 path.pop();
             }
-            Ok(Event::Text(e)) => {
-                let text = e.unescape().map_err(|err| err.to_string())?.trim().to_string();
-                if text.is_empty() {
-                    buf.clear();
-                    continue;
-                }
-                let p: Vec<&str> = path.iter().map(String::as_str).collect();
-                match p.as_slice() {
-                    [_root, "ID"] if invoice_id.is_empty() => invoice_id = text,
-                    [_root, "InvoiceTypeCode"] => {
-                        doc_type_code = Some(text);
-                    }
-                    [_root, "CreditNoteTypeCode"] => {
-                        doc_type_code = Some(text);
-                        saw_credit_note_type_code = true;
-                    }
-                    [_root, "IssueDate"] => {
-                        if let Ok(d) = NaiveDate::parse_from_str(&text, "%Y-%m-%d") {
-                            issue_date = d;
-                        }
-                    }
-                    [_root, "DocumentCurrencyCode"] => {
-                        if let Ok(c) = Currency::new(&text) {
-                            currency = c;
-                        }
-                    }
-                    [_root, "OrderReference", "ID"] => po_id = Some(text),
-                    [_root, "AccountingSupplierParty", "Party", "PartyName", "Name"] => {
-                        seller_name = Some(text);
-                    }
-                    [_root, "AccountingSupplierParty", "Party", "PartyTaxScheme", "CompanyID"] => {
-                        seller_tax_id = Some(text);
-                    }
-                    [_root, "InvoiceLine" | "CreditNoteLine", "ID"] => {
-                        if let Some(l) = current_line.as_mut() {
-                            l.line_no = text.parse::<u32>().ok();
-                        }
-                    }
-                    [_root, "InvoiceLine" | "CreditNoteLine", "InvoicedQuantity" | "CreditedQuantity"] => {
-                        if let Some(l) = current_line.as_mut() {
-                            l.quantity = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    [_root, "InvoiceLine" | "CreditNoteLine", "LineExtensionAmount"] => {
-                        if let Some(l) = current_line.as_mut() {
-                            l.line_total = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    [_root, "InvoiceLine" | "CreditNoteLine", "OrderLineReference", "LineID"] => {
-                        if let Some(l) = current_line.as_mut() {
-                            l.po_line_no = text.parse::<u32>().ok();
-                        }
-                    }
-                    [_root, "InvoiceLine" | "CreditNoteLine", "Item", "SellersItemIdentification", "ID"]
-                    | [_root, "InvoiceLine" | "CreditNoteLine", "Item", "BuyersItemIdentification", "ID"]
-                    | [_root, "InvoiceLine" | "CreditNoteLine", "Item", "StandardItemIdentification", "ID"] => {
-                        if let Some(l) = current_line.as_mut()
-                            && l.part_id.is_none()
-                        {
-                            l.part_id = Some(text);
-                        }
-                    }
-                    [_root, "InvoiceLine" | "CreditNoteLine", "Item", "Name"] => {
-                        if let Some(l) = current_line.as_mut() {
-                            l.fallback_item_name = Some(text);
-                        }
-                    }
-                    [_root, "InvoiceLine" | "CreditNoteLine", "Price", "PriceAmount"] => {
-                        if let Some(l) = current_line.as_mut() {
-                            l.unit_price = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    [_root, "InvoiceLine" | "CreditNoteLine", "Price", "BaseQuantity"] => {
-                        if let Some(l) = current_line.as_mut() {
-                            l.base_qty = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    _ => {}
-                }
-            }
             Ok(Event::Eof) => break,
             Err(e) => return Err(format!("UBL XML parse error: {e}")),
             _ => {}
@@ -1234,6 +1510,123 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
 
     if invoice_id.is_empty() && lines.is_empty() {
         return Err("UBL XML did not contain Invoice ID or InvoiceLine elements".into());
+    }
+
+    // Fail closed on non-zero LegalMonetaryTotal discounts/surcharges/prepayments/rounding
+    // or PayableAmount diverging from line totals + tax.
+    if let Some(v) = lmt_allowance_total
+        && !v.is_zero()
+    {
+        adjustment_block_reasons.push(format!(
+            "non-zero UBL LegalMonetaryTotal/AllowanceTotalAmount ({v}) cannot be auto-posted via 3-way match; requires manual AP review"
+        ));
+    }
+    if let Some(v) = lmt_charge_total
+        && !v.is_zero()
+    {
+        adjustment_block_reasons.push(format!(
+            "non-zero UBL LegalMonetaryTotal/ChargeTotalAmount ({v}) cannot be auto-posted via 3-way match; requires manual AP review"
+        ));
+    }
+    if let Some(v) = lmt_prepaid
+        && !v.is_zero()
+    {
+        adjustment_block_reasons.push(format!(
+            "non-zero UBL LegalMonetaryTotal/PrepaidAmount ({v}) cannot be auto-posted via 3-way match; requires manual AP review"
+        ));
+    }
+    if let Some(v) = lmt_payable_rounding
+        && !v.is_zero()
+    {
+        adjustment_block_reasons.push(format!(
+            "non-zero UBL LegalMonetaryTotal/PayableRoundingAmount ({v}) cannot be auto-posted via 3-way match; requires manual AP review"
+        ));
+    }
+
+    let mut sum_lines = Decimal::ZERO;
+    let mut sum_overflow = false;
+    for l in &lines {
+        let lt = match l.line_total {
+            Some(t) => t,
+            None => match l.quantity.checked_mul(l.unit_price) {
+                Some(t) => t,
+                None => {
+                    sum_overflow = true;
+                    break;
+                }
+            },
+        };
+        match sum_lines.checked_add(lt) {
+            Some(next) => sum_lines = next,
+            None => {
+                sum_overflow = true;
+                break;
+            }
+        }
+    }
+    let mut doc_tax = Decimal::ZERO;
+    for (ccy_opt, amt) in &tax_total_amounts {
+        if ccy_opt
+            .as_deref()
+            .is_none_or(|c| c.eq_ignore_ascii_case(currency.as_str()))
+        {
+            match doc_tax.checked_add(*amt) {
+                Some(next) => doc_tax = next,
+                None => {
+                    sum_overflow = true;
+                    break;
+                }
+            }
+        }
+    }
+    if sum_overflow {
+        adjustment_block_reasons.push(
+            "UBL invoice monetary total arithmetic overflow; requires manual AP review".into(),
+        );
+    } else if !lines.is_empty() {
+        let sum_lines_m = Money::new(sum_lines, currency).rounded();
+        if let Some(lmt_le) = lmt_line_extension {
+            let lmt_le_m = Money::new(lmt_le, currency).rounded();
+            if lmt_le_m != sum_lines_m {
+                adjustment_block_reasons.push(format!(
+                    "UBL LegalMonetaryTotal/LineExtensionAmount ({lmt_le_m}) diverges from sum of line totals ({sum_lines_m}); requires manual AP review"
+                ));
+            }
+        }
+        if let Some(lmt_te) = lmt_tax_exclusive {
+            let lmt_te_m = Money::new(lmt_te, currency).rounded();
+            if lmt_te_m != sum_lines_m {
+                adjustment_block_reasons.push(format!(
+                    "UBL LegalMonetaryTotal/TaxExclusiveAmount ({lmt_te_m}) diverges from sum of line totals ({sum_lines_m}); requires manual AP review"
+                ));
+            }
+        }
+        match sum_lines.checked_add(doc_tax) {
+            Some(expected_payable) => {
+                let expected_m = Money::new(expected_payable, currency).rounded();
+                if let Some(lmt_ti) = lmt_tax_inclusive {
+                    let ti_m = Money::new(lmt_ti, currency).rounded();
+                    if ti_m != expected_m {
+                        adjustment_block_reasons.push(format!(
+                            "UBL LegalMonetaryTotal/TaxInclusiveAmount ({ti_m}) diverges from line totals ({sum_lines_m}) + tax ({}) = {expected_m}; requires manual AP review",
+                            Money::new(doc_tax, currency).rounded()
+                        ));
+                    }
+                }
+                if let Some(lmt_pay) = lmt_payable {
+                    let pay_m = Money::new(lmt_pay, currency).rounded();
+                    if pay_m != expected_m {
+                        adjustment_block_reasons.push(format!(
+                            "UBL LegalMonetaryTotal/PayableAmount ({pay_m}) diverges from line totals ({sum_lines_m}) + tax ({}) = {expected_m}; requires manual AP review",
+                            Money::new(doc_tax, currency).rounded()
+                        ));
+                    }
+                }
+            }
+            None => adjustment_block_reasons.push(
+                "UBL line totals + tax arithmetic overflow; requires manual AP review".into(),
+            ),
+        }
     }
 
     let is_credit_type_code = doc_type_code.as_deref().is_some_and(|code| {
@@ -1269,6 +1662,7 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
         seller_name,
         fiscal_uuid: None,
         lines,
+        adjustment_block_reasons,
     })
 }
 
@@ -1278,8 +1672,8 @@ fn parse_cfdi_invoice_xml(
     fallback_date: NaiveDate,
 ) -> Result<ParsedInvoiceData, String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
+    let mut path: Vec<String> = Vec::new();
 
     let mut serie: Option<String> = None;
     let mut folio: Option<String> = None;
@@ -1291,6 +1685,10 @@ fn parse_cfdi_invoice_xml(
     let mut seller_name: Option<String> = None;
     let mut fiscal_uuid: Option<String> = None;
     let mut lines: Vec<ParsedLine> = Vec::new();
+    let mut cfdi_subtotal: Option<Decimal> = None;
+    let mut cfdi_total: Option<Decimal> = None;
+    let mut cfdi_trasladados = Decimal::ZERO;
+    let mut adjustment_block_reasons: Vec<String> = Vec::new();
 
     let parse_attrs = |e: &quick_xml::events::BytesStart<'_>| -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
@@ -1304,9 +1702,15 @@ fn parse_cfdi_invoice_xml(
     };
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        let ev = reader.read_event_into(&mut buf);
+        let is_empty = matches!(ev, Ok(Event::Empty(_)));
+        match ev {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let tag = local_name(e.name().as_ref());
+                path.push(tag.clone());
+                let is_top_level_impuestos =
+                    path.len() == 2 && path[0] == "Comprobante" && path[1] == "Impuestos";
+
                 match tag.as_str() {
                     "Comprobante" => {
                         let attrs = parse_attrs(e);
@@ -1330,6 +1734,37 @@ fn parse_cfdi_invoice_xml(
                         }
                         if let Some(tc) = attrs.get("TipoCambio") {
                             fx_rate = tc.parse::<Decimal>().ok();
+                        }
+                        if let Some(desc_raw) = attrs.get("Descuento") {
+                            match desc_raw.trim().parse::<Decimal>() {
+                                Ok(d) if !d.is_zero() => {
+                                    adjustment_block_reasons.push(format!(
+                                        "non-zero CFDI Comprobante/@Descuento ({d}) cannot be auto-posted via 3-way match; requires manual AP review"
+                                    ));
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    adjustment_block_reasons.push(format!(
+                                        "CFDI Comprobante/@Descuento '{desc_raw}' is not a valid decimal"
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(sub_raw) = attrs.get("SubTotal") {
+                            match sub_raw.trim().parse::<Decimal>() {
+                                Ok(d) => cfdi_subtotal = Some(d),
+                                Err(_) => adjustment_block_reasons.push(format!(
+                                    "CFDI Comprobante/@SubTotal '{sub_raw}' is not a valid decimal"
+                                )),
+                            }
+                        }
+                        if let Some(tot_raw) = attrs.get("Total") {
+                            match tot_raw.trim().parse::<Decimal>() {
+                                Ok(d) => cfdi_total = Some(d),
+                                Err(_) => adjustment_block_reasons.push(format!(
+                                    "CFDI Comprobante/@Total '{tot_raw}' is not a valid decimal"
+                                )),
+                            }
                         }
                     }
                     "Emisor" => {
@@ -1357,6 +1792,21 @@ fn parse_cfdi_invoice_xml(
                         let line_total = attrs
                             .get("Importe")
                             .and_then(|s| s.parse::<Decimal>().ok());
+                        if let Some(desc_raw) = attrs.get("Descuento") {
+                            match desc_raw.trim().parse::<Decimal>() {
+                                Ok(d) if !d.is_zero() => {
+                                    adjustment_block_reasons.push(format!(
+                                        "non-zero CFDI Concepto line {line_no} @Descuento ({d}) cannot be auto-posted via 3-way match; requires manual AP review"
+                                    ));
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    adjustment_block_reasons.push(format!(
+                                        "CFDI Concepto line {line_no} @Descuento '{desc_raw}' is not a valid decimal"
+                                    ));
+                                }
+                            }
+                        }
                         lines.push(ParsedLine {
                             line_no,
                             po_line_no: None,
@@ -1366,12 +1816,48 @@ fn parse_cfdi_invoice_xml(
                             line_total,
                         });
                     }
+                    "Impuestos" if is_top_level_impuestos => {
+                        let attrs = parse_attrs(e);
+                        if let Some(tras_raw) = attrs.get("TotalImpuestosTrasladados") {
+                            match tras_raw.trim().parse::<Decimal>() {
+                                Ok(d) => match cfdi_trasladados.checked_add(d) {
+                                    Some(next) => cfdi_trasladados = next,
+                                    None => adjustment_block_reasons.push(
+                                        "CFDI TotalImpuestosTrasladados overflow".into(),
+                                    ),
+                                },
+                                Err(_) => adjustment_block_reasons.push(format!(
+                                    "CFDI TotalImpuestosTrasladados '{tras_raw}' is not a valid decimal"
+                                )),
+                            }
+                        }
+                        if let Some(ret_raw) = attrs.get("TotalImpuestosRetenidos") {
+                            match ret_raw.trim().parse::<Decimal>() {
+                                Ok(d) if !d.is_zero() => {
+                                    adjustment_block_reasons.push(format!(
+                                        "non-zero CFDI TotalImpuestosRetenidos ({d}) withholding adjustment cannot be auto-posted via 3-way match; requires manual AP review"
+                                    ));
+                                }
+                                Ok(_) => {}
+                                Err(_) => adjustment_block_reasons.push(format!(
+                                    "CFDI TotalImpuestosRetenidos '{ret_raw}' is not a valid decimal"
+                                )),
+                            }
+                        }
+                    }
                     "TimbreFiscalDigital" => {
                         let attrs = parse_attrs(e);
                         fiscal_uuid = attrs.get("UUID").cloned();
                     }
                     _ => {}
                 }
+
+                if is_empty {
+                    path.pop();
+                }
+            }
+            Ok(Event::End(_)) => {
+                path.pop();
             }
             Ok(Event::Eof) => break,
             Err(e) => return Err(format!("CFDI XML parse error: {e}")),
@@ -1391,6 +1877,63 @@ fn parse_cfdi_invoice_xml(
 
     if lines.is_empty() && fiscal_uuid.is_none() && invoice_id == "CFDI-UNKNOWN" {
         return Err("CFDI XML did not contain Comprobante/Concepto elements".into());
+    }
+
+    if !lines.is_empty() {
+        let mut sum_lines = Decimal::ZERO;
+        let mut overflow = false;
+        for l in &lines {
+            let lt = match l.line_total {
+                Some(t) => t,
+                None => match l.quantity.checked_mul(l.unit_price) {
+                    Some(t) => t,
+                    None => {
+                        overflow = true;
+                        break;
+                    }
+                },
+            };
+            match sum_lines.checked_add(lt) {
+                Some(next) => sum_lines = next,
+                None => {
+                    overflow = true;
+                    break;
+                }
+            }
+        }
+        if overflow {
+            adjustment_block_reasons.push(
+                "CFDI invoice monetary total arithmetic overflow; requires manual AP review".into(),
+            );
+        } else {
+            let sum_lines_m = Money::new(sum_lines, currency).rounded();
+            if let Some(sub) = cfdi_subtotal {
+                let sub_m = Money::new(sub, currency).rounded();
+                if sub_m != sum_lines_m {
+                    adjustment_block_reasons.push(format!(
+                        "CFDI Comprobante/@SubTotal ({sub_m}) diverges from sum of Concepto totals ({sum_lines_m}); requires manual AP review"
+                    ));
+                }
+            }
+            if let Some(tot) = cfdi_total {
+                match sum_lines.checked_add(cfdi_trasladados) {
+                    Some(expected) => {
+                        let expected_m = Money::new(expected, currency).rounded();
+                        let tot_m = Money::new(tot, currency).rounded();
+                        if tot_m != expected_m {
+                            adjustment_block_reasons.push(format!(
+                                "CFDI Comprobante/@Total ({tot_m}) diverges from Concepto totals ({sum_lines_m}) + tax ({}) = {expected_m}; requires manual AP review",
+                                Money::new(cfdi_trasladados, currency).rounded()
+                            ));
+                        }
+                    }
+                    None => adjustment_block_reasons.push(
+                        "CFDI Concepto totals + tax arithmetic overflow; requires manual AP review"
+                            .into(),
+                    ),
+                }
+            }
+        }
     }
 
     let document_kind = match tipo_de_comprobante.as_deref() {
@@ -1417,5 +1960,6 @@ fn parse_cfdi_invoice_xml(
         seller_name,
         fiscal_uuid,
         lines,
+        adjustment_block_reasons,
     })
 }

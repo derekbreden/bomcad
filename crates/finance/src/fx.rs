@@ -455,7 +455,9 @@ impl FinanceEngine {
         })
     }
 
-    pub(crate) fn active_revaluation_deltas(
+    /// Returns active (unreversed and uncleared) prior FX revaluation functional-currency balance
+    /// deltas per open `(SubledgerKind, invoice_id)` as of `as_of`.
+    pub fn active_revaluation_deltas(
         &self,
         store: &dyn EventStore,
         company: &CompanyCode,

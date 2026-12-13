@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use bomcad_configurator::FitCheckSpec;
 use bomcad_erp_core::{
-    Actor, CompanyCode, Currency, ErpError, ErpResult, EventStore, Money, PartId, PlantId, Role,
-    StorageLocation, Unit, VendorId,
+    Actor, CompanyCode, Currency, ErpError, ErpResult, EventFilter, EventStore, Money, PartId,
+    PlantId, Role, StorageLocation, Unit, VendorId,
 };
 use bomcad_fit::{CONTACT_RESIDUE_MM3, Kind, Meant, Options as FitOptions, State};
 use bomcad_mrp::{
@@ -430,6 +430,7 @@ pub fn run_shortage_copilot(
     let mut verified_substitutes = Vec::new();
     let mut rejected_substitutes = Vec::new();
     let mut proposals = Vec::new();
+    let mut used_po_ids = collect_used_po_ids(&req.company, store, queue)?;
 
     for (shortage_part, exceptions) in &shortage_by_part {
         let proposals_before_part = proposals.len();
@@ -697,8 +698,16 @@ pub fn run_shortage_copilot(
         for (eval, cand, parent_id, qty_per) in part_verified_subs {
             let sub_order_qty = (needed_qty - cand.initial_stock).max(Decimal::ZERO);
             let draft_po = if sub_order_qty > Decimal::ZERO {
+                let po_id = allocate_unique_po_id(
+                    "PO-SUB",
+                    &cand.substitute_part_id,
+                    &req.plant,
+                    &cand.vendor_id,
+                    req.mrp_input.planning_date,
+                    &mut used_po_ids,
+                );
                 Some(Box::new(DraftPoSpec {
-                    po_id: format!("PO-SUB-{}-{}", cand.substitute_part_id, req.plant),
+                    po_id,
                     vendor_id: cand.vendor_id.clone(),
                     part_id: cand.substitute_part_id.clone(),
                     description: cand.description.clone(),
@@ -915,7 +924,14 @@ pub fn run_shortage_copilot(
 
             let unit_premium = exp.expedited_unit_price - baseline_unit_cost;
             let cost_delta = what_if.diff.delta_spend + (unit_premium * needed_qty);
-            let po_id = format!("PO-EXP-{}-{}", shortage_part, req.plant);
+            let po_id = allocate_unique_po_id(
+                "PO-EXP",
+                shortage_part,
+                &req.plant,
+                &exp.vendor_id,
+                req.mrp_input.planning_date,
+                &mut used_po_ids,
+            );
 
             let evidence = serde_json::json!({
                 "shortage_part_id": shortage_part,
@@ -986,7 +1002,15 @@ pub fn run_shortage_copilot(
         {
             match &part.make_or_buy {
                 MakeOrBuy::Buy => {
-                    let po_id = format!("PO-MRP-{}-{}", shortage_part, req.plant);
+                    let fallback_vendor = VendorId::new("V-PRIMARY");
+                    let po_id = allocate_unique_po_id(
+                        "PO-MRP",
+                        shortage_part,
+                        &req.plant,
+                        &fallback_vendor,
+                        req.mrp_input.planning_date,
+                        &mut used_po_ids,
+                    );
                     let evidence = serde_json::json!({
                         "shortage_part_id": shortage_part,
                         "shortage_qty": needed_qty.to_string(),
@@ -1020,7 +1044,7 @@ pub fn run_shortage_copilot(
                             evidence,
                             action_payload: ProposalAction::DraftPo {
                                 po_id,
-                                vendor_id: VendorId::new("V-PRIMARY"),
+                                vendor_id: fallback_vendor,
                                 part_id: shortage_part.clone(),
                                 description: format!("MRP replenishment for {shortage_part}"),
                                 quantity: needed_qty,
@@ -1221,4 +1245,83 @@ fn compute_root_feasible_dates(
         result.insert(dem.id.clone(), feasible);
     }
     result
+}
+
+fn sanitize_id_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_sep = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            out.push(ch.to_ascii_uppercase());
+            last_sep = false;
+        } else if !last_sep && !out.is_empty() {
+            out.push('_');
+            last_sep = true;
+        }
+    }
+    while out.ends_with('_') || out.ends_with('-') {
+        out.pop();
+    }
+    while out.starts_with('_') || out.starts_with('-') {
+        out.remove(0);
+    }
+    if out.is_empty() {
+        "UNKNOWN".to_string()
+    } else {
+        out
+    }
+}
+
+fn collect_used_po_ids(
+    company: &CompanyCode,
+    store: &dyn EventStore,
+    queue: &ApprovalQueue,
+) -> ErpResult<BTreeSet<String>> {
+    let mut used = BTreeSet::new();
+    let po_events = store.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("po".to_string()),
+        ..Default::default()
+    })?;
+    for ev in po_events {
+        used.insert(ev.aggregate_id);
+    }
+    for prop in queue.list_for_company(company) {
+        match prop.action_payload {
+            ProposalAction::DraftPo { po_id, .. } => {
+                used.insert(po_id);
+            }
+            ProposalAction::ApprovedSubstituteSwap {
+                draft_po: Some(spec),
+                ..
+            } => {
+                used.insert(spec.po_id);
+            }
+            _ => {}
+        }
+    }
+    Ok(used)
+}
+
+fn allocate_unique_po_id(
+    prefix: &str,
+    part_id: &PartId,
+    plant: &PlantId,
+    vendor_id: &VendorId,
+    planning_date: NaiveDate,
+    used_po_ids: &mut BTreeSet<String>,
+) -> String {
+    let part_tok = sanitize_id_token(part_id.as_str());
+    let plant_tok = sanitize_id_token(plant.as_str());
+    let vendor_tok = sanitize_id_token(vendor_id.as_str());
+    let date_tok = planning_date.format("%Y%m%d");
+    let mut seq: u32 = 1;
+    loop {
+        let candidate =
+            format!("{prefix}-{part_tok}-{plant_tok}-{vendor_tok}-{date_tok}-{seq:02}");
+        if used_po_ids.insert(candidate.clone()) {
+            return candidate;
+        }
+        seq += 1;
+    }
 }

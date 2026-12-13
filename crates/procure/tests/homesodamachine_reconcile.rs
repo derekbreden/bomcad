@@ -1361,3 +1361,232 @@ fn rt5_p4_p1_03_reconcile_rejects_negative_reserved_deducted_packsize_and_count_
     let neg_match = stock_evs.iter().find(|e| e.aggregate_id == "R-NEG-MATCH").unwrap();
     assert_eq!(neg_match.payload["derived_on_hand"], "0");
 }
+
+#[test]
+fn rt5_p0_01_and_p1_01_to_04_negative_baselines_counts_purchases_planning_and_dup_bom_cycle() {
+    let fixture = tempdir().unwrap();
+    let ledger_dir = fixture.path().join("hardware/ledger");
+    fs::create_dir_all(&ledger_dir).unwrap();
+
+    // Duplicate material ID "A" where entry 1 creates cycle A -> B -> A and entry 2 has empty BOM
+    // attempting to overwrite/mask the cycle!
+    fs::write(
+        ledger_dir.join("materials.json"),
+        r#"{
+            "schema": 1,
+            "roots": ["A"],
+            "materials": [
+                {
+                    "id": "A",
+                    "description": "Cyclic Assembly A",
+                    "kind": "assembly",
+                    "bom": { "items": [ { "material": "B", "quantity": 1, "unit": "ea" } ] }
+                },
+                {
+                    "id": "B",
+                    "description": "Cyclic Assembly B",
+                    "kind": "assembly",
+                    "bom": { "items": [ { "material": "A", "quantity": 1, "unit": "ea" } ] }
+                },
+                {
+                    "id": "A",
+                    "description": "Duplicate A attempting to wipe BOM edges",
+                    "kind": "bought"
+                },
+                {
+                    "id": "P1",
+                    "description": "Leaf Part",
+                    "kind": "bought"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ledger_dir.join("purchases.export.json"),
+        r#"{
+            "schema_version": 1,
+            "currency_scales": { "USD": 2 },
+            "orders": [],
+            "purchases": [
+                {
+                    "purchase_id": "pur-neg-qty",
+                    "vendor": "Amazon",
+                    "description": "Negative qty purchase B0NEGQTY01",
+                    "section": "1",
+                    "purpose": "components",
+                    "stream": "purchase",
+                    "record_role": "purchase",
+                    "fulfillment": "ACQUIRED",
+                    "contributes": true,
+                    "currency": "USD",
+                    "amount_minor": 1000,
+                    "quantity": -7
+                },
+                {
+                    "purchase_id": "pur-pos-qty",
+                    "vendor": "Amazon",
+                    "description": "Positive qty purchase B0NEGQTY01",
+                    "section": "1",
+                    "purpose": "components",
+                    "stream": "purchase",
+                    "record_role": "purchase",
+                    "fulfillment": "ACQUIRED",
+                    "contributes": true,
+                    "currency": "USD",
+                    "amount_minor": 500,
+                    "quantity": 3
+                }
+            ],
+            "events": [],
+            "allocations": [],
+            "summary": {
+                "fulfillment": { "by_status": [{ "fulfillment": "ACQUIRED", "currency": "USD", "amount_minor": 1500 }] },
+                "procurement": {
+                    "totals": [{ "currency": "USD", "total_minor": 1500 }],
+                    "purpose_totals": [{ "purpose": "components", "currency": "USD", "amount_minor": 1500 }],
+                    "monthly": [],
+                    "undated_unallocated": [{ "currency": "USD", "total_minor": 1500 }]
+                }
+            },
+            "validation": { "errors": [], "warnings": [] }
+        }"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ledger_dir.join("stock.json"),
+        r#"{
+            "schema": 3,
+            "resources": [
+                {
+                    "id": "R-NEG-REP",
+                    "name": "Negative Reported Baseline",
+                    "unit": "pieces",
+                    "materials": ["P1"],
+                    "reported": { "onHand": -12, "asOf": "2026-10-01" }
+                },
+                {
+                    "id": "R-UNK-NEG-REP",
+                    "name": "Unknown + Negative Reported Baseline",
+                    "unit": "pieces",
+                    "materials": ["P1"],
+                    "balanceUnknown": true,
+                    "reported": { "onHand": -4, "asOf": "2026-10-01" }
+                },
+                {
+                    "id": "R-COUNT-KNOWN",
+                    "name": "Known Resource Target of Negative Count",
+                    "unit": "pieces",
+                    "materials": ["P1"],
+                    "reported": { "onHand": 8, "asOf": "2026-10-01" }
+                },
+                {
+                    "id": "R-NEG-PUR-EXPLICIT",
+                    "name": "Explicit Negative Purchase Qty",
+                    "unit": "pieces",
+                    "materials": ["P1"],
+                    "purchases": [
+                        { "id": "pur-neg-qty", "packSize": 2 },
+                        { "id": "pur-pos-qty", "packSize": 2 }
+                    ]
+                },
+                {
+                    "id": "R-NEG-PUR-ASIN",
+                    "name": "ASIN Match Negative Purchase Qty + Negative Planning",
+                    "unit": "pieces",
+                    "materials": ["P1"],
+                    "match": {
+                        "asin": "B0NEGQTY01",
+                        "packSize": 2
+                    },
+                    "planning": {
+                        "root": "P1",
+                        "perUnit": -1.5,
+                        "materialAllowance": -0.25,
+                        "reusable": false
+                    }
+                }
+            ],
+            "events": [
+                {
+                    "id": "ev-neg-cnt-known",
+                    "kind": "count",
+                    "resource": "R-COUNT-KNOWN",
+                    "quantity": -9,
+                    "occurredAt": "2026-10-05"
+                },
+                {
+                    "id": "ev-neg-cnt-unk",
+                    "kind": "count",
+                    "resource": "R-UNK-NEG-REP",
+                    "quantity": -3,
+                    "occurredAt": "2026-10-05"
+                },
+                {
+                    "id": "ev-neg-cnt-mat",
+                    "kind": "count",
+                    "material": "P1",
+                    "quantity": -2,
+                    "occurredAt": "2026-10-05"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    fs::write(ledger_dir.join("labor.md"), "# Labor\n").unwrap();
+    fs::write(ledger_dir.join("machine-time.md"), "# MT\n").unwrap();
+    fs::write(ledger_dir.join("fitted.json"), r#"{"fitted":[]}"#).unwrap();
+
+    let store_dir = tempdir().unwrap();
+    let rep = reconcile_homesodamachine(fixture.path(), store_dir.path()).unwrap();
+    assert!(!rep.is_clean());
+    assert!(
+        !rep.bom_is_acyclic,
+        "duplicate material ID must NOT overwrite/mask BOM cycle A -> B -> A"
+    );
+
+    let has = |needle: &str| rep.discrepancies.iter().any(|d| d.contains(needle));
+    assert!(has("BOM cycle"), "{:?}", rep.discrepancies);
+    assert!(has("duplicate material id 'A'"), "{:?}", rep.discrepancies);
+    assert!(has("purchase 'pur-neg-qty' has negative quantity (-7)"), "{:?}", rep.discrepancies);
+    assert!(has("resource 'R-NEG-REP' has negative reported.onHand (-12)"), "{:?}", rep.discrepancies);
+    assert!(has("resource 'R-UNK-NEG-REP' has negative reported.onHand (-4)"), "{:?}", rep.discrepancies);
+    assert!(has("ev-neg-cnt-known") && has("has negative quantity -9"), "{:?}", rep.discrepancies);
+    assert!(has("ev-neg-cnt-unk") && has("has negative quantity -3"), "{:?}", rep.discrepancies);
+    assert!(has("ev-neg-cnt-mat") && has("has negative quantity -2"), "{:?}", rep.discrepancies);
+    assert!(has("has negative planning.perUnit (-1.5)"), "{:?}", rep.discrepancies);
+    assert!(has("has negative planning.materialAllowance (-0.25)"), "{:?}", rep.discrepancies);
+
+    let store = JsonlSqliteStore::open(store_dir.path()).unwrap();
+    let stock_evs = store
+        .query(&bomcad_erp_core::EventFilter {
+            aggregate_type: Some("stock".into()),
+            event_type: Some("stock.balance_ingested".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Negative reported.onHand baseline skipped (stays unknown/null, never -12)
+    let neg_rep = stock_evs.iter().find(|e| e.aggregate_id == "R-NEG-REP").unwrap();
+    assert!(neg_rep.payload["derived_on_hand"].is_null(), "{}", neg_rep.payload);
+    assert_eq!(neg_rep.payload["balance_unknown"], true);
+
+    // Negative count on unknown resource must NOT clear balance_unknown or mutate derived_on_hand
+    let unk_neg = stock_evs.iter().find(|e| e.aggregate_id == "R-UNK-NEG-REP").unwrap();
+    assert!(unk_neg.payload["derived_on_hand"].is_null(), "{}", unk_neg.payload);
+    assert_eq!(unk_neg.payload["balance_unknown"], true);
+
+    // Negative count on known resource must NOT mutate derived_on_hand (stays 8)
+    let cnt_known = stock_evs.iter().find(|e| e.aggregate_id == "R-COUNT-KNOWN").unwrap();
+    assert_eq!(cnt_known.payload["derived_on_hand"], "8");
+
+    // Negative purchase qty (-7) skipped; only positive purchase qty (3 * 2 = 6) counted!
+    let exp_res = stock_evs.iter().find(|e| e.aggregate_id == "R-NEG-PUR-EXPLICIT").unwrap();
+    assert_eq!(exp_res.payload["derived_on_hand"], "6");
+    let asin_res = stock_evs.iter().find(|e| e.aggregate_id == "R-NEG-PUR-ASIN").unwrap();
+    assert_eq!(asin_res.payload["derived_on_hand"], "6");
+    assert!(asin_res.payload["planning"]["per_unit"].is_null());
+    assert!(asin_res.payload["planning"]["material_allowance"].is_null());
+}

@@ -2,11 +2,13 @@
 //!
 //! Provides:
 //! - [`pdf_writer`]: Pure-Rust multi-page PDF 1.7 writer with Flate-compressed streams,
-//!   exact `xref` byte offsets, Helvetica / Helvetica-Bold / Courier typography with WinAnsi
-//!   encoding, structured auto-paginating tables with right-aligned tabular numeric columns,
-//!   `Page X of Y` footers, real vector QR codes, full ISO/IEC 15417 Code128B vector barcodes,
-//!   PDF/A-3b hybrid XML embedding (`/AFRelationship /Alternative`, `/OutputIntents`, sRGB ICC,
-//!   XMP `pdfaid` + `fx` metadata), and a real PDF object parser [`extract_embedded_xml`].
+//!   exact `xref` byte offsets, embedded SIL OFL 1.1 TrueType Liberation Sans / Mono typography
+//!   with WinAnsi encoding and `/ToUnicode` CMaps, structured auto-paginating tables with
+//!   right-aligned tabular numeric columns, `Page X of Y` footers, real vector QR codes,
+//!   full ISO/IEC 15417 Code128B vector barcodes, PDF/A-3b hybrid XML embedding
+//!   (`/AFRelationship /Alternative`, `/OutputIntents`, sRGB ICC, XMP `pdfaid` + `fx` metadata),
+//!   and strict PDF/A-3b container verification ([`verify_pdfa3_facturx_container`],
+//!   [`extract_embedded_xml`]).
 //! - [`po_doc::render_purchase_order_pdf`]: Purchase Order PDF.
 //! - [`packing_slip::render_packing_slip_pdf`]: Shipment Packing Slip PDF.
 //! - [`commercial_invoice::render_commercial_invoice_pdf`]: International Customs Commercial Invoice PDF.
@@ -21,6 +23,7 @@ pub mod packing_slip;
 pub mod pdf_writer;
 pub mod po_doc;
 pub mod traveler;
+mod ttf;
 
 use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
@@ -43,8 +46,9 @@ pub use packing_slip::{
     render_packing_slip_pdf, HandlingUnit, PackingSlipData, PackingSlipLine,
 };
 pub use pdf_writer::{
-    encode_code128b, extract_embedded_xml, Align, BadgeStyle, Color, DocumentMeta, Font, PageSize,
-    PdfA3Attachment, PdfDocument, TableColumn, TableRow, MAX_EMBEDDED_XML_BYTES, TEAL_ACCENT,
+    encode_code128b, extract_embedded_xml, verify_pdfa3_facturx_container, Align, BadgeStyle,
+    Color, DocumentMeta, Font, PageSize, PdfA3Attachment, PdfDocument, TableColumn, TableRow,
+    MAX_EMBEDDED_XML_BYTES, TEAL_ACCENT,
 };
 pub use po_doc::{render_purchase_order_pdf, PurchaseOrderDocContext};
 pub use traveler::{render_shop_floor_traveler_pdf, PartDimensionsMm, TravelerContext};

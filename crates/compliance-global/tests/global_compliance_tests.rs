@@ -2724,3 +2724,170 @@ fn rt2_p7_p1_01_india_gst_rejects_sub_1e28_and_out_of_precision_json_floats() {
         let _ = &mut doc;
     }
 }
+
+// ============================================================================
+// RT-2 Regression Test: Brazil SEFAZ NF-e 4.00 Full vNF Formula, indTot="0",
+// and All 9 ChaveAcesso Cross-Checks
+// ============================================================================
+
+#[test]
+fn rt2_br_nfe_full_vnf_formula_indtot_zero_and_all_9_chave_checks() {
+    let a1 = RsaX509Credentials::generate_rsa2048("BR-RT2-TEST", "BOMCAD", "BR", None)
+        .expect("generate self-signed A1");
+    let pack = BrNfePack::new().with_a1_cert(a1.clone());
+
+    let mut inv = make_br_invoice("BR-RT2-001", "8801", br_rj_buyer(), None);
+    inv.lines = vec![TaxInvoiceLine {
+        line_no: 1,
+        part_id: PartId::new("BR-RT2-MOTOR"),
+        description: "Motor Trifasico 15kW".into(),
+        quantity: Decimal::from(1),
+        unit: Unit::Ea,
+        unit_price: Decimal::new(100000, 2), // R$ 1,000.00 -> vIPI=50.00 -> vNF=1050.00
+        line_total: Decimal::ZERO,
+        commodity_code: Some("85015210".into()),
+        tax_category: String::new(),
+        tax_rate: Decimal::ZERO,
+        tax_amount: Decimal::ZERO,
+        withholding_rate: Decimal::ZERO,
+        withholding_amount: Decimal::ZERO,
+    }];
+
+    let art = pack.generate_einvoice(&inv).expect("generate valid BR NF-e");
+    let base_xml = String::from_utf8(art.content.clone()).unwrap();
+    assert!(pack.validate_artifact(&art).unwrap().valid);
+
+    let inf_start = base_xml.find("<infNFe").unwrap();
+    let inf_end = base_xml.find("</infNFe>").unwrap() + "</infNFe>".len();
+    let base_inf = &base_xml[inf_start..inf_end];
+
+    let validate_mutated = |mut_inf: &str| {
+        let signed = resign_nfe_inf(&base_xml, mut_inf, &a1);
+        pack.validate_artifact(&ComplianceArtifact {
+            content: signed.into_bytes(),
+            ..art.clone()
+        })
+        .unwrap()
+    };
+
+    // 1. Full SEFAZ NF-e 4.00 vNF formula:
+    //    vNF = vProd - vDesc - vICMSDeson + vST + vFCPST + vFrete + vSeg + vOutro + vII + vIPI + vIPIDevol
+    //    Baseline vProd=1000.00, vIPI=50.00 -> vNF=1050.00.
+    //    With vICMSDeson=25.00, vFCPST=10.00, vIPIDevol=5.00 -> expected vNF = 1050 - 25 + 10 + 5 = 1040.00.
+    let valid_vnf_inf = base_inf
+        .replacen("<vICMSDeson>0.00</vICMSDeson>", "<vICMSDeson>25.00</vICMSDeson>", 1)
+        .replacen("<vFCPST>0.00</vFCPST>", "<vFCPST>10.00</vFCPST>", 1)
+        .replacen("<vIPIDevol>0.00</vIPIDevol>", "<vIPIDevol>5.00</vIPIDevol>", 1)
+        .replacen("<vNF>1050.00</vNF>", "<vNF>1040.00</vNF>", 1)
+        .replacen("<vPag>1050.00</vPag>", "<vPag>1040.00</vPag>", 1);
+    let rep_vnf_ok = validate_mutated(&valid_vnf_inf);
+    assert!(
+        rep_vnf_ok.valid,
+        "NF-e with non-zero vICMSDeson/vFCPST/vIPIDevol reconciling vNF=1040.00 must validate: {:?}",
+        rep_vnf_ok.errors
+    );
+
+    // Leaving vNF at 1050.00 when vICMSDeson=25.00 MUST FAIL [NFe-Math] ICMSTot/vNF!
+    let bad_vnf_inf = base_inf
+        .replacen("<vICMSDeson>0.00</vICMSDeson>", "<vICMSDeson>25.00</vICMSDeson>", 1);
+    let rep_vnf_bad = validate_mutated(&bad_vnf_inf);
+    assert!(
+        !rep_vnf_bad.valid,
+        "NF-e ignoring vICMSDeson in ICMSTot/vNF MUST fail validation"
+    );
+    assert!(
+        rep_vnf_bad.errors.iter().any(|e| e.contains("ICMSTot/vNF")),
+        "expected ICMSTot/vNF error, got {:?}",
+        rep_vnf_bad.errors
+    );
+
+    // 2. <det><prod><indTot>0</indTot> MUST be excluded from sum_vprod reconciliation against ICMSTot/vProd!
+    let det2_indtot_0 = "\
+<det nItem=\"2\">\
+<prod>\
+<cProd>SAMPLE-NO-TOT</cProd>\
+<cEAN>SEM GTIN</cEAN>\
+<xProd>Amostra Sem Composicao Total</xProd>\
+<NCM>85015210</NCM>\
+<CFOP>6101</CFOP>\
+<uCom>UN</uCom>\
+<qCom>1.0000</qCom>\
+<vUnCom>500.0000</vUnCom>\
+<vProd>500.00</vProd>\
+<cEANTrib>SEM GTIN</cEANTrib>\
+<uTrib>UN</uTrib>\
+<qTrib>1.0000</qTrib>\
+<vUnTrib>500.0000</vUnTrib>\
+<indTot>0</indTot>\
+</prod>\
+<imposto>\
+<vTotTrib>0.00</vTotTrib>\
+<ICMS><ICMS40><orig>0</orig><CST>41</CST></ICMS40></ICMS>\
+<IPI><cEnq>999</cEnq><IPINT><CST>53</CST></IPINT></IPI>\
+<PIS><PISNT><CST>08</CST></PISNT></PIS>\
+<COFINS><COFINSNT><CST>08</CST></COFINSNT></COFINS>\
+</imposto>\
+</det>";
+    let with_indtot_0 = base_inf.replacen("<total>", &format!("{det2_indtot_0}<total>"), 1);
+    let rep_indtot_0 = validate_mutated(&with_indtot_0);
+    assert!(
+        rep_indtot_0.valid,
+        "NF-e item with indTot=0 must NOT be added to sum_vprod: {:?}",
+        rep_indtot_0.errors
+    );
+
+    // Flipping that exact item to indTot=1 without adding 500.00 to ICMSTot/vProd MUST FAIL!
+    let with_indtot_1 = with_indtot_0.replacen("<indTot>0</indTot>", "<indTot>1</indTot>", 1);
+    let rep_indtot_1 = validate_mutated(&with_indtot_1);
+    assert!(
+        !rep_indtot_1.valid,
+        "NF-e item with indTot=1 omitted from ICMSTot/vProd MUST fail validation"
+    );
+    assert!(
+        rep_indtot_1.errors.iter().any(|e| e.contains("ICMSTot/vProd")),
+        "expected ICMSTot/vProd error, got {:?}",
+        rep_indtot_1.errors
+    );
+
+    // 3. All 9 ChaveAcesso cross-checks against <ide> and <emit>:
+    //    cUF, AAMM (from dhEmi), CNPJ, mod, serie, nNF, tpEmis, cNF, cDV!
+    let chave_str = art.fiscal_uuid.as_deref().unwrap();
+    let parts = verify_chave_acesso(chave_str).unwrap();
+
+    let wrong_month = if parts.aamm.ends_with("01") { "02" } else { "01" };
+    let wrong_dhemi = format!("20{}-{wrong_month}-15T10:00:00-03:00", &parts.aamm[..2]);
+    let dh_start = base_inf.find("<dhEmi>").unwrap() + "<dhEmi>".len();
+    let dh_end = base_inf[dh_start..].find("</dhEmi>").unwrap() + dh_start;
+    let orig_dhemi = &base_inf[dh_start..dh_end];
+
+    let wrong_cnf = if parts.cnf == "99999999" { "11111111" } else { "99999999" };
+    let wrong_cdv = (parts.cdv + 1) % 10;
+    let alt_cnpj = compute_cnpj_with_check_digits("556667770001").unwrap();
+
+    let mutations: Vec<(&str, String)> = vec![
+        ("cUF", base_inf.replacen(&format!("<cUF>{}</cUF>", parts.cuf), "<cUF>33</cUF>", 1)),
+        ("dhEmi", base_inf.replacen(orig_dhemi, &wrong_dhemi, 1)),
+        ("CNPJ", base_inf.replacen(&format!("<CNPJ>{}</CNPJ>", parts.cnpj), &format!("<CNPJ>{alt_cnpj}</CNPJ>"), 1)),
+        ("mod", base_inf.replacen("<mod>55</mod>", "<mod>65</mod>", 1)),
+        ("serie", base_inf.replacen("<serie>1</serie>", "<serie>2</serie>", 1)),
+        ("nNF", base_inf.replacen("<nNF>8801</nNF>", "<nNF>8802</nNF>", 1)),
+        ("tpEmis", base_inf.replacen("<tpEmis>1</tpEmis>", "<tpEmis>9</tpEmis>", 1)),
+        ("cNF", base_inf.replacen(&format!("<cNF>{}</cNF>", parts.cnf), &format!("<cNF>{wrong_cnf}</cNF>"), 1)),
+        ("cDV", base_inf.replacen(&format!("<cDV>{}</cDV>", parts.cdv), &format!("<cDV>{wrong_cdv}</cDV>"), 1)),
+    ];
+
+    for (field, mutated_inf) in mutations {
+        let rep = validate_mutated(&mutated_inf);
+        assert!(
+            !rep.valid,
+            "ChaveAcesso mismatch on <{field}> MUST fail validation"
+        );
+        assert!(
+            rep.errors
+                .iter()
+                .any(|e| e.contains("[ChaveAcesso]") && e.contains(field)),
+            "expected [ChaveAcesso] error mentioning '{field}', got {:?}",
+            rep.errors
+        );
+    }
+}

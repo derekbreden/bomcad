@@ -1046,8 +1046,12 @@ pub fn compute_fr_vat_id_from_siren(siren: &str) -> ErpResult<String> {
     Ok(format!("FR{key:02}{s}"))
 }
 
-/// Validates a French TVA intracommunautaire number (`FR` + 2-char key + 9-digit SIREN),
-/// returning `(normalized_vat_id, siren)`.
+/// Official DGFiP / European Commission VIES 34-character alphabet for French TVA check keys
+/// (excludes `I` and `O`).
+const FR_VAT_KEY_ALPHABET: &[u8] = b"0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+/// Validates a French TVA intracommunautaire number (`FR` + 2-char numeric or alphanumeric DGFiP
+/// check key + 9-digit Luhn SIREN), returning `(normalized_vat_id, siren)`.
 pub fn validate_fr_vat_id(vat_id: &str) -> ErpResult<(String, String)> {
     let norm = strip_ws(vat_id).to_ascii_uppercase();
     let re = Regex::new(r"^FR([A-HJ-NP-Z0-9]{2})(\d{9})$").expect("valid FR VAT regex");
@@ -1065,6 +1069,45 @@ pub fn validate_fr_vat_id(vat_id: &str) -> ErpResult<(String, String)> {
         if norm != expected_vat {
             return Err(ErpError::Validation(format!(
                 "invalid French TVA intracommunautaire '{vat_id}': check key does not match SIREN {siren} (expected {expected_vat})"
+            )));
+        }
+    } else {
+        // Official DGFiP alphanumeric ("nouvelle clé") check-key formula:
+        // Alphabet: 0-9, A-H, J-N, P-Z (34 chars, omitting I and O).
+        // If C1 is digit:  S = idx(C1) * 24 + idx(C2) - 10
+        // If C1 is letter: S = idx(C1) * 34 + idx(C2) - 100
+        // Valid iff (SIREN + 1 + S / 11) % 11 == S % 11.
+        let kb = key_str.as_bytes();
+        let v0 = FR_VAT_KEY_ALPHABET
+            .iter()
+            .position(|&b| b == kb[0])
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "invalid French TVA intracommunautaire '{vat_id}': invalid check-key character '{}'",
+                    kb[0] as char
+                ))
+            })?;
+        let v1 = FR_VAT_KEY_ALPHABET
+            .iter()
+            .position(|&b| b == kb[1])
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "invalid French TVA intracommunautaire '{vat_id}': invalid check-key character '{}'",
+                    kb[1] as char
+                ))
+            })?;
+        let s_val = if kb[0].is_ascii_digit() {
+            v0 * 24 + v1 - 10
+        } else {
+            v0 * 34 + v1 - 100
+        };
+        let siren_num: u64 = siren.parse().map_err(|_| {
+            ErpError::Validation(format!("invalid SIREN numeric value '{siren}'"))
+        })?;
+        let s_u64 = s_val as u64;
+        if (siren_num + 1 + (s_u64 / 11)) % 11 != (s_u64 % 11) {
+            return Err(ErpError::Validation(format!(
+                "invalid French TVA intracommunautaire '{vat_id}': alphanumeric DGFiP check key '{key_str}' does not match SIREN {siren}"
             )));
         }
     }
@@ -2270,12 +2313,14 @@ pub fn validate_fec_export(filename: &str, content: &str) -> ValidationReport {
         .and_then(|n| n.to_str())
         .unwrap_or(filename);
     let fname_re = Regex::new(r"^(\d{9})FEC(\d{8})\.txt$").expect("valid FEC filename regex");
+    let mut filename_closing_date: Option<NaiveDate> = None;
     if let Some(caps) = fname_re.captures(base_name) {
         if let Err(e) = validate_siren(&caps[1]) {
             errors.push(format!("[FEC-Filename] {e}"));
         }
-        if let Err(e) = parse_fec_date(&caps[2], "closing date") {
-            errors.push(format!("[FEC-Filename] {e}"));
+        match parse_fec_date(&caps[2], "closing date") {
+            Ok(dt) => filename_closing_date = Some(dt),
+            Err(e) => errors.push(format!("[FEC-Filename] {e}")),
         }
     } else {
         errors.push(format!(
@@ -2302,6 +2347,7 @@ pub fn validate_fec_export(filename: &str, content: &str) -> ValidationReport {
     }
 
     let mut entry_balances: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
+    let mut entry_header_meta: BTreeMap<String, (String, Option<NaiveDate>)> = BTreeMap::new();
     let mut seen_closed_entries: BTreeSet<String> = BTreeSet::new();
     let mut active_entry: Option<String> = None;
     let mut data_rows = 0usize;
@@ -2351,10 +2397,18 @@ pub fn validate_fec_export(filename: &str, content: &str) -> ValidationReport {
         if let Err(e) = &val_date {
             errors.push(format!("[FEC-Row {row_no}] {e}"));
         }
-        if let (Ok(ed), Ok(vd)) = (ec_date, val_date) {
+        let ec_date_ok = ec_date.as_ref().ok().copied();
+        if let (Some(ed), Ok(vd)) = (ec_date_ok, val_date) {
             if vd < ed {
                 errors.push(format!(
                     "[FEC-Row {row_no}] ValidDate ({vd}) precedes EcritureDate ({ed})"
+                ));
+            }
+        }
+        if let (Some(ed), Some(close_dt)) = (ec_date_ok, filename_closing_date) {
+            if ed > close_dt {
+                errors.push(format!(
+                    "[FEC-Row {row_no}] EcritureDate ({ed}) exceeds FEC closing date ({close_dt})"
                 ));
             }
         }
@@ -2364,8 +2418,9 @@ pub fn validate_fec_export(filename: &str, content: &str) -> ValidationReport {
             }
         }
 
-        // Sequential / contiguous EcritureNum check
+        // Sequential / contiguous EcritureNum check + consistent JournalCode & EcritureDate per entry
         let ec_num = cols[2].trim().to_string();
+        let journal_code = cols[0].trim();
         if active_entry.as_deref() != Some(ec_num.as_str()) {
             if let Some(prev) = active_entry.replace(ec_num.clone()) {
                 seen_closed_entries.insert(prev);
@@ -2374,6 +2429,32 @@ pub fn validate_fec_export(filename: &str, content: &str) -> ValidationReport {
                 errors.push(format!(
                     "[FEC-Row {row_no}] non-contiguous EcritureNum '{ec_num}' re-opened after closing"
                 ));
+            }
+        }
+        match entry_header_meta.get_mut(&ec_num) {
+            None => {
+                entry_header_meta.insert(ec_num.clone(), (journal_code.to_string(), ec_date_ok));
+            }
+            Some((first_journal, first_date)) => {
+                if !journal_code.is_empty()
+                    && !first_journal.is_empty()
+                    && journal_code != first_journal.as_str()
+                {
+                    errors.push(format!(
+                        "[FEC-Row {row_no}] EcritureNum '{ec_num}' has inconsistent JournalCode '{journal_code}' (expected '{first_journal}')"
+                    ));
+                }
+                if let Some(ed) = ec_date_ok {
+                    if let Some(first_ed) = *first_date {
+                        if ed != first_ed {
+                            errors.push(format!(
+                                "[FEC-Row {row_no}] EcritureNum '{ec_num}' has inconsistent EcritureDate ({ed}) (expected {first_ed})"
+                            ));
+                        }
+                    } else {
+                        *first_date = Some(ed);
+                    }
+                }
             }
         }
 

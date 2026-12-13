@@ -4,7 +4,7 @@
 //   swift run PlacesDemo --project <folder> --link "<view>[/<name>]" [--appearance light|dark] [--snapshot out.png]
 //
 // `--stock` opens Materials on its Stock tab.
-// `--erp-proof --project <workspace> --out-dir <dir> [--appearance light|dark] [--size WxH]`
+// `--erp-proof --project <workspace> --out-dir <dir> [--appearance light|dark] [--density comfortable|dense] [--size WxH]`
 // captures native macOS screenshots of ErpWorkbenchView backed 100% by the live Rust engine.
 
 import AppKit
@@ -45,6 +45,7 @@ private enum ErpProofRunner {
         var project: String?
         var outDir: String = "."
         var appearance: String = "light"
+        var density: String = "comfortable"
         var size = CGSize(width: 1380, height: 920)
         var prefix: String = "mac-erp"
         var cpqPreset: String? = nil
@@ -60,7 +61,9 @@ private enum ErpProofRunner {
                 case "--out-dir":
                     if let v = rest.popFirst() { outDir = Self.absolute(v) }
                 case "--appearance":
-                    if let v = rest.popFirst() { appearance = v }
+                    if let v = rest.popFirst() { appearance = v.lowercased() }
+                case "--density":
+                    if let v = rest.popFirst() { density = v.lowercased() }
                 case "--prefix":
                     if let v = rest.popFirst() { prefix = v }
                 case "--cpq-preset":
@@ -102,6 +105,7 @@ private enum ErpProofRunner {
             defer: false
         )
         window.title = "Bomcad — Enterprise ERP"
+        window.appearance = app.appearance
         window.isReleasedWhenClosed = false
         window.backgroundColor = .windowBackgroundColor
         window.center()
@@ -116,12 +120,22 @@ private enum ErpProofRunner {
                 let engine = try Engine(cacheDirectory: cacheDir)
                 let project: ProjectInfo = try await engine.call("project.open", ["root": workspace], as: ProjectInfo.self)
                 let tab = TabModel(engine: engine, project: project, view: ViewSpec(view: "erp"))
-                let model = ErpWorkbenchModel(workspacePath: workspace, requests: .engine(engine))
+                let proofDefaultsSuite = "bomcad.erp.proof.\(ProcessInfo.processInfo.processIdentifier)"
+                let proofDefaults = UserDefaults(suiteName: proofDefaultsSuite) ?? .standard
+                let requestedDensity: ErpDensity = args.density == "dense" ? .dense : .comfortable
+                let requestedAppearance: ErpAppearance = args.appearance == "dark" ? .dark : .light
+                let model = ErpWorkbenchModel(
+                    workspacePath: workspace,
+                    requests: .engine(engine),
+                    userDefaults: proofDefaults
+                )
+                model.density = requestedDensity
+                model.appearance = requestedAppearance
+                print("[PROOF] config: density=\(model.density.rawValue) appearance=\(model.appearance.rawValue) size=\(Int(args.size.width))x\(Int(args.size.height))")
                 window.title = "Bomcad — Enterprise ERP (\(project.name))"
                 window.contentView = NSHostingView(
                     rootView: ErpWorkbenchView(tab: tab, model: model)
                         .frame(width: args.size.width, height: args.size.height)
-                        .background(Color(nsColor: .windowBackgroundColor))
                 )
                 try FileManager.default.createDirectory(atPath: args.outDir, withIntermediateDirectories: true)
 

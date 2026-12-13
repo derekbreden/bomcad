@@ -8,7 +8,7 @@ use bomcad_compliance::{
     UsSalesTaxReturn, validate_acuse_cancelacion_xml, validate_fec_export,
 };
 use bomcad_compliance_global::{BrNfePack, InGstPack};
-use bomcad_docs_pdf::extract_embedded_xml;
+use bomcad_docs_pdf::verify_pdfa3_facturx_container;
 use bomcad_configurator::{
     Characteristic, CharacteristicValue, ConfigurationInput, ConfiguratorError,
     ConfiguredQuoteEngine, ConstraintViolation, ExplodedBom, FitCheckResult, GeometryViolation,
@@ -1542,24 +1542,34 @@ fn validate_fr_bytes(
     fmt: &str,
     filename: &str,
     fname_lower: &str,
-    invoice_id_hint: Option<&str>,
+    _invoice_id_hint: Option<&str>,
     bytes: &[u8],
 ) -> ErpResult<ValidationReport> {
-    // Hybrid PDF/A-3b: extract embedded `factur-x.xml` and validate against D16B + Factur-X XSD!
+    // Hybrid PDF/A-3b: verify ISO 19005-3 container, extract embedded `factur-x.xml`, and validate against D16B + Factur-X XSD!
     if bytes.starts_with(b"%PDF-") || fname_lower.ends_with(".pdf") {
-        let (xml_name, xml_bytes) = match extract_embedded_xml(bytes) {
+        let (xml_name, xml_bytes) = match verify_pdfa3_facturx_container(bytes) {
             Ok(extracted) => extracted,
             Err(e) => {
                 return Ok(ValidationReport {
                     valid: false,
                     validator: "pdfa3b-extract".to_string(),
                     errors: vec![format!(
-                        "failed extracting embedded Factur-X XML from PDF/A-3b '{filename}': {e}"
+                        "failed verifying PDF/A-3b Factur-X container '{filename}': {e}"
                     )],
                     warnings: Vec::new(),
                 });
             }
         };
+        if !xml_name.to_ascii_lowercase().ends_with(".xml") {
+            return Ok(ValidationReport {
+                valid: false,
+                validator: "pdfa3b-extract".to_string(),
+                errors: vec![format!(
+                    "embedded Factur-X attachment '{xml_name}' in '{filename}' must be an .xml file"
+                )],
+                warnings: Vec::new(),
+            });
+        }
         let pack = FrFacturXPack::default();
         let artifact = ComplianceArtifact {
             format: "factur-x-en16931-cii-xml".to_string(),
@@ -1593,18 +1603,12 @@ fn validate_fr_bytes(
                 });
             }
         };
+        // Always validate the actual on-disk / supplied DGFiP basename (never substitute metadata hints).
         let base = Path::new(filename)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(filename);
-        let fec_name = if base.contains("FEC") && base.len() >= 24 {
-            base
-        } else if let Some(hint) = invoice_id_hint {
-            if hint.contains("FEC") { hint } else { base }
-        } else {
-            base
-        };
-        return Ok(validate_fec_export(fec_name, content));
+        return Ok(validate_fec_export(base, content));
     }
 
     let pack = FrFacturXPack::default();
@@ -1716,38 +1720,9 @@ fn validate_de_eu_bytes(
 
 pub fn validate_us_sales_tax_return(ret: &UsSalesTaxReturn) -> ValidationReport {
     let mut errors = Vec::new();
+    let mut warnings = Vec::new();
     if ret.currency != Currency::USD {
         errors.push(format!("expected USD currency, got {}", ret.currency));
-    }
-    if ret.total_gross_sales < Decimal::ZERO {
-        errors.push(format!(
-            "total_gross_sales cannot be negative: {}",
-            ret.total_gross_sales
-        ));
-    }
-    if ret.total_exempt_sales < Decimal::ZERO {
-        errors.push(format!(
-            "total_exempt_sales cannot be negative: {}",
-            ret.total_exempt_sales
-        ));
-    }
-    if ret.total_out_of_nexus_sales < Decimal::ZERO {
-        errors.push(format!(
-            "total_out_of_nexus_sales cannot be negative: {}",
-            ret.total_out_of_nexus_sales
-        ));
-    }
-    if ret.total_taxable_sales < Decimal::ZERO {
-        errors.push(format!(
-            "total_taxable_sales cannot be negative: {}",
-            ret.total_taxable_sales
-        ));
-    }
-    if ret.total_tax_due < Decimal::ZERO {
-        errors.push(format!(
-            "total_tax_due cannot be negative: {}",
-            ret.total_tax_due
-        ));
     }
 
     // Header sales partition identity: gross == exempt + out_of_nexus + taxable
@@ -1770,17 +1745,6 @@ pub fn validate_us_sales_tax_return(ret: &UsSalesTaxReturn) -> ValidationReport 
 
     for (idx, line) in ret.lines.iter().enumerate() {
         let label = format!("line[{idx}] ({}/{})", line.state, line.city);
-        if line.gross_sales < Decimal::ZERO
-            || line.exempt_sales < Decimal::ZERO
-            || line.taxable_sales < Decimal::ZERO
-            || line.state_tax < Decimal::ZERO
-            || line.county_tax < Decimal::ZERO
-            || line.city_tax < Decimal::ZERO
-            || line.special_tax < Decimal::ZERO
-            || line.total_tax_due < Decimal::ZERO
-        {
-            errors.push(format!("{label} contains negative sales or tax amount"));
-        }
         let line_sales_sum = line.exempt_sales + line.taxable_sales;
         if line_sales_sum != line.gross_sales {
             errors.push(format!(
@@ -1813,13 +1777,8 @@ pub fn validate_us_sales_tax_return(ret: &UsSalesTaxReturn) -> ValidationReport 
             ret.total_tax_due
         ));
     }
-    if line_exempt_sum > ret.total_exempt_sales {
-        errors.push(format!(
-            "jurisdiction exempt_sales sum ({line_exempt_sum}) exceeds total_exempt_sales ({})",
-            ret.total_exempt_sales
-        ));
-    }
-    let export_exempt = (ret.total_exempt_sales - line_exempt_sum).max(Decimal::ZERO);
+    // `export_exempt` is the signed net of non-US exempt invoices & credit notes.
+    let export_exempt = ret.total_exempt_sales - line_exempt_sum;
     let reconciled_gross = line_gross_sum + ret.total_out_of_nexus_sales + export_exempt;
     if reconciled_gross != ret.total_gross_sales {
         errors.push(format!(
@@ -1827,12 +1786,15 @@ pub fn validate_us_sales_tax_return(ret: &UsSalesTaxReturn) -> ValidationReport 
             ret.total_out_of_nexus_sales, ret.total_gross_sales
         ));
     }
+    if ret.total_tax_due < Decimal::ZERO {
+        warnings.push("net credit-note / refund filing period (negative total_tax_due)".to_string());
+    }
 
     ValidationReport {
         valid: errors.is_empty(),
         validator: "us-sales-tax-return-v1".to_string(),
         errors,
-        warnings: Vec::new(),
+        warnings,
     }
 }
 

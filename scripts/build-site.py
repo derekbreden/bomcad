@@ -3,6 +3,7 @@
 
     python3 scripts/build-site.py
     python3 scripts/build-site.py --credits-only
+    python3 scripts/build-site.py --reference-only
 
 Standard library only. The converter reads what the references use: ATX headings, paragraphs,
 fenced code, tables, nested lists, rules, inline code, links, bold and italics.
@@ -24,7 +25,7 @@ BRAND = ROOT / "app/Brand"
 REPO = "https://github.com/derekbreden/bomcad"
 
 # slug, source, title in the index, one line on what it holds
-PAGES = [
+CAD_PAGES = [
     ("links", "crates/link/LINKS.md", "Links", "Every view a link opens, its options, and how a link is written and read."),
     ("picks", "crates/pick/GRAMMAR.md", "Picks", "The text the app copies when you point at geometry, and how it is read back."),
     ("projects", "crates/project/PROJECT.md", "Projects", "What bomcad reads in a folder: bomcad.toml, the parts catalog, prints, fits, checks, changes and guides."),
@@ -36,6 +37,20 @@ PAGES = [
     ("viewer", "web/viewer/README.md", "Web viewer", "The <bomcad-viewer> element: a scene on your own site, with the same pick text the app copies."),
     ("plugin", "plugin/README.md", "Agent plugin", "First-party plugin: a 3D file viewer and side panel in Antigravity and Codex, and Bomcad's tools in Claude Code."),
 ]
+
+# Hand-authored HTML pages under docs/reference/ preserved on every build.
+STATIC_CAD_PAGES = [
+    ("remote", "Remote access", "Inspect open Mac projects from a phone or tablet over an end-to-end encrypted tunnel."),
+]
+
+ERP_PAGES = [
+    ("erp-architecture", "docs/architecture/SAP-TO-BOMCAD.md", "ERP Architecture", "Progressive formality (Tier 0–4), 22 ERP crates, dual-SAP federation, 7-country compliance, and verified benchmarks."),
+    ("sap-crosswalk", "docs/architecture/SAP-TCODE-CROSSWALK.md", "SAP T-Code Crosswalk", "85+ SAP S/4HANA T-codes & tables and SAP Business One tables mapped 1:1 to BOMCAD."),
+    ("erp-contracts", "docs/architecture/ERP-CONTRACTS.md", "ERP Data & GL Contracts", "Append-only EventStore persistence, canonical GL accounts (1100–6110), RBAC matrix, and compliance boundaries."),
+    ("server-api", "docs/architecture/SERVER-API-CONTRACT.md", "ERP Server & OData API", "Workspace bundle layout, REST/SSE/OData v4 endpoints, RBAC headers, and Browser ERP Workbench contract."),
+]
+
+PAGES = CAD_PAGES + ERP_PAGES
 
 # The web viewer as a site serves it: README's "Files to copy", three.js with its licence, and the
 # sample's assembly beside it.
@@ -70,6 +85,7 @@ def header(prefix, current):
         '<header class="site">\n<div class="bar">\n'
         f'<a class="brand" href="{prefix}"><img src="{prefix}brand/mark.svg" width="22" height="22" alt="">{wordmark()}<span class="visually-hidden">bomcad home</span></a>\n'
         '<nav aria-label="Site">'
+        + item("erp/", "ERP", "erp")
         + item("reference/", "Reference", "reference")
         + item("support/", "Support", "support")
         + f'<a href="{REPO}">GitHub</a>'
@@ -152,20 +168,25 @@ class Markdown:
         return "".join(parts)
 
     def code(self, text):
-        parts, last = [], 0
-        for match in CODE_SPAN.finditer(text):
-            parts.append(self.emphasis(text[last : match.start()]))
+        tokens = []
+
+        def hold(match):
             code = match.group(2)
             if code.startswith(" ") and code.endswith(" ") and code.strip():
                 code = code[1:-1]
-            parts.append("<code>" + html.escape(code, quote=False) + "</code>")
-            last = match.end()
-        parts.append(self.emphasis(text[last:]))
-        return "".join(parts)
+            tokens.append("<code>" + html.escape(code, quote=False) + "</code>")
+            return f"\x00CODE{len(tokens) - 1}\x00"
+
+        held = CODE_SPAN.sub(hold, text)
+        rendered = self.emphasis(held)
+        for idx, snippet in enumerate(tokens):
+            rendered = rendered.replace(f"\x00CODE{idx}\x00", snippet)
+        return rendered
 
     @staticmethod
     def emphasis(text):
         text = html.escape(text, quote=False)
+        text = re.sub(r"&lt;br\s*/?&gt;", "<br>", text)
         text = BOLD.sub(r"<strong>\1</strong>", text)
         return ITALIC.sub(r"<em>\1</em>", text)
 
@@ -240,8 +261,13 @@ class Markdown:
         row = row.strip()
         row = row[1:] if row.startswith("|") else row
         row = row[:-1] if row.endswith("|") else row
-        cells, current, code = [], "", False
-        for ch in row:
+        cells, current, code, idx = [], "", False, 0
+        while idx < len(row):
+            ch = row[idx]
+            if ch == "\\" and not code and idx + 1 < len(row) and row[idx + 1] == "|":
+                current += "|"
+                idx += 2
+                continue
             if ch == "`":
                 code = not code
             if ch == "|" and not code:
@@ -249,6 +275,7 @@ class Markdown:
                 current = ""
             else:
                 current += ch
+            idx += 1
         cells.append(current.strip())
         return cells
 
@@ -372,17 +399,66 @@ def reference_page(slug_name, source, label, summary):
 
 
 def reference_index():
-    rows = "\n".join(
-        f'<li><a href="{slug_name}/">{label}</a><p>{html.escape(summary)}</p></li>' for slug_name, _, label, summary in PAGES
-    )
+    cad_items = [
+        (slug_name, label, summary) for slug_name, _, label, summary in CAD_PAGES
+    ] + [
+        (slug_name, label, summary)
+        for slug_name, label, summary in STATIC_CAD_PAGES
+        if (DOCS / "reference" / slug_name / "index.html").is_file()
+    ]
+    erp_items = [
+        (slug_name, label, summary) for slug_name, _, label, summary in ERP_PAGES
+    ]
+
+    def render_list(items):
+        return "\n".join(
+            f'<li><a href="{slug_name}/">{html.escape(label)}</a><p>{html.escape(summary)}</p></li>'
+            for slug_name, label, summary in items
+        )
+
     main = f"""<main id="content" class="reference">
 <h1>Reference</h1>
-<p class="lead">Explore project files, geometry tools and the links you can share with your agent. The <code>reference</code> tool gives connected agents the formats for projects, rules, links and picks.</p>
-<ul class="index">
-{rows}
+<p class="lead">Explore project files, geometry tools, and the Enterprise ERP &amp; SAP parity architecture. The <code>reference</code> tool gives connected agents the formats for projects, rules, links and picks.</p>
+<section aria-labelledby="hardware-cad-tools" style="margin-top:2.5rem">
+<h2 id="hardware-cad-tools"><a class="anchor" href="#hardware-cad-tools">Hardware &amp; CAD Tools</a></h2>
+<ul class="index" style="margin-top:1rem">
+{render_list(cad_items)}
 </ul>
+</section>
+<section aria-labelledby="enterprise-erp-sap-parity" style="margin-top:3rem">
+<h2 id="enterprise-erp-sap-parity"><a class="anchor" href="#enterprise-erp-sap-parity">Enterprise ERP &amp; SAP Parity</a></h2>
+<p class="soft">Geometry-coupled, event-sourced manufacturing ERP scaling from a plain Git folder to multi-plant SAP S/4HANA &amp; Business One federation. See the <a href="../erp/">ERP overview</a>.</p>
+<ul class="index" style="margin-top:1rem">
+{render_list(erp_items)}
+</ul>
+</section>
 </main>"""
-    return page("Reference · bomcad", "bomcad's formats and tools: links, picks, projects, agent tools, commands, file formats, fit and print.", "../", "reference", main)
+    return page(
+        "Reference · bomcad",
+        "bomcad's formats, CAD geometry tools, and Enterprise ERP & SAP S/4HANA / Business One parity architecture.",
+        "../",
+        "reference",
+        main,
+    )
+
+
+def sync_static_reference_pages(out):
+    """Keep the shared site header synchronized on hand-authored reference pages such as remote/."""
+    site_header = header("../../", "reference")
+    for slug_name, _, _ in STATIC_CAD_PAGES:
+        target = out / slug_name / "index.html"
+        if not target.is_file():
+            continue
+        original = target.read_text()
+        updated = re.sub(
+            r'<header class="site">.*?</header>',
+            lambda _: site_header,
+            original,
+            count=1,
+            flags=re.S,
+        )
+        if updated != original:
+            target.write_text(updated)
 
 
 SOURCE = [
@@ -468,10 +544,16 @@ def update_credits():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--credits-only", action="store_true", help="refresh only the homepage pie chart")
+    parser.add_argument(
+        "--reference-only",
+        action="store_true",
+        help="rebuild only docs/reference/* without modifying docs/index.html or copying assets",
+    )
     options = parser.parse_args()
-    update_credits()
-    if options.credits_only:
-        return
+    if not options.reference_only:
+        update_credits()
+        if options.credits_only:
+            return
 
     out = DOCS / "reference"
     out.mkdir(exist_ok=True)
@@ -480,9 +562,11 @@ def main():
         folder = out / slug_name
         folder.mkdir(exist_ok=True)
         (folder / "index.html").write_text(reference_page(slug_name, source, label, summary))
+    sync_static_reference_pages(out)
     print(f"wrote {len(PAGES) + 1} pages under {out.relative_to(ROOT)}/")
-    copy_brand()
-    copy_viewer()
+    if not options.reference_only:
+        copy_brand()
+        copy_viewer()
 
 
 def copy_brand():

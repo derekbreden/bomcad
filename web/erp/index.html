@@ -1,9 +1,26 @@
 <!doctype html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="light" data-density="comfortable">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>BOMCAD ERP Workbench</title>
+  <script>
+    (function () {
+      try {
+        var root = document.documentElement;
+        var density = localStorage.getItem("bomcad.erp.density");
+        root.setAttribute("data-density", density === "dense" ? "dense" : "comfortable");
+        var mode = localStorage.getItem("bomcad.erp.themeMode");
+        if (mode !== "light" && mode !== "dark" && mode !== "system") {
+          var legacy = localStorage.getItem("bomcad.erp.theme");
+          mode = (legacy === "light" || legacy === "dark") ? legacy : "system";
+        }
+        var dark = mode === "dark" || (mode === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        root.setAttribute("data-theme", dark ? "dark" : "light");
+        root.setAttribute("data-theme-mode", mode);
+      } catch (e) {}
+    })();
+  </script>
   <script type="module" src="/viewer/bomcad-viewer.js"></script>
   <link id="erp-stylesheet" rel="stylesheet" href="./styles.css">
 </head>
@@ -34,19 +51,54 @@
           <span id="workspace-name" class="mono">Connecting…</span>
           <span id="workspace-mode" class="pill-tag">LIVE</span>
         </div>
+        <button id="palette-trigger" class="palette-trigger" type="button" aria-label="Open Command Palette and SAP T-Code launcher (Command K)" title="Command Palette &amp; SAP T-Code Launcher (⌘K / Ctrl+K)">
+          <svg class="palette-trigger-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.8"/>
+            <path d="M10.8 10.8L14 14"/>
+          </svg>
+          <span class="palette-trigger-text">SAP T-Code…</span>
+          <kbd class="kbd">⌘K</kbd>
+        </button>
       </div>
 
       <div class="topbar-right">
+        <div id="density-toggle" class="segmented density-segmented" role="radiogroup" aria-label="Interface density">
+          <button type="button" data-density-mode="comfortable" role="radio" aria-checked="true" aria-label="Comfortable density" title="Comfortable density · Calm reading (D)" class="active">
+            <svg class="seg-icon-svg" width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+              <path d="M2 3.2h10M2 7h10M2 10.8h10"/>
+            </svg>
+            <span class="seg-label">Comfortable</span>
+          </button>
+          <button type="button" data-density-mode="dense" role="radio" aria-checked="false" aria-label="Dense density" title="Dense power mode · Compact zebra tables (D)">
+            <svg class="seg-icon-svg" width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+              <path d="M2 2.5h10M2 5.5h10M2 8.5h10M2 11.5h10"/>
+            </svg>
+            <span class="seg-label">Dense</span>
+          </button>
+        </div>
+
+        <div id="theme-toggle" class="segmented theme-segmented" role="radiogroup" aria-label="Color theme">
+          <button type="button" data-theme-mode="light" role="radio" aria-checked="false" aria-label="Light theme" title="Light theme">
+            <span aria-hidden="true">☀</span>
+          </button>
+          <button type="button" data-theme-mode="dark" role="radio" aria-checked="false" aria-label="Dark theme" title="Dark theme">
+            <span aria-hidden="true">☾</span>
+          </button>
+          <button type="button" data-theme-mode="system" role="radio" aria-checked="true" aria-label="System theme" title="System theme (follow OS appearance)" class="active">
+            <span aria-hidden="true">◐</span>
+          </button>
+        </div>
+
         <label class="control-group" title="Filter active legal entity across views">
           <span class="control-label">Entity</span>
-          <select id="entity-select" class="top-select" aria-label="Active legal entity">
-            <option value="">All Entities</option>
+          <select id="entity-select" class="top-select" aria-label="Active legal entity" title="All legal entities">
+            <option value="" title="All legal entities">All Entities</option>
           </select>
         </label>
 
         <label class="control-group" title="Sets X-Bomcad-Role header on live API requests to test RBAC enforcement">
           <span class="control-label">RBAC Role</span>
-          <select id="role-select" class="top-select" aria-label="Active RBAC role">
+          <select id="role-select" class="top-select" aria-label="Active RBAC role" title="Active RBAC role (X-Bomcad-Role)">
             <option value="admin">Admin</option>
             <option value="engineer">Engineer</option>
             <option value="planner">Planner</option>
@@ -60,15 +112,11 @@
           </select>
         </label>
 
-        <button id="refresh-btn" class="btn btn-subtle btn-sm" type="button" title="Reload current view from live server (R)">
+        <button id="refresh-btn" class="btn btn-subtle btn-sm" type="button" title="Refresh (R)" aria-label="Refresh current view">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
             <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.75v2.75h-2.75"/>
           </svg>
           <span>Refresh</span>
-        </button>
-
-        <button id="theme-toggle" class="icon-btn" type="button" aria-label="Toggle light/dark theme" title="Toggle light/dark theme">
-          <span id="theme-icon" aria-hidden="true">☀</span>
         </button>
       </div>
     </header>
@@ -109,11 +157,11 @@
 
         <div class="nav-group">
           <div class="nav-heading">Command</div>
-          <a class="nav-item" href="#overview" data-route="overview">
+          <a class="nav-item" href="#overview" data-route="overview" title="01 · Executive Overview" aria-label="01 Executive Overview">
             <span class="nav-idx">01</span>
             <span class="nav-label">Executive Overview</span>
           </a>
-          <a class="nav-item" href="#configurator" data-route="configurator">
+          <a class="nav-item" href="#configurator" data-route="configurator" title="02 · 3D Variant CPQ (CU50)" aria-label="02 3D Variant CPQ">
             <span class="nav-idx">02</span>
             <span class="nav-label">3D Variant CPQ</span>
           </a>
@@ -121,15 +169,15 @@
 
         <div class="nav-group">
           <div class="nav-heading">Operations &amp; Supply</div>
-          <a class="nav-item" href="#mrp" data-route="mrp">
+          <a class="nav-item" href="#mrp" data-route="mrp" title="03 · MRP (MD04) &amp; What-If" aria-label="03 MRP MD04 and What-If">
             <span class="nav-idx">03</span>
             <span class="nav-label">MRP (MD04) &amp; What-If</span>
           </a>
-          <a class="nav-item" href="#ledger" data-route="ledger">
+          <a class="nav-item" href="#ledger" data-route="ledger" title="04 · Stock Ledger &amp; HSM (MB51 / MATDOC)" aria-label="04 Stock Ledger and HSM">
             <span class="nav-idx">04</span>
             <span class="nav-label">Stock Ledger &amp; HSM</span>
           </a>
-          <a class="nav-item" href="#eto-ecm" data-route="eto-ecm">
+          <a class="nav-item" href="#eto-ecm" data-route="eto-ecm" title="05 · ETO Projects &amp; 3D ECO (CJ20N / CC01)" aria-label="05 ETO Projects and 3D ECO">
             <span class="nav-idx">05</span>
             <span class="nav-label">ETO Projects &amp; 3D ECO</span>
           </a>
@@ -137,11 +185,11 @@
 
         <div class="nav-group">
           <div class="nav-heading">Finance &amp; Compliance</div>
-          <a class="nav-item" href="#finance" data-route="finance">
+          <a class="nav-item" href="#finance" data-route="finance" title="06 · Journal &amp; Financials (ACDOCA / F.01)" aria-label="06 Journal and Financials">
             <span class="nav-idx">06</span>
             <span class="nav-label">Journal &amp; Financials</span>
           </a>
-          <a class="nav-item" href="#compliance" data-route="compliance">
+          <a class="nav-item" href="#compliance" data-route="compliance" title="07 · Compliance &amp; PDFs (EDOC / DRC)" aria-label="07 Compliance and PDFs">
             <span class="nav-idx">07</span>
             <span class="nav-label">Compliance &amp; PDFs</span>
           </a>
@@ -149,11 +197,11 @@
 
         <div class="nav-group">
           <div class="nav-heading">Federation &amp; Lifecycle</div>
-          <a class="nav-item" href="#sap-atp" data-route="sap-atp">
+          <a class="nav-item" href="#sap-atp" data-route="sap-atp" title="08 · SAP Audit, ATP &amp; Wire (VA01 / OITM / WE02)" aria-label="08 SAP Audit, ATP and Wire">
             <span class="nav-idx">08</span>
             <span class="nav-label">SAP Audit, ATP &amp; Wire</span>
           </a>
-          <a class="nav-item" href="#field" data-route="field">
+          <a class="nav-item" href="#field" data-route="field" title="09 · 3D Field Digital Twin (IE01 / IB51)" aria-label="09 3D Field Digital Twin">
             <span class="nav-idx">09</span>
             <span class="nav-label">3D Field Digital Twin</span>
           </a>
@@ -161,21 +209,28 @@
 
         <div class="nav-group">
           <div class="nav-heading">Shop Floor &amp; Copilots</div>
-          <a class="nav-item" href="#mes" data-route="mes">
+          <a class="nav-item" href="#mes" data-route="mes" title="10 · 3D MES Kiosk (CO11N / MES)" aria-label="10 3D MES Kiosk">
             <span class="nav-idx">10</span>
             <span class="nav-label">3D MES Kiosk</span>
           </a>
-          <a class="nav-item" href="#wms-pm" data-route="wms-pm">
+          <a class="nav-item" href="#wms-pm" data-route="wms-pm" title="11 · WMS &amp; Plant Maint (LT01 / IW31)" aria-label="11 WMS and Plant Maintenance">
             <span class="nav-idx">11</span>
             <span class="nav-label">WMS &amp; Plant Maint</span>
           </a>
-          <a class="nav-item" href="#copilots" data-route="copilots">
+          <a class="nav-item" href="#copilots" data-route="copilots" title="12 · Agentic Copilots (JOULE)" aria-label="12 Agentic Copilots">
             <span class="nav-idx">12</span>
             <span class="nav-label">Agentic Copilots</span>
           </a>
         </div>
 
         <div class="sidebar-footer">
+          <button id="sidebar-collapse-btn" class="sidebar-collapse-btn" type="button" aria-label="Collapse sidebar rail" aria-pressed="false" title="Collapse sidebar rail ([)">
+            <svg class="sidebar-collapse-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10.5 3.5L6 8l4.5 4.5M5.5 3.5L1 8l4.5 4.5"/>
+            </svg>
+            <span class="sidebar-collapse-label">Collapse Rail</span>
+            <kbd class="kbd kbd-hint">[</kbd>
+          </button>
           <div class="sidebar-meta">
             <span class="muted">Actor header</span>
             <code id="actor-badge" class="mono">workbench-admin</code>
@@ -199,7 +254,29 @@
       </main>
     </div>
 
-    <!-- Global Slide-Over Drawer for XML / JSON / Event Inspection -->
+    <!-- Universal ⌘K Command Palette & SAP T-Code Launcher -->
+    <div id="command-palette-backdrop" class="palette-backdrop" hidden></div>
+    <div id="command-palette" class="palette-modal" role="dialog" aria-modal="true" aria-label="Command Palette and SAP T-Code Launcher" hidden>
+      <div class="palette-header">
+        <svg class="palette-search-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.8"/>
+          <path d="M10.8 10.8L14 14"/>
+        </svg>
+        <input id="palette-input" class="palette-input" type="text" autocomplete="off" spellcheck="false" placeholder="Jump to SAP T-Code (MD04, ACDOCA, CU50, MM03, CO11N), module, persona, or part…" aria-label="Search SAP T-codes, modules, personas, entities, and parts">
+        <span id="palette-count" class="palette-count mono"></span>
+        <button id="palette-close" class="icon-btn" type="button" aria-label="Close command palette">✕</button>
+      </div>
+      <div id="palette-results" class="palette-results" role="listbox" aria-label="Command results"></div>
+      <div class="palette-footer">
+        <span><kbd class="kbd">↑</kbd><kbd class="kbd">↓</kbd> Navigate</span>
+        <span><kbd class="kbd">↵</kbd> Launch</span>
+        <span><kbd class="kbd">D</kbd> Density</span>
+        <span><kbd class="kbd">[</kbd> Rail</span>
+        <span><kbd class="kbd">Esc</kbd> Close</span>
+      </div>
+    </div>
+
+    <!-- Global Slide-Over Drawer for XML / JSON / Event / Part 360° Inspection -->
     <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
     <aside id="inspector-drawer" class="drawer" aria-label="Detail Inspector" hidden>
       <div class="drawer-header">

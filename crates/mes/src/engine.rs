@@ -483,6 +483,14 @@ impl MesEngine {
         routing: Option<Routing>,
     ) -> ErpResult<EventEnvelope> {
         require_mes_permission(actor, &order.company, &order.plant)?;
+        if let Some(existing) = self.work_orders.get(&order.id)
+            && (existing.company != order.company || existing.plant != order.plant)
+        {
+            return Err(ErpError::Validation(format!(
+                "work order '{}' is already registered to {}/{}; cannot re-register under {}/{}",
+                order.id, existing.company, existing.plant, order.company, order.plant
+            )));
+        }
         if let Some(ref rtg) = routing {
             rtg.validate()?;
             if rtg.id != order.routing_id {
@@ -618,6 +626,20 @@ impl MesEngine {
             ErpError::NotFound(format!("MES station '{station_id}' not found"))
         })?;
         require_mes_permission(actor, &station.company, &station.plant)?;
+        if let Some(order) = self.work_orders.get(&item.work_order_id) {
+            require_mes_permission(actor, &order.company, &order.plant)?;
+            if order.company != station.company || order.plant != station.plant {
+                return Err(ErpError::Validation(format!(
+                    "work order '{}' ({}/{}) cannot be dispatched to MES station '{}' ({}/{})",
+                    order.id,
+                    order.company,
+                    order.plant,
+                    station.station_id,
+                    station.company,
+                    station.plant
+                )));
+            }
+        }
         item.validate()?;
         if item.work_center_id != station.work_center_id {
             return Err(ErpError::Validation(format!(
@@ -1404,12 +1426,19 @@ impl MesEngine {
         solid_name: impl Into<String>,
         meta: ComponentScanMetadata,
     ) -> ErpResult<GenealogyBindOutcome> {
-        self.ensure_not_blocked_by_ncr(wo_id, Some(parent_serial), meta.routing_step_seq)?;
         let order = self
             .work_orders
             .get(wo_id)
             .cloned()
             .ok_or_else(|| ErpError::NotFound(format!("work order '{wo_id}' not registered in MES")))?;
+        require_mes_permission(actor, &order.company, &order.plant)?;
+        if self.frozen_as_built.contains_key(parent_serial) {
+            return Err(ErpError::Validation(format!(
+                "as-built birth certificate for parent serial '{}' is already frozen; cannot bind additional component '{}'",
+                parent_serial, component_part
+            )));
+        }
+        self.ensure_not_blocked_by_ncr(wo_id, Some(parent_serial), meta.routing_step_seq)?;
         let ts = self.next_event_ts();
         let plant_stream = plant_stream_id(&order.company, &order.plant);
         let expected_plant_version = self
@@ -1828,6 +1857,12 @@ impl MesEngine {
                 ))
             })?;
         require_mes_permission(actor, &order.company, &order.plant)?;
+        if self.frozen_as_built.contains_key(&input.parent_serial) {
+            return Err(ErpError::Validation(format!(
+                "as-built birth certificate for parent serial '{}' is already frozen and cannot be overwritten",
+                input.parent_serial
+            )));
+        }
         self.ensure_not_blocked_by_ncr(&input.work_order_id, Some(&input.parent_serial), None)?;
 
         let unit_execs: Vec<&OperationExecution> = self
@@ -2055,7 +2090,12 @@ impl MesEngine {
                 "mes.operation_started" => {
                     let p: OperationStartedPayload = serde_json::from_value(ev.payload.clone())?;
                     let key = p.execution.key();
-                    let order_ok = self.work_orders.get(&key.work_order_id).is_some_and(|wo| {
+                    if p.execution.company != ev.company
+                        || ev.plant.as_ref() != Some(&p.execution.plant)
+                    {
+                        continue;
+                    }
+                    let order_ok = self.work_orders.get(&key.work_order_id).is_none_or(|wo| {
                         wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
                     });
                     let station_ok =
@@ -2092,7 +2132,7 @@ impl MesEngine {
                 }
                 "mes.operation_paused" => {
                     let p: OperationPausedPayload = serde_json::from_value(ev.payload.clone())?;
-                    let order_ok = self.work_orders.get(&p.key.work_order_id).is_some_and(|wo| {
+                    let order_ok = self.work_orders.get(&p.key.work_order_id).is_none_or(|wo| {
                         wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
                     });
                     let station_ok = self.stations.get(&p.station_id).is_some_and(|st| {
@@ -2137,7 +2177,7 @@ impl MesEngine {
                 }
                 "mes.operation_resumed" => {
                     let p: OperationResumedPayload = serde_json::from_value(ev.payload.clone())?;
-                    let order_ok = self.work_orders.get(&p.key.work_order_id).is_some_and(|wo| {
+                    let order_ok = self.work_orders.get(&p.key.work_order_id).is_none_or(|wo| {
                         wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
                     });
                     let station_ok = self.stations.get(&p.station_id).is_some_and(|st| {
@@ -2194,7 +2234,12 @@ impl MesEngine {
                 "mes.operation_completed" => {
                     let p: OperationCompletedPayload = serde_json::from_value(ev.payload.clone())?;
                     let key = p.execution.key();
-                    let order_ok = self.work_orders.get(&key.work_order_id).is_some_and(|wo| {
+                    if p.execution.company != ev.company
+                        || ev.plant.as_ref() != Some(&p.execution.plant)
+                    {
+                        continue;
+                    }
+                    let order_ok = self.work_orders.get(&key.work_order_id).is_none_or(|wo| {
                         wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
                     });
                     let station_ok =
@@ -2249,7 +2294,7 @@ impl MesEngine {
                     let order_ok = self.work_orders.get(&p.link.work_order_id).is_none_or(|wo| {
                         wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
                     });
-                    if !order_ok {
+                    if !order_ok || self.frozen_as_built.contains_key(&p.link.parent_serial) {
                         continue;
                     }
                     self.genealogy.apply_replayed_link(p.link);
@@ -2345,12 +2390,348 @@ impl MesEngine {
                         continue;
                     }
                     self.frozen_as_built
-                        .insert(p.handoff.parent_serial.clone(), p.handoff);
+                        .entry(p.handoff.parent_serial.clone())
+                        .or_insert(p.handoff);
                 }
                 _ => {}
             }
         }
 
         Ok(events.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DispatchPriority;
+    use bomcad_erp_core::{Currency, InMemoryEventStore, Role, StorageLocation, Unit};
+    use bomcad_ops::{ComponentReservation, WorkCenterId, WorkOrderStatus};
+    use chrono::NaiveDate;
+
+    fn mes_actor(id: &str, company: &str, plant: &str) -> Actor {
+        Actor {
+            id: id.into(),
+            display_name: id.into(),
+            roles: vec![Role::ShopFloorOperator],
+            allowed_companies: vec![CompanyCode::new(company)],
+            allowed_plants: vec![PlantId::new(plant)],
+        }
+    }
+
+    fn sample_wo(id: &str, company: &str, plant: &str) -> WorkOrder {
+        WorkOrder {
+            id: WorkOrderId::new(id),
+            company: CompanyCode::new(company),
+            plant: PlantId::new(plant),
+            part_id: PartId::new("ASM-1"),
+            revision: Revision::new("A"),
+            routing_id: RoutingId::new("RTG-1"),
+            status: WorkOrderStatus::Released,
+            planned_qty: Qty::new(Decimal::ONE, Unit::Ea),
+            completed_qty: Decimal::ZERO,
+            scrapped_qty: Decimal::ZERO,
+            planned_start: NaiveDate::from_ymd_opt(2026, 4, 1).unwrap(),
+            planned_due: NaiveDate::from_ymd_opt(2026, 4, 5).unwrap(),
+            actual_start: None,
+            actual_finish: None,
+            wbs_id: None,
+            git_commit: None,
+            reservations: vec![ComponentReservation {
+                part_id: PartId::new("COMP-A"),
+                storage_location: StorageLocation::new("RAW1"),
+                required_qty: Qty::new(Decimal::from(2), Unit::Ea),
+                issued_qty: Decimal::ZERO,
+                unit_standard_cost: Decimal::from(10),
+                backflush: false,
+            }],
+            confirmations: Vec::new(),
+            currency: Currency::USD,
+            functional_currency: Currency::USD,
+            fx_rate: Decimal::ONE,
+            standard_unit_cost: Decimal::from(50),
+            wip_material_cost: Decimal::ZERO,
+            wip_labor_cost: Decimal::ZERO,
+            wip_machine_cost: Decimal::ZERO,
+            wip_scrapped_cost: Decimal::ZERO,
+            wip_completed_fg_cost: Decimal::ZERO,
+            variance_posted: Decimal::ZERO,
+            wip_functional_balance: Decimal::ZERO,
+        }
+    }
+
+    fn sample_queue_item(wo_id: &str, wc_id: &str) -> StationQueueItem {
+        StationQueueItem {
+            work_order_id: WorkOrderId::new(wo_id),
+            routing_step_seq: 10,
+            work_center_id: WorkCenterId::new(wc_id),
+            part_id: PartId::new("ASM-1"),
+            revision: Revision::new("A"),
+            operation_description: "Assemble".into(),
+            qty: Qty::new(Decimal::ONE, Unit::Ea),
+            setup_target_minutes: Decimal::from(5),
+            run_target_minutes: Decimal::from(15),
+            priority: DispatchPriority::Normal,
+            due_date: NaiveDate::from_ymd_opt(2026, 4, 5).unwrap(),
+            scene_mesh_filename: Some("asm.mesh".into()),
+            highlight_solids: vec!["housing".into()],
+            fit_overlay_targets: Vec::new(),
+            linked_guide: None,
+            status: QueueItemStatus::Queued,
+        }
+    }
+
+    #[test]
+    fn rt4_p1_03_unregistered_wo_operations_survive_replay_and_cross_tenant_wo_hijack_blocked() {
+        let store = InMemoryEventStore::new();
+        let mut engine = MesEngine::new("mes-test");
+        let admin = Actor::system_admin("admin");
+        let us_op = mes_actor("us-op", "US01", "US-01");
+        let de_op = mes_actor("de-op", "DE01", "DE-01");
+
+        let st_us = StationId::new("ST-US-1");
+        let st_de = StationId::new("ST-DE-1");
+        engine
+            .register_station(
+                &store,
+                &us_op,
+                MesStation::new(
+                    st_us.clone(),
+                    "US01",
+                    "US-01",
+                    WorkCenterId::new("WC-1"),
+                    "US Bench",
+                    true,
+                ),
+            )
+            .unwrap();
+        engine
+            .register_station(
+                &store,
+                &de_op,
+                MesStation::new(
+                    st_de.clone(),
+                    "DE01",
+                    "DE-01",
+                    WorkCenterId::new("WC-1"),
+                    "DE Bench",
+                    true,
+                ),
+            )
+            .unwrap();
+
+        let t0 = Utc::now();
+        engine.station_login(&store, &us_op, &st_us, t0).unwrap();
+
+        // 1. Dispatched operation WITHOUT register_work_order must survive full replay!
+        let unreg_wo = WorkOrderId::new("WO-UNREG-1");
+        engine
+            .dispatch_to_station(&store, &us_op, &st_us, sample_queue_item("WO-UNREG-1", "WC-1"))
+            .unwrap();
+        engine
+            .start_operation(
+                &store,
+                &us_op,
+                StartOperationInput {
+                    station_id: st_us.clone(),
+                    work_order_id: unreg_wo.clone(),
+                    routing_step_seq: 10,
+                    parent_serial: None,
+                    started_at: t0 + Duration::minutes(1),
+                    machine_ratio: None,
+                },
+            )
+            .unwrap();
+        engine
+            .pause_operation(
+                &store,
+                &us_op,
+                PauseOperationInput {
+                    work_order_id: unreg_wo.clone(),
+                    routing_step_seq: 10,
+                    parent_serial: None,
+                    paused_at: t0 + Duration::minutes(6),
+                    reason: "tooling check".into(),
+                },
+            )
+            .unwrap();
+        engine
+            .resume_operation(
+                &store,
+                &us_op,
+                ResumeOperationInput {
+                    work_order_id: unreg_wo.clone(),
+                    routing_step_seq: 10,
+                    parent_serial: None,
+                    resumed_at: t0 + Duration::minutes(8),
+                },
+            )
+            .unwrap();
+        engine
+            .complete_operation(
+                &store,
+                &us_op,
+                CompleteOperationInput {
+                    work_order_id: unreg_wo.clone(),
+                    routing_step_seq: 10,
+                    parent_serial: None,
+                    completed_at: t0 + Duration::minutes(18),
+                    good_qty: Decimal::ONE,
+                    scrap_qty: Decimal::ZERO,
+                    actual_setup_minutes_override: None,
+                    actual_machine_minutes_override: None,
+                },
+            )
+            .unwrap();
+
+        let mut replayed = MesEngine::new("mes-replay");
+        replayed.replay_from_store(&store, None).unwrap();
+        let key = ExecutionKey::new(unreg_wo.clone(), None, 10);
+        let ex = replayed
+            .execution(&key)
+            .expect("unregistered-WO operation must be preserved across replay");
+        assert_eq!(ex.status, OperationExecutionStatus::Completed);
+        assert_eq!(ex.pauses.len(), 1);
+        assert_eq!(ex.intervals.len(), 2);
+
+        // 2. Existing-WO ownership enforced in live register_work_order AND dispatch_to_station!
+        engine
+            .register_work_order(&store, &us_op, sample_wo("WO-OWNED-US", "US01", "US-01"), None)
+            .unwrap();
+        let hijack_reg = engine.register_work_order(
+            &store,
+            &de_op,
+            sample_wo("WO-OWNED-US", "DE01", "DE-01"),
+            None,
+        );
+        assert!(
+            matches!(hijack_reg, Err(ErpError::Validation(_))),
+            "cross-company register_work_order hijack must fail, got {hijack_reg:?}"
+        );
+        let hijack_dispatch = engine.dispatch_to_station(
+            &store,
+            &admin,
+            &st_de,
+            sample_queue_item("WO-OWNED-US", "WC-1"),
+        );
+        assert!(
+            matches!(hijack_dispatch, Err(ErpError::Validation(_))),
+            "cross-company dispatch_to_station must fail, got {hijack_dispatch:?}"
+        );
+    }
+
+    #[test]
+    fn rt4_p1_03_frozen_as_built_rejects_post_freeze_genealogy_and_re_export() {
+        let store = InMemoryEventStore::new();
+        let mut engine = MesEngine::new("mes-freeze-test");
+        let op = mes_actor("us-op", "US01", "US-01");
+        let st_id = StationId::new("ST-US-1");
+        let wo_id = WorkOrderId::new("WO-FRZ-1");
+        let parent_sn = SerialNo::new("SN-FRZ-001");
+
+        engine
+            .register_station(
+                &store,
+                &op,
+                MesStation::new(
+                    st_id.clone(),
+                    "US01",
+                    "US-01",
+                    WorkCenterId::new("WC-1"),
+                    "US Bench",
+                    true,
+                ),
+            )
+            .unwrap();
+        engine
+            .register_work_order(&store, &op, sample_wo("WO-FRZ-1", "US01", "US-01"), None)
+            .unwrap();
+        let t0 = Utc::now();
+        engine.station_login(&store, &op, &st_id, t0).unwrap();
+        engine
+            .dispatch_to_station(&store, &op, &st_id, sample_queue_item("WO-FRZ-1", "WC-1"))
+            .unwrap();
+        engine
+            .start_operation(
+                &store,
+                &op,
+                StartOperationInput {
+                    station_id: st_id.clone(),
+                    work_order_id: wo_id.clone(),
+                    routing_step_seq: 10,
+                    parent_serial: Some(parent_sn.clone()),
+                    started_at: t0 + Duration::minutes(1),
+                    machine_ratio: None,
+                },
+            )
+            .unwrap();
+        engine
+            .bind_component_scan(
+                &store,
+                &op,
+                &wo_id,
+                &parent_sn,
+                &PartId::new("COMP-A"),
+                ChildLotOrSerial::Serial {
+                    serial_no: SerialNo::new("CHILD-SN-1"),
+                },
+                Qty::new(Decimal::ONE, Unit::Ea),
+                "comp_a_1",
+            )
+            .unwrap();
+        engine
+            .complete_operation(
+                &store,
+                &op,
+                CompleteOperationInput {
+                    work_order_id: wo_id.clone(),
+                    routing_step_seq: 10,
+                    parent_serial: Some(parent_sn.clone()),
+                    completed_at: t0 + Duration::minutes(15),
+                    good_qty: Decimal::ONE,
+                    scrap_qty: Decimal::ZERO,
+                    actual_setup_minutes_override: None,
+                    actual_machine_minutes_override: None,
+                },
+            )
+            .unwrap();
+
+        let handoff_input = CompleteUnitHandoffInput {
+            work_order_id: wo_id.clone(),
+            parent_serial: parent_sn.clone(),
+            parent_lot_id: None,
+            root_node_id: "root".into(),
+            root_solid_names: vec!["housing".into()],
+            assembly_description: "Test Assembly".into(),
+            completed_at: t0 + Duration::minutes(20),
+        };
+        engine
+            .complete_unit_and_export_as_built(&store, &op, handoff_input.clone())
+            .unwrap();
+
+        // Post-freeze component binding MUST be rejected!
+        let post_bind = engine.bind_component_scan(
+            &store,
+            &op,
+            &wo_id,
+            &parent_sn,
+            &PartId::new("COMP-A"),
+            ChildLotOrSerial::Serial {
+                serial_no: SerialNo::new("CHILD-SN-2"),
+            },
+            Qty::new(Decimal::ONE, Unit::Ea),
+            "comp_a_2",
+        );
+        assert!(
+            matches!(post_bind, Err(ErpError::Validation(ref msg)) if msg.contains("already frozen")),
+            "expected frozen error on post-freeze bind, got {post_bind:?}"
+        );
+
+        // Re-exporting / overwriting an already-frozen parent_serial MUST be rejected!
+        let re_export = engine.complete_unit_and_export_as_built(&store, &op, handoff_input);
+        assert!(
+            matches!(re_export, Err(ErpError::Validation(ref msg)) if msg.contains("already frozen")),
+            "expected frozen error on duplicate export, got {re_export:?}"
+        );
     }
 }

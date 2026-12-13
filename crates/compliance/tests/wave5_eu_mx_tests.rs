@@ -5710,3 +5710,459 @@ fn rt2_p8_p1_02_us_sales_tax_credit_note_nets_filing_return_and_round_trips() {
     let legacy_rep = pack.validate_artifact(&sale_art).unwrap();
     assert!(legacy_rep.valid, "legacy Standard artifact must validate: {legacy_rep:?}");
 }
+
+// ============================================================================
+// RT-2 Regression Tests: MX CFDI 4.0 Complete Annex 20 Cadena Original + Line-Wrapped Base64
+// XMLDSig, and FR DGFiP Alphanumeric VAT Check-Key + FEC Date/Journal Invariants
+// ============================================================================
+
+fn wrap_base64_lines(b64: &str, width: usize) -> String {
+    let mut out = String::with_capacity(b64.len() + b64.len() / width * 5);
+    for (idx, chunk) in b64.as_bytes().chunks(width).enumerate() {
+        if idx > 0 {
+            out.push_str("\n    ");
+        }
+        out.push_str(std::str::from_utf8(chunk).unwrap());
+    }
+    out
+}
+
+fn replace_xml_attr_value(xml: &str, attr_name: &str, new_val: &str) -> String {
+    let needle = format!("{attr_name}=\"");
+    let start = xml.find(&needle).expect("attribute present") + needle.len();
+    let end = xml[start..].find('"').expect("closing quote") + start;
+    format!("{}{}{}", &xml[..start], new_val, &xml[end..])
+}
+
+#[test]
+fn rt2_mx_cfdi_complete_annex20_cadena_original_and_line_wrapped_base64_xmldsig() {
+    let issuer_csd =
+        CsdCredentials::generate_rsa2048("BOMCAD MX RT2", "BMM200101AB1", "30001000000500003416")
+            .expect("generate issuer CSD");
+    let pac_csd =
+        CsdCredentials::generate_rsa2048("PAC SAT RT2", "SAT970701NN3", "30001000000500009999")
+            .expect("generate PAC CSD");
+    let mx_pack = MxCfdiPack::new()
+        .with_csd(issuer_csd.clone())
+        .with_trusted_pac_cert(pac_csd.cert_der_b64.clone());
+
+    let mut inv = TaxInvoice {
+        invoice_id: "MX-RT2-001".into(),
+        series: "F".into(),
+        folio: "7701".into(),
+        kind: InvoiceKind::Standard,
+        company: CompanyCode::from("MX01"),
+        issue_datetime: dt(2026, 6, 15, 12, 0, 0),
+        due_date: NaiveDate::from_ymd_opt(2026, 7, 15).unwrap(),
+        currency: Currency::MXN,
+        fx_rate_to_functional: Decimal::ONE,
+        partner_company: None,
+        seller: mx_seller(),
+        buyer: mx_buyer(),
+        payment_terms: "Net 30".into(),
+        payment_method: "PUE".into(),
+        payment_form: "03".into(),
+        buyer_reference: None,
+        reference_so: None,
+        reference_po: None,
+        wbs_id: None,
+        export_code: Some("01".into()),
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("CFDI-RT2-PART"),
+            description: "Servo Controller Assembly".into(),
+            quantity: dec("2"),
+            unit: Unit::Ea,
+            unit_price: dec("500.00"),
+            line_total: dec("1000.00"),
+            commodity_code: Some("41111900".into()),
+            tax_category: "02".into(),
+            tax_rate: dec("0.16"),
+            tax_amount: dec("160.00"),
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        }],
+        subtotal: Decimal::ZERO,
+        tax_total: Decimal::ZERO,
+        withholding_total: Decimal::ZERO,
+        grand_total: Decimal::ZERO,
+    };
+    mx_pack.calculate_tax(&mut inv).unwrap();
+    let base_art = mx_pack.generate_einvoice(&inv).unwrap();
+    let base_xml = String::from_utf8(base_art.content.clone()).unwrap();
+    assert!(mx_pack.validate_artifact(&base_art).unwrap().valid);
+
+    // 1. P0 attack: injecting <cfdi:CfdiRelacionados> onto an ALREADY-SIGNED CFDI MUST fail Sello verification!
+    let rel_uuid = "11111111-2222-4333-8444-555555555555";
+    let rel_block = format!(
+        "  <cfdi:CfdiRelacionados TipoRelacion=\"04\">\n    <cfdi:CfdiRelacionado UUID=\"{rel_uuid}\"/>\n  </cfdi:CfdiRelacionados>\n"
+    );
+    let injected_xml = base_xml.replacen(
+        "  <cfdi:Emisor ",
+        &format!("{rel_block}  <cfdi:Emisor "),
+        1,
+    );
+    let injected_rep = mx_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: injected_xml.as_bytes().to_vec(),
+            ..base_art.clone()
+        })
+        .unwrap();
+    assert!(
+        !injected_rep.valid,
+        "injecting <cfdi:CfdiRelacionados> onto signed CFDI MUST fail verification (valid: false)"
+    );
+    assert!(
+        injected_rep.errors.iter().any(|e| e.contains("Sello")),
+        "expected cryptographic Sello verification error, got {:?}",
+        injected_rep.errors
+    );
+
+    // 2. Legitimately signed CFDI 4.0 containing ALL Annex 20 elements:
+    //    InformacionGlobal, CfdiRelacionados/CfdiRelacionado, Concepto children (ACuentaTerceros,
+    //    InformacionAduanera, CuentaPredial, Parte + Parte/InformacionAduanera) MUST pass!
+    let full_header_inject = format!(
+        "  <cfdi:InformacionGlobal Periodicidad=\"01\" Meses=\"06\" Año=\"2026\"/>\n{rel_block}"
+    );
+    let concepto_children_inject = "\
+      <cfdi:ACuentaTerceros RfcACuentaTerceros=\"XAXX010101000\" NombreACuentaTerceros=\"TERCERO COMERCIAL SA\" RegimenFiscalACuentaTerceros=\"601\" DomicilioFiscalACuentaTerceros=\"64000\"/>\n\
+      <cfdi:InformacionAduanera NumeroPedimento=\"26  47  3807  6001234\"/>\n\
+      <cfdi:CuentaPredial Numero=\"1234567890\"/>\n\
+      <cfdi:Parte ClaveProdServ=\"41111900\" NoIdentificacion=\"SUB-01\" Cantidad=\"1\" Unidad=\"PZA\" Descripcion=\"Tarjeta controladora\" ValorUnitario=\"250.00\" Importe=\"250.00\">\n\
+        <cfdi:InformacionAduanera NumeroPedimento=\"26  47  3807  6005678\"/>\n\
+      </cfdi:Parte>\n";
+    let mut rich_xml = base_xml.replacen(
+        "  <cfdi:Emisor ",
+        &format!("{full_header_inject}  <cfdi:Emisor "),
+        1,
+    );
+    rich_xml = rich_xml.replacen(
+        "      </cfdi:Impuestos>\n    </cfdi:Concepto>",
+        &format!("      </cfdi:Impuestos>\n{concepto_children_inject}    </cfdi:Concepto>"),
+        1,
+    );
+
+    let rich_cadena = MxCfdiPack::build_cadena_original_from_xml(&rich_xml)
+        .expect("build complete Annex 20 cadena original");
+    // Verify exact SAT XSLT order: InformacionGlobal -> CfdiRelacionados -> Emisor,
+    // and Concepto/Impuestos -> ACuentaTerceros -> InformacionAduanera -> CuentaPredial -> Parte -> Parte/InformacionAduanera.
+    let pos_ig = rich_cadena.find("|01|06|2026|").expect("InformacionGlobal in cadena");
+    let pos_rel = rich_cadena
+        .find(&format!("|04|{rel_uuid}|"))
+        .expect("CfdiRelacionados in cadena");
+    let pos_emisor = rich_cadena.find("|BMM200101AB1|").expect("Emisor in cadena");
+    assert!(pos_ig < pos_rel && pos_rel < pos_emisor);
+
+    let pos_act = rich_cadena
+        .find("|XAXX010101000|TERCERO COMERCIAL SA|601|64000|")
+        .expect("ACuentaTerceros in cadena");
+    let pos_ped1 = rich_cadena
+        .find("|26 47 3807 6001234|")
+        .expect("Concepto InformacionAduanera in cadena");
+    let pos_pred = rich_cadena
+        .find("|1234567890|")
+        .expect("CuentaPredial in cadena");
+    let pos_parte = rich_cadena
+        .find("|41111900|SUB-01|1|PZA|Tarjeta controladora|250.00|250.00|26 47 3807 6005678|")
+        .expect("Parte + Parte/InformacionAduanera in cadena");
+    assert!(pos_act < pos_ped1 && pos_ped1 < pos_pred && pos_pred < pos_parte);
+
+    // Sign rich_xml with issuer CSD and stamp TFD 1.1 WITH @Leyenda AND line-wrapped SelloSAT!
+    let rich_sello = issuer_csd.sign_sha256_base64(&rich_cadena).unwrap();
+    let rich_signed = replace_xml_attr_value(&rich_xml, "Sello", &rich_sello);
+
+    // Stamp TFD 1.1 containing @Leyenda signed with pac_csd.
+    let tfd_uuid = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE";
+    let tfd_fecha = "2026-06-15T12:01:00";
+    let tfd_leyenda = "Comprobante emitido para pruebas SAT";
+    let tfd_cadena = format!(
+        "||1.1|{tfd_uuid}|{tfd_fecha}|SAT970701NN3|{tfd_leyenda}|{rich_sello}|{}||",
+        pac_csd.no_certificado
+    );
+    let sello_sat = pac_csd.sign_sha256_base64(&tfd_cadena).unwrap();
+    let sello_sat_wrapped = wrap_base64_lines(&sello_sat, 44);
+    let tfd_block = format!(
+        "  <cfdi:Complemento>\n    <tfd:TimbreFiscalDigital xmlns:tfd=\"http://www.sat.gob.mx/TimbreFiscalDigital\" xsi:schemaLocation=\"http://www.sat.gob.mx/TimbreFiscalDigital http://www.sat.gob.mx/sitio_internet/cfd/TimbreFiscalDigital/TimbreFiscalDigitalv11.xsd\" Version=\"1.1\" UUID=\"{tfd_uuid}\" FechaTimbrado=\"{tfd_fecha}\" RfcProvCertif=\"SAT970701NN3\" Leyenda=\"{tfd_leyenda}\" SelloCFD=\"{rich_sello}\" NoCertificadoSAT=\"{}\" SelloSAT=\"{sello_sat_wrapped}\"/>\n  </cfdi:Complemento>\n</cfdi:Comprobante>",
+        pac_csd.no_certificado
+    );
+    let stamped_rich = rich_signed.replacen("</cfdi:Comprobante>", &tfd_block, 1);
+    let rich_rep = mx_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: stamped_rich.as_bytes().to_vec(),
+            ..base_art.clone()
+        })
+        .unwrap();
+    assert!(
+        rich_rep.valid,
+        "legitimately signed CFDI with all Annex 20 nodes + TFD @Leyenda + wrapped SelloSAT must validate: {:?}",
+        rich_rep.errors
+    );
+
+    // Tampering TFD @Leyenda without re-signing SelloSAT MUST fail verification!
+    let tampered_leyenda = stamped_rich.replace(tfd_leyenda, "Leyenda alterada por atacante");
+    let tampered_leyenda_rep = mx_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: tampered_leyenda.as_bytes().to_vec(),
+            ..base_art.clone()
+        })
+        .unwrap();
+    assert!(
+        !tampered_leyenda_rep.valid,
+        "tampering TFD @Leyenda must invalidate SelloSAT verification"
+    );
+
+    // 3. Pagos 2.0 SPEI attributes (TipoCadPago, CertPago, CadPago, SelloPago) included in cadena original!
+    let pagos_req = CfdiPaymentSupplementRequest {
+        receipt_id: "MX-PAGO-RT2".into(),
+        series: "P".into(),
+        folio: "9001".into(),
+        issue_datetime: dt(2026, 6, 20, 10, 0, 0),
+        seller: mx_seller(),
+        buyer: mx_buyer(),
+        payments: vec![Pagos20PaymentEntry {
+            fecha_pago: dt(2026, 6, 20, 9, 30, 0),
+            forma_de_pago_p: "03".into(),
+            moneda_p: Currency::MXN,
+            tipo_cambio_p: None,
+            monto: dec("1160.00"),
+            num_operacion: Some("SPEI-2026-001".into()),
+            rfc_emisor_cta_ord: None,
+            nom_banco_ord_ext: None,
+            cta_ordenante: None,
+            rfc_emisor_cta_ben: None,
+            cta_beneficiario: Some("012180001234567890".into()),
+            doctos_relacionados: vec![Pagos20RelatedDocument {
+                id_documento: rel_uuid.into(),
+                serie: Some("F".into()),
+                folio: Some("7701".into()),
+                moneda_dr: Currency::MXN,
+                equivalencia_dr: None,
+                num_parcialidad: 1,
+                imp_saldo_ant: dec("1160.00"),
+                imp_pagado: dec("1160.00"),
+                objeto_imp_dr: "02".into(),
+                taxes: vec![Pagos20RelatedDocTax {
+                    impuesto: "002".into(),
+                    tipo_factor: "Tasa".into(),
+                    tasa_o_cuota: dec("0.16"),
+                    is_withholding: false,
+                    base_override: None,
+                    importe_override: None,
+                }],
+            }],
+        }],
+    };
+    let pagos_art = mx_pack.generate_pagos20_cfdi(&pagos_req).unwrap();
+    let pagos_xml = String::from_utf8(pagos_art.content.clone()).unwrap();
+    let spei_attrs = " TipoCadPago=\"01\" CertPago=\"QUJDRA==\" CadPago=\"||01|SPEI-CHAIN-2026||\" SelloPago=\"U0VMTE8=\"";
+    let pagos_with_spei = pagos_xml.replacen(
+        " CtaBeneficiario=\"012180001234567890\">",
+        &format!(" CtaBeneficiario=\"012180001234567890\"{spei_attrs}>"),
+        1,
+    );
+    // Injecting SPEI attrs without re-signing fails Sello check!
+    assert!(
+        !mx_pack
+            .validate_artifact(&ComplianceArtifact {
+                content: pagos_with_spei.as_bytes().to_vec(),
+                ..pagos_art.clone()
+            })
+            .unwrap()
+            .valid,
+        "injecting Pagos 2.0 SPEI attrs onto signed receipt must fail signature check"
+    );
+    let spei_cadena = MxCfdiPack::build_cadena_original_from_xml(&pagos_with_spei).unwrap();
+    assert!(
+        spei_cadena.contains(&format!(
+            "|012180001234567890|01|QUJDRA==|||01|SPEI-CHAIN-2026|||U0VMTE8=|{rel_uuid}|"
+        )),
+        "Pagos 2.0 cadena must include TipoCadPago|CertPago|CadPago|SelloPago right after CtaBeneficiario and before DoctoRelacionado, got: {spei_cadena}"
+    );
+    let spei_sello = issuer_csd.sign_sha256_base64(&spei_cadena).unwrap();
+    let spei_signed = replace_xml_attr_value(&pagos_with_spei, "Sello", &spei_sello);
+    let spei_rep = mx_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: spei_signed.as_bytes().to_vec(),
+            ..pagos_art
+        })
+        .unwrap();
+    assert!(
+        spei_rep.valid,
+        "re-signed Pagos 2.0 with SPEI attrs must validate: {:?}",
+        spei_rep.errors
+    );
+
+    // 4. P1: Line-wrapped Base64 in enveloped XMLDSig (DigestValue, SignatureValue, X509Certificate)
+    //    AND verify_csd_signature MUST succeed!
+    let cancel_req = CfdiCancellationRequest {
+        rfc_emisor: "BMM200101AB1".into(),
+        fecha: dt(2026, 6, 25, 14, 0, 0),
+        folios: vec![CfdiCancellationFolio {
+            uuid: rel_uuid.into(),
+            motivo: CfdiCancellationMotivo::ErrorsWithoutRelation,
+            folio_sustitucion: None,
+        }],
+    };
+    let cancel_art = mx_pack.generate_cancellation(&cancel_req).unwrap();
+    let mut cancel_xml = String::from_utf8(cancel_art.content).unwrap();
+
+    // Line-wrap ds:DigestValue (re-signing ds:SignedInfo), ds:SignatureValue, and ds:X509Certificate!
+    let dv_open = "<ds:DigestValue>";
+    let dv_close = "</ds:DigestValue>";
+    let dv_s = cancel_xml.find(dv_open).unwrap() + dv_open.len();
+    let dv_e = cancel_xml[dv_s..].find(dv_close).unwrap() + dv_s;
+    let wrapped_dv = format!("\n      {}\n    ", wrap_base64_lines(&cancel_xml[dv_s..dv_e], 20));
+    cancel_xml = format!("{}{}{}", &cancel_xml[..dv_s], wrapped_dv, &cancel_xml[dv_e..]);
+
+    // Re-sign <ds:SignedInfo> (with xmlns:ds per sign_enveloped_xmldsig / C14N) over the wrapped <ds:DigestValue>.
+    let si_s = cancel_xml.find("<ds:SignedInfo>").unwrap();
+    let si_e = cancel_xml[si_s..].find("</ds:SignedInfo>").unwrap() + si_s + "</ds:SignedInfo>".len();
+    let si_with_ns = cancel_xml[si_s..si_e].replacen(
+        "<ds:SignedInfo>",
+        "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">",
+        1,
+    );
+    let c14n_si = bomcad_compliance::xml_util::canonicalize_xml_c14n(&si_with_ns).unwrap();
+    let new_sig = issuer_csd
+        .sign_sha256_base64(std::str::from_utf8(&c14n_si).unwrap())
+        .unwrap();
+    let sv_open = "<ds:SignatureValue>";
+    let sv_close = "</ds:SignatureValue>";
+    let sv_s = cancel_xml.find(sv_open).unwrap() + sv_open.len();
+    let sv_e = cancel_xml[sv_s..].find(sv_close).unwrap() + sv_s;
+    cancel_xml = format!(
+        "{}\n    {}\n  {}",
+        &cancel_xml[..sv_s],
+        wrap_base64_lines(&new_sig, 40),
+        &cancel_xml[sv_e..]
+    );
+
+    let cert_open = "<ds:X509Certificate>";
+    let cert_close = "</ds:X509Certificate>";
+    let cert_s = cancel_xml.find(cert_open).unwrap() + cert_open.len();
+    let cert_e = cancel_xml[cert_s..].find(cert_close).unwrap() + cert_s;
+    let wrapped_cert = format!("\n    {}\n  ", wrap_base64_lines(&cancel_xml[cert_s..cert_e], 64));
+    cancel_xml = format!("{}{}{}", &cancel_xml[..cert_s], wrapped_cert, &cancel_xml[cert_e..]);
+
+    let cancel_rep = verify_cancellation_xml(&cancel_xml).unwrap();
+    assert!(
+        cancel_rep.valid,
+        "line-wrapped Base64 DigestValue, SignatureValue & X509Certificate in XMLDSig must validate: {:?}",
+        cancel_rep.errors
+    );
+
+    // Also verify DigestValue line-wrapping (re-signing SignedInfo over the wrapped DigestValue)
+    // AND verify_csd_signature with line-wrapped Sello & Certificado.
+    assert!(
+        verify_csd_signature(
+            &rich_cadena,
+            &wrap_base64_lines(&rich_sello, 32),
+            &wrap_base64_lines(&issuer_csd.cert_der_b64, 64),
+        )
+        .unwrap(),
+        "verify_csd_signature must strip ASCII whitespace from line-wrapped Base64"
+    );
+}
+
+#[test]
+fn rt2_fr_alphanumeric_vat_check_key_and_fec_date_journal_invariants() {
+    // 1. Official DGFiP alphanumeric French VAT check-key formula ("nouvelle clé"):
+    //    - FRK7399859412: letter+digit valid vector
+    //    - FR4Z123456782: digit+letter valid vector
+    //    - FRAJ732829320: letter+letter valid vector (SIREN 732829320, s=258, (732829320+1+23)%11==5==258%11)
+    assert_eq!(
+        validate_fr_vat_id("FRK7399859412").expect("valid letter+digit FR VAT"),
+        ("FRK7399859412".to_string(), "399859412".to_string())
+    );
+    assert_eq!(
+        validate_fr_vat_id("FR 4Z 123 456 782").expect("valid digit+letter FR VAT"),
+        ("FR4Z123456782".to_string(), "123456782".to_string())
+    );
+    assert_eq!(
+        validate_fr_vat_id("FRAJ732829320").expect("valid letter+letter FR VAT"),
+        ("FRAJ732829320".to_string(), "732829320".to_string())
+    );
+
+    // Invalid alphanumeric check keys MUST be rejected (not bypassed!).
+    for bad in [
+        "FRK8399859412",
+        "FR4Y123456782",
+        "FRAK732829320",
+        "FRAA732829320",
+        "FRIO334175221",
+    ] {
+        assert!(
+            validate_fr_vat_id(bad).is_err(),
+            "invalid alphanumeric FR VAT '{bad}' MUST be rejected by DGFiP check-key formula"
+        );
+    }
+
+    // 2. FEC invariants: EcritureDate <= filename closing date AND consistent JournalCode + EcritureDate per EcritureNum.
+    let header = FEC_HEADERS.join("|");
+    let valid_fec = format!(
+        "{header}\n\
+         VE|Journal Ventes|VE-2026-0001|20261231|411000|Clients|C01|Client SAS|FAC-1|20261231|Vente|1200,00|0,00|||20261231||\n\
+         VE|Journal Ventes|VE-2026-0001|20261231|707000|Ventes|||FAC-1|20261231|Vente|0,00|1200,00|||20261231||\n"
+    );
+    assert!(
+        validate_fec_export("732829320FEC20261231.txt", &valid_fec).valid,
+        "valid FEC up to closing date must pass"
+    );
+
+    // 2a. EcritureDate > closing date (20270102 > 20261231) MUST FAIL!
+    let post_close_fec = format!(
+        "{header}\n\
+         VE|Journal Ventes|VE-2027-0001|20270102|411000|Clients|C01|Client SAS|FAC-2|20270102|Vente|500,00|0,00|||20270102||\n\
+         VE|Journal Ventes|VE-2027-0001|20270102|707000|Ventes|||FAC-2|20270102|Vente|0,00|500,00|||20270102||\n"
+    );
+    let rep_post = validate_fec_export("732829320FEC20261231.txt", &post_close_fec);
+    assert!(
+        !rep_post.valid,
+        "FEC row with EcritureDate > closing date MUST be rejected"
+    );
+    assert!(
+        rep_post.errors.iter().any(|e| e.contains("exceeds FEC closing date")),
+        "expected closing date error, got {:?}",
+        rep_post.errors
+    );
+
+    // 2b. Inconsistent JournalCode within same EcritureNum MUST FAIL!
+    let mixed_journal_fec = format!(
+        "{header}\n\
+         VE|Journal Ventes|VE-2026-0001|20260615|411000|Clients|C01|Client SAS|FAC-1|20260615|Vente|1200,00|0,00|||20260615||\n\
+         BQ|Journal Banque|VE-2026-0001|20260615|707000|Ventes|||FAC-1|20260615|Vente|0,00|1200,00|||20260615||\n"
+    );
+    let rep_journal = validate_fec_export("732829320FEC20261231.txt", &mixed_journal_fec);
+    assert!(
+        !rep_journal.valid,
+        "FEC entry with mixed JournalCode across same EcritureNum MUST be rejected"
+    );
+    assert!(
+        rep_journal
+            .errors
+            .iter()
+            .any(|e| e.contains("inconsistent JournalCode")),
+        "expected inconsistent JournalCode error, got {:?}",
+        rep_journal.errors
+    );
+
+    // 2c. Inconsistent EcritureDate within same EcritureNum MUST FAIL!
+    let mixed_date_fec = format!(
+        "{header}\n\
+         VE|Journal Ventes|VE-2026-0001|20260615|411000|Clients|C01|Client SAS|FAC-1|20260615|Vente|1200,00|0,00|||20260615||\n\
+         VE|Journal Ventes|VE-2026-0001|20260616|707000|Ventes|||FAC-1|20260615|Vente|0,00|1200,00|||20260616||\n"
+    );
+    let rep_date = validate_fec_export("732829320FEC20261231.txt", &mixed_date_fec);
+    assert!(
+        !rep_date.valid,
+        "FEC entry with mixed EcritureDate across same EcritureNum MUST be rejected"
+    );
+    assert!(
+        rep_date
+            .errors
+            .iter()
+            .any(|e| e.contains("inconsistent EcritureDate")),
+        "expected inconsistent EcritureDate error, got {:?}",
+        rep_date.errors
+    );
+}

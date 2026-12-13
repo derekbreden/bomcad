@@ -593,6 +593,20 @@ impl FinanceEngine {
         entry_id: &str,
         date: NaiveDate,
     ) -> ErpResult<PostedJournal> {
+        self.reverse_journal_for_company_with_reason(store, actor, company, entry_id, date, None)
+    }
+
+    /// Posts an exact balanced reversal of a previously posted journal entry in `company` on `date`,
+    /// optionally recording `reason` persistently on the reversal reference and line memos.
+    pub fn reverse_journal_for_company_with_reason(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        company: &CompanyCode,
+        entry_id: &str,
+        date: NaiveDate,
+        reason: Option<&str>,
+    ) -> ErpResult<PostedJournal> {
         let existing = store.query(&EventFilter {
             company: Some(company.clone()),
             aggregate_type: Some("journal".to_string()),
@@ -605,7 +619,7 @@ impl FinanceEngine {
                 "journal entry '{entry_id}' not found for company '{company}'"
             ))
         })?;
-        self.reverse_journal_event(store, actor, orig_ev, entry_id, date)
+        self.reverse_journal_event(store, actor, orig_ev, entry_id, date, reason)
     }
 
     /// Posts an exact balanced reversal of a previously posted journal entry on `date`.
@@ -633,7 +647,7 @@ impl FinanceEngine {
         }
         if existing.len() == 1 {
             let orig_ev = existing.into_iter().next().unwrap();
-            return self.reverse_journal_event(store, actor, orig_ev, entry_id, date);
+            return self.reverse_journal_event(store, actor, orig_ev, entry_id, date, None);
         }
 
         // Multiple companies hold `entry_id`: narrow to companies this actor is authorized to post in.
@@ -655,7 +669,7 @@ impl FinanceEngine {
             })),
             1 => {
                 let orig_ev = authorized.into_iter().next().unwrap();
-                self.reverse_journal_event(store, actor, orig_ev, entry_id, date)
+                self.reverse_journal_event(store, actor, orig_ev, entry_id, date, None)
             }
             _ => {
                 let companies: Vec<String> = authorized
@@ -679,6 +693,7 @@ impl FinanceEngine {
         orig_ev: EventEnvelope,
         entry_id: &str,
         date: NaiveDate,
+        reason: Option<&str>,
     ) -> ErpResult<PostedJournal> {
         let orig_entry: JournalEntry = serde_json::from_value(orig_ev.payload.clone())?;
 
@@ -723,6 +738,16 @@ impl FinanceEngine {
 
         let reversal_id = format!("REV-{entry_id}");
         let mut reversal = orig_entry.reversal(reversal_id, date, &actor.id);
+        if let Some(clean_reason) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            reversal.reference = format!("{} | {clean_reason}", reversal.reference);
+            for line in &mut reversal.lines {
+                if line.memo.trim().is_empty() {
+                    line.memo = format!("REVERSAL: {clean_reason}");
+                } else {
+                    line.memo = format!("{} ({clean_reason})", line.memo);
+                }
+            }
+        }
         if orig_entry.period.period == 13
             && date.year() == orig_entry.period.year
             && date.month() == 12
@@ -791,7 +816,7 @@ impl FinanceEngine {
     ///   regular December period `YYYY-12` is already closed.
     /// - Regular Period 12 postings also verify that year-end adjustment period `YYYY-13` is still
     ///   writable so closing `YYYY-13` locks the year-end checkpoint against retroactive December entries.
-    pub(crate) fn validate_entry_period_writable(
+    pub fn validate_entry_period_writable(
         &self,
         store: &dyn EventStore,
         actor: &Actor,
@@ -1059,4 +1084,103 @@ pub(crate) fn resolve_functional_currency(
     }
     let _ = company;
     Ok(found.unwrap_or(Currency::USD))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_erp_core::{InMemoryEventStore, JournalLine};
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).expect("valid date")
+    }
+
+    fn dec(s: &str) -> Decimal {
+        s.parse::<Decimal>().expect("valid decimal")
+    }
+
+    #[test]
+    fn rt_p1_reverse_journal_persists_reason_and_preserves_period_13_december() {
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("fin-ctrl");
+        let us01 = CompanyCode::new("US01");
+        let engine = FinanceEngine::new("test-fin");
+
+        // Close regular December period 2026-12 while keeping adjustment period 2026-13 open.
+        engine
+            .close_period(&store, &admin, &us01, FiscalPeriod::new(2026, 12).unwrap())
+            .expect("close 2026-12");
+
+        // Post a Period-13 December adjustment entry on 2026-12-31.
+        let p13 = FiscalPeriod::new(2026, 13).unwrap();
+        let entry = JournalEntry {
+            id: "JE-P13-ADJ-01".into(),
+            company: us01.clone(),
+            posting_date: d(2026, 12, 31),
+            document_date: d(2026, 12, 31),
+            period: p13,
+            reference: "AUDIT-ADJ-2026".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            posted_by: admin.id.clone(),
+            lines: vec![
+                JournalLine::debit(
+                    accounts::PAYROLL_EXPENSE,
+                    dec("1500.00"),
+                    Currency::USD,
+                    "Year-end bonus accrual",
+                ),
+                JournalLine::credit(
+                    accounts::ACCOUNTS_PAYABLE,
+                    dec("1500.00"),
+                    Currency::USD,
+                    "Accrued liability",
+                ),
+            ],
+        };
+        engine.post_journal(&store, &admin, entry).expect("post P13 entry");
+
+        // Regular 2026-12 is blocked, while 2026-13 is writable via public validate_entry_period_writable.
+        assert!(
+            engine
+                .validate_entry_period_writable(
+                    &store,
+                    &admin,
+                    &us01,
+                    FiscalPeriod::new(2026, 12).unwrap(),
+                    d(2026, 12, 31),
+                )
+                .is_err()
+        );
+        engine
+            .validate_entry_period_writable(&store, &admin, &us01, p13, d(2026, 12, 31))
+            .expect("P13 must remain writable");
+
+        // Reverse in December (preserving Period 13) with explicit audit reason persisted to store.
+        let rev = engine
+            .reverse_journal_for_company_with_reason(
+                &store,
+                &admin,
+                &us01,
+                "JE-P13-ADJ-01",
+                d(2026, 12, 31),
+                Some("Auditor requested reclassification"),
+            )
+            .expect("P13 December reversal must succeed");
+        assert_eq!(rev.entry.period, p13);
+        assert!(rev.entry.reference.contains("Auditor requested reclassification"));
+        assert!(
+            rev.entry
+                .lines
+                .iter()
+                .all(|l| l.memo.contains("Auditor requested reclassification"))
+        );
+
+        let reloaded = engine.load_journal_entries(&store, &us01).unwrap();
+        let persisted_rev = reloaded
+            .iter()
+            .find(|e| e.id == "REV-JE-P13-ADJ-01")
+            .expect("persisted reversal");
+        assert!(persisted_rev.reference.contains("Auditor requested reclassification"));
+    }
 }

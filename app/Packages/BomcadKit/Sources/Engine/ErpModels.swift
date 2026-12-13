@@ -1267,6 +1267,9 @@ public struct ErpCopilotsReport: Decodable, Hashable, Sendable {
         public let decisionNote: String?
         public let executedBy: String?
         public let executedAt: String?
+        public let executionResult: JSONValue?
+        public let evidence: JSONValue?
+        public let actionPayload: JSONValue?
 
         enum CodingKeys: String, CodingKey {
             case id
@@ -1282,6 +1285,9 @@ public struct ErpCopilotsReport: Decodable, Hashable, Sendable {
             case decisionNote = "decision_note"
             case executedBy = "executed_by"
             case executedAt = "executed_at"
+            case executionResult = "execution_result"
+            case evidence
+            case actionPayload = "action_payload"
         }
 
         public var copilotDisplayName: String {
@@ -1318,6 +1324,23 @@ public struct ErpCopilotsReport: Decodable, Hashable, Sendable {
             default: actionKind
             }
         }
+    }
+
+    public func replacing(proposal updated: Proposal, summary newSummary: QueueSummary) -> ErpCopilotsReport {
+        var next = proposals
+        if let idx = next.firstIndex(where: { $0.id == updated.id }) {
+            next[idx] = updated
+        } else {
+            next.insert(updated, at: 0)
+        }
+        return ErpCopilotsReport(
+            workspace: workspace,
+            source: source,
+            rbac: rbac,
+            summary: newSummary,
+            proposals: next,
+            documents: documents
+        )
     }
 
     public struct PrintableDocument: Decodable, Hashable, Sendable, Identifiable {
@@ -1360,5 +1383,983 @@ public struct ErpPdfExportResult: Decodable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case path, bytes, kind, title, standard
         case embeddedXmlName = "embedded_xml_name"
+    }
+}
+
+// MARK: - erp.copilot_decide (Wave 10 Strict RBAC Human Approval Queue Decision)
+
+/// RBAC roles selectable in the native Mac Approval Queue (`Role::Agent` is fail-closed in Rust).
+public enum ErpRbacRole: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case buyer
+    case accountant
+    case planner
+    case engineer
+    case admin
+    case agent
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .buyer: "Buyer"
+        case .accountant: "Accountant"
+        case .planner: "Planner"
+        case .engineer: "Engineer"
+        case .admin: "Admin"
+        case .agent: "Agent"
+        }
+    }
+
+    public var isAgent: Bool { self == .agent }
+}
+
+/// Live confirmation returned by `erp.copilot_decide` after committing to the SQLite WAL `EventStore`.
+public struct ErpCopilotDecideResult: Decodable, Hashable, Sendable {
+    public let workspace: String
+    public let decision: String
+    public let actor: String
+    public let role: String
+    public let eventsEmitted: Int
+    public let proposal: ErpCopilotsReport.Proposal
+    public let summary: ErpCopilotsReport.QueueSummary
+
+    enum CodingKeys: String, CodingKey {
+        case workspace, decision, actor, role
+        case eventsEmitted = "events_emitted"
+        case proposal, summary
+    }
+}
+
+// MARK: - erp.journal (Wave 10 Live ACDOCA Universal Journal & OB52 12-Period Close Matrix)
+
+/// Live ACDOCA Universal Journal browser & OB52 fiscal period status matrix returned by `erp.journal`.
+public struct ErpJournalReport: Decodable, Hashable, Sendable {
+    public let workspace: String
+    public let mode: String
+    public let fiscalYear: Int
+    public let filters: Filters
+    public let summary: Summary
+    public let entries: [Entry]
+    public let ob52: Ob52Matrix
+
+    enum CodingKeys: String, CodingKey {
+        case workspace, mode
+        case fiscalYear = "fiscal_year"
+        case filters, summary, entries, ob52
+    }
+
+    public struct Filters: Decodable, Hashable, Sendable {
+        public let company: String?
+        public let account: String?
+        public let period: String?
+        public let q: String?
+        public let limit: Int
+    }
+
+    public struct Summary: Decodable, Hashable, Sendable {
+        public let totalEntriesInStore: Int
+        public let matchedEntries: Int
+        public let returnedEntries: Int
+        public let truncated: Bool
+        public let totalLines: Int
+        public let allBalanced: Bool
+        public let unbalancedEntries: Int
+        public let totalsByCurrency: [String: CurrencyTotals]
+        public let totalFunctionalDebits: String?
+        public let totalFunctionalCredits: String?
+        public let difference: String?
+
+        /// Formatted per-currency summary string (never adds amounts across distinct currencies).
+        public var perCurrencyVolumeLabel: String {
+            let sorted = totalsByCurrency.keys.sorted()
+            if sorted.isEmpty {
+                return totalFunctionalDebits ?? "0.00"
+            }
+            if sorted.count == 1, let ccy = sorted.first, let tot = totalsByCurrency[ccy] {
+                return "\(ccy) \(tot.debits)"
+            }
+            return sorted
+                .compactMap { ccy in totalsByCurrency[ccy].map { "\(ccy) \($0.debits)" } }
+                .joined(separator: " · ")
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case totalEntriesInStore = "total_entries_in_store"
+            case matchedEntries = "matched_entries"
+            case returnedEntries = "returned_entries"
+            case truncated
+            case totalLines = "total_lines"
+            case allBalanced = "all_balanced"
+            case unbalancedEntries = "unbalanced_entries"
+            case totalsByCurrency = "totals_by_currency"
+            case totalFunctionalDebits = "total_functional_debits"
+            case totalFunctionalCredits = "total_functional_credits"
+            case difference
+        }
+    }
+
+    public struct CurrencyTotals: Decodable, Hashable, Sendable {
+        public let debits: String
+        public let credits: String
+        public let difference: String
+        public let balanced: Bool
+    }
+
+    public struct Entry: Decodable, Hashable, Sendable, Identifiable {
+        public let id: String
+        public let eventSeq: Int
+        public let eventId: String
+        public let eventType: String
+        public let company: String
+        public let postingDate: String
+        public let documentDate: String
+        public let period: String
+        public let fiscalYear: Int
+        public let periodNo: Int
+        public let reference: String
+        public let postedBy: String
+        public let sourceEventId: String?
+        public let reversesEntryId: String?
+        public let isReversal: Bool
+        public let currency: String
+        public let functionalCurrency: String
+        public let totalDebit: String
+        public let totalCredit: String
+        public let totalFunctionalDebit: String
+        public let totalFunctionalCredit: String
+        public let isBalanced: Bool
+        public let lineCount: Int
+        public let lines: [Line]
+
+        enum CodingKeys: String, CodingKey {
+            case id
+            case eventSeq = "event_seq"
+            case eventId = "event_id"
+            case eventType = "event_type"
+            case company
+            case postingDate = "posting_date"
+            case documentDate = "document_date"
+            case period
+            case fiscalYear = "fiscal_year"
+            case periodNo = "period_no"
+            case reference
+            case postedBy = "posted_by"
+            case sourceEventId = "source_event_id"
+            case reversesEntryId = "reverses_entry_id"
+            case isReversal = "is_reversal"
+            case currency
+            case functionalCurrency = "functional_currency"
+            case totalDebit = "total_debit"
+            case totalCredit = "total_credit"
+            case totalFunctionalDebit = "total_functional_debit"
+            case totalFunctionalCredit = "total_functional_credit"
+            case isBalanced = "is_balanced"
+            case lineCount = "line_count"
+            case lines
+        }
+
+        public struct Line: Decodable, Hashable, Sendable, Identifiable {
+            public let lineNo: Int
+            public let account: String
+            public let accountName: String
+            public let accountType: String
+            public let side: String
+            public let debit: String
+            public let credit: String
+            public let currency: String
+            public let functionalDebit: String
+            public let functionalCredit: String
+            public let functionalCurrency: String
+            public let costCenter: String?
+            public let wbs: String?
+            public let partnerCompany: String?
+            public let partId: String?
+            public let lotId: String?
+            public let memo: String
+
+            public var id: Int { lineNo }
+
+            enum CodingKeys: String, CodingKey {
+                case lineNo = "line_no"
+                case account
+                case accountName = "account_name"
+                case accountType = "account_type"
+                case side, debit, credit, currency
+                case functionalDebit = "functional_debit"
+                case functionalCredit = "functional_credit"
+                case functionalCurrency = "functional_currency"
+                case costCenter = "cost_center"
+                case wbs
+                case partnerCompany = "partner_company"
+                case partId = "part_id"
+                case lotId = "lot_id"
+                case memo
+            }
+        }
+    }
+
+    public struct Ob52Matrix: Decodable, Hashable, Sendable {
+        public let fiscalYear: Int
+        public let nextFiscalYear: Int
+        public let periods: [String]
+        public let companies: [CompanyPeriods]
+
+        enum CodingKeys: String, CodingKey {
+            case fiscalYear = "fiscal_year"
+            case nextFiscalYear = "next_fiscal_year"
+            case periods, companies
+        }
+
+        public struct CompanyPeriods: Decodable, Hashable, Sendable, Identifiable {
+            public let company: String
+            public let legalName: String
+            public let functionalCurrency: String
+            public let fyClosedCount: Int
+            public let fySoftClosedCount: Int
+            public let fyOpenCount: Int
+            public let nextFyP01Status: String
+            public let periods: [PeriodCell]
+
+            public var id: String { company }
+
+            enum CodingKeys: String, CodingKey {
+                case company
+                case legalName = "legal_name"
+                case functionalCurrency = "functional_currency"
+                case fyClosedCount = "fy_closed_count"
+                case fySoftClosedCount = "fy_soft_closed_count"
+                case fyOpenCount = "fy_open_count"
+                case nextFyP01Status = "next_fy_p01_status"
+                case periods
+            }
+        }
+
+        public struct PeriodCell: Decodable, Hashable, Sendable, Identifiable {
+            public let period: String
+            public let fiscalYear: Int
+            public let periodNo: Int
+            public let label: String
+            public let status: String
+            public let postingAllowed: Bool
+            public let entryCount: Int
+            public let closedBy: String?
+            public let closedAt: String?
+
+            public var id: String { period }
+
+            enum CodingKeys: String, CodingKey {
+                case period
+                case fiscalYear = "fiscal_year"
+                case periodNo = "period_no"
+                case label, status
+                case postingAllowed = "posting_allowed"
+                case entryCount = "entry_count"
+                case closedBy = "closed_by"
+                case closedAt = "closed_at"
+            }
+
+            public var statusDisplayName: String {
+                switch status {
+                case "open": "Open"
+                case "soft_closed": "Soft Closed"
+                case "closed": "Closed"
+                default: status.capitalized
+                }
+            }
+        }
+    }
+}
+
+// MARK: - erp.part_360 (Wave 10 Material Master 360°: MM03 · CS03 · CS15 · MATDOC · MD04)
+
+/// Live Material Master 360° dossier returned by `erp.part_360`.
+public struct ErpPart360: Decodable, Hashable, Sendable {
+    public let workspace: String
+    public let partId: String
+    public let meshPath: String?
+    public let meshSource: String?
+    public let parentMeshPath: String?
+    public let parentMeshPartId: String?
+    public let cadSolids: [String]
+    public let materialMaster: MaterialMaster
+    public let bom: Cs03Bom
+    public let whereUsed: [WhereUsedItem]
+    public let stock: StockSection
+    public let openPurchaseOrders: [OpenPurchaseOrder]
+    public let openWorkOrders: [OpenWorkOrder]
+    public let openSalesOrders: [OpenSalesOrder]
+    public let documentsSummary: DocumentsSummary
+    public let md04: Md04Section
+    public let sapAnomalies: [ErpAuditReport.SapAudit.Anomaly]
+    public let sapAnomaliesCount: Int
+
+    public var effectiveMeshPath: String? {
+        if let direct = meshPath, !direct.isEmpty { return direct }
+        if let parent = parentMeshPath, !parent.isEmpty { return parent }
+        return nil
+    }
+
+    public var isUsingParentMesh: Bool {
+        (meshPath == nil || meshPath?.isEmpty == true) && (parentMeshPath != nil && parentMeshPath?.isEmpty == false)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case workspace
+        case partId = "part_id"
+        case meshPath = "mesh_path"
+        case meshSource = "mesh_source"
+        case parentMeshPath = "parent_mesh_path"
+        case parentMeshPartId = "parent_mesh_part_id"
+        case cadSolids = "cad_solids"
+        case materialMaster = "material_master"
+        case bom
+        case whereUsed = "where_used"
+        case stock
+        case openPurchaseOrders = "open_purchase_orders"
+        case openWorkOrders = "open_work_orders"
+        case openSalesOrders = "open_sales_orders"
+        case documentsSummary = "documents_summary"
+        case md04
+        case sapAnomalies = "sap_anomalies"
+        case sapAnomaliesCount = "sap_anomalies_count"
+    }
+
+    public struct MaterialMaster: Decodable, Hashable, Sendable {
+        public let partId: String
+        public let description: String
+        public let kind: String
+        public let materialType: String
+        public let baseUnit: String
+        public let makeOrBuy: String
+        public let inventoryClass: String?
+        public let valuationMethod: String?
+        public let unitCost: String?
+        public let currency: String
+        public let leadDays: Int?
+        public let safetyStock: String?
+        public let lotSizing: String?
+        public let grossWeight: String?
+        public let weightUnit: String?
+        public let plants: [PlantProfile]
+        public let sapB1Mappings: [SapB1Mapping]
+        public let approvedVendors: [ApprovedVendor]
+        public let routings: [PartRouting]
+        public let ecos: [PartEco]
+
+        enum CodingKeys: String, CodingKey {
+            case partId = "part_id"
+            case description, kind
+            case materialType = "material_type"
+            case baseUnit = "base_unit"
+            case makeOrBuy = "make_or_buy"
+            case inventoryClass = "inventory_class"
+            case valuationMethod = "valuation_method"
+            case unitCost = "unit_cost"
+            case currency
+            case leadDays = "lead_days"
+            case safetyStock = "safety_stock"
+            case lotSizing = "lot_sizing"
+            case grossWeight = "gross_weight"
+            case weightUnit = "weight_unit"
+            case plants
+            case sapB1Mappings = "sap_b1_mappings"
+            case approvedVendors = "approved_vendors"
+            case routings, ecos
+        }
+    }
+
+    public struct PlantProfile: Decodable, Hashable, Sendable, Identifiable {
+        public let plant: String
+        public let company: String?
+        public let mrpType: String
+        public let procurementType: String
+        public let makeOrBuy: String
+        public let leadDays: Int
+        public let safetyStock: String
+        public let lotSizing: String
+        public let unitCost: String?
+        public let source: String
+
+        public var id: String { plant }
+
+        enum CodingKeys: String, CodingKey {
+            case plant, company
+            case mrpType = "mrp_type"
+            case procurementType = "procurement_type"
+            case makeOrBuy = "make_or_buy"
+            case leadDays = "lead_days"
+            case safetyStock = "safety_stock"
+            case lotSizing = "lot_sizing"
+            case unitCost = "unit_cost"
+            case source
+        }
+    }
+
+    public struct SapB1Mapping: Decodable, Hashable, Sendable, Identifiable {
+        public let company: String
+        public let plant: String
+        public let itemCode: String
+        public let itemName: String
+        public let corpMatnr: String
+        public let inventoryUom: String
+        public let buyUom: String
+        public let avgPrice: String
+        public let b1OnHand: String
+
+        public var id: String { "\(company):\(plant):\(itemCode)" }
+
+        enum CodingKeys: String, CodingKey {
+            case company, plant
+            case itemCode = "item_code"
+            case itemName = "item_name"
+            case corpMatnr = "corp_matnr"
+            case inventoryUom = "inventory_uom"
+            case buyUom = "buy_uom"
+            case avgPrice = "avg_price"
+            case b1OnHand = "b1_on_hand"
+        }
+    }
+
+    public struct ApprovedVendor: Decodable, Hashable, Sendable, Identifiable {
+        public let vendorId: String?
+        public let vendorName: String
+        public let vendorPartNumber: String?
+        public let unitPrice: String?
+        public let currency: String?
+        public let leadDays: Int?
+        public let poReference: String?
+        public let source: String
+
+        public var id: String { "\(vendorId ?? vendorName):\(poReference ?? vendorPartNumber ?? source)" }
+
+        enum CodingKeys: String, CodingKey {
+            case vendorId = "vendor_id"
+            case vendorName = "vendor_name"
+            case vendorPartNumber = "vendor_part_number"
+            case unitPrice = "unit_price"
+            case currency
+            case leadDays = "lead_days"
+            case poReference = "po_reference"
+            case source
+        }
+    }
+
+    public struct PartRouting: Decodable, Hashable, Sendable, Identifiable {
+        public let routingId: String
+        public let plant: String
+        public let revision: String
+        public let operationCount: Int
+        public let operations: [RoutingOp]
+
+        public var id: String { "\(routingId):\(plant):\(revision)" }
+
+        enum CodingKeys: String, CodingKey {
+            case routingId = "routing_id"
+            case plant, revision
+            case operationCount = "operation_count"
+            case operations
+        }
+
+        public struct RoutingOp: Decodable, Hashable, Sendable, Identifiable {
+            public let seq: Int
+            public let workCenterId: String
+            public let description: String
+            public let setupMinutes: String
+            public let runMinutesPerUnit: String
+            public let queueMinutes: String
+
+            public var id: Int { seq }
+
+            enum CodingKeys: String, CodingKey {
+                case seq
+                case workCenterId = "work_center_id"
+                case description
+                case setupMinutes = "setup_minutes"
+                case runMinutesPerUnit = "run_minutes_per_unit"
+                case queueMinutes = "queue_minutes"
+            }
+        }
+    }
+
+    public struct PartEco: Decodable, Hashable, Sendable, Identifiable {
+        public let ecoId: String
+        public let company: String
+        public let plant: String
+        public let partId: String
+        public let fromRev: String
+        public let toRev: String
+        public let title: String
+        public let status: String
+        public let effectiveDate: String
+
+        public var id: String { ecoId }
+
+        enum CodingKeys: String, CodingKey {
+            case ecoId = "eco_id"
+            case company, plant
+            case partId = "part_id"
+            case fromRev = "from_rev"
+            case toRev = "to_rev"
+            case title, status
+            case effectiveDate = "effective_date"
+        }
+    }
+
+    public struct Cs03Bom: Decodable, Hashable, Sendable {
+        public let parentPartId: String
+        public let componentCount: Int
+        public let rolledUpMaterialCost: String
+        public let components: [BomComponent]
+
+        enum CodingKeys: String, CodingKey {
+            case parentPartId = "parent_part_id"
+            case componentCount = "component_count"
+            case rolledUpMaterialCost = "rolled_up_material_cost"
+            case components
+        }
+
+        public struct BomComponent: Decodable, Hashable, Sendable, Identifiable {
+            public let childPartId: String
+            public let description: String
+            public let qtyPer: String
+            public let unit: String
+            public let scrapRate: String
+            public let makeOrBuy: String
+            public let unitCost: String?
+            public let extendedCost: String?
+            public let onHandQty: String
+            public let availableQty: String
+            public let source: String
+
+            public var id: String { "\(childPartId):\(source)" }
+
+            enum CodingKeys: String, CodingKey {
+                case childPartId = "child_part_id"
+                case description
+                case qtyPer = "qty_per"
+                case unit
+                case scrapRate = "scrap_rate"
+                case makeOrBuy = "make_or_buy"
+                case unitCost = "unit_cost"
+                case extendedCost = "extended_cost"
+                case onHandQty = "on_hand_qty"
+                case availableQty = "available_qty"
+                case source
+            }
+        }
+    }
+
+    public struct WhereUsedItem: Decodable, Hashable, Sendable, Identifiable {
+        public let parentPartId: String
+        public let parentDescription: String
+        public let viaChildPartId: String
+        public let level: Int
+        public let qtyPer: String
+        public let unit: String
+        public let scrapRate: String
+        public let source: String
+
+        public var id: String { "\(level):\(parentPartId):\(viaChildPartId)" }
+
+        enum CodingKeys: String, CodingKey {
+            case parentPartId = "parent_part_id"
+            case parentDescription = "parent_description"
+            case viaChildPartId = "via_child_part_id"
+            case level
+            case qtyPer = "qty_per"
+            case unit
+            case scrapRate = "scrap_rate"
+            case source
+        }
+    }
+
+    public struct StockSection: Decodable, Hashable, Sendable {
+        public let totalOnHand: String
+        public let totalReserved: String
+        public let totalAvailable: String
+        public let totalUnrestricted: String
+        public let totalQStock: String
+        public let totalQuarantine: String
+        public let totalInTransit: String
+        public let totalBlocked: String
+        public let fifoLayerCount: Int
+        public let valuationByCurrency: [String: String]
+        public let byCompany: [CompanyStock]
+        public let positions: [StockPosition]
+        public let fifoLayers: [FifoLayer]
+        public let recentMovements: [StockMovement]
+
+        enum CodingKeys: String, CodingKey {
+            case totalOnHand = "total_on_hand"
+            case totalReserved = "total_reserved"
+            case totalAvailable = "total_available"
+            case totalUnrestricted = "total_unrestricted"
+            case totalQStock = "total_q_stock"
+            case totalQuarantine = "total_quarantine"
+            case totalInTransit = "total_in_transit"
+            case totalBlocked = "total_blocked"
+            case fifoLayerCount = "fifo_layer_count"
+            case valuationByCurrency = "valuation_by_currency"
+            case byCompany = "by_company"
+            case positions
+            case fifoLayers = "fifo_layers"
+            case recentMovements = "recent_movements"
+        }
+
+        public struct CompanyStock: Decodable, Hashable, Sendable, Identifiable {
+            public let company: String
+            public let legalName: String
+            public let currency: String
+            public let unrestricted: String
+            public let reserved: String
+            public let available: String
+            public let qStock: String
+            public let quarantine: String
+            public let inTransit: String
+            public let blocked: String
+            public let totalOnHand: String
+            public let fifoLayerValue: String
+            public let totalValue: String
+
+            public var id: String { company }
+
+            enum CodingKeys: String, CodingKey {
+                case company
+                case legalName = "legal_name"
+                case currency, unrestricted, reserved, available
+                case qStock = "q_stock"
+                case quarantine
+                case inTransit = "in_transit"
+                case blocked
+                case totalOnHand = "total_on_hand"
+                case fifoLayerValue = "fifo_layer_value"
+                case totalValue = "total_value"
+            }
+        }
+
+        public struct StockPosition: Decodable, Hashable, Sendable, Identifiable {
+            public let company: String
+            public let plant: String
+            public let storageLocation: String
+            public let bucket: String
+            public let wbsId: String?
+            public let lotId: String?
+            public let serialNo: String?
+            public let onHand: String
+            public let reserved: String
+            public let available: String
+            public let unit: String
+            public let inventoryClass: String
+            public let valuationMethod: String
+            public let glAccount: String
+            public let totalValue: String
+            public let averageUnitCost: String?
+            public let currency: String
+            public let fifoLayersCount: Int
+            public let fifoLayers: [FifoLayer]
+
+            public var id: String {
+                [company, plant, storageLocation, bucket, lotId ?? "", serialNo ?? ""].joined(separator: "|")
+            }
+
+            enum CodingKeys: String, CodingKey {
+                case company, plant
+                case storageLocation = "storage_location"
+                case bucket
+                case wbsId = "wbs_id"
+                case lotId = "lot_id"
+                case serialNo = "serial_no"
+                case onHand = "on_hand"
+                case reserved, available, unit
+                case inventoryClass = "inventory_class"
+                case valuationMethod = "valuation_method"
+                case glAccount = "gl_account"
+                case totalValue = "total_value"
+                case averageUnitCost = "average_unit_cost"
+                case currency
+                case fifoLayersCount = "fifo_layers_count"
+                case fifoLayers = "fifo_layers"
+            }
+        }
+
+        public struct FifoLayer: Decodable, Hashable, Sendable, Identifiable {
+            public let company: String
+            public let plant: String
+            public let storageLocation: String
+            public let bucket: String
+            public let layerId: String
+            public let receivedAt: String
+            public let sourceEventId: String
+            public let lotId: String?
+            public let serialNo: String?
+            public let unitCost: String
+            public let remainingQty: String
+            public let remainingValue: String
+            public let currency: String
+
+            public var id: String { "\(company):\(plant):\(layerId)" }
+
+            enum CodingKeys: String, CodingKey {
+                case company, plant
+                case storageLocation = "storage_location"
+                case bucket
+                case layerId = "layer_id"
+                case receivedAt = "received_at"
+                case sourceEventId = "source_event_id"
+                case lotId = "lot_id"
+                case serialNo = "serial_no"
+                case unitCost = "unit_cost"
+                case remainingQty = "remaining_qty"
+                case remainingValue = "remaining_value"
+                case currency
+            }
+        }
+
+        public struct StockMovement: Decodable, Hashable, Sendable, Identifiable {
+            public let eventSeq: Int
+            public let eventId: String
+            public let eventType: String
+            public let company: String
+            public let plant: String?
+            public let postingDate: String
+            public let movementType: String
+            public let sapCode: String
+            public let qty: String
+            public let unit: String
+            public let totalValue: String
+            public let currency: String
+            public let reference: String
+            public let orderId: String?
+            public let lotId: String?
+            public let serialNo: String?
+            public let isReversed: Bool
+
+            public var id: String { eventId }
+
+            enum CodingKeys: String, CodingKey {
+                case eventSeq = "event_seq"
+                case eventId = "event_id"
+                case eventType = "event_type"
+                case company, plant
+                case postingDate = "posting_date"
+                case movementType = "movement_type"
+                case sapCode = "sap_code"
+                case qty, unit
+                case totalValue = "total_value"
+                case currency, reference
+                case orderId = "order_id"
+                case lotId = "lot_id"
+                case serialNo = "serial_no"
+                case isReversed = "is_reversed"
+            }
+        }
+    }
+
+    public struct OpenPurchaseOrder: Decodable, Hashable, Sendable, Identifiable {
+        public let poId: String
+        public let company: String?
+        public let plant: String
+        public let vendorId: String?
+        public let vendorName: String?
+        public let status: String
+        public let lineNo: Int
+        public let orderedQty: String
+        public let receivedQty: String
+        public let openQty: String
+        public let unit: String
+        public let unitPrice: String?
+        public let currency: String?
+        public let expectedDelivery: String?
+        public let wbsId: String?
+        public let source: String
+
+        public var id: String { "\(poId):\(lineNo):\(source)" }
+
+        enum CodingKeys: String, CodingKey {
+            case poId = "po_id"
+            case company, plant
+            case vendorId = "vendor_id"
+            case vendorName = "vendor_name"
+            case status
+            case lineNo = "line_no"
+            case orderedQty = "ordered_qty"
+            case receivedQty = "received_qty"
+            case openQty = "open_qty"
+            case unit
+            case unitPrice = "unit_price"
+            case currency
+            case expectedDelivery = "expected_delivery"
+            case wbsId = "wbs_id"
+            case source
+        }
+    }
+
+    public struct OpenWorkOrder: Decodable, Hashable, Sendable, Identifiable {
+        public let woId: String
+        public let company: String?
+        public let plant: String
+        public let assemblyPartId: String
+        public let role: String
+        public let status: String
+        public let plannedQty: String
+        public let completedOrIssuedQty: String
+        public let openQty: String
+        public let unit: String
+        public let plannedStart: String?
+        public let plannedDue: String
+        public let wbsId: String?
+        public let source: String
+
+        public var id: String { "\(woId):\(role):\(source)" }
+
+        enum CodingKeys: String, CodingKey {
+            case woId = "wo_id"
+            case company, plant
+            case assemblyPartId = "assembly_part_id"
+            case role, status
+            case plannedQty = "planned_qty"
+            case completedOrIssuedQty = "completed_or_issued_qty"
+            case openQty = "open_qty"
+            case unit
+            case plannedStart = "planned_start"
+            case plannedDue = "planned_due"
+            case wbsId = "wbs_id"
+            case source
+        }
+    }
+
+    public struct OpenSalesOrder: Decodable, Hashable, Sendable, Identifiable {
+        public let soId: String
+        public let company: String?
+        public let plant: String?
+        public let customerId: String?
+        public let status: String
+        public let lineNo: Int?
+        public let orderedQty: String
+        public let shippedQty: String
+        public let openQty: String
+        public let unit: String
+        public let netUnitPrice: String?
+        public let currency: String?
+        public let requestedDeliveryDate: String?
+        public let wbsId: String?
+        public let source: String
+
+        public var id: String { "\(soId):\(lineNo ?? 0):\(source)" }
+
+        enum CodingKeys: String, CodingKey {
+            case soId = "so_id"
+            case company, plant
+            case customerId = "customer_id"
+            case status
+            case lineNo = "line_no"
+            case orderedQty = "ordered_qty"
+            case shippedQty = "shipped_qty"
+            case openQty = "open_qty"
+            case unit
+            case netUnitPrice = "net_unit_price"
+            case currency
+            case requestedDeliveryDate = "requested_delivery_date"
+            case wbsId = "wbs_id"
+            case source
+        }
+    }
+
+    public struct DocumentsSummary: Decodable, Hashable, Sendable {
+        public let openPoCount: Int
+        public let totalPoCount: Int
+        public let openPoQty: String
+        public let openWoCount: Int
+        public let totalWoCount: Int
+        public let openWoQty: String
+        public let openSoCount: Int
+        public let totalSoCount: Int
+        public let openSoQty: String
+
+        enum CodingKeys: String, CodingKey {
+            case openPoCount = "open_po_count"
+            case totalPoCount = "total_po_count"
+            case openPoQty = "open_po_qty"
+            case openWoCount = "open_wo_count"
+            case totalWoCount = "total_wo_count"
+            case openWoQty = "open_wo_qty"
+            case openSoCount = "open_so_count"
+            case totalSoCount = "total_so_count"
+            case openSoQty = "open_so_qty"
+        }
+    }
+
+    public struct Md04Section: Decodable, Hashable, Sendable {
+        public let hasMrpData: Bool
+        public let planningDate: String?
+        public let plant: String?
+        public let llc: Int?
+        public let safetyStock: String
+        public let startingStock: String
+        public let projectedEndingAvailable: String
+        public let minAvailableQty: String
+        public let totalDemandQty: String
+        public let totalSupplyQty: String
+        public let plannedOrdersCount: Int
+        public let exceptionsCount: Int
+        public let plannedOrders: [ErpMrpReport.PlannedOrder]
+        public let exceptions: [ErpMrpReport.MrpException]
+        public let rows: [PartMd04Row]
+        public let lists: [ErpMrpReport.Md04List]
+        public let orderCtps: [ErpMrpReport.OrderCtp]
+
+        enum CodingKeys: String, CodingKey {
+            case hasMrpData = "has_mrp_data"
+            case planningDate = "planning_date"
+            case plant, llc
+            case safetyStock = "safety_stock"
+            case startingStock = "starting_stock"
+            case projectedEndingAvailable = "projected_ending_available"
+            case minAvailableQty = "min_available_qty"
+            case totalDemandQty = "total_demand_qty"
+            case totalSupplyQty = "total_supply_qty"
+            case plannedOrdersCount = "planned_orders_count"
+            case exceptionsCount = "exceptions_count"
+            case plannedOrders = "planned_orders"
+            case exceptions, rows, lists
+            case orderCtps = "order_ctps"
+        }
+    }
+
+    public struct PartMd04Row: Decodable, Hashable, Sendable, Identifiable {
+        public let plant: String
+        public let date: String
+        public let kind: String
+        public let referenceId: String
+        public let changeQty: String
+        public let availableQty: String
+        public let exceptionKinds: [String]
+
+        public var id: String { "\(plant)|\(date)|\(kind)|\(referenceId)|\(changeQty)|\(availableQty)" }
+
+        enum CodingKeys: String, CodingKey {
+            case plant, date, kind
+            case referenceId = "reference_id"
+            case changeQty = "change_qty"
+            case availableQty = "available_qty"
+            case exceptionKinds = "exception_kinds"
+        }
+
+        public var kindDisplayName: String {
+            switch kind {
+            case "stock": "Opening Stock"
+            case "po_receipt": "PO Receipt"
+            case "wo_receipt": "WO Receipt"
+            case "sto_receipt": "STO Receipt"
+            case "sales_order": "Sales Order"
+            case "eto_wbs": "ETO WBS"
+            case "forecast": "Forecast"
+            case "dependent_demand": "Dep. Demand"
+            case "planned_make": "Planned Make"
+            case "planned_buy": "Planned Buy"
+            case "planned_transfer": "Planned STO"
+            default: kind
+            }
+        }
     }
 }

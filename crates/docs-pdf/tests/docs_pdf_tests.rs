@@ -6,10 +6,11 @@ use std::process::Command;
 use bomcad_docs_pdf::{
     extract_embedded_xml, render_coc_pdf, render_commercial_invoice_pdf,
     render_hybrid_facturx_pdf, render_packing_slip_pdf, render_purchase_order_pdf,
-    render_shop_floor_traveler_pdf, AsBuiltComponentLot, CertificateOfConformanceData,
-    CommercialInvoiceData, CommercialInvoiceLine, CustomsParty, HandlingUnit, HybridInvoiceOptions,
-    Incoterm, PackingSlipData, PackingSlipLine, PartDimensionsMm, PartyAddress, PdfError,
-    PurchaseOrderDocContext, QaSignOff, SellerBankDetails, TravelerContext,
+    render_shop_floor_traveler_pdf, verify_pdfa3_facturx_container, AsBuiltComponentLot,
+    CertificateOfConformanceData, CommercialInvoiceData, CommercialInvoiceLine, CustomsParty,
+    HandlingUnit, HybridInvoiceOptions, Incoterm, PackingSlipData, PackingSlipLine,
+    PartDimensionsMm, PartyAddress, PdfError, PurchaseOrderDocContext, QaSignOff,
+    SellerBankDetails, TravelerContext,
 };
 use bomcad_erp_core::{
     Actor, CompanyCode, Currency, InMemoryEventStore, InvoiceKind, LotId, PartId, PartyTaxInfo,
@@ -109,9 +110,11 @@ fn assert_valid_pdf17_structure(pdf: &[u8]) -> ParsedPdfStats {
         obj_offsets.push((obj_num, off));
     }
 
-    // Collect /Type /Page count and Flate-decompress all page content streams.
+    // Collect /Type /Page count, exact /Contents stream refs, and verify embedded TrueType fonts.
     let mut page_count = 0usize;
-    let mut decompressed_page_streams = Vec::new();
+    let mut page_content_objs = Vec::new();
+    let mut embedded_ttf_count = 0usize;
+    let mut obj_slices: BTreeMap<usize, &[u8]> = BTreeMap::new();
 
     for (idx, &(obj_num, off)) in obj_offsets.iter().enumerate() {
         let next_off = obj_offsets
@@ -119,33 +122,78 @@ fn assert_valid_pdf17_structure(pdf: &[u8]) -> ParsedPdfStats {
             .map(|&(_, o)| o)
             .unwrap_or(xref_offset);
         let slice = &pdf[off..next_off];
+        obj_slices.insert(obj_num, slice);
+
         if slice.windows(b"/Type /Page ".len()).any(|w| w == b"/Type /Page ")
             || slice.windows(b"/Type /Page\n".len()).any(|w| w == b"/Type /Page\n")
         {
             page_count += 1;
+            if let Some(pos) = slice.windows(b"/Contents ".len()).position(|w| w == b"/Contents ") {
+                let after = std::str::from_utf8(&slice[pos + b"/Contents ".len()..])
+                    .expect("ASCII after /Contents");
+                let content_id: usize = after
+                    .split_whitespace()
+                    .next()
+                    .expect("page /Contents obj id")
+                    .parse()
+                    .expect("valid /Contents obj id");
+                page_content_objs.push(content_id);
+            }
         }
-        // Page streams have `/Filter /FlateDecode /Length` without `/Type /EmbeddedFile` and without `/N 3`.
-        let is_page_stream = slice.windows(b"/Filter /FlateDecode".len()).any(|w| w == b"/Filter /FlateDecode")
-            && !slice.windows(b"/EmbeddedFile".len()).any(|w| w == b"/EmbeddedFile")
-            && !slice.windows(b"/N 3".len()).any(|w| w == b"/N 3");
-        if is_page_stream {
+        // Verify embedded TrueType `/FontFile2` streams Flate-decompress cleanly to valid sfnt binaries.
+        if slice.windows(b"/Length1 ".len()).any(|w| w == b"/Length1 ")
+            && slice.windows(b"/Filter /FlateDecode".len()).any(|w| w == b"/Filter /FlateDecode")
+        {
             let stream_pos = slice
                 .windows(b"stream\n".len())
                 .position(|w| w == b"stream\n")
-                .expect("stream keyword in Flate object");
+                .expect("stream keyword in FontFile2 object");
             let data_start = stream_pos + b"stream\n".len();
             let end_pos = slice[data_start..]
                 .windows(b"\nendstream".len())
                 .position(|w| w == b"\nendstream")
-                .expect("endstream marker");
+                .expect("endstream marker in FontFile2");
             let compressed = &slice[data_start..data_start + end_pos];
             let mut dec = ZlibDecoder::new(compressed);
-            let mut text = String::new();
-            dec.read_to_string(&mut text).unwrap_or_else(|e| {
-                panic!("failed to Flate-decompress page content stream in obj {obj_num}: {e}")
-            });
-            decompressed_page_streams.push(text);
+            let mut raw_ttf = Vec::new();
+            dec.read_to_end(&mut raw_ttf)
+                .unwrap_or_else(|e| panic!("failed to decompress /FontFile2 in obj {obj_num}: {e}"));
+            assert!(
+                raw_ttf.starts_with(&[0x00, 0x01, 0x00, 0x00]),
+                "embedded /FontFile2 in obj {obj_num} must be a valid TrueType sfnt binary"
+            );
+            embedded_ttf_count += 1;
         }
+    }
+
+    assert!(
+        embedded_ttf_count >= 3,
+        "every generated PDF must embed all 3 TrueType fonts (LiberationSans-Regular, Bold, Mono), found {embedded_ttf_count}"
+    );
+
+    let mut decompressed_page_streams = Vec::with_capacity(page_content_objs.len());
+    for obj_num in page_content_objs {
+        let slice = obj_slices[&obj_num];
+        assert!(
+            slice.windows(b"/Filter /FlateDecode".len()).any(|w| w == b"/Filter /FlateDecode"),
+            "page content stream obj {obj_num} must be Flate-compressed"
+        );
+        let stream_pos = slice
+            .windows(b"stream\n".len())
+            .position(|w| w == b"stream\n")
+            .expect("stream keyword in Flate object");
+        let data_start = stream_pos + b"stream\n".len();
+        let end_pos = slice[data_start..]
+            .windows(b"\nendstream".len())
+            .position(|w| w == b"\nendstream")
+            .expect("endstream marker");
+        let compressed = &slice[data_start..data_start + end_pos];
+        let mut dec = ZlibDecoder::new(compressed);
+        let mut text = String::new();
+        dec.read_to_string(&mut text).unwrap_or_else(|e| {
+            panic!("failed to Flate-decompress page content stream in obj {obj_num}: {e}")
+        });
+        decompressed_page_streams.push(text);
     }
 
     assert!(page_count >= 1, "PDF must have at least 1 page");
@@ -160,6 +208,129 @@ fn assert_valid_pdf17_structure(pdf: &[u8]) -> ParsedPdfStats {
         object_count: size - 1,
         decompressed_page_streams,
     }
+}
+
+/// Builds a minimal valid 128-byte ICC profile header (`acsp` at offset 36..40) for synthetic PDF/A-3b tests.
+fn synthetic_valid_icc_profile() -> Vec<u8> {
+    let mut icc = vec![0u8; 128];
+    icc[0..4].copy_from_slice(&128u32.to_be_bytes());
+    icc[36..40].copy_from_slice(b"acsp");
+    icc
+}
+
+/// Builds a minimal valid PDF/A-3b XMP metadata packet declaring `pdfaid:part=3`, `pdfaid:conformance=B`,
+/// and `fx:DocumentFileName`.
+fn synthetic_pdfa3_xmp(doc_filename: &str) -> Vec<u8> {
+    format!(
+        r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/">
+      <pdfaid:part>3</pdfaid:part>
+      <pdfaid:conformance>B</pdfaid:conformance>
+    </rdf:Description>
+    <rdf:Description rdf:about="" xmlns:fx="urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#">
+      <fx:DocumentType>INVOICE</fx:DocumentType>
+      <fx:DocumentFileName>{doc_filename}</fx:DocumentFileName>
+      <fx:Version>1.0</fx:Version>
+      <fx:ConformanceLevel>EN 16931</fx:ConformanceLevel>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#
+    )
+    .into_bytes()
+}
+
+/// Serializes 1-based PDF object bodies into a single-revision PDF 1.7 file with exact xref offsets.
+fn assemble_pdf_from_objects(objects: &[Vec<u8>], root_id: usize) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (idx, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_off = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root {root_id} 0 R >>\nstartxref\n{xref_off}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+/// Appends standard synthetic PDF/A-3b container objects (Pages, Page with embedded TTF stub,
+/// OutputIntent + ICC profile, uncompressed XMP Metadata) onto `objects` and returns
+/// `(pages_id, output_intent_id, xmp_id)`.
+fn append_synthetic_pdfa3_scaffolding(
+    objects: &mut Vec<Vec<u8>>,
+    xmp_doc_filename: &str,
+) -> (usize, usize, usize) {
+    let reserve = |objs: &mut Vec<Vec<u8>>| -> usize {
+        objs.push(Vec::new());
+        objs.len()
+    };
+
+    let ttf_stub = b"\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    let ff2_id = reserve(objects);
+    let mut ff2 = format!("<< /Length {} /Length1 {} >>\nstream\n", ttf_stub.len(), ttf_stub.len()).into_bytes();
+    ff2.extend_from_slice(ttf_stub);
+    ff2.extend_from_slice(b"\nendstream");
+    objects[ff2_id - 1] = ff2;
+
+    let fd_id = reserve(objects);
+    objects[fd_id - 1] = format!(
+        "<< /Type /FontDescriptor /FontName /SyntheticTTF /Flags 32 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 {ff2_id} 0 R >>"
+    )
+    .into_bytes();
+
+    let font_id = reserve(objects);
+    objects[font_id - 1] = format!(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /SyntheticTTF /FirstChar 32 /LastChar 32 /Widths [ 278 ] /Encoding /WinAnsiEncoding /FontDescriptor {fd_id} 0 R >>"
+    )
+    .into_bytes();
+
+    let pages_id = reserve(objects);
+    let page_id = reserve(objects);
+    objects[page_id - 1] = format!(
+        "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 {font_id} 0 R >> >> >>"
+    )
+    .into_bytes();
+    objects[pages_id - 1] = format!("<< /Type /Pages /Kids [ {page_id} 0 R ] /Count 1 >>").into_bytes();
+
+    let icc_raw = synthetic_valid_icc_profile();
+    let icc_id = reserve(objects);
+    let mut icc_obj = format!("<< /N 3 /Length {} >>\nstream\n", icc_raw.len()).into_bytes();
+    icc_obj.extend_from_slice(&icc_raw);
+    icc_obj.extend_from_slice(b"\nendstream");
+    objects[icc_id - 1] = icc_obj;
+
+    let oi_id = reserve(objects);
+    objects[oi_id - 1] = format!(
+        "<< /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB IEC61966-2.1) /DestOutputProfile {icc_id} 0 R >>"
+    )
+    .into_bytes();
+
+    let xmp_raw = synthetic_pdfa3_xmp(xmp_doc_filename);
+    let xmp_id = reserve(objects);
+    let mut xmp_obj = format!(
+        "<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n",
+        xmp_raw.len()
+    )
+    .into_bytes();
+    xmp_obj.extend_from_slice(&xmp_raw);
+    xmp_obj.extend_from_slice(b"\nendstream");
+    objects[xmp_id - 1] = xmp_obj;
+
+    (pages_id, oi_id, xmp_id)
 }
 
 fn count_vector_rect_fills(stream: &str) -> usize {
@@ -1676,30 +1847,21 @@ fn pdf_parser_rejects_self_referential_and_cyclic_indirect_length_without_stack_
         "cyclic indirect /Length must error cleanly"
     );
 
-    // Valid PDF with a legitimate non-stream indirect integer /Length still extracts cleanly.
+    // Valid PDF/A-3b container with a legitimate non-stream indirect integer /Length still extracts cleanly.
     let payload = b"<Invoice>ok</Invoice>";
-    let mut valid_indirect = b"%PDF-1.7\n".to_vec();
-    let o1 = valid_indirect.len();
-    valid_indirect.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /AF [ 2 0 R ] >>\nendobj\n");
-    let o2 = valid_indirect.len();
-    valid_indirect.extend_from_slice(
-        b"2 0 obj\n<< /Type /Filespec /F (indirect.xml) /UF (indirect.xml) /EF << /F 3 0 R /UF 3 0 R >> >>\nendobj\n",
-    );
-    let o3 = valid_indirect.len();
-    valid_indirect.extend_from_slice(
-        b"3 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length 4 0 R >>\nstream\n",
-    );
-    valid_indirect.extend_from_slice(payload);
-    valid_indirect.extend_from_slice(b"\nendstream\nendobj\n");
-    let o4 = valid_indirect.len();
-    valid_indirect.extend_from_slice(format!("4 0 obj\n{}\nendobj\n", payload.len()).as_bytes());
-    let xref_off2 = valid_indirect.len();
-    valid_indirect.extend_from_slice(
-        format!(
-            "xref\n0 5\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \n{o4:010} 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_off2}\n%%EOF\n"
-        )
-        .as_bytes(),
-    );
+    let mut objs: Vec<Vec<u8>> = vec![Vec::new(); 4];
+    objs[1] = b"<< /Type /Filespec /F (indirect.xml) /UF (indirect.xml) /AFRelationship /Alternative /EF << /F 3 0 R /UF 3 0 R >> >>".to_vec();
+    let mut ef_stream = b"<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length 4 0 R >>\nstream\n".to_vec();
+    ef_stream.extend_from_slice(payload);
+    ef_stream.extend_from_slice(b"\nendstream");
+    objs[2] = ef_stream;
+    objs[3] = format!("{}", payload.len()).into_bytes();
+    let (pages_id, oi_id, xmp_id) = append_synthetic_pdfa3_scaffolding(&mut objs, "indirect.xml");
+    objs[0] = format!(
+        "<< /Type /Catalog /Pages {pages_id} 0 R /AF [ 2 0 R ] /Names << /EmbeddedFiles << /Names [ (indirect.xml) 2 0 R ] >> >> /OutputIntents [ {oi_id} 0 R ] /Metadata {xmp_id} 0 R >>"
+    )
+    .into_bytes();
+    let valid_indirect = assemble_pdf_from_objects(&objs, 1);
     let (fname, extracted) =
         extract_embedded_xml(&valid_indirect).expect("valid indirect /Length must extract");
     assert_eq!(fname, "indirect.xml");
@@ -1921,34 +2083,27 @@ fn pdf_extractor_avoids_endobj_bleeding_and_preserves_accented_filenames() {
         assert_eq!(extracted_uni, xml.as_bytes());
     }
 
-    // 4. External PDF with WinAnsi octal-escaped literal `/F (facture-\351t\351.xml)` (no `/UF`)
+    // 4. External PDF/A-3b with WinAnsi octal-escaped literal `/F (facture-\351t\351.xml)` (no `/UF`)
     //    and a >1024-byte stream dictionary also decodes losslessly.
     let payload = b"<Invoice>winansi</Invoice>";
     let long_pad = "X".repeat(1200);
-    let mut ext_pdf = b"%PDF-1.7\n".to_vec();
-    let o1 = ext_pdf.len();
-    ext_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /AF [ 2 0 R ] >>\nendobj\n");
-    let o2 = ext_pdf.len();
-    ext_pdf.extend_from_slice(
-        b"2 0 obj\n<< /Type /Filespec /F (facture-\\351t\\351.xml) /EF << /F 3 0 R >> >>\nendobj\n",
-    );
-    let o3 = ext_pdf.len();
-    ext_pdf.extend_from_slice(
-        format!(
-            "3 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fxml /Note ({long_pad}) /Length {} >>\nstream\n",
-            payload.len()
-        )
-        .as_bytes(),
-    );
-    ext_pdf.extend_from_slice(payload);
-    ext_pdf.extend_from_slice(b"\nendstream\nendobj\n");
-    let xref_off = ext_pdf.len();
-    ext_pdf.extend_from_slice(
-        format!(
-            "xref\n0 4\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
-        )
-        .as_bytes(),
-    );
+    let mut ext_objs: Vec<Vec<u8>> = vec![Vec::new(); 3];
+    ext_objs[1] = b"<< /Type /Filespec /F (facture-\\351t\\351.xml) /AFRelationship /Alternative /EF << /F 3 0 R >> >>".to_vec();
+    let mut ext_ef = format!(
+        "<< /Type /EmbeddedFile /Subtype /text#2Fxml /Note ({long_pad}) /Length {} >>\nstream\n",
+        payload.len()
+    )
+    .into_bytes();
+    ext_ef.extend_from_slice(payload);
+    ext_ef.extend_from_slice(b"\nendstream");
+    ext_objs[2] = ext_ef;
+    let (pages_id, oi_id, xmp_id) =
+        append_synthetic_pdfa3_scaffolding(&mut ext_objs, "facture-été.xml");
+    ext_objs[0] = format!(
+        "<< /Type /Catalog /Pages {pages_id} 0 R /AF [ 2 0 R ] /Names << /EmbeddedFiles << /Names [ (facture-\\351t\\351.xml) 2 0 R ] >> >> /OutputIntents [ {oi_id} 0 R ] /Metadata {xmp_id} 0 R >>"
+    )
+    .into_bytes();
+    let ext_pdf = assemble_pdf_from_objects(&ext_objs, 1);
     let (ext_fname, ext_bytes) =
         extract_embedded_xml(&ext_pdf).expect("extract WinAnsi literal filename & >1024B dict");
     assert_eq!(ext_fname, "facture-été.xml");
@@ -2616,31 +2771,22 @@ fn rt2_p3_p1_12_extract_embedded_xml_caps_flatedecode_bomb_and_handles_indirect_
         compressed_bomb.len()
     );
 
-    let mut bomb_pdf = Vec::new();
-    bomb_pdf.extend_from_slice(b"%PDF-1.7\n");
-    let b1 = bomb_pdf.len();
-    bomb_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /AF [ 2 0 R ] >>\nendobj\n");
-    let b2 = bomb_pdf.len();
-    bomb_pdf.extend_from_slice(
-        b"2 0 obj\n<< /Type /Filespec /UF (bomb.xml) /EF << /UF 3 0 R >> >>\nendobj\n",
-    );
-    let b3 = bomb_pdf.len();
-    bomb_pdf.extend_from_slice(
-        format!(
-            "3 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fxml /Filter /FlateDecode /Length {} >>\nstream\n",
-            compressed_bomb.len()
-        )
-        .as_bytes(),
-    );
-    bomb_pdf.extend_from_slice(&compressed_bomb);
-    bomb_pdf.extend_from_slice(b"\nendstream\nendobj\n");
-    let b_xref = bomb_pdf.len();
-    bomb_pdf.extend_from_slice(
-        format!(
-            "xref\n0 4\n0000000000 65535 f \n{b1:010} 00000 n \n{b2:010} 00000 n \n{b3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{b_xref}\n%%EOF\n"
-        )
-        .as_bytes(),
-    );
+    let mut bomb_objs: Vec<Vec<u8>> = vec![Vec::new(); 3];
+    bomb_objs[1] = b"<< /Type /Filespec /UF (bomb.xml) /AFRelationship /Alternative /EF << /UF 3 0 R >> >>".to_vec();
+    let mut bomb_ef = format!(
+        "<< /Type /EmbeddedFile /Subtype /text#2Fxml /Filter /FlateDecode /Length {} >>\nstream\n",
+        compressed_bomb.len()
+    )
+    .into_bytes();
+    bomb_ef.extend_from_slice(&compressed_bomb);
+    bomb_ef.extend_from_slice(b"\nendstream");
+    bomb_objs[2] = bomb_ef;
+    let (b_pages, b_oi, b_xmp) = append_synthetic_pdfa3_scaffolding(&mut bomb_objs, "bomb.xml");
+    bomb_objs[0] = format!(
+        "<< /Type /Catalog /Pages {b_pages} 0 R /AF [ 2 0 R ] /Names << /EmbeddedFiles << /Names [ (bomb.xml) 2 0 R ] >> >> /OutputIntents [ {b_oi} 0 R ] /Metadata {b_xmp} 0 R >>"
+    )
+    .into_bytes();
+    let bomb_pdf = assemble_pdf_from_objects(&bomb_objs, 1);
 
     let bomb_err = extract_embedded_xml(&bomb_pdf)
         .expect_err("FlateDecode bomb > MAX_EMBEDDED_XML_BYTES MUST be rejected");
@@ -2649,107 +2795,78 @@ fn rt2_p3_p1_12_extract_embedded_xml_caps_flatedecode_bomb_and_handles_indirect_
         "expected PdfError::Compression for decompression bomb, got {bomb_err:?}"
     );
 
-    // 2. Non-XML /AF [ 5 0 R ] (readme.txt) + indirect /Names 4 0 R -> /EmbeddedFiles -> factur-x.xml
+    // 2. Non-XML companion attachment (`readme.txt`) alongside `factur-x.xml` in `/AF` + indirect `/Names 4 0 R -> /EmbeddedFiles`
     let xml_payload = b"<?xml version=\"1.0\"?><CrossIndustryInvoice>ok</CrossIndustryInvoice>";
     let txt_payload = b"Read me before opening invoice.";
-    let mut ind_pdf = Vec::new();
-    ind_pdf.extend_from_slice(b"%PDF-1.7\n");
-    let o1 = ind_pdf.len();
-    ind_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /AF [ 5 0 R ] /Names 4 0 R >>\nendobj\n");
-    let o2 = ind_pdf.len();
-    ind_pdf.extend_from_slice(
-        b"2 0 obj\n<< /Type /Filespec /UF (factur-x.xml) /EF << /UF 3 0 R >> >>\nendobj\n",
-    );
-    let o3 = ind_pdf.len();
-    ind_pdf.extend_from_slice(
-        format!(
-            "3 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
-            xml_payload.len()
-        )
-        .as_bytes(),
-    );
-    ind_pdf.extend_from_slice(xml_payload);
-    ind_pdf.extend_from_slice(b"\nendstream\nendobj\n");
-    let o4 = ind_pdf.len();
-    ind_pdf.extend_from_slice(
-        b"4 0 obj\n<< /EmbeddedFiles 7 0 R >>\nendobj\n",
-    );
-    let o5 = ind_pdf.len();
-    ind_pdf.extend_from_slice(
-        b"5 0 obj\n<< /Type /Filespec /UF (readme.txt) /EF << /UF 6 0 R >> >>\nendobj\n",
-    );
-    let o6 = ind_pdf.len();
-    ind_pdf.extend_from_slice(
-        format!(
-            "6 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fplain /Length {} >>\nstream\n",
-            txt_payload.len()
-        )
-        .as_bytes(),
-    );
-    ind_pdf.extend_from_slice(txt_payload);
-    ind_pdf.extend_from_slice(b"\nendstream\nendobj\n");
-    let o7 = ind_pdf.len();
-    ind_pdf.extend_from_slice(
-        b"7 0 obj\n<< /Names [ (factur-x.xml) 2 0 R ] >>\nendobj\n",
-    );
-    let xref_off = ind_pdf.len();
-    ind_pdf.extend_from_slice(
-        format!(
-            "xref\n0 8\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \n{o4:010} 00000 n \n{o5:010} 00000 n \n{o6:010} 00000 n \n{o7:010} 00000 n \ntrailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
-        )
-        .as_bytes(),
-    );
+    let mut ind_objs: Vec<Vec<u8>> = vec![Vec::new(); 7];
+    ind_objs[1] = b"<< /Type /Filespec /UF (factur-x.xml) /AFRelationship /Alternative /EF << /UF 3 0 R >> >>".to_vec();
+    let mut ef_xml = format!(
+        "<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
+        xml_payload.len()
+    )
+    .into_bytes();
+    ef_xml.extend_from_slice(xml_payload);
+    ef_xml.extend_from_slice(b"\nendstream");
+    ind_objs[2] = ef_xml;
+    ind_objs[3] = b"<< /EmbeddedFiles 7 0 R >>".to_vec();
+    ind_objs[4] = b"<< /Type /Filespec /UF (readme.txt) /AFRelationship /Supplement /EF << /UF 6 0 R >> >>".to_vec();
+    let mut ef_txt = format!(
+        "<< /Type /EmbeddedFile /Subtype /text#2Fplain /Length {} >>\nstream\n",
+        txt_payload.len()
+    )
+    .into_bytes();
+    ef_txt.extend_from_slice(txt_payload);
+    ef_txt.extend_from_slice(b"\nendstream");
+    ind_objs[5] = ef_txt;
+    ind_objs[6] = b"<< /Names [ (readme.txt) 5 0 R (factur-x.xml) 2 0 R ] >>".to_vec();
+    let (i_pages, i_oi, i_xmp) = append_synthetic_pdfa3_scaffolding(&mut ind_objs, "factur-x.xml");
+    ind_objs[0] = format!(
+        "<< /Type /Catalog /Pages {i_pages} 0 R /AF [ 5 0 R 2 0 R ] /Names 4 0 R /OutputIntents [ {i_oi} 0 R ] /Metadata {i_xmp} 0 R >>"
+    )
+    .into_bytes();
+    let ind_pdf = assemble_pdf_from_objects(&ind_objs, 1);
 
     let (fname, extracted) = extract_embedded_xml(&ind_pdf)
-        .expect("extract factur-x.xml via indirect /Names -> /EmbeddedFiles when /AF is readme.txt");
+        .expect("extract factur-x.xml via indirect /Names -> /EmbeddedFiles alongside readme.txt");
     assert_eq!(fname, "factur-x.xml");
     assert_eq!(extracted, xml_payload);
 
-    // 3. Non-XML /AF [ 5 0 R ] (readme.txt) with NO /Names -> xref /Filespec fallback finds XML!
-    let mut fb_pdf = Vec::new();
-    fb_pdf.extend_from_slice(b"%PDF-1.7\n");
-    let f1 = fb_pdf.len();
-    fb_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /AF [ 4 0 R ] >>\nendobj\n");
-    let f2 = fb_pdf.len();
-    fb_pdf.extend_from_slice(
-        b"2 0 obj\n<< /Type /Filespec /UF (fallback-factur-x.xml) /EF << /UF 3 0 R >> >>\nendobj\n",
-    );
-    let f3 = fb_pdf.len();
-    fb_pdf.extend_from_slice(
-        format!(
-            "3 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
-            xml_payload.len()
-        )
-        .as_bytes(),
-    );
-    fb_pdf.extend_from_slice(xml_payload);
-    fb_pdf.extend_from_slice(b"\nendstream\nendobj\n");
-    let f4 = fb_pdf.len();
-    fb_pdf.extend_from_slice(
-        b"4 0 obj\n<< /Type /Filespec /UF (readme.txt) /EF << /UF 5 0 R >> >>\nendobj\n",
-    );
-    let f5 = fb_pdf.len();
-    fb_pdf.extend_from_slice(
-        format!(
-            "5 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fplain /Length {} >>\nstream\n",
-            txt_payload.len()
-        )
-        .as_bytes(),
-    );
-    fb_pdf.extend_from_slice(txt_payload);
-    fb_pdf.extend_from_slice(b"\nendstream\nendobj\n");
-    let f_xref = fb_pdf.len();
-    fb_pdf.extend_from_slice(
-        format!(
-            "xref\n0 6\n0000000000 65535 f \n{f1:010} 00000 n \n{f2:010} 00000 n \n{f3:010} 00000 n \n{f4:010} 00000 n \n{f5:010} 00000 n \ntrailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{f_xref}\n%%EOF\n"
-        )
-        .as_bytes(),
-    );
+    // 3. Strict PDF/A-3b: orphan /Filespec object NOT linked in Catalog /AF and /Names MUST be rejected (NO orphan fallback!).
+    let mut orphan_objs: Vec<Vec<u8>> = vec![Vec::new(); 5];
+    orphan_objs[1] = b"<< /Type /Filespec /UF (orphan-factur-x.xml) /AFRelationship /Alternative /EF << /UF 3 0 R >> >>".to_vec();
+    let mut o_xml = format!(
+        "<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
+        xml_payload.len()
+    )
+    .into_bytes();
+    o_xml.extend_from_slice(xml_payload);
+    o_xml.extend_from_slice(b"\nendstream");
+    orphan_objs[2] = o_xml;
+    orphan_objs[3] = b"<< /Type /Filespec /UF (readme.txt) /AFRelationship /Supplement /EF << /UF 5 0 R >> >>".to_vec();
+    let mut o_txt = format!(
+        "<< /Type /EmbeddedFile /Subtype /text#2Fplain /Length {} >>\nstream\n",
+        txt_payload.len()
+    )
+    .into_bytes();
+    o_txt.extend_from_slice(txt_payload);
+    o_txt.extend_from_slice(b"\nendstream");
+    orphan_objs[4] = o_txt;
+    let (f_pages, f_oi, f_xmp) =
+        append_synthetic_pdfa3_scaffolding(&mut orphan_objs, "orphan-factur-x.xml");
+    orphan_objs[0] = format!(
+        "<< /Type /Catalog /Pages {f_pages} 0 R /AF [ 4 0 R ] /Names << /EmbeddedFiles << /Names [ (readme.txt) 4 0 R ] >> >> /OutputIntents [ {f_oi} 0 R ] /Metadata {f_xmp} 0 R >>"
+    )
+    .into_bytes();
+    let orphan_pdf = assemble_pdf_from_objects(&orphan_objs, 1);
 
-    let (fb_name, fb_bytes) = extract_embedded_xml(&fb_pdf)
-        .expect("xref /Filespec fallback must find XML when /AF only lists non-XML readme.txt");
-    assert_eq!(fb_name, "fallback-factur-x.xml");
-    assert_eq!(fb_bytes, xml_payload);
+    assert!(
+        extract_embedded_xml(&orphan_pdf).is_err(),
+        "orphan unlinked /Filespec in xref MUST be rejected (NO orphan-object fallback!)"
+    );
+    assert!(
+        verify_pdfa3_facturx_container(&orphan_pdf).is_err(),
+        "verify_pdfa3_facturx_container MUST reject orphan /Filespec"
+    );
 }
 
 #[test]
@@ -2760,45 +2877,33 @@ fn rt2_p4_p1_10_extract_embedded_xml_handles_alphabetical_filespec_keys_with_ef_
     // Depth-aware key lookup + bounded `/EF` dictionary slicing must extract both filename and stream.
     let xml_payload = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><rsm:CrossIndustryInvoice>alphabetical-ok</rsm:CrossIndustryInvoice>";
 
-    let build_pdf = |filespec_dict: &[u8]| -> Vec<u8> {
-        let mut pdf = Vec::new();
-        pdf.extend_from_slice(b"%PDF-1.7\n");
-        let o1 = pdf.len();
-        pdf.extend_from_slice(b"1 0 obj\n<< /AF [ 4 0 R ] /Pages 2 0 R /Type /Catalog >>\nendobj\n");
-        let o2 = pdf.len();
-        pdf.extend_from_slice(b"2 0 obj\n<< /Count 1 /Kids [ 3 0 R ] /Type /Pages >>\nendobj\n");
-        let o3 = pdf.len();
-        pdf.extend_from_slice(
-            b"3 0 obj\n<< /MediaBox [ 0 0 595 842 ] /Parent 2 0 R /Type /Page >>\nendobj\n",
-        );
-        let o4 = pdf.len();
-        pdf.extend_from_slice(b"4 0 obj\n");
-        pdf.extend_from_slice(filespec_dict);
-        pdf.extend_from_slice(b"\nendobj\n");
-        let o5 = pdf.len();
-        pdf.extend_from_slice(
-            format!(
-                "5 0 obj\n<< /Length {} /Params << /Size {} >> /Subtype /text#2Fxml /Type /EmbeddedFile >>\nstream\n",
-                xml_payload.len(),
-                xml_payload.len()
-            )
-            .as_bytes(),
-        );
-        pdf.extend_from_slice(xml_payload);
-        pdf.extend_from_slice(b"\nendstream\nendobj\n");
-        let xref = pdf.len();
-        pdf.extend_from_slice(
-            format!(
-                "xref\n0 6\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \n{o4:010} 00000 n \n{o5:010} 00000 n \ntrailer\n<< /Root 1 0 R /Size 6 >>\nstartxref\n{xref}\n%%EOF\n"
-            )
-            .as_bytes(),
-        );
-        pdf
+    let build_pdf = |filespec_dict: &[u8], doc_filename: &str| -> Vec<u8> {
+        let mut objs: Vec<Vec<u8>> = vec![Vec::new(); 5];
+        objs[3] = filespec_dict.to_vec();
+        let mut ef = format!(
+            "<< /Length {} /Params << /Size {} >> /Subtype /text#2Fxml /Type /EmbeddedFile >>\nstream\n",
+            xml_payload.len(),
+            xml_payload.len()
+        )
+        .into_bytes();
+        ef.extend_from_slice(xml_payload);
+        ef.extend_from_slice(b"\nendstream");
+        objs[4] = ef;
+        let (pages_id, oi_id, xmp_id) = append_synthetic_pdfa3_scaffolding(&mut objs, doc_filename);
+        // Keep objs[1] and objs[2] valid unused dicts so obj numbers 4 & 5 stay identical.
+        objs[1] = b"<< >>".to_vec();
+        objs[2] = b"<< >>".to_vec();
+        objs[0] = format!(
+            "<< /AF [ 4 0 R ] /Metadata {xmp_id} 0 R /Names << /EmbeddedFiles << /Names [ ({doc_filename}) 4 0 R ] >> >> /OutputIntents [ {oi_id} 0 R ] /Pages {pages_id} 0 R /Type /Catalog >>"
+        )
+        .into_bytes();
+        assemble_pdf_from_objects(&objs, 1)
     };
 
     // 1. Exact repro: alphabetical /Filespec keys where /EF << /F 5 0 R /UF 5 0 R >> precedes /F and /UF.
     let pdf1 = build_pdf(
         b"<< /AFRelationship /Alternative /Desc (Factur-X) /EF << /F 5 0 R /UF 5 0 R >> /F (factur-x.xml) /Type /Filespec /UF (factur-x.xml) >>",
+        "factur-x.xml",
     );
     let (name1, bytes1) = extract_embedded_xml(&pdf1)
         .expect("extract_embedded_xml must handle alphabetical /Filespec with /EF before /F and /UF");
@@ -2808,6 +2913,7 @@ fn rt2_p4_p1_10_extract_embedded_xml_handles_alphabetical_filespec_keys_with_ef_
     // 2. Bounded /EF slice: /EF has ONLY /F 5 0 R (no /UF inside /EF) while outer /Filespec has /UF (zugferd-invoice.xml) after /EF.
     let pdf2 = build_pdf(
         b"<< /AFRelationship /Alternative /EF << /F 5 0 R >> /F (zugferd-invoice.xml) /Type /Filespec /UF (zugferd-invoice.xml) >>",
+        "zugferd-invoice.xml",
     );
     let (name2, bytes2) = extract_embedded_xml(&pdf2)
         .expect("extract_embedded_xml must bound /EF slice and fall back to /EF /F without bleeding into outer /UF");
@@ -2988,4 +3094,425 @@ fn rt5_p10_p1_03_traveler_aggregates_multishift_confirmations_and_renders_accura
     assert!(stream.contains("(SCRAP)"));
     assert!(stream.contains("10 / 50 m"));
     assert!(stream.contains("5 / 40 m"));
+}
+
+// ============================================================================
+// RT-2 PDF/A-3b Embedded TrueType Fonts, UTF-16BE /Info, WinAnsi, /Prev, Filters,
+// and Strict Container Verification Regression Tests
+// ============================================================================
+
+#[test]
+fn rt2_pdfa3_embeds_real_truetype_fonts_utf16be_info_full_winansi_and_passes_pdffonts() {
+    let mut inv = build_sample_tax_invoice();
+    inv.invoice_id = "FA-ŒUVRE-2026-001".into();
+    inv.seller.legal_name = "Œuvre & Cœur Précision SAS — Škoda™".into();
+    inv.lines[0].description =
+        "Œuvre mécanique cœur Ÿ Škoda Žilina 5‰ †‡ ‹spec› „quote“".into();
+    let xml = sample_en16931_cii_xml(&inv);
+
+    let pdf = render_hybrid_facturx_pdf(&inv, xml.as_bytes(), &HybridInvoiceOptions::default())
+        .expect("render PDF/A-3b hybrid with Unicode metadata and full WinAnsi body");
+    let stats = assert_valid_pdf17_structure(&pdf);
+
+    // 1. Strict PDF/A-3b container verifier succeeds and returns exact embedded XML.
+    let (fname, extracted) = verify_pdfa3_facturx_container(&pdf)
+        .expect("verify_pdfa3_facturx_container must pass on generated hybrid Factur-X PDF");
+    assert_eq!(fname, "factur-x.xml");
+    assert_eq!(extracted, xml.as_bytes());
+
+    // 2. Verify all 3 embedded TrueType font dictionaries, descriptors, /FontFile2, and /ToUnicode.
+    let lossy = String::from_utf8_lossy(&pdf);
+    for base in [
+        "/BaseFont /LiberationSans-Regular",
+        "/BaseFont /LiberationSans-Bold",
+        "/BaseFont /LiberationMono-Regular",
+    ] {
+        assert!(
+            lossy.contains(base),
+            "PDF must embed TrueType font {base}"
+        );
+    }
+    assert!(lossy.contains("/Subtype /TrueType"));
+    assert!(lossy.contains("/FirstChar 32 /LastChar 255 /Widths ["));
+    assert!(lossy.contains("/FontDescriptor"));
+    assert!(lossy.contains("/FontFile2"));
+    assert!(lossy.contains("/Length1"));
+    assert!(lossy.contains("/ToUnicode"));
+    assert!(
+        !lossy.contains("/Subtype /Type1"),
+        "PDF/A-3b must NOT emit unembedded Base-14 Type1 fonts"
+    );
+
+    // 3. Verify /Info encodes non-ASCII Title/Author/Subject as UTF-16BE hex <FEFF...> matching XMP.
+    assert!(
+        lossy.contains("/Author <FEFF01520075007600720065"),
+        "non-ASCII /Author in /Info must use UTF-16BE BOM hex string <FEFF...>"
+    );
+    assert!(
+        lossy.contains("/Title <FEFF"),
+        "non-ASCII /Title in /Info must use UTF-16BE BOM hex string <FEFF...>"
+    );
+    assert!(
+        lossy.contains("Œuvre &amp; Cœur Précision SAS — Škoda™"),
+        "XMP must preserve UTF-8 seller legal name matching /Info"
+    );
+
+    // 4. Verify all 18 newly mapped WinAnsi bytes (Œ=0x8C=\214, œ=0x9C=\234, Ÿ=0x9F=\237, Š=0x8A=\212,
+    //    Ž=0x8E=\216, ™=0x99=\231, ‰=0x89=\211, etc.) appear cleanly in page stream without '?' fallback.
+    let page1 = &stats.decompressed_page_streams[0];
+    assert!(page1.contains("\\214uvre"), "Œ must encode to WinAnsi 0x8C (\\214)");
+    assert!(page1.contains("c\\234ur"), "œ must encode to WinAnsi 0x9C (\\234)");
+    assert!(page1.contains("\\237"), "Ÿ must encode to WinAnsi 0x9F (\\237)");
+    assert!(page1.contains("\\212koda"), "Š must encode to WinAnsi 0x8A (\\212)");
+    assert!(page1.contains("\\216ilina"), "Ž must encode to WinAnsi 0x8E (\\216)");
+    assert!(page1.contains("\\211"), "‰ must encode to WinAnsi 0x89 (\\211)");
+    assert!(page1.contains("\\231"), "™ must encode to WinAnsi 0x99 (\\231)");
+
+    // 5. Real Poppler external verification (`pdffonts` + `pdfinfo`) when available.
+    let tmp = TempDir::new().unwrap();
+    let pdf_path = tmp.path().join("hybrid-rt2.pdf");
+    std::fs::write(&pdf_path, &pdf).unwrap();
+
+    if let Ok(out) = Command::new("pdffonts").arg(&pdf_path).output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let font_lines: Vec<&str> = stdout.lines().skip(2).filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(
+            font_lines.len(),
+            3,
+            "pdffonts must report exactly 3 embedded fonts, got:\n{stdout}"
+        );
+        for line in &font_lines {
+            assert!(
+                line.contains("TrueType") && line.contains("yes"),
+                "every font reported by pdffonts must be embedded TrueType with ToUnicode, got: {line}"
+            );
+            // Columns end with: emb sub uni object ID -> emb=yes, uni=yes
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            let yes_count = cols.iter().filter(|&&c| c == "yes").count();
+            assert!(
+                yes_count >= 2,
+                "pdffonts must report emb=yes AND uni=yes for '{line}'"
+            );
+        }
+    }
+
+    if let Ok(out) = Command::new("pdfinfo").arg(&pdf_path).output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("Œuvre & Cœur Précision SAS — Škoda™"),
+            "pdfinfo must decode UTF-16BE /Info Author losslessly, got:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("FA-ŒUVRE-2026-001"),
+            "pdfinfo must decode UTF-16BE /Info Title losslessly, got:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn rt2_pdf_prev_xref_chain_and_filter_pipeline_validation() {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    // 1. Incremental update with /Prev xref chain: revision 1 embeds v1 XML, revision 2 overrides
+    //    object 3 with v2 XML while inheriting all PDF/A-3b fonts, ICC, XMP, and Catalog from rev 1!
+    let v1_xml = b"<Invoice>revision-1-old</Invoice>";
+    let v2_xml = b"<Invoice>revision-2-authoritative</Invoice>";
+
+    let mut objs: Vec<Vec<u8>> = vec![Vec::new(); 3];
+    objs[1] = b"<< /Type /Filespec /F (factur-x.xml) /UF (factur-x.xml) /AFRelationship /Alternative /EF << /F 3 0 R /UF 3 0 R >> >>".to_vec();
+    let mut ef1 = format!(
+        "<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
+        v1_xml.len()
+    )
+    .into_bytes();
+    ef1.extend_from_slice(v1_xml);
+    ef1.extend_from_slice(b"\nendstream");
+    objs[2] = ef1;
+    let (pages_id, oi_id, xmp_id) = append_synthetic_pdfa3_scaffolding(&mut objs, "factur-x.xml");
+    objs[0] = format!(
+        "<< /Type /Catalog /Pages {pages_id} 0 R /AF [ 2 0 R ] /Names << /EmbeddedFiles << /Names [ (factur-x.xml) 2 0 R ] >> >> /OutputIntents [ {oi_id} 0 R ] /Metadata {xmp_id} 0 R >>"
+    )
+    .into_bytes();
+
+    // Serialize revision 1 manually so we capture rev1_xref_offset for /Prev.
+    let mut inc_pdf = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    let mut rev1_offsets = Vec::with_capacity(objs.len());
+    for (idx, body) in objs.iter().enumerate() {
+        rev1_offsets.push(inc_pdf.len());
+        inc_pdf.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+        inc_pdf.extend_from_slice(body);
+        inc_pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let rev1_xref_off = inc_pdf.len();
+    inc_pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+    );
+    for off in &rev1_offsets {
+        inc_pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    inc_pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{rev1_xref_off}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+
+    // Append revision 2 overriding ONLY object 3 (the EmbeddedFile stream) + /Prev -> rev1_xref_off!
+    let rev2_obj3_off = inc_pdf.len();
+    inc_pdf.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
+            v2_xml.len()
+        )
+        .as_bytes(),
+    );
+    inc_pdf.extend_from_slice(v2_xml);
+    inc_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    let rev2_xref_off = inc_pdf.len();
+    inc_pdf.extend_from_slice(
+        format!(
+            "xref\n3 1\n{rev2_obj3_off:010} 00000 n \ntrailer\n<< /Size {} /Root 1 0 R /Prev {rev1_xref_off} >>\nstartxref\n{rev2_xref_off}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+
+    let (fname, extracted) = verify_pdfa3_facturx_container(&inc_pdf)
+        .expect("incremental /Prev xref PDF/A-3b must merge older objects and prefer rev 2 overrides");
+    assert_eq!(fname, "factur-x.xml");
+    assert_eq!(extracted, v2_xml);
+
+    // 2. Cyclic /Prev xref chain pointing to itself must return Err cleanly (no infinite loop).
+    let mut cyclic_prev = b"%PDF-1.7\n".to_vec();
+    let cyc_xref_off = cyclic_prev.len();
+    cyclic_prev.extend_from_slice(
+        format!(
+            "xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 /Root 1 0 R /Prev {cyc_xref_off} >>\nstartxref\n{cyc_xref_off}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    let cyc_err = verify_pdfa3_facturx_container(&cyclic_prev)
+        .expect_err("cyclic /Prev xref chain must fail cleanly");
+    assert!(cyc_err.contains("cyclic"), "unexpected error: {cyc_err}");
+
+    // 3. Stacked filter array `/Filter [ /ASCIIHexDecode /FlateDecode ]` applies filters in exact order.
+    let plain = b"<Invoice>stacked-filters-ok</Invoice>";
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(plain).unwrap();
+    let flated = enc.finish().unwrap();
+    let mut hex_encoded = String::with_capacity(flated.len() * 2 + 1);
+    for b in &flated {
+        hex_encoded.push_str(&format!("{b:02X}"));
+    }
+    hex_encoded.push('>');
+
+    let mut stacked_objs = objs.clone();
+    let mut stacked_ef = format!(
+        "<< /Type /EmbeddedFile /Subtype /text#2Fxml /Filter [ /ASCIIHexDecode /FlateDecode ] /Length {} /Params << /Size {} >> >>\nstream\n",
+        hex_encoded.len(),
+        plain.len()
+    )
+    .into_bytes();
+    stacked_ef.extend_from_slice(hex_encoded.as_bytes());
+    stacked_ef.extend_from_slice(b"\nendstream");
+    stacked_objs[2] = stacked_ef;
+    let stacked_pdf = assemble_pdf_from_objects(&stacked_objs, 1);
+    let (_, stacked_out) = verify_pdfa3_facturx_container(&stacked_pdf)
+        .expect("stacked /Filter [/ASCIIHexDecode /FlateDecode] must decode cleanly");
+    assert_eq!(stacked_out, plain);
+
+    // 4. Unsupported filters (`/Filter /LZWDecode` and `/Filter [/FlateDecode /ASCII85Decode]`)
+    //    MUST return explicit errors (never silently return raw bytes!).
+    for filter_expr in ["/LZWDecode", "[ /FlateDecode /ASCII85Decode ]"] {
+        let mut bad_objs = objs.clone();
+        let mut bad_ef = format!(
+            "<< /Type /EmbeddedFile /Subtype /text#2Fxml /Filter {filter_expr} /Length {} >>\nstream\n",
+            flated.len()
+        )
+        .into_bytes();
+        bad_ef.extend_from_slice(&flated);
+        bad_ef.extend_from_slice(b"\nendstream");
+        bad_objs[2] = bad_ef;
+        let bad_pdf = assemble_pdf_from_objects(&bad_objs, 1);
+        let err = verify_pdfa3_facturx_container(&bad_pdf).expect_err(&format!(
+            "unsupported filter {filter_expr} must fail explicitly"
+        ));
+        assert!(
+            err.contains("unsupported PDF stream /Filter"),
+            "expected explicit unsupported filter error for {filter_expr}, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn rt2_verify_pdfa3_facturx_container_rejects_every_container_violation() {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let xml = b"<?xml version=\"1.0\"?><CrossIndustryInvoice>valid</CrossIndustryInvoice>";
+
+    let make_valid_objects = || -> (Vec<Vec<u8>>, usize, usize, usize) {
+        let mut objs: Vec<Vec<u8>> = vec![Vec::new(); 3];
+        objs[1] = b"<< /Type /Filespec /F (factur-x.xml) /UF (factur-x.xml) /AFRelationship /Alternative /EF << /F 3 0 R /UF 3 0 R >> >>".to_vec();
+        let mut ef = format!(
+            "<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
+            xml.len()
+        )
+        .into_bytes();
+        ef.extend_from_slice(xml);
+        ef.extend_from_slice(b"\nendstream");
+        objs[2] = ef;
+        let (pages_id, oi_id, xmp_id) = append_synthetic_pdfa3_scaffolding(&mut objs, "factur-x.xml");
+        objs[0] = format!(
+            "<< /Type /Catalog /Pages {pages_id} 0 R /AF [ 2 0 R ] /Names << /EmbeddedFiles << /Names [ (factur-x.xml) 2 0 R ] >> >> /OutputIntents [ {oi_id} 0 R ] /Metadata {xmp_id} 0 R >>"
+        )
+        .into_bytes();
+        (objs, pages_id, oi_id, xmp_id)
+    };
+
+    // Baseline valid container passes.
+    let (base_objs, pages_id, oi_id, xmp_id) = make_valid_objects();
+    let valid_pdf = assemble_pdf_from_objects(&base_objs, 1);
+    assert!(verify_pdfa3_facturx_container(&valid_pdf).is_ok());
+
+    // Violation 1: Unembedded Base-14 Type1 font (no /FontDescriptor /FontFile*).
+    {
+        let (mut objs, _, _, _) = make_valid_objects();
+        // Object 6 is the font dict created in append_synthetic_pdfa3_scaffolding (4=ff2, 5=fd, 6=font).
+        objs[5] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec();
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let err = verify_pdfa3_facturx_container(&pdf)
+            .expect_err("unembedded Base-14 Type1 font must fail PDF/A-3b check");
+        assert!(err.contains("not embedded"), "unexpected error: {err}");
+    }
+
+    // Violation 2: Compressed /Metadata XMP stream (forbidden by ISO 19005-3 §6.6.2.1).
+    {
+        let (mut objs, _, _, xid) = make_valid_objects();
+        let raw_xmp = synthetic_pdfa3_xmp("factur-x.xml");
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw_xmp).unwrap();
+        let comp = enc.finish().unwrap();
+        let mut xmp_obj = format!(
+            "<< /Type /Metadata /Subtype /XML /Filter /FlateDecode /Length {} >>\nstream\n",
+            comp.len()
+        )
+        .into_bytes();
+        xmp_obj.extend_from_slice(&comp);
+        xmp_obj.extend_from_slice(b"\nendstream");
+        objs[xid - 1] = xmp_obj;
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let err = verify_pdfa3_facturx_container(&pdf)
+            .expect_err("compressed /Metadata XMP must fail PDF/A-3b check");
+        assert!(err.contains("compressed /Metadata"), "unexpected error: {err}");
+    }
+
+    // Violation 3: Wrong pdfaid:part (2 instead of 3) and wrong conformance (A instead of B).
+    for (bad_xmp_fn, expected_substr) in [
+        (
+            synthetic_pdfa3_xmp("factur-x.xml")
+                .into_iter()
+                .collect::<Vec<u8>>(),
+            "pdfaid:part",
+        ),
+        (
+            synthetic_pdfa3_xmp("factur-x.xml")
+                .into_iter()
+                .collect::<Vec<u8>>(),
+            "pdfaid:conformance",
+        ),
+    ] {
+        let mut xmp_str = String::from_utf8(bad_xmp_fn).unwrap();
+        if expected_substr == "pdfaid:part" {
+            xmp_str = xmp_str.replace("<pdfaid:part>3</pdfaid:part>", "<pdfaid:part>2</pdfaid:part>");
+        } else {
+            xmp_str = xmp_str.replace(
+                "<pdfaid:conformance>B</pdfaid:conformance>",
+                "<pdfaid:conformance>A</pdfaid:conformance>",
+            );
+        }
+        let (mut objs, _, _, xid) = make_valid_objects();
+        let mut xmp_obj = format!(
+            "<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n",
+            xmp_str.len()
+        )
+        .into_bytes();
+        xmp_obj.extend_from_slice(xmp_str.as_bytes());
+        xmp_obj.extend_from_slice(b"\nendstream");
+        objs[xid - 1] = xmp_obj;
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let err = verify_pdfa3_facturx_container(&pdf).expect_err("invalid pdfaid must fail");
+        assert!(err.contains(expected_substr), "unexpected error: {err}");
+    }
+
+    // Violation 4: XMP fx:DocumentFileName mismatch vs /Filespec /UF.
+    {
+        let (mut objs, _, _, xid) = make_valid_objects();
+        let xmp = synthetic_pdfa3_xmp("zugferd-invoice.xml");
+        let mut xmp_obj =
+            format!("<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n", xmp.len())
+                .into_bytes();
+        xmp_obj.extend_from_slice(&xmp);
+        xmp_obj.extend_from_slice(b"\nendstream");
+        objs[xid - 1] = xmp_obj;
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let err = verify_pdfa3_facturx_container(&pdf)
+            .expect_err("XMP fx:DocumentFileName mismatch must fail");
+        assert!(err.contains("fx:DocumentFileName"), "unexpected error: {err}");
+    }
+
+    // Violation 5: Missing /AFRelationship on /Filespec.
+    {
+        let (mut objs, _, _, _) = make_valid_objects();
+        objs[1] = b"<< /Type /Filespec /F (factur-x.xml) /UF (factur-x.xml) /EF << /F 3 0 R /UF 3 0 R >> >>".to_vec();
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let err = verify_pdfa3_facturx_container(&pdf)
+            .expect_err("missing /AFRelationship must fail");
+        assert!(err.contains("/AFRelationship"), "unexpected error: {err}");
+    }
+
+    // Violation 6: Missing /OutputIntents or non-GTS_PDFA1 / corrupt ICC profile.
+    {
+        let (mut objs, _, _, _) = make_valid_objects();
+        objs[0] = format!(
+            "<< /Type /Catalog /Pages {pages_id} 0 R /AF [ 2 0 R ] /Names << /EmbeddedFiles << /Names [ (factur-x.xml) 2 0 R ] >> >> /Metadata {xmp_id} 0 R >>"
+        )
+        .into_bytes();
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let err = verify_pdfa3_facturx_container(&pdf)
+            .expect_err("missing /OutputIntents must fail");
+        assert!(err.contains("/OutputIntents"), "unexpected error: {err}");
+    }
+
+    // Violation 7: Linked ONLY in /AF (missing from /Names -> /EmbeddedFiles) OR ONLY in /Names (missing from /AF).
+    {
+        let (mut objs, _, _, _) = make_valid_objects();
+        objs[0] = format!(
+            "<< /Type /Catalog /Pages {pages_id} 0 R /AF [ 2 0 R ] /OutputIntents [ {oi_id} 0 R ] /Metadata {xmp_id} 0 R >>"
+        )
+        .into_bytes();
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let err = verify_pdfa3_facturx_container(&pdf)
+            .expect_err("XML missing from /Names /EmbeddedFiles must fail");
+        assert!(err.contains("/Names"), "unexpected error: {err}");
+    }
+    {
+        let (mut objs, _, _, _) = make_valid_objects();
+        objs[0] = format!(
+            "<< /Type /Catalog /Pages {pages_id} 0 R /Names << /EmbeddedFiles << /Names [ (factur-x.xml) 2 0 R ] >> >> /OutputIntents [ {oi_id} 0 R ] /Metadata {xmp_id} 0 R >>"
+        )
+        .into_bytes();
+        let pdf = assemble_pdf_from_objects(&objs, 1);
+        let err = verify_pdfa3_facturx_container(&pdf)
+            .expect_err("XML missing from Catalog /AF must fail");
+        assert!(err.contains("/AF"), "unexpected error: {err}");
+    }
 }

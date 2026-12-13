@@ -442,20 +442,30 @@ fn default_pac_csd() -> ErpResult<&'static CsdCredentials> {
     Ok(PAC_CSD.get().expect("initialized PAC CSD"))
 }
 
+fn strip_ascii_ws(s: &str) -> String {
+    s.chars().filter(|c| !c.is_ascii_whitespace()).collect()
+}
+
+fn decode_base64_strip_ws(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    let cleaned = strip_ascii_ws(s);
+    BASE64.decode(cleaned)
+}
+
 /// Independently verifies a CFDI 4.0 RSA-SHA256 `Sello` against `cadena_original` and the Base64
 /// DER X.509 certificate (`Certificado`) using `openssl x509 -pubkey` + `openssl dgst -sha256 -verify`.
+/// Strips all ASCII whitespace from Base64 inputs to support line-wrapped XMLDSig/SAT payloads.
 pub fn verify_csd_signature(
     cadena_original: &str,
     sello_b64: &str,
     cert_der_b64: &str,
 ) -> ErpResult<bool> {
-    let cert_der = match BASE64.decode(cert_der_b64.trim()) {
-        Ok(b) => b,
-        Err(_) => return Ok(false),
+    let cert_der = match decode_base64_strip_ws(cert_der_b64) {
+        Ok(b) if !b.is_empty() => b,
+        _ => return Ok(false),
     };
-    let sig_bytes = match BASE64.decode(sello_b64.trim()) {
-        Ok(b) => b,
-        Err(_) => return Ok(false),
+    let sig_bytes = match decode_base64_strip_ws(sello_b64) {
+        Ok(b) if !b.is_empty() => b,
+        _ => return Ok(false),
     };
 
     let mut der_file = NamedTempFile::new().map_err(ErpError::Io)?;
@@ -1021,19 +1031,21 @@ impl CompliancePack for MxCfdiPack {
                                     tfd.no_certificado_sat
                                 ));
                             }
-                            if tfd.sello_cfd.trim().is_empty() {
+                            if strip_ascii_ws(&tfd.sello_cfd).is_empty() {
                                 errors.push(
                                     "[CFDI-TFD] TimbreFiscalDigital/@SelloCFD is empty".into(),
                                 );
-                            } else if tfd.sello_cfd.trim() != parsed.sello.trim() {
+                            } else if strip_ascii_ws(&tfd.sello_cfd)
+                                != strip_ascii_ws(&parsed.sello)
+                            {
                                 errors.push(
                                     "[CFDI-TFD] TimbreFiscalDigital/@SelloCFD does not match Comprobante/@Sello"
                                         .into(),
                                 );
                             }
-                            let sello_sat_trimmed = tfd.sello_sat.trim();
-                            match BASE64.decode(sello_sat_trimmed) {
-                                Err(_) if sello_sat_trimmed.is_empty() => {
+                            let sello_sat_clean = strip_ascii_ws(&tfd.sello_sat);
+                            match BASE64.decode(&sello_sat_clean) {
+                                Err(_) if sello_sat_clean.is_empty() => {
                                     errors.push(
                                         "[CFDI-TFD] TimbreFiscalDigital/@SelloSAT is missing or invalid base64"
                                             .into(),
@@ -1326,6 +1338,7 @@ impl EInvoiceTransport for MockPacTransport {
             uuid: fiscal_uuid.clone(),
             fecha_timbrado,
             rfc_prov_certif: self.rfc_prov_certif.clone(),
+            leyenda: None,
             sello_cfd: parsed.sello.clone(),
             no_certificado_sat: pac_csd.no_certificado.clone(),
             sello_sat: String::new(),
@@ -1406,6 +1419,39 @@ struct CfdiConceptoTax {
 }
 
 #[derive(Debug, Clone, Default)]
+struct CfdiInformacionGlobal {
+    periodicidad: String,
+    meses: String,
+    anio: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CfdiRelacionadosGroup {
+    tipo_relacion: String,
+    uuids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CfdiACuentaTerceros {
+    rfc: String,
+    nombre: String,
+    regimen_fiscal: String,
+    domicilio_fiscal: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CfdiConceptoParte {
+    clave_prod_serv: String,
+    no_identificacion: Option<String>,
+    cantidad: String,
+    unidad: Option<String>,
+    descripcion: String,
+    valor_unitario: Option<String>,
+    importe: Option<String>,
+    informacion_aduanera: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
 struct CfdiConceptoData {
     clave_prod_serv: String,
     no_identificacion: Option<String>,
@@ -1419,6 +1465,10 @@ struct CfdiConceptoData {
     objeto_imp: String,
     traslados: Vec<CfdiConceptoTax>,
     retenciones: Vec<CfdiConceptoTax>,
+    a_cuenta_terceros: Option<CfdiACuentaTerceros>,
+    informacion_aduanera: Vec<String>,
+    cuentas_predial: Vec<String>,
+    partes: Vec<CfdiConceptoParte>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1457,6 +1507,9 @@ struct CfdiParsedData {
     metodo_pago: Option<String>,
     lugar_expedicion: String,
     confirmacion: Option<String>,
+
+    informacion_global: Option<CfdiInformacionGlobal>,
+    cfdi_relacionados: Vec<CfdiRelacionadosGroup>,
 
     emisor_rfc: String,
     emisor_nombre: String,
@@ -1515,6 +1568,10 @@ struct CfdiPagos20Pago {
     cta_ordenante: Option<String>,
     rfc_emisor_cta_ben: Option<String>,
     cta_beneficiario: Option<String>,
+    tipo_cad_pago: Option<String>,
+    cert_pago: Option<String>,
+    cad_pago: Option<String>,
+    sello_pago: Option<String>,
     doctos_relacionados: Vec<CfdiPagos20DoctoRelacionado>,
     retenciones_p: Vec<CfdiTopRetencion>,
     traslados_p: Vec<CfdiTopTraslado>,
@@ -1542,6 +1599,7 @@ struct TfdAttrs {
     uuid: String,
     fecha_timbrado: String,
     rfc_prov_certif: String,
+    leyenda: Option<String>,
     sello_cfd: String,
     no_certificado_sat: String,
     sello_sat: String,
@@ -1794,6 +1852,10 @@ fn build_cfdi_struct(
             objeto_imp,
             traslados: line_traslados,
             retenciones: line_retenciones,
+            a_cuenta_terceros: None,
+            informacion_aduanera: Vec::new(),
+            cuentas_predial: Vec::new(),
+            partes: Vec::new(),
         });
     }
 
@@ -1885,6 +1947,9 @@ fn build_cfdi_struct(
         lugar_expedicion: invoice.seller.postal_code.trim().to_string(),
         confirmacion: None,
 
+        informacion_global: None,
+        cfdi_relacionados: Vec::new(),
+
         emisor_rfc: invoice.seller.tax_id.trim().to_uppercase(),
         emisor_nombre,
         emisor_regimen: emisor_regimen.to_string(),
@@ -1945,6 +2010,21 @@ fn build_cadena_original_from_parsed(c: &CfdiParsedData) -> String {
     push_pipe(&mut s, &c.lugar_expedicion);
     push_opt_pipe(&mut s, c.confirmacion.as_deref());
 
+    // InformacionGlobal (optional, 0..1 — SAT cadenaoriginal_4_0.xslt order: Periodicidad, Meses, Año)
+    if let Some(ig) = &c.informacion_global {
+        push_pipe(&mut s, &ig.periodicidad);
+        push_pipe(&mut s, &ig.meses);
+        push_pipe(&mut s, &ig.anio);
+    }
+
+    // CfdiRelacionados (0..unbounded — SAT cadenaoriginal_4_0.xslt order: TipoRelacion, then each CfdiRelacionado/@UUID)
+    for rel_group in &c.cfdi_relacionados {
+        push_pipe(&mut s, &rel_group.tipo_relacion);
+        for uuid in &rel_group.uuids {
+            push_pipe(&mut s, uuid);
+        }
+    }
+
     // Emisor
     push_pipe(&mut s, &c.emisor_rfc);
     push_pipe(&mut s, &c.emisor_nombre);
@@ -1986,6 +2066,34 @@ fn build_cadena_original_from_parsed(c: &CfdiParsedData) -> String {
             push_pipe(&mut s, &r.tipo_factor);
             push_opt_pipe(&mut s, r.tasa_o_cuota.as_deref());
             push_opt_pipe(&mut s, r.importe.as_deref());
+        }
+        // ACuentaTerceros (SAT cadenaoriginal_4_0.xslt order)
+        if let Some(act) = &con.a_cuenta_terceros {
+            push_pipe(&mut s, &act.rfc);
+            push_pipe(&mut s, &act.nombre);
+            push_pipe(&mut s, &act.regimen_fiscal);
+            push_pipe(&mut s, &act.domicilio_fiscal);
+        }
+        // InformacionAduanera (Concepto level)
+        for pedimento in &con.informacion_aduanera {
+            push_pipe(&mut s, pedimento);
+        }
+        // CuentaPredial (Concepto level)
+        for predial in &con.cuentas_predial {
+            push_pipe(&mut s, predial);
+        }
+        // Parte + Parte/InformacionAduanera (SAT cadenaoriginal_4_0.xslt order)
+        for parte in &con.partes {
+            push_pipe(&mut s, &parte.clave_prod_serv);
+            push_opt_pipe(&mut s, parte.no_identificacion.as_deref());
+            push_pipe(&mut s, &parte.cantidad);
+            push_opt_pipe(&mut s, parte.unidad.as_deref());
+            push_pipe(&mut s, &parte.descripcion);
+            push_opt_pipe(&mut s, parte.valor_unitario.as_deref());
+            push_opt_pipe(&mut s, parte.importe.as_deref());
+            for pedimento in &parte.informacion_aduanera {
+                push_pipe(&mut s, pedimento);
+            }
         }
     }
 
@@ -2032,6 +2140,11 @@ fn build_cadena_original_from_parsed(c: &CfdiParsedData) -> String {
             push_opt_pipe(&mut s, p.cta_ordenante.as_deref());
             push_opt_pipe(&mut s, p.rfc_emisor_cta_ben.as_deref());
             push_opt_pipe(&mut s, p.cta_beneficiario.as_deref());
+            // SPEI payment chain attributes (SAT Pagos20.xslt order)
+            push_opt_pipe(&mut s, p.tipo_cad_pago.as_deref());
+            push_opt_pipe(&mut s, p.cert_pago.as_deref());
+            push_opt_pipe(&mut s, p.cad_pago.as_deref());
+            push_opt_pipe(&mut s, p.sello_pago.as_deref());
 
             for dr in &p.doctos_relacionados {
                 push_pipe(&mut s, &dr.id_documento);
@@ -2080,15 +2193,17 @@ fn build_cadena_original_from_parsed(c: &CfdiParsedData) -> String {
 }
 
 fn build_tfd_cadena_original(tfd: &TfdAttrs) -> String {
-    format!(
-        "||{}|{}|{}|{}|{}|{}||",
-        tfd.version,
-        tfd.uuid,
-        tfd.fecha_timbrado,
-        tfd.rfc_prov_certif,
-        tfd.sello_cfd,
-        tfd.no_certificado_sat
-    )
+    let mut s = String::with_capacity(512);
+    s.push('|');
+    push_pipe(&mut s, &tfd.version);
+    push_pipe(&mut s, &tfd.uuid);
+    push_pipe(&mut s, &tfd.fecha_timbrado);
+    push_pipe(&mut s, &tfd.rfc_prov_certif);
+    push_opt_pipe(&mut s, tfd.leyenda.as_deref());
+    push_pipe(&mut s, &tfd.sello_cfd);
+    push_pipe(&mut s, &tfd.no_certificado_sat);
+    s.push_str("||");
+    s
 }
 
 fn render_cfdi_xml(c: &CfdiParsedData) -> String {
@@ -2539,7 +2654,9 @@ fn parse_cfdi_xml(xml: &str) -> ErpResult<CfdiParsedData> {
 
     let mut data = CfdiParsedData::default();
     let mut path: Vec<String> = Vec::new();
+    let mut current_rel_group: Option<CfdiRelacionadosGroup> = None;
     let mut current_concepto: Option<CfdiConceptoData> = None;
+    let mut current_parte: Option<CfdiConceptoParte> = None;
     let mut current_pago: Option<CfdiPagos20Pago> = None;
     let mut current_dr: Option<CfdiPagos20DoctoRelacionado> = None;
     let mut complemento_count: usize = 0;
@@ -2556,7 +2673,9 @@ fn parse_cfdi_xml(xml: &str) -> ErpResult<CfdiParsedData> {
                     &path,
                     &attrs,
                     &mut data,
+                    &mut current_rel_group,
                     &mut current_concepto,
+                    &mut current_parte,
                     &mut current_pago,
                     &mut current_dr,
                     &mut complemento_count,
@@ -2571,13 +2690,25 @@ fn parse_cfdi_xml(xml: &str) -> ErpResult<CfdiParsedData> {
                     &path,
                     &attrs,
                     &mut data,
+                    &mut current_rel_group,
                     &mut current_concepto,
+                    &mut current_parte,
                     &mut current_pago,
                     &mut current_dr,
                     &mut complemento_count,
                     &mut tfd_count,
                 )?;
-                if local == "Concepto" {
+                if local == "CfdiRelacionados" {
+                    if let Some(rel) = current_rel_group.take() {
+                        data.cfdi_relacionados.push(rel);
+                    }
+                } else if local == "Parte" {
+                    if let (Some(parte), Some(con)) =
+                        (current_parte.take(), current_concepto.as_mut())
+                    {
+                        con.partes.push(parte);
+                    }
+                } else if local == "Concepto" {
                     if let Some(con) = current_concepto.take() {
                         data.conceptos.push(con);
                     }
@@ -2594,7 +2725,17 @@ fn parse_cfdi_xml(xml: &str) -> ErpResult<CfdiParsedData> {
             }
             Ok(Event::End(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-                if local == "Concepto" {
+                if local == "CfdiRelacionados" {
+                    if let Some(rel) = current_rel_group.take() {
+                        data.cfdi_relacionados.push(rel);
+                    }
+                } else if local == "Parte" {
+                    if let (Some(parte), Some(con)) =
+                        (current_parte.take(), current_concepto.as_mut())
+                    {
+                        con.partes.push(parte);
+                    }
+                } else if local == "Concepto" {
                     if let Some(con) = current_concepto.take() {
                         data.conceptos.push(con);
                     }
@@ -2634,7 +2775,9 @@ fn apply_cfdi_element(
     path: &[String],
     attrs: &BTreeMap<String, String>,
     data: &mut CfdiParsedData,
+    current_rel_group: &mut Option<CfdiRelacionadosGroup>,
     current_concepto: &mut Option<CfdiConceptoData>,
+    current_parte: &mut Option<CfdiConceptoParte>,
     current_pago: &mut Option<CfdiPagos20Pago>,
     current_dr: &mut Option<CfdiPagos20DoctoRelacionado>,
     complemento_count: &mut usize,
@@ -2683,6 +2826,26 @@ fn apply_cfdi_element(
             data.lugar_expedicion = attrs.get("LugarExpedicion").cloned().unwrap_or_default();
             data.confirmacion = attrs.get("Confirmacion").cloned();
         }
+        "Comprobante/InformacionGlobal" => {
+            data.informacion_global = Some(CfdiInformacionGlobal {
+                periodicidad: attrs.get("Periodicidad").cloned().unwrap_or_default(),
+                meses: attrs.get("Meses").cloned().unwrap_or_default(),
+                anio: attrs.get("Año").cloned().unwrap_or_default(),
+            });
+        }
+        "Comprobante/CfdiRelacionados" => {
+            *current_rel_group = Some(CfdiRelacionadosGroup {
+                tipo_relacion: attrs.get("TipoRelacion").cloned().unwrap_or_default(),
+                uuids: Vec::new(),
+            });
+        }
+        "Comprobante/CfdiRelacionados/CfdiRelacionado" => {
+            if let Some(rel) = current_rel_group.as_mut()
+                && let Some(uuid) = attrs.get("UUID")
+            {
+                rel.uuids.push(uuid.clone());
+            }
+        }
         "Comprobante/Emisor" => {
             data.emisor_rfc = attrs.get("Rfc").cloned().unwrap_or_default();
             data.emisor_nombre = attrs.get("Nombre").cloned().unwrap_or_default();
@@ -2718,7 +2881,63 @@ fn apply_cfdi_element(
                 objeto_imp: attrs.get("ObjetoImp").cloned().unwrap_or_default(),
                 traslados: Vec::new(),
                 retenciones: Vec::new(),
+                a_cuenta_terceros: None,
+                informacion_aduanera: Vec::new(),
+                cuentas_predial: Vec::new(),
+                partes: Vec::new(),
             });
+        }
+        "Comprobante/Conceptos/Concepto/ACuentaTerceros" => {
+            if let Some(con) = current_concepto.as_mut() {
+                con.a_cuenta_terceros = Some(CfdiACuentaTerceros {
+                    rfc: attrs.get("RfcACuentaTerceros").cloned().unwrap_or_default(),
+                    nombre: attrs
+                        .get("NombreACuentaTerceros")
+                        .cloned()
+                        .unwrap_or_default(),
+                    regimen_fiscal: attrs
+                        .get("RegimenFiscalACuentaTerceros")
+                        .cloned()
+                        .unwrap_or_default(),
+                    domicilio_fiscal: attrs
+                        .get("DomicilioFiscalACuentaTerceros")
+                        .cloned()
+                        .unwrap_or_default(),
+                });
+            }
+        }
+        "Comprobante/Conceptos/Concepto/InformacionAduanera" => {
+            if let Some(con) = current_concepto.as_mut()
+                && let Some(ped) = attrs.get("NumeroPedimento")
+            {
+                con.informacion_aduanera.push(ped.clone());
+            }
+        }
+        "Comprobante/Conceptos/Concepto/CuentaPredial" => {
+            if let Some(con) = current_concepto.as_mut()
+                && let Some(num) = attrs.get("Numero")
+            {
+                con.cuentas_predial.push(num.clone());
+            }
+        }
+        "Comprobante/Conceptos/Concepto/Parte" => {
+            *current_parte = Some(CfdiConceptoParte {
+                clave_prod_serv: attrs.get("ClaveProdServ").cloned().unwrap_or_default(),
+                no_identificacion: attrs.get("NoIdentificacion").cloned(),
+                cantidad: attrs.get("Cantidad").cloned().unwrap_or_default(),
+                unidad: attrs.get("Unidad").cloned(),
+                descripcion: attrs.get("Descripcion").cloned().unwrap_or_default(),
+                valor_unitario: attrs.get("ValorUnitario").cloned(),
+                importe: attrs.get("Importe").cloned(),
+                informacion_aduanera: Vec::new(),
+            });
+        }
+        "Comprobante/Conceptos/Concepto/Parte/InformacionAduanera" => {
+            if let Some(parte) = current_parte.as_mut()
+                && let Some(ped) = attrs.get("NumeroPedimento")
+            {
+                parte.informacion_aduanera.push(ped.clone());
+            }
         }
         "Comprobante/Conceptos/Concepto/Impuestos/Traslados/Traslado" => {
             if let Some(con) = current_concepto.as_mut() {
@@ -2829,6 +3048,10 @@ fn apply_cfdi_element(
                 cta_ordenante: attrs.get("CtaOrdenante").cloned(),
                 rfc_emisor_cta_ben: attrs.get("RfcEmisorCtaBen").cloned(),
                 cta_beneficiario: attrs.get("CtaBeneficiario").cloned(),
+                tipo_cad_pago: attrs.get("TipoCadPago").cloned(),
+                cert_pago: attrs.get("CertPago").cloned(),
+                cad_pago: attrs.get("CadPago").cloned(),
+                sello_pago: attrs.get("SelloPago").cloned(),
                 doctos_relacionados: Vec::new(),
                 retenciones_p: Vec::new(),
                 traslados_p: Vec::new(),
@@ -2927,6 +3150,7 @@ fn record_tfd_element(
         uuid: attrs.get("UUID").cloned().unwrap_or_default(),
         fecha_timbrado: attrs.get("FechaTimbrado").cloned().unwrap_or_default(),
         rfc_prov_certif: attrs.get("RfcProvCertif").cloned().unwrap_or_default(),
+        leyenda: attrs.get("Leyenda").cloned(),
         sello_cfd: attrs.get("SelloCFD").cloned().unwrap_or_default(),
         no_certificado_sat: attrs
             .get("NoCertificadoSAT")
@@ -2975,8 +3199,13 @@ fn parse_tfd_attrs(xml: &str) -> ErpResult<TfdAttrs> {
 
 fn extract_tfd_element_xml(xml: &str) -> Option<String> {
     let attrs = parse_tfd_attrs(xml).ok()?;
+    let leyenda_attr = attrs
+        .leyenda
+        .as_deref()
+        .map(|l| format!(" Leyenda=\"{}\"", escape_xml(l)))
+        .unwrap_or_default();
     Some(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<tfd:TimbreFiscalDigital xmlns:tfd=\"{TFD_NAMESPACE}\" Version=\"{}\" UUID=\"{}\" FechaTimbrado=\"{}\" RfcProvCertif=\"{}\" SelloCFD=\"{}\" NoCertificadoSAT=\"{}\" SelloSAT=\"{}\"/>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<tfd:TimbreFiscalDigital xmlns:tfd=\"{TFD_NAMESPACE}\" Version=\"{}\" UUID=\"{}\" FechaTimbrado=\"{}\" RfcProvCertif=\"{}\"{leyenda_attr} SelloCFD=\"{}\" NoCertificadoSAT=\"{}\" SelloSAT=\"{}\"/>\n",
         escape_xml(&attrs.version),
         escape_xml(&attrs.uuid),
         escape_xml(&attrs.fecha_timbrado),
@@ -3517,6 +3746,10 @@ fn build_pagos20_cfdi_struct(
             cta_ordenante: payment.cta_ordenante.clone(),
             rfc_emisor_cta_ben: payment.rfc_emisor_cta_ben.clone(),
             cta_beneficiario: payment.cta_beneficiario.clone(),
+            tipo_cad_pago: None,
+            cert_pago: None,
+            cad_pago: None,
+            sello_pago: None,
             doctos_relacionados: parsed_drs,
             retenciones_p,
             traslados_p,
@@ -3555,6 +3788,10 @@ fn build_pagos20_cfdi_struct(
         objeto_imp: "01".into(),
         traslados: Vec::new(),
         retenciones: Vec::new(),
+        a_cuenta_terceros: None,
+        informacion_aduanera: Vec::new(),
+        cuentas_predial: Vec::new(),
+        partes: Vec::new(),
     };
 
     let emisor_nombre = sanitize_cfdi_text(&req.seller.legal_name, 300);
@@ -3592,6 +3829,9 @@ fn build_pagos20_cfdi_struct(
         metodo_pago: None,
         lugar_expedicion: req.seller.postal_code.trim().to_string(),
         confirmacion: None,
+
+        informacion_global: None,
+        cfdi_relacionados: Vec::new(),
 
         emisor_rfc: req.seller.tax_id.trim().to_uppercase(),
         emisor_nombre,
@@ -5433,7 +5673,7 @@ fn verify_enveloped_xmldsig(xml: &str, expected_root_local: &str) -> ErpResult<b
         return Ok(false);
     };
     let actual_digest = BASE64.encode(Sha256::digest(&c14n_stripped));
-    if actual_digest != expected_digest {
+    if actual_digest != strip_ascii_ws(&expected_digest) {
         return Ok(false);
     }
 
@@ -5447,7 +5687,7 @@ fn verify_enveloped_xmldsig(xml: &str, expected_root_local: &str) -> ErpResult<b
         return Ok(false);
     };
 
-    verify_csd_signature(c14n_si_str, &sig_value, &cert_b64)
+    verify_csd_signature(c14n_si_str, &strip_ascii_ws(&sig_value), &strip_ascii_ws(&cert_b64))
 }
 
 fn is_valid_sat_fecha(fecha: &str) -> bool {

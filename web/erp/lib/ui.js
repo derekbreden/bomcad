@@ -6,13 +6,26 @@ export function badge(label, tone = "neutral") {
   return `<span class="badge badge-${tone}">${esc(label)}</span>`;
 }
 
-export function kpiCard({ label, value, meta = "", tone = "", badgeText = "", badgeTone = "neutral" }) {
+export function tcodeBadge(code, title = "") {
+  const titleAttr = title ? ` title="${esc(title)}"` : "";
+  return `<span class="tcode-pill mono"${titleAttr}>${esc(code)}</span>`;
+}
+
+export function partLink(partId, label = "") {
+  const id = String(partId || "").trim();
+  if (!id) return "—";
+  const text = label || id;
+  return `<button type="button" class="part-link mono" data-part-360="${esc(id)}" title="Open Part 360° inspector (MM03) for ${esc(id)}">${esc(text)}</button>`;
+}
+
+export function kpiCard({ label, value = "", valueHtml = "", meta = "", tone = "", badgeText = "", badgeTone = "neutral" }) {
   const toneClass = tone ? ` tone-${tone}` : "";
   const badgeHtml = badgeText ? badge(badgeText, badgeTone) : "";
+  const renderedValue = valueHtml ? valueHtml : esc(value);
   return `
     <div class="kpi-card${toneClass}">
       <div class="kpi-label"><span>${esc(label)}</span>${badgeHtml}</div>
-      <div class="kpi-value">${esc(value)}</div>
+      <div class="kpi-value${valueHtml ? " kpi-value-multi" : ""}">${renderedValue}</div>
       ${meta ? `<div class="kpi-meta" title="${esc(meta)}">${esc(meta)}</div>` : ""}
     </div>
   `;
@@ -126,20 +139,29 @@ export function bindViewerTelemetry(viewerEl, factsEl, { onLoad, onPick, onSelec
   }
 }
 
+const STATUS_DANGER_RE =
+  /(?:^|[^a-z0-9])(not_valid|not_balanced|not_reconciled|not_verified|not_approved|not_ok|out_of_service|non_interchangeable|non_compliant|past_due|blocked|clash|clashes|error|errors|critical|fail|failed|failure|invalid|invalid_constraints|shortage|overdue|scrap|cancel|canceled|cancelled|rejected|unbalanced|imbalanced|unreconciled|unverified|unapproved|incomplete|unmatched|mismatch|missing|overload|overloaded|breakdown|red|cuts|ncr|decommissioned|uncommissioned|broken|revoked|expired)(?:$|[^a-z0-9])/;
+
+const STATUS_WARN_RE =
+  /(?:^|[^a-z0-9])(partially_received|pending_approval|in_transit|scheduled_pm|soft_closed|on_hold|at_risk|not_closed|adapter_kit|warn|warning|warnings|expedite|defer|deferred|provisional|pending|quarantine|rework|adapter|partial|draft|drafted|split|intercompany|amber|paused|tight|loose|high|waiting|urgent|locked|hold|delayed|late|unclosed)(?:$|[^a-z0-9])/;
+
+const STATUS_PASS_RE =
+  /(?:^|[^a-z0-9])(in_service|local_stock|drop_in|use_as_is|verified|pass|passed|valid|balanced|reconciled|clean|complete|completed|closed|approved|executed|implemented|commissioned|operational|unlocked|green|fits|fit|shipped|packed|picked|received|keep|ok|healthy|matched|compliant)(?:$|[^a-z0-9])/;
+
+const STATUS_INFO_RE =
+  /(?:^|[^a-z0-9])(in_progress|frozen|engineered|released|active|open|running|queued|make|buy|transfer|info|picking|preventive|calibration|ordered|planned|scheduled|submitted)(?:$|[^a-z0-9])/;
+
 export function statusTone(status) {
-  const s = String(status || "").toLowerCase();
-  if (/(verified|pass|valid|balanced|reconciled|clean|complete|closed|approved|executed|implemented|in_service|commissioned|operational|unlocked|green|fits|shipped|packed|picked|local_stock|drop_in|keep|use_as_is|ok)/.test(s)) {
-    return "pass";
-  }
-  if (/(blocked|clash|error|critical|fail|invalid|shortage|past_due|scrap|cancel|rejected|unbalanced|non_interchangeable|overload|breakdown|red|cuts|ncr|decommissioned)/.test(s)) {
-    return "danger";
-  }
-  if (/(warn|expedite|defer|provisional|pending|quarantine|rework|adapter|partial|draft|in_transit|split|intercompany|amber|paused|tight|loose|high|waiting|scheduled_pm|urgent)/.test(s)) {
-    return "warn";
-  }
-  if (/(frozen|engineered|released|active|open|in_progress|running|queued|make|buy|transfer|info|picking|preventive|calibration)/.test(s)) {
-    return "info";
-  }
+  const s = String(status || "")
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  if (!s) return "neutral";
+  if (STATUS_DANGER_RE.test(s)) return "danger";
+  if (STATUS_WARN_RE.test(s)) return "warn";
+  if (STATUS_PASS_RE.test(s)) return "pass";
+  if (STATUS_INFO_RE.test(s)) return "info";
   return "neutral";
 }
 

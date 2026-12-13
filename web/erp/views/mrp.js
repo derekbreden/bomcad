@@ -18,6 +18,7 @@ import {
   emptyState,
   errorBanner,
   kpiCard,
+  partLink,
   progressBar,
   statusTone,
 } from "../lib/ui.js";
@@ -161,7 +162,7 @@ export async function renderMrp(stage, ctx, isStale) {
                     ${delayed.map((d) => `
                       <tr>
                         <td class="mono"><strong>${esc(d.root_demand_id)}</strong></td>
-                        <td class="mono">${esc(d.part_id)}</td>
+                        <td class="mono">${partLink(d.part_id)}</td>
                         <td class="mono">${esc(fmtDate(d.requested_due_date))}</td>
                         <td class="mono">${esc(fmtDate(d.baseline_feasible_date))}</td>
                         <td class="mono text-danger"><strong>${esc(fmtDate(d.scenario_feasible_date))}</strong></td>
@@ -193,7 +194,7 @@ export async function renderMrp(stage, ctx, isStale) {
                   <tbody>
                     ${newShortages.map((s) => `
                       <tr>
-                        <td class="mono"><strong>${esc(s.part_id)}</strong></td>
+                        <td class="mono">${partLink(s.part_id)}</td>
                         <td>${badge(fmtEnum(s.kind), statusTone(s.kind))}</td>
                         <td class="mono">${esc(s.reference_id)}</td>
                         <td class="mono">${esc(fmtDate(s.date))}</td>
@@ -360,7 +361,7 @@ export async function renderMrp(stage, ctx, isStale) {
               <h2 class="card-title"><code>MD04</code> Stock / Requirements Timeline</h2>
               <div class="card-subtitle">
                 ${activeMd04
-                  ? `Part ${esc(activeMd04.part_id)} · Plant ${esc(activeMd04.plant)} · LLC ${esc(activeMd04.llc)} · Safety Stock ${esc(fmtQty(activeMd04.safety_stock))}`
+                  ? `Part ${partLink(activeMd04.part_id)} · Plant ${esc(activeMd04.plant)} · LLC ${esc(activeMd04.llc)} · Safety Stock ${esc(fmtQty(activeMd04.safety_stock))}`
                   : "Select a part to inspect time-bucketed supply and demand"}
               </div>
             </div>
@@ -474,7 +475,7 @@ export async function renderMrp(stage, ctx, isStale) {
                       ${activePegging.slice(0, 40).map((l) => `
                         <tr>
                           <td class="mono">${esc(l.planned_order_id)}</td>
-                          <td class="mono"><strong>${esc(l.part_id)}</strong></td>
+                          <td class="mono">${partLink(l.part_id)}</td>
                           <td class="mono muted">${esc(l.parent_planned_order_id || "Top")}</td>
                           <td class="mono">${badge(fmtEnum(l.root_source), "info")} ${esc(l.root_demand_id)}</td>
                           <td class="num mono">${esc(fmtQty(l.pegged_qty))}</td>
@@ -517,7 +518,7 @@ export async function renderMrp(stage, ctx, isStale) {
                   ${exceptions.map((ex) => `
                     <tr class="clickable" data-exc-part="${esc(ex.part_id)}">
                       <td>${badge(fmtEnum(ex.kind), statusTone(ex.kind))}</td>
-                      <td class="mono"><strong>${esc(ex.part_id)}</strong></td>
+                      <td class="mono">${partLink(ex.part_id)}</td>
                       <td class="mono">${esc(ex.reference_id)}</td>
                       <td class="mono">${esc(fmtDate(ex.date))}</td>
                       <td class="mono text-accent">${esc(fmtDate(ex.recommended_date))}</td>
@@ -550,7 +551,8 @@ export async function renderMrp(stage, ctx, isStale) {
     });
 
     stage.querySelectorAll("[data-exc-part]").forEach((row) => {
-      row.addEventListener("click", () => {
+      row.addEventListener("click", (ev) => {
+        if (ev.target?.closest?.("[data-part-360]")) return;
         selectedPartId = row.dataset.excPart;
         render();
       });

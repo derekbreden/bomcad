@@ -258,7 +258,7 @@ fn volttrack_12_month_fiscal_year_digital_twin_e2e() {
         "compliance/mx-pagos20-2026-001.xml",
         "compliance/mx-cancel-2026-001.xml",
         "compliance/fr-facturx-2026-001.xml",
-        "compliance/fr-fec-2026.txt",
+        "compliance/732829320FEC20261231.txt",
         "compliance/it-fatturapa-2026-001.xml",
         "compliance/br-nfe-2026-001.xml",
         "compliance/in-gst-einvoice-2026-001.json",
@@ -283,8 +283,8 @@ fn volttrack_12_month_fiscal_year_digital_twin_e2e() {
     assert_eq!(mx_cfdis.len(), 2);
     assert!(mx_cfdis.iter().all(|r| r.fiscal_uuid.is_some()));
 
-    // Verify FR FEC has exact 18 columns
-    let fr_fec_text = fs::read_to_string(out_dir.join("compliance/fr-fec-2026.txt")).unwrap();
+    // Verify FR FEC has exact 18 columns and statutory DGFiP filename on disk
+    let fr_fec_text = fs::read_to_string(out_dir.join("compliance/732829320FEC20261231.txt")).unwrap();
     let fr_fec_header = fr_fec_text.lines().next().expect("non-empty FR FEC");
     assert_eq!(fr_fec_header.split('|').count(), 18);
 

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
     Actor, Authorizer, CompanyCode, Currency, ErpError, ErpResult, EventEnvelope, EventFilter,
@@ -548,24 +548,36 @@ impl MaintenanceRegistry {
         plan: PmPlan,
     ) -> ErpResult<PmPlanOutcome> {
         self.with_occ_retry(store, |reg| {
-            if !reg.plans.contains_key(&plan.plan_id) {
-                return Err(ErpError::NotFound(format!(
-                    "PM plan '{}' not found",
-                    plan.plan_id
-                )));
-            }
-            let eq = reg.equipment.get(&plan.equipment_id).ok_or_else(|| {
+            let existing_plan = reg.plans.get(&plan.plan_id).ok_or_else(|| {
+                ErpError::NotFound(format!("PM plan '{}' not found", plan.plan_id))
+            })?;
+            let old_eq = reg
+                .equipment
+                .get(&existing_plan.equipment_id)
+                .ok_or_else(|| {
+                    ErpError::NotFound(format!(
+                        "equipment '{}' referenced by PM plan '{}' not found",
+                        existing_plan.equipment_id, existing_plan.plan_id
+                    ))
+                })?;
+            Authorizer::check(
+                actor,
+                Permission::ReleaseProduction,
+                &old_eq.company,
+                Some(&old_eq.plant),
+            )?;
+            let new_eq = reg.equipment.get(&plan.equipment_id).ok_or_else(|| {
                 ErpError::NotFound(format!("equipment '{}' not found", plan.equipment_id))
             })?;
             Authorizer::check(
                 actor,
                 Permission::ReleaseProduction,
-                &eq.company,
-                Some(&eq.plant),
+                &new_eq.company,
+                Some(&new_eq.plant),
             )?;
             plan.validate()?;
 
-            let company = eq.company.clone();
+            let company = new_eq.company.clone();
             let ev = reg.build_event(
                 &company,
                 actor,
@@ -660,6 +672,7 @@ impl MaintenanceRegistry {
         let mut batch = vec![meter_ev];
         let mut spawned_orders = Vec::new();
         let mut next_ord_seq = self.order_seq;
+        let mut batch_allocated: BTreeSet<MaintenanceOrderId> = BTreeSet::new();
 
         let attached_plans: Vec<PmPlan> = self
             .plans
@@ -673,9 +686,14 @@ impl MaintenanceRegistry {
                 continue;
             }
             if let Some(eval) = plan.evaluate_due(&updated_eq, reading_date) {
-                next_ord_seq += 1;
+                let prefix = match plan.order_kind {
+                    MaintenanceOrderKind::Calibration => "CAL",
+                    _ => "PM",
+                };
+                let order_id =
+                    self.allocate_next_order_id(prefix, &mut next_ord_seq, &mut batch_allocated);
                 let order = self.build_pm_order_from_plan(
-                    next_ord_seq,
+                    order_id,
                     &updated_eq,
                     &plan,
                     &eval,
@@ -789,6 +807,7 @@ impl MaintenanceRegistry {
             let mut batch = Vec::with_capacity(evaluations.len());
             let mut spawned_orders = Vec::with_capacity(evaluations.len());
             let mut next_ord_seq = reg.order_seq;
+            let mut batch_allocated: BTreeSet<MaintenanceOrderId> = BTreeSet::new();
 
             for eval in &evaluations {
                 let eq = reg.equipment[&eval.equipment_id].clone();
@@ -799,9 +818,14 @@ impl MaintenanceRegistry {
                     Some(&eq.plant),
                 )?;
                 let plan = reg.plans[&eval.plan_id].clone();
-                next_ord_seq += 1;
+                let prefix = match plan.order_kind {
+                    MaintenanceOrderKind::Calibration => "CAL",
+                    _ => "PM",
+                };
+                let order_id =
+                    reg.allocate_next_order_id(prefix, &mut next_ord_seq, &mut batch_allocated);
                 let order =
-                    reg.build_pm_order_from_plan(next_ord_seq, &eq, &plan, eval, actor, as_of);
+                    reg.build_pm_order_from_plan(order_id, &eq, &plan, eval, actor, as_of);
                 let ev = reg.build_event(
                     &eq.company,
                     actor,
@@ -882,9 +906,14 @@ impl MaintenanceRegistry {
                 MaintenanceOrderKind::Calibration => "CAL",
                 _ => "PM",
             };
-            let order_id = input.order_id.clone().unwrap_or_else(|| {
-                MaintenanceOrderId::new(format!("MO-{prefix}-{:04}", reg.order_seq + 1))
-            });
+            let order_id = match input.order_id.clone() {
+                Some(explicit) => explicit,
+                None => {
+                    let mut seq = reg.order_seq;
+                    let mut batch_allocated = BTreeSet::new();
+                    reg.allocate_next_order_id(prefix, &mut seq, &mut batch_allocated)
+                }
+            };
             if reg.orders.contains_key(&order_id) {
                 return Err(ErpError::Validation(format!(
                     "maintenance order '{order_id}' already exists"
@@ -987,9 +1016,14 @@ impl MaintenanceRegistry {
                 )));
             }
 
-            let order_id = input.order_id.clone().unwrap_or_else(|| {
-                MaintenanceOrderId::new(format!("MO-BRK-{:04}", reg.order_seq + 1))
-            });
+            let order_id = match input.order_id.clone() {
+                Some(explicit) => explicit,
+                None => {
+                    let mut seq = reg.order_seq;
+                    let mut batch_allocated = BTreeSet::new();
+                    reg.allocate_next_order_id("BRK", &mut seq, &mut batch_allocated)
+                }
+            };
             if reg.orders.contains_key(&order_id) {
                 return Err(ErpError::Validation(format!(
                     "maintenance order '{order_id}' already exists"
@@ -1638,20 +1672,32 @@ impl MaintenanceRegistry {
             .any(|o| o.source_plan_id.as_ref() == Some(plan_id) && o.status.is_open())
     }
 
+    fn allocate_next_order_id(
+        &self,
+        prefix: &str,
+        next_ord_seq: &mut u64,
+        batch_allocated: &mut BTreeSet<MaintenanceOrderId>,
+    ) -> MaintenanceOrderId {
+        loop {
+            *next_ord_seq += 1;
+            let candidate_id = MaintenanceOrderId::new(format!("MO-{prefix}-{:04}", *next_ord_seq));
+            if !self.orders.contains_key(&candidate_id)
+                && batch_allocated.insert(candidate_id.clone())
+            {
+                return candidate_id;
+            }
+        }
+    }
+
     fn build_pm_order_from_plan(
         &self,
-        seq: u64,
+        order_id: MaintenanceOrderId,
         eq: &Equipment,
         plan: &PmPlan,
         eval: &PmDueEvaluation,
         actor: &Actor,
         created_on: NaiveDate,
     ) -> MaintenanceOrder {
-        let prefix = match plan.order_kind {
-            MaintenanceOrderKind::Calibration => "CAL",
-            _ => "PM",
-        };
-        let order_id = MaintenanceOrderId::new(format!("MO-{prefix}-{seq:04}"));
         let scheduled_start = eval.recommended_start_date;
         let span_days = plan
             .estimated_downtime_minutes
@@ -1992,5 +2038,166 @@ fn apply_spare_issues_to_order(order: &mut MaintenanceOrder, lines: &[IssuedSpar
             res.issued_qty += rec.qty;
         }
         order.issued_spares.push(rec.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::equipment::{EquipmentCategory, EquipmentCriticality};
+    use crate::pm_plan::{ChecklistTask, PmTrigger};
+    use bomcad_erp_core::{CostCenter, InMemoryEventStore, Role, SerialNo};
+
+    fn scoped_planner(id: &str, company: &str, plant: &str) -> Actor {
+        Actor {
+            id: id.into(),
+            display_name: id.into(),
+            roles: vec![Role::Planner],
+            allowed_companies: vec![CompanyCode::new(company)],
+            allowed_plants: vec![PlantId::new(plant)],
+        }
+    }
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn rt4_p1_05_auto_pm_order_ids_skip_collisions_and_update_pm_plan_checks_both_equipments() {
+        let store = InMemoryEventStore::new();
+        let plant = PlantId::new("SHARED-01");
+        let mut reg = MaintenanceRegistry::new(plant.clone(), "pm-test");
+        let admin = Actor::system_admin("admin");
+        let us_planner = scoped_planner("us-planner", "US01", "SHARED-01");
+        let de_planner = scoped_planner("de-planner", "DE01", "SHARED-01");
+
+        let eq_us = Equipment::new(
+            "EQ-US-1",
+            "US01",
+            "SHARED-01",
+            WorkCenterId::new("WC-US"),
+            "US CNC Mill",
+            EquipmentCategory::CncMill,
+            SerialNo::new("SN-US-1"),
+            "Haas",
+            d(2026, 1, 1),
+            EquipmentCriticality::Critical,
+        );
+        let eq_de = Equipment::new(
+            "EQ-DE-1",
+            "DE01",
+            "SHARED-01",
+            WorkCenterId::new("WC-DE"),
+            "DE CNC Mill",
+            EquipmentCategory::CncMill,
+            SerialNo::new("SN-DE-1"),
+            "DMG",
+            d(2026, 1, 1),
+            EquipmentCriticality::Standard,
+        );
+        reg.register_equipment(&store, &admin, eq_us).unwrap();
+        reg.register_equipment(&store, &admin, eq_de).unwrap();
+
+        // Pre-occupy MO-PM-0002 manually so naive order_seq + 1 would collide!
+        reg.create_order(
+            &store,
+            &us_planner,
+            CreateMaintenanceOrderInput {
+                order_id: Some(MaintenanceOrderId::new("MO-PM-0002")),
+                equipment_id: EquipmentId::new("EQ-US-1"),
+                kind: MaintenanceOrderKind::Preventive,
+                description: "Manual pre-occupied PM order".into(),
+                technician_cost_center: CostCenter::new("CC-MAINT"),
+                currency: Currency::USD,
+                checklist: vec![ChecklistTask::new(1, "Inspect spindle", true)],
+                estimated_downtime_minutes: 60,
+                scheduled_start: d(2026, 2, 1),
+                scheduled_end: d(2026, 2, 1),
+                spare_reservations: Vec::new(),
+                created_on: d(2026, 1, 15),
+            },
+        )
+        .unwrap();
+
+        // Register 2 PM plans that will BOTH fire on the same meter reading!
+        let plan_a = PmPlan::new(
+            "PM-US-A",
+            "EQ-US-1",
+            "100h Inspection A",
+            PmTrigger::RuntimeHoursInterval(Decimal::from(100)),
+            vec![ChecklistTask::new(1, "Check oil", false)],
+            60,
+            Vec::new(),
+            "CC-MAINT",
+            d(2026, 1, 1),
+        );
+        let plan_b = PmPlan::new(
+            "PM-US-B",
+            "EQ-US-1",
+            "100h Inspection B",
+            PmTrigger::RuntimeHoursInterval(Decimal::from(100)),
+            vec![ChecklistTask::new(1, "Check coolant", false)],
+            60,
+            Vec::new(),
+            "CC-MAINT",
+            d(2026, 1, 1),
+        );
+        reg.register_pm_plan(&store, &us_planner, plan_a.clone())
+            .unwrap();
+        reg.register_pm_plan(&store, &us_planner, plan_b).unwrap();
+
+        let meter_out = reg
+            .record_meter_reading(
+                &store,
+                &us_planner,
+                &EquipmentId::new("EQ-US-1"),
+                Decimal::from(120),
+                0,
+                d(2026, 2, 10),
+            )
+            .expect("meter reading spawning 2 PM orders must skip existing MO-PM-0002");
+
+        assert_eq!(meter_out.spawned_orders.len(), 2);
+        let spawned_ids: BTreeSet<String> = meter_out
+            .spawned_orders
+            .iter()
+            .map(|o| o.order_id.as_str().to_string())
+            .collect();
+        assert_eq!(spawned_ids.len(), 2, "spawned IDs must be unique: {spawned_ids:?}");
+        assert!(
+            !spawned_ids.contains("MO-PM-0002"),
+            "must skip pre-existing MO-PM-0002: {spawned_ids:?}"
+        );
+        for oid in &spawned_ids {
+            assert!(
+                reg.order(&MaintenanceOrderId::new(oid)).is_some(),
+                "spawned order {oid} must exist in live registry"
+            );
+        }
+
+        // Replay must match live registry with all 3 orders intact.
+        let replayed = MaintenanceRegistry::replay(&store, &plant).unwrap();
+        assert_eq!(replayed.orders().len(), 3);
+
+        // Dual RBAC on update_pm_plan:
+        // 1) DE01 planner MUST be rejected trying to reassign US01's PM-US-A onto DE01's EQ-DE-1!
+        let mut hijack_to_de = plan_a.clone();
+        hijack_to_de.equipment_id = EquipmentId::new("EQ-DE-1");
+        let err_de = reg.update_pm_plan(&store, &de_planner, hijack_to_de.clone());
+        assert!(
+            matches!(err_de, Err(ErpError::Unauthorized { .. })),
+            "DE01 actor must be forbidden from hijacking US01 plan, got {err_de:?}"
+        );
+        // 2) US01 planner MUST be rejected trying to reassign US01's PM-US-A onto DE01's EQ-DE-1!
+        let err_us = reg.update_pm_plan(&store, &us_planner, hijack_to_de);
+        assert!(
+            matches!(err_us, Err(ErpError::Unauthorized { .. })),
+            "US01 actor must be forbidden from pointing plan at DE01 equipment, got {err_us:?}"
+        );
+        // 3) US01 planner updating US01's own plan on EQ-US-1 still succeeds.
+        let mut legitimate = plan_a;
+        legitimate.estimated_downtime_minutes = 90;
+        let ok = reg.update_pm_plan(&store, &us_planner, legitimate).unwrap();
+        assert_eq!(ok.plan.estimated_downtime_minutes, 90);
     }
 }

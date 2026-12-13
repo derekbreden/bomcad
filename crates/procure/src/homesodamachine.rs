@@ -1295,7 +1295,7 @@ pub fn reconcile_homesodamachine(
                 children.push(item.material.clone());
             }
         }
-        bom_adj.insert(m.id.clone(), children);
+        bom_adj.entry(m.id.clone()).or_default().extend(children);
 
         events_to_append.push(
             EventEnvelope::new(
@@ -1401,6 +1401,14 @@ pub fn reconcile_homesodamachine(
             discrepancies.push(format!(
                 "purchase '{}' has invalid currency '{}'",
                 p.purchase_id, p.currency
+            ));
+        }
+        if let Some(q) = p.quantity
+            && q < Decimal::ZERO
+        {
+            discrepancies.push(format!(
+                "purchase '{}' has negative quantity ({q})",
+                p.purchase_id
             ));
         }
         if p.contributes {
@@ -1940,6 +1948,17 @@ pub fn reconcile_homesodamachine(
         if res.reported.is_some() {
             stock_with_reported_baseline += 1;
         }
+        let valid_reported = match res.reported.as_ref() {
+            Some(rep) if rep.on_hand < Decimal::ZERO => {
+                discrepancies.push(format!(
+                    "stock.json resource '{}' has negative reported.onHand ({})",
+                    res.id, rep.on_hand
+                ));
+                None
+            }
+            Some(rep) => Some(rep),
+            None => None,
+        };
         if res.deducted.is_some() {
             stock_with_deductions += 1;
         }
@@ -1981,14 +2000,31 @@ pub fn reconcile_homesodamachine(
                 ));
             }
         }
-        if let Some(ref pl) = res.planning
-            && let Some(ref root_mat) = pl.root
-            && !known_materials.contains(root_mat)
-        {
-            discrepancies.push(format!(
-                "stock.json resource '{}' planning.root references unknown material '{root_mat}'",
-                res.id
-            ));
+        if let Some(ref pl) = res.planning {
+            if let Some(ref root_mat) = pl.root
+                && !known_materials.contains(root_mat)
+            {
+                discrepancies.push(format!(
+                    "stock.json resource '{}' planning.root references unknown material '{root_mat}'",
+                    res.id
+                ));
+            }
+            if let Some(pu) = pl.per_unit
+                && pu < Decimal::ZERO
+            {
+                discrepancies.push(format!(
+                    "stock.json resource '{}' has negative planning.perUnit ({pu})",
+                    res.id
+                ));
+            }
+            if let Some(ma) = pl.material_allowance
+                && ma < Decimal::ZERO
+            {
+                discrepancies.push(format!(
+                    "stock.json resource '{}' has negative planning.materialAllowance ({ma})",
+                    res.id
+                ));
+            }
         }
 
         // Resolve linked purchases from `match` (ASIN links with exclude/overrides) + explicit `purchases`.
@@ -2062,7 +2098,9 @@ pub fn reconcile_homesodamachine(
                                 Some(q) if q < Decimal::ZERO => continue,
                                 Some(q) => q,
                                 None => {
-                                    if !match_pack_valid {
+                                    if !match_pack_valid
+                                        || p.quantity.is_some_and(|pq| pq < Decimal::ZERO)
+                                    {
                                         continue;
                                     }
                                     checked_dec_mul(
@@ -2073,7 +2111,8 @@ pub fn reconcile_homesodamachine(
                                 }
                             }
                         } else {
-                            if !match_pack_valid {
+                            if !match_pack_valid || p.quantity.is_some_and(|pq| pq < Decimal::ZERO)
+                            {
                                 continue;
                             }
                             checked_dec_mul(
@@ -2113,77 +2152,88 @@ pub fn reconcile_homesodamachine(
             if let Some(&p) = purchases_by_id.get(&pr.id) {
                 let qty = match pr.quantity {
                     Some(q) => q,
-                    None => checked_dec_mul(
-                        p.quantity.unwrap_or(Decimal::ONE),
-                        pr.pack_size.unwrap_or(Decimal::ONE),
-                        &format!("stock.json resource '{}' explicit purchase '{}' qty*packSize", res.id, pr.id),
-                    )?,
+                    None => {
+                        if p.quantity.is_some_and(|pq| pq < Decimal::ZERO) {
+                            continue;
+                        }
+                        checked_dec_mul(
+                            p.quantity.unwrap_or(Decimal::ONE),
+                            pr.pack_size.unwrap_or(Decimal::ONE),
+                            &format!("stock.json resource '{}' explicit purchase '{}' qty*packSize", res.id, pr.id),
+                        )?
+                    }
                 };
                 matched_purchases.insert(pr.id.clone(), (p, qty, pr.pack_size, "explicit"));
             }
         }
 
-        // Derive opening on_hand and incoming balances (preserving None for balanceUnknown).
-        let (derived_on_hand, derived_incoming) = if res.balance_unknown == Some(true) {
-            (None, None)
-        } else if let Some(ref rep) = res.reported {
-            let through = rep
-                .through
-                .as_deref()
-                .or(rep.as_of.as_deref())
-                .unwrap_or("");
-            let mut extra_acquired = Decimal::ZERO;
-            let mut incoming = Decimal::ZERO;
-            for (p, q, _, _) in matched_purchases.values() {
-                if p.fulfillment == "ON-ORDER" {
-                    incoming = checked_dec_add(
-                        incoming,
-                        *q,
-                        &format!("stock.json resource '{}' incoming", res.id),
+        // Derive opening on_hand and incoming balances (preserving None for balanceUnknown and
+        // skipping invalid negative reported.onHand baselines).
+        let (derived_on_hand, derived_incoming, effective_balance_unknown) =
+            if res.balance_unknown == Some(true) {
+                (None, None, true)
+            } else if res.reported.is_some() {
+                if let Some(rep) = valid_reported {
+                    let through = rep
+                        .through
+                        .as_deref()
+                        .or(rep.as_of.as_deref())
+                        .unwrap_or("");
+                    let mut extra_acquired = Decimal::ZERO;
+                    let mut incoming = Decimal::ZERO;
+                    for (p, q, _, _) in matched_purchases.values() {
+                        if p.fulfillment == "ON-ORDER" {
+                            incoming = checked_dec_add(
+                                incoming,
+                                *q,
+                                &format!("stock.json resource '{}' incoming", res.id),
+                            )?;
+                        } else if p.fulfillment == "ACQUIRED" || p.fulfillment == "REPLACEMENT" {
+                            let dt = purchase_effective_day(p);
+                            if dt.as_str() > through {
+                                extra_acquired = checked_dec_add(
+                                    extra_acquired,
+                                    *q,
+                                    &format!("stock.json resource '{}' post-cutoff acquired", res.id),
+                                )?;
+                            }
+                        }
+                    }
+                    let total_on_hand = checked_dec_add(
+                        rep.on_hand,
+                        extra_acquired,
+                        &format!("stock.json resource '{}' reported.onHand + extra_acquired", res.id),
                     )?;
-                } else if p.fulfillment == "ACQUIRED" || p.fulfillment == "REPLACEMENT" {
-                    let dt = purchase_effective_day(p);
-                    if dt.as_str() > through {
-                        extra_acquired = checked_dec_add(
-                            extra_acquired,
+                    (Some(total_on_hand), Some(incoming), false)
+                } else {
+                    (None, None, true)
+                }
+            } else {
+                let mut acquired = Decimal::ZERO;
+                let mut incoming = Decimal::ZERO;
+                for (p, q, _, _) in matched_purchases.values() {
+                    if p.fulfillment == "ACQUIRED" || p.fulfillment == "REPLACEMENT" {
+                        acquired = checked_dec_add(
+                            acquired,
                             *q,
-                            &format!("stock.json resource '{}' post-cutoff acquired", res.id),
+                            &format!("stock.json resource '{}' acquired", res.id),
+                        )?;
+                    } else if p.fulfillment == "ON-ORDER" {
+                        incoming = checked_dec_add(
+                            incoming,
+                            *q,
+                            &format!("stock.json resource '{}' incoming", res.id),
                         )?;
                     }
                 }
-            }
-            let total_on_hand = checked_dec_add(
-                rep.on_hand,
-                extra_acquired,
-                &format!("stock.json resource '{}' reported.onHand + extra_acquired", res.id),
-            )?;
-            (Some(total_on_hand), Some(incoming))
-        } else {
-            let mut acquired = Decimal::ZERO;
-            let mut incoming = Decimal::ZERO;
-            for (p, q, _, _) in matched_purchases.values() {
-                if p.fulfillment == "ACQUIRED" || p.fulfillment == "REPLACEMENT" {
-                    acquired = checked_dec_add(
-                        acquired,
-                        *q,
-                        &format!("stock.json resource '{}' acquired", res.id),
-                    )?;
-                } else if p.fulfillment == "ON-ORDER" {
-                    incoming = checked_dec_add(
-                        incoming,
-                        *q,
-                        &format!("stock.json resource '{}' incoming", res.id),
-                    )?;
-                }
-            }
-            let deducted = valid_deducted;
-            let net_on_hand = checked_dec_sub(
-                acquired,
-                deducted,
-                &format!("stock.json resource '{}' acquired - deducted", res.id),
-            )?;
-            (Some(net_on_hand), Some(incoming))
-        };
+                let deducted = valid_deducted;
+                let net_on_hand = checked_dec_sub(
+                    acquired,
+                    deducted,
+                    &format!("stock.json resource '{}' acquired - deducted", res.id),
+                )?;
+                (Some(net_on_hand), Some(incoming), false)
+            };
 
         let purchase_refs_json: Vec<serde_json::Value> = matched_purchases
             .iter()
@@ -2209,8 +2259,8 @@ pub fn reconcile_homesodamachine(
         let planning_json = res.planning.as_ref().map(|p| {
             serde_json::json!({
                 "root": p.root,
-                "per_unit": p.per_unit.map(|d| d.normalize().to_string()),
-                "material_allowance": p.material_allowance.map(|d| d.normalize().to_string()),
+                "per_unit": p.per_unit.filter(|d| *d >= Decimal::ZERO).map(|d| d.normalize().to_string()),
+                "material_allowance": p.material_allowance.filter(|d| *d >= Decimal::ZERO).map(|d| d.normalize().to_string()),
                 "reusable": p.reusable,
             })
         });
@@ -2227,7 +2277,7 @@ pub fn reconcile_homesodamachine(
             derived_on_hand,
             derived_incoming,
             derived_reserved: valid_reserved,
-            balance_unknown: res.balance_unknown.unwrap_or(false),
+            balance_unknown: effective_balance_unknown,
             needs_count: false,
             as_of: res
                 .reported
@@ -2314,52 +2364,58 @@ pub fn reconcile_homesodamachine(
                     }
                 };
                 if let (Some(tgt), Some(q)) = (target, qty) {
-                    match tgt {
-                        Ok(ridx) => {
-                            let st = &mut derived_resources[ridx];
-                            st.derived_on_hand = Some(q);
-                            st.balance_unknown = false;
-                            if let Some(inc_val) = ev_val.get("incoming").filter(|v| !v.is_null()) {
-                                match parse_json_decimal(inc_val) {
-                                    Some(inc) if inc >= Decimal::ZERO => {
-                                        st.derived_incoming = Some(inc);
-                                    }
-                                    Some(inc) => {
-                                        discrepancies.push(format!(
-                                            "stock.json event '{ev_id}' (count) has negative incoming ({inc})"
-                                        ));
-                                    }
-                                    None => {
-                                        discrepancies.push(format!(
-                                            "stock.json event '{ev_id}' (count) has invalid incoming: {inc_val}"
-                                        ));
-                                    }
-                                }
-                            }
-                            if let Some(rsv_val) = ev_val.get("reserved").filter(|v| !v.is_null()) {
-                                match parse_json_decimal(rsv_val) {
-                                    Some(rsv) if rsv >= Decimal::ZERO => {
-                                        st.derived_reserved = rsv;
-                                    }
-                                    Some(rsv) => {
-                                        discrepancies.push(format!(
-                                            "stock.json event '{ev_id}' (count) has negative reserved ({rsv})"
-                                        ));
-                                    }
-                                    None => {
-                                        discrepancies.push(format!(
-                                            "stock.json event '{ev_id}' (count) has invalid reserved: {rsv_val}"
-                                        ));
+                    if q < Decimal::ZERO {
+                        discrepancies.push(format!(
+                            "stock.json event '{ev_id}' (count) has negative quantity {q}"
+                        ));
+                    } else {
+                        match tgt {
+                            Ok(ridx) => {
+                                let st = &mut derived_resources[ridx];
+                                st.derived_on_hand = Some(q);
+                                st.balance_unknown = false;
+                                if let Some(inc_val) = ev_val.get("incoming").filter(|v| !v.is_null()) {
+                                    match parse_json_decimal(inc_val) {
+                                        Some(inc) if inc >= Decimal::ZERO => {
+                                            st.derived_incoming = Some(inc);
+                                        }
+                                        Some(inc) => {
+                                            discrepancies.push(format!(
+                                                "stock.json event '{ev_id}' (count) has negative incoming ({inc})"
+                                            ));
+                                        }
+                                        None => {
+                                            discrepancies.push(format!(
+                                                "stock.json event '{ev_id}' (count) has invalid incoming: {inc_val}"
+                                            ));
+                                        }
                                     }
                                 }
+                                if let Some(rsv_val) = ev_val.get("reserved").filter(|v| !v.is_null()) {
+                                    match parse_json_decimal(rsv_val) {
+                                        Some(rsv) if rsv >= Decimal::ZERO => {
+                                            st.derived_reserved = rsv;
+                                        }
+                                        Some(rsv) => {
+                                            discrepancies.push(format!(
+                                                "stock.json event '{ev_id}' (count) has negative reserved ({rsv})"
+                                            ));
+                                        }
+                                        None => {
+                                            discrepancies.push(format!(
+                                                "stock.json event '{ev_id}' (count) has invalid reserved: {rsv_val}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                if let Some(ref d) = occurred_at {
+                                    st.as_of = Some(d.clone());
+                                }
+                                st.last_event = Some(ev_id.clone());
                             }
-                            if let Some(ref d) = occurred_at {
-                                st.as_of = Some(d.clone());
+                            Err(mat_key) => {
+                                material_balances.insert(mat_key, Some(q));
                             }
-                            st.last_event = Some(ev_id.clone());
-                        }
-                        Err(mat_key) => {
-                            material_balances.insert(mat_key, Some(q));
                         }
                     }
                 }

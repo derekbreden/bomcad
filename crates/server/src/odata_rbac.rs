@@ -488,6 +488,14 @@ fn nav_props_for_service(service: ODataServiceKind) -> &'static [&'static str] {
     }
 }
 
+fn strip_head_body(resp: Response, is_head: bool) -> Response {
+    if !is_head {
+        return resp;
+    }
+    let (parts, _body) = resp.into_parts();
+    Response::from_parts(parts, Body::empty())
+}
+
 /// Axum middleware enforcing BOMCAD RBAC and company/plant scope isolation across all mounted
 /// SAP S/4HANA OData v4 routes.
 pub async fn odata_rbac_middleware(
@@ -495,15 +503,16 @@ pub async fn odata_rbac_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Response {
+    let method = req.method().clone();
+    let is_head = method == Method::HEAD;
     let actor = match extract_actor_for_state(req.headers(), &state) {
         Ok(a) => a,
-        Err((status, msg)) => return odata_error_response(status, msg),
+        Err((status, msg)) => return strip_head_body(odata_error_response(status, msg), is_head),
     };
 
     let store = state.store();
     let known_companies = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    let method = req.method().clone();
     let path = req.uri().path().to_string();
     let service = classify_odata_service(&path);
 
@@ -702,7 +711,7 @@ pub async fn odata_rbac_middleware(
     if let Err((st, msg)) =
         authorize_any_company(&actor, Permission::ReadAll, &known_companies, &default_co)
     {
-        return odata_error_response(st, msg);
+        return strip_head_body(odata_error_response(st, msg), is_head);
     }
 
     let is_scoped = !actor.allowed_companies.is_empty() || !actor.allowed_plants.is_empty();
@@ -710,13 +719,17 @@ pub async fn odata_rbac_middleware(
         return next.run(req).await;
     }
 
-    // Scoped actor on entity GET: rewrite query to fetch full scope keys, filter strictly by actor
-    // company/plant scope, then re-apply $count/$skip/$top/$select cleanly.
+    // Scoped actor on entity GET/HEAD: rewrite HEAD -> GET and strip client query options so full
+    // scope keys are returned, run full RBAC filtering + scoping, recompute Content-Length, and
+    // strip the body afterward for HEAD requests.
     let (mut parts, body) = req.into_parts();
+    if is_head {
+        parts.method = Method::GET;
+    }
     let orig_query = parts.uri.query().unwrap_or("");
     let client_q = match split_client_query(orig_query, service) {
         Ok(q) => q,
-        Err(msg) => return odata_error_response(StatusCode::BAD_REQUEST, msg),
+        Err(msg) => return strip_head_body(odata_error_response(StatusCode::BAD_REQUEST, msg), is_head),
     };
 
     let new_path_and_query = if client_q.inner_query.is_empty() {
@@ -727,9 +740,12 @@ pub async fn odata_rbac_middleware(
     match new_path_and_query.parse::<Uri>() {
         Ok(new_uri) => parts.uri = new_uri,
         Err(e) => {
-            return odata_error_response(
-                StatusCode::BAD_REQUEST,
-                format!("invalid OData request URI: {e}"),
+            return strip_head_body(
+                odata_error_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid OData request URI: {e}"),
+                ),
+                is_head,
             );
         }
     }
@@ -737,71 +753,110 @@ pub async fn odata_rbac_middleware(
     let inner_req = Request::from_parts(parts, body);
     let resp = next.run(inner_req).await;
     if resp.status() != StatusCode::OK {
-        return resp;
+        return strip_head_body(resp, is_head);
     }
 
     let (resp_parts, resp_body) = resp.into_parts();
     let resp_bytes = match to_bytes(resp_body, MAX_ODATA_BODY_BYTES).await {
         Ok(b) => b,
         Err(e) => {
-            return odata_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed reading OData response: {e}"),
+            return strip_head_body(
+                odata_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed reading OData response: {e}"),
+                ),
+                is_head,
             );
         }
     };
 
-    let Ok(mut payload) = serde_json::from_slice::<Value>(&resp_bytes) else {
-        return Response::from_parts(resp_parts, Body::from(resp_bytes));
+    // Fail closed if a 200 OK OData payload cannot be parsed as JSON or is not a JSON object.
+    let mut payload = match serde_json::from_slice::<Value>(&resp_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return strip_head_body(
+                odata_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed parsing OData JSON payload for RBAC enforcement: {e}"),
+                ),
+                is_head,
+            );
+        }
     };
 
     let nav_props = nav_props_for_service(service);
 
-    if let Some(obj) = payload.as_object_mut() {
-        if let Some(Value::Array(values)) = obj.get_mut("value") {
-            let mut filtered = Vec::with_capacity(values.len());
-            for mut item in std::mem::take(values) {
-                if let Some(m) = item.as_object_mut()
-                    && entity_authorized_and_scoped(m, service, &state, &actor)
-                {
-                    filtered.push(item);
-                }
+    let Some(obj) = payload.as_object_mut() else {
+        return strip_head_body(
+            odata_error_response(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "unauthorized: actor '{}' cannot access unverified non-object OData payload",
+                    actor.id
+                ),
+            ),
+            is_head,
+        );
+    };
+
+    if let Some(Value::Array(values)) = obj.get_mut("value") {
+        let mut filtered = Vec::with_capacity(values.len());
+        for mut item in std::mem::take(values) {
+            if let Some(m) = item.as_object_mut()
+                && entity_authorized_and_scoped(m, service, &state, &actor)
+            {
+                filtered.push(item);
             }
-            let (total_count, projected) = match client_q.odata_query.apply(&filtered, nav_props) {
-                Ok(res) => res,
-                Err(e) => return odata_error_response(StatusCode::BAD_REQUEST, e.to_string()),
-            };
-            *values = projected;
-            if client_q.odata_query.count {
-                obj.insert("@odata.count".into(), json!(total_count));
-            } else {
-                obj.remove("@odata.count");
+        }
+        let (total_count, projected) = match client_q.odata_query.apply(&filtered, nav_props) {
+            Ok(res) => res,
+            Err(e) => {
+                return strip_head_body(
+                    odata_error_response(StatusCode::BAD_REQUEST, e.to_string()),
+                    is_head,
+                );
             }
+        };
+        *values = projected;
+        if client_q.odata_query.count {
+            obj.insert("@odata.count".into(), json!(total_count));
         } else {
-            // Single-entity lookup (`Entity('key')`): deny cross-scope access with 403 Forbidden.
-            if !entity_authorized_and_scoped(obj, service, &state, &actor) {
-                return odata_error_response(
+            obj.remove("@odata.count");
+        }
+    } else {
+        // Single-entity lookup (`Entity('key')`): deny cross-scope access with 403 Forbidden.
+        if !entity_authorized_and_scoped(obj, service, &state, &actor) {
+            return strip_head_body(
+                odata_error_response(
                     StatusCode::FORBIDDEN,
                     format!(
                         "unauthorized: actor '{}' lacks company/plant scope for this OData entity",
                         actor.id
                     ),
-                );
-            }
-            apply_single_entity_projection(obj, &client_q.odata_query, nav_props);
+                ),
+                is_head,
+            );
         }
+        apply_single_entity_projection(obj, &client_q.odata_query, nav_props);
     }
 
     let out_bytes = match serde_json::to_vec(&payload) {
         Ok(b) => b,
         Err(e) => {
-            return odata_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed serializing filtered OData response: {e}"),
+            return strip_head_body(
+                odata_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed serializing filtered OData response: {e}"),
+                ),
+                is_head,
             );
         }
     };
     let mut headers = resp_parts.headers;
-    headers.remove(header::CONTENT_LENGTH);
-    (StatusCode::OK, headers, out_bytes).into_response()
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
+    if is_head {
+        (StatusCode::OK, headers, Body::empty()).into_response()
+    } else {
+        (StatusCode::OK, headers, out_bytes).into_response()
+    }
 }

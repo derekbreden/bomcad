@@ -52,6 +52,7 @@ use bomcad_docs_pdf::{
     CommercialInvoiceLine, CustomsParty, HandlingUnit as PdfHandlingUnit, HybridInvoiceOptions,
     Incoterm, PackingSlipData, PackingSlipLine, PartDimensionsMm, PartyAddress,
     PurchaseOrderDocContext, QaSignOff, SellerBankDetails, TravelerContext, extract_embedded_xml,
+    verify_pdfa3_facturx_container,
     render_coc_pdf, render_commercial_invoice_pdf, render_hybrid_facturx_pdf,
     render_packing_slip_pdf, render_purchase_order_pdf, render_shop_floor_traveler_pdf,
 };
@@ -87,6 +88,9 @@ use rust_decimal::prelude::FromPrimitive;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+
+#[path = "erp_phase3.rs"]
+mod phase3;
 
 const SUPPORTED_COMPLIANCE_JURISDICTIONS: [&str; 7] = ["US", "DE", "MX", "FR", "IT", "BR", "IN"];
 const SUPPORTED_PDF_KINDS: [&str; 6] = [
@@ -136,6 +140,9 @@ impl Erp {
             "erp.audit" => self.audit(fields),
             "erp.copilots" => self.copilots(fields),
             "erp.export_pdf" => self.export_pdf(fields),
+            "erp.part_360" => self.part_360(fields),
+            "erp.journal" => self.journal(fields),
+            "erp.copilot_decide" => self.copilot_decide(fields),
             other => Err(("unsupported", format!("no op named {other:?}"))),
         };
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -174,7 +181,7 @@ impl Erp {
 
         let company_codes = ctx.resolved_companies(&events, company_filter);
         let mut company_rows = Vec::with_capacity(company_codes.len());
-        let mut stock_by_currency: BTreeMap<String, Decimal> = BTreeMap::new();
+        let mut stock_by_currency: BTreeMap<Currency, Decimal> = BTreeMap::new();
         let mut all_ledgers_reconciled = true;
 
         for code in &company_codes {
@@ -195,7 +202,7 @@ impl Erp {
                         .map(|p| p.currency)
                 })
                 .unwrap_or(Currency::USD);
-            *stock_by_currency.entry(ccy.to_string()).or_insert(Decimal::ZERO) +=
+            *stock_by_currency.entry(ccy).or_insert(Decimal::ZERO) +=
                 rec.subledger_total_value;
             let co_events = events.iter().filter(|ev| &ev.company == code).count();
             let active_positions = ledger.non_zero_positions().count();
@@ -209,9 +216,9 @@ impl Erp {
                     .as_ref()
                     .map(|p| erp_origin_label(p.erp_origin))
                     .unwrap_or("native"),
-                "stock_value": decimal_2dp(rec.subledger_total_value),
-                "gl_inventory_value": decimal_2dp(rec.gl_inventory_total),
-                "gl_variance": decimal_2dp(rec.difference),
+                "stock_value": format_currency_amount(rec.subledger_total_value, ccy),
+                "gl_inventory_value": format_currency_amount(rec.gl_inventory_total, ccy),
+                "gl_variance": format_currency_amount(rec.difference, ccy),
                 "is_reconciled": rec.is_reconciled && rec.difference.is_zero(),
                 "event_count": co_events,
                 "active_positions": active_positions,
@@ -234,6 +241,7 @@ impl Erp {
             &ctx.work_centers,
             &ctx.routings,
             &ctx.work_orders,
+            ctx.reporting_currency,
         );
 
         // Live SAP audit summary.
@@ -261,19 +269,25 @@ impl Erp {
         let phase2_summary = compute_phase2_summary(&ws_path, &ctx, &events);
 
         // ECO blast-radius summary from live bomcad-ecm records.
+        let eco_ccy = ctx
+            .eco_blast_reports
+            .first()
+            .map(|r| r.financial_impact.currency)
+            .unwrap_or(ctx.reporting_currency);
         let eco_summary = json!({
             "total_ecos": ctx.ecos.len(),
             "blast_reports": ctx.eco_blast_reports.len(),
-            "total_financial_impact": decimal_2dp(
+            "total_financial_impact": format_currency_amount(
                 ctx.eco_blast_reports
                     .iter()
-                    .fold(Decimal::ZERO, |acc, r| acc + r.financial_impact.total_financial_exposure)
+                    .fold(Decimal::ZERO, |acc, r| acc + r.financial_impact.total_financial_exposure),
+                eco_ccy,
             ),
         });
 
         let stock_valuation_by_currency: BTreeMap<String, String> = stock_by_currency
             .into_iter()
-            .map(|(ccy, val)| (ccy, decimal_2dp(val)))
+            .map(|(ccy, val)| (ccy.as_str().to_string(), format_currency_amount(val, ccy)))
             .collect();
 
         let plants_json: Vec<Value> = ctx
@@ -388,8 +402,8 @@ impl Erp {
                     "available": pos.available().normalize().to_string(),
                     "unit": pos.base_unit.to_string(),
                     "valuation_method": format!("{:?}", pos.valuation_method).to_ascii_lowercase(),
-                    "total_value": decimal_2dp(pos.total_value()),
-                    "average_unit_cost": pos.average_unit_cost().map(decimal_2dp),
+                    "total_value": format_currency_amount(pos.total_value(), pos.currency),
+                    "average_unit_cost": pos.average_unit_cost().map(|v| format_currency_amount(v, pos.currency)),
                     "currency": pos.currency.as_str(),
                     "fifo_layers_count": pos.layers.len(),
                 }));
@@ -410,8 +424,8 @@ impl Erp {
                         "in_transit": s.in_transit.normalize().to_string(),
                         "blocked": s.blocked.normalize().to_string(),
                         "total_on_hand": s.total_on_hand.normalize().to_string(),
-                        "fifo_layer_value": decimal_2dp(s.fifo_layer_value),
-                        "total_value": decimal_2dp(s.total_value),
+                        "fifo_layer_value": format_currency_amount(s.fifo_layer_value, currency),
+                        "total_value": format_currency_amount(s.total_value, currency),
                     })
                 })
                 .collect();
@@ -421,7 +435,7 @@ impl Erp {
                 "legal_name": profile.as_ref().map(|p| p.legal_name.as_str()).unwrap_or(code.as_str()),
                 "currency": currency.as_str(),
                 "journal_entry_count": ledger.journal_entries().len(),
-                "reconciliation": reconciliation_json(&rec),
+                "reconciliation": reconciliation_json(&rec, currency),
                 "bucket_totals": {
                     "unrestricted_qty": unrestricted_qty.normalize().to_string(),
                     "reserved_qty": reserved_qty.normalize().to_string(),
@@ -499,7 +513,7 @@ impl Erp {
                     "start_date": o.start_date.to_string(),
                     "due_date": o.due_date.to_string(),
                     "qty": o.qty.normalize().to_string(),
-                    "estimated_cost": decimal_2dp(o.estimated_cost),
+                    "estimated_cost": format_currency_amount(o.estimated_cost, ctx.plant_currency(&o.plant)),
                 })
             })
             .collect();
@@ -646,11 +660,14 @@ impl Erp {
             None => (Vec::new(), Vec::new(), Vec::new()),
         };
 
+        let mrp_spend_ccy = plant_filter
+            .map(|p| ctx.plant_currency(&PlantId::new(p)))
+            .unwrap_or(ctx.reporting_currency);
         Ok(json!({
             "workspace": ws_path.to_string_lossy(),
             "has_mrp_data": true,
             "planning_date": mrp_out.planning_date.to_string(),
-            "total_planned_spend": decimal_2dp(mrp_out.total_planned_spend),
+            "total_planned_spend": format_currency_amount(mrp_out.total_planned_spend, mrp_spend_ccy),
             "planned_orders": planned_orders,
             "exceptions": exceptions,
             "md04_lists": md04_lists,
@@ -823,8 +840,8 @@ impl Erp {
                             "category": line.category,
                             "qty": line.qty.value.normalize().to_string(),
                             "unit": line.qty.unit.to_string(),
-                            "unit_cost": decimal_2dp(line.unit_cost.amount),
-                            "extended_cost": decimal_2dp(line.extended_cost.amount),
+                            "unit_cost": format_money_amount(line.unit_cost),
+                            "extended_cost": format_money_amount(line.extended_cost),
                             "currency": line.extended_cost.currency.as_str(),
                             "lead_time_days": line.lead_time_days,
                             "solid_name": line.solid_name,
@@ -857,7 +874,7 @@ impl Erp {
                         json!({
                             "rule_id": b.rule_id,
                             "description": b.description,
-                            "amount": decimal_2dp(b.amount.amount),
+                            "amount": format_money_amount(b.amount),
                             "currency": b.amount.currency.as_str(),
                         })
                     })
@@ -886,13 +903,13 @@ impl Erp {
                     "bom": bom_lines,
                     "routing": routing_ops,
                     "currency": pricing.currency.as_str(),
-                    "material_cost": decimal_2dp(pricing.material_cost.amount),
-                    "labor_cost": decimal_2dp(pricing.labor_cost.amount),
-                    "machine_cost": decimal_2dp(pricing.machine_cost.amount),
-                    "conversion_cost": decimal_2dp(pricing.conversion_cost.amount),
-                    "unit_cost": decimal_2dp(pricing.total_cost.amount),
-                    "selling_price": decimal_2dp(pricing.list_price.amount),
-                    "gross_margin": decimal_2dp(pricing.gross_margin.amount),
+                    "material_cost": format_money_amount(pricing.material_cost),
+                    "labor_cost": format_money_amount(pricing.labor_cost),
+                    "machine_cost": format_money_amount(pricing.machine_cost),
+                    "conversion_cost": format_money_amount(pricing.conversion_cost),
+                    "unit_cost": format_money_amount(pricing.total_cost),
+                    "selling_price": format_money_amount(pricing.list_price),
+                    "gross_margin": format_money_amount(pricing.gross_margin),
                     "margin_pct": decimal_1dp(pricing.margin_percent),
                     "price_breakdown": breakdown,
                     "shop_lead_days": quote.manufacturing.shop_lead_days,
@@ -936,12 +953,12 @@ impl Erp {
                     "bom": [],
                     "routing": [],
                     "currency": model.pricing.currency.as_str(),
-                    "material_cost": "0.00",
-                    "labor_cost": "0.00",
-                    "machine_cost": "0.00",
-                    "conversion_cost": "0.00",
-                    "unit_cost": "0.00",
-                    "selling_price": "0.00",
+                    "material_cost": format_currency_amount(Decimal::ZERO, model.pricing.currency),
+                    "labor_cost": format_currency_amount(Decimal::ZERO, model.pricing.currency),
+                    "machine_cost": format_currency_amount(Decimal::ZERO, model.pricing.currency),
+                    "conversion_cost": format_currency_amount(Decimal::ZERO, model.pricing.currency),
+                    "unit_cost": format_currency_amount(Decimal::ZERO, model.pricing.currency),
+                    "selling_price": format_currency_amount(Decimal::ZERO, model.pricing.currency),
                     "gross_margin": "0.00",
                     "margin_pct": "0.0",
                     "price_breakdown": [],
@@ -1493,6 +1510,61 @@ impl WorkspaceContext {
     fn company_profile(&self, code: &CompanyCode) -> Option<&CompanyProfile> {
         self.companies.iter().find(|c| &c.code == code)
     }
+
+    fn plant_currency(&self, plant: &PlantId) -> Currency {
+        self.plants
+            .iter()
+            .find(|pl| pl.id.as_str().eq_ignore_ascii_case(plant.as_str()))
+            .and_then(|pl| self.company_profile(&pl.company))
+            .map(|co| co.functional_currency)
+            .unwrap_or(self.reporting_currency)
+    }
+
+    /// Resolves a `PlantId` to its single authoritative owning [`CompanyCode`], returning `None`
+    /// (fail-closed) if unknown or ambiguous across multiple companies.
+    fn resolve_plant_company(
+        &self,
+        plant: &PlantId,
+        events: &[EventEnvelope],
+    ) -> Option<CompanyCode> {
+        if let Some(pl) = self
+            .plants
+            .iter()
+            .find(|p| p.id.as_str().eq_ignore_ascii_case(plant.as_str()))
+        {
+            return Some(pl.company.clone());
+        }
+        let mut owners: BTreeSet<CompanyCode> = BTreeSet::new();
+        for wo in &self.work_orders {
+            if wo.plant.as_str().eq_ignore_ascii_case(plant.as_str()) {
+                owners.insert(wo.company.clone());
+            }
+        }
+        for po in &self.purchase_orders {
+            if po.plant.as_str().eq_ignore_ascii_case(plant.as_str()) {
+                owners.insert(po.company.clone());
+            }
+        }
+        for eco in &self.ecos {
+            if eco.plant.as_str().eq_ignore_ascii_case(plant.as_str()) {
+                owners.insert(eco.company.clone());
+            }
+        }
+        for ev in events {
+            if ev
+                .plant
+                .as_ref()
+                .is_some_and(|p| p.as_str().eq_ignore_ascii_case(plant.as_str()))
+            {
+                owners.insert(ev.company.clone());
+            }
+        }
+        if owners.len() == 1 {
+            owners.into_iter().next()
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1588,6 +1660,7 @@ fn compute_live_consolidation(
         .consolidate_group(store, &active_companies, reporting_currency, fx_table, from, to)
         .ok()?;
 
+    let rep_ccy = report.reporting_currency;
     let entities: Vec<Value> = report
         .entities
         .iter()
@@ -1597,26 +1670,26 @@ fn compute_live_consolidation(
                 "functional_currency": e.functional_currency.as_str(),
                 "average_fx_rate": e.average_fx_rate.normalize().to_string(),
                 "closing_fx_rate": e.closing_fx_rate.normalize().to_string(),
-                "translated_net_income": decimal_2dp(e.translated_net_income),
-                "translated_assets": decimal_2dp(e.translated_assets),
-                "translated_liabilities": decimal_2dp(e.translated_liabilities),
-                "cta_adjustment": decimal_2dp(e.cta_adjustment),
+                "translated_net_income": format_currency_amount(e.translated_net_income, rep_ccy),
+                "translated_assets": format_currency_amount(e.translated_assets, rep_ccy),
+                "translated_liabilities": format_currency_amount(e.translated_liabilities, rep_ccy),
+                "cta_adjustment": format_currency_amount(e.cta_adjustment, rep_ccy),
             })
         })
         .collect();
 
     Some(json!({
-        "reporting_currency": report.reporting_currency.as_str(),
+        "reporting_currency": rep_ccy.as_str(),
         "from": report.from.to_string(),
         "to": report.to.to_string(),
         "is_balanced": report.balance_sheet.is_balanced && report.balance_sheet.balance_difference.is_zero(),
-        "balance_difference": decimal_2dp(report.balance_sheet.balance_difference),
-        "total_revenue": decimal_2dp(report.income_statement.statement.total_revenue),
-        "net_income": decimal_2dp(report.income_statement.statement.net_income),
-        "total_assets": decimal_2dp(report.balance_sheet.total_assets),
-        "total_liabilities": decimal_2dp(report.balance_sheet.total_liabilities),
-        "total_equity": decimal_2dp(report.balance_sheet.total_equity),
-        "cta_total": decimal_2dp(report.balance_sheet.cta_total),
+        "balance_difference": format_currency_amount(report.balance_sheet.balance_difference, rep_ccy),
+        "total_revenue": format_currency_amount(report.income_statement.statement.total_revenue, rep_ccy),
+        "net_income": format_currency_amount(report.income_statement.statement.net_income, rep_ccy),
+        "total_assets": format_currency_amount(report.balance_sheet.total_assets, rep_ccy),
+        "total_liabilities": format_currency_amount(report.balance_sheet.total_liabilities, rep_ccy),
+        "total_equity": format_currency_amount(report.balance_sheet.total_equity, rep_ccy),
+        "cta_total": format_currency_amount(report.balance_sheet.cta_total, rep_ccy),
         "eliminations_count": report.eliminations.len(),
         "unmatched_intercompany_count": report.unmatched_intercompany.len(),
         "entities": entities,
@@ -1628,6 +1701,7 @@ fn compute_mrp_summary(
     work_centers: &[WorkCenter],
     routings: &[Routing],
     work_orders: &[WorkOrder],
+    currency: Currency,
 ) -> Option<Value> {
     let input = mrp_input?;
     let out = run_mrp(input).ok()?;
@@ -1663,7 +1737,7 @@ fn compute_mrp_summary(
         "defer_count": defer,
         "shortage_count": shortage,
         "past_due_count": past_due,
-        "total_planned_spend": decimal_2dp(out.total_planned_spend),
+        "total_planned_spend": format_currency_amount(out.total_planned_spend, currency),
         "overloaded_work_centers": overloaded_work_centers,
     }))
 }
@@ -2386,14 +2460,30 @@ fn resolve_compliance_route(
 
     if lower_name.ends_with(".json") {
         let looks_like_in_gst = lower_name.starts_with("in-")
+            || lower_name.contains("gst")
             || parsed_json.is_some_and(|v| {
                 (v.get("SignedInvoice").is_some() && v.get("Invoice").is_some())
                     || (v.get("DocDtls").is_some() && v.get("SellerDtls").is_some())
+                    || v.get("Irn").is_some()
+                    || v.get("TranDtls").is_some()
             });
         if looks_like_in_gst {
             return Some(ComplianceRoute::InGst);
         }
-        if serde_json::from_slice::<UsSalesTaxArtifact>(bytes).is_ok()
+        let looks_like_us_tax = lower_name.starts_with("us-")
+            || lower_name.contains("sales-tax")
+            || lower_name.contains("salestax")
+            || lower_name.contains("tax-return")
+            || parsed_json.is_some_and(|v| {
+                v.get("total_tax_due").is_some()
+                    || v.get("total_gross_sales").is_some()
+                    || v.get("tax_breakdown").is_some()
+                    || v.get("nexus_state").is_some()
+                    || v.get("jurisdiction_lines").is_some()
+            });
+        if looks_like_us_tax
+            || parsed_json.is_none()
+            || serde_json::from_slice::<UsSalesTaxArtifact>(bytes).is_ok()
             || serde_json::from_slice::<UsSalesTaxReturn>(bytes).is_ok()
         {
             return Some(ComplianceRoute::UsJson);
@@ -2439,12 +2529,13 @@ fn validate_workspace_compliance(
     }
     files.sort();
 
-    let mut state_by_filename: BTreeMap<String, &StateComplianceRecord> = BTreeMap::new();
+    let mut state_by_rel: BTreeMap<String, &StateComplianceRecord> = BTreeMap::new();
+    let mut state_by_bare_name: BTreeMap<String, &StateComplianceRecord> = BTreeMap::new();
     for r in state_records {
         let norm = normalize_compliance_rel(&r.filename);
-        state_by_filename.insert(norm.clone(), r);
-        if let Some(base) = Path::new(&norm).file_name().and_then(|n| n.to_str()) {
-            state_by_filename.entry(base.to_string()).or_insert(r);
+        state_by_rel.insert(norm.clone(), r);
+        if !norm.contains('/') {
+            state_by_bare_name.entry(norm).or_insert(r);
         }
     }
 
@@ -2457,7 +2548,8 @@ fn validate_workspace_compliance(
     let in_pack = InGstPack::new();
 
     let mut out = Vec::new();
-    let mut seen_filenames: BTreeSet<String> = BTreeSet::new();
+    let mut seen_rel_paths: BTreeSet<String> = BTreeSet::new();
+    let mut seen_basenames: BTreeSet<String> = BTreeSet::new();
 
     for file_path in files {
         let rel = file_path
@@ -2470,11 +2562,11 @@ fn validate_workspace_compliance(
             .and_then(|n| n.to_str())
             .unwrap_or(&rel)
             .to_string();
-        let lower_rel = rel.to_ascii_lowercase();
+        let lower_rel = normalize_compliance_rel(&rel);
         let lower_name = filename.to_ascii_lowercase();
-        let meta = state_by_filename
+        let meta = state_by_rel
             .get(&lower_rel)
-            .or_else(|| state_by_filename.get(&lower_name))
+            .or_else(|| state_by_bare_name.get(&lower_name))
             .copied();
 
         let bytes = match fs::read(&file_path) {
@@ -2484,8 +2576,8 @@ fn validate_workspace_compliance(
                     "disk-presence-check",
                     format!("file missing or unreadable: {e}"),
                 );
-                seen_filenames.insert(lower_rel);
-                seen_filenames.insert(lower_name);
+                seen_rel_paths.insert(lower_rel);
+                seen_basenames.insert(lower_name);
                 out.push(build_verified_artifact(
                     meta, &rel, &file_path, "UNKNOWN", "unknown", "UNKNOWN", None, report,
                 ));
@@ -2791,21 +2883,13 @@ fn validate_workspace_compliance(
             ComplianceRoute::FrFec => {
                 let report = match std::str::from_utf8(&bytes) {
                     Ok(content) => {
+                        // Always validate the actual on-disk DGFiP basename (never trust metadata
+                        // hints to mask a non-conforming FEC filename on disk).
                         let base = Path::new(&filename)
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or(&filename);
-                        let fec_name = if base.contains("FEC") && base.len() >= 24 {
-                            base
-                        } else if let Some(hint) = meta
-                            .map(|m| m.invoice_id.trim())
-                            .filter(|s| !s.is_empty())
-                        {
-                            if hint.contains("FEC") { hint } else { base }
-                        } else {
-                            base
-                        };
-                        validate_fec_export(fec_name, content)
+                        validate_fec_export(base, content)
                     }
                     Err(e) => failed_validation(
                         "fr-fec",
@@ -2824,22 +2908,31 @@ fn validate_workspace_compliance(
                 )
             }
             ComplianceRoute::FrPdf => {
-                let report = match extract_embedded_xml(&bytes) {
+                let report = match verify_pdfa3_facturx_container(&bytes) {
                     Ok((xml_name, xml_bytes)) => {
-                        let artifact = ComplianceArtifact {
-                            format: "factur-x-en16931-cii-xml".into(),
-                            filename: xml_name,
-                            mime_type: "application/xml".into(),
-                            content: xml_bytes,
-                            fiscal_uuid: None,
-                            digital_signature: None,
-                            validation: None,
-                        };
-                        fr_pack.validate_artifact(&artifact).unwrap_or_else(|e| {
-                            failed_validation("pdfa3-facturx+xmllint", e.to_string())
-                        })
+                        if !xml_name.to_ascii_lowercase().ends_with(".xml") {
+                            failed_validation(
+                                "pdfa3-facturx",
+                                format!(
+                                    "PDF/A-3b embedded Factur-X attachment '{xml_name}' must be an .xml file"
+                                ),
+                            )
+                        } else {
+                            let artifact = ComplianceArtifact {
+                                format: "factur-x-en16931-cii-xml".into(),
+                                filename: xml_name,
+                                mime_type: "application/xml".into(),
+                                content: xml_bytes,
+                                fiscal_uuid: None,
+                                digital_signature: None,
+                                validation: None,
+                            };
+                            fr_pack.validate_artifact(&artifact).unwrap_or_else(|e| {
+                                failed_validation("pdfa3-facturx+xmllint", e.to_string())
+                            })
+                        }
                     }
-                    Err(e) => failed_validation("pdfa3-facturx", e.to_string()),
+                    Err(e) => failed_validation("pdfa3-facturx", e),
                 };
                 build_verified_artifact(
                     meta,
@@ -2854,8 +2947,8 @@ fn validate_workspace_compliance(
             }
         };
 
-        seen_filenames.insert(lower_rel);
-        seen_filenames.insert(lower_name);
+        seen_rel_paths.insert(lower_rel);
+        seen_basenames.insert(lower_name);
         out.push(verified);
     }
 
@@ -2863,12 +2956,12 @@ fn validate_workspace_compliance(
     // rather than blindly trusting a cached `rec.valid: true`.
     for rec in state_records {
         let norm_key = normalize_compliance_rel(&rec.filename);
-        let base_key = Path::new(&norm_key)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&norm_key)
-            .to_string();
-        if seen_filenames.contains(&norm_key) || seen_filenames.contains(&base_key) {
+        let matched = if norm_key.contains('/') {
+            seen_rel_paths.contains(&norm_key)
+        } else {
+            seen_rel_paths.contains(&norm_key) || seen_basenames.contains(&norm_key)
+        };
+        if matched {
             continue;
         }
         let mut errors = rec.errors.clone();
@@ -2969,14 +3062,6 @@ fn validate_us_sales_tax_return(ret: &UsSalesTaxReturn) -> ValidationReport {
     if ret.currency != Currency::USD {
         errors.push(format!("expected USD currency, got {}", ret.currency));
     }
-    if ret.total_gross_sales < Decimal::ZERO
-        || ret.total_exempt_sales < Decimal::ZERO
-        || ret.total_out_of_nexus_sales < Decimal::ZERO
-        || ret.total_taxable_sales < Decimal::ZERO
-        || ret.total_tax_due < Decimal::ZERO
-    {
-        errors.push("US sales tax return header totals cannot be negative".into());
-    }
     let header_sum = ret.total_exempt_sales + ret.total_out_of_nexus_sales + ret.total_taxable_sales;
     if header_sum != ret.total_gross_sales {
         errors.push(format!(
@@ -2990,17 +3075,6 @@ fn validate_us_sales_tax_return(ret: &UsSalesTaxReturn) -> ValidationReport {
     let mut sum_taxable = Decimal::ZERO;
     let mut sum_tax = Decimal::ZERO;
     for (idx, line) in ret.lines.iter().enumerate() {
-        if line.gross_sales < Decimal::ZERO
-            || line.exempt_sales < Decimal::ZERO
-            || line.taxable_sales < Decimal::ZERO
-            || line.state_tax < Decimal::ZERO
-            || line.county_tax < Decimal::ZERO
-            || line.city_tax < Decimal::ZERO
-            || line.special_tax < Decimal::ZERO
-            || line.total_tax_due < Decimal::ZERO
-        {
-            errors.push(format!("line[{idx}] contains negative sales or tax amount"));
-        }
         if line.exempt_sales + line.taxable_sales != line.gross_sales {
             errors.push(format!(
                 "line[{idx}] exempt_sales + taxable_sales != gross_sales ({})",
@@ -3032,19 +3106,17 @@ fn validate_us_sales_tax_return(ret: &UsSalesTaxReturn) -> ValidationReport {
             ret.total_taxable_sales
         ));
     }
-    if sum_exempt > ret.total_exempt_sales {
-        errors.push(format!(
-            "line exempt_sales sum ({sum_exempt}) exceeds total_exempt_sales ({})",
-            ret.total_exempt_sales
-        ));
-    }
-    let export_exempt = (ret.total_exempt_sales - sum_exempt).max(Decimal::ZERO);
+    // `export_exempt` is the signed net of non-US exempt invoices & credit notes not tied to a US state line.
+    let export_exempt = ret.total_exempt_sales - sum_exempt;
     let reconciled_gross = sum_gross + ret.total_out_of_nexus_sales + export_exempt;
     if reconciled_gross != ret.total_gross_sales {
         errors.push(format!(
             "sum(lines.gross_sales) + out_of_nexus + export_exempt ({reconciled_gross}) != total_gross_sales ({})",
             ret.total_gross_sales
         ));
+    }
+    if ret.total_tax_due < Decimal::ZERO {
+        warnings.push("net credit-note / refund filing period (negative total_tax_due)".into());
     }
     if ret.lines.is_empty() {
         warnings.push("return contains zero jurisdiction lines".into());
@@ -3411,6 +3483,7 @@ fn proposal_to_json(p: &ApprovalProposal) -> Value {
         "decision_note": p.decision_note,
         "executed_by": p.executed_by,
         "executed_at": p.executed_at.map(|d| d.to_rfc3339()),
+        "execution_result": p.execution_result,
         "evidence": p.evidence,
         "action_payload": p.action_payload,
     })
@@ -4877,9 +4950,9 @@ fn hsm_summary_json(r: &HsmReconciliationReport) -> Value {
         "vendors_total": r.vendors_total,
         "orders_total": r.orders_total,
         "purchase_lines_total": r.purchase_lines_total,
-        "purchase_spend_computed": decimal_2dp(r.purchase_spend_computed.amount),
-        "purchase_spend_declared": decimal_2dp(r.purchase_spend_summary_declared.amount),
-        "purchase_spend_delta": decimal_2dp(r.purchase_spend_delta.amount),
+        "purchase_spend_computed": format_money_amount(r.purchase_spend_computed),
+        "purchase_spend_declared": format_money_amount(r.purchase_spend_summary_declared),
+        "purchase_spend_delta": format_money_amount(r.purchase_spend_delta),
         "currency": r.purchase_spend_computed.currency.as_str(),
         "stock_resources_total": r.stock_resources_total,
         "labor_total_minutes": decimal_1dp(r.labor_total_minutes),
@@ -4890,20 +4963,20 @@ fn hsm_summary_json(r: &HsmReconciliationReport) -> Value {
     })
 }
 
-fn reconciliation_json(rec: &InventoryReconciliation) -> Value {
+fn reconciliation_json(rec: &InventoryReconciliation, currency: Currency) -> Value {
     json!({
         "company": rec.company.as_str(),
-        "subledger_stock_value": decimal_2dp(rec.subledger_stock_value),
-        "subledger_wip_value": decimal_2dp(rec.subledger_wip_value),
-        "subledger_total_value": decimal_2dp(rec.subledger_total_value),
-        "gl_raw_1300": decimal_2dp(rec.gl_raw_1300),
-        "gl_wip_1310": decimal_2dp(rec.gl_wip_1310),
-        "gl_fg_1320": decimal_2dp(rec.gl_fg_1320),
-        "gl_q_stock_1330": decimal_2dp(rec.gl_q_stock_1330),
-        "gl_quarantine_1340": decimal_2dp(rec.gl_quarantine_1340),
-        "gl_in_transit_1390": decimal_2dp(rec.gl_in_transit_1390),
-        "gl_inventory_total": decimal_2dp(rec.gl_inventory_total),
-        "difference": decimal_2dp(rec.difference),
+        "subledger_stock_value": format_currency_amount(rec.subledger_stock_value, currency),
+        "subledger_wip_value": format_currency_amount(rec.subledger_wip_value, currency),
+        "subledger_total_value": format_currency_amount(rec.subledger_total_value, currency),
+        "gl_raw_1300": format_currency_amount(rec.gl_raw_1300, currency),
+        "gl_wip_1310": format_currency_amount(rec.gl_wip_1310, currency),
+        "gl_fg_1320": format_currency_amount(rec.gl_fg_1320, currency),
+        "gl_q_stock_1330": format_currency_amount(rec.gl_q_stock_1330, currency),
+        "gl_quarantine_1340": format_currency_amount(rec.gl_quarantine_1340, currency),
+        "gl_in_transit_1390": format_currency_amount(rec.gl_in_transit_1390, currency),
+        "gl_inventory_total": format_currency_amount(rec.gl_inventory_total, currency),
+        "difference": format_currency_amount(rec.difference, currency),
         "is_reconciled": rec.is_reconciled && rec.difference.is_zero(),
     })
 }
@@ -4920,7 +4993,7 @@ fn family_summary_json(model: &ProductModel, presets: Vec<Value>) -> Value {
         "description": model.description,
         "plant": model.plant.as_str(),
         "currency": model.pricing.currency.as_str(),
-        "base_price": decimal_2dp(model.pricing.base_price),
+        "base_price": format_currency_amount(model.pricing.base_price, model.pricing.currency),
         "characteristics": chars,
         "presets": presets,
     })
@@ -5104,33 +5177,31 @@ fn parse_state_fx_table(state: Option<&Value>) -> FxTable {
         state.get("fx_rates"),
     ];
     for cand in candidates.into_iter().flatten() {
+        let mut inserted = 0usize;
         if let Ok(rates) = serde_json::from_value::<Vec<FxRate>>(cand.clone()) {
             for r in rates {
-                let _ = table.insert(r);
+                if table.insert(r).is_ok() {
+                    inserted += 1;
+                }
             }
-            if !rates_empty(&table) {
+            if inserted > 0 {
                 return table;
             }
         }
         if let Some(obj) = cand.as_object() {
             for val in obj.values() {
-                if let Ok(r) = serde_json::from_value::<FxRate>(val.clone()) {
-                    let _ = table.insert(r);
+                if let Ok(r) = serde_json::from_value::<FxRate>(val.clone())
+                    && table.insert(r).is_ok()
+                {
+                    inserted += 1;
                 }
+            }
+            if inserted > 0 {
+                return table;
             }
         }
     }
     table
-}
-
-fn rates_empty(table: &FxTable) -> bool {
-    // Probe whether any non-identity rate was inserted by checking EUR/USD or MXN/USD or generic state.
-    table
-        .rate(Currency::EUR, Currency::USD, NaiveDate::MAX)
-        .is_err()
-        && table
-            .rate(Currency::MXN, Currency::USD, NaiveDate::MAX)
-            .is_err()
 }
 
 fn erp_origin_label(origin: ErpOrigin) -> &'static str {
@@ -5184,8 +5255,14 @@ fn mrp_exception_label(kind: MrpExceptionKind) -> &'static str {
     }
 }
 
-fn decimal_2dp(d: Decimal) -> String {
-    format!("{:.2}", d.round_dp(2))
+fn format_currency_amount(d: Decimal, currency: Currency) -> String {
+    let dp = currency.minor_units();
+    let rounded = d.round_dp_with_strategy(dp, rust_decimal::RoundingStrategy::MidpointNearestEven);
+    format!("{rounded:.prec$}", prec = dp as usize)
+}
+
+fn format_money_amount(m: bomcad_erp_core::Money) -> String {
+    format_currency_amount(m.amount, m.currency)
 }
 
 fn decimal_1dp(d: Decimal) -> String {

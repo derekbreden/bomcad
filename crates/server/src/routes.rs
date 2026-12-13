@@ -40,6 +40,7 @@ use crate::ops_api::{
     safe_join_under, scope_mrp_input_for_actor, validate_compliance_bytes_with_hint,
 };
 use crate::phase2_routes::attach_phase2_routes;
+use crate::phase3_routes::{attach_phase3_routes, live_purchase_orders_for_actor};
 use crate::rbac::{
     authorize, authorize_any_company, extract_actor_for_state, is_agent_or_auditor_only,
     write_permission_for_aggregate,
@@ -135,6 +136,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/cad/{file}", get(serve_cad_file));
 
     router = attach_phase2_routes(router);
+    router = attach_phase3_routes(router);
 
     let odata = bomcad_wire::odata_router(state.inner.odata_dataset.clone()).layer(
         middleware::from_fn_with_state(state.clone(), odata_rbac_middleware),
@@ -235,18 +237,39 @@ async fn serve_cad_file(
             .into_response();
     };
 
-    // Confined strictly to `cpq_cache_dir` and `<workspace>/cad/` (never `<workspace>/` root),
-    // with canonicalized symlink containment enforced by `safe_join_under`.
-    let candidate_bases = [
-        state.inner.cpq_cache_dir.clone(),
-        state.inner.workspace.join("cad"),
-    ];
-
+    // Confined strictly to `cpq_cache_dir` and non-symlinked `<workspace>/cad/` (never
+    // `<workspace>/` root), verifying both directory non-symlink + workspace containment and
+    // per-file canonicalized symlink containment via `safe_join_under`.
+    let canon_ws = fs::canonicalize(&state.inner.workspace)
+        .unwrap_or_else(|_| state.inner.workspace.clone());
+    let cad_dir = state.inner.workspace.join("cad");
+    let mut candidate_bases = Vec::with_capacity(2);
     let mut rejected_symlink = false;
-    for base in &candidate_bases {
-        if !base.is_dir() {
-            continue;
+
+    if let Ok(meta) = fs::symlink_metadata(&state.inner.cpq_cache_dir) {
+        if meta.file_type().is_symlink() {
+            rejected_symlink = true;
+        } else if meta.is_dir() {
+            candidate_bases.push(state.inner.cpq_cache_dir.clone());
         }
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(&cad_dir) {
+        if meta.file_type().is_symlink() {
+            rejected_symlink = true;
+        } else if meta.is_dir() {
+            match fs::canonicalize(&cad_dir) {
+                Ok(canon_cad) if canon_cad.starts_with(&canon_ws) => {
+                    candidate_bases.push(canon_cad);
+                }
+                _ => {
+                    rejected_symlink = true;
+                }
+            }
+        }
+    }
+
+    for base in &candidate_bases {
         let raw_candidate = base.join(&file);
         match safe_join_under(base, &file) {
             Some(path) if path.is_file() => match fs::read(&path) {
@@ -1436,12 +1459,7 @@ async fn api_procure_orders(State(state): State<AppState>, headers: HeaderMap) -
         .map_err(map_rbac_err)?;
 
     let snap = &state.inner.snapshot;
-    let purchase_orders: Vec<_> = snap
-        .purchase_orders
-        .iter()
-        .filter(|po| actor.can_access_scope(&po.company, Some(&po.plant)))
-        .cloned()
-        .collect();
+    let purchase_orders = live_purchase_orders_for_actor(&state, &actor);
     ok_json(json!({
         "vendors": snap.vendors,
         "purchase_orders": purchase_orders,

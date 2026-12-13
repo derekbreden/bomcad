@@ -1814,12 +1814,16 @@ struct ParsedNfeDetPag {
 struct ParsedNfeSummary {
     inf_nfe_id: String,
     c_uf: String,
+    c_nf: String,
+    modelo: String,
+    serie: String,
     n_nf: String,
+    dh_emi: String,
+    tp_emis: String,
     c_dv: String,
     fin_nfe: String,
     emit_cnpj: String,
     dets: Vec<ParsedNfeDet>,
-    det_vprods: Vec<Decimal>,
     det_vbcs: Vec<Decimal>,
     det_vicms: Vec<Decimal>,
     det_vipis: Vec<Decimal>,
@@ -1830,8 +1834,10 @@ struct ParsedNfeSummary {
     v_troco: Decimal,
     tot_vbc: Decimal,
     tot_vicms: Decimal,
+    tot_vicms_deson: Decimal,
     tot_vprod: Decimal,
     tot_vipi: Decimal,
+    tot_vipi_devol: Decimal,
     tot_vpis: Decimal,
     tot_vcofins: Decimal,
     tot_vtrib: Option<Decimal>,
@@ -1840,6 +1846,7 @@ struct ParsedNfeSummary {
     tot_vdesc: Decimal,
     tot_voutro: Decimal,
     tot_vst: Decimal,
+    tot_vfcpst: Decimal,
     tot_vii: Decimal,
     tot_vnf: Decimal,
     digest_value: String,
@@ -1848,40 +1855,101 @@ struct ParsedNfeSummary {
     prot_dig_val: Option<String>,
 }
 
+fn extract_aamm_from_dhemi(dh_emi: &str) -> Option<String> {
+    let b = dh_emi.trim().as_bytes();
+    if b.len() >= 7
+        && b[4] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+    {
+        Some(format!(
+            "{}{}",
+            std::str::from_utf8(&b[2..4]).ok()?,
+            std::str::from_utf8(&b[5..7]).ok()?
+        ))
+    } else {
+        None
+    }
+}
+
 fn validate_nfe_semantics_and_math(
     summary: &ParsedNfeSummary,
     is_proc: bool,
     errors: &mut Vec<String>,
 ) {
-    // Verify 44-digit Chave de Acesso mod-11 check digit & header consistency.
+    // Verify 44-digit Chave de Acesso mod-11 check digit & ALL 9 header/issuer fields.
     if let Some(chave) = summary.inf_nfe_id.strip_prefix("NFe") {
         match verify_chave_acesso(chave) {
             Err(e) => errors.push(format!("[ChaveAcesso] {e}")),
             Ok(parts) => {
-                if summary.c_dv != parts.cdv.to_string() {
-                    errors.push(format!(
-                        "[ChaveAcesso] <ide><cDV> ({}) != Chave cDV ({})",
-                        summary.c_dv, parts.cdv
-                    ));
-                }
+                // 1. cUF
                 if summary.c_uf != parts.cuf {
                     errors.push(format!(
                         "[ChaveAcesso] <ide><cUF> ({}) != Chave cUF ({})",
                         summary.c_uf, parts.cuf
                     ));
                 }
+                // 2. AAMM derived from <ide><dhEmi>
+                match extract_aamm_from_dhemi(&summary.dh_emi) {
+                    Some(aamm) if aamm == parts.aamm => {}
+                    Some(aamm) => errors.push(format!(
+                        "[ChaveAcesso] <ide><dhEmi> AAMM ({aamm} from '{}') != Chave AAMM ({})",
+                        summary.dh_emi, parts.aamm
+                    )),
+                    None => errors.push(format!(
+                        "[ChaveAcesso] <ide><dhEmi> ('{}') cannot be parsed for Chave AAMM ({})",
+                        summary.dh_emi, parts.aamm
+                    )),
+                }
+                // 3. CNPJ
                 if summary.emit_cnpj != parts.cnpj {
                     errors.push(format!(
                         "[ChaveAcesso] <emit><CNPJ> ({}) != Chave CNPJ ({})",
                         summary.emit_cnpj, parts.cnpj
                     ));
                 }
-                if let Ok(nnf_u) = summary.n_nf.parse::<u32>()
-                    && format!("{nnf_u:09}") != parts.nnf
-                {
+                // 4. mod
+                if summary.modelo != parts.modelo {
                     errors.push(format!(
+                        "[ChaveAcesso] <ide><mod> ({}) != Chave mod ({})",
+                        summary.modelo, parts.modelo
+                    ));
+                }
+                // 5. serie
+                match summary.serie.parse::<u16>() {
+                    Ok(serie_u) if format!("{serie_u:03}") == parts.serie => {}
+                    _ => errors.push(format!(
+                        "[ChaveAcesso] <ide><serie> ({}) != Chave serie ({})",
+                        summary.serie, parts.serie
+                    )),
+                }
+                // 6. nNF
+                match summary.n_nf.parse::<u32>() {
+                    Ok(nnf_u) if format!("{nnf_u:09}") == parts.nnf => {}
+                    _ => errors.push(format!(
                         "[ChaveAcesso] <ide><nNF> ({}) != Chave nNF ({})",
                         summary.n_nf, parts.nnf
+                    )),
+                }
+                // 7. tpEmis
+                if summary.tp_emis != parts.tp_emis {
+                    errors.push(format!(
+                        "[ChaveAcesso] <ide><tpEmis> ({}) != Chave tpEmis ({})",
+                        summary.tp_emis, parts.tp_emis
+                    ));
+                }
+                // 8. cNF
+                if summary.c_nf != parts.cnf {
+                    errors.push(format!(
+                        "[ChaveAcesso] <ide><cNF> ({}) != Chave cNF ({})",
+                        summary.c_nf, parts.cnf
+                    ));
+                }
+                // 9. cDV
+                if summary.c_dv != parts.cdv.to_string() {
+                    errors.push(format!(
+                        "[ChaveAcesso] <ide><cDV> ({}) != Chave cDV ({})",
+                        summary.c_dv, parts.cdv
                     ));
                 }
                 if is_proc {
@@ -1967,12 +2035,19 @@ fn validate_nfe_semantics_and_math(
         let _ = (&det.ind_tot, &det.v_tot_trib);
     }
 
-    // Arithmetic check: reconcile ICMSTot product/tax totals against <det> items
-    // and verify vNF == vProd + vIPI - vDesc + vFrete + vSeg + vOutro + vST + vII.
-    let sum_vprod: Decimal = summary.det_vprods.iter().copied().sum();
+    // Arithmetic check: reconcile ICMSTot product/tax totals against <det> items (excluding
+    // indTot="0" items from sum_vprod per SEFAZ NT 2016.002 W07-10) and verify full SEFAZ 4.00
+    // vNF formula (W16-10):
+    //   vNF = vProd - vDesc - vICMSDeson + vST + vFCPST + vFrete + vSeg + vOutro + vII + vIPI + vIPIDevol.
+    let sum_vprod: Decimal = summary
+        .dets
+        .iter()
+        .filter(|det| det.ind_tot.as_deref() != Some("0"))
+        .filter_map(|det| det.v_prod)
+        .sum();
     if round_tax(sum_vprod, 2) != round_tax(summary.tot_vprod, 2) {
         errors.push(format!(
-            "[NFe-Math] ICMSTot/vProd ({}) != sum(det/prod/vProd) ({})",
+            "[NFe-Math] ICMSTot/vProd ({}) != sum(det/prod/vProd where indTot!=0) ({})",
             summary.tot_vprod, sum_vprod
         ));
     }
@@ -2021,9 +2096,15 @@ fn validate_nfe_semantics_and_math(
         }
     }
     let expected_vnf = round_tax(
-        summary.tot_vprod + summary.tot_vipi + summary.tot_vfrete + summary.tot_vseg
-            + summary.tot_voutro + summary.tot_vst + summary.tot_vii
-            - summary.tot_vdesc,
+        summary.tot_vprod - summary.tot_vdesc - summary.tot_vicms_deson
+            + summary.tot_vst
+            + summary.tot_vfcpst
+            + summary.tot_vfrete
+            + summary.tot_vseg
+            + summary.tot_voutro
+            + summary.tot_vii
+            + summary.tot_vipi
+            + summary.tot_vipi_devol,
         2,
     );
     if round_tax(summary.tot_vnf, 2) != expected_vnf {
@@ -2403,7 +2484,6 @@ fn parse_nfe_summary_from_structure(structure: &NfeStructure<'_>) -> ErpResult<P
                                 }
                                 "vProd" => {
                                     let d = parse_nfe_decimal(&path, &val)?;
-                                    summary.det_vprods.push(d);
                                     if let Some(det) = current_det.as_mut() {
                                         det.v_prod = Some(d);
                                     }
@@ -2530,7 +2610,12 @@ fn parse_nfe_summary_from_structure(structure: &NfeStructure<'_>) -> ErpResult<P
                         } else if path.len() == 3 && path[0] == "infNFe" && path[1] == "ide" {
                             match path[2].as_str() {
                                 "cUF" => summary.c_uf = val,
+                                "cNF" => summary.c_nf = val,
+                                "mod" => summary.modelo = val,
+                                "serie" => summary.serie = val,
                                 "nNF" => summary.n_nf = val,
+                                "dhEmi" => summary.dh_emi = val,
+                                "tpEmis" => summary.tp_emis = val,
                                 "cDV" => summary.c_dv = val,
                                 "finNFe" => summary.fin_nfe = val,
                                 _ => {}
@@ -2549,8 +2634,14 @@ fn parse_nfe_summary_from_structure(structure: &NfeStructure<'_>) -> ErpResult<P
                             match path[3].as_str() {
                                 "vBC" => summary.tot_vbc = parse_nfe_decimal(&path, &val)?,
                                 "vICMS" => summary.tot_vicms = parse_nfe_decimal(&path, &val)?,
+                                "vICMSDeson" => {
+                                    summary.tot_vicms_deson = parse_nfe_decimal(&path, &val)?
+                                }
                                 "vProd" => summary.tot_vprod = parse_nfe_decimal(&path, &val)?,
                                 "vIPI" => summary.tot_vipi = parse_nfe_decimal(&path, &val)?,
+                                "vIPIDevol" => {
+                                    summary.tot_vipi_devol = parse_nfe_decimal(&path, &val)?
+                                }
                                 "vPIS" => summary.tot_vpis = parse_nfe_decimal(&path, &val)?,
                                 "vCOFINS" => summary.tot_vcofins = parse_nfe_decimal(&path, &val)?,
                                 "vTotTrib" => {
@@ -2561,6 +2652,7 @@ fn parse_nfe_summary_from_structure(structure: &NfeStructure<'_>) -> ErpResult<P
                                 "vDesc" => summary.tot_vdesc = parse_nfe_decimal(&path, &val)?,
                                 "vOutro" => summary.tot_voutro = parse_nfe_decimal(&path, &val)?,
                                 "vST" => summary.tot_vst = parse_nfe_decimal(&path, &val)?,
+                                "vFCPST" => summary.tot_vfcpst = parse_nfe_decimal(&path, &val)?,
                                 "vII" => summary.tot_vii = parse_nfe_decimal(&path, &val)?,
                                 "vNF" => summary.tot_vnf = parse_nfe_decimal(&path, &val)?,
                                 _ => {}

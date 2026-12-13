@@ -739,6 +739,154 @@ const serverShapedApi = {
     under_warranty: false,
     quote: { quote_id: "SPQ-1", currency: "USD", revenue_account: "4200", max_lead_days: 5, subtotal: { amount: "640.00", currency: "USD" }, lines: [{ line_no: 1, part_id: "VT-BRUSH-V4", description: "Brush Gen4", role: "replacement_part", quantity: "1", unit: "Ea", unit_price: { amount: "490", currency: "USD" }, extended_price: { amount: "490", currency: "USD" }, lead_days: 5 }] },
   }),
+  // Wave 10 Deep SAP Interactive Transactions & Material Master 360° mocks
+  parts: async () => ({
+    count: 2,
+    parts: [
+      { part_id: "VT-MCR-600", description: "Motorized Cable Reel 600mm", unit: "ea", on_hand_total: "4", total_value: "9600.00", currencies: ["USD"], plants: ["US-01"], open_po_count: 1, open_wo_count: 1, open_so_count: 1, mesh_url: "/cad/vt-mcr-600.mesh", has_sap_anomalies: false },
+      { part_id: "VT-MOTOR", description: "IEC100 Drive Motor", unit: "ea", on_hand_total: "10", total_value: "1500.00", currencies: ["USD"], plants: ["US-01"], open_po_count: 1, open_wo_count: 0, open_so_count: 0, mesh_url: null, has_sap_anomalies: true },
+    ],
+  }),
+  part360: async (partId) => ({
+    part: { part_id: partId, description: "Motorized Cable Reel 600mm", unit: "ea", mesh_url: "/cad/vt-mcr-600.mesh", standard_unit_cost: "2400.00", moving_avg_unit_cost: "2380.0000" },
+    stock_positions: [{ company: "US01", plant: "US-01", storage_location: "FG", bucket: { kind: "unrestricted" }, base_unit: "ea", currency: "USD", on_hand: "4", reserved: "1", available: "3", total_value: "9520.00", layers: [{ layer_id: "L1", received_at: "2026-03-01", remaining_qty: "4", unit_cost: "2380.00", remaining_value: "9520.00" }] }],
+    bom_components: [{ part_id: "VT-MOTOR", description: "IEC100 Drive Motor", qty_per: "1", scrap_rate: "0", effective_qty_per: "1", unit: "ea", unit_cost: "450.00", extended_cost: "450.00" }],
+    where_used: [{ parent_part_id: "VT-CRANE-SYS", parent_description: "Port Crane System", via_child_part_id: partId, qty_per: "2", effective_qty_per: "2", cumulative_qty_per: "2", depth: 1 }],
+    cost_rollup: { material_cost: "1800.00", conversion_cost: "600.00", direct_labor_cost: "350.00", machine_overhead_cost: "250.00", total_unit_cost: "2400.00", currency: "USD", method: "CK11N_STANDARD_ROLLUP", as_of: "2026-12-31" },
+    open_purchase_orders: [],
+    open_work_orders: [],
+    open_sales_orders: [],
+    md04: { available: true, planning_date: "2026-06-15", list: { part_id: partId, plant: "US-01", llc: 0, safety_stock: "2", rows: [] }, planned_orders: [], pegging_links: [], exceptions: [] },
+    sap_anomalies: [],
+  }),
+  financeJournal: async () => ({
+    entries: [
+      {
+        id: "JE-FB50-US01-001",
+        event_id: "ev-1",
+        event_type: "journal.posted",
+        doc_type: "SA",
+        company: "US01",
+        posting_date: "2027-01-05",
+        document_date: "2027-01-05",
+        period: "2027-01",
+        reference: "ACCR-01",
+        description: "Open period manual accrual",
+        posted_by: "workbench-admin",
+        is_reversed: false,
+        reversed_by: null,
+        reversal_of: null,
+        total_debit: "250.00",
+        total_credit: "250.00",
+        balanced: true,
+        lines: [
+          { account: "5300", account_name: "Payroll Expense", debit: "250.00", credit: "0", currency: "USD", functional_debit: "250.00", functional_credit: "0", functional_currency: "USD", cost_center: "CC-ADMIN", memo: "Accrual" },
+          { account: "1100", account_name: "Cash & Cash Equivalents", debit: "0", credit: "250.00", currency: "USD", functional_debit: "0", functional_credit: "250.00", functional_currency: "USD", memo: "Accrual" },
+        ],
+      },
+    ],
+    summary: { entry_count: 1, line_count: 2, total_debit: "250.00", total_credit: "250.00", distinct_accounts: 2, balanced: true },
+  }),
+  postFinanceJournal: async (body) => ({
+    event_id: "ev-fb01-1",
+    entry: { id: "JE-FB50-US01-NEW", company: body.company, posting_date: body.posting_date },
+    trial_balance: { company: body.company, as_of: body.posting_date, functional_currency: "USD", total_debits: "1250.00", total_credits: "1250.00", variance: "0.00", is_balanced: true },
+    events_emitted: 1,
+  }),
+  reverseFinanceJournal: async (id, body) => ({
+    event_id: "ev-fb08-1",
+    reversal_of: id,
+    entry: { id: `REV-${id}`, company: body?.company || "US01", posting_date: "2027-01-05" },
+    trial_balance: { company: body?.company || "US01", as_of: "2027-01-05", functional_currency: "USD", total_debits: "1500.00", total_credits: "1500.00", variance: "0.00", is_balanced: true },
+    events_emitted: 1,
+  }),
+  financePeriods: async () => {
+    const periodCols = [
+      "2026-01", "2026-02", "2026-03", "2026-04", "2026-05", "2026-06",
+      "2026-07", "2026-08", "2026-09", "2026-10", "2026-11", "2026-12", "2027-01",
+    ];
+    const mkCells = () => periodCols.map((p) => ({
+      period: p,
+      year: Number(p.slice(0, 4)),
+      month: Number(p.slice(5)),
+      status: p === "2027-01" ? "open" : "closed",
+      posting_allowed: p === "2027-01",
+      journal_count: p === "2027-01" ? 1 : 3,
+      total_debit: "1000.00",
+      total_credit: "1000.00",
+      closed_by: p === "2027-01" ? null : "workbench-admin",
+      closed_at: p === "2027-01" ? null : "2026-12-31T23:59:00Z",
+    }));
+    return {
+      fiscal_year: 2026,
+      as_of: "2026-12-31",
+      next_open_period: "2027-01",
+      period_columns: periodCols,
+      companies: [
+        { company: "US01", legal_name: "VoltTrack US Inc.", functional_currency: "USD", closed_count: 12, soft_closed_count: 0, open_count: 1, periods: mkCells() },
+        { company: "DE01", legal_name: "VoltTrack GmbH", functional_currency: "EUR", closed_count: 12, soft_closed_count: 0, open_count: 1, periods: mkCells() },
+        { company: "MX01", legal_name: "VoltTrack Monterrey SA", functional_currency: "MXN", closed_count: 12, soft_closed_count: 0, open_count: 1, periods: mkCells() },
+      ],
+      fx_revaluation_preview: {
+        non_mutating: true,
+        as_of: "2026-12-31",
+        reporting_currency: "USD",
+        cta_account: "3200",
+        unrealized_fx_account: "6110",
+        entities: [
+          { company: "DE01", legal_name: "VoltTrack GmbH", functional_currency: "EUR", reporting_currency: "USD", book_balance_local: "120000.00", average_fx_rate: "1.080000", closing_fx_rate: "1.100000", book_usd: "129600.00", revalued_usd: "132000.00", unrealized_delta_usd: "2400.00", cta_adjustment_3200: "2400.00", open_foreign_items_count: 0, open_foreign_unrealized_6110: "0.00" },
+        ],
+        open_foreign_items: [],
+        total_cta_delta_usd: "2400.00",
+        total_unrealized_fx_6110: "0.00",
+      },
+    };
+  },
+  createPurchaseOrder: async (body) => ({
+    purchase_order: {
+      id: "PO-US01-NEW1",
+      company: body.company || "US01",
+      plant: body.plant || "US-01",
+      vendor_id: body.vendor_id,
+      currency: "USD",
+      status: body.auto_approve ? "approved" : "draft",
+      lines: [{ line_no: 1, part_id: body.part_id, ordered_qty: String(body.qty), received_qty: "0", invoiced_qty: "0", unit: "ea", unit_price: String(body.unit_price) }],
+    },
+    total_ordered: "750.00",
+    currency: "USD",
+    events_emitted: 2,
+  }),
+  receiveGoods: async (body) => ({
+    movement: { event_id: "ev-migo-1", sap_code: "101", movement_type: "goods_receipt_po", po_id: body.po_id, company: "US01", plant: body.plant || "US-01", storage_location: body.sloc, part_id: body.part_id, qty: String(body.qty), unit: "ea", unit_cost: String(body.unit_cost || "150.00"), total_value: "750.00", currency: "USD", posting_date: body.posting_date || "2027-01-05" },
+    journal_id: "JE-GR-001",
+    journal_entry: { id: "JE-GR-001", lines: [{ account: "1300", debit: "750.00", credit: "0", functional_debit: "750.00", functional_credit: "0", functional_currency: "USD", memo: "GR 101" }, { account: "2110", debit: "0", credit: "750.00", functional_debit: "0", functional_credit: "750.00", functional_currency: "USD", memo: "GR/IR 101" }] },
+    po_status: "received",
+    subledger_gl_variance: "0.00",
+    is_reconciled: true,
+    events_emitted: 3,
+  }),
+  executeStoRescue: async (body) => ({
+    sto_id: "STO-RESCUE-001",
+    intercompany: true,
+    from_company: "US01",
+    from_plant: body.from_plant,
+    to_company: "MX01",
+    to_plant: body.to_plant,
+    to_sloc: "MAIN",
+    part_id: body.part_id,
+    qty: String(body.qty),
+    unit: "ea",
+    posting_date: "2027-01-05",
+    donor_remaining: "15",
+    receiver_on_hand: "5",
+    donor_subledger_gl_variance: "0.00",
+    receiver_subledger_gl_variance: "0.00",
+    all_gl_reconciled: true,
+    ship_event_ids: ["ev-641"],
+    receive_event_ids: ["ev-101-sto"],
+    journal_ids: ["JE-STO-US01", "JE-STO-MX01"],
+    events_emitted: 5,
+  }),
 };
 
 for (const [relPath, exportName] of expectedViews) {
@@ -841,11 +989,12 @@ await test("Cycle 1: Sidebar numbering is cleanly 01..12 in exact visual order a
   assert.ok(appSrc.includes("persona-focus") && appSrc.includes("activatePersona"), "app.js must wire persona focus dots and activation");
 });
 
-await test("Cycle 1: CSS defines 4-col KPI grid, 3-col PDF grid, responsive <=960px topbar, 360px workspace pill, and active pill contrast", () => {
+await test("Cycle 1: CSS defines 4-col KPI grid, 3-col PDF grid, responsive <=960px topbar, bounded workspace pill, and active pill contrast", () => {
   const css = fs.readFileSync(path.join(ERP_ROOT, "styles.css"), "utf8");
   assert.match(css, /grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/, "Missing explicit 4-col desktop .kpi-grid");
   assert.match(css, /\.pdf-grid\s*\{[\s\S]*?repeat\(3,\s*minmax\(0,\s*1fr\)\)/, "Missing symmetric 3-col .pdf-grid");
-  assert.match(css, /\.workspace-pill\s*\{[\s\S]*?max-width:\s*360px/, "Missing 360px desktop .workspace-pill max-width");
+  assert.match(css, /\.workspace-pill\s*\{[\s\S]*?max-width:\s*210px/, "Missing 210px desktop .workspace-pill max-width");
+  assert.match(css, /\.workspace-pill\s*\{[\s\S]*?max-width:\s*290px/, "Missing 290px widescreen .workspace-pill max-width");
   assert.match(css, /@media\s*\(max-width:\s*960px\)/, "Missing <=960px tablet topbar responsive media query");
   assert.match(css, /\.chip\.active\s+\.muted[\s\S]*?rgba\(255,\s*255,\s*255,\s*0\.86\)/, "Missing active pill .muted contrast rule");
 });
@@ -1051,6 +1200,855 @@ await test("Cycle 2: Precision polishes (sidebar label, Overview KPI, ECO cm3 fo
   // 7. Toast deduplication on role/persona switch
   const appSrc = fs.readFileSync(path.join(ERP_ROOT, "app.js"), "utf8");
   assert.ok(appSrc.includes("data-toast-key") && appSrc.includes('key: "role"') && appSrc.includes("durationMs: 2200"), "app.js must de-stack role/persona toasts with 2200ms auto-dismiss");
+});
+
+// 12. Wave 10 Top-Down UX Foundation assertions
+await test("UX Foundation: 2-mode density tokens (comfortable & dense), zebra/guides/compact KPI ribbon, and MES 48px touch safeguards", () => {
+  const html = fs.readFileSync(path.join(ERP_ROOT, "index.html"), "utf8");
+  assert.match(html, /data-density="comfortable"/, "index.html must default to data-density='comfortable'");
+  assert.match(html, /id="density-toggle"/, "index.html missing #density-toggle segmented control");
+  assert.match(html, /data-density-mode="comfortable"/, "Missing Comfortable density button");
+  assert.match(html, /data-density-mode="dense"/, "Missing Dense density button");
+
+  const css = fs.readFileSync(path.join(ERP_ROOT, "styles.css"), "utf8");
+  assert.match(css, /\[data-density="comfortable"\]/, "styles.css missing [data-density='comfortable'] token block");
+  assert.match(css, /\[data-density="dense"\]/, "styles.css missing [data-density='dense'] token block");
+
+  for (const token of [
+    "--row-py",
+    "--row-px",
+    "--table-fs",
+    "--body-fs",
+    "--card-p",
+    "--card-gap",
+    "--stage-p",
+    "--kpi-p",
+    "--kpi-val-fs",
+    "--btn-h",
+    "--sidebar-w",
+    "--nav-py",
+    "--topbar-h",
+  ]) {
+    assert.ok(css.includes(token), `styles.css missing required density CSS token '${token}'`);
+  }
+
+  // Comfortable ~45px rows (12px 14px) and Dense ~27px rows (4px 8px) + zebra + faint column guides + compact KPI ribbon
+  assert.match(css, /--row-py:\s*12px[\s\S]*?--row-px:\s*14px/, "Comfortable density must define 12px 14px table cell padding");
+  assert.match(css, /\[data-density="dense"\][\s\S]*?--row-py:\s*4px[\s\S]*?--row-px:\s*8px/, "Dense density must define 4px 8px table cell padding");
+  assert.match(css, /\[data-density="dense"\]\s+table\.data-table\s+tbody\s+tr:nth-child\(even\)/, "Dense mode missing subtle zebra striping");
+  assert.match(css, /\[data-density="dense"\]\s+table\.data-table\s+th:not\(:last-child\)[\s\S]*?border-right:\s*1px solid var\(--line-faint\)/, "Dense mode missing faint vertical column guides");
+  assert.match(css, /\[data-density="dense"\]\s+\.kpi-grid\s+\.kpi-card/, "Dense mode missing compact horizontal KPI ribbon rules");
+
+  // Non-negotiable MES 48px touch-target preservation in BOTH comfortable and dense modes
+  for (const sel of [".mes-action-btn", ".mes-station-chip", ".mes-qa-btn", ".mes-op-btn", ".mes-station-pill", "#mes .btn"]) {
+    assert.ok(css.includes(`[data-density="dense"] ${sel}`), `Dense mode missing MES 48px touch safeguard for '${sel}'`);
+  }
+  assert.match(css, /\[data-density="dense"\]\s+\.mes-action-btn[\s\S]*?min-height:\s*48px/, "MES touch buttons must remain min-height: 48px in dense mode");
+});
+
+await test("UX Foundation: 3-way Light/Dark/System theme controls, live matchMedia listener, calibrated dark tokens, syntax tokens & focus outlines", () => {
+  const html = fs.readFileSync(path.join(ERP_ROOT, "index.html"), "utf8");
+  assert.match(html, /data-theme-mode="light"/, "Missing Light theme segmented button");
+  assert.match(html, /data-theme-mode="dark"/, "Missing Dark theme segmented button");
+  assert.match(html, /data-theme-mode="system"/, "Missing System theme segmented button");
+  assert.ok(html.includes("☀") && html.includes("☾") && html.includes("◐"), "Missing ☀ / ☾ / ◐ theme icons");
+
+  const appSrc = fs.readFileSync(path.join(ERP_ROOT, "app.js"), "utf8");
+  assert.ok(appSrc.includes("bomcad.erp.themeMode"), "app.js must persist theme mode in bomcad.erp.themeMode");
+  assert.ok(appSrc.includes("prefers-color-scheme: dark"), "app.js must listen to prefers-color-scheme: dark");
+  assert.ok(appSrc.includes("syncAllViewerThemes"), "app.js must sync all <bomcad-viewer> themes");
+
+  const css = fs.readFileSync(path.join(ERP_ROOT, "styles.css"), "utf8");
+  for (const hex of ["#0b1014", "#121920", "#18222b", "#202d38", "#1e2a35"]) {
+    assert.ok(css.toLowerCase().includes(hex), `Dark mode missing calibrated elevation token '${hex}'`);
+  }
+  assert.ok(css.includes("rgba(255, 255, 255, 0.024)") && css.includes("rgba(18, 32, 38, 0.025)"), "Missing calibrated light & dark --zebra tokens");
+  for (const tok of [".tok-tag", ".tok-attr", ".tok-val", ".tok-key", ".tok-str", ".tok-num"]) {
+    assert.ok(css.includes(tok), `styles.css missing calibrated syntax highlight token '${tok}'`);
+  }
+  assert.match(css, /:focus-visible\s*\{[\s\S]*?outline:\s*2px solid var\(--accent-ink\)/, "Missing high-contrast 2px focus outline rule");
+});
+
+await test("UX Foundation: Collapsible 56px sidebar rail ([), topbar ⌘K trigger, and workbench context hooks", () => {
+  const html = fs.readFileSync(path.join(ERP_ROOT, "index.html"), "utf8");
+  assert.match(html, /id="sidebar-collapse-btn"/, "Missing #sidebar-collapse-btn in sidebar");
+  assert.match(html, /id="palette-trigger"/, "Missing #palette-trigger ⌘K pill in topbar");
+  assert.match(html, /id="command-palette"/, "Missing #command-palette modal in index.html");
+
+  const css = fs.readFileSync(path.join(ERP_ROOT, "styles.css"), "utf8");
+  assert.match(css, /body\.sidebar-collapsed\s+\.sidebar\s*\{[\s\S]*?width:\s*56px/, "Missing 56px collapsible sidebar rail CSS");
+  assert.match(css, /body\.sidebar-collapsed\s+\.sidebar\s+\.nav-item\.persona-focus::after/, "Collapsed rail must preserve persona focus dots");
+
+  const appSrc = fs.readFileSync(path.join(ERP_ROOT, "app.js"), "utf8");
+  for (const hook of ["get density()", "setDensity(", "get themeMode()", "setThemeMode(", "openPalette(", "openPart360("]) {
+    assert.ok(appSrc.includes(hook), `app.js workbench context missing '${hook}'`);
+  }
+  assert.ok(appSrc.includes("bomcad.erp.density") && appSrc.includes("bomcad.erp.sidebarCollapsed"), "app.js missing density/sidebar persistence keys");
+});
+
+await test("UX Foundation: lib/palette.js SAP T-code catalog (40+), fuzzy/prefix matching, modules, personas, entities, display controls & dynamic parts", async () => {
+  const pal = await import(pathToFileURL(path.join(ERP_ROOT, "lib/palette.js")).href);
+  assert.ok(Array.isArray(pal.SAP_TCODES) && pal.SAP_TCODES.length >= 40, `Expected >=40 SAP T-codes, got ${pal.SAP_TCODES?.length}`);
+  assert.equal(pal.WORKBENCH_MODULES.length, 12, "Expected all 12 ERP modules in palette");
+  assert.equal(pal.PERSONA_COMMANDS.length, 6, "Expected all 6 personas in palette");
+
+  const catalog = pal.buildPaletteCatalog({
+    companies: [
+      { code: "US01", legal_name: "VoltTrack US Inc.", functional_currency: "USD" },
+      { code: "DE01", legal_name: "VoltTrack GmbH", functional_currency: "EUR" },
+      { code: "MX01", legal_name: "VoltTrack MX SA", functional_currency: "MXN" },
+    ],
+    parts: [
+      { part_id: "VT-MOTOR-IEC100", description: "IEC100 Drive Motor", revision: "B", category: "Electrical" },
+      { part_id: "VT-MCR-600", description: "Motorized Cable Reel 600mm", revision: "A", category: "Assembly" },
+    ],
+  });
+
+  // Exact T-code route verification across core SAP S/4HANA & B1 shortcuts
+  const expectedTcodeRoutes = [
+    ["MD04", "mrp"],
+    ["MD01N", "mrp"],
+    ["CM25", "mrp"],
+    ["MB51", "ledger"],
+    ["MATDOC", "ledger"],
+    ["ME21N", "ledger"],
+    ["MIRO", "ledger"],
+    ["ACDOCA", "finance"],
+    ["FB01", "finance"],
+    ["F.01", "finance"],
+    ["FAGL_FCV", "finance"],
+    ["CU50", "configurator"],
+    ["CC01", "eto-ecm"],
+    ["CJ20N", "eto-ecm"],
+    ["VA01", "sap-atp"],
+    ["OITM", "sap-atp"],
+    ["WE02", "sap-atp"],
+    ["EDOC", "compliance"],
+    ["CFDI", "compliance"],
+    ["XRECHNUNG", "compliance"],
+    ["IE01", "field"],
+    ["CO11N", "mes"],
+    ["LT01", "wms-pm"],
+    ["IW31", "wms-pm"],
+    ["JOULE", "copilots"],
+  ];
+
+  for (const [tcode, expectedRoute] of expectedTcodeRoutes) {
+    const hits = pal.searchPaletteItems(catalog, tcode);
+    assert.ok(hits.length > 0, `Palette search for '${tcode}' returned no matches`);
+    assert.equal(hits[0].code, tcode, `Top hit for '${tcode}' should be '${tcode}', got '${hits[0].code}'`);
+    assert.equal(hits[0].route, expectedRoute, `T-code '${tcode}' should route to '${expectedRoute}', got '${hits[0].route}'`);
+  }
+
+  // MM03 & MARA open Part 360° lookup
+  for (const partCode of ["MM03", "MARA"]) {
+    const hits = pal.searchPaletteItems(catalog, partCode);
+    assert.equal(hits[0].code, partCode);
+    assert.equal(hits[0].kind, "part360", `${partCode} must trigger part360 action`);
+  }
+
+  // Fuzzy & prefix matching
+  const fuzzyAcdo = pal.searchPaletteItems(catalog, "acdc");
+  assert.ok(fuzzyAcdo.some((h) => h.code === "ACDOCA"), "Fuzzy search 'acdc' should match ACDOCA");
+
+  const prefixCo11 = pal.searchPaletteItems(catalog, "co11");
+  assert.equal(prefixCo11[0].code, "CO11N", "Prefix search 'co11' should rank CO11N #1");
+
+  // Display controls, personas, entities, and dynamic parts
+  const denseHits = pal.searchPaletteItems(catalog, "density dense");
+  assert.equal(denseHits[0].commandId, "density:dense", "Searching 'density dense' must match Density: Dense");
+
+  const darkHits = pal.searchPaletteItems(catalog, "theme dark");
+  assert.equal(darkHits[0].commandId, "theme:dark", "Searching 'theme dark' must match Theme: Dark");
+
+  const partHits = pal.searchPaletteItems(catalog, "VT-MOTOR-IEC100");
+  assert.equal(partHits[0].kind, "part360");
+  assert.equal(partHits[0].partId, "VT-MOTOR-IEC100", "Dynamic workspace parts must be searchable and target Part 360°");
+
+  const cfoHits = pal.searchPaletteItems(catalog, "cfo");
+  assert.ok(cfoHits.some((h) => h.kind === "persona" && h.personaId === "cfo"), "Searching 'cfo' must include Switch Persona: CFO");
+
+  const ui = await import(pathToFileURL(path.join(ERP_ROOT, "lib/ui.js")).href);
+  assert.ok(ui.tcodeBadge("MD04").includes("tcode-pill") && ui.tcodeBadge("MD04").includes("MD04"));
+  assert.ok(ui.partLink("VT-MCR-600").includes('data-part-360="VT-MCR-600"'));
+});
+
+// 13. Wave 10 Deep SAP Interactive Transactions & Material Master 360° assertions
+await test("Wave 10: lib/api.js wires all 9 live Phase 3 endpoints with exact methods, URLs, and query/body encoding", async () => {
+  const { BomcadApiClient } = await import(pathToFileURL(path.join(ERP_ROOT, "lib/api.js")).href);
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url, opts) => {
+      calls.push({ url, method: opts.method, body: opts.body ? JSON.parse(opts.body) : null });
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({ ok: true, data: { ok: true } }),
+      };
+    };
+    const client = new BomcadApiClient({ baseUrl: "http://127.0.0.1:8080", getRole: () => "admin" });
+
+    await client.parts({ company: "US01", q: "VT" });
+    await client.part360("VT-MCR/600");
+    await client.financeJournal({ company: "US01", account: "1300", period: "2027-01" });
+    await client.postFinanceJournal({ company: "US01", posting_date: "2027-01-05", lines: [] });
+    await client.reverseFinanceJournal("JE-001", { company: "US01", reason: "test" });
+    await client.financePeriods({ company: "US01" });
+    await client.createPurchaseOrder({ company: "US01", vendor_id: "V-1", part_id: "VT-MOTOR", qty: "5", unit_price: "150", auto_approve: true });
+    await client.receiveGoods({ po_id: "PO-1", part_id: "VT-MOTOR", sloc: "RAW", qty: "5" });
+    await client.executeStoRescue({ from_plant: "US-01", to_plant: "MX-01", part_id: "VT-SR-08", qty: "5" });
+
+    assert.equal(calls.length, 9, `Expected 9 API calls, got ${calls.length}`);
+    assert.deepEqual(calls.map((c) => [c.method, c.url]), [
+      ["GET", "http://127.0.0.1:8080/api/parts?company=US01&q=VT"],
+      ["GET", "http://127.0.0.1:8080/api/parts/VT-MCR%2F600/360"],
+      ["GET", "http://127.0.0.1:8080/api/finance/journal?company=US01&account=1300&period=2027-01"],
+      ["POST", "http://127.0.0.1:8080/api/finance/journal"],
+      ["POST", "http://127.0.0.1:8080/api/finance/journal/JE-001/reverse"],
+      ["GET", "http://127.0.0.1:8080/api/finance/periods?company=US01"],
+      ["POST", "http://127.0.0.1:8080/api/procure/orders"],
+      ["POST", "http://127.0.0.1:8080/api/procure/receive"],
+      ["POST", "http://127.0.0.1:8080/api/sales/sto-rescue"],
+    ]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+// Interactive DOM stub helper for clicking tabs/buttons & submitting forms in Node
+function makeInteractiveStageStub() {
+  let html = "";
+  const elementRegistry = new Map();
+  const selectorHandlers = new Map();
+  const inputOverrides = new Map();
+
+  const registerBtn = (sel, dataset = {}) => {
+    const handlers = {};
+    const ov = inputOverrides.get(sel) || {};
+    const el = {
+      dataset,
+      value: ov.value ?? "",
+      checked: ov.checked ?? false,
+      open: false,
+      innerHTML: "",
+      textContent: "",
+      disabled: false,
+      classList: { add() {}, remove() {}, toggle() {} },
+      setAttribute() {},
+      getAttribute() { return ""; },
+      addEventListener(ev, fn) {
+        if (!handlers[ev]) handlers[ev] = [];
+        handlers[ev].push(fn);
+      },
+      async trigger(ev, evObj = { preventDefault() {}, target: null }) {
+        for (const fn of [...(handlers[ev] || [])]) {
+          await fn(evObj);
+        }
+      },
+    };
+    elementRegistry.set(sel, el);
+    return el;
+  };
+
+  return {
+    get innerHTML() { return html; },
+    set innerHTML(v) {
+      html = String(v);
+      elementRegistry.clear();
+      selectorHandlers.clear();
+    },
+    registerInput(id, { value = "", checked = false } = {}) {
+      const sel = `#${id}`;
+      inputOverrides.set(sel, { value, checked });
+      const existing = elementRegistry.get(sel);
+      if (existing) {
+        existing.value = value;
+        existing.checked = checked;
+        return existing;
+      }
+      return registerBtn(sel);
+    },
+    getBtn(sel, dataset = {}) {
+      const key = `${sel}::${JSON.stringify(dataset)}`;
+      return selectorHandlers.get(key) || elementRegistry.get(sel);
+    },
+    querySelector(sel) {
+      if (!elementRegistry.has(sel)) registerBtn(sel);
+      return elementRegistry.get(sel);
+    },
+    querySelectorAll(sel) {
+      // Parse matching elements with data-* attributes from rendered HTML for accurate click delegation
+      const list = [];
+      if (sel === "[data-fin-top-tab]") {
+        for (const m of html.matchAll(/data-fin-top-tab="([^"]+)"/g)) {
+          const el = registerBtn(`${sel}:${m[1]}`, { finTopTab: m[1] });
+          selectorHandlers.set(`${sel}::${JSON.stringify({ finTopTab: m[1] })}`, el);
+          list.push(el);
+        }
+      } else if (sel === "[data-wmspm-tab]") {
+        for (const m of html.matchAll(/data-wmspm-tab="([^"]+)"/g)) {
+          const el = registerBtn(`${sel}:${m[1]}`, { wmspmTab: m[1] });
+          selectorHandlers.set(`${sel}::${JSON.stringify({ wmspmTab: m[1] })}`, el);
+          list.push(el);
+        }
+      } else if (sel === "[data-fb08-reverse]") {
+        for (const m of html.matchAll(/data-fb08-reverse="([^"]+)"\s+data-fb08-company="([^"]+)"/g)) {
+          const ds = { fb08Reverse: m[1], fb08Company: m[2] };
+          const el = registerBtn(`${sel}:${m[1]}`, ds);
+          selectorHandlers.set(`${sel}::${JSON.stringify(ds)}`, el);
+          list.push(el);
+        }
+      } else if (sel === "[data-exec-rescue]") {
+        for (const m of html.matchAll(/data-exec-rescue="([^"]+)"/g)) {
+          const ds = { execRescue: m[1] };
+          const el = registerBtn(`${sel}:${m[1]}`, ds);
+          selectorHandlers.set(`${sel}::${JSON.stringify(ds)}`, el);
+          list.push(el);
+        }
+      }
+      return list;
+    },
+  };
+}
+
+await test("Wave 10: finance.js renders Statements, ACDOCA/FB03 + FB01/FB08 live actions, and 13-col OB52 + FAGL_FCV", async () => {
+  const { renderFinance } = await import(pathToFileURL(path.join(ERP_ROOT, "views/finance.js")).href);
+  const stage = makeInteractiveStageStub();
+  let journalCalled = 0;
+  let fb01Payload = null;
+  let fb08Called = null;
+  let periodsCalled = 0;
+
+  const mockApi = {
+    ...serverShapedApi,
+    financeJournal: async (p) => { journalCalled += 1; return serverShapedApi.financeJournal(p); },
+    postFinanceJournal: async (b) => { fb01Payload = b; return serverShapedApi.postFinanceJournal(b); },
+    reverseFinanceJournal: async (id, b) => { fb08Called = { id, b }; return serverShapedApi.reverseFinanceJournal(id, b); },
+    financePeriods: async (p) => { periodsCalled += 1; return serverShapedApi.financePeriods(p); },
+  };
+
+  await renderFinance(stage, makeCtxStub(mockApi), () => false);
+  // 1. Default top tab bar includes all 3 sub-tabs
+  assert.ok(stage.innerHTML.includes('data-fin-top-tab="statements"'), "Missing Statements & Consolidation sub-tab");
+  assert.ok(stage.innerHTML.includes('data-fin-top-tab="journal"'), "Missing Universal Journal (ACDOCA / FB03) sub-tab");
+  assert.ok(stage.innerHTML.includes('data-fin-top-tab="periods"'), "Missing Period Close (OB52) & FX Reval (FAGL_FCV) sub-tab");
+
+  // 2. Switch to Universal Journal (ACDOCA / FB03)
+  await stage.getBtn("[data-fin-top-tab]", { finTopTab: "journal" }).trigger("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(journalCalled >= 1, "Switching to ACDOCA tab must call api.financeJournal()");
+  assert.ok(stage.innerHTML.includes("JE-FB50-US01-001"), "ACDOCA table must render live journal entry ID");
+  assert.ok(stage.innerHTML.includes("Reverse (FB08)"), "ACDOCA table must render inline Reverse (FB08) button");
+  assert.ok(stage.innerHTML.includes('id="fb01-form"') && stage.innerHTML.includes('value="2027-01-05"'), "FB01 composer must default posting date to open 2027-01-05");
+  assert.ok(stage.innerHTML.includes("Balanced (Δ 0.00)"), "FB01 composer must show live balanced indicator");
+  assert.ok(!stage.innerHTML.includes("undefined") && !stage.innerHTML.includes("NaN"), "ACDOCA view leaked undefined/NaN");
+
+  // 3. Submit FB01 live journal entry
+  stage.registerInput("fb01-company", { value: "US01" });
+  stage.registerInput("fb01-date", { value: "2027-01-05" });
+  stage.registerInput("fb01-desc", { value: "Smoke Test Accrual" });
+  stage.registerInput("fb01-ref", { value: "SMK-01" });
+  await stage.querySelector("#fb01-form").trigger("submit", { preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(fb01Payload && fb01Payload.company === "US01" && fb01Payload.posting_date === "2027-01-05", "FB01 form must submit real POST /api/finance/journal payload");
+  assert.ok(stage.innerHTML.includes("JE-FB50-US01-NEW") && stage.innerHTML.includes("TB Balanced · 0.00"), "FB01 result banner must display posted entry ID and 0.00 TB proof");
+
+  // 3b. Verify FB01 renders OB52 closed-period 422 and RBAC 403 cleanly
+  const errStage = makeInteractiveStageStub();
+  let failMode = "ob52";
+  const errApi = {
+    ...serverShapedApi,
+    postFinanceJournal: async () => {
+      if (failMode === "ob52") {
+        const e = new Error("Fiscal period 2026-06 is closed (OB52); post in an open period (e.g. 2027-01)");
+        e.status = 422;
+        throw e;
+      }
+      const e = new Error("unauthorized: actor workbench-agent lacks permission PostJournal");
+      e.status = 403;
+      e.role = "agent";
+      e.isUnauthorized = true;
+      throw e;
+    },
+  };
+  await renderFinance(errStage, { ...makeCtxStub(errApi), role: "agent" }, () => false);
+  await errStage.getBtn("[data-fin-top-tab]", { finTopTab: "journal" }).trigger("click");
+  await new Promise((r) => setTimeout(r, 10));
+  errStage.registerInput("fb01-company", { value: "US01" });
+  errStage.registerInput("fb01-date", { value: "2026-06-15" });
+  errStage.registerInput("fb01-desc", { value: "Closed period test" });
+  await errStage.querySelector("#fb01-form").trigger("submit", { preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(errStage.innerHTML.includes("OB52 Fiscal Period Lock (HTTP 422)"), "FB01 must render OB52 closed-period 422 banner cleanly");
+
+  failMode = "rbac";
+  await errStage.querySelector("#fb01-form").trigger("submit", { preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(errStage.innerHTML.includes("RBAC Authorization Denied (HTTP 403)"), "FB01 must render RBAC 403 banner cleanly");
+
+  // 4. Click inline Reverse (FB08)
+  await stage.getBtn("[data-fb08-reverse]", { fb08Reverse: "JE-FB50-US01-001", fb08Company: "US01" }).trigger("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fb08Called?.id, "JE-FB50-US01-001", "FB08 button must call api.reverseFinanceJournal(id, body)");
+  assert.ok(stage.innerHTML.includes("REV-JE-FB50-US01-001"), "FB08 result banner must display reversing entry ID");
+
+  // 5. Switch to Period Close (OB52) & FX Reval (FAGL_FCV)
+  await stage.getBtn("[data-fin-top-tab]", { finTopTab: "periods" }).trigger("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(periodsCalled >= 1, "Switching to OB52 tab must call api.financePeriods()");
+  for (const col of ["2026-01", "2026-06", "2026-12", "2027-01"]) {
+    assert.ok(stage.innerHTML.includes(col), `OB52 calendar matrix missing column '${col}'`);
+  }
+  for (const co of ["US01", "DE01", "MX01"]) {
+    assert.ok(stage.innerHTML.includes(co), `OB52 calendar matrix missing company '${co}'`);
+  }
+  assert.ok(stage.innerHTML.includes("ob52-pill ob52-closed") && stage.innerHTML.includes("ob52-pill ob52-open"), "OB52 matrix must render Closed and Open pills");
+  assert.ok(stage.innerHTML.includes("FAGL_FCV") && stage.innerHTML.includes("2,400.00"), "FAGL_FCV preview table must render entity CTA translation preview");
+  assert.ok(!stage.innerHTML.includes("undefined") && !stage.innerHTML.includes("NaN"), "OB52/FAGL_FCV view leaked undefined/NaN");
+});
+
+await test("Wave 10: ledger.js renders ME21N Create PO, MIGO 101 Goods Receipt with Dr 1300 / Cr 2110 & 0.00 GL proof, and partLink", async () => {
+  const { renderLedger } = await import(pathToFileURL(path.join(ERP_ROOT, "views/ledger.js")).href);
+  const stage = makeInteractiveStageStub();
+  let createdPoBody = null;
+  let receivedBody = null;
+
+  const mockApi = {
+    ...serverShapedApi,
+    createPurchaseOrder: async (b) => { createdPoBody = b; return serverShapedApi.createPurchaseOrder(b); },
+    receiveGoods: async (b) => { receivedBody = b; return serverShapedApi.receiveGoods(b); },
+  };
+
+  await renderLedger(stage, makeCtxStub(mockApi), () => false);
+  assert.ok(stage.innerHTML.includes('data-part-360="VT-MOTOR"'), "Ledger MATDOC rows must render clickable partLink()");
+  assert.ok(stage.innerHTML.includes('id="me21n-form"') && stage.innerHTML.includes('id="migo-form"'), "Ledger procurement section must include ME21N and MIGO 101 forms");
+
+  // Submit ME21N Create PO
+  stage.registerInput("me21n-company", { value: "US01" });
+  stage.registerInput("me21n-plant", { value: "US-01" });
+  stage.registerInput("me21n-vendor", { value: "V-1" });
+  stage.registerInput("me21n-part", { value: "VT-MOTOR" });
+  stage.registerInput("me21n-qty", { value: "5" });
+  stage.registerInput("me21n-price", { value: "150.00" });
+  stage.registerInput("me21n-auto-approve", { checked: true });
+  await stage.querySelector("#me21n-form").trigger("submit", { preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(createdPoBody?.part_id, "VT-MOTOR", "ME21N form must call api.createPurchaseOrder()");
+  assert.equal(createdPoBody?.auto_approve, true);
+  assert.ok(stage.innerHTML.includes("PO-US01-NEW1"), "ME21N confirmation banner must show created PO ID");
+
+  // Submit MIGO 101 Goods Receipt
+  stage.registerInput("migo-po-id", { value: "PO-US01-NEW1" });
+  stage.registerInput("migo-part-id", { value: "VT-MOTOR" });
+  stage.registerInput("migo-plant", { value: "US-01" });
+  stage.registerInput("migo-sloc", { value: "RAW" });
+  stage.registerInput("migo-qty", { value: "5" });
+  stage.registerInput("migo-unit-cost", { value: "150.00" });
+  stage.registerInput("migo-date", { value: "2027-01-05" });
+  await stage.querySelector("#migo-form").trigger("submit", { preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(receivedBody?.po_id, "PO-US01-NEW1", "MIGO 101 form must call api.receiveGoods()");
+  assert.ok(stage.innerHTML.includes("MIGO 101 POSTED") && stage.innerHTML.includes("1300") && stage.innerHTML.includes("2110"), "MIGO 101 result must render MATDOC 101 + Dr 1300 / Cr 2110 journal");
+  assert.ok(stage.innerHTML.includes("GL Variance 0.00"), "MIGO 101 result must render 0.00 GL variance proof");
+});
+
+await test("Wave 10: sap_atp.js executes one-click Cross-Plant STO Rescue (641/101) with dual-entity 0.00 GL proof & handles RBAC 403", async () => {
+  const { renderSapAtp } = await import(pathToFileURL(path.join(ERP_ROOT, "views/sap_atp.js")).href);
+  const stage = makeInteractiveStageStub();
+  let stoPayload = null;
+
+  const mockApi = {
+    ...serverShapedApi,
+    executeStoRescue: async (b) => { stoPayload = b; return serverShapedApi.executeStoRescue(b); },
+  };
+
+  await renderSapAtp(stage, makeCtxStub(mockApi), () => false);
+  assert.ok(stage.innerHTML.includes('data-part-360="VT-SR-08"'), "STO rescue rows must render clickable partLink()");
+  assert.ok(stage.innerHTML.includes("Execute STO Rescue (641/101)"), "STO rescue rows must include Execute STO Rescue (641/101) button");
+
+  await stage.getBtn("[data-exec-rescue]", { execRescue: "0" }).trigger("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(stoPayload, { from_plant: "US-01", to_plant: "MX-01", part_id: "VT-SR-08", qty: "5" });
+  assert.ok(stage.innerHTML.includes("STO-RESCUE-001"), "STO result banner must show STO ID");
+  assert.ok(stage.innerHTML.includes("0.00 GL Variance · Both Entities"), "STO result banner must display dual-entity 0.00 GL variance proof");
+
+  // Verify clean RBAC 403 error banner rendering when unauthorized
+  const deniedStage = makeInteractiveStageStub();
+  const deniedApi = {
+    ...serverShapedApi,
+    executeStoRescue: async () => {
+      const e = new Error("unauthorized: actor workbench-sales lacks permission stock:post");
+      e.status = 403;
+      e.role = "sales";
+      e.isUnauthorized = true;
+      throw e;
+    },
+  };
+  await renderSapAtp(deniedStage, { ...makeCtxStub(deniedApi), role: "sales" }, () => false);
+  await deniedStage.getBtn("[data-exec-rescue]", { execRescue: "0" }).trigger("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(deniedStage.innerHTML.includes("RBAC Authorization Denied (HTTP 403)"), "Unauthorized STO execution must display clean RBAC 403 banner");
+});
+
+await test("Wave 10: app.js Part 360° drawer wires /api/parts/{id}/360, 220px <bomcad-viewer>, all SAP sections, and partLink across all 5 views", () => {
+  const appSrc = fs.readFileSync(path.join(ERP_ROOT, "app.js"), "utf8");
+  for (const marker of [
+    "api.parts(",
+    "api.part360(",
+    'tcodeBadge("MM03")',
+    'tcodeBadge("CS03")',
+    'tcodeBadge("CS15")',
+    'tcodeBadge("CK11N")',
+    'tcodeBadge("MD04")',
+    "height: 220",
+    "viewerHostHtml",
+    "bindViewerTelemetry",
+    "bom_components",
+    "where_used",
+    "cost_rollup",
+    "open_purchase_orders",
+    "open_work_orders",
+    "open_sales_orders",
+    "sap_anomalies",
+    "partLink(c.part_id)",
+    "partLink(w.parent_part_id)",
+  ]) {
+    assert.ok(appSrc.includes(marker), `app.js Part 360° drawer missing required wiring '${marker}'`);
+  }
+
+  for (const viewRel of [
+    "views/ledger.js",
+    "views/mrp.js",
+    "views/configurator.js",
+    "views/sap_atp.js",
+    "views/eto_ecm.js",
+  ]) {
+    const src = fs.readFileSync(path.join(ERP_ROOT, viewRel), "utf8");
+    assert.ok(src.includes("partLink("), `${viewRel} must render interactive partLink(partId) buttons`);
+  }
+});
+
+// 14. Wave 12 Visual Matrix regression assertions (topbar overflow, dark MES contrast, [data-part-360] click, card-header & dense KPI)
+await test("Wave 12: Desktop/tablet topbar overflow guards, compact entity options, dark MES button contrast, [data-part-360] getAttribute handler, and aligned card-header/KPI", async () => {
+  const css = fs.readFileSync(path.join(ERP_ROOT, "styles.css"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ERP_ROOT, "app.js"), "utf8");
+  const ledgerSrc = fs.readFileSync(path.join(ERP_ROOT, "views/ledger.js"), "utf8");
+  const financeSrc = fs.readFileSync(path.join(ERP_ROOT, "views/finance.js"), "utf8");
+
+  // 1. Zero horizontal shell overflow + compact topbar widths across 1280/1440/820
+  assert.match(css, /html,\s*body\s*\{[\s\S]*?overflow-x:\s*hidden/, "html, body must set overflow-x: hidden");
+  assert.match(css, /\.erp-shell\s*\{[\s\S]*?max-width:\s*100vw[\s\S]*?overflow-x:\s*hidden/, ".erp-shell must clamp to 100vw with overflow-x: hidden");
+  assert.match(css, /#palette-trigger\s*\{[\s\S]*?max-width:\s*155px/, "#palette-trigger must clamp to max-width: 155px");
+  assert.match(css, /#entity-select\s*\{[\s\S]*?max-width:\s*138px/, "Desktop #entity-select must clamp to max-width: 138px");
+  assert.match(css, /#role-select\s*\{[\s\S]*?max-width:\s*118px/, "Desktop #role-select must clamp to max-width: 118px");
+  assert.match(css, /@media\s*\(max-width:\s*1559px\)\s*\{[\s\S]*?\.control-label\s*\{\s*display:\s*none;\s*\}[\s\S]*?#refresh-btn\s+span\s*\{\s*display:\s*none;\s*\}/, "Control labels and refresh label must hide below 1560px");
+  assert.match(css, /@media\s*\(max-width:\s*1479px\)\s*\{[\s\S]*?\.brand-sub\s*\{\s*display:\s*none;\s*\}/, ".brand-sub must hide below 1480px");
+  assert.match(appSrc, /const label = \[code, ccy \? `\$\{ccy\}`|const label = \[code, ccy \? `\(\$\{ccy\}\)`/, "populateEntitySelector must format compact code + currency option text");
+  assert.ok(appSrc.includes('title="${esc(c.title)}"'), "populateEntitySelector must place full legal name in option title");
+
+  // 2. Dark Mode MES Complete button crisp emerald contrast (#0d7a4f bg / #ffffff fg / #10915e hover)
+  assert.match(css, /\[data-theme="dark"\]\s+\.btn-pass[\s\S]*?background:\s*#0d7a4f[\s\S]*?color:\s*#ffffff/i, "Dark mode .btn-pass / .kiosk-btn-pass must use #0d7a4f background + #ffffff text");
+  assert.match(css, /\[data-theme="dark"\]\s+\.kiosk-btn-pass:hover:not\(:disabled\)[\s\S]*?background:\s*#10915e/i, "Dark mode MES Complete hover must use #10915e");
+  assert.ok(css.includes('[data-theme="dark"] .kiosk-btn-complete') && css.includes('[data-theme="dark"] .mes-btn-complete'), "Dark mode contrast rules must cover .kiosk-btn-complete and .mes-btn-complete");
+
+  // 3. [data-part-360] global handler reads attribute safely (HTML dataset maps `-3` to `part-360`, not `part360`)
+  assert.ok(appSrc.includes('el.getAttribute?.("data-part-360")'), "app.js [data-part-360] handler must read via getAttribute('data-part-360')");
+  assert.ok(appSrc.includes('ev.stopPropagation?.()'), "app.js [data-part-360] capture handler must stop propagation before enclosing row handlers");
+  assert.ok(ledgerSrc.includes('closest?.("[data-part-360]")'), "ledger.js row click handlers must ignore [data-part-360] clicks");
+
+  // 4. Overview plant card .card-header nowrap alignment + ledger .card-toolbar + ACDOCA "GL Balance Proof" label
+  assert.match(css, /\.card-header\s*\{[\s\S]*?flex-wrap:\s*nowrap;[\s\S]*?align-items:\s*flex-start;[\s\S]*?gap:\s*8px;/, ".card-header must prevent right-side badge wrapping");
+  assert.match(css, /\.card-header\s*>\s*:first-child\s*\{[\s\S]*?min-width:\s*0;/, ".card-header left title wrapper must have min-width: 0");
+  assert.match(css, /\.card-header\s*>\s*:not\(:first-child\)\s*\{[\s\S]*?flex-shrink:\s*0;/, ".card-header right-side badges/actions must have flex-shrink: 0");
+  assert.ok(ledgerSrc.includes('<div class="card-toolbar">'), "ledger.js bucket filter chips must use .card-toolbar");
+  assert.ok(financeSrc.includes('label: "GL Balance Proof"') && !financeSrc.includes('label: "Double-Entry Proof"'), "finance.js ACDOCA 4th KPI label must be 'GL Balance Proof'");
+});
+
+// 15. Behavioral tests: Negative status badges (zero false-positive pass badges) & per-currency ACDOCA totals respecting filter/page scope
+await test("Behavioral: statusTone never classifies negative statuses (invalid, unbalanced, unreconciled, decommissioned, etc.) as pass, and live views render badge-danger", async () => {
+  const ui = await import(pathToFileURL(path.join(ERP_ROOT, "lib/ui.js")).href);
+  const { renderField } = await import(pathToFileURL(path.join(ERP_ROOT, "views/field.js")).href);
+  const { renderWmsPm } = await import(pathToFileURL(path.join(ERP_ROOT, "views/wms_pm.js")).href);
+
+  // Every negative status MUST map to danger (never false-positive pass)
+  for (const neg of [
+    "invalid",
+    "INVALID",
+    "invalid_constraints",
+    "InvalidConstraints",
+    "not valid",
+    "not_valid",
+    "unbalanced",
+    "UNBALANCED",
+    "imbalanced",
+    "not balanced",
+    "unreconciled",
+    "UNRECONCILED",
+    "not reconciled",
+    "decommissioned",
+    "DECOMMISSIONED",
+    "Decommissioned",
+    "out_of_service",
+    "OutOfService",
+    "non_interchangeable",
+    "NonInterchangeable",
+    "unverified",
+    "unapproved",
+    "incomplete",
+    "broken",
+    "revoked",
+    "not_ok",
+    "failed",
+    "overdue",
+  ]) {
+    assert.equal(ui.statusTone(neg), "danger", `statusTone(${JSON.stringify(neg)}) must be 'danger', got '${ui.statusTone(neg)}'`);
+  }
+
+  // Positive, warning, and info statuses must stay accurate without substring collisions (e.g. 'red' inside 'engineered'/'deferred')
+  for (const [label, expected] of [
+    ["valid", "pass"],
+    ["balanced", "pass"],
+    ["reconciled", "pass"],
+    ["commissioned", "pass"],
+    ["in_service", "pass"],
+    ["InService", "pass"],
+    ["closed", "pass"],
+    ["verified", "pass"],
+    ["partially_received", "warn"],
+    ["PartiallyReceived", "warn"],
+    ["pending_approval", "warn"],
+    ["soft_closed", "warn"],
+    ["deferred", "warn"],
+    ["engineered", "info"],
+    ["ordered", "info"],
+    ["open", "info"],
+  ]) {
+    assert.equal(ui.statusTone(label), expected, `statusTone(${JSON.stringify(label)}) must be '${expected}', got '${ui.statusTone(label)}'`);
+  }
+
+  // Live DOM proof: decommissioned Field Asset renders badge-danger (never badge-pass)
+  const fieldStage = makeStageStub();
+  await renderField(
+    fieldStage,
+    makeCtxStub({
+      ...serverShapedApi,
+      fieldAssets: async () => ({
+        assets: [
+          {
+            serial_no: "SN-OLD-01",
+            part_id: "VT-MCR-200",
+            revision: "A",
+            status: "Decommissioned",
+            customer: "Retired Plant",
+            location: "US-01",
+            shipped_at: "2024-01-10",
+            as_built_components: [],
+            service_records: [],
+          },
+        ],
+      }),
+    }),
+    () => false,
+  );
+  assert.match(fieldStage.allRenderedHtml, /badge-danger[^>]*>Decommissioned</i, "Decommissioned field asset must render badge-danger");
+  assert.doesNotMatch(fieldStage.allRenderedHtml, /badge-pass[^>]*>Decommissioned</i, "Decommissioned field asset must never render badge-pass");
+
+  // Live DOM proof: decommissioned Plant Maintenance equipment renders badge-danger (never badge-pass)
+  const pmStage = makeInteractiveStageStub();
+  await renderWmsPm(
+    pmStage,
+    makeCtxStub({
+      ...serverShapedApi,
+      wmsOverview: async () => ({ bins: [], waves: [], handling_units: [], summary: {} }),
+      maintenanceOverview: async () => ({
+        equipment: [
+          {
+            equipment_id: "EQ-RET-01",
+            name: "Retired Press #1",
+            company: "US01",
+            plant: "US-01",
+            status: "decommissioned",
+            criticality: "low",
+            meter_hours: "12000",
+            open_orders: 0,
+            overdue_orders: 0,
+          },
+        ],
+        plans: [],
+        orders: [],
+        summary: { equipment_count: 1, overdue_count: 0 },
+      }),
+    }),
+    () => false,
+  );
+  await pmStage.getBtn("[data-wmspm-tab]", { wmspmTab: "pm" }).trigger("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(pmStage.innerHTML, /badge-danger[^>]*>Decommissioned</i, "Decommissioned PM equipment must render badge-danger");
+  assert.doesNotMatch(pmStage.innerHTML, /badge-pass[^>]*>Decommissioned</i, "Decommissioned PM equipment must never render badge-pass");
+});
+
+await test("Behavioral: ACDOCA Universal Journal displays EUR, MXN, USD separately (never mixed sum) and respects filter & page scope", async () => {
+  const { renderFinance, computeJournalCurrencyTotals } = await import(pathToFileURL(path.join(ERP_ROOT, "views/finance.js")).href);
+
+  const mixedEntries = [
+    {
+      id: "JE-US-01",
+      company: "US01",
+      functional_currency: "USD",
+      posting_date: "2027-01-05",
+      period: "2027-01",
+      doc_type: "SA",
+      total_debit: "100.00",
+      total_credit: "100.00",
+      balanced: true,
+      lines: [
+        { account: "5300", functional_debit: "100.00", functional_credit: "0.00", functional_currency: "USD", currency: "USD" },
+        { account: "1100", functional_debit: "0.00", functional_credit: "100.00", functional_currency: "USD", currency: "USD" },
+      ],
+    },
+    {
+      id: "JE-DE-01",
+      company: "DE01",
+      functional_currency: "EUR",
+      posting_date: "2027-01-06",
+      period: "2027-01",
+      doc_type: "WE",
+      total_debit: "200.00",
+      total_credit: "200.00",
+      balanced: true,
+      lines: [
+        { account: "1300", functional_debit: "200.00", functional_credit: "0.00", functional_currency: "EUR", currency: "EUR" },
+        { account: "2110", functional_debit: "0.00", functional_credit: "200.00", functional_currency: "EUR", currency: "EUR" },
+      ],
+    },
+    {
+      id: "JE-MX-01",
+      company: "MX01",
+      functional_currency: "MXN",
+      posting_date: "2027-01-07",
+      period: "2027-01",
+      doc_type: "KR",
+      total_debit: "5000.00",
+      total_credit: "5000.00",
+      balanced: true,
+      lines: [
+        { account: "2110", functional_debit: "5000.00", functional_credit: "0.00", functional_currency: "MXN", currency: "MXN" },
+        { account: "2100", functional_debit: "0.00", functional_credit: "5000.00", functional_currency: "MXN", currency: "MXN" },
+      ],
+    },
+  ];
+
+  // 1. Unit proof: all-entity mixed currencies produce 3 isolated currency totals (never 5300.00)
+  const mixedSummary = {
+    entry_count: 3,
+    returned_count: 3,
+    truncated: false,
+    line_count: 6,
+    total_debit: null,
+    total_credit: null,
+    totals_by_currency: {
+      EUR: { total_debit: "200.00", total_credit: "200.00", balanced: true },
+      MXN: { total_debit: "5000.00", total_credit: "5000.00", balanced: true },
+      USD: { total_debit: "100.00", total_credit: "100.00", balanced: true },
+    },
+    distinct_accounts: 5,
+    balanced: true,
+  };
+  const computed = computeJournalCurrencyTotals(mixedEntries, mixedSummary);
+  assert.deepEqual(
+    computed.pageTotals.map((t) => [t.currency, t.total_debit, t.total_credit]),
+    [
+      ["EUR", "200.00", "200.00"],
+      ["MXN", "5000.00", "5000.00"],
+      ["USD", "100.00", "100.00"],
+    ],
+  );
+
+  // 2. Live DOM proof: all-entity view shows EUR, MXN, USD separately and NEVER renders combined sum 5,300.00 / 5300.00
+  const allStage = makeInteractiveStageStub();
+  await renderFinance(
+    allStage,
+    makeCtxStub({
+      ...serverShapedApi,
+      financeJournal: async () => ({ entries: mixedEntries, summary: mixedSummary }),
+    }),
+    () => false,
+  );
+  await allStage.getBtn("[data-fin-top-tab]", { finTopTab: "journal" }).trigger("click");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(allStage.innerHTML.includes('data-total-scope="page" data-currency="EUR"'), "All-entity footer must include EUR subtotal row");
+  assert.ok(allStage.innerHTML.includes('data-total-scope="page" data-currency="MXN"'), "All-entity footer must include MXN subtotal row");
+  assert.ok(allStage.innerHTML.includes('data-total-scope="page" data-currency="USD"'), "All-entity footer must include USD subtotal row");
+  assert.ok(allStage.innerHTML.includes('data-multicurrency-kpi="total_debit"'), "KPI card must stack currencies separately");
+  assert.ok(!allStage.innerHTML.includes("5,300.00") && !allStage.innerHTML.includes("5300.00"), "All-entity view must NEVER sum EUR + MXN + USD into 5,300.00");
+
+  // 3. Filter + Page Scope proof: truncated page (2 visible entries out of 5 matched) shows exact visible page totals AND separate filtered-scope totals
+  const pagedStage = makeInteractiveStageStub();
+  const pagedEntries = mixedEntries.slice(0, 2); // Only USD $100 + EUR €200 on visible page
+  const pagedSummary = {
+    entry_count: 5,
+    returned_count: 2,
+    truncated: true,
+    line_count: 10,
+    total_debit: null,
+    total_credit: null,
+    totals_by_currency: {
+      EUR: { total_debit: "900.00", total_credit: "900.00", balanced: true },
+      MXN: { total_debit: "5000.00", total_credit: "5000.00", balanced: true },
+      USD: { total_debit: "450.00", total_credit: "450.00", balanced: true },
+    },
+    distinct_accounts: 5,
+    balanced: true,
+  };
+  await renderFinance(
+    pagedStage,
+    makeCtxStub({
+      ...serverShapedApi,
+      financeJournal: async () => ({ entries: pagedEntries, summary: pagedSummary }),
+    }),
+    () => false,
+  );
+  await pagedStage.getBtn("[data-fin-top-tab]", { finTopTab: "journal" }).trigger("click");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(pagedStage.innerHTML.includes("Visible Page Totals (2 of 5 matched) · EUR"), "Paginated footer must show visible page EUR total");
+  assert.ok(pagedStage.innerHTML.includes("Visible Page Totals (2 of 5 matched) · USD"), "Paginated footer must show visible page USD total");
+  assert.ok(!pagedStage.innerHTML.includes('data-total-scope="page" data-currency="MXN"'), "MXN not on visible page must not appear in page-scope rows");
+  assert.ok(pagedStage.innerHTML.includes('data-total-scope="filtered" data-currency="MXN"'), "MXN from full filtered query appears explicitly in filtered-scope row");
+  assert.ok(pagedStage.innerHTML.includes("€200.00") && pagedStage.innerHTML.includes("€900.00"), "Page (€200) and filtered (€900) EUR totals must both be exact and distinct");
+  assert.ok(!pagedStage.innerHTML.includes("6,350.00") && !pagedStage.innerHTML.includes("300.00"), "Paginated multi-currency view must never combine EUR+USD (300) or EUR+MXN+USD (6350)");
+
+  // 4. Single-company filter proof: filtering to US01 shows USD only
+  const usOnlyStage = makeInteractiveStageStub();
+  await renderFinance(
+    usOnlyStage,
+    {
+      ...makeCtxStub({
+        ...serverShapedApi,
+        financeJournal: async () => ({
+          entries: [mixedEntries[0]],
+          summary: {
+            entry_count: 1,
+            returned_count: 1,
+            truncated: false,
+            line_count: 2,
+            total_debit: "100.00",
+            total_credit: "100.00",
+            totals_by_currency: { USD: { total_debit: "100.00", total_credit: "100.00", balanced: true } },
+            distinct_accounts: 2,
+            balanced: true,
+          },
+        }),
+      }),
+      entity: "US01",
+    },
+    () => false,
+  );
+  await usOnlyStage.getBtn("[data-fin-top-tab]", { finTopTab: "journal" }).trigger("click");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(usOnlyStage.innerHTML.includes('data-total-scope="page" data-currency="USD"'), "Filtered US01 view must show USD total");
+  assert.ok(!usOnlyStage.innerHTML.includes('data-currency="EUR"') && !usOnlyStage.innerHTML.includes('data-currency="MXN"'), "Filtered US01 view must exclude EUR and MXN");
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed.`);

@@ -268,6 +268,37 @@ impl PartValuationConfig {
     }
 }
 
+mod company_parts_serde {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<(CompanyCode, PartId), PartValuationConfig>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut nested: BTreeMap<&CompanyCode, BTreeMap<&PartId, &PartValuationConfig>> =
+            BTreeMap::new();
+        for ((co, pid), cfg) in map {
+            nested.entry(co).or_default().insert(pid, cfg);
+        }
+        nested.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(CompanyCode, PartId), PartValuationConfig>, D::Error> {
+        let nested =
+            BTreeMap::<CompanyCode, BTreeMap<PartId, PartValuationConfig>>::deserialize(deserializer)?;
+        let mut flat = BTreeMap::new();
+        for (co, by_part) in nested {
+            for (pid, cfg) in by_part {
+                flat.insert((co.clone(), pid), cfg);
+            }
+        }
+        Ok(flat)
+    }
+}
+
 /// Policy registry governing part base units, valuation methods, inventory classes, and currencies.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LedgerPolicy {
@@ -277,6 +308,12 @@ pub struct LedgerPolicy {
     pub default_inventory_class: InventoryClass,
     pub writer_id: String,
     pub parts: BTreeMap<PartId, PartValuationConfig>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "company_parts_serde"
+    )]
+    pub company_parts: BTreeMap<(CompanyCode, PartId), PartValuationConfig>,
     pub company_currencies: BTreeMap<CompanyCode, Currency>,
     pub fx_table: FxTable,
 }
@@ -290,6 +327,7 @@ impl Default for LedgerPolicy {
             default_inventory_class: InventoryClass::Raw,
             writer_id: "ledger".to_string(),
             parts: BTreeMap::new(),
+            company_parts: BTreeMap::new(),
             company_currencies: BTreeMap::new(),
             fx_table: FxTable::new(),
         }
@@ -327,6 +365,24 @@ impl LedgerPolicy {
         self.parts.insert(config.part_id.clone(), config);
     }
 
+    pub fn with_company_part(
+        mut self,
+        company: impl Into<CompanyCode>,
+        config: PartValuationConfig,
+    ) -> Self {
+        self.register_company_part(company, config);
+        self
+    }
+
+    pub fn register_company_part(
+        &mut self,
+        company: impl Into<CompanyCode>,
+        config: PartValuationConfig,
+    ) {
+        self.company_parts
+            .insert((company.into(), config.part_id.clone()), config);
+    }
+
     pub fn register_company_currency(&mut self, company: impl Into<CompanyCode>, currency: Currency) {
         self.company_currencies.insert(company.into(), currency);
     }
@@ -338,7 +394,17 @@ impl LedgerPolicy {
             .unwrap_or(self.default_currency)
     }
 
-    pub fn part_config(&self, company: &CompanyCode, part_id: &PartId) -> PartValuationConfig {
+    pub fn part_config_for(&self, company: &CompanyCode, part_id: &PartId) -> PartValuationConfig {
+        if let Some(cfg) = self
+            .company_parts
+            .get(&(company.clone(), part_id.clone()))
+        {
+            let mut cloned = cfg.clone();
+            if let Some(co_ccy) = self.company_currencies.get(company) {
+                cloned.currency = *co_ccy;
+            }
+            return cloned;
+        }
         if let Some(cfg) = self.parts.get(part_id) {
             let mut cloned = cfg.clone();
             if let Some(co_ccy) = self.company_currencies.get(company) {
@@ -354,6 +420,10 @@ impl LedgerPolicy {
             currency: self.functional_currency(company),
             unit_factors: BTreeMap::new(),
         }
+    }
+
+    pub fn part_config(&self, company: &CompanyCode, part_id: &PartId) -> PartValuationConfig {
+        self.part_config_for(company, part_id)
     }
 }
 

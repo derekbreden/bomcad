@@ -468,6 +468,8 @@ pub mod ledger_policy_map_serde {
         default_inventory_class: InventoryClass,
         writer_id: String,
         parts: BTreeMap<PartId, PartValuationConfig>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        company_parts: BTreeMap<CompanyCode, BTreeMap<PartId, PartValuationConfig>>,
         company_currencies: BTreeMap<CompanyCode, Currency>,
         #[serde(with = "fx_table_serde")]
         fx_table: FxTable,
@@ -480,6 +482,14 @@ pub mod ledger_policy_map_serde {
         let wire: BTreeMap<String, LedgerPolicyWire> = map
             .iter()
             .map(|(k, p)| {
+                let mut company_parts: BTreeMap<CompanyCode, BTreeMap<PartId, PartValuationConfig>> =
+                    BTreeMap::new();
+                for ((co, pid), cfg) in &p.company_parts {
+                    company_parts
+                        .entry(co.clone())
+                        .or_default()
+                        .insert(pid.clone(), cfg.clone());
+                }
                 (
                     k.clone(),
                     LedgerPolicyWire {
@@ -489,6 +499,7 @@ pub mod ledger_policy_map_serde {
                         default_inventory_class: p.default_inventory_class,
                         writer_id: p.writer_id.clone(),
                         parts: p.parts.clone(),
+                        company_parts,
                         company_currencies: p.company_currencies.clone(),
                         fx_table: p.fx_table.clone(),
                     },
@@ -505,6 +516,12 @@ pub mod ledger_policy_map_serde {
         Ok(wire
             .into_iter()
             .map(|(k, w)| {
+                let mut company_parts = BTreeMap::new();
+                for (co, by_part) in w.company_parts {
+                    for (pid, cfg) in by_part {
+                        company_parts.insert((co.clone(), pid), cfg);
+                    }
+                }
                 (
                     k,
                     LedgerPolicy {
@@ -514,6 +531,7 @@ pub mod ledger_policy_map_serde {
                         default_inventory_class: w.default_inventory_class,
                         writer_id: w.writer_id,
                         parts: w.parts,
+                        company_parts,
                         company_currencies: w.company_currencies,
                         fx_table: w.fx_table,
                     },

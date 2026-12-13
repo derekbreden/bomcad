@@ -11,9 +11,9 @@ use bomcad_erp_core::{
 
 use crate::projection::StockLedger;
 use crate::types::{
-    CostLayer, LayerDelta, LedgerPolicy, MovementRequest, MovementType, PartValuationConfig,
-    PostMovementResult, ReservationDelta, StandardCostRevaluationCommand, StockBucket,
-    StockEventPayload, StockKey, ValuationMethod,
+    CostLayer, InventoryClass, LayerDelta, LedgerPolicy, MovementRequest, MovementType,
+    PartValuationConfig, PostMovementResult, ReservationDelta, StandardCostRevaluationCommand,
+    StockBucket, StockEventPayload, StockKey, ValuationMethod,
 };
 
 /// Atomic MATDOC + ACDOCA posting and reversal service.
@@ -31,6 +31,7 @@ struct DepletionOutcome {
     layer_deltas: Vec<LayerDelta>,
     reservation_deltas: Vec<ReservationDelta>,
     consumed_slices: Vec<(CostLayer, Decimal, Decimal)>,
+    inventory_class: InventoryClass,
 }
 
 const UOM_DUST_TOLERANCE: Decimal = Decimal::from_parts(1, 0, 0, false, 12); // 1e-12 base units
@@ -1290,7 +1291,7 @@ impl LedgerService {
         );
         ensure_serial_not_on_hand(ledger, &dest_key)?;
 
-        let rv = compute_receipt_valuation(
+        let mut rv = compute_receipt_valuation(
             &dest_key,
             part_cfg,
             base_qty.value,
@@ -1302,8 +1303,14 @@ impl LedgerService {
             occurred_at,
             stock_event_id,
         )?;
+        let dest_class = ledger
+            .position(&dest_key)
+            .filter(|p| p.on_hand > Decimal::ZERO)
+            .map(|p| p.inventory_class)
+            .unwrap_or(part_cfg.inventory_class);
+        rv.layer_delta.inventory_class = dest_class;
 
-        let inv_acct = dest_key.bucket.inventory_account(part_cfg.inventory_class);
+        let inv_acct = dest_key.bucket.inventory_account(dest_class);
         let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
 
         let lines = build_receipt_journal_lines(
@@ -1350,7 +1357,7 @@ impl LedgerService {
             tx_qty: m.qty,
             currency: func_ccy,
             valuation_method: part_cfg.valuation_method,
-            inventory_class: part_cfg.inventory_class,
+            inventory_class: dest_class,
             total_value: rv.inv_value_func,
             variance_account: var_acct,
             variance_amount: var_amt,
@@ -1456,7 +1463,7 @@ impl LedgerService {
             (dep.total_value, Decimal::ZERO)
         };
 
-        let src_inv_acct = source_key.bucket.inventory_account(part_cfg.inventory_class);
+        let src_inv_acct = source_key.bucket.inventory_account(dep.inventory_class);
         let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
         let order_id = m.order_id.clone().unwrap_or_else(|| m.reference.clone());
 
@@ -1532,7 +1539,7 @@ impl LedgerService {
             tx_qty: m.qty,
             currency: func_ccy,
             valuation_method: part_cfg.valuation_method,
-            inventory_class: part_cfg.inventory_class,
+            inventory_class: dep.inventory_class,
             total_value: dep.total_value,
             variance_account: var_acct,
             variance_amount: var_amt,
@@ -1586,7 +1593,7 @@ impl LedgerService {
         );
         ensure_serial_not_on_hand(ledger, &dest_key)?;
 
-        let (rv, effective_tx_ccy) = match (m.unit_cost, part_cfg.valuation_method) {
+        let (mut rv, effective_tx_ccy) = match (m.unit_cost, part_cfg.valuation_method) {
             (Some(c), _) => (
                 compute_receipt_valuation(
                     &dest_key,
@@ -1632,7 +1639,14 @@ impl LedgerService {
             }
         };
 
-        let inv_acct = dest_key.bucket.inventory_account(part_cfg.inventory_class);
+        let dest_class = ledger
+            .position(&dest_key)
+            .filter(|p| p.on_hand > Decimal::ZERO)
+            .map(|p| p.inventory_class)
+            .unwrap_or(part_cfg.inventory_class);
+        rv.layer_delta.inventory_class = dest_class;
+
+        let inv_acct = dest_key.bucket.inventory_account(dest_class);
         let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
         let order_id = m.order_id.clone().unwrap_or_else(|| m.reference.clone());
 
@@ -1677,7 +1691,7 @@ impl LedgerService {
             tx_qty: m.qty,
             currency: func_ccy,
             valuation_method: part_cfg.valuation_method,
-            inventory_class: part_cfg.inventory_class,
+            inventory_class: dest_class,
             total_value: rv.inv_value_func,
             variance_account: var_acct,
             variance_amount: var_amt,
@@ -2107,7 +2121,7 @@ impl LedgerService {
         } else {
             Decimal::ZERO
         };
-        let rv = compute_receipt_valuation_from_total(
+        let mut rv = compute_receipt_valuation_from_total(
             &recv_dest_key,
             recv_part_cfg,
             base_qty.value,
@@ -2117,10 +2131,14 @@ impl LedgerService {
             recv_occurred_at,
             recv_stock_id,
         )?;
+        let recv_dest_class = recv_ledger
+            .position(&recv_dest_key)
+            .filter(|p| p.on_hand > Decimal::ZERO)
+            .map(|p| p.inventory_class)
+            .unwrap_or(recv_part_cfg.inventory_class);
+        rv.layer_delta.inventory_class = recv_dest_class;
 
-        let recv_inv_acct = recv_dest_key
-            .bucket
-            .inventory_account(recv_part_cfg.inventory_class);
+        let recv_inv_acct = recv_dest_key.bucket.inventory_account(recv_dest_class);
         let eff_wbs = effective_wbs(&dest_bucket, None, m.wbs_id.as_ref());
 
         // Receiver JE (in recv_ccy): Dr Inv / Dr/Cr 5100 PPV / Cr 2300 IC Payable
@@ -2249,7 +2267,7 @@ impl LedgerService {
             tx_qty: m.qty,
             currency: recv_ccy,
             valuation_method: recv_part_cfg.valuation_method,
-            inventory_class: recv_part_cfg.inventory_class,
+            inventory_class: recv_dest_class,
             total_value: rv.inv_value_func,
             variance_account: var_acct,
             variance_amount: var_amt,
@@ -2410,7 +2428,7 @@ impl LedgerService {
             m.qty.unit != part_cfg.base_unit,
         )?;
 
-        let src_inv_acct = source_key.bucket.inventory_account(part_cfg.inventory_class);
+        let src_inv_acct = source_key.bucket.inventory_account(dep.inventory_class);
         let cogs_acct = if m.partner_company.is_some() {
             accounts::INTERCOMPANY_SELLER_COGS
         } else {
@@ -2459,7 +2477,7 @@ impl LedgerService {
             tx_qty: m.qty,
             currency: func_ccy,
             valuation_method: part_cfg.valuation_method,
-            inventory_class: part_cfg.inventory_class,
+            inventory_class: dep.inventory_class,
             total_value: dep.total_value,
             variance_account: None,
             variance_amount: None,
@@ -2518,7 +2536,7 @@ impl LedgerService {
             m.qty.unit != part_cfg.base_unit,
         )?;
 
-        let src_inv_acct = source_key.bucket.inventory_account(part_cfg.inventory_class);
+        let src_inv_acct = source_key.bucket.inventory_account(dep.inventory_class);
         let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
 
         let mut dr = JournalLine::debit(
@@ -2563,7 +2581,7 @@ impl LedgerService {
             tx_qty: m.qty,
             currency: func_ccy,
             valuation_method: part_cfg.valuation_method,
-            inventory_class: part_cfg.inventory_class,
+            inventory_class: dep.inventory_class,
             total_value: dep.total_value,
             variance_account: var_acct,
             variance_amount: var_amt,
@@ -2615,13 +2633,18 @@ impl LedgerService {
             m.lot_id.clone(),
             m.serial_no.clone(),
         );
-        let inv_acct = key.bucket.inventory_account(part_cfg.inventory_class);
         let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
         let dp = func_ccy.minor_units();
 
         if base_qty.value > Decimal::ZERO {
             // SAP 701: Inventory gain
             ensure_serial_not_on_hand(ledger, &key)?;
+            let gain_class = ledger
+                .position(&key)
+                .filter(|p| p.on_hand > Decimal::ZERO)
+                .map(|p| p.inventory_class)
+                .unwrap_or(part_cfg.inventory_class);
+            let inv_acct = key.bucket.inventory_account(gain_class);
             let gain_val = match part_cfg.valuation_method {
                 ValuationMethod::StandardCost { standard_unit_cost } => round_money(
                     checked_mul_dec(
@@ -2682,7 +2705,7 @@ impl LedgerService {
                 value_delta: gain_val,
                 currency: func_ccy,
                 base_unit: part_cfg.base_unit,
-                inventory_class: part_cfg.inventory_class,
+                inventory_class: gain_class,
                 valuation_method: part_cfg.valuation_method,
             };
 
@@ -2727,7 +2750,7 @@ impl LedgerService {
                 tx_qty: m.qty,
                 currency: func_ccy,
                 valuation_method: part_cfg.valuation_method,
-                inventory_class: part_cfg.inventory_class,
+                inventory_class: gain_class,
                 total_value: gain_val,
                 variance_account: var_acct,
                 variance_amount: var_amt,
@@ -2760,6 +2783,7 @@ impl LedgerService {
                 m.qty.unit != part_cfg.base_unit,
             )?;
 
+            let src_inv_acct = key.bucket.inventory_account(dep.inventory_class);
             let mut dr = JournalLine::debit(
                 accounts::SCRAP_CYCLE_VARIANCE,
                 dep.total_value,
@@ -2771,7 +2795,7 @@ impl LedgerService {
             dr.cost_center = m.cost_center.clone();
 
             let cr = JournalLine::credit(
-                inv_acct,
+                src_inv_acct,
                 dep.total_value,
                 func_ccy,
                 format!("Inventory shrinkage 702 {}", m.reference),
@@ -2802,7 +2826,7 @@ impl LedgerService {
                 tx_qty: m.qty,
                 currency: func_ccy,
                 valuation_method: part_cfg.valuation_method,
-                inventory_class: part_cfg.inventory_class,
+                inventory_class: dep.inventory_class,
                 total_value: dep.total_value,
                 variance_account: var_acct,
                 variance_amount: var_amt,
@@ -3118,6 +3142,17 @@ impl LedgerService {
             .position(&source_key)
             .map(|p| p.valuation_method)
             .unwrap_or(part_cfg.valuation_method);
+        let dest_class = ledger
+            .position(&dest_key)
+            .filter(|p| p.on_hand > Decimal::ZERO)
+            .map(|p| p.inventory_class)
+            .unwrap_or_else(|| {
+                if matches!(dest_key.bucket, StockBucket::InTransit) {
+                    dep.inventory_class
+                } else {
+                    part_cfg.inventory_class
+                }
+            });
         let mut layer_deltas = dep.layer_deltas;
         match active_method {
             ValuationMethod::Fifo => {
@@ -3134,7 +3169,7 @@ impl LedgerService {
                         value_delta: taken_val,
                         currency: func_ccy,
                         base_unit: part_cfg.base_unit,
-                        inventory_class: part_cfg.inventory_class,
+                        inventory_class: dest_class,
                         valuation_method: active_method,
                     });
                 }
@@ -3156,7 +3191,7 @@ impl LedgerService {
                     value_delta: dep.total_value,
                     currency: func_ccy,
                     base_unit: part_cfg.base_unit,
-                    inventory_class: part_cfg.inventory_class,
+                    inventory_class: dest_class,
                     valuation_method: active_method,
                 });
             }
@@ -3171,14 +3206,14 @@ impl LedgerService {
                     value_delta: dep.total_value,
                     currency: func_ccy,
                     base_unit: part_cfg.base_unit,
-                    inventory_class: part_cfg.inventory_class,
+                    inventory_class: dest_class,
                     valuation_method: active_method,
                 });
             }
         }
 
-        let src_inv_acct = source_key.bucket.inventory_account(part_cfg.inventory_class);
-        let dest_inv_acct = dest_key.bucket.inventory_account(part_cfg.inventory_class);
+        let src_inv_acct = source_key.bucket.inventory_account(dep.inventory_class);
+        let dest_inv_acct = dest_key.bucket.inventory_account(dest_class);
         let src_wbs = source_key.bucket.wbs_id().cloned();
         let dest_wbs = dest_key.bucket.wbs_id().cloned();
         let eff_wbs = effective_wbs(&source_key.bucket, Some(&dest_key.bucket), m.wbs_id.as_ref());
@@ -3692,6 +3727,7 @@ fn deplete_stock(
         layer_deltas,
         reservation_deltas,
         consumed_slices,
+        inventory_class: pos.inventory_class,
     })
 }
 

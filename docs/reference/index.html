@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Reference · bomcad</title>
-<meta name="description" content="bomcad&#x27;s formats and tools: links, picks, projects, agent tools, commands, file formats, fit and print.">
+<meta name="description" content="bomcad&#x27;s formats, CAD geometry tools, and Enterprise ERP &amp; SAP S/4HANA / Business One parity architecture.">
 <link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../brand/favicon-180.png">
 <link rel="stylesheet" href="../site.css">
@@ -14,13 +14,15 @@
 <header class="site">
 <div class="bar">
 <a class="brand" href="../"><img src="../brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
-<nav aria-label="Site"><a href="../reference/" aria-current="page">Reference</a><a href="../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a></nav>
+<nav aria-label="Site"><a href="../erp/">ERP</a><a href="../reference/" aria-current="page">Reference</a><a href="../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a></nav>
 </div>
 </header>
 <main id="content" class="reference">
 <h1>Reference</h1>
-<p class="lead">Explore project files, geometry tools and the links you can share with your agent. The <code>reference</code> tool gives connected agents the formats for projects, rules, links and picks.</p>
-<ul class="index">
+<p class="lead">Explore project files, geometry tools, and the Enterprise ERP &amp; SAP parity architecture. The <code>reference</code> tool gives connected agents the formats for projects, rules, links and picks.</p>
+<section aria-labelledby="hardware-cad-tools" style="margin-top:2.5rem">
+<h2 id="hardware-cad-tools"><a class="anchor" href="#hardware-cad-tools">Hardware &amp; CAD Tools</a></h2>
+<ul class="index" style="margin-top:1rem">
 <li><a href="links/">Links</a><p>Every view a link opens, its options, and how a link is written and read.</p></li>
 <li><a href="picks/">Picks</a><p>The text the app copies when you point at geometry, and how it is read back.</p></li>
 <li><a href="projects/">Projects</a><p>What bomcad reads in a folder: bomcad.toml, the parts catalog, prints, fits, checks, changes and guides.</p></li>
@@ -33,6 +35,17 @@
 <li><a href="plugin/">Agent plugin</a><p>First-party plugin: a 3D file viewer and side panel in Antigravity and Codex, and Bomcad&#x27;s tools in Claude Code.</p></li>
 <li><a href="remote/">Remote access</a><p>Inspect open Mac projects from a phone or tablet over an end-to-end encrypted tunnel.</p></li>
 </ul>
+</section>
+<section aria-labelledby="enterprise-erp-sap-parity" style="margin-top:3rem">
+<h2 id="enterprise-erp-sap-parity"><a class="anchor" href="#enterprise-erp-sap-parity">Enterprise ERP &amp; SAP Parity</a></h2>
+<p class="soft">Geometry-coupled, event-sourced manufacturing ERP scaling from a plain Git folder to multi-plant SAP S/4HANA &amp; Business One federation. See the <a href="../erp/">ERP overview</a>.</p>
+<ul class="index" style="margin-top:1rem">
+<li><a href="erp-architecture/">ERP Architecture</a><p>Progressive formality (Tier 0–4), 22 ERP crates, dual-SAP federation, 7-country compliance, and verified benchmarks.</p></li>
+<li><a href="sap-crosswalk/">SAP T-Code Crosswalk</a><p>85+ SAP S/4HANA T-codes &amp; tables and SAP Business One tables mapped 1:1 to BOMCAD.</p></li>
+<li><a href="erp-contracts/">ERP Data &amp; GL Contracts</a><p>Append-only EventStore persistence, canonical GL accounts (1100–6110), RBAC matrix, and compliance boundaries.</p></li>
+<li><a href="server-api/">ERP Server &amp; OData API</a><p>Workspace bundle layout, REST/SSE/OData v4 endpoints, RBAC headers, and Browser ERP Workbench contract.</p></li>
+</ul>
+</section>
 </main>
 <footer class="site">
 <div class="bar">

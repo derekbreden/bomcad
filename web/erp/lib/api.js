@@ -305,6 +305,23 @@ export class BomcadApiClient {
   copilotExecute(id, payload = {}) {
     return this.post(`/api/copilots/proposals/${encodeURIComponent(id)}/execute`, payload);
   }
+
+  // --- Wave 10 Deep SAP Interactive Transactions & Material Master 360° ---
+
+  parts(params = {}) { return this.get("/api/parts", params); }
+  part360(partId) { return this.get(`/api/parts/${encodeURIComponent(partId)}/360`); }
+
+  financeJournal(params = {}) { return this.get("/api/finance/journal", params); }
+  postFinanceJournal(body) { return this.post("/api/finance/journal", body); }
+  reverseFinanceJournal(id, body = {}) {
+    return this.post(`/api/finance/journal/${encodeURIComponent(id)}/reverse`, body);
+  }
+  financePeriods(params = {}) { return this.get("/api/finance/periods", params); }
+
+  createPurchaseOrder(body) { return this.post("/api/procure/orders", body); }
+  receiveGoods(body) { return this.post("/api/procure/receive", body); }
+
+  executeStoRescue(body) { return this.post("/api/sales/sto-rescue", body); }
 }
 
 /**
