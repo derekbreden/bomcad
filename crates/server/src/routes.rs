@@ -137,6 +137,7 @@ pub fn build_router(state: AppState) -> Router {
 
     router = attach_phase2_routes(router);
     router = attach_phase3_routes(router);
+    router = crate::books_routes::attach_books_routes(router);
 
     let odata = bomcad_wire::odata_router(state.inner.odata_dataset.clone()).layer(
         middleware::from_fn_with_state(state.clone(), odata_rbac_middleware),

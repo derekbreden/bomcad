@@ -2011,3 +2011,64 @@ fn copilot_matched_purchase_ap_interop() {
     assert_eq!(after.total_open_bills, dec("0.00"));
     assert!(after.reconciles_to_gl);
 }
+
+#[test]
+fn private_vault_self_protects_gitignore_and_rejects_populated_directory() {
+    let tmp = TempDir::new().unwrap();
+
+    // Populated unrelated directory (e.g. a CAD project root) MUST be rejected on create!
+    let populated = tmp.path().join("cad-project");
+    std::fs::create_dir_all(&populated).unwrap();
+    std::fs::write(populated.join("bomcad.toml"), "name = \"demo\"\n").unwrap();
+
+    let err = BooksWorkspace::create_blank(
+        &populated,
+        CreateCompanyRequest {
+            company_code: "POP01".into(),
+            legal_name: "Populated Root Test".into(),
+            currency: Currency::USD,
+            fiscal_year_start_month: 1,
+            linked_cad_project: None,
+            tax_id: None,
+            street: None,
+            city: None,
+            state: None,
+            postal_code: None,
+            country_iso2: "US".into(),
+        },
+    );
+    assert!(err.is_err(), "creating vault inside populated unrelated directory must fail");
+
+    // Brand-new vault writes a self-protecting .gitignore (`*`)
+    let fresh = tmp.path().join("fresh-private-vault");
+    let ws = BooksWorkspace::create_blank(
+        &fresh,
+        CreateCompanyRequest {
+            company_code: "PRIV01".into(),
+            legal_name: "Private Vault Co".into(),
+            currency: Currency::USD,
+            fiscal_year_start_month: 1,
+            linked_cad_project: None,
+            tax_id: None,
+            street: None,
+            city: None,
+            state: None,
+            postal_code: None,
+            country_iso2: "US".into(),
+        },
+    )
+    .unwrap();
+    let gi = std::fs::read_to_string(fresh.join(".gitignore")).unwrap();
+    assert!(gi.lines().any(|l| l.trim() == "*"), "expected wildcard .gitignore in private vault");
+
+    // Exporting and attempting to restore into a populated directory MUST fail!
+    let archive = tmp.path().join("priv.tar.gz");
+    ws.export_vault_backup(&archive).unwrap();
+    let restore_err = BooksWorkspace::restore_vault_backup(&archive, &populated);
+    assert!(restore_err.is_err(), "restoring vault into populated unrelated directory must fail");
+
+    // Restoring into a fresh empty directory succeeds and also writes `.gitignore`!
+    let restored_dir = tmp.path().join("restored-private-vault");
+    BooksWorkspace::restore_vault_backup(&archive, &restored_dir).unwrap();
+    assert!(restored_dir.join(".gitignore").is_file());
+}

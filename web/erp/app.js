@@ -40,6 +40,7 @@ import { renderField } from "./views/field.js";
 import { renderMes } from "./views/mes.js";
 import { renderWmsPm } from "./views/wms_pm.js";
 import { renderCopilots } from "./views/copilots.js";
+import { renderBooks } from "./views/books.js";
 
 const ROUTES = {
   overview: { title: "Executive Overview", render: renderOverview },
@@ -54,6 +55,7 @@ const ROUTES = {
   mes: { title: "3D Shop-Floor MES Kiosk", render: renderMes },
   "wms-pm": { title: "WMS Barcode & Plant Maintenance", render: renderWmsPm },
   copilots: { title: "Agentic Copilots & Human Approval Queue", render: renderCopilots },
+  books: { title: "Small-Business Books", render: renderBooks },
 };
 
 const PERSONAS = {

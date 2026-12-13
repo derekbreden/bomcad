@@ -51,6 +51,7 @@ bomcad-mes.workspace = true
 bomcad-maintenance.workspace = true
 bomcad-wire.workspace = true
 bomcad-copilots.workspace = true
+bomcad-books.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true

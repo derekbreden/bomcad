@@ -182,9 +182,11 @@ impl BooksWorkspace {
                 root.display()
             )));
         }
+        reject_populated_directory(&root, "create")?;
 
         fs::create_dir_all(&root)?;
         set_private_dir_perms(&root)?;
+        write_private_gitignore(&root)?;
         let att_dir = root.join("attachments");
         fs::create_dir_all(&att_dir)?;
         set_private_dir_perms(&att_dir)?;
@@ -500,6 +502,7 @@ impl BooksWorkspace {
                 dest.display()
             )));
         }
+        reject_populated_directory(dest, "restore")?;
 
         let raw_archive = fs::read(archive_path.as_ref())?;
         let extracted = read_tar_gz_bytes(&raw_archive)?;
@@ -532,6 +535,7 @@ impl BooksWorkspace {
 
         fs::create_dir_all(dest)?;
         set_private_dir_perms(dest)?;
+        write_private_gitignore(dest)?;
         let att_dir = dest.join("attachments");
         fs::create_dir_all(&att_dir)?;
         set_private_dir_perms(&att_dir)?;
@@ -777,4 +781,41 @@ fn read_tar_gz_bytes(gz_bytes: &[u8]) -> ErpResult<BTreeMap<String, Vec<u8>>> {
         out.insert(name, data);
     }
     Ok(out)
+}
+
+/// Rejects creating or restoring a private vault inside an already-populated unrelated directory
+/// (such as a CAD project root or source tree) so permissions and private data stay confined.
+fn reject_populated_directory(dir: &Path, action: &str) -> ErpResult<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    if !dir.is_dir() {
+        return Err(ErpError::Validation(format!(
+            "cannot {action} private vault at '{}': target exists and is not a directory",
+            dir.display()
+        )));
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy() == ".DS_Store" {
+            continue;
+        }
+        return Err(ErpError::Validation(format!(
+            "cannot {action} private vault in populated directory '{}'; choose a new empty folder",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Writes a self-protecting `.gitignore` (`*`) inside a newly created private vault or export root
+/// so customer accounting data is never accidentally committed to Git. Never overwrites an existing file.
+pub fn write_private_gitignore(dir: &Path) -> ErpResult<()> {
+    let gitignore = dir.join(".gitignore");
+    if !gitignore.exists() {
+        fs::write(&gitignore, "# Private BOMCAD Books data — do not commit\n*\n")?;
+        set_private_file_perms(&gitignore)?;
+    }
+    Ok(())
 }

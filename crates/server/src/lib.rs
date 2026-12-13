@@ -5,6 +5,7 @@
 //! 100% live reconciled Wave 1–2 Rust ERP engines over REST JSON + Server-Sent Events + static
 //! browser workbench & 3D `<bomcad-viewer>` assets.
 
+pub mod books_routes;
 pub mod odata_rbac;
 pub mod ops_api;
 pub mod phase2_ops;

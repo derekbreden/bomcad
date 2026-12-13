@@ -322,6 +322,19 @@ export class BomcadApiClient {
   receiveGoods(body) { return this.post("/api/procure/receive", body); }
 
   executeStoRescue(body) { return this.post("/api/sales/sto-rescue", body); }
+
+  // --- Portable Per-Customer Small-Business Books (`/api/books/*`) ---
+  booksListVaults() { return this.get("/api/books/vaults"); }
+  booksOp(op, body = {}) { return this.post(`/api/books/op/${encodeURIComponent(op)}`, body); }
+  booksInvoicePdfUrl(vault, invoiceId) {
+    return this.buildUrl(`/api/books/invoice/${encodeURIComponent(invoiceId)}/pdf`, { vault });
+  }
+  booksAttachmentUrl(vault, attachmentId) {
+    return this.buildUrl(`/api/books/attachment/${encodeURIComponent(attachmentId)}`, { vault });
+  }
+  booksVaultDownloadUrl(vault) {
+    return this.buildUrl("/api/books/vault/download", { vault });
+  }
 }
 
 /**

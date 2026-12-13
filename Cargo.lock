@@ -935,6 +935,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bomcad-books",
  "bomcad-compare",
  "bomcad-compliance",
  "bomcad-compliance-global",
@@ -968,7 +969,6 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "tokio",
  "tower-http",
