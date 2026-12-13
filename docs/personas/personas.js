@@ -1,7 +1,7 @@
 /* bomcad.com/personas — Theme switcher, persona switcher, deep-link routing & lightbox */
 
 const THEME_KEY = "bomcad-erp-site-theme";
-const VALID_PERSONAS = ["jerry", "austin", "shari"];
+const VALID_PERSONAS = ["jerry", "austin", "shari", "kelly"];
 
 // 1. Light / Dark / System theme switcher (shared preference with /erp/)
 const themeButtons = Array.from(document.querySelectorAll("[data-site-theme-btn]"));

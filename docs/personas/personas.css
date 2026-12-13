@@ -313,10 +313,10 @@ body.personas-page {
   gap: 0.35rem;
 }
 
-/* 3-Up Roster Comparison Cards */
+/* 2x2 Roster Comparison Cards (4 personas) */
 .roster-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1.1rem;
   margin-top: 2rem;
 }

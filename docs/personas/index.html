@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Personas · bomcad</title>
-<meta name="description" content="Thoroughly complete customer personas — Jerry (retired farm tax preparer), Austin (MRP controller), and Shari (sales manager) — tested live against Bomcad with their biggest complaints, hidden features they couldn't find, silent traps, and honest verdicts.">
-<meta property="og:title" content="Personas · Jerry, Austin &amp; Shari test bomcad">
+<meta name="description" content="Thoroughly complete customer personas — Jerry (retired farm tax preparer), Austin (MRP controller), Shari (sales manager), and Kelly (engineering manager) — tested live against Bomcad with their biggest complaints, hidden features they couldn't find, silent traps, and honest verdicts.">
+<meta property="og:title" content="Personas · Jerry, Austin, Shari &amp; Kelly test bomcad">
 <meta property="og:description" content="Honest, live-tested persona dossiers: biggest complaints, things that exist in the product they couldn't find, missing capabilities, real walkthrough screenshots, and kitchen-table verdicts.">
 <meta property="og:image" content="https://bomcad.com/images/personas/portrait-jerry.webp">
 <link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
@@ -73,8 +73,12 @@
         <img src="../images/personas/portrait-shari.webp" width="24" height="24" alt="">
         Shari <small>Sales</small>
       </button>
+      <button type="button" class="persona-tab" data-persona-switch="kelly" aria-pressed="false">
+        <img src="../images/personas/portrait-kelly.webp" width="24" height="24" alt="">
+        Kelly <small>Eng Mgr</small>
+      </button>
       <button type="button" class="persona-tab all-tab" data-persona-switch="all" aria-pressed="false">
-        All three
+        All four
       </button>
     </div>
     <div class="rail-anchors" aria-label="Jump within active persona">
@@ -97,7 +101,7 @@
       <div class="personas-hero-head">
         <div class="kicker"><span class="dot" aria-hidden="true"></span> Live-Tested Product Personas · Honest Benchmarks</div>
         <h1 id="personas-title">The people we hold bomcad accountable to.</h1>
-        <p class="lead">Not idealized marketing buyers — three deeply specific people who know PcMars, QuickBooks, and SAP inside out, walking through the live compiled Bomcad app and telling us where it shines, what they couldn't find, and what still stops them cold.</p>
+        <p class="lead">Not idealized marketing buyers — four deeply specific people who know PcMars, QuickBooks, SAP, JIRA, and SolidWorks inside out, walking through the live compiled Bomcad app and telling us where it shines, what they couldn't find, and what still stops them cold.</p>
         <div class="audit-meta">
           <span><strong>Evaluated against:</strong> Live Bomcad v2 Studio (<code>271b455</code>)</span>
           <span><strong>Method:</strong> Zero-mock walkthroughs + codebase verification</span>
@@ -180,6 +184,33 @@
             <span>· <strong>6</strong> missing</span>
             <span>· <strong>5</strong> wins</span>
             <span class="roster-cta">Open Shari →</span>
+          </div>
+        </button>
+
+        <button type="button" class="roster-card" data-persona-card="kelly" aria-pressed="false">
+          <div class="roster-top">
+            <img class="roster-avatar" src="../images/personas/portrait-kelly.webp" width="68" height="68" alt="Editorial portrait of Kelly, engineering manager">
+            <div>
+              <div class="roster-name">Kelly</div>
+              <div class="roster-role">Engineering Manager</div>
+            </div>
+          </div>
+          <div class="roster-tools">
+            <span class="tool-chip">SAP Master / BOM / DMS</span>
+            <span class="tool-chip">JIRA</span>
+            <span class="tool-chip">SolidWorks</span>
+            <span class="tool-chip">SolidWorks PDM</span>
+          </div>
+          <div class="roster-complaint">
+            <span class="roster-complaint-label">Kelly's biggest complaint</span>
+            <span class="roster-complaint-headline">No Change Governance</span>
+            <p class="roster-complaint-blurb">Impressive 3D blast-radius math, but zero configurable ECO workflow, broken Engineer approval RBAC, and no QA-to-ECO loop.</p>
+          </div>
+          <div class="roster-stats">
+            <span><strong>8</strong> couldn't find</span>
+            <span>· <strong>6</strong> missing</span>
+            <span>· <strong>5</strong> wins</span>
+            <span class="roster-cta">Open Kelly →</span>
           </div>
         </button>
       </div>
@@ -1503,6 +1534,450 @@
               <li><strong>Surface the Rust commercial engines in Sales &amp; CPQ:</strong> interactive 3D Variant Configurator (<code>CU50</code>), live Multi-Plant ATP/CTP (<code>CO09</code>), tiered customer PriceLists, and a real multi-line Order Editor.</li>
               <li><strong>One-glance Blocker &amp; Department Diagnostic (<code>V.02</code>):</strong> surface Credit (<code>VKM3</code>), Pricing, <code>MARC.MMSTA</code>, <code>KNVV</code>, 4-party <code>VBPA</code>, and ATP status together on the order — and fix the false-green release toast and multi-line waterfall bug.</li>
               <li><strong>Built-in Escalation Ticket &amp; B2B Customer 360:</strong> attach cross-department escalation tickets/workarounds directly to stuck orders, route credit/price overrides through <em>Approvals</em>, and expose Customer credit limits, contacts, and addresses without JSON.</li>
+            </ol>
+          </div>
+        </div>
+      </section>
+    </article>
+
+    <!-- =================================================================== -->
+    <!-- PERSONA 4: KELLY                                                    -->
+    <!-- =================================================================== -->
+    <article class="persona-dossier" id="kelly" data-persona="kelly" aria-labelledby="kelly-heading" hidden>
+      <!-- 1. Identity & Human Context -->
+      <header class="dossier-hero">
+        <div class="dossier-portrait-col">
+          <img class="dossier-portrait" src="../images/personas/portrait-kelly.webp" width="172" height="172" alt="Editorial portrait of Kelly, engineering manager">
+          <div class="dossier-vitals">
+            <strong>Age 42 · Mechanical / Mfg Eng</strong>
+            14 years across CAD, PDM &amp; PLM<br>
+            Owns root-cause fixes, special-order<br>
+            ECO approvals &amp; ECO governance
+          </div>
+        </div>
+        <div>
+          <div class="dossier-head-row">
+            <h2 id="kelly-heading">Kelly</h2>
+            <span class="verdict-pill">Verdict: Next-gen 3D ECO math — not yet a governed PDM/ECO system</span>
+          </div>
+          <p class="dossier-role-line">Engineering Manager · Manufacturing Root-Cause Owner &amp; ECO Process Gatekeeper</p>
+          <blockquote class="dossier-quote">“Comparing Rev A against Rev B in real 3D, knowing immediately whether added metal kills rework on active work orders, and flagging stale G-code by CAD hash — that beats SolidWorks and SAP put together. Now explain why a Buyer can approve my ECO while an Engineer gets 403, why anyone can click Implement on an unapproved draft, and where I go to change our ECO workflow.”</blockquote>
+
+          <div class="reach-out-grid single">
+            <div class="reach-box">
+              <div class="reach-box-label">You reach out to Kelly when</div>
+              <ul>
+                <li>You are <strong>quality assurance</strong> and you want a <strong>problem with some part of the manufacturing/assembly process for a material or assembly fixed or eliminated</strong> permanently (NCR → root cause → drawing/routing/BOM ECO → verified closure).</li>
+                <li>You are <strong>filing an ECO for a customer's special order</strong> and you want <strong>engineering review and approval</strong> (validating 3D fit, tolerance, WIP cost, and drawing release before cutting metal).</li>
+                <li>You want <strong>some change to the ECO process itself</strong> — adding a Quality or Manufacturing sign-off gate, enforcing released drawings before production, or creating a special-order fast-track lane.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="familiar-strip">
+            <span class="familiar-label">Most familiar interfaces:</span>
+            <span class="familiar-pill">SAP Material, BOM &amp; Drawings <small>MM03/MM60 · CS03/CS15 · CV03N DMS · CC01 · QMEL</small></span>
+            <span class="familiar-pill">JIRA <small>review queues · workflows · required sign-offs · comments · SLA</small></span>
+            <span class="familiar-pill">SolidWorks <small>3D assemblies · interference · GD&amp;T drawings · .SLDPRT/.SLDASM</small></span>
+            <span class="familiar-pill">SolidWorks PDM <small>check-in/out · lifecycle states · Where-Used · auto STEP/PDF</small></span>
+          </div>
+        </div>
+      </header>
+
+      <div class="character-grid">
+        <div class="character-card">
+          <h4>Background &amp; Mandate</h4>
+          <p>Came up through mechanical design into manufacturing engineering leadership. She bridges QA inspectors on the floor, design engineers in SolidWorks, and ERP master data — accountable both for fixing recurring build defects and keeping bad revisions from ever reaching a CNC spindle.</p>
+        </div>
+        <div class="character-card">
+          <h4>Desk &amp; Tool Reality</h4>
+          <p>SolidWorks + PDM vault on the left screen, JIRA engineering queue and SAP <code>MM03/CS03/CV03N</code> on the right. Lives by strict revision states, audit trails, where-used blast radius, and clear sign-off ownership.</p>
+        </div>
+        <div class="character-card">
+          <h4>What Earns Kelly's Trust</h4>
+          <p>Physics-backed 3D geometry diffs, hash-verified G-code staleness checks, fail-closed Quality CoC &amp; gauge calibration gates, and unmistakable drawing release status (<code>RL</code> vs <code>IA Draft Blocked</code>).</p>
+        </div>
+        <div class="character-card">
+          <h4>What Makes Kelly Hit the Brakes</h4>
+          <p>Unapproved drafts being implemented onto live shop orders, hardcoded fake part dimensions on CAD-less SKUs, broken QA-to-ECO handoffs, or an approval workflow that requires a Rust PR just to add a sign-off step.</p>
+        </div>
+      </div>
+
+      <!-- 2. Prominent Biggest Complaint -->
+      <section class="complaint-hero" id="kelly-complaint" aria-labelledby="kelly-complaint-h">
+        <div class="complaint-eyebrow">Kelly's biggest complaint</div>
+        <h3 class="complaint-headline" id="kelly-complaint-h">No Change Governance</h3>
+        <p class="complaint-blurb">Bomcad's 3D compare, subtractive-CNC WIP blast-radius, and G-code staleness engines are genuinely ahead of SAP and SolidWorks — yet the product has no real engineering change governance: no configurable ECO workflow, no multi-department sign-off, no closed-loop QA-to-ECO chain, and a live ECO screen that bypasses its own Rust engine and RBAC rules.</p>
+        <div class="complaint-detail">
+          <span class="complaint-detail-label">Slightly more detail</span>
+          Look at all three reasons teams come to Kelly: <strong>(1) QA defect elimination:</strong> <em>Operations → Quality &amp; Certs</em> can only log a bare NCR — zero MRB disposition UI, zero CAPA UI (even though <code>GET/POST /quality/capas</code> exists on the backend), and zero link to spawn an ECO or routing fix. <strong>(2) Special-order ECO review &amp; approval:</strong> there is no Sales Order / ETO link into <em>Changes &amp; ECO</em>, no Reject / Send-Back button, no multi-approver CCB sign-off, and <code>POST /ecm/ecos/{id}/approve</code> checks <strong><code>Permission::ApprovePo</code></strong> instead of <code>ApproveEco</code> — giving <code>Role::Engineer</code> a <code>403 Forbidden</code> while letting Buyers approve ECOs and letting Planners click <strong>Implement</strong> straight on an unapproved <code>Draft</code>! <strong>(3) Changing the ECO process:</strong> zero workflow builder, approval-matrix editor, checklist/gate config, or role-management UI exists anywhere — every status and gate is hardcoded in Rust.
+        </div>
+      </section>
+
+      <!-- 3. Things That Exist in the Product, But Kelly Couldn't Find -->
+      <section class="dossier-section" id="kelly-hidden" aria-labelledby="kelly-hidden-h">
+        <div class="section-head">
+          <div>
+            <h3 id="kelly-hidden-h">Things that exist in the product, but Kelly couldn't find</h3>
+            <p class="section-sub">Deep PLM, CAPA, ETO, 3D interference, and revision-governance engines already live in the codebase — yet an Engineering Manager looking through the Studio UI missed all eight.</p>
+          </div>
+          <span class="count-pill warn">8 verified hidden capabilities</span>
+        </div>
+
+        <div class="hidden-grid">
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>CAPA Engine (With linked_eco_id) &amp; MRB NCR Disposition</h4>
+              <span class="reason-tag">API / Rust Only · No UI</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Operations → Quality &amp; Certs</strong> (NCR table) and <strong>Engineering → Changes &amp; ECO</strong>.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>CAPA creation/listing is wired on the server and TS client, and MRB disposition + CAPA verification exist in Rust, but <em>Quality &amp; Certs</em> renders zero CAPA tab or NCR row actions.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>v2 REST <code>GET/POST /quality/capas</code> · MRB disposition &amp; CAPA closure in Rust crate <code>bomcad-quality</code></div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Real 6-State EcmEngine &amp; RevisionRegistry (Effectivity, Adapter Kits, Mandatory Safety/Quality Scrap)</h4>
+              <span class="reason-tag">Bypassed by v2 UI</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Engineering → Changes &amp; ECO</strong> expecting <em>Pending Approval</em>, <em>Rejected</em>, serial/date effectivity, and quality-defect scrap rules.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd><em>Changes &amp; ECO</em> talks to a stripped 3-string CRUD table that bypasses the real 6-state Rust <code>EcmEngine</code> and hardcodes <code>DesignImprovement</code> on implement.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Rust crate <code>bomcad-ecm</code> · legacy v1 <code>GET /api/ecm/ecos</code> · MCP <code>erp_pick_spare</code></div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Engineer-to-Order (ETO) WBS Phases &amp; Progressive BOM Maturity Gates</h4>
+              <span class="reason-tag">Legacy v1 / Rust Only</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Engineering</strong> sidebar, <strong>Changes &amp; ECO</strong>, and <strong>Operations → Sales &amp; CPQ</strong> for customer special orders.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd><code>DraftEngineering → ProvisionalLongLead → EngineeredFrozen</code> BOM maturity gates and WBS phases exist in Rust/v1 with zero v2 routes or UI.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Legacy v1 <code>GET /api/eto/projects</code> or Rust crate <code>bomcad-eto</code></div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Multi-Level Reverse Where-Used (CS15) &amp; PDM “Contains / Used In” Trees</h4>
+              <span class="reason-tag">Legacy v1 / CLI Only</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Engineering → Parts &amp; 3D</strong>, <strong>Materials &amp; BOM</strong>, and <strong>Master Data → Items</strong>.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>16-level recursive <code>where_used</code> exists on legacy v1 <code>/api/parts/{id}/360</code> and local CLI <code>bomcad part</code>, but <em>Materials &amp; BOM</em> only explodes downward.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Legacy v1 <code>GET /api/parts/{id}/360</code> (JSON <code>where_used</code>) or CLI/MCP <code>part</code> / <code>bom</code> on a CAD folder</div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>SAP DMS (DRAW/DRAD), Classification (CABN/AUSP), Plant Status &amp; QMEL Notifications</h4>
+              <span class="reason-tag">Buried at Bottom · HANA Only</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd>Top of <strong>Parts &amp; 3D</strong>, inside <strong>Quality &amp; Certs</strong> (for <code>QMEL</code>), or on any standard tenant.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>Strictly gated on HANA tenants and scrolled 2,100+ lines down at the bottom of <em>Parts &amp; 3D</em>; <code>QMEL</code> lives in Engineering instead of Quality.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Load HANA snapshot → scroll to the bottom of <strong>Engineering → Parts &amp; 3D</strong> (or bottom of <strong>Changes &amp; ECO</strong>)</div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Human-Gated Approvals Queue With 3D-Verified eco_proposal &amp; bom_substitute</h4>
+              <span class="reason-tag">Wrong Area · MCP Only</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Engineering → Changes &amp; ECO</strong> and <strong>Engineering → Fit &amp; Checks</strong>.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd>Lives over in <strong>Operations → Approvals</strong> with zero badge/link from Engineering, and can only be staged via MCP tools (plus executing an <code>eco_proposal</code> currently crashes <code>GET /ecm/ecos</code>).</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Stage via MCP <code>propose_eco</code> / <code>propose_bom_substitute</code> → review in <strong>Operations → Approvals</strong></div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>All-Pairs 3D Clash Scan (overlap * *), Declared Fit Rules &amp; 3D CPQ Configurator</h4>
+              <span class="reason-tag">CLI / MCP Only</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Engineering → Fit &amp; Checks</strong> (expecting SolidWorks Interference Detection) and <strong>Sales &amp; CPQ</strong>.</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd><em>Fit &amp; Checks</em> tests only one manually selected solid pair at a time; all-pairs assembly clash scanning, saved rule suites, and 3D CPQ aren't exposed in the web UI.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>CLI / MCP tools <code>measure</code> (<code>overlap * *</code>), <code>checks</code>, and <code>erp_configure</code></div></div>
+          </article>
+
+          <article class="hidden-card">
+            <div class="hidden-card-top">
+              <h4>Quality &amp; Certs on Hardware Tenants + BOM Lines &amp; Routing Operations Editing</h4>
+              <span class="reason-tag">Hidden by Profile / JSON</span>
+            </div>
+            <dl class="hidden-dl">
+              <div class="hidden-dl-row"><dt>Looked first</dt><dd><strong>Engineering</strong> sidebar and <strong>Materials &amp; BOM</strong> (to edit BOM lines or assembly routings).</dd></div>
+              <div class="hidden-dl-row"><dt>Why missed</dt><dd><em>Quality &amp; Certs</em> hides behind <strong>More modules</strong> on <code>hardware_d2c</code> tenants, while <em>Master Data → BOMs / Routings</em> hides component lines and routing operations inside <strong>Advanced JSON</strong>.</dd></div>
+            </dl>
+            <div class="hidden-path"><div class="hidden-path-box"><strong>Actually lives at</strong>Expand <strong>More modules</strong> → <strong>Operations → Quality &amp; Certs</strong> · <strong>Master Data → BOMs / Routings → Edit → Advanced JSON</strong></div></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- 4. Two-Column Contrast: Genuinely Missing vs. Quiet Traps -->
+      <section class="dossier-section" id="kelly-gaps" aria-labelledby="kelly-gaps-h">
+        <div class="section-head">
+          <div>
+            <h3 id="kelly-gaps-h">What genuinely doesn't exist yet — and the quiet traps Kelly stepped on</h3>
+            <p class="section-sub">The exact divide between a strong CAD/CAM math engine and a change-controlled engineering department.</p>
+          </div>
+          <span class="count-pill danger">6 missing · 4 live traps</span>
+        </div>
+
+        <div class="contrast-grid">
+          <div class="contrast-panel">
+            <div class="section-head" style="margin-bottom:0">
+              <h3 style="font-size:1.08rem">Genuinely missing today</h3>
+              <span class="count-pill">Not built yet</span>
+            </div>
+            <ul class="contrast-list">
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Configurable ECO Workflow or Process Builder</h4><span class="mini-badge missing">Absent</span></div>
+                <p>Zero admin UI or database config to add stages, require DFM/FEA/FAI/drawing checklists, customize revision schemes, or add a special-order fast-track lane.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Multi-Approver CCB Routing or Separation of Duties</h4><span class="mini-badge missing">Absent</span></div>
+                <p>Cannot require Engineering + Quality + Manufacturing sign-offs (even <em>Approvals</em> treats roles as any-one-of), author self-approval isn't blocked, and no User/Role Admin screen exists.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No JIRA-Style Engineering Queue or JIRA Integration</h4><span class="mini-badge missing">Absent</span></div>
+                <p>Zero tickets, threaded design-review comments, <code>@mentions</code>, assignees, SLAs, or JIRA connector/webhooks anywhere in the repo.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No SolidWorks Native Formats or PDM Vault States</h4><span class="mini-badge missing">Absent</span></div>
+                <p>No <code>.SLDPRT</code>/<code>.SLDASM</code>/<code>.SLDDRW</code> support; the file vault is a flat SHA-256 blob list with zero check-in/out locking, version tree, or editable <em>In Work → Released → Obsolete</em> states.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Interactive 2D Drawing, GD&amp;T Markup or Ballooning Viewer</h4><span class="mini-badge missing">Absent</span></div>
+                <p>PDF drawings are download-only chips with no inline viewer or redline markup; QA inspection balloons (<code>B1</code>, <code>B2</code>) must be typed manually into form inputs.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>No Closed-Loop QA → Engineering Chain in the App</h4><span class="mini-badge missing">Absent</span></div>
+                <p>No UI/HTTP path to take an NCR through MRB disposition → CAPA → linked ECO / routing fix → effectiveness check → NCR closure.</p>
+              </li>
+            </ul>
+          </div>
+
+          <div class="contrast-panel traps">
+            <div class="section-head" style="margin-bottom:0">
+              <h3 style="font-size:1.08rem">Quiet traps &amp; live landmines</h3>
+              <span class="count-pill danger">Verified live</span>
+            </div>
+            <ul class="contrast-list">
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>Broken ECO RBAC + Unapproved Draft Implement Bypass</h4><span class="mini-badge trap">Governance hole</span></div>
+                <p><code>POST /ecm/ecos/{id}/approve</code> checks <code>ApprovePo</code> (locking out <code>Role::Engineer</code> with 403 while Buyers can approve!); <strong>Implement</strong> sits right next to Approve on every <code>Draft</code> (zero Reject button) and executes without checking approval.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>Approving One Agent eco_proposal Poisons GET /ecm/ecos</h4><span class="mini-badge trap">Schema crash</span></div>
+                <p>Executing an <code>eco_proposal</code> in <em>Operations → Approvals</em> writes raw proposal JSON into <code>proj_ecos</code> without required <code>EcoRecord</code> fields — breaking deserialization on <em>Changes &amp; ECO</em> for the entire company.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>Silent Fake-Box 3D Compare &amp; Hardcoded Part Dimensions</h4><span class="mini-badge trap">Silent fake</span></div>
+                <p><em>Changes &amp; ECO</em> defaults Proposed CAD to <em>“Parametric Revised Geometry”</em> — silently diffing Kelly's real STEP against a hardcoded <code>100×58×25 mm</code> box — while <em>Parts &amp; 3D</em> stamps every Master Data item with fake <code>120×80×42 mm</code> / <code>In Range</code> metrics.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>Guaranteed 404 on “Ad-Hoc Dimensional Check” + Dropped MTR PDFs</h4><span class="mini-badge trap">Live crash</span></div>
+                <p>Selecting <em>Ad-Hoc Dimensional Check</em> in <em>Quality &amp; Certs</em> submits <code>PLAN-ADHOC</code> and fails <code>404 NOT_FOUND</code> every time; attaching an MTR PDF marks every WO green while live Cert Packet downloads never include it.</p>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. What Impressed Kelly -->
+      <section class="dossier-section" id="kelly-wins" aria-labelledby="kelly-wins-h">
+        <div class="section-head">
+          <div>
+            <h3 id="kelly-wins-h">Things that genuinely made Kelly stop and lean in</h3>
+            <p class="section-sub">Real engineering physics and compliance discipline that SolidWorks, JIRA, and SAP never connect in one place.</p>
+          </div>
+          <span class="count-pill ok">5 verified strengths</span>
+        </div>
+        <div class="wins-grid">
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> Physics-Aware 3D Compare &amp; Subtractive WIP Split</h4>
+            <p>True Manifold boolean volume diffing distinguishes remeshed exports from real geometry edits, blocks impossible added-metal rework, splits active WOs at <code>affected_op_seq</code>, and calculates the exact Customer Change Order quote delta.</p>
+          </article>
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> G-Code CAM Analysis + CAD Hash Staleness + Auto Stop-Work</h4>
+            <p>Parses real Haas/Fanuc/Mazak/Siemens NC programs (tools, RPMs, feeds, G54–G59, cycle time), verifies NC programs against CAD SHA-256 hashes, and automatically places affected open WOs on <code>OnHold</code> on ECO implementation.</p>
+          </article>
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> Browser WebGL2 3D Picking + Dual in/mm &amp; SAP Inspector</h4>
+            <p>Loads <code>.step</code>, <code>.3mf</code>, <code>.stl</code>, <code>.glb</code>, and <code>.mesh</code> directly in the browser with X-Ray, face/edge geometric picking (diameters, normals, coordinates in <code>in + mm</code>), and live SAP table/raw-column/<code>ZZ_*</code> lineage on the right.</p>
+          </article>
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> Fail-Closed Quality CoC &amp; ISO 17025 Gauge Gates</h4>
+            <p>Physically refuses to issue a Certificate of Conformance (<code>422 COC_EVIDENCE_MISSING</code>) without recorded dimensional measurements and rejects readings logged with expired or out-of-service gauges.</p>
+          </article>
+          <article class="win-card">
+            <h4><span class="win-mark">✓</span> SAP PLM Release Governance &amp; Draft-Only Agent Sandbox</h4>
+            <p>In HANA mode, strictly enforces <code>MARC.MMSTA</code> blocks, <code>DRAW.DOKST</code> (<code>RL</code> vs <code>IA Draft Blocked</code>), and cross-plant <code>REVLV</code> drift — while AI agent tokens are hard-blocked (<code>403</code>) from approving changes and run deterministic 3D pre-flight checks first.</p>
+          </article>
+        </div>
+      </section>
+
+      <!-- 6. Live Walkthrough Screenshots -->
+      <section class="dossier-section" id="kelly-screens" aria-labelledby="kelly-screens-h">
+        <div class="section-head">
+          <div>
+            <h3 id="kelly-screens-h">Live screenshots from Kelly's walkthrough</h3>
+            <p class="section-sub">Captured directly from the running Bomcad binary across Redstone Precision CNC (<code>cnc_job_shop</code>) and an Enterprise HANA BKQ workspace. Click any screen to inspect full-size.</p>
+          </div>
+          <span class="count-pill info">4 live captures</span>
+        </div>
+        <div class="shots-grid four-up">
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-full="../images/personas/kelly-eco-draft-bypass.webp" data-title="Kelly — Draft ECO Allows Direct Implement (Zero Reject) + Fake Parametric Default" data-caption="On Changes &amp; ECO, Proposed 3D Model defaults to 'Parametric Revised Geometry' (a hardcoded box fallback), while the persisted Draft ECO row places primary Implement right next to Approve with zero Reject or Send-Back button.">
+              <img src="../images/personas/kelly-eco-draft-bypass.webp" width="1440" height="900" loading="lazy" alt="Bomcad Engineering Changes &amp; ECO showing a Draft ECO with Approve and Implement buttons side by side and no Reject button">
+              <span class="shot-zoom-hint">Click to zoom</span>
+            </button>
+            <figcaption><strong>Draft ECO Bypass &amp; Zero Reject Button</strong>Primary <em>Implement</em> sits beside <em>Approve</em> on a <code>Draft</code> ECO while <em>Proposed 3D Model</em> defaults to a synthetic box.</figcaption>
+          </figure>
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-full="../images/personas/kelly-quality-adhoc-404.webp" data-title="Kelly — Quality &amp; Certs “Ad-Hoc Dimensional Check” Live 404" data-caption="Logging a quick physical inspection under 'Ad-Hoc Dimensional Check' submits plan_id PLAN-ADHOC and immediately fails with HTTP 404 NOT_FOUND: inspection plan 'PLAN-ADHOC' not found.">
+              <img src="../images/personas/kelly-quality-adhoc-404.webp" width="1440" height="900" loading="lazy" alt="Bomcad Operations Quality &amp; Certs Record Physical QA Inspection drawer showing a red 404 NOT_FOUND toast for PLAN-ADHOC">
+              <span class="shot-zoom-hint">Click to zoom</span>
+            </button>
+            <figcaption><strong>Quality “Ad-Hoc Check” Live 404</strong>Selecting the built-in <em>Ad-Hoc Dimensional Check</em> crashes with <code>404 NOT_FOUND: inspection plan 'PLAN-ADHOC' not found</code>.</figcaption>
+          </figure>
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-full="../images/personas/kelly-hana-plm-dms.webp" data-title="Kelly — Hardcoded Fake 120 mm Part Metrics Above Buried SAP DMS &amp; Classification" data-caption="Every live Master Data item in Parts &amp; 3D displays identical fabricated '4.7244 in (120.00 mm)' bounds and green 'In Range' badges even without CAD — while genuine SAP DMS (DRAW/DRAD RL vs IA Draft Blocked) and CABN/AUSP classification sit buried at the bottom of the page.">
+              <img src="../images/personas/kelly-hana-plm-dms.webp" width="1440" height="900" loading="lazy" alt="Bomcad Parts &amp; 3D showing identical 120.00 mm In Range rows above SAP DMS DRAW/DRAD and CABN/AUSP tables">
+              <span class="shot-zoom-hint">Click to zoom</span>
+            </button>
+            <figcaption><strong>Fabricated 120 mm Rows Above Buried SAP DMS</strong>Unuploaded items fake identical <code>120.00 mm · In Range</code> metrics right above the strong read-only <code>DRAW/DRAD</code> &amp; <code>CABN/AUSP</code> panels.</figcaption>
+          </figure>
+          <figure class="shot-card">
+            <button type="button" class="shot-trigger" data-full="../images/personas/kelly-fit-checks.webp" data-title="Kelly — Fit &amp; Checks Runs Single Manual Pairs (All-Pairs Clash Is CLI/MCP Only)" data-caption="Fit &amp; Verification Checks shows a clean SHA-256 CAD Digest Integrity Registry and runs live Solid A vs Solid B clearance checks — but lacks SolidWorks-style all-pairs assembly interference detection or saved fit rule suites in the UI.">
+              <img src="../images/personas/kelly-fit-checks.webp" width="1440" height="900" loading="lazy" alt="Bomcad Engineering Fit &amp; Checks screen showing single Solid A vs Solid B clearance form and CAD Digest Integrity Registry">
+              <span class="shot-zoom-hint">Click to zoom</span>
+            </button>
+            <figcaption><strong>Single-Pair Fit Checks &amp; SHA-256 Registry</strong>Clean digest verification, but checking a whole assembly requires picking two solids at a time instead of running the CLI's <code>overlap * *</code> scan.</figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <!-- 7. Mental-Model Collisions -->
+      <section class="dossier-section" id="kelly-collisions" aria-labelledby="kelly-collisions-h">
+        <div class="section-head">
+          <div>
+            <h3 id="kelly-collisions-h">SAP / JIRA / SolidWorks / PDM → Bomcad mental-model collisions</h3>
+            <p class="section-sub">How an Engineering Manager's four daily systems collide with Bomcad's current boundaries.</p>
+          </div>
+          <span class="count-pill">6 mappings</span>
+        </div>
+        <div class="table-wrap">
+          <table class="collision-table">
+            <thead>
+              <tr>
+                <th scope="col">What Kelly calls it</th>
+                <th scope="col">What she expects</th>
+                <th scope="col">What Bomcad actually does today</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>SAP <code>MM03</code> / <code>CS03</code> / <code>CS15</code></td>
+                <td>One material cockpit with real revision field, BOM editing, and reverse Where-Used tree.</td>
+                <td>Split 4 ways: <em>Parts &amp; 3D</em> (fake fallback OBB/fit metrics), <em>Materials &amp; BOM</em> (read-only downward), <em>Master Data → Advanced JSON</em> (BOM/routing lines), and legacy v1 <code>CS15</code>.</td>
+              </tr>
+              <tr>
+                <td>SAP <code>CV03N</code> DMS &amp; SolidWorks PDM Vault</td>
+                <td>Check-in/out locking, file revisions, <em>In Work → Released → Obsolete</em> states, auto STEP/PDF export.</td>
+                <td>Flat SHA-256 file list in <em>Parts &amp; 3D</em> with download-only PDFs; <code>DRAW.DOKST</code> (<code>RL</code>/<code>IA</code>) exists only as read-only HANA snapshots at the bottom of the page.</td>
+              </tr>
+              <tr>
+                <td>SAP <code>CC01</code> &amp; PDM ECO Workflow</td>
+                <td>One governed ECO record with multi-approver sign-off, effectivity, reject loop, and release gate.</td>
+                <td>Split across 3 incompatible paths: broken-RBAC <em>Changes &amp; ECO</em> (draft-bypass implement), unwired 6-state Rust <code>EcmEngine</code>, and <em>Approvals</em> <code>eco_proposal</code> (which crashes <code>GET /ecm/ecos</code>).</td>
+              </tr>
+              <tr>
+                <td>SAP <code>QM03/QMEL</code> &amp; QA CAPA</td>
+                <td>Unified NCR → MRB disposition → CAPA → linked ECO → verified closure.</td>
+                <td><em>Quality &amp; Certs</em> (under Operations, hidden on <code>hardware_d2c</code>) only creates NCRs; CAPA UI is missing; HANA <code>QMEL</code> sits read-only over in Engineering.</td>
+              </tr>
+              <tr>
+                <td>JIRA Queue &amp; Workflow Admin</td>
+                <td>Review queues, comments, <code>@mentions</code>, assignees, SLAs, and configurable workflow rules.</td>
+                <td><em>Operations → Approvals</em> is an AI/Copilot staging bus with any-one-of-role approval and zero tickets, comments, SLAs, or workflow config.</td>
+              </tr>
+              <tr>
+                <td>SolidWorks Assemblies &amp; 2D Drawings</td>
+                <td><code>.SLDPRT</code>/<code>.SLDASM</code>/<code>.SLDDRW</code>, all-pairs interference check, configurations, GD&amp;T markup.</td>
+                <td>Neutral 3D formats only (<code>.step</code>/<code>.stl</code>/<code>.3mf</code>/<code>.glb</code>/<code>.mesh</code>); UI fit checks one pair at a time; 2D drawings are download-only PDFs with manual balloon entry.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 8. Real Scenarios Tested End-to-End -->
+      <section class="dossier-section" id="kelly-scenarios" aria-labelledby="kelly-scenarios-h">
+        <div class="section-head">
+          <div>
+            <h3 id="kelly-scenarios-h">When the phone rings — Kelly's real scenarios tested live</h3>
+            <p class="section-sub">Tracing all three daily reasons QA, Sales/Ops, and leadership come to Kelly's office.</p>
+          </div>
+          <span class="count-pill">3 live tests</span>
+        </div>
+        <div class="scenarios-grid">
+          <article class="scenario-card">
+            <div class="scenario-kicker">Scenario A · QA Process Fix</div>
+            <h4>QA wants a recurring manufacturing/assembly defect eliminated</h4>
+            <ol class="scenario-steps">
+              <li class="scenario-step"><div class="step-row"><strong>Review NCR &amp; log check</strong><span class="status-tag broken">404 / No CAPA</span></div><em>Quality &amp; Certs</em> lists bare NCRs with zero MRB/CAPA UI or ECO link; logging an <em>Ad-Hoc Dimensional Check</em> crashes <code>404</code>.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Diagnose in 3D &amp; CAM</strong><span class="status-tag works">Strong · Manual</span></div>Face/edge picking and G-code SHA-256 verification work well, though all-pairs clash scan and <code>CS15</code> Where-Used aren't in the UI.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Edit routing/BOM &amp; release ECO</strong><span class="status-tag broken">JSON / 403</span></div>Must edit routings/BOMs via <em>Master Data → Advanced JSON</em>; raising an ECO loses <code>QualityDefect</code> reason, hits 403 for <code>Role::Engineer</code>, and leaves no CAPA closure loop.</li>
+            </ol>
+          </article>
+
+          <article class="scenario-card">
+            <div class="scenario-kicker">Scenario B · Special-Order ECO Review</div>
+            <h4>Someone files an ECO for a customer's special order and wants approval</h4>
+            <ol class="scenario-steps">
+              <li class="scenario-step"><div class="step-row"><strong>Trace order &amp; queue</strong><span class="status-tag broken">Split / Crash</span></div>No ETO or Sales Order link into <em>Changes &amp; ECO</em>; approving an agent <code>eco_proposal</code> in <em>Approvals</em> poisons <code>GET /ecm/ecos</code>.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Check 3D blast radius &amp; quote</strong><span class="status-tag workaround">Watch Default</span></div>Real Before + After uploads shine (WIP split + Customer Change Order delta), but leaving Proposed CAD on default silently diffs a fake box!</li>
+              <li class="scenario-step"><div class="step-row"><strong>Approve or send back</strong><span class="status-tag broken">403 / No Reject</span></div>No Reject button; <code>Role::Engineer</code> gets 403 on Approve (<code>ApprovePo</code> bug); Implement runs on unapproved drafts with empty BOM/PO diffs.</li>
+            </ol>
+          </article>
+
+          <article class="scenario-card">
+            <div class="scenario-kicker">Scenario C · Change the ECO Process</div>
+            <h4>Team asks to add QA/Mfg sign-offs, drawing-release gate &amp; fast-track lane</h4>
+            <ol class="scenario-steps">
+              <li class="scenario-step"><div class="step-row"><strong>Open workflow settings</strong><span class="status-tag missing">None Exist</span></div>No Settings, Workflow Builder, Approval Matrix, Revision Scheme, or Role Admin screen anywhere in the app.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Require QA + Mfg sign-off</strong><span class="status-tag missing">Hardcoded</span></div>Neither <code>EcoRecord</code> nor <em>Approvals</em> supports multi-approver sequential/parallel CCB routing or blocking self-approval.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Gate on released drawings</strong><span class="status-tag missing">No PDM States</span></div>Native vault files have no <em>In Work / Released / Obsolete</em> lifecycle; changing the ECO process requires a Rust code change and redeploy.</li>
+            </ol>
+          </article>
+        </div>
+      </section>
+
+      <!-- 9. Verdict -->
+      <section class="dossier-section" id="kelly-verdict" aria-labelledby="kelly-verdict-h">
+        <div class="verdict-card">
+          <div>
+            <div class="kicker"><span class="dot" aria-hidden="true"></span> Engineering-Desk Verdict</div>
+            <h3 id="kelly-verdict-h" style="margin:0">Would Kelly move her team off SolidWorks PDM + JIRA today?</h3>
+            <p class="verdict-quote">“I want that 3D subtractive blast-radius analyzer, G-code hash check, and fail-closed CoC gate in front of my engineers immediately — nothing we own connects geometry to shop-floor WIP like that. But I can't put real release authority here while an Engineer gets 403 approving an ECO, a Draft can be implemented unapproved, QA can't link an NCR to a CAPA and ECO, and changing our ECO process takes a software engineer.”</p>
+          </div>
+          <div class="flip-box">
+            <h4>3 things that flip Kelly to an unqualified Yes</h4>
+            <ol class="flip-list">
+              <li><strong>Fix the ECO governance core:</strong> unify <em>Changes &amp; ECO</em> + <em>Approvals</em> onto the real 6-state <code>EcmEngine</code>, fix <code>ApproveEco</code> RBAC, enforce approval before Implement, add Reject/comments, and stop poisoning <code>proj_ecos</code> or diffing fake boxes.</li>
+              <li><strong>Configurable ECO Process &amp; PDM Lifecycle:</strong> add an admin Workflow &amp; Approval Matrix builder (sequential/parallel Engineering + Quality + Mfg sign-offs, required checklists, fast-track special-order lanes) plus real <em>In Work → Released → Obsolete</em> drawing/CAD states.</li>
+              <li><strong>Closed-Loop QA → Engineering Chain:</strong> wire MRB disposition, CAPA tracking, and 1-click “Spawn ECO from NCR/CAPA” inside <em>Quality &amp; Certs</em> (fixing <code>PLAN-ADHOC</code> &amp; MTR packets), plus UI <code>CS15</code> Where-Used and all-pairs 3D clash scanning.</li>
             </ol>
           </div>
         </div>
