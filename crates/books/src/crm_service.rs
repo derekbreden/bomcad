@@ -501,7 +501,8 @@ pub struct BatchInvoicingRequest {
     /// Optional per-tax-zone decimal tax rates (e.g. `{"NE-OMAHA": "0.07", "NE-SARPY": 0.055}`).
     #[serde(default, deserialize_with = "de_tax_rate_map")]
     pub tax_zone_rates: BTreeMap<String, Decimal>,
-    /// Optional invoice ID prefix (defaults to `format!("BATCH-{}", batch_id)`).
+    /// Optional invoice ID prefix (defaults to `batch_id` when it already starts with `BATCH-`,
+    /// otherwise `format!("BATCH-{}", batch_id)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invoice_prefix: Option<String>,
     #[serde(default)]
@@ -1403,6 +1404,17 @@ pub fn batch_invoice_recurring_due(
     run_batch_invoicing(ws, req)
 }
 
+fn default_batch_invoice_prefix(batch_id: &str) -> String {
+    if batch_id
+        .get(..6)
+        .is_some_and(|head| head.eq_ignore_ascii_case("BATCH-"))
+    {
+        batch_id.to_string()
+    } else {
+        format!("BATCH-{batch_id}")
+    }
+}
+
 /// Generates and posts ALL N customer invoices (e.g. 42 weekly mowing accounts!) in **ONE atomic
 /// sign-off transaction**, honoring each customer's service revenue account (`4300`/`4310`),
 /// property tax zone, exemption status, and add-on lines, while keeping AR (`1200`), Sales Tax
@@ -1613,7 +1625,7 @@ pub fn run_batch_invoicing(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("BATCH-{batch_id}"));
+        .unwrap_or_else(|| default_batch_invoice_prefix(batch_id));
 
     let engine = build_finance_engine(ws)?;
     let seller_info = company_party_info(ws);
@@ -2827,5 +2839,19 @@ mod tests {
             !prof2.neighborhood_rollups.is_empty(),
             "Job profitability must include neighborhood/ZIP rollups"
         );
+    }
+
+    #[test]
+    fn default_batch_invoice_prefix_avoids_double_batch_prefix() {
+        assert_eq!(
+            default_batch_invoice_prefix("BATCH-20261213-4487"),
+            "BATCH-20261213-4487"
+        );
+        assert_eq!(
+            default_batch_invoice_prefix("batch-20261213-4487"),
+            "batch-20261213-4487"
+        );
+        assert_eq!(default_batch_invoice_prefix("2026-W24"), "BATCH-2026-W24");
+        assert_eq!(default_batch_invoice_prefix("W24"), "BATCH-W24");
     }
 }

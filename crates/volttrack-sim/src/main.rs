@@ -1,7 +1,10 @@
+use std::fs;
 use std::path::PathBuf;
 
-use anyhow::Result;
-use bomcad_volttrack_sim::{SimulationConfig, run_simulation};
+use anyhow::{Context, Result};
+use bomcad_volttrack_sim::{
+    SimulationConfig, VoltTrackV2SeedConfig, run_simulation, seed_volttrack_v2_tenant,
+};
 use clap::Parser;
 
 #[derive(Debug, Parser)]
@@ -32,6 +35,22 @@ fn main() -> Result<()> {
     };
 
     let report = run_simulation(&cfg)?;
+
+    let v2_root = report.out_dir.join(".bomcad").join("v2");
+    let existing_v2_tenant = v2_root.join("tenants").join("volttrack");
+    if let Ok(meta) = fs::symlink_metadata(&existing_v2_tenant)
+        && !meta.file_type().is_symlink()
+        && meta.is_dir()
+    {
+        fs::remove_dir_all(&existing_v2_tenant).with_context(|| {
+            format!(
+                "cleaning previous VoltTrack v2 tenant vault at {}",
+                existing_v2_tenant.display()
+            )
+        })?;
+    }
+    let v2_summary = seed_volttrack_v2_tenant(&VoltTrackV2SeedConfig::new(v2_root))
+        .context("seeding VoltTrack v2 tenant vault under .bomcad/v2")?;
 
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -132,6 +151,14 @@ fn main() -> Result<()> {
         report.quality_ncr_id,
         report.quality_capa_id,
         report.mrp_planned_orders_count,
+    );
+    println!(
+        "V2 Tenant Vault: slug='{}' | profile={} | companies={:?} | events={} | ready for `bomcad serve --workspace {}`",
+        v2_summary.tenant_slug,
+        v2_summary.business_profile,
+        v2_summary.health_stats.companies,
+        v2_summary.health_stats.event_count,
+        report.out_dir.display(),
     );
 
     Ok(())

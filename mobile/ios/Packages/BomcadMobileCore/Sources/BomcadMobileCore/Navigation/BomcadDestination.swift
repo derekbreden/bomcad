@@ -94,19 +94,74 @@ public enum OperationsSectionGroup: String, CaseIterable, Identifiable, Sendable
     public var id: String { rawValue }
 }
 
-public enum OperationsRoute: String, CaseIterable, Identifiable, Sendable, Codable {
-    case overview = "overview"
-    case copilots = "copilots"
-    case configurator = "configurator"
-    case etoEcm = "eto-ecm"
-    case mrp = "mrp"
-    case ledger = "ledger"
-    case mes = "mes"
-    case wmsPm = "wms-pm"
-    case sapAtp = "sap-atp"
-    case field = "field"
-    case finance = "finance"
-    case compliance = "compliance"
+public enum OperationsRoute: CaseIterable, Identifiable, Sendable, Codable, RawRepresentable, Hashable {
+    case overview
+    case copilots
+    case configurator
+    case etoEcm
+    case mrp
+    case ledger
+    case mes
+    case wmsPm
+    case sapAtp
+    case field
+    case finance
+    case compliance
+
+    public typealias RawValue = String
+
+    /// Canonical `web/app` hash route matching `web/app/src/lib/routing.ts`.
+    public var rawValue: String {
+        switch self {
+        case .overview: return "overview"
+        case .copilots: return "operations/review"
+        case .configurator: return "configurator"
+        case .etoEcm: return "eto-ecm"
+        case .mrp: return "mrp"
+        case .ledger: return "books/reports"
+        case .mes: return "mes"
+        case .wmsPm: return "operations/inventory"
+        case .sapAtp: return "operations/sales"
+        case .field: return "field"
+        case .finance: return "finance"
+        case .compliance: return "compliance"
+        }
+    }
+
+    public init?(rawValue: String) {
+        switch rawValue {
+        case "overview": self = .overview
+        case "operations/review", "review", "copilots": self = .copilots
+        case "configurator": self = .configurator
+        case "eto-ecm": self = .etoEcm
+        case "mrp": self = .mrp
+        case "books/reports", "ledger": self = .ledger
+        case "mes": self = .mes
+        case "operations/inventory", "wms-pm": self = .wmsPm
+        case "operations/sales", "sap-atp": self = .sapAtp
+        case "field": self = .field
+        case "finance": self = .finance
+        case "compliance": self = .compliance
+        default: return nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let value = Self(rawValue: raw) else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Cannot initialize OperationsRoute from invalid String value \(raw)"
+            )
+        }
+        self = value
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 
     public var id: String { rawValue }
 

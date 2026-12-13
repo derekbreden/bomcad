@@ -79,5 +79,10 @@ pub async fn serve(config: ServerConfig, host: &str, port: u16) -> Result<()> {
         state.inner.workspace.display(),
         state.mode().as_str()
     );
+    if state.inner.v2.auth.mode().is_local_single_owner()
+        && let Some(token) = state.inner.v2.loopback_token()
+    {
+        eprintln!("Open in browser (auto sign-in): http://{bound}/?loopback_token={token}");
+    }
     serve_on_listener(listener, state).await
 }

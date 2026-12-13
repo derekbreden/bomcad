@@ -1382,10 +1382,85 @@ struct CadPrintBody {
     layer_height_mm: Option<f64>,
     #[serde(default)]
     infill_pct: Option<f64>,
-    #[serde(default)]
+    #[serde(default, alias = "filament_usd_per_kg", alias = "cost_per_kg")]
     filament_cost_per_kg: Option<f64>,
-    #[serde(default)]
+    #[serde(default, alias = "machine_cost_per_hr", alias = "machine_rate_hr")]
     machine_rate_per_hr: Option<f64>,
+    #[serde(default, alias = "batch_size", alias = "bed_qty")]
+    parts_per_bed: Option<u32>,
+}
+
+/// Sensible desktop FFF machine operating rate (power + wear amortization) when caller omits
+/// `machine_rate_per_hr`.
+const DEFAULT_FFF_MACHINE_RATE_PER_HR: f64 = 2.50;
+
+struct PrintCostBreakdown {
+    filament_grams: f64,
+    print_time_minutes: f64,
+    print_time_hours: f64,
+    parts_per_bed: u32,
+    bed_total_minutes: f64,
+    filament_cost_per_kg: f64,
+    machine_rate_per_hr: f64,
+    material_cost_cents: i64,
+    machine_cost_cents: i64,
+    estimated_unit_cost_cents: i64,
+}
+
+fn format_usd_cents(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    let abs = cents.unsigned_abs();
+    format!("{sign}{}.{:02}", abs / 100, abs % 100)
+}
+
+fn compute_print_cost_breakdown(
+    raw_filament_grams: f64,
+    raw_print_time_secs: f64,
+    raw_cost_per_kg: f64,
+    raw_machine_rate_hr: f64,
+    raw_parts_per_bed: u32,
+) -> PrintCostBreakdown {
+    let safe_grams = if raw_filament_grams.is_finite() {
+        raw_filament_grams.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_secs = if raw_print_time_secs.is_finite() {
+        raw_print_time_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let filament_grams = (safe_grams * 100.0).round() / 100.0;
+    let print_time_minutes = ((safe_secs / 60.0) * 10.0).round() / 10.0;
+    let print_time_hours = ((print_time_minutes / 60.0) * 100.0).round() / 100.0;
+    let parts_per_bed = raw_parts_per_bed.clamp(1, 500);
+    let bed_total_minutes = if parts_per_bed <= 1 {
+        print_time_minutes
+    } else {
+        ((print_time_minutes * (parts_per_bed as f64) * 0.94) * 10.0).round() / 10.0
+    };
+
+    let filament_cost_per_kg = (raw_cost_per_kg.max(0.0) * 100.0).round() / 100.0;
+    let machine_rate_per_hr = (raw_machine_rate_hr.max(0.0) * 100.0).round() / 100.0;
+
+    let material_cost_cents =
+        ((filament_grams / 1000.0) * filament_cost_per_kg * 100.0).round() as i64;
+    let machine_cost_cents =
+        ((print_time_minutes / 60.0) * machine_rate_per_hr * 100.0).round() as i64;
+    let estimated_unit_cost_cents = material_cost_cents + machine_cost_cents;
+
+    PrintCostBreakdown {
+        filament_grams,
+        print_time_minutes,
+        print_time_hours,
+        parts_per_bed,
+        bed_total_minutes,
+        filament_cost_per_kg,
+        machine_rate_per_hr,
+        material_cost_cents,
+        machine_cost_cents,
+        estimated_unit_cost_cents,
+    }
 }
 
 struct FilamentSpec {
@@ -1492,11 +1567,30 @@ async fn post_cad_print(
     enforce_tenant_read(&principal, &company)?;
 
     let spec = filament_spec_for(req.material.as_deref());
-    let nozzle_mm = req.nozzle_mm.unwrap_or(0.4).clamp(0.15, 1.2);
-    let layer_height_mm = req.layer_height_mm.unwrap_or(0.2).clamp(0.05, nozzle_mm * 0.85);
-    let infill_pct = req.infill_pct.unwrap_or(25.0).clamp(5.0, 100.0);
-    let cost_per_kg = req.filament_cost_per_kg.unwrap_or(spec.default_cost_per_kg).max(0.0);
-    let machine_rate_hr = req.machine_rate_per_hr.unwrap_or(18.0).max(0.0);
+    let nozzle_mm = req
+        .nozzle_mm
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.4)
+        .clamp(0.15, 1.2);
+    let layer_height_mm = req
+        .layer_height_mm
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.2)
+        .clamp(0.05, nozzle_mm * 0.85);
+    let infill_pct = req
+        .infill_pct
+        .filter(|v| v.is_finite())
+        .unwrap_or(25.0)
+        .clamp(5.0, 100.0);
+    let cost_per_kg = req
+        .filament_cost_per_kg
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(spec.default_cost_per_kg);
+    let machine_rate_hr = req
+        .machine_rate_per_hr
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(DEFAULT_FFF_MACHINE_RATE_PER_HR);
+    let parts_per_bed = req.parts_per_bed.unwrap_or(1).clamp(1, 500);
 
     // Mode A: Sliced `.gcode` or `.gcode.3mf` toolpath via `bomcad-print::PrintFile`.
     if let Some(raw_gcode) = req.gcode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1514,9 +1608,13 @@ async fn post_cad_print(
             .map_err(|e| ApiV2Err::validation(format!("parsing gcode toolpath failed: {e}")))?;
         let total_grams: f64 = tp.summary.filament.iter().map(|f| f.grams).sum();
         let total_meters: f64 = tp.summary.filament.iter().map(|f| f.metres).sum();
-        let print_hours = tp.summary.seconds / 3600.0;
-        let material_cost = (total_grams / 1000.0) * cost_per_kg;
-        let machine_cost = print_hours * machine_rate_hr;
+        let cost = compute_print_cost_breakdown(
+            total_grams,
+            tp.summary.seconds,
+            cost_per_kg,
+            machine_rate_hr,
+            parts_per_bed,
+        );
         return ok_v2(json!({
             "company": company.as_str(),
             "source": "gcode",
@@ -1524,13 +1622,17 @@ async fn post_cad_print(
             "nozzle_mm": nozzle_mm,
             "layer_height_mm": layer_height_mm,
             "layer_count": tp.layers.len(),
-            "filament_grams": (total_grams * 100.0).round() / 100.0,
+            "parts_per_bed": cost.parts_per_bed,
+            "filament_grams": cost.filament_grams,
             "filament_meters": (total_meters * 100.0).round() / 100.0,
-            "print_time_minutes": (tp.summary.seconds / 60.0 * 10.0).round() / 10.0,
-            "print_time_hours": (print_hours * 100.0).round() / 100.0,
-            "material_cost": format!("{:.2}", material_cost),
-            "machine_cost": format!("{:.2}", machine_cost),
-            "estimated_unit_cost": format!("{:.2}", material_cost + machine_cost),
+            "print_time_minutes": cost.print_time_minutes,
+            "print_time_hours": cost.print_time_hours,
+            "bed_total_minutes": cost.bed_total_minutes,
+            "filament_cost_per_kg": cost.filament_cost_per_kg,
+            "machine_rate_per_hr": cost.machine_rate_per_hr,
+            "material_cost": format_usd_cents(cost.material_cost_cents),
+            "machine_cost": format_usd_cents(cost.machine_cost_cents),
+            "estimated_unit_cost": format_usd_cents(cost.estimated_unit_cost_cents),
             "bed_temp_c": spec.bed_temp_c,
             "nozzle_temp_c": spec.nozzle_temp_c,
         }));
@@ -1565,9 +1667,13 @@ async fn post_cad_print(
                 .map_err(|e| ApiV2Err::validation(format!("parsing print toolpath failed: {e}")))?;
             let total_grams: f64 = tp.summary.filament.iter().map(|f| f.grams).sum();
             let total_meters: f64 = tp.summary.filament.iter().map(|f| f.metres).sum();
-            let print_hours = tp.summary.seconds / 3600.0;
-            let material_cost = (total_grams / 1000.0) * cost_per_kg;
-            let machine_cost = print_hours * machine_rate_hr;
+            let cost = compute_print_cost_breakdown(
+                total_grams,
+                tp.summary.seconds,
+                cost_per_kg,
+                machine_rate_hr,
+                parts_per_bed,
+            );
             return ok_v2(json!({
                 "company": company.as_str(),
                 "file_id": fid,
@@ -1576,13 +1682,17 @@ async fn post_cad_print(
                 "nozzle_mm": nozzle_mm,
                 "layer_height_mm": layer_height_mm,
                 "layer_count": tp.layers.len(),
-                "filament_grams": (total_grams * 100.0).round() / 100.0,
+                "parts_per_bed": cost.parts_per_bed,
+                "filament_grams": cost.filament_grams,
                 "filament_meters": (total_meters * 100.0).round() / 100.0,
-                "print_time_minutes": (tp.summary.seconds / 60.0 * 10.0).round() / 10.0,
-                "print_time_hours": (print_hours * 100.0).round() / 100.0,
-                "material_cost": format!("{:.2}", material_cost),
-                "machine_cost": format!("{:.2}", machine_cost),
-                "estimated_unit_cost": format!("{:.2}", material_cost + machine_cost),
+                "print_time_minutes": cost.print_time_minutes,
+                "print_time_hours": cost.print_time_hours,
+                "bed_total_minutes": cost.bed_total_minutes,
+                "filament_cost_per_kg": cost.filament_cost_per_kg,
+                "machine_rate_per_hr": cost.machine_rate_per_hr,
+                "material_cost": format_usd_cents(cost.material_cost_cents),
+                "machine_cost": format_usd_cents(cost.machine_cost_cents),
+                "estimated_unit_cost": format_usd_cents(cost.estimated_unit_cost_cents),
                 "bed_temp_c": spec.bed_temp_c,
                 "nozzle_temp_c": spec.nozzle_temp_c,
             }));
@@ -1637,11 +1747,13 @@ async fn post_cad_print(
     // Account for travel moves, retractions, acceleration, and first-layer slowdown (~1.45x + 6 min warmup).
     let extrusion_secs = extruded_vol_mm3 / nominal_flow_mm3_s;
     let print_time_secs = extrusion_secs * 1.45 + (layer_count as f64) * 1.2 + 360.0;
-    let print_time_hours = print_time_secs / 3600.0;
-
-    let material_cost = (filament_grams / 1000.0) * cost_per_kg;
-    let machine_cost = print_time_hours * machine_rate_hr;
-    let estimated_unit_cost = material_cost + machine_cost;
+    let cost = compute_print_cost_breakdown(
+        filament_grams,
+        print_time_secs,
+        cost_per_kg,
+        machine_rate_hr,
+        parts_per_bed,
+    );
 
     ok_v2(json!({
         "company": company.as_str(),
@@ -1653,6 +1765,7 @@ async fn post_cad_print(
         "nozzle_mm": nozzle_mm,
         "layer_height_mm": layer_height_mm,
         "infill_pct": infill_pct,
+        "parts_per_bed": cost.parts_per_bed,
         "bounding_box_mm": {
             "x": (size_x_mm * 100.0).round() / 100.0,
             "y": (size_y_mm * 100.0).round() / 100.0,
@@ -1661,13 +1774,16 @@ async fn post_cad_print(
         "solid_volume_cm3": (solid_vol_mm3 / 1000.0 * 100.0).round() / 100.0,
         "extruded_volume_cm3": (extruded_vol_cm3 * 100.0).round() / 100.0,
         "layer_count": layer_count,
-        "filament_grams": (filament_grams * 100.0).round() / 100.0,
+        "filament_grams": cost.filament_grams,
         "filament_meters": (filament_meters * 100.0).round() / 100.0,
-        "print_time_minutes": (print_time_secs / 60.0 * 10.0).round() / 10.0,
-        "print_time_hours": (print_time_hours * 100.0).round() / 100.0,
-        "material_cost": format!("{:.2}", material_cost),
-        "machine_cost": format!("{:.2}", machine_cost),
-        "estimated_unit_cost": format!("{:.2}", estimated_unit_cost),
+        "print_time_minutes": cost.print_time_minutes,
+        "print_time_hours": cost.print_time_hours,
+        "bed_total_minutes": cost.bed_total_minutes,
+        "filament_cost_per_kg": cost.filament_cost_per_kg,
+        "machine_rate_per_hr": cost.machine_rate_per_hr,
+        "material_cost": format_usd_cents(cost.material_cost_cents),
+        "machine_cost": format_usd_cents(cost.machine_cost_cents),
+        "estimated_unit_cost": format_usd_cents(cost.estimated_unit_cost_cents),
         "bed_temp_c": spec.bed_temp_c,
         "nozzle_temp_c": spec.nozzle_temp_c,
     }))
@@ -2549,4 +2665,52 @@ pub fn extra_router() -> axum::Router<Arc<V2State>> {
             "/tenants/{tenant}/ecm/ecos/{id}/implement",
             post(post_ecm_eco_implement),
         )
+}
+
+#[cfg(test)]
+mod print_cost_tests {
+    use super::*;
+
+    #[test]
+    fn cad_print_body_deserializes_rate_aliases_and_parts_per_bed() {
+        let body: CadPrintBody = serde_json::from_value(json!({
+            "material": "ASA",
+            "filament_usd_per_kg": 42.5,
+            "machine_cost_per_hr": 3.25,
+            "parts_per_bed": 6
+        }))
+        .unwrap();
+        assert_eq!(body.filament_cost_per_kg, Some(42.5));
+        assert_eq!(body.machine_rate_per_hr, Some(3.25));
+        assert_eq!(body.parts_per_bed, Some(6));
+    }
+
+    #[test]
+    fn print_cost_breakdown_conserves_cents_exactly_and_batches_bed_time() {
+        // Rounding edge case: raw material 1.004 + raw machine 2.004 = 3.008 would drift 1 cent
+        // if rounded independently; cent-first arithmetic keeps material + machine == unit cost!
+        let edge = compute_print_cost_breakdown(30.12, 4809.6, 33.33, 1.50, 1);
+        assert_eq!(
+            edge.material_cost_cents + edge.machine_cost_cents,
+            edge.estimated_unit_cost_cents
+        );
+        assert_eq!(edge.parts_per_bed, 1);
+        assert_eq!(edge.bed_total_minutes, edge.print_time_minutes);
+
+        // Multi-part bed with custom rates
+        let batch = compute_print_cost_breakdown(40.0, 3600.0, 34.0, 2.50, 4);
+        assert_eq!(batch.filament_cost_per_kg, 34.0);
+        assert_eq!(batch.machine_rate_per_hr, 2.5);
+        assert_eq!(format_usd_cents(batch.material_cost_cents), "1.36");
+        assert_eq!(format_usd_cents(batch.machine_cost_cents), "2.50");
+        assert_eq!(format_usd_cents(batch.estimated_unit_cost_cents), "3.86");
+        assert_eq!(batch.parts_per_bed, 4);
+        assert_eq!(batch.bed_total_minutes, 225.6);
+
+        // Zero rates are respected cleanly
+        let free = compute_print_cost_breakdown(50.0, 1800.0, 0.0, 0.0, 2);
+        assert_eq!(format_usd_cents(free.material_cost_cents), "0.00");
+        assert_eq!(format_usd_cents(free.machine_cost_cents), "0.00");
+        assert_eq!(format_usd_cents(free.estimated_unit_cost_cents), "0.00");
+    }
 }

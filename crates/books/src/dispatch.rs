@@ -230,7 +230,7 @@ pub fn dispatch_json_with_workspace(
         "books.bills.pay" => post_ws::<PayBillV2Request, _>(ws, &params, pay_vendor_bill_v2),
         "books.bills.credit" => post_ws(ws, &params, record_vendor_credit),
         "books.bills.list" => {
-            let as_of = opt_date(&params, "as_of")?.unwrap_or(NaiveDate::MAX);
+            let as_of = opt_date(&params, "as_of")?.unwrap_or_else(today_utc);
             to_val(list_vendor_bills(ws, as_of)?)
         }
         "books.builds.record" => post_ws(ws, &params, |ws, r: RecordBuildV2Request| {
@@ -269,7 +269,7 @@ pub fn dispatch_json_with_workspace(
             }))
         }
         "books.invoices.list" => {
-            let as_of = opt_date(&params, "as_of")?.unwrap_or(NaiveDate::MAX);
+            let as_of = opt_date(&params, "as_of")?.unwrap_or_else(today_utc);
             to_val(list_customer_invoices(ws, as_of)?)
         }
         "books.deposits.record" | "books.service.prepaid.record" => {
@@ -763,5 +763,111 @@ fn normalize_top_level_sign_off(params: &mut Value) {
                 "role": role,
             }),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bomcad_erp_core::CompanyCode;
+    use bomcad_platform_db::TenantDb;
+    use chrono::Duration;
+
+    use super::*;
+
+    #[test]
+    fn omitted_as_of_uses_today_so_current_bills_and_invoices_are_not_overdue() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let ws = BooksWorkspace::open_on_tenant_db(
+            tenant_db,
+            CompanyCode::new("US01"),
+            dir.path().join("attachments"),
+            None,
+        )
+        .unwrap();
+
+        let issue_date = today_utc();
+        let due_date = issue_date + Duration::days(30);
+        let past_due_as_of = due_date + Duration::days(15);
+
+        dispatch_json_with_workspace(
+            &ws,
+            "books.bills.record",
+            json!({
+                "bill_id": "BILL-CURRENT-1",
+                "date": issue_date.to_string(),
+                "due_date": due_date.to_string(),
+                "vendor_id": "V-SHOP",
+                "vendor_name": "Shop Supply Co.",
+                "offset_account": "6320",
+                "description": "Shop consumables",
+                "amount": "150.00",
+                "confirmed": true
+            }),
+        )
+        .unwrap();
+
+        dispatch_json_with_workspace(
+            &ws,
+            "books.invoices.create",
+            json!({
+                "invoice_id": "INV-CURRENT-1",
+                "date": issue_date.to_string(),
+                "due_date": due_date.to_string(),
+                "customer_id": "C-ACME",
+                "customer_name": "Acme Customer",
+                "lines": [{
+                    "description": "Field service visit",
+                    "quantity": "1",
+                    "unit_price": "250.00",
+                    "is_service": true
+                }],
+                "confirmed": true
+            }),
+        )
+        .unwrap();
+
+        // Omitting `as_of` defaults to today UTC: future-due items must be "open", never "overdue".
+        let bills_today = dispatch_json_with_workspace(&ws, "books.bills.list", json!({})).unwrap();
+        let bill = bills_today["bills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["bill_id"] == "BILL-CURRENT-1")
+            .unwrap();
+        assert_eq!(bill["status"], "open");
+        assert_eq!(bill["days_past_due"], 0);
+
+        let invs_today =
+            dispatch_json_with_workspace(&ws, "books.invoices.list", json!({})).unwrap();
+        let inv = invs_today["invoices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["invoice_id"] == "INV-CURRENT-1")
+            .unwrap();
+        assert_eq!(inv["status"], "open");
+        assert_eq!(inv["days_past_due"], 0);
+
+        // Explicit future `as_of` past due date still marks both overdue cleanly.
+        let bills_late = dispatch_json_with_workspace(
+            &ws,
+            "books.bills.list",
+            json!({ "as_of": past_due_as_of.to_string() }),
+        )
+        .unwrap();
+        assert_eq!(bills_late["bills"][0]["status"], "overdue");
+        assert_eq!(bills_late["bills"][0]["days_past_due"], 15);
+
+        let invs_late = dispatch_json_with_workspace(
+            &ws,
+            "books.invoices.list",
+            json!({ "as_of": past_due_as_of.to_string() }),
+        )
+        .unwrap();
+        assert_eq!(invs_late["invoices"][0]["status"], "overdue");
+        assert_eq!(invs_late["invoices"][0]["days_past_due"], 15);
     }
 }

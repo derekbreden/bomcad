@@ -117,11 +117,13 @@ struct SharedState {
     service: Service,
     stage: Arc<Stage>,
     open_projects: Arc<OpenProjects>,
+    data_dir: PathBuf,
     store: Mutex<DeviceStore>,
     on_event: HostEventCallback,
     meta: Mutex<RuntimeMeta>,
     clients: Mutex<HashMap<u32, ClientSlot>>,
     mutations: Arc<Mutations>,
+    v2_instances: Mutex<HashMap<PathBuf, Arc<application_access::V2HostInstance>>>,
     requests: AtomicU64,
 }
 
@@ -384,6 +386,7 @@ impl RemoteManager {
             service: self.service.clone(),
             stage: self.stage.clone(),
             open_projects: self.open_projects.clone(),
+            data_dir: config.data_dir.clone(),
             store: Mutex::new(store),
             on_event: self.on_event.clone(),
             meta: Mutex::new(RuntimeMeta {
@@ -399,6 +402,7 @@ impl RemoteManager {
             }),
             clients: Mutex::new(HashMap::new()),
             mutations: self.mutations.clone(),
+            v2_instances: Mutex::new(HashMap::new()),
             requests: AtomicU64::new(0),
         });
 
@@ -431,6 +435,7 @@ impl RemoteManager {
                     meta.since = None;
                 }
                 shared.clients.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                shared.v2_instances.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 let _ = shared.store.lock().unwrap_or_else(|e| e.into_inner()).flush();
                 (shared.status_snapshot(), Some(shared.clone()))
             } else {
@@ -638,6 +643,7 @@ impl RemoteManager {
             service: self.service.clone(),
             stage: self.stage.clone(),
             open_projects: self.open_projects.clone(),
+            data_dir: dir.to_path_buf(),
             store: Mutex::new(store),
             on_event: self.on_event.clone(),
             meta: Mutex::new(RuntimeMeta {
@@ -653,6 +659,7 @@ impl RemoteManager {
             }),
             clients: Mutex::new(HashMap::new()),
             mutations: self.mutations.clone(),
+            v2_instances: Mutex::new(HashMap::new()),
             requests: AtomicU64::new(0),
         });
         guard.shared = Some(shared.clone());
@@ -1155,12 +1162,12 @@ async fn run_client_session(
                     "api.call" => {
                         let method = req.get("method").and_then(Value::as_str).unwrap_or("").to_owned();
                         let params = req.get("params").cloned().unwrap_or(Value::Null);
-                        if matches!(method.as_str(), "app.access" | "app.request") {
+                        if matches!(method.as_str(), "app.access" | "app.request" | "api.v2.request") {
                             let shared_c = shared.clone();
                             let out_tx_c = out_tx.clone();
                             let permits = app_permits.clone();
                             tokio::spawn(async move {
-                                let _permit = if method == "app.request" {
+                                let _permit = if matches!(method.as_str(), "app.request" | "api.v2.request") {
                                     let Ok(p) = permits.acquire_owned().await else { return };
                                     Some(p)
                                 } else {

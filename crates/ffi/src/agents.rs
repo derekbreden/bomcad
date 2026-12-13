@@ -13,15 +13,17 @@
 //!
 //! Each tool call raises `{ "event": "agent.request", "tool", "at", "ms", "ok" }`: never its
 //! arguments. The server answers about a folder only when it lies inside a project the app has
-//! open (through `project.open`), since a sandboxed app can read nothing else.
+//! open (through `project.open`), an authorized Books/v2 workspace opened through the app's v2
+//! bridge (`v2.request` / `v2.info`), or the engine's own `v2-platform` state directory.
 
 use crate::BCEngine;
 use bomcad_mcp::{AgentApp, HttpConfig, HttpServer, Limits, Paste, Server, setup_lines};
 use bomcad_tools::{Folders, Tools};
 use serde_json::{Map, Value, json};
 use std::{
-    io,
-    path::Path,
+    collections::BTreeSet,
+    fs, io,
+    path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -32,18 +34,217 @@ use std::{
 /// How many ports past the one asked for `next_free` tries.
 const NEXT_FREE: u16 = 20;
 
-/// The folders of the projects the app has open, shared with `remote`.
+/// The folders of the projects, Books vaults, and v2 workspaces the app has open, shared with `remote`.
 struct AppFolders {
     open: Arc<bomcad_remote::OpenProjects>,
+    v2_roots: Mutex<BTreeSet<PathBuf>>,
+    default_v2_root: Mutex<Option<PathBuf>>,
+}
+
+impl AppFolders {
+    fn new(open: Arc<bomcad_remote::OpenProjects>) -> Self {
+        Self {
+            open,
+            v2_roots: Mutex::new(BTreeSet::new()),
+            default_v2_root: Mutex::new(None),
+        }
+    }
+
+    fn set_default_v2_root(&self, cache_dir: &Path) {
+        if let Some(root) = resolve_confined_candidate(&cache_dir.join("v2-platform")) {
+            *self.default_v2_root.lock().unwrap_or_else(|e| e.into_inner()) = Some(root);
+        }
+    }
+
+    fn observe_v2_request(&self, cache_dir: &Path, fields: &Map<String, Value>) {
+        self.set_default_v2_root(cache_dir);
+        let Some(op) = fields.get("op").and_then(Value::as_str) else {
+            return;
+        };
+        match op {
+            "v2.request" | "v2.info" => {
+                if op == "v2.request" {
+                    let valid_path = fields
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| {
+                            (p == "/api/v2" || p.starts_with("/api/v2/"))
+                                && !p.contains('\0')
+                                && !p.split('/').any(|seg| seg == "..")
+                        });
+                    let valid_method = fields
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| !m.trim().is_empty());
+                    if !valid_path || !valid_method {
+                        return;
+                    }
+                }
+                if let Some(data_dir) = fields
+                    .get("data_dir")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+                {
+                    if let Some(root) = validate_v2_root(Path::new(data_dir), false) {
+                        self.v2_roots.lock().unwrap_or_else(|e| e.into_inner()).insert(root);
+                    }
+                } else if let Some(workspace) = fields
+                    .get("workspace")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+                    && let Some(root) = validate_v2_root(Path::new(workspace), true)
+                {
+                    self.v2_roots.lock().unwrap_or_else(|e| e.into_inner()).insert(root);
+                }
+            }
+            "v2.close" => {
+                let data_dir = fields.get("data_dir").and_then(Value::as_str);
+                let workspace = fields.get("workspace").and_then(Value::as_str);
+                let mut guard = self.v2_roots.lock().unwrap_or_else(|e| e.into_inner());
+                if data_dir.is_none() && workspace.is_none() {
+                    guard.clear();
+                    return;
+                }
+                if let Some(raw) = data_dir
+                    && let Some(root) = resolve_confined_candidate(Path::new(raw))
+                {
+                    guard.remove(&root);
+                }
+                if let Some(raw) = workspace
+                    && let Some(root) = resolve_confined_candidate(Path::new(raw))
+                {
+                    guard.remove(&root);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_within_authorized_root(&self, target: &Path) -> bool {
+        if self.open.roots().iter().any(|root| is_safe_descendant(target, root)) {
+            return true;
+        }
+        {
+            let roots = self.v2_roots.lock().unwrap_or_else(|e| e.into_inner());
+            if roots.iter().any(|root| is_safe_descendant(target, root)) {
+                return true;
+            }
+        }
+        let default_root = self.default_v2_root.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(root) = default_root.as_deref()
+            && is_safe_descendant(target, root)
+        {
+            return true;
+        }
+        false
+    }
+}
+
+/// Resolves a candidate directory or target path without allowing `..` traversal or symlink escapes.
+fn resolve_confined_candidate(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    if let Ok(canon) = path.canonicalize() {
+        return Some(canon);
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let mut missing_tail = Vec::new();
+    let mut cursor = path;
+    while !cursor.exists() {
+        let name = cursor.file_name()?;
+        missing_tail.push(name.to_os_string());
+        cursor = cursor.parent()?;
+    }
+    let mut resolved = cursor.canonicalize().ok()?;
+    for seg in missing_tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    Some(resolved)
+}
+
+/// Validates a `data_dir` or `workspace` root observed from a `v2.*` call before authorizing it.
+fn validate_v2_root(path: &Path, require_existing_workspace: bool) -> Option<PathBuf> {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            let canon = path.canonicalize().ok()?;
+            if require_existing_workspace && canon.join("vault.json").is_file() {
+                return None;
+            }
+            if has_symlink_db_entry(&canon) {
+                return None;
+            }
+            Some(canon)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !require_existing_workspace => {
+            resolve_confined_candidate(path)
+        }
+        Err(_) => None,
+    }
+}
+
+fn has_symlink_db_entry(root: &Path) -> bool {
+    for name in [
+        "auth.sqlite",
+        "auth.sqlite-wal",
+        "auth.sqlite-shm",
+        "auth.sqlite-journal",
+        "server.sqlite",
+        "server.sqlite-wal",
+        "server.sqlite-shm",
+        "server.sqlite-journal",
+        "workspace.sqlite",
+        "workspace.sqlite-wal",
+        "workspace.sqlite-shm",
+        "workspace.sqlite-journal",
+        "vault.json",
+        "v2",
+    ] {
+        if let Ok(meta) = fs::symlink_metadata(root.join(name))
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether a canonicalized `target` lies inside an existing, non-symlink authorized `root`.
+fn is_safe_descendant(target: &Path, root: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(root) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let Ok(canon_root) = root.canonicalize() else {
+        return false;
+    };
+    target.starts_with(&canon_root)
 }
 
 impl Folders for AppFolders {
     fn check(&self, path: &Path) -> Result<(), String> {
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
-        if self.open.roots().iter().any(|root| path.starts_with(root)) {
+        let resolved = resolve_confined_candidate(path);
+        if let Some(ref target) = resolved
+            && self.is_within_authorized_root(target)
+        {
             return Ok(());
         }
-        let folder = if path.extension().is_some() { path.parent().unwrap_or(&path) } else { &path };
+        let display_path = resolved.as_deref().unwrap_or(path);
+        let folder = if display_path.extension().is_some() {
+            display_path.parent().unwrap_or(display_path)
+        } else {
+            display_path
+        };
         Err(format!(
             "The bomcad app reads only the folders the person has opened in it, and this is not inside one. \
              Ask the person to open {} in bomcad once (Open Folder…), then call again.",
@@ -69,7 +270,7 @@ pub(crate) struct Agents {
 
 impl Agents {
     pub(crate) fn new(open: Arc<bomcad_remote::OpenProjects>) -> Self {
-        Self { running: Mutex::new(None), folders: Arc::new(AppFolders { open }) }
+        Self { running: Mutex::new(None), folders: Arc::new(AppFolders::new(open)) }
     }
 }
 
@@ -82,12 +283,18 @@ fn seconds(time: SystemTime) -> f64 {
 impl Agents {
     /// The reply to one of the connection's own requests; `None` for any other.
     pub(crate) fn answer(&self, engine: &BCEngine, request: &str) -> Option<String> {
-        if !request.contains("agents.") {
+        let maybe_agents = request.contains("agents.");
+        let maybe_v2 = request.contains("v2.");
+        if !maybe_agents && !maybe_v2 {
             return None;
         }
         let parsed: Value = serde_json::from_str(request).ok()?;
         let fields = parsed.as_object()?;
         let op = fields.get("op")?.as_str()?;
+        if op.starts_with("v2.") {
+            self.folders.observe_v2_request(engine.service.cache_dir(), fields);
+            return None;
+        }
         if !op.starts_with("agents.") {
             return None;
         }
@@ -123,6 +330,7 @@ impl Agents {
 
     fn start(&self, engine: &BCEngine, fields: &Map<String, Value>) -> Answer {
         allow("agents.start", fields, &["port", "token", "next_free"])?;
+        self.folders.set_default_v2_root(engine.service.cache_dir());
         let port = fields
             .get("port")
             .and_then(Value::as_u64)
@@ -358,5 +566,91 @@ mod tests {
         assert!(TcpStream::connect(("127.0.0.1", next["result"]["port"].as_u64().unwrap() as u16)).is_err());
         unsafe { bc_engine_free(engine) };
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn standalone_books_and_v2_tenant_roots_are_authorized_and_confined() {
+        let base = std::env::temp_dir().join(format!("bomcad-ffi-agents-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cache = base.join("cache");
+        let books_dir = base.join("acme-books");
+        let secret_dir = base.join("unopened-secret");
+        std::fs::create_dir_all(&books_dir).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+
+        let options = CString::new(json!({ "cache_dir": cache }).to_string()).unwrap();
+        let engine = unsafe { bc_engine_new(options.as_ptr()) };
+
+        let token = bomcad_mcp::generate_token().unwrap();
+        let started = call(engine, json!({"op": "agents.start", "port": 0, "token": token}));
+        assert_eq!(started["result"]["on"], true, "{started}");
+        let port = started["result"]["port"].as_u64().unwrap() as u16;
+
+        // Provision a standalone Books / v2 tenant via v2.request (same flow as BooksModel.swift).
+        let create_body = json!({
+            "slug": "acme-books",
+            "legal_name": "Acme Books LLC",
+            "company_code": "US01",
+            "currency": "USD"
+        })
+        .to_string();
+        let created = call(
+            engine,
+            json!({
+                "op": "v2.request",
+                "data_dir": books_dir,
+                "method": "POST",
+                "path": "/api/v2/tenants",
+                "body": create_body,
+                "use_local_owner": true
+            }),
+        );
+        assert_eq!(created["ok"], true, "{created}");
+        assert_eq!(created["result"]["status"], 201, "{created}");
+
+        let tenant_dir = books_dir.join("v2/tenants/acme-books").canonicalize().unwrap();
+
+        // Authorized standalone v2 tenant root succeeds over MCP even with ZERO open CAD projects.
+        let (status, summary) = post(
+            port,
+            &token,
+            "books_summary",
+            json!({ "tenant_dir": tenant_dir }),
+        );
+        assert!(status.contains("200"), "{status}");
+        assert_eq!(summary["result"]["isError"], false, "{summary}");
+
+        // Unopened sibling folder and parent traversal are strictly rejected.
+        let (_, denied_sibling) = post(
+            port,
+            &token,
+            "books_summary",
+            json!({ "tenant_dir": secret_dir.canonicalize().unwrap() }),
+        );
+        assert_eq!(denied_sibling["result"]["isError"], true, "{denied_sibling}");
+
+        let traversal = books_dir.join("v2/tenants/../../../unopened-secret");
+        let (_, denied_traversal) = post(
+            port,
+            &token,
+            "books_summary",
+            json!({ "tenant_dir": traversal }),
+        );
+        assert_eq!(denied_traversal["result"]["isError"], true, "{denied_traversal}");
+
+        // Closing the v2 root immediately revokes MCP access to that standalone Books folder.
+        let closed = call(engine, json!({ "op": "v2.close", "data_dir": books_dir }));
+        assert_eq!(closed["ok"], true, "{closed}");
+        let (_, after_close) = post(
+            port,
+            &token,
+            "books_summary",
+            json!({ "tenant_dir": tenant_dir }),
+        );
+        assert_eq!(after_close["result"]["isError"], true, "{after_close}");
+
+        assert_eq!(call(engine, json!({"op": "agents.stop"}))["result"]["on"], false);
+        unsafe { bc_engine_free(engine) };
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

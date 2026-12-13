@@ -65,7 +65,8 @@ pub struct ListTokensQuery {
     pub tenant: Option<String>,
 }
 
-/// `POST /api/v2/auth/register` — registers a new Argon2id-hashed user account.
+/// `POST /api/v2/auth/register` — registers a new Argon2id-hashed user account and immediately
+/// sets an `HttpOnly; SameSite=Lax` session cookie so first-time onboarding completes in one step.
 pub async fn auth_register(State(state): State<Arc<V2State>>, body: Bytes) -> ApiV2Result {
     let req: RegisterRequest = parse_json_body(&body)?;
     let user = state
@@ -73,10 +74,32 @@ pub async fn auth_register(State(state): State<Arc<V2State>>, body: Bytes) -> Ap
         .register_user(&req.email, &req.display_name, &req.password)
         .map_err(map_erp_err_v2)?;
 
-    created_v2(json!({
-        "user": user,
-        "tenants": [],
-    }))
+    let session = state
+        .auth
+        .authenticate_password(&req.email, &req.password)
+        .map_err(map_erp_err_v2)?;
+
+    let set_cookie = format_session_set_cookie(
+        &session.raw_token,
+        state.auth.session_ttl_secs(),
+        state.secure_cookies,
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&set_cookie)
+            .map_err(|_| ApiV2Err::internal("failed encoding session cookie header"))?,
+    );
+
+    json_v2_with_headers(
+        StatusCode::CREATED,
+        headers,
+        json!({
+            "user": user,
+            "tenants": [],
+            "expires_at": session.expires_at,
+        }),
+    )
 }
 
 /// `POST /api/v2/auth/login` — verifies email + Argon2id password and sets `HttpOnly; SameSite=Lax` cookie.
@@ -388,4 +411,84 @@ pub async fn auth_revoke_token(
         "token_id": token_id,
         "revoked": revoked,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, Request};
+    use bomcad_auth::{AuthMode, SESSION_COOKIE_NAME};
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    use crate::v2::v2_router;
+
+    #[tokio::test]
+    async fn register_sets_session_cookie_atomically_and_allows_subsequent_login() {
+        let state = Arc::new(
+            V2State::open_in_temp_with_mode(Some(AuthMode::MultiUser), 3480).expect("v2 state"),
+        );
+        let app = v2_router(state);
+
+        let reg_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v2/auth/register")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "email": "founder@sunpulse.example",
+                    "display_name": "Dana Founder",
+                    "password": "StrongPassword!2026"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let reg_resp = app.clone().oneshot(reg_req).await.unwrap();
+        assert_eq!(reg_resp.status(), StatusCode::CREATED);
+        let set_cookie = reg_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("register must set session cookie")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+        let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_string();
+        assert!(cookie_pair.starts_with(&format!("{SESSION_COOKIE_NAME}=")));
+
+        let reg_bytes = to_bytes(reg_resp.into_body(), usize::MAX).await.unwrap();
+        let reg_json: Value = serde_json::from_slice(&reg_bytes).unwrap();
+        assert_eq!(reg_json["ok"], true);
+        assert_eq!(reg_json["data"]["user"]["email"], "founder@sunpulse.example");
+        assert_eq!(reg_json["data"]["tenants"], json!([]));
+        assert!(reg_json["data"]["expires_at"].is_string());
+
+        // Returned cookie authenticates GET /api/v2/auth/me immediately without a separate login call.
+        let me_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v2/auth/me")
+            .header(header::COOKIE, &cookie_pair)
+            .body(Body::empty())
+            .unwrap();
+        let me_resp = app.clone().oneshot(me_req).await.unwrap();
+        assert_eq!(me_resp.status(), StatusCode::OK);
+
+        // Calling /auth/login right afterward still succeeds cleanly.
+        let login_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v2/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "email": "founder@sunpulse.example",
+                    "password": "StrongPassword!2026"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let login_resp = app.oneshot(login_req).await.unwrap();
+        assert_eq!(login_resp.status(), StatusCode::OK);
+    }
 }

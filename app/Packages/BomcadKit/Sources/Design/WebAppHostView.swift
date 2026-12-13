@@ -299,11 +299,67 @@ public final class WebAppBridge: NSObject, WKScriptMessageHandlerWithReply, WKUR
         closed = true
     }
 
+    private static let nativeEmbedBootstrapScript = #"""
+    (() => {
+      if (location.protocol !== "bomcad-app:" && location.protocol !== "bomcad-operations:") {
+        return;
+      }
+      document.documentElement.dataset.embed = "native";
+      const STYLE_ID = "bomcad-native-embed-style";
+      const CSS = `
+        :root[data-embed="native"] {
+          --topbar-height: 0px;
+          --sidebar-width: 0px;
+        }
+        :root[data-embed="native"] .topbar,
+        :root[data-embed="native"] .sidebar {
+          display: none !important;
+        }
+        :root[data-embed="native"] .app-shell {
+          grid-template-rows: minmax(0, 1fr) !important;
+          grid-template-columns: minmax(0, 1fr) var(--inspector-width) !important;
+          height: 100vh !important;
+          width: 100% !important;
+        }
+        :root[data-embed="native"] .app-shell.inspector-closed {
+          grid-template-columns: minmax(0, 1fr) !important;
+        }
+        @media (max-width: 1023px) {
+          :root[data-embed="native"] .app-shell {
+            grid-template-columns: minmax(0, 1fr) !important;
+          }
+          :root[data-embed="native"] .inspector {
+            top: 0 !important;
+          }
+        }
+      `;
+      const ensureStyle = () => {
+        document.documentElement.dataset.embed = "native";
+        if (document.getElementById(STYLE_ID)) return;
+        const style = document.createElement("style");
+        style.id = STYLE_ID;
+        style.textContent = CSS;
+        (document.head || document.documentElement).appendChild(style);
+      };
+      ensureStyle();
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", ensureStyle, { once: true });
+      }
+    })();
+    """#
+
     public func makeWebView() -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.setURLSchemeHandler(self, forURLScheme: Self.appScheme)
         configuration.setURLSchemeHandler(self, forURLScheme: Self.operationsScheme)
+        configuration.userContentController.addUserScript(
+            WKUserScript(
+                source: Self.nativeEmbedBootstrapScript,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: Self.primaryHandler)
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: Self.legacyHandler)
 
@@ -317,6 +373,7 @@ public final class WebAppBridge: NSObject, WKScriptMessageHandlerWithReply, WKUR
         components.host = "app"
         components.path = "/index.html"
         var queryItems = [
+            URLQueryItem(name: "embed", value: "native"),
             URLQueryItem(name: "area", value: config.area.rawValue),
             URLQueryItem(name: "theme", value: config.dark ? "dark" : "light"),
             URLQueryItem(name: "density", value: config.density.rawValue),
@@ -362,6 +419,7 @@ public final class WebAppBridge: NSObject, WKScriptMessageHandlerWithReply, WKUR
 
     private func contextPayload() -> [String: String] {
         [
+            "embed": "native",
             "area": config.area.rawValue,
             "route": config.route,
             "workspace": config.workspacePath ?? "",

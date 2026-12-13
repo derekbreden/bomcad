@@ -1765,20 +1765,15 @@ pub fn verify_proposal(
     let mut checks: Vec<VerificationCheck> = Vec::new();
     let mut evidence = serde_json::Map::new();
 
-    // 1. Title check
+    // 1. Title check (emitted only on failure so passing reviews surface domain checks).
     if req.title.trim().is_empty() {
         checks.push(
             VerificationCheck::fail("title_non_empty", "Proposal title must not be empty")
                 .with_code("PROP-TITLE-001"),
         );
-    } else {
-        checks.push(VerificationCheck::pass(
-            "title_non_empty",
-            format!("Title present: '{}'", req.title.trim()),
-        ));
     }
 
-    // 2. Company & plant scope check
+    // 2. Company & plant scope check (emitted only on failure).
     let actor_scope_ok = actor.can_access_scope(&req.company, req.plant.as_ref());
     if !actor_scope_ok {
         checks.push(
@@ -1792,12 +1787,10 @@ pub fn verify_proposal(
             .with_code("RBAC-SCOPE-001"),
         );
     } else {
-        let mut scope_ok = true;
         if let Some(valid_cos) = &ctx.valid_companies
             && !valid_cos.is_empty()
             && !valid_cos.contains(req.company.as_str())
         {
-            scope_ok = false;
             checks.push(
                 VerificationCheck::fail(
                     "company_exists",
@@ -1811,7 +1804,6 @@ pub fn verify_proposal(
             && !co_plants.is_empty()
             && !co_plants.contains(plant.as_str())
         {
-            scope_ok = false;
             checks.push(
                 VerificationCheck::fail(
                     "plant_belongs_to_company",
@@ -1823,18 +1815,9 @@ pub fn verify_proposal(
                 .with_code("SCOPE-PL-001"),
             );
         }
-        if scope_ok {
-            checks.push(VerificationCheck::pass(
-                "company_plant_scope",
-                match &req.plant {
-                    Some(pl) => format!("Verified scope {}/{}", req.company, pl),
-                    None => format!("Verified company scope {}", req.company),
-                },
-            ));
-        }
     }
 
-    // 3. Kind + area alignment check
+    // 3. Kind + area alignment check (emitted only on failure).
     let parsed_kind = ProposalKind::parse(&req.kind);
     match parsed_kind {
         None => {
@@ -1861,14 +1844,30 @@ pub fn verify_proposal(
             );
         }
         Some(kind) => {
-            checks.push(VerificationCheck::pass(
-                "area_kind_alignment",
-                format!("Kind '{}' aligned with workspace area '{}'", kind.as_str(), req.area),
-            ));
             evidence.insert("canonical_kind".to_string(), Value::String(kind.as_str().to_string()));
             verify_kind_payload(kind, req, actor, ctx, &mut checks, &mut evidence);
         }
     }
+
+    let proposed_by_label = get_opt_str(&req.payload, &["proposed_by_label"])
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            let name = actor.display_name.trim();
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .unwrap_or_else(|| actor.id.clone());
+    let source_label = get_opt_str(&req.payload, &["source_label"])
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| match req.source {
+            ProposalSource::Human => "Manual entry".to_string(),
+            ProposalSource::DeterministicAnalyzer => "Automated check".to_string(),
+            ProposalSource::ExternalAgent => "External tool".to_string(),
+        });
+    evidence.insert(
+        "proposed_by_label".to_string(),
+        Value::String(proposed_by_label),
+    );
+    evidence.insert("source_label".to_string(), Value::String(source_label));
 
     for extra in &ctx.extra_checks {
         checks.push(extra.clone());
@@ -2070,10 +2069,13 @@ fn verify_journal_payload(
                 .with_code("GL-LINE-003"),
         );
     } else {
-        checks.push(VerificationCheck::pass(
-            "journal_lines_valid",
-            format!("All {} journal lines have valid accounts and positive amounts", lines.len()),
-        ));
+        checks.push(
+            VerificationCheck::pass(
+                "journal_lines_valid",
+                format!("All {} journal lines have valid accounts and positive amounts", lines.len()),
+            )
+            .with_code("GL-LINE-003"),
+        );
     }
 
     evidence.insert("total_debit".to_string(), Value::String(total_dr.to_string()));
@@ -2290,13 +2292,16 @@ fn verify_bank_categorizations_payload(
     evidence.insert("total_abs_amount".to_string(), Value::String(total_abs.to_string()));
 
     if errors.is_empty() {
-        checks.push(VerificationCheck::pass(
-            "categorization_rows_valid",
-            format!(
-                "Verified {} unique bank categorization rows ({split_count} split)",
-                items.len()
-            ),
-        ));
+        checks.push(
+            VerificationCheck::pass(
+                "categorization_rows_valid",
+                format!(
+                    "Verified {} unique bank categorization rows ({split_count} split)",
+                    items.len()
+                ),
+            )
+            .with_code("BANK-CAT-003"),
+        );
     } else {
         checks.push(
             VerificationCheck::fail("categorization_rows_valid", errors.join("; "))
@@ -2320,7 +2325,10 @@ fn verify_vendor_bill_payload(
                 .with_code("BILL-VEND-001"),
         );
     } else {
-        checks.push(VerificationCheck::pass("vendor_present", "Vendor identity present"));
+        checks.push(
+            VerificationCheck::pass("vendor_present", "Vendor identity present")
+                .with_code("BILL-VEND-001"),
+        );
     }
 
     let Some(lines) = p.get("lines").and_then(Value::as_array) else {
@@ -2420,7 +2428,10 @@ fn verify_quote_payload(
                 .with_code("QUOTE-CUST-001"),
         );
     } else {
-        checks.push(VerificationCheck::pass("customer_present", "Customer identity present"));
+        checks.push(
+            VerificationCheck::pass("customer_present", "Customer identity present")
+                .with_code("QUOTE-CUST-001"),
+        );
     }
 
     let tiers_arr = p.get("tiers").and_then(Value::as_array);
@@ -2647,10 +2658,13 @@ fn verify_batch_invoices_payload(
         evidence.insert("invoice_count".to_string(), json!(invoices.len()));
         evidence.insert("grand_total".to_string(), Value::String(grand_total.to_string()));
         if errors.is_empty() {
-            checks.push(VerificationCheck::pass(
-                "batch_invoices_valid",
-                format!("Verified {} invoices totaling {grand_total}", invoices.len()),
-            ));
+            checks.push(
+                VerificationCheck::pass(
+                    "batch_invoices_valid",
+                    format!("Verified {} invoices totaling {grand_total}", invoices.len()),
+                )
+                .with_code("INV-BATCH-002"),
+            );
         } else {
             checks.push(
                 VerificationCheck::fail("batch_invoices_valid", errors.join("; "))
@@ -2665,10 +2679,13 @@ fn verify_batch_invoices_payload(
         && !ids.is_empty()
     {
         evidence.insert("target_count".to_string(), json!(ids.len()));
-        checks.push(VerificationCheck::pass(
-            "batch_invoices_valid",
-            format!("Verified batch invoice run targeting {} record(s)", ids.len()),
-        ));
+        checks.push(
+            VerificationCheck::pass(
+                "batch_invoices_valid",
+                format!("Verified batch invoice run targeting {} record(s)", ids.len()),
+            )
+            .with_code("INV-BATCH-001"),
+        );
     } else {
         checks.push(
             VerificationCheck::fail(
@@ -2699,10 +2716,13 @@ fn verify_build_payload(
             .with_code("BUILD-ITEM-001"),
         );
     } else {
-        checks.push(VerificationCheck::pass(
-            "build_item_present",
-            format!("Finished assembly item '{}' present", item.unwrap()),
-        ));
+        checks.push(
+            VerificationCheck::pass(
+                "build_item_present",
+                format!("Finished assembly item '{}' present", item.unwrap()),
+            )
+            .with_code("BUILD-ITEM-001"),
+        );
     }
 
     let qty = get_opt_dec(p, &["units", "quantity", "qty"]).unwrap_or(Decimal::ZERO);
@@ -2712,10 +2732,13 @@ fn verify_build_payload(
                 .with_code("BUILD-QTY-001"),
         );
     } else {
-        checks.push(VerificationCheck::pass(
-            "build_qty_positive",
-            format!("Build quantity {qty} > 0"),
-        ));
+        checks.push(
+            VerificationCheck::pass(
+                "build_qty_positive",
+                format!("Build quantity {qty} > 0"),
+            )
+            .with_code("BUILD-QTY-001"),
+        );
     }
 
     if let Some(serials) = p
@@ -2737,10 +2760,13 @@ fn verify_build_payload(
                 .with_code("BUILD-SER-001"),
             );
         } else {
-            checks.push(VerificationCheck::pass(
-                "build_serials_match_units",
-                format!("Serial count ({}) matches build units", serials.len()),
-            ));
+            checks.push(
+                VerificationCheck::pass(
+                    "build_serials_match_units",
+                    format!("Serial count ({}) matches build units", serials.len()),
+                )
+                .with_code("BUILD-SER-001"),
+            );
         }
     }
 
@@ -2765,10 +2791,13 @@ fn verify_build_payload(
             }
         }
         if bad.is_empty() {
-            checks.push(VerificationCheck::pass(
-                "build_components_valid",
-                format!("All {} build component line(s) valid", comps.len()),
-            ));
+            checks.push(
+                VerificationCheck::pass(
+                    "build_components_valid",
+                    format!("All {} build component line(s) valid", comps.len()),
+                )
+                .with_code("BUILD-COMP-001"),
+            );
         } else {
             checks.push(
                 VerificationCheck::fail("build_components_valid", bad.join("; "))
@@ -2792,7 +2821,10 @@ fn verify_purchase_order_payload(
                 .with_code("PO-VEND-001"),
         );
     } else {
-        checks.push(VerificationCheck::pass("po_vendor_present", "Vendor ID present"));
+        checks.push(
+            VerificationCheck::pass("po_vendor_present", "Vendor ID present")
+                .with_code("PO-VEND-001"),
+        );
     }
 
     let mut total = Decimal::ZERO;
@@ -2878,7 +2910,10 @@ fn verify_reschedule_po_payload(
     match get_opt_str(p, &["po_id"]) {
         Some(po_id) => {
             evidence.insert("po_id".to_string(), Value::String(po_id.to_string()));
-            checks.push(VerificationCheck::pass("po_id_present", format!("PO '{po_id}' identified")));
+            checks.push(
+                VerificationCheck::pass("po_id_present", format!("PO '{po_id}' identified"))
+                    .with_code("PO-RESCH-001"),
+            );
         }
         None => {
             checks.push(
@@ -2892,10 +2927,13 @@ fn verify_reschedule_po_payload(
     {
         Some(dt) => {
             evidence.insert("new_expected_delivery".to_string(), Value::String(dt.to_string()));
-            checks.push(VerificationCheck::pass(
-                "reschedule_date_valid",
-                format!("Target delivery date {dt} valid"),
-            ));
+            checks.push(
+                VerificationCheck::pass(
+                    "reschedule_date_valid",
+                    format!("Target delivery date {dt} valid"),
+                )
+                .with_code("PO-RESCH-002"),
+            );
         }
         None => {
             checks.push(
@@ -2918,7 +2956,10 @@ fn verify_cancel_po_payload(
     match get_opt_str(p, &["po_id"]) {
         Some(po_id) => {
             evidence.insert("po_id".to_string(), Value::String(po_id.to_string()));
-            checks.push(VerificationCheck::pass("po_id_present", format!("PO '{po_id}' identified")));
+            checks.push(
+                VerificationCheck::pass("po_id_present", format!("PO '{po_id}' identified"))
+                    .with_code("PO-CANC-001"),
+            );
         }
         None => {
             checks.push(
@@ -2938,10 +2979,13 @@ fn verify_reschedule_wo_payload(
     match get_opt_str(p, &["work_order_id", "wo_id"]) {
         Some(wo_id) => {
             evidence.insert("work_order_id".to_string(), Value::String(wo_id.to_string()));
-            checks.push(VerificationCheck::pass(
-                "wo_id_present",
-                format!("Work order '{wo_id}' identified"),
-            ));
+            checks.push(
+                VerificationCheck::pass(
+                    "wo_id_present",
+                    format!("Work order '{wo_id}' identified"),
+                )
+                .with_code("WO-RESCH-001"),
+            );
         }
         None => {
             checks.push(
@@ -2958,10 +3002,13 @@ fn verify_reschedule_wo_payload(
         (Some(s), Some(d)) if d >= s => {
             evidence.insert("new_planned_start".to_string(), Value::String(s.to_string()));
             evidence.insert("new_planned_due".to_string(), Value::String(d.to_string()));
-            checks.push(VerificationCheck::pass(
-                "reschedule_dates_valid",
-                format!("Work order window {s} -> {d} valid"),
-            ));
+            checks.push(
+                VerificationCheck::pass(
+                    "reschedule_dates_valid",
+                    format!("Work order window {s} -> {d} valid"),
+                )
+                .with_code("WO-RESCH-002"),
+            );
         }
         (Some(s), Some(d)) => {
             checks.push(
@@ -3016,10 +3063,13 @@ fn verify_stock_transfer_payload(
                 .with_code("STO-QTY-001"),
         );
     } else {
-        checks.push(VerificationCheck::pass(
-            "sto_qty_positive",
-            format!("Transfer quantity {qty} > 0"),
-        ));
+        checks.push(
+            VerificationCheck::pass(
+                "sto_qty_positive",
+                format!("Transfer quantity {qty} > 0"),
+            )
+            .with_code("STO-QTY-001"),
+        );
     }
 
     match (from_plant, to_plant) {
@@ -3033,10 +3083,13 @@ fn verify_stock_transfer_payload(
                     .with_code("STO-PLANT-001"),
                 );
             } else {
-                checks.push(VerificationCheck::pass(
-                    "sto_distinct_plants",
-                    format!("Transfer lane {from_company}/{fp} -> {to_company}/{tp}"),
-                ));
+                checks.push(
+                    VerificationCheck::pass(
+                        "sto_distinct_plants",
+                        format!("Transfer lane {from_company}/{fp} -> {to_company}/{tp}"),
+                    )
+                    .with_code("STO-PLANT-001"),
+                );
             }
             let fp_id = PlantId::new(fp);
             let tp_id = PlantId::new(tp);
@@ -3054,10 +3107,13 @@ fn verify_stock_transfer_payload(
                     .with_code("STO-SCOPE-001"),
                 );
             } else {
-                checks.push(VerificationCheck::pass(
-                    "sto_cross_plant_scope",
-                    "Actor authorized on both source and destination plants",
-                ));
+                checks.push(
+                    VerificationCheck::pass(
+                        "sto_cross_plant_scope",
+                        "Actor authorized on both source and destination plants",
+                    )
+                    .with_code("STO-SCOPE-001"),
+                );
             }
 
             // Verify real UNRESTRICTED stock at source plant (STRICTLY excluding ProjectQStock/Quarantine/Blocked).
@@ -3218,10 +3274,13 @@ fn verify_bom_substitute_payload(
             .with_code("SUB-PART-002"),
         );
     } else {
-        checks.push(VerificationCheck::pass(
-            "bom_substitute_parts",
-            format!("Substitute {} -> {} on {}", orig.unwrap(), sub.unwrap(), parent.unwrap()),
-        ));
+        checks.push(
+            VerificationCheck::pass(
+                "bom_substitute_parts",
+                format!("Substitute {} -> {} on {}", orig.unwrap(), sub.unwrap(), parent.unwrap()),
+            )
+            .with_code("SUB-PART-001"),
+        );
     }
 
     if let Some(qty_per) = get_opt_dec(p, &["qty_per"]) {
@@ -3234,10 +3293,13 @@ fn verify_bom_substitute_payload(
                 .with_code("SUB-QTY-001"),
             );
         } else {
-            checks.push(VerificationCheck::pass(
-                "bom_substitute_qty_per",
-                format!("qty_per {qty_per} > 0"),
-            ));
+            checks.push(
+                VerificationCheck::pass(
+                    "bom_substitute_qty_per",
+                    format!("qty_per {qty_per} > 0"),
+                )
+                .with_code("SUB-QTY-001"),
+            );
         }
     }
 
@@ -3311,10 +3373,13 @@ fn verify_invoice_block_payload(
     match get_opt_str(p, &["invoice_id"]) {
         Some(inv_id) => {
             evidence.insert("invoice_id".to_string(), Value::String(inv_id.to_string()));
-            checks.push(VerificationCheck::pass(
-                "invoice_id_present",
-                format!("Invoice '{inv_id}' identified"),
-            ));
+            checks.push(
+                VerificationCheck::pass(
+                    "invoice_id_present",
+                    format!("Invoice '{inv_id}' identified"),
+                )
+                .with_code("AP-BLK-001"),
+            );
         }
         None => {
             checks.push(
@@ -3332,10 +3397,13 @@ fn verify_invoice_block_payload(
     evidence.insert("discrepancy_count".to_string(), json!(reason_count));
 
     if reason_count > 0 {
-        checks.push(VerificationCheck::pass(
-            "block_evidence_present",
-            format!("Recorded {reason_count} concrete 3-way match / schema discrepancy item(s)"),
-        ));
+        checks.push(
+            VerificationCheck::pass(
+                "block_evidence_present",
+                format!("Recorded {reason_count} concrete 3-way match / schema discrepancy item(s)"),
+            )
+            .with_code("AP-BLK-002"),
+        );
     } else {
         checks.push(
             VerificationCheck::fail(
@@ -3359,10 +3427,13 @@ fn verify_sap_repair_payload(
     match code {
         Some(c) => {
             evidence.insert("anomaly_code".to_string(), Value::String(c.to_string()));
-            checks.push(VerificationCheck::pass(
-                "sap_anomaly_identified",
-                format!("SAP repair targets anomaly '{c}'"),
-            ));
+            checks.push(
+                VerificationCheck::pass(
+                    "sap_anomaly_identified",
+                    format!("SAP repair targets anomaly '{c}'"),
+                )
+                .with_code("SAP-REP-001"),
+            );
         }
         None => {
             checks.push(
@@ -3378,10 +3449,13 @@ fn verify_sap_repair_payload(
     match record_key {
         Some(rk) => {
             evidence.insert("record_key".to_string(), Value::String(rk.to_string()));
-            checks.push(VerificationCheck::pass(
-                "sap_target_record_present",
-                format!("Target SAP record '{rk}' identified"),
-            ));
+            checks.push(
+                VerificationCheck::pass(
+                    "sap_target_record_present",
+                    format!("Target SAP record '{rk}' identified"),
+                )
+                .with_code("SAP-REP-002"),
+            );
         }
         None => {
             checks.push(
@@ -3406,10 +3480,13 @@ fn verify_eco_proposal_payload(
     match eco_ref {
         Some(r) => {
             evidence.insert("eco_reference".to_string(), Value::String(r.to_string()));
-            checks.push(VerificationCheck::pass(
-                "eco_target_present",
-                format!("ECO target '{r}' identified"),
-            ));
+            checks.push(
+                VerificationCheck::pass(
+                    "eco_target_present",
+                    format!("ECO target '{r}' identified"),
+                )
+                .with_code("ECO-TGT-001"),
+            );
         }
         None => {
             checks.push(
@@ -3434,10 +3511,13 @@ fn verify_eco_proposal_payload(
             .with_code("ECO-RSN-001"),
         );
     } else {
-        checks.push(VerificationCheck::pass(
-            "eco_rationale_present",
-            "ECO engineering rationale / change list present",
-        ));
+        checks.push(
+            VerificationCheck::pass(
+                "eco_rationale_present",
+                "ECO engineering rationale / change list present",
+            )
+            .with_code("ECO-RSN-001"),
+        );
     }
 
     // Optional real 3D `bomcad-fit` verification when ECO attaches CAD geometry.
@@ -3508,6 +3588,43 @@ fn run_fit_verification_gate(
             );
         }
     }
+}
+
+fn parse_sequential_prop_number(id: &str) -> Option<u64> {
+    let rest = id.strip_prefix("PROP-")?;
+    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+        rest.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
+fn collect_known_proposal_ids(
+    in_memory: &BTreeMap<String, ProposalRecord>,
+    store: &dyn EventStore,
+) -> BTreeSet<String> {
+    let mut ids: BTreeSet<String> = in_memory.keys().cloned().collect();
+    if let Ok(events) = store.query(&EventFilter {
+        aggregate_type: Some(PROPOSAL_AGGREGATE_TYPE.to_string()),
+        event_type: Some(EVENT_PROPOSAL_CREATED.to_string()),
+        ..Default::default()
+    }) {
+        for ev in events {
+            if !ev.aggregate_id.is_empty() {
+                ids.insert(ev.aggregate_id);
+            }
+        }
+    }
+    ids
+}
+
+fn next_sequential_prop_number(known_ids: &BTreeSet<String>) -> u64 {
+    let max_num = known_ids
+        .iter()
+        .filter_map(|id| parse_sequential_prop_number(id))
+        .max()
+        .unwrap_or(0);
+    max_num.max(known_ids.len() as u64) + 1
 }
 
 /// Unified event-sourced cross-domain proposal bus across Books, Operations, and Engineering.
@@ -3648,15 +3765,29 @@ impl ProposalBus {
             filtered
         };
 
-        let id = req
+        let explicit_id = req
             .id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("PROP-{}", Uuid::now_v7()));
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
 
-        if self.proposals.contains_key(&id) {
-            return Err(ErpError::Validation(format!("duplicate proposal id '{id}'")));
-        }
+        let (initial_id, auto_seq_start) = match explicit_id {
+            Some(id) => {
+                if self.proposals.contains_key(&id) {
+                    return Err(ErpError::Validation(format!("duplicate proposal id '{id}'")));
+                }
+                (id, None)
+            }
+            None => {
+                let known_ids = collect_known_proposal_ids(&self.proposals, store);
+                let mut seq = next_sequential_prop_number(&known_ids);
+                while known_ids.contains(&format!("PROP-{seq:04}")) {
+                    seq += 1;
+                }
+                (format!("PROP-{seq:04}"), Some(seq))
+            }
+        };
 
         let verification = verify_proposal(&req, actor, ctx);
         let status = if verification.passed {
@@ -3669,62 +3800,88 @@ impl ProposalBus {
             .map(|k| k.as_str().to_string())
             .unwrap_or_else(|| req.kind.trim().to_string());
 
-        let deep_link = build_proposal_deep_link(
-            req.area,
-            &req.company,
-            req.plant.as_ref(),
-            &id,
-            &kind_str,
-            req.tenant_slug.as_deref(),
-        );
+        let mut candidate_id = initial_id;
+        let mut next_seq = auto_seq_start.map(|s| s + 1);
+        let max_attempts: usize = if next_seq.is_some() { 64 } else { 1 };
+        let mut final_record: Option<ProposalRecord> = None;
 
-        let record = ProposalRecord::draft(
-            req.area,
-            kind_str,
-            req.company.clone(),
-            req.title,
-            req.summary,
-            req.source,
-            actor.id.clone(),
-            req.payload,
-        )
-        .with_id(id.clone())
-        .with_plant(req.plant.clone())
-        .with_required_roles(required_roles)
-        .with_verification(verification)
-        .with_deep_link(deep_link)
-        .with_status(status);
-
-        // Emit `proposal.created` with top-level `verification_passed` so `TenantDb`'s atomic
-        // `proj_proposals` projection indexes `verification_passed` accurately.
-        let mut event_payload = serde_json::to_value(&record)?;
-        if let Some(obj) = event_payload.as_object_mut() {
-            obj.insert(
-                "verification_passed".to_string(),
-                Value::Bool(record.verification.as_ref().is_some_and(|v| v.passed)),
+        for attempt in 0..max_attempts {
+            let deep_link = build_proposal_deep_link(
+                req.area,
+                &req.company,
+                req.plant.as_ref(),
+                &candidate_id,
+                &kind_str,
+                req.tenant_slug.as_deref(),
             );
-        }
 
-        let env = EventEnvelope::new(
-            record.company.clone(),
-            record.plant.clone(),
-            &actor.id,
-            &self.writer_id,
-            PROPOSAL_AGGREGATE_TYPE,
-            &record.id,
-            EVENT_PROPOSAL_CREATED,
-            event_payload,
-        );
+            let record = ProposalRecord::draft(
+                req.area,
+                kind_str.clone(),
+                req.company.clone(),
+                req.title.clone(),
+                req.summary.clone(),
+                req.source,
+                actor.id.clone(),
+                req.payload.clone(),
+            )
+            .with_id(candidate_id.clone())
+            .with_plant(req.plant.clone())
+            .with_required_roles(required_roles.clone())
+            .with_verification(verification.clone())
+            .with_deep_link(deep_link)
+            .with_status(status);
 
-        match store.append_expected(PROPOSAL_AGGREGATE_TYPE, &record.id, 0, &[env]) {
-            Ok(_) => {}
-            Err(ErpError::ConcurrencyConflict { .. }) => {
-                return Err(ErpError::Validation(format!("duplicate proposal id '{id}'")));
+            // Emit `proposal.created` with top-level `verification_passed` so `TenantDb`'s atomic
+            // `proj_proposals` projection indexes `verification_passed` accurately.
+            let mut event_payload = serde_json::to_value(&record)?;
+            if let Some(obj) = event_payload.as_object_mut() {
+                obj.insert(
+                    "verification_passed".to_string(),
+                    Value::Bool(record.verification.as_ref().is_some_and(|v| v.passed)),
+                );
             }
-            Err(e) => return Err(e),
+
+            let env = EventEnvelope::new(
+                record.company.clone(),
+                record.plant.clone(),
+                &actor.id,
+                &self.writer_id,
+                PROPOSAL_AGGREGATE_TYPE,
+                &record.id,
+                EVENT_PROPOSAL_CREATED,
+                event_payload,
+            );
+
+            match store.append_expected(PROPOSAL_AGGREGATE_TYPE, &record.id, 0, &[env]) {
+                Ok(_) => {
+                    final_record = Some(record);
+                    break;
+                }
+                Err(ErpError::ConcurrencyConflict { .. }) => {
+                    if let Some(seq) = next_seq.as_mut() {
+                        if attempt + 2 < max_attempts {
+                            candidate_id = format!("PROP-{:04}", *seq);
+                            *seq += 1;
+                        } else {
+                            let hex = Uuid::now_v7().to_string().replace('-', "");
+                            candidate_id =
+                                format!("PROP-{}", &hex[hex.len() - 8..].to_ascii_uppercase());
+                        }
+                        continue;
+                    }
+                    return Err(ErpError::Validation(format!(
+                        "duplicate proposal id '{candidate_id}'"
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
         }
 
-        self.proposals.insert(id, record.clone());
+        let record = final_record.ok_or_else(|| {
+            ErpError::Validation(format!("duplicate proposal id '{candidate_id}'"))
+        })?;
+        self.proposals.insert(record.id.clone(), record.clone());
         Ok(record)
     }
 
@@ -9252,5 +9409,138 @@ mod tests {
             .execute(&store, &p_cancel_po.id, &admin)
             .expect("execute cancel po");
         assert_eq!(ex3.status, crate::queue::ProposalStatus::Executed);
+    }
+
+    #[test]
+    fn sequential_human_grade_ids_and_coded_domain_checks() {
+        let store = InMemoryEventStore::new();
+        let mut bus = ProposalBus::new();
+        let agent = agent_actor("US01");
+        let valid_accts: BTreeSet<String> = ["1100", "6320"].into_iter().map(String::from).collect();
+        let ctx = VerificationContext {
+            valid_accounts: Some(valid_accts),
+            store: Some(&store),
+            ..Default::default()
+        };
+
+        // 1. Omitted ID produces sequential PROP-0001 with domain checks carrying explicit codes
+        //    and ZERO plumbing checks ("title_non_empty", "company_plant_scope", "area_kind_alignment").
+        let p1 = bus
+            .propose(
+                &store,
+                &agent,
+                StageProposalRequest {
+                    id: None,
+                    area: WorkspaceArea::Books,
+                    kind: "journal".into(),
+                    company: CompanyCode::new("US01"),
+                    plant: None,
+                    title: "Record cutting oil purchase".into(),
+                    summary: "DR 6320 / CR 1100".into(),
+                    source: ProposalSource::ExternalAgent,
+                    required_roles: vec![],
+                    payload: json!({
+                        "posting_date": "2026-06-15",
+                        "lines": [
+                            { "account": "6320", "debit": "75.00", "credit": "0" },
+                            { "account": "1100", "debit": "0", "credit": "75.00" }
+                        ]
+                    }),
+                    tenant_slug: Some("acme".into()),
+                },
+                &ctx,
+            )
+            .expect("stage p1");
+        assert_eq!(p1.id, "PROP-0001");
+        assert_eq!(p1.status, ProposalStatus::PendingApproval);
+        let ver1 = p1.verification.as_ref().unwrap();
+        assert!(ver1.passed);
+        assert!(!ver1.checks.is_empty());
+        for chk in &ver1.checks {
+            assert!(
+                chk.code.as_deref().is_some_and(|c| !c.is_empty()),
+                "every check must carry a semantic code: {chk:?}"
+            );
+            assert!(
+                !matches!(
+                    chk.name.as_str(),
+                    "title_non_empty" | "company_plant_scope" | "area_kind_alignment"
+                ),
+                "passing plumbing check should not clutter user-facing checks: {chk:?}"
+            );
+        }
+        assert_eq!(ver1.evidence["proposed_by_label"], "External Agent");
+        assert_eq!(ver1.evidence["source_label"], "External tool");
+
+        // 2. Second proposal on a fresh bus (even without replay) advances cleanly to PROP-0002.
+        let mut fresh_bus = ProposalBus::new();
+        let p2 = fresh_bus
+            .propose(
+                &store,
+                &agent,
+                StageProposalRequest {
+                    id: None,
+                    area: WorkspaceArea::Operations,
+                    kind: "purchase_order".into(),
+                    company: CompanyCode::new("US01"),
+                    plant: Some(PlantId::new("US-01")),
+                    title: "Order 6061 bar stock".into(),
+                    summary: "10 bars @ $42.50".into(),
+                    source: ProposalSource::DeterministicAnalyzer,
+                    required_roles: vec![],
+                    payload: json!({
+                        "vendor_id": "V-STEEL",
+                        "lines": [
+                            { "part_id": "BAR-6061", "quantity": "10", "unit_cost": "42.50" }
+                        ]
+                    }),
+                    tenant_slug: Some("acme".into()),
+                },
+                &ctx,
+            )
+            .expect("stage p2");
+        assert_eq!(p2.id, "PROP-0002");
+        let ver2 = p2.verification.as_ref().unwrap();
+        assert!(ver2.passed);
+        assert!(ver2.checks.iter().all(|c| c.code.is_some()));
+        assert_eq!(ver2.evidence["source_label"], "Automated check");
+
+        // 3. Failing title / area alignment STILL emits coded failure checks and blocks approval.
+        let bad = fresh_bus
+            .propose(
+                &store,
+                &agent,
+                StageProposalRequest {
+                    id: None,
+                    area: WorkspaceArea::Engineering,
+                    kind: "journal".into(),
+                    company: CompanyCode::new("US01"),
+                    plant: None,
+                    title: "   ".into(),
+                    summary: "Missing title + wrong area".into(),
+                    source: ProposalSource::Human,
+                    required_roles: vec![],
+                    payload: json!({ "lines": [] }),
+                    tenant_slug: None,
+                },
+                &ctx,
+            )
+            .expect("stage bad draft");
+        assert_eq!(bad.id, "PROP-0003");
+        assert_eq!(bad.status, ProposalStatus::Draft);
+        let bad_ver = bad.verification.as_ref().unwrap();
+        assert!(!bad_ver.passed);
+        assert!(
+            bad_ver
+                .checks
+                .iter()
+                .any(|c| c.name == "title_non_empty" && !c.passed && c.code.as_deref() == Some("PROP-TITLE-001"))
+        );
+        assert!(
+            bad_ver
+                .checks
+                .iter()
+                .any(|c| c.name == "area_kind_alignment" && !c.passed && c.code.as_deref() == Some("PROP-AREA-001"))
+        );
     }
 }

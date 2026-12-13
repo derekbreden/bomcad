@@ -509,7 +509,8 @@ pub fn authorized_tenant_slugs(
 }
 
 const ALLOWED_METHODS_HEADER: &str = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
-const ALLOWED_HEADERS_HEADER: &str = "Authorization, Content-Type, X-Request-Id, Idempotency-Key";
+const ALLOWED_HEADERS_HEADER: &str =
+    "Authorization, Content-Type, If-Match, X-Request-Id, Idempotency-Key";
 
 /// Strict exact-match CORS middleware for all `/api/v2/*` routes.
 ///

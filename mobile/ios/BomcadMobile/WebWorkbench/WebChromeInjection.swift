@@ -48,6 +48,7 @@ enum WebChromeInjection {
           const MAX_BLOB_BYTES = \(maxBytes);
 
           document.documentElement.setAttribute("data-native-shell", "ios");
+          document.documentElement.dataset.embed = "native";
 
           function post(payload) {
             try {
@@ -130,8 +131,37 @@ enum WebChromeInjection {
             }));
           } catch (_) {}
 
-          // 1. Single-hierarchy CSS: hide duplicated legacy web/erp chrome while respecting web/app layout.
+          // 1. Single-hierarchy CSS: hide duplicated web/app (.topbar, .sidebar) and legacy web/erp chrome.
           const styleText = `
+            :root[data-embed="native"] {
+              --topbar-height: 0px !important;
+              --sidebar-width: 0px !important;
+            }
+            :root[data-embed="native"] .topbar,
+            :root[data-embed="native"] .sidebar { display: none !important; }
+            :root[data-embed="native"] .app-shell {
+              grid-template-rows: minmax(0, 1fr) !important;
+              grid-template-columns: minmax(0, 1fr) var(--inspector-width) !important;
+              height: 100dvh !important;
+              min-height: 100dvh !important;
+              width: 100% !important;
+            }
+            :root[data-embed="native"] .app-shell.inspector-closed {
+              grid-template-columns: minmax(0, 1fr) !important;
+            }
+            @media (max-width: 1023px) {
+              :root[data-embed="native"] .app-shell {
+                grid-template-columns: minmax(0, 1fr) !important;
+              }
+              :root[data-embed="native"] .inspector {
+                top: 0 !important;
+              }
+            }
+            :root[data-embed="native"] .main-pane {
+              width: 100% !important;
+              max-width: 100% !important;
+              padding-bottom: max(24px, env(safe-area-inset-bottom)) !important;
+            }
             .erp-shell > header.topbar { display: none !important; }
             #sidebar, #nav-scrim { display: none !important; }
             .workbench-body { height: 100dvh !important; min-height: 100dvh !important; flex: 1 1 auto !important; }
@@ -146,6 +176,7 @@ enum WebChromeInjection {
           `;
 
           function ensureStyle() {
+            document.documentElement.dataset.embed = "native";
             if (document.getElementById("bomcad-ios-shell-style")) return;
             const style = document.createElement("style");
             style.id = "bomcad-ios-shell-style";
@@ -178,6 +209,9 @@ enum WebChromeInjection {
               localStorage.setItem("bomcad.erp.themeMode", nextMode);
               localStorage.setItem("bomcad.erp.theme", resolvedTheme);
 
+              window.dispatchEvent(new CustomEvent("bomcad:display", {
+                detail: { theme: resolvedTheme, appearance: nextMode, density: nextDensity }
+              }));
               window.dispatchEvent(new CustomEvent("bomcad:display-change", {
                 detail: { theme: resolvedTheme, appearance: nextMode, density: nextDensity }
               }));
@@ -206,6 +240,25 @@ enum WebChromeInjection {
           function applyPendingBooksVault() {
             if (typeof pendingBooksVault !== "string" || !pendingBooksVault) return false;
             const target = pendingBooksVault;
+            if (document.querySelector(".app-shell")) {
+              try {
+                localStorage.setItem("bomcad.tenant", target);
+              } catch (_) {}
+              const scopeSel = document.querySelector(".scope-select");
+              if (scopeSel) {
+                const hasOpt = Array.from(scopeSel.options || []).some(function (o) { return o.value === target; });
+                if (hasOpt && scopeSel.value !== target) {
+                  scopeSel.value = target;
+                  scopeSel.dispatchEvent(new Event("change", { bubbles: true }));
+                }
+              }
+              window.dispatchEvent(new CustomEvent("bomcad:route", {
+                detail: { tenant: target }
+              }));
+              pendingBooksVault = null;
+              lastVault = target;
+              return true;
+            }
             const sel = document.getElementById("books-vault-select") || document.getElementById("books-choose-company");
             if (sel) {
               const hasOption = Array.from(sel.options || []).some(function (o) { return o.value === target; });
@@ -257,7 +310,8 @@ enum WebChromeInjection {
             applyPendingEntityFilter();
 
             if (pendingBooksVault === null) {
-              const booksSel = document.getElementById("books-vault-select") || document.getElementById("books-choose-company");
+              const scopeSel = document.querySelector(".scope-select");
+              const booksSel = scopeSel || document.getElementById("books-vault-select") || document.getElementById("books-choose-company");
               if (booksSel && booksSel.value && booksSel.value !== lastVault) {
                 lastVault = booksSel.value;
                 const opt = booksSel.selectedOptions && booksSel.selectedOptions[0];
@@ -266,6 +320,19 @@ enum WebChromeInjection {
                   vault: lastVault,
                   company: opt ? opt.textContent : ""
                 });
+              } else if (!booksSel && document.querySelector(".app-shell")) {
+                let storedTenant = "";
+                try {
+                  storedTenant = (localStorage.getItem("bomcad.tenant") || "").trim();
+                } catch (_) {}
+                if (storedTenant && storedTenant !== lastVault) {
+                  lastVault = storedTenant;
+                  post({
+                    type: "booksVaultChanged",
+                    vault: lastVault,
+                    company: ""
+                  });
+                }
               } else if (!booksSel) {
                 const staticEl = document.querySelector(".books-company-static[data-vault]");
                 const staticVault = staticEl ? (staticEl.getAttribute("data-vault") || "").trim() : "";
@@ -315,6 +382,9 @@ enum WebChromeInjection {
               if (window.location.hash !== normalized) {
                 window.location.hash = normalized;
               }
+              window.dispatchEvent(new CustomEvent("bomcad:route", {
+                detail: { route: normalized.slice(1) }
+              }));
               if (isBooksHash(normalized)) {
                 applyPendingBooksVault();
               } else if (isOperationsHash(normalized)) {
@@ -363,7 +433,8 @@ enum WebChromeInjection {
 
           document.addEventListener("change", function (ev) {
             if (!ev.target) return;
-            if (ev.target.id === "books-vault-select" || ev.target.id === "books-choose-company") {
+            const isScopeSelect = Boolean(ev.target.classList && ev.target.classList.contains("scope-select"));
+            if (isScopeSelect || ev.target.id === "books-vault-select" || ev.target.id === "books-choose-company") {
               if (ev.isTrusted) {
                 pendingBooksVault = null;
               }

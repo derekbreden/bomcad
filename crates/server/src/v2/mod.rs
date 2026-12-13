@@ -60,6 +60,10 @@ pub fn v2_nested_router(state: Arc<V2State>) -> Router {
             "/tenants",
             get(tenants_routes::list_tenants).post(tenants_routes::create_tenant),
         )
+        .route(
+            "/tenants/seed-sample",
+            post(tenants_routes::seed_sample_tenant),
+        )
         .route("/tenants/{tenant}", get(tenants_routes::get_tenant))
         .route(
             "/tenants/{tenant}/overview",
