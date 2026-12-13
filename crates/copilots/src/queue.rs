@@ -21,7 +21,7 @@ use bomcad_erp_core::{
     EventFilter, EventId, EventStore, FiscalPeriod, JournalEntry, Money, PartId, PeriodStatus,
     Permission, PlantId, Role, StorageLocation, Unit, VendorId, accounts,
 };
-use bomcad_finance::FinanceEngine;
+use bomcad_finance::{FinanceEngine, MatchedPurchase};
 use bomcad_fit::CONTACT_RESIDUE_MM3;
 use bomcad_procure::{
     MatchTolerance, PoLine, PurchaseOrder, ThreeWayMatchResult, VendorInvoice,
@@ -1994,6 +1994,12 @@ fn execute_default_action(
                 journal_entry_preview.id.clone()
             };
 
+            let journal_version = store.query(&EventFilter {
+                aggregate_type: Some("journal".into()),
+                aggregate_id: Some(effective_je_id.clone()),
+                ..Default::default()
+            })?.len() as u64;
+
             // Pre-validate the GL journal invariants against a non-mutating staging overlay BEFORE
             // touching the Purchase Order so failed GL validation never mutates PO subledger state.
             let mut precheck_entry = (**journal_entry_preview).clone();
@@ -2003,10 +2009,7 @@ fn execute_default_action(
             let dry_staging = StagingEventStore::new(store);
             finance.post_journal(&dry_staging, actor, precheck_entry)?;
 
-            // Query the current aggregate version of `("po", po_id)` BEFORE replaying the PO so
-            // `store.append_expected("po", po_id, expected_po_version, &staged_batch)` atomically
-            // guards `[po.invoice_matched, journal.posted]` against concurrent PostApInvoice
-            // proposals racing on the same PO.
+            // Read the order version before replay so the final commit rejects a stale match.
             let expected_po_version = store
                 .query(&EventFilter {
                     aggregate_type: Some("po".to_string()),
@@ -2021,7 +2024,7 @@ fn execute_default_action(
             )?;
             let tol = resolve_approved_tolerance(proposal, &po, vendor_invoice, *total_ppv)?;
             let commit_staging = StagingEventStore::new(store);
-            let (posted_journal, po_match_event_id) = match match_and_post_vendor_invoice(
+            let (bill, po_match_event_id) = match match_and_post_vendor_invoice(
                 &mut po,
                 vendor_invoice,
                 &tol,
@@ -2063,8 +2066,25 @@ fn execute_default_action(
                     let po_ev_id = journal_entry.source_event_id;
                     journal_entry.id = effective_je_id.clone();
                     commit_staging.rewrite_po_matched_journal_id(&effective_je_id);
-                    let posted = finance.post_journal(&commit_staging, actor, journal_entry)?;
-                    (posted, po_ev_id)
+                    let purchase = MatchedPurchase {
+                        vendor_id: vendor_id.clone(),
+                        po_id: po_id.clone(),
+                        invoice_number: invoice_id.clone(),
+                        due_date: proposal.evidence.get("due_date")
+                            .map(|v| serde_json::from_value(v.clone()))
+                            .transpose()?.flatten(),
+                    };
+                    let (bill, events) = finance.prepare_matched_ap_invoice(
+                        &commit_staging,
+                        actor,
+                        journal_entry,
+                        purchase,
+                        proposal.evidence["seller_name"].as_str(),
+                        proposal.evidence["seller_tax_id"].as_str(),
+                        vendor_invoice.fx_rate_to_functional,
+                    )?;
+                    commit_staging.append(&events)?;
+                    (bill, po_ev_id)
                 }
                 ThreeWayMatchResult::Blocked { reasons, .. } => {
                     let summary: Vec<String> = reasons.iter().map(ToString::to_string).collect();
@@ -2078,7 +2098,14 @@ fn execute_default_action(
             };
 
             let staged_batch = commit_staging.into_staged();
-            store.append_expected("po", po_id, expected_po_version, &staged_batch)?;
+            store.append_expected_all(
+                &[
+                    ("po", po_id, expected_po_version),
+                    ("ap", &bill.invoice_id, 0),
+                    ("journal", &effective_je_id, journal_version),
+                ],
+                &staged_batch,
+            )?;
 
             Ok(serde_json::json!({
                 "action": "post_ap_invoice",
@@ -2087,8 +2114,10 @@ fn execute_default_action(
                 "po_id": po_id,
                 "vendor_id": vendor_id,
                 "format": format,
-                "journal_entry_id": posted_journal.entry.id,
-                "journal_event_id": posted_journal.event_id,
+                "ap_invoice_id": bill.invoice_id,
+                "ap_event_id": bill.subledger_event_id,
+                "journal_entry_id": bill.journal.entry.id,
+                "journal_event_id": bill.journal.event_id,
                 "po_match_event_id": po_match_event_id,
                 "po_invoice_matched": true,
                 "balanced": true,
@@ -2850,9 +2879,7 @@ impl CopilotOperationsProjection {
     }
 }
 
-/// Non-mutating staging overlay over an [`EventStore`] used to validate and stage multi-aggregate
-/// subledger + GL writes (`po.invoice_matched` + `journal.posted`) before committing them in a
-/// single atomic `store.append(&batch)` call.
+/// Validate the match, payable and journal against one overlay before committing the batch.
 struct StagingEventStore<'a> {
     inner: &'a dyn EventStore,
     staged: Mutex<Vec<EventEnvelope>>,

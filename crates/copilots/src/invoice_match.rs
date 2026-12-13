@@ -169,6 +169,7 @@ struct ParsedInvoiceData {
     document_kind: ParsedDocumentKind,
     po_id: Option<String>,
     invoice_date: NaiveDate,
+    due_date: Option<NaiveDate>,
     currency: Currency,
     fx_rate: Option<Decimal>,
     seller_tax_id: Option<String>,
@@ -431,6 +432,7 @@ fn run_invoice_match_with_parsed(
                     fiscal_uuid.clone(),
                     seller_name.clone(),
                     seller_tax_id.clone(),
+                    parsed_opt.as_ref().and_then(|p| p.due_date),
                     false,
                 )?;
                 return Ok(InvoiceMatchCopilotReport {
@@ -463,6 +465,7 @@ fn run_invoice_match_with_parsed(
                     fiscal_uuid.clone(),
                     seller_name.clone(),
                     seller_tax_id.clone(),
+                    parsed_opt.as_ref().and_then(|p| p.due_date),
                     true,
                 )?;
                 return Ok(InvoiceMatchCopilotReport {
@@ -653,6 +656,7 @@ fn enqueue_post_ap_proposal(
     fiscal_uuid: Option<String>,
     seller_name: Option<String>,
     seller_tax_id: Option<String>,
+    due_date: Option<NaiveDate>,
     has_variance: bool,
 ) -> ErpResult<ApprovalProposal> {
     journal_entry.validate_balanced()?;
@@ -685,6 +689,7 @@ fn enqueue_post_ap_proposal(
     let evidence = serde_json::json!({
         "format": format,
         "invoice_id": &vi.invoice_id,
+        "due_date": due_date,
         "po_id": &vi.po_id,
         "vendor_id": &vi.vendor_id,
         "seller_name": &seller_name,
@@ -903,6 +908,7 @@ fn parsed_from_tax_invoice(inv: &TaxInvoice, explicit_fx: Option<Decimal>) -> Pa
         document_kind,
         po_id: inv.reference_po.clone(),
         invoice_date: inv.issue_datetime.date_naive(),
+        due_date: Some(inv.due_date),
         currency: inv.currency,
         fx_rate: explicit_fx,
         seller_tax_id: (!inv.seller.tax_id.trim().is_empty()).then(|| inv.seller.tax_id.clone()),
@@ -1116,6 +1122,7 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
     let mut saw_credit_note_type_code = false;
     let mut saw_credit_note_line = false;
     let mut issue_date = fallback_date;
+    let mut due_date = None;
     let mut currency = Currency::EUR;
     let mut po_id: Option<String> = None;
     let mut seller_tax_id: Option<String> = None;
@@ -1222,6 +1229,10 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
                         [_root, "CreditNoteTypeCode"] => {
                             doc_type_code = Some(text);
                             saw_credit_note_type_code = true;
+                        }
+                        [_root, "DueDate"] => {
+                            due_date = Some(NaiveDate::parse_from_str(&text, "%Y-%m-%d")
+                                .map_err(|_| "invalid UBL DueDate".to_string())?);
                         }
                         [_root, "IssueDate"] => {
                             if let Ok(d) = NaiveDate::parse_from_str(&text, "%Y-%m-%d") {
@@ -1656,6 +1667,7 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
         document_kind,
         po_id,
         invoice_date: issue_date,
+        due_date,
         currency,
         fx_rate: None,
         seller_tax_id,
@@ -1953,6 +1965,7 @@ fn parse_cfdi_invoice_xml(
         invoice_id,
         document_kind,
         po_id: None,
+        due_date: None,
         invoice_date,
         currency,
         fx_rate,

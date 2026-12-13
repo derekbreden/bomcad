@@ -3825,7 +3825,8 @@ fn regression_rt4_p3_p0_01_approval_queue_blocks_cross_company_sap_repairs_and_a
 fn regression_rt4_p3_p0_03_post_ap_invoice_distinct_vendors_and_atomic_gl_rollback() {
     use bomcad_erp_core::{accounts, FiscalPeriod, JournalEntry, JournalLine, Money};
 
-    let store = InMemoryEventStore::new();
+    let directory = TempDir::new().unwrap();
+    let store = JsonlSqliteStore::open(directory.path()).unwrap();
     let mut queue = ApprovalQueue::new();
     let agent = global_agent_actor();
     let accountant = human_actor("acc-de", vec![Role::Accountant], vec!["DE01"]);
@@ -3905,7 +3906,11 @@ fn regression_rt4_p3_p0_03_post_ap_invoice_distinct_vendors_and_atomic_gl_rollba
             summary: "Shared invoice number across distinct vendors".into(),
             severity: ProposalSeverity::Info,
             required_human_roles: vec![Role::Accountant],
-            evidence: serde_json::json!({}),
+            evidence: if vendor == &vendor_a {
+                serde_json::json!({"due_date":"2026-06-20", "seller_name":"Company A"})
+            } else {
+                serde_json::json!({})
+            },
             action_payload: ProposalAction::PostApInvoice {
                 invoice_id: "INV-2026-001".into(),
                 po_id: po.id.clone(),
@@ -3993,6 +3998,89 @@ fn regression_rt4_p3_p0_03_post_ap_invoice_distinct_vendors_and_atomic_gl_rollba
         .unwrap();
     assert_eq!(tb.total_debits, tb.total_credits);
     assert_eq!(tb.total_debits, dec("1100.00"));
+    let posted_a = exec_a.execution_result.as_ref().unwrap();
+    let posted_b = exec_b.execution_result.as_ref().unwrap();
+    let bill_a = posted_a["ap_invoice_id"].as_str().unwrap();
+    let bill_b = posted_b["ap_invoice_id"].as_str().unwrap();
+    assert_ne!(bill_a, bill_b);
+    let as_of = d(2026, 6, 30);
+    let finance = bomcad_finance::FinanceEngine::default();
+    let check = |store: &dyn EventStore, unpaid_a: Decimal| {
+        let items = finance.open_ap_items(store, &de, as_of).unwrap();
+        let trial = finance.trial_balance(store, &de, as_of).unwrap();
+        assert!(trial.is_balanced);
+        let total = items.iter().map(|i| i.open_functional_amount).sum::<Decimal>();
+        assert_eq!(total, -trial.account_debit_minus_credit(accounts::ACCOUNTS_PAYABLE));
+        assert_eq!(total, unpaid_a + dec("600"));
+        assert_eq!(items.len(), if unpaid_a.is_zero() { 1 } else { 2 });
+        let b = items.iter().find(|i| i.invoice_id == bill_b).unwrap();
+        assert_eq!(b.open_amount, dec("600"));
+        let purchase = b.purchase.as_ref().unwrap();
+        assert_eq!(purchase.vendor_id, vendor_b);
+        assert_eq!(purchase.invoice_number, "INV-2026-001");
+        assert_eq!(purchase.po_id, po_b.id);
+        assert_eq!(b.days_past_due, 0);
+        if !unpaid_a.is_zero() {
+            let a = items.iter().find(|i| i.invoice_id == bill_a).unwrap();
+            assert_eq!(a.open_amount, unpaid_a);
+            assert_eq!(a.purchase.as_ref().unwrap().vendor_id, vendor_a);
+            assert_eq!(a.counterparty_name, "Company A");
+            assert_eq!(a.days_past_due, 10);
+        }
+    };
+
+    check(&store, dec("500"));
+    assert_eq!(store.query(&EventFilter {
+        event_type: Some("ap.invoice_posted".into()),
+        ..Default::default()
+    }).unwrap().len(), 2);
+    let payment = |id: &str, amount: &str, day: u32| bomcad_finance::ApPaymentRequest {
+        payment_id: id.into(),
+        company: de.clone(),
+        invoice_id: bill_a.into(),
+        payment_date: d(2026, 6, day),
+        amount: dec(amount),
+        currency: Currency::EUR,
+        fx_rate_to_functional: Decimal::ONE,
+        cash_account: None,
+        reference: "INV-2026-001".into(),
+    };
+    let mut ambiguous = payment("ambiguous", "500", 5);
+    ambiguous.invoice_id = "INV-2026-001".into();
+    assert!(finance.post_ap_payment(&store, &accountant, &ambiguous).is_err());
+    let first = payment("first", "200", 6);
+    finance.post_ap_payment(&store, &accountant, &first).unwrap();
+    assert!(finance.post_ap_payment(&store, &accountant, &first).is_err());
+    check(&store, dec("300"));
+    let paid = finance.post_ap_payment(&store, &accountant, &payment("rest", "300", 7)).unwrap();
+    drop(store);
+
+    let store = JsonlSqliteStore::open(directory.path()).unwrap();
+    check(&store, Decimal::ZERO);
+    finance.reverse_journal_for_company(
+        &store, &accountant, &de, &paid.journal.entry.id, d(2026, 6, 8),
+    ).unwrap();
+    check(&store, dec("300"));
+    finance.post_ap_payment(&store, &accountant, &payment("retry", "300", 9)).unwrap();
+    assert!(ApprovalQueue::replay(&store).unwrap().execute(&store, &prop_a.id, &accountant).is_err());
+    check(&store, Decimal::ZERO);
+
+    // Reusing a different PO and journal ID must not evade the vendor invoice identity.
+    let duplicate_po = build_received_po(
+        "PO-VENDOR-A-3", "DE01", "DE-01", "V-VENDOR-A", Currency::EUR, "PART-SHARED-INV",
+        dec("5"), dec("100"), &store,
+    );
+    let duplicate = queue.propose(&store, &agent, make_ap_proposal(
+        "PROP-DUP", &duplicate_po, &vendor_a, dec("100"), "UNRELATED-JOURNAL",
+    )).unwrap();
+    queue.approve(&store, &duplicate.id, &accountant, None).unwrap();
+    assert!(matches!(
+        queue.execute(&store, &duplicate.id, &accountant),
+        Err(ErpError::ConcurrencyConflict { .. })
+    ));
+    let po = PurchaseOrder::replay_from_store_for_company(&store, &de, &duplicate_po.id).unwrap();
+    assert_eq!(po.lines[0].invoiced_qty, Decimal::ZERO);
+    check(&store, Decimal::ZERO);
 }
 
 #[test]
@@ -5496,7 +5584,7 @@ fn regression_rt4_p7_001_concurrent_post_ap_invoice_po_occ_blocks_overbilling_an
     };
 
     // Synchronizing EventStore wrapper that parks two concurrent threads at the exact
-    // `append_expected("po", ...)` commit boundary to deterministically trigger a race.
+    // guarded commit boundary to deterministically trigger a race.
     struct RaceEventStore {
         inner: InMemoryEventStore,
         barrier: Barrier,
@@ -5506,20 +5594,15 @@ fn regression_rt4_p7_001_concurrent_post_ap_invoice_po_occ_blocks_overbilling_an
         fn append(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
             self.inner.append(events)
         }
-        fn append_expected(
+        fn append_expected_all(
             &self,
-            aggregate_type: &str,
-            aggregate_id: &str,
-            expected_version: u64,
+            expected: &[(&str, &str, u64)],
             events: &[EventEnvelope],
         ) -> ErpResult<Vec<EventEnvelope>> {
-            if aggregate_type == "po"
-                && events.iter().any(|e| e.event_type == "po.invoice_matched")
-            {
+            if events.iter().any(|e| e.event_type == "po.invoice_matched") {
                 self.barrier.wait();
             }
-            self.inner
-                .append_expected(aggregate_type, aggregate_id, expected_version, events)
+            self.inner.append_expected_all(expected, events)
         }
         fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
             self.inner.query(filter)
@@ -5759,6 +5842,9 @@ fn regression_rt4_p7_001_concurrent_post_ap_invoice_po_occ_blocks_overbilling_an
             dec("-1000.00"),
             "{label}: AP 2100 must record single $1000 credit, never doubled"
         );
+        let bills = finance.open_ap_items(store.as_ref(), &us01, d(2026, 6, 30)).unwrap();
+        assert_eq!(bills.len(), 1);
+        assert_eq!(bills[0].open_amount, dec("1000"));
         // Verify copilot.execution_failed was persisted for the losing proposal.
         let failed_events = store
             .query(&EventFilter {
