@@ -1654,6 +1654,35 @@ await test("Wave 10: ledger.js renders ME21N Create PO, MIGO 101 Goods Receipt w
   assert.ok(stage.innerHTML.includes("GL Variance 0.00"), "MIGO 101 result must render 0.00 GL variance proof");
 });
 
+await test("Goods receipt shows only the outstanding quantity and removes the completed line", async () => {
+  const { renderLedger } = await import(pathToFileURL(path.join(ERP_ROOT, "views/ledger.js")).href);
+  const stage = makeInteractiveStageStub();
+  const [order] = (await serverShapedApi.purchaseOrders()).purchase_orders;
+  const partial = { ...order.lines[0], line_no: 2, part_id: "VT-BRACKET", received_qty: "9.5", invoiced_qty: "0" };
+  const api = {
+    ...serverShapedApi,
+    purchaseOrders: async () => [
+      { ...order, status: "partially_received", lines: [...order.lines, partial] },
+      { ...order, id: "PO-DRAFT", status: "draft", lines: [partial] },
+    ],
+    receiveGoods: async body => {
+      partial.received_qty = "10";
+      return serverShapedApi.receiveGoods(body);
+    },
+  };
+  await renderLedger(stage, makeCtxStub(api), () => false);
+  assert.match(stage.innerHTML, /value="PO-100::2::VT-BRACKET" selected/);
+  assert.doesNotMatch(stage.innerHTML, /value="PO-100::1::|value="PO-DRAFT::/);
+  assert.match(stage.innerHTML, /id="migo-qty"[^>]*value="0\.5"/);
+  for (const [field, value] of Object.entries({ "po-id": "PO-100", "part-id": "VT-BRACKET", qty: "0.5", sloc: "RAW" })) {
+    stage.registerInput("migo-" + field, { value });
+  }
+  await stage.querySelector("#migo-form").trigger("submit", { preventDefault() {} });
+  assert.match(stage.innerHTML, /MIGO 101 POSTED/);
+  assert.doesNotMatch(stage.innerHTML, /id="migo-po-preset"|data-migo-prefill=/);
+  assert.match(stage.innerHTML, /id="migo-qty"[^>]*value=""/);
+});
+
 await test("Wave 10: sap_atp.js executes one-click Cross-Plant STO Rescue (641/101) with dual-entity 0.00 GL proof & handles RBAC 403", async () => {
   const { renderSapAtp } = await import(pathToFileURL(path.join(ERP_ROOT, "views/sap_atp.js")).href);
   const stage = makeInteractiveStageStub();

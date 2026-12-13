@@ -77,7 +77,7 @@ export async function renderLedger(stage, ctx, isStale) {
     return co ? `${co.slice(0, 2)}-01` : "US-01";
   }
 
-  function renderMe21nResult() {
+  function renderMe21nResult(receivableLines) {
     if (me21nError) {
       return errorBanner(me21nError, { context: "Create Purchase Order (ME21N) Failed" });
     }
@@ -95,7 +95,7 @@ export async function renderLedger(stage, ctx, isStale) {
             ${me21nResult.events_emitted != null ? ` · ${esc(me21nResult.events_emitted)} SSE event(s)` : ""}
           </div>
         </div>
-        ${po.id && String(po.status || "").toLowerCase() !== "draft" ? `
+        ${receivableLines.some(line => line.po_id === po.id) ? `
           <button type="button" class="btn btn-primary btn-xs" id="me21n-prefill-migo">
             Receive via MIGO 101 →
           </button>
@@ -298,9 +298,10 @@ export async function renderLedger(stage, ctx, isStale) {
       const receivableLines = [];
       for (const po of visiblePos) {
         const st = String(po.status || "").toLowerCase();
-        if (st === "closed" || st === "cancelled") continue;
+        if (st !== "approved" && st !== "partially_received") continue;
         for (const l of po.lines || []) {
           const openQty = Math.max(0, toNum(l.ordered_qty, 0) - toNum(l.received_qty, 0));
+          if (!openQty) continue;
           receivableLines.push({
             key: `${po.id}::${l.line_no ?? 1}::${l.part_id}`,
             po_id: po.id,
@@ -308,13 +309,13 @@ export async function renderLedger(stage, ctx, isStale) {
             plant: po.plant,
             status: po.status,
             part_id: l.part_id,
-            open_qty: openQty > 0 ? openQty : toNum(l.ordered_qty, 1),
+            open_qty: openQty,
             unit_price: l.unit_price,
             currency: po.currency,
           });
         }
       }
-      if (!migoForm.po_id && receivableLines.length) {
+      if (!migoForm.po_id && !migoResult && receivableLines.length) {
         const first = receivableLines[0];
         migoForm.po_id = first.po_id;
         migoForm.part_id = first.part_id;
@@ -631,7 +632,7 @@ export async function renderLedger(stage, ctx, isStale) {
                     </button>
                   </div>
                 </form>
-                <div id="me21n-result-host">${renderMe21nResult()}</div>
+                <div id="me21n-result-host">${renderMe21nResult(receivableLines)}</div>
               </div>
             </details>
 
@@ -731,8 +732,7 @@ export async function renderLedger(stage, ctx, isStale) {
                           (s, l) => s + toNum(l.ordered_qty, 0) * toNum(l.unit_price, 0),
                           0,
                         );
-                        const st = String(po.status || "").toLowerCase();
-                        const canReceive = (st === "approved" || st === "partially_received") && lines.length > 0;
+                        const canReceive = receivableLines.some(line => line.po_id === po.id);
                         return `
                           <tr class="clickable" data-po-idx="${idx}">
                             <td class="mono"><strong>${esc(po.id)}</strong></td>
@@ -808,23 +808,26 @@ export async function renderLedger(stage, ctx, isStale) {
         });
       });
 
+      function prefillReceipt(line) {
+        if (!line) return;
+        migoForm = {
+          ...migoForm,
+          po_id: line.po_id,
+          part_id: line.part_id,
+          plant: line.plant,
+          qty: String(line.open_qty),
+          unit_cost: line.unit_price != null ? String(line.unit_price) : "",
+        };
+        migoOpen = true;
+        migoError = null;
+        migoResult = null;
+        renderView();
+      }
+
       stage.querySelectorAll("[data-migo-prefill]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const po = visiblePos[Number(btn.dataset.migoPrefill)];
-          const line = (po?.lines || []).find((l) => toNum(l.ordered_qty, 0) > toNum(l.received_qty, 0)) || po?.lines?.[0];
-          if (!po || !line) return;
-          const openQty = Math.max(1, toNum(line.ordered_qty, 1) - toNum(line.received_qty, 0));
-          migoForm = {
-            ...migoForm,
-            po_id: po.id,
-            part_id: line.part_id,
-            plant: po.plant,
-            qty: String(openQty),
-            unit_cost: line.unit_price != null ? String(line.unit_price) : "",
-          };
-          migoOpen = true;
-          migoError = null;
-          renderView();
+          prefillReceipt(receivableLines.find(line => line.po_id === po?.id));
         });
       });
 
@@ -897,37 +900,13 @@ export async function renderLedger(stage, ctx, isStale) {
       });
 
       stage.querySelector("#me21n-prefill-migo")?.addEventListener("click", () => {
-        const po = me21nResult?.purchase_order;
-        const line = po?.lines?.[0];
-        if (!po || !line) return;
-        migoForm = {
-          ...migoForm,
-          po_id: po.id,
-          part_id: line.part_id,
-          plant: po.plant,
-          qty: String(line.ordered_qty),
-          unit_cost: String(line.unit_price),
-        };
-        migoOpen = true;
-        migoError = null;
-        renderView();
+        prefillReceipt(receivableLines.find(line => line.po_id === me21nResult?.purchase_order?.id));
       });
 
       // MIGO 101 preset selector auto-fill
       stage.querySelector("#migo-po-preset")?.addEventListener("change", (ev) => {
         const key = ev.target.value;
-        const chosen = receivableLines.find((r) => r.key === key);
-        if (!chosen) return;
-        migoForm = {
-          ...migoForm,
-          po_id: chosen.po_id,
-          part_id: chosen.part_id,
-          plant: chosen.plant,
-          qty: String(chosen.open_qty),
-          unit_cost: chosen.unit_price != null ? String(chosen.unit_price) : "",
-        };
-        migoOpen = true;
-        renderView();
+        prefillReceipt(receivableLines.find(line => line.key === key));
       });
 
       // Submit MIGO 101 Goods Receipt
@@ -963,6 +942,7 @@ export async function renderLedger(stage, ctx, isStale) {
           const res = await ctx.api.receiveGoods(payload);
           if (isStale()) return;
           migoResult = res;
+          migoForm = { ...migoForm, po_id: "", part_id: "", qty: "", unit_cost: "" };
           migoBusy = false;
           ctx.toast(`MIGO 101 Posted ${res?.movement?.po_id || ""} · GL Δ ${res?.subledger_gl_variance ?? "0.00"}`, "pass");
           ctx.refreshHealth?.();
