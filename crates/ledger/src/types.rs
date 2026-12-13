@@ -282,6 +282,51 @@ impl InventoryClass {
     }
 }
 
+/// SAP batch shelf-life expiration (`MCHA.VFDAT`) and manufacture date (`MCHA.HSDAT`),
+/// stored in a side-map on [`crate::StockLedger`] so 7-dimensional [`StockKey`] fields remain unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchDates {
+    /// Expiration / best-before date (`MCHA.VFDAT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vfdat: Option<NaiveDate>,
+    /// Date of manufacture (`MCHA.HSDAT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hsdat: Option<NaiveDate>,
+}
+
+impl BatchDates {
+    pub fn new(vfdat: Option<NaiveDate>, hsdat: Option<NaiveDate>) -> Self {
+        Self { vfdat, hsdat }
+    }
+
+    /// Returns `true` when the batch is usable on `date` with at least `min_remaining_days`
+    /// (`MARA.MHDRZ`) shelf life remaining (`vfdat >= date + min_remaining_days`), or has no expiry.
+    pub fn is_usable_on(&self, date: NaiveDate, min_remaining_days: u32) -> bool {
+        match self.vfdat {
+            None => true,
+            Some(vfdat) => {
+                let required = date
+                    .checked_add_signed(chrono::TimeDelta::days(i64::from(min_remaining_days)))
+                    .unwrap_or(NaiveDate::MAX);
+                vfdat >= required
+            }
+        }
+    }
+}
+
+/// Event payload for `stock.batch_dates_recorded` persisting batch `VFDAT`/`HSDAT` metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchDatesRecordedPayload {
+    pub company: CompanyCode,
+    pub plant: PlantId,
+    pub part_id: PartId,
+    pub lot_id: LotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vfdat: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hsdat: Option<NaiveDate>,
+}
+
 /// Canonical 7-dimensional MATDOC stock key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct StockKey {
@@ -660,6 +705,9 @@ pub enum MovementType {
     GoodsIssueToOrder,
     /// SAP 101-WO: Goods receipt of manufactured assembly from Work Order (from WIP `1310`).
     GoodsReceiptFromOrder,
+    /// SAP 531: Goods receipt of co-product / by-product (e.g. machining swarf / recoverable drop)
+    /// from Production Order — debits inventory (`1300`/`1320`/`1330`) and credits WIP (`1310`).
+    ByProductReceipt531,
     /// SAP 311: Storage location transfer within a plant.
     StorageTransfer,
     /// SAP 301: Direct plant-to-plant transfer within a company.
@@ -702,6 +750,7 @@ impl MovementType {
             Self::GoodsReceiptPo => "101",
             Self::GoodsIssueToOrder => "261",
             Self::GoodsReceiptFromOrder => "101-WO",
+            Self::ByProductReceipt531 => "531",
             Self::StorageTransfer => "311",
             Self::PlantTransfer => "301",
             Self::StoShip => "641",
@@ -740,6 +789,7 @@ impl MovementType {
             Self::GoodsReceiptPo => "stock.received",
             Self::GoodsIssueToOrder | Self::SalesDelivery => "stock.issued",
             Self::GoodsReceiptFromOrder => "stock.build_completed",
+            Self::ByProductReceipt531 => "stock.byproduct_received",
             Self::StorageTransfer | Self::PlantTransfer => "stock.transferred",
             Self::StoShip => "stock.sto_shipped",
             Self::StoReceive => "stock.sto_received",
@@ -979,6 +1029,35 @@ impl MovementRequest {
         );
         r.order_id = Some(oid);
         r.unit_cost = Some(actual_unit_cost);
+        r
+    }
+
+    /// SAP `531`: Receipt of a co-product / by-product (machining swarf, bar drop, or co-product)
+    /// from a production order — debits destination inventory and credits `1310` WIP.
+    #[allow(clippy::too_many_arguments)]
+    pub fn by_product_receipt_531(
+        company: impl Into<CompanyCode>,
+        plant: impl Into<PlantId>,
+        storage_location: impl Into<StorageLocation>,
+        part_id: impl Into<PartId>,
+        qty: Qty,
+        recovery_unit_cost: Decimal,
+        posting_date: NaiveDate,
+        order_id: impl Into<String>,
+    ) -> Self {
+        let oid = order_id.into();
+        let mut r = Self::base(
+            MovementType::ByProductReceipt531,
+            company,
+            plant,
+            storage_location,
+            part_id,
+            qty,
+            posting_date,
+            oid.clone(),
+        );
+        r.order_id = Some(oid);
+        r.unit_cost = Some(recovery_unit_cost);
         r
     }
 

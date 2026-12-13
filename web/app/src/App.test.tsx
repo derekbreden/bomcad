@@ -509,4 +509,162 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(document.body.textContent).not.toMatch(/Copy Pick/i);
     expect(document.body.textContent).not.toMatch(/Revision requests/i);
   });
+
+  it("enforces T8 in live mode: empty {} /hana/coverage NEVER activates bogus HANA badges or tabs on non-HANA tenants", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      const path = url.pathname;
+
+      if (path === "/api/v2/health") {
+        return jsonResp({ ok: true, data: { status: "ok", version: "2.0.0" } });
+      }
+      if (path === "/api/v2/auth/me") {
+        return jsonResp({
+          ok: true,
+          data: {
+            email: "owner@callahan.farm",
+            display_name: "Callahan Owner",
+            tenants: ["callahan-farm"],
+          },
+        });
+      }
+      if (path === "/api/v2/tenants") {
+        return jsonResp({
+          ok: true,
+          data: {
+            tenants: [
+              {
+                slug: "callahan-farm",
+                legal_name: "Callahan Family Farm LLC",
+                business_profile: "ag_farm",
+                schema_version: 2,
+                last_seq: 12,
+                event_count: 12,
+                companies: ["FARM"],
+                wal_mode: true,
+                reader_pool_size: 4,
+              },
+            ],
+          },
+        });
+      }
+      if (path.endsWith("/hana/coverage")) {
+        // Exact T8 trap: HTTP 200 OK with empty `{}` data object
+        return jsonResp({ ok: true, data: {} });
+      }
+      if (path.endsWith("/finance/statements")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            income_statement: {
+              account_balances: { "4010": "25000.00" },
+              account_sections: { "4010": "revenue" },
+              total_revenue: "25000.00",
+              total_cogs: "0.00",
+              gross_margin: "25000.00",
+              total_opex: "0.00",
+              net_income: "25000.00",
+            },
+            balance_sheet: {
+              assets: { "1100": "25000.00" },
+              total_assets: "25000.00",
+              liabilities: {},
+              total_liabilities: "0.00",
+              equity_accounts: {},
+              current_period_net_income: "25000.00",
+              total_equity: "25000.00",
+              is_balanced: true,
+            },
+            trial_balance: { lines: [] },
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByText("SQLite WAL Live")).toBeInTheDocument();
+      expect(screen.getByTestId("pnl-net-income")).toHaveTextContent("$25,000.00");
+    });
+
+    // T8: MUST NOT show HANA MANDT badge or HANA Finance tab when /hana/coverage returns {}
+    expect(screen.queryByTestId("sidebar-hana-mandt")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("hana-finance-tab")).not.toBeInTheDocument();
+
+    // Profile-aware sidebar hides CNC / Planning by default for ag_farm while keeping all 3 Level-1 tabs
+    expect(screen.getByRole("tab", { name: /Engineering/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Operations/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Books/i })).toBeInTheDocument();
+
+    const booksNav = screen.getByRole("navigation", { name: /Books destinations/i });
+    expect(within(booksNav).getByText("Equipment, Livestock, Loans & Tax")).toBeInTheDocument();
+  });
+
+  it("activates dynamic live HANA metadata (NHP · MANDT 300) from real /hana/coverage without hardcoding BKQ", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      const path = url.pathname;
+
+      if (path === "/api/v2/health") {
+        return jsonResp({ ok: true, data: { status: "ok", version: "2.0.0" } });
+      }
+      if (path === "/api/v2/auth/me") {
+        return jsonResp({
+          ok: true,
+          data: {
+            email: "cfo@nordhavn.dk",
+            display_name: "Nordhavn CFO",
+            tenants: ["nordhavn-hana"],
+          },
+        });
+      }
+      if (path === "/api/v2/tenants") {
+        return jsonResp({
+          ok: true,
+          data: {
+            tenants: [
+              {
+                slug: "nordhavn-hana",
+                legal_name: "Nordhavn Marine Propulsion A/S",
+                business_profile: "enterprise_mfg",
+                schema_version: 2,
+                last_seq: 300,
+                event_count: 300,
+                companies: ["DK10", "SE20"],
+                wal_mode: true,
+                reader_pool_size: 4,
+              },
+            ],
+          },
+        });
+      }
+      if (path.endsWith("/hana/coverage")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            sid: "NHP",
+            mandt: "300",
+            schema: "SAPHANADB",
+            pii_masked: true,
+            tables_discovered: 98,
+            tables_imported: 98,
+            companies: ["DK10", "SE20"],
+            plants: ["DK11", "SE21"],
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("sidebar-hana-mandt")).toHaveTextContent("NHP · MANDT 300");
+    });
+    expect(screen.getByTestId("sidebar-pii-masked")).toHaveTextContent("PII MASKED");
+    expect(screen.getByTestId("sidebar-hana-mandt").textContent).not.toContain("BKQ");
+    expect(screen.getByTestId("hana-finance-tab")).toBeInTheDocument();
+  });
 });

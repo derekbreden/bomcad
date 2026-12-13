@@ -81,16 +81,36 @@ impl DisplayUnits {
     }
 }
 
-/// Common CNC machining stock alloys with reference densities.
+/// Common CNC machining stock alloys with reference densities and machinability presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlloyKind {
     Aluminum6061T6,
+    Aluminum7075T6,
+    Aluminum2024T3,
     Stainless304,
+    Stainless316L,
+    Stainless174Ph,
     Steel1018,
+    Steel4140,
     DelrinAcetal,
     Titanium6Al4V,
+    Inconel718,
     Brass360,
+}
+
+/// Complete machinability preset for a CNC stock alloy.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AlloyPreset {
+    pub alloy: AlloyKind,
+    pub label: &'static str,
+    pub density_g_cm3: f64,
+    /// Relative machinability index (`1.0` = 6061-T6 baseline; lower = slower cutting speeds).
+    pub machinability_factor: f64,
+    /// Material removal rate multiplier relative to 6061-T6 (`1.0`).
+    pub mrr_multiplier: f64,
+    /// Carbide tool wear multiplier relative to 6061-T6 (`1.0`; higher = faster insert wear).
+    pub tool_wear_factor: f64,
 }
 
 impl AlloyKind {
@@ -102,22 +122,63 @@ impl AlloyKind {
         Self::DelrinAcetal,
     ];
 
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 12] = [
         Self::Aluminum6061T6,
+        Self::Aluminum7075T6,
+        Self::Aluminum2024T3,
         Self::Stainless304,
+        Self::Stainless316L,
+        Self::Stainless174Ph,
         Self::Steel1018,
+        Self::Steel4140,
         Self::DelrinAcetal,
         Self::Titanium6Al4V,
+        Self::Inconel718,
         Self::Brass360,
     ];
+
+    /// Parses common shop-floor alloy strings (e.g. `"17-4PH"`, `"7075-T6"`, `"316L"`, `"4140"`).
+    pub fn parse(text: &str) -> Option<Self> {
+        let norm: String = text
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        match norm.as_str() {
+            "6061" | "6061t6" | "al6061" | "aluminum6061t6" => Some(Self::Aluminum6061T6),
+            "7075" | "7075t6" | "al7075" | "aluminum7075t6" => Some(Self::Aluminum7075T6),
+            "2024" | "2024t3" | "al2024" | "aluminum2024t3" => Some(Self::Aluminum2024T3),
+            "304" | "304ss" | "ss304" | "stainless304" => Some(Self::Stainless304),
+            "316" | "316l" | "316lss" | "ss316l" | "stainless316l" => Some(Self::Stainless316L),
+            "174" | "174ph" | "174phss" | "stainless174ph" | "s17400" => {
+                Some(Self::Stainless174Ph)
+            }
+            "1018" | "1018steel" | "steel1018" => Some(Self::Steel1018),
+            "4140" | "4140steel" | "4140alloysteel" | "steel4140" | "chromoly4140" => {
+                Some(Self::Steel4140)
+            }
+            "delrin" | "acetal" | "pom" | "delrinacetal" => Some(Self::DelrinAcetal),
+            "ti64" | "ti6al4v" | "titanium6al4v" | "grade5ti" => Some(Self::Titanium6Al4V),
+            "inconel" | "inconel718" | "in718" | "alloy718" => Some(Self::Inconel718),
+            "360" | "360brass" | "brass360" | "c36000" => Some(Self::Brass360),
+            _ => None,
+        }
+    }
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Aluminum6061T6 => "6061-T6",
+            Self::Aluminum7075T6 => "7075-T6",
+            Self::Aluminum2024T3 => "2024-T3",
             Self::Stainless304 => "304 SS",
+            Self::Stainless316L => "316L SS",
+            Self::Stainless174Ph => "17-4PH",
             Self::Steel1018 => "1018 Steel",
+            Self::Steel4140 => "4140 Steel",
             Self::DelrinAcetal => "Delrin",
             Self::Titanium6Al4V => "Ti-6Al-4V",
+            Self::Inconel718 => "Inconel 718",
             Self::Brass360 => "360 Brass",
         }
     }
@@ -126,11 +187,82 @@ impl AlloyKind {
     pub const fn density_g_cm3(self) -> f64 {
         match self {
             Self::Aluminum6061T6 => 2.70,
+            Self::Aluminum7075T6 => 2.81,
+            Self::Aluminum2024T3 => 2.78,
             Self::Stainless304 => 8.00,
+            Self::Stainless316L => 8.00,
+            Self::Stainless174Ph => 7.75,
             Self::Steel1018 => 7.87,
+            Self::Steel4140 => 7.85,
             Self::DelrinAcetal => 1.41,
             Self::Titanium6Al4V => 4.43,
+            Self::Inconel718 => 8.19,
             Self::Brass360 => 8.49,
+        }
+    }
+
+    /// Relative machinability factor (`1.0` = `6061-T6` aluminum reference).
+    pub const fn machinability_factor(self) -> f64 {
+        match self {
+            Self::Aluminum6061T6 => 1.00,
+            Self::Aluminum7075T6 => 0.90,
+            Self::Aluminum2024T3 => 0.92,
+            Self::Stainless304 => 0.45,
+            Self::Stainless316L => 0.38,
+            Self::Stainless174Ph => 0.42,
+            Self::Steel1018 => 0.72,
+            Self::Steel4140 => 0.58,
+            Self::DelrinAcetal => 1.35,
+            Self::Titanium6Al4V => 0.25,
+            Self::Inconel718 => 0.15,
+            Self::Brass360 => 1.25,
+        }
+    }
+
+    /// Material Removal Rate (MRR) multiplier relative to `6061-T6` (`1.0`).
+    pub const fn mrr_multiplier(self) -> f64 {
+        match self {
+            Self::Aluminum6061T6 => 1.00,
+            Self::Aluminum7075T6 => 0.95,
+            Self::Aluminum2024T3 => 0.95,
+            Self::Stainless304 => 0.40,
+            Self::Stainless316L => 0.35,
+            Self::Stainless174Ph => 0.40,
+            Self::Steel1018 => 0.65,
+            Self::Steel4140 => 0.55,
+            Self::DelrinAcetal => 1.40,
+            Self::Titanium6Al4V => 0.22,
+            Self::Inconel718 => 0.14,
+            Self::Brass360 => 1.20,
+        }
+    }
+
+    /// Carbide cutting-tool wear multiplier relative to `6061-T6` (`1.0`).
+    pub const fn tool_wear_factor(self) -> f64 {
+        match self {
+            Self::Aluminum6061T6 => 1.00,
+            Self::Aluminum7075T6 => 1.10,
+            Self::Aluminum2024T3 => 1.05,
+            Self::Stainless304 => 2.20,
+            Self::Stainless316L => 2.50,
+            Self::Stainless174Ph => 2.30,
+            Self::Steel1018 => 1.35,
+            Self::Steel4140 => 1.60,
+            Self::DelrinAcetal => 0.50,
+            Self::Titanium6Al4V => 3.50,
+            Self::Inconel718 => 4.50,
+            Self::Brass360 => 0.80,
+        }
+    }
+
+    pub const fn preset(self) -> AlloyPreset {
+        AlloyPreset {
+            alloy: self,
+            label: self.label(),
+            density_g_cm3: self.density_g_cm3(),
+            machinability_factor: self.machinability_factor(),
+            mrr_multiplier: self.mrr_multiplier(),
+            tool_wear_factor: self.tool_wear_factor(),
         }
     }
 
@@ -150,7 +282,11 @@ impl AlloyKind {
     }
 }
 
-/// Mass estimate for one alloy comparing finished part vs raw billet.
+fn default_one_f64() -> f64 {
+    1.0
+}
+
+/// Mass & machinability estimate for one alloy comparing finished part vs raw billet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlloyMassEstimate {
     pub alloy: AlloyKind,
@@ -162,6 +298,12 @@ pub struct AlloyMassEstimate {
     pub billet_mass_kg: f64,
     pub billet_mass_lb: f64,
     pub chips_mass_lb: f64,
+    #[serde(default = "default_one_f64")]
+    pub machinability_factor: f64,
+    #[serde(default = "default_one_f64")]
+    pub mrr_multiplier: f64,
+    #[serde(default = "default_one_f64")]
+    pub tool_wear_factor: f64,
 }
 
 /// Facing, saw kerf, and workholding grip allowances for billet sizing.
@@ -290,6 +432,75 @@ pub struct DetectedPocket {
     pub length_mm: f64,
 }
 
+/// Recommended primary CNC machine architecture derived from geometry & feature axes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecommendedMachineKind {
+    #[default]
+    Mill3Axis,
+    Mill5Axis,
+    LatheTurning,
+    MillTurn,
+}
+
+impl RecommendedMachineKind {
+    /// Default reference Haas shop-floor machine model for this machining class.
+    pub const fn default_machine_label(self) -> &'static str {
+        match self {
+            Self::Mill3Axis => "Haas VF-2SS",
+            Self::Mill5Axis => "Haas UMC-750",
+            Self::LatheTurning => "Haas ST-15",
+            Self::MillTurn => "Haas ST-15Y",
+        }
+    }
+}
+
+/// Rotational-symmetry and CNC lathe-turning assessment (Haas ST-15 / ST-15Y vs VF-2SS).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LatheTurningAnalysis {
+    /// True when the solid is predominantly coaxial/rotational and suited for CNC lathe turning.
+    pub is_rotational: bool,
+    /// Fraction `[0.0, 1.0]` of surface area formed by coaxial turned cylinders + axial end faces.
+    pub rotational_surface_ratio: f64,
+    /// Detected lathe spindle axis (unit vector) when `is_rotational` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spindle_axis: Option<[f64; 3]>,
+    pub finished_od_mm: f64,
+    pub finished_od_in: f64,
+    pub finished_length_mm: f64,
+    pub finished_length_in: f64,
+    /// Recommended imperial round bar stock OD (in) including facing/clean-up allowance.
+    pub recommended_bar_od_in: f64,
+    /// Recommended bar cut/feed length (in) including facing + parting allowance.
+    pub recommended_cut_length_in: f64,
+    /// True if off-axis cross holes or milled flats/pockets require live tooling (`ST-15Y`) or 2nd op.
+    pub requires_live_tooling: bool,
+    /// Baseline turning cycle estimate (minutes per part in 6061-T6; divide by `alloy.mrr_multiplier()`
+    /// for harder alloys such as `17-4PH` or `316L`).
+    pub estimated_turning_cycle_minutes: f64,
+    pub recommended_machine: RecommendedMachineKind,
+    pub recommended_machine_label: String,
+}
+
+impl LatheTurningAnalysis {
+    /// Scales the baseline turning cycle estimate for a specific [`AlloyKind`].
+    pub fn cycle_minutes_for_alloy(&self, alloy: AlloyKind) -> f64 {
+        let mrr = alloy.mrr_multiplier().max(0.05);
+        // Fixed tool-index / bar-feed overhead (~0.8 min) + alloy-scaled cutting time.
+        let fixed = 0.8_f64.min(self.estimated_turning_cycle_minutes * 0.3);
+        let cutting = (self.estimated_turning_cycle_minutes - fixed).max(0.0);
+        fixed + cutting / mrr
+    }
+}
+
+/// Actionable CNC Design-for-Manufacturability (DFM) warning surfaced by geometric inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CncDfmWarning {
+    pub code: String,
+    pub severity: String,
+    pub message: String,
+}
+
 /// Complete CNC engineering & quoting analysis for one solid.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SolidCncAnalysis {
@@ -325,6 +536,15 @@ pub struct SolidCncAnalysis {
     pub formatted_size: String,
     pub formatted_obb: String,
     pub formatted_volume: String,
+    /// Recommended primary CNC machine class (`Haas ST-15` lathe vs `Haas VF-2SS` mill).
+    #[serde(default)]
+    pub recommended_machine: RecommendedMachineKind,
+    /// Rotational-symmetry & CNC turning classification with bar OD, cut length, and cycle estimate.
+    #[serde(default)]
+    pub lathe_turning: LatheTurningAnalysis,
+    /// Automated DFM warnings (deep pockets, high aspect-ratio holes, high MRR, multi-setup).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dfm_warnings: Vec<CncDfmWarning>,
 }
 
 /// Scene-level CNC analysis summary across all analyzed solids.
@@ -1097,10 +1317,17 @@ struct RawCylinder {
     area_mm2: f64,
 }
 
-fn detect_features(
-    solid: &Solid,
-    obb: &OrientedBoundingBox,
-) -> (Vec<DetectedHole>, Vec<DetectedPocket>, bool) {
+struct FeatureDetectionResult {
+    holes: Vec<DetectedHole>,
+    pockets: Vec<DetectedPocket>,
+    is_predominantly_cylindrical: bool,
+    convex_cylinders: Vec<RawCylinder>,
+    planar_patches: Vec<([f64; 3], f64)>,
+    total_area: f64,
+    all_pts: Vec<[f64; 3]>,
+}
+
+fn detect_features(solid: &Solid, obb: &OrientedBoundingBox) -> FeatureDetectionResult {
     let tri_count = solid.triangle_count();
     let mut tri_normals = vec![[0.0; 3]; tri_count];
     let mut tri_areas = vec![0.0; tri_count];
@@ -1124,6 +1351,7 @@ fn detect_features(
     let diag = norm3(obb.size_mm);
 
     let mut raw_cylinders: Vec<RawCylinder> = Vec::new();
+    let mut planar_patches: Vec<([f64; 3], f64)> = Vec::new();
     let mut convex_cyl_area = 0.0;
     let mut detected_pockets: Vec<DetectedPocket> = Vec::new();
 
@@ -1152,6 +1380,9 @@ fn detect_features(
                 .filter(|&&t| tri_areas[t] > 1e-10)
                 .all(|&t| dot3(tri_normals[t], n_hat) >= 0.998)
         });
+        if let Some(n_hat) = planar_dir {
+            planar_patches.push((n_hat, patch_area));
+        }
 
         if let Some(n_hat) = planar_dir {
             // Check if this planar face is a concave interior pocket floor:
@@ -1360,9 +1591,14 @@ fn detect_features(
         });
     }
 
-    // Merge coaxial concave cylinder patches (STEP often splits one 360° hole into two 180° faces)
+    // Separate convex outer cylinders (for lathe turning analysis) from concave bore cylinders.
+    let mut convex_cylinders: Vec<RawCylinder> = Vec::new();
     let mut merged: Vec<RawCylinder> = Vec::new();
-    for cyl in raw_cylinders.into_iter().filter(|c| c.is_concave) {
+    for cyl in raw_cylinders {
+        if !cyl.is_concave {
+            convex_cylinders.push(cyl);
+            continue;
+        }
         let mut combined = false;
         for existing in &mut merged {
             if dot3(existing.axis, cyl.axis).abs() < 0.995 {
@@ -1461,7 +1697,272 @@ fn detect_features(
     let is_predominantly_cylindrical =
         total_area > 1e-6 && (convex_cyl_area / total_area) >= 0.45;
 
-    (detected_holes, detected_pockets, is_predominantly_cylindrical)
+    FeatureDetectionResult {
+        holes: detected_holes,
+        pockets: detected_pockets,
+        is_predominantly_cylindrical,
+        convex_cylinders,
+        planar_patches,
+        total_area,
+        all_pts,
+    }
+}
+
+/// Evaluates rotational symmetry to classify turned lathe parts (Haas ST-15 / ST-15Y) vs
+/// prismatic milled parts (Haas VF-2SS / UMC-750), computing round bar OD, cut length,
+/// live-tooling requirement, and turning cycle estimate.
+fn analyze_lathe_turning(
+    features: &FeatureDetectionResult,
+    obb: &OrientedBoundingBox,
+    part_volume_mm3: f64,
+    estimated_setups: u32,
+    allowances: &StockAllowances,
+) -> LatheTurningAnalysis {
+    let default_mill = if estimated_setups >= 4 {
+        RecommendedMachineKind::Mill5Axis
+    } else {
+        RecommendedMachineKind::Mill3Axis
+    };
+
+    if features.convex_cylinders.is_empty() || features.total_area <= 1e-6 {
+        return LatheTurningAnalysis {
+            is_rotational: false,
+            rotational_surface_ratio: 0.0,
+            spindle_axis: None,
+            finished_od_mm: 0.0,
+            finished_od_in: 0.0,
+            finished_length_mm: 0.0,
+            finished_length_in: 0.0,
+            recommended_bar_od_in: 0.0,
+            recommended_cut_length_in: 0.0,
+            requires_live_tooling: false,
+            estimated_turning_cycle_minutes: 0.0,
+            recommended_machine: default_mill,
+            recommended_machine_label: default_mill.default_machine_label().to_string(),
+        };
+    }
+
+    // Group convex cylinders by parallel axis direction and pick the cluster with largest outer area.
+    let mut clusters: Vec<([f64; 3], f64, Vec<&RawCylinder>)> = Vec::new();
+    for cyl in &features.convex_cylinders {
+        if let Some(cluster) = clusters
+            .iter_mut()
+            .find(|(ax, _, _)| dot3(*ax, cyl.axis).abs() >= 0.985)
+        {
+            cluster.1 += cyl.area_mm2;
+            cluster.2.push(cyl);
+        } else {
+            clusters.push((cyl.axis, cyl.area_mm2, vec![cyl]));
+        }
+    }
+    clusters.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let (spindle_axis, convex_area, cluster_cyls) = &clusters[0];
+    let spindle_axis = *spindle_axis;
+
+    // Area of planar end caps / turned shoulders perpendicular to the spindle axis.
+    let axial_cap_area: f64 = features
+        .planar_patches
+        .iter()
+        .filter(|(n, _)| dot3(*n, spindle_axis).abs() >= 0.985)
+        .map(|(_, a)| *a)
+        .sum();
+    // Include coaxial concave bore area (lathe-bored IDs are rotational surfaces too!).
+    let coaxial_bore_area: f64 = features
+        .holes
+        .iter()
+        .filter(|h| dot3(h.axis, spindle_axis).abs() >= 0.985)
+        .map(|h| std::f64::consts::PI * h.diameter_mm * h.depth_mm)
+        .sum();
+
+    let convex_cyl_ratio = (convex_area / features.total_area).clamp(0.0, 1.0);
+    let rotational_surface_ratio =
+        ((convex_area + axial_cap_area + coaxial_bore_area) / features.total_area).clamp(0.0, 1.0);
+
+    // Measure radial & axial bounding envelope of all vertices relative to the spindle axis.
+    let (u, v) = orthonormal_basis(spindle_axis);
+    let mut axis_center_u = 0.0;
+    let mut axis_center_v = 0.0;
+    let mut weight_sum = 0.0;
+    for cyl in cluster_cyls {
+        axis_center_u += dot3(cyl.center_mm, u) * cyl.area_mm2;
+        axis_center_v += dot3(cyl.center_mm, v) * cyl.area_mm2;
+        weight_sum += cyl.area_mm2;
+    }
+    if weight_sum > 1e-9 {
+        axis_center_u /= weight_sum;
+        axis_center_v /= weight_sum;
+    }
+
+    let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut max_r = 0.0_f64;
+    for &pt in &features.all_pts {
+        let pz = dot3(pt, spindle_axis);
+        let pu = dot3(pt, u);
+        let pv = dot3(pt, v);
+        z_min = z_min.min(pz);
+        z_max = z_max.max(pz);
+        u_min = u_min.min(pu);
+        u_max = u_max.max(pu);
+        v_min = v_min.min(pv);
+        v_max = v_max.max(pv);
+        let r = ((pu - axis_center_u).powi(2) + (pv - axis_center_v).powi(2)).sqrt();
+        max_r = max_r.max(r);
+    }
+
+    let span_u = (u_max - u_min).max(0.0);
+    let span_v = (v_max - v_min).max(0.0);
+    let max_uv = span_u.max(span_v).max(1e-6);
+    let circularity_diff = (span_u - span_v).abs() / max_uv;
+
+    let finished_od_mm = (2.0 * max_r).max(max_uv);
+    let finished_od_in = finished_od_mm / MM_PER_INCH;
+    let finished_length_mm = (z_max - z_min).max(0.0);
+    let finished_length_in = finished_length_mm / MM_PER_INCH;
+
+    let is_rotational =
+        convex_cyl_ratio >= 0.30 && rotational_surface_ratio >= 0.65 && circularity_diff <= 0.12;
+
+    if !is_rotational {
+        return LatheTurningAnalysis {
+            is_rotational: false,
+            rotational_surface_ratio,
+            spindle_axis: None,
+            finished_od_mm: 0.0,
+            finished_od_in: 0.0,
+            finished_length_mm: 0.0,
+            finished_length_in: 0.0,
+            recommended_bar_od_in: 0.0,
+            recommended_cut_length_in: 0.0,
+            requires_live_tooling: false,
+            estimated_turning_cycle_minutes: 0.0,
+            recommended_machine: default_mill,
+            recommended_machine_label: default_mill.default_machine_label().to_string(),
+        };
+    }
+
+    let req_od_in = (finished_od_mm + 2.0 * allowances.facing_per_side_mm) / MM_PER_INCH;
+    let recommended_bar_od_in = if allowances.round_to_standard_imperial_stock {
+        snap_imperial_stock(req_od_in)
+    } else {
+        req_od_in
+    };
+    let req_len_in =
+        (finished_length_mm + 2.0 * allowances.facing_per_side_mm + allowances.saw_kerf_mm)
+            / MM_PER_INCH;
+    let recommended_cut_length_in = if allowances.round_to_standard_imperial_stock {
+        round_up_eighth_in(req_len_in)
+    } else {
+        req_len_in
+    };
+
+    let has_off_axis_hole = features
+        .holes
+        .iter()
+        .any(|h| dot3(h.axis, spindle_axis).abs() < 0.95);
+    let has_off_axis_pocket = features
+        .pockets
+        .iter()
+        .any(|p| dot3(p.approach_axis, spindle_axis).abs() < 0.95);
+    let requires_live_tooling = has_off_axis_hole || has_off_axis_pocket;
+
+    let recommended_machine = if requires_live_tooling {
+        RecommendedMachineKind::MillTurn
+    } else {
+        RecommendedMachineKind::LatheTurning
+    };
+
+    // Estimate 6061-T6 baseline turning cycle time (minutes):
+    // - bar feed / face / part-off fixed overhead: 1.0 min
+    // - roughing volume removal at ~2.5 in³/min
+    // - finish profile pass + axial bore pass scaled by length & diameter
+    let bar_vol_in3 =
+        std::f64::consts::PI * (0.5 * recommended_bar_od_in).powi(2) * recommended_cut_length_in;
+    let removed_in3 = (bar_vol_in3 - part_volume_mm3 / MM3_PER_IN3).max(0.0);
+    let roughing_min = removed_in3 / 2.5;
+    let finish_min = 0.45 * finished_length_in + 0.15 * finished_od_in;
+    let live_tooling_min = if requires_live_tooling { 2.5 } else { 0.0 };
+    let _ = obb; // kept for symmetry
+    let estimated_turning_cycle_minutes =
+        ((1.0 + roughing_min + finish_min + live_tooling_min) * 100.0).round() / 100.0;
+
+    LatheTurningAnalysis {
+        is_rotational: true,
+        rotational_surface_ratio,
+        spindle_axis: Some(spindle_axis),
+        finished_od_mm,
+        finished_od_in,
+        finished_length_mm,
+        finished_length_in,
+        recommended_bar_od_in,
+        recommended_cut_length_in,
+        requires_live_tooling,
+        estimated_turning_cycle_minutes,
+        recommended_machine,
+        recommended_machine_label: recommended_machine.default_machine_label().to_string(),
+    }
+}
+
+fn evaluate_dfm_warnings(
+    holes: &[DetectedHole],
+    pockets: &[DetectedPocket],
+    mrr_pct: f64,
+    estimated_setups: u32,
+    lathe: &LatheTurningAnalysis,
+) -> Vec<CncDfmWarning> {
+    let mut warnings = Vec::new();
+    for (idx, h) in holes.iter().enumerate() {
+        if h.diameter_mm > 0.1 && (h.depth_mm / h.diameter_mm) > 6.0 {
+            warnings.push(CncDfmWarning {
+                code: "DEEP_HOLE_ASPECT_RATIO".into(),
+                severity: "warning".into(),
+                message: format!(
+                    "Hole #{} Ø{:.2}mm × {:.2}mm deep ({:.1}xD > 6xD) requires peck/parabolic drilling",
+                    idx + 1,
+                    h.diameter_mm,
+                    h.depth_mm,
+                    h.depth_mm / h.diameter_mm
+                ),
+            });
+        }
+    }
+    for (idx, p) in pockets.iter().enumerate() {
+        let min_w = p.width_mm.min(p.length_mm);
+        if min_w > 0.5 && (p.depth_mm / min_w) > 4.0 {
+            warnings.push(CncDfmWarning {
+                code: "DEEP_POCKET_REACH".into(),
+                severity: "warning".into(),
+                message: format!(
+                    "Pocket #{} depth {:.2}mm exceeds 4x minimum width ({:.2}mm); chatter/reach risk",
+                    idx + 1,
+                    p.depth_mm,
+                    min_w
+                ),
+            });
+        }
+    }
+    if mrr_pct > 85.0 {
+        warnings.push(CncDfmWarning {
+            code: "HIGH_MRR_BUY_TO_FLY".into(),
+            severity: "info".into(),
+            message: format!(
+                "High material removal ({mrr_pct:.1}% chips); verify hog-out roughing & residual stress relief"
+            ),
+        });
+    }
+    if !lathe.is_rotational && estimated_setups >= 4 {
+        warnings.push(CncDfmWarning {
+            code: "MULTI_SETUP_5AXIS_CANDIDATE".into(),
+            severity: "info".into(),
+            message: format!(
+                "{estimated_setups} distinct 3-axis setups detected; consider 5-axis indexing ({})",
+                RecommendedMachineKind::Mill5Axis.default_machine_label()
+            ),
+        });
+    }
+    warnings
 }
 
 /// Estimates distinct 3-axis CNC setups from hole and pocket tool-approach directions.
@@ -1537,16 +2038,33 @@ pub fn analyze_solid(
     ];
     let size_in = size_mm.map(|v| v / MM_PER_INCH);
 
-    let (detected_holes, detected_pockets, is_predominantly_cylindrical) =
-        detect_features(solid, &obb);
+    let features = detect_features(solid, &obb);
+    let detected_holes = features.holes.clone();
+    let detected_pockets = features.pockets.clone();
+    let is_predominantly_cylindrical = features.is_predominantly_cylindrical;
+    let (estimated_setups, setup_approach_axes) =
+        estimate_setups(&obb, &detected_holes, &detected_pockets);
+    let lathe_turning = analyze_lathe_turning(
+        &features,
+        &obb,
+        props.volume_mm3,
+        estimated_setups,
+        allowances,
+    );
     let recommended_bar_stock_in = recommend_bar_stock(
         &obb,
         props.volume_mm3,
         allowances,
-        is_predominantly_cylindrical,
+        is_predominantly_cylindrical || lathe_turning.is_rotational,
     );
-    let (estimated_setups, setup_approach_axes) =
-        estimate_setups(&obb, &detected_holes, &detected_pockets);
+    let dfm_warnings = evaluate_dfm_warnings(
+        &detected_holes,
+        &detected_pockets,
+        recommended_bar_stock_in.mrr_pct,
+        estimated_setups,
+        &lathe_turning,
+    );
+    let recommended_machine = lathe_turning.recommended_machine;
 
     let mut alloy_mass_lb = BTreeMap::new();
     for alloy in AlloyKind::STANDARD_FOUR {
@@ -1569,6 +2087,9 @@ pub fn analyze_solid(
                 billet_mass_kg,
                 billet_mass_lb,
                 chips_mass_lb: (billet_mass_lb - part_mass_lb).max(0.0),
+                machinability_factor: alloy.machinability_factor(),
+                mrr_multiplier: alloy.mrr_multiplier(),
+                tool_wear_factor: alloy.tool_wear_factor(),
             }
         })
         .collect();
@@ -1609,6 +2130,9 @@ pub fn analyze_solid(
         formatted_size: display_units.format_dims_mm(size_mm),
         formatted_obb: display_units.format_dims_mm(obb.size_mm),
         formatted_volume: display_units.format_volume_mm3(props.volume_mm3),
+        recommended_machine,
+        lathe_turning,
+        dfm_warnings,
     }
 }
 
@@ -1803,5 +2327,73 @@ mod tests {
         assert!(DisplayUnits::Mm.format_length_mm(25.4).contains("25.400 mm"));
         let dual = DisplayUnits::Dual.format_length_mm(25.4);
         assert!(dual.contains("1.0000\"") && dual.contains("25.400 mm"));
+    }
+
+    #[test]
+    fn alloy_presets_include_17_4ph_7075_316l_4140_with_machinability_factors() {
+        assert_eq!(AlloyKind::parse("17-4PH"), Some(AlloyKind::Stainless174Ph));
+        assert_eq!(AlloyKind::parse("7075-T6"), Some(AlloyKind::Aluminum7075T6));
+        assert_eq!(AlloyKind::parse("316L"), Some(AlloyKind::Stainless316L));
+        assert_eq!(AlloyKind::parse("4140"), Some(AlloyKind::Steel4140));
+        assert_eq!(AlloyKind::parse("Inconel 718"), Some(AlloyKind::Inconel718));
+
+        let p174 = AlloyKind::Stainless174Ph.preset();
+        let p7075 = AlloyKind::Aluminum7075T6.preset();
+        let p316l = AlloyKind::Stainless316L.preset();
+        let p4140 = AlloyKind::Steel4140.preset();
+        assert!((p174.density_g_cm3 - 7.75).abs() < 1e-6);
+        assert!((p7075.density_g_cm3 - 2.81).abs() < 1e-6);
+        assert!((p316l.density_g_cm3 - 8.00).abs() < 1e-6);
+        assert!((p4140.density_g_cm3 - 7.85).abs() < 1e-6);
+        assert!(p7075.mrr_multiplier > p4140.mrr_multiplier);
+        assert!(p4140.mrr_multiplier > p316l.mrr_multiplier);
+        assert!(p316l.tool_wear_factor > p7075.tool_wear_factor);
+    }
+
+    #[test]
+    fn rotational_symmetry_classifies_turned_shaft_as_haas_st15_vs_prismatic_vf2ss() {
+        // Stepped cylindrical shaft along Z: Ø50mm × 30mm flange + Ø30mm × 70mm shaft.
+        let flange = cylinder_manifold(30.0, 25.0, 48);
+        let journal = cylinder_manifold(70.0, 15.0, 48).translate(0.0, 0.0, 30.0);
+        let shaft = flange.union(&journal);
+        let shaft_solid = solid_from_manifold("stepped_shaft", &shaft);
+        let shaft_report = analyze_solid(&shaft_solid, DisplayUnits::In, &StockAllowances::default());
+
+        assert!(shaft_report.lathe_turning.is_rotational);
+        assert_eq!(
+            shaft_report.recommended_machine,
+            RecommendedMachineKind::LatheTurning
+        );
+        assert_eq!(shaft_report.lathe_turning.recommended_machine_label, "Haas ST-15");
+        assert!(!shaft_report.lathe_turning.requires_live_tooling);
+        assert!((shaft_report.lathe_turning.finished_od_mm - 50.0).abs() < 0.5);
+        assert!((shaft_report.lathe_turning.finished_length_mm - 100.0).abs() < 0.5);
+        assert!(shaft_report.lathe_turning.recommended_bar_od_in >= 2.0);
+        assert!(shaft_report.lathe_turning.estimated_turning_cycle_minutes > 1.0);
+        assert!(
+            shaft_report
+                .lathe_turning
+                .cycle_minutes_for_alloy(AlloyKind::Stainless174Ph)
+                > shaft_report
+                    .lathe_turning
+                    .cycle_minutes_for_alloy(AlloyKind::Aluminum7075T6)
+        );
+        assert!(
+            shaft_report
+                .alloy_estimates
+                .iter()
+                .any(|e| e.alloy == AlloyKind::Stainless174Ph)
+        );
+
+        // Prismatic rectangular block -> Haas VF-2SS mill, NOT lathe!
+        let block = Manifold::cube(100.0, 60.0, 25.0, true);
+        let block_solid = solid_from_manifold("prismatic_bracket", &block);
+        let block_report = analyze_solid(&block_solid, DisplayUnits::In, &StockAllowances::default());
+        assert!(!block_report.lathe_turning.is_rotational);
+        assert_eq!(
+            block_report.recommended_machine,
+            RecommendedMachineKind::Mill3Axis
+        );
+        assert_eq!(block_report.lathe_turning.recommended_machine_label, "Haas VF-2SS");
     }
 }

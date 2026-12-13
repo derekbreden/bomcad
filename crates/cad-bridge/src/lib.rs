@@ -443,6 +443,15 @@ pub fn sync_cad_project_to_master(
             cad_part_id: Some(part.id.clone()),
             cad_file: cad_file.clone(),
             cad_digest: cad_digest.clone(),
+            min_remaining_shelf_life_days: existing
+                .as_ref()
+                .and_then(|e| e.data.min_remaining_shelf_life_days),
+            total_shelf_life_days: existing
+                .as_ref()
+                .and_then(|e| e.data.total_shelf_life_days),
+            valuation_method: existing
+                .as_ref()
+                .and_then(|e| e.data.valuation_method.clone()),
             plant_mrp,
         };
 
@@ -499,6 +508,12 @@ pub fn sync_cad_project_to_master(
                     is_phantom: false,
                     operation_seq: None,
                     is_optional: false,
+                    effective_from: None,
+                    effective_to: None,
+                    alt_group: None,
+                    usage_probability_pct: None,
+                    is_co_product: false,
+                    is_by_product: false,
                 });
             }
 

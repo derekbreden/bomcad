@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
-import { Activity, AlertTriangle, Boxes, Inbox, ShieldAlert, Wrench } from "lucide-react";
-import { bomcadApi } from "../../api/client";
+import { Activity, AlertTriangle, Boxes, Inbox, RefreshCw, ShieldAlert, Wrench } from "lucide-react";
+import { bomcadApi, formatApiError } from "../../api/client";
+import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import {
   DEMO_CM25_GANTT,
   DEMO_MD04_ROWS,
@@ -9,6 +10,14 @@ import {
   DEMO_REMNANTS,
 } from "../../data/demoWorkspace";
 import { useAppState } from "../../state/AppStateContext";
+import { DESTINATIONS, type DestinationId } from "../../types/domain";
+
+const VALID_DESTINATION_IDS = new Set<string>(DESTINATIONS.map((d) => d.id));
+
+function asDestinationId(raw: string | undefined): DestinationId | null {
+  if (!raw) return null;
+  return VALID_DESTINATION_IDS.has(raw) ? (raw as DestinationId) : null;
+}
 
 export function OpsOverviewView() {
   const { activeTenant, isLiveServerConnected, navigate } = useAppState();
@@ -20,25 +29,39 @@ export function OpsOverviewView() {
     retry: false,
   });
 
-  const live = overviewQuery.data;
+  useQueryErrorToast("Operations overview", overviewQuery.error, isLiveServerConnected);
 
+  const live = overviewQuery.data;
+  const liveMaint = live?.maintenance as
+    | { active_breakdowns_count?: number; active_breakdowns?: number }
+    | undefined;
+  const liveFlat = live as { active_breakdowns?: number } | undefined;
+
+  // C11: Read canonical nested v2 objects first, falling back to flat compat keys.
   const readyProposals = isLiveServerConnected
-    ? Number(live?.verified_proposals ?? live?.pending_proposals ?? 0)
+    ? Number(live?.proposals?.pending_count ?? live?.verified_proposals ?? live?.pending_proposals ?? 0)
     : DEMO_PROPOSALS.filter((p) => p.status === "verified").length;
   const blockedCoc = isLiveServerConnected
-    ? Number(live?.coc_blocked_count ?? 0)
+    ? Number(live?.quality?.coc_blocked_count ?? live?.coc_blocked_count ?? 0)
     : DEMO_QUALITY_CERTS.filter((c) => c.cocStatus === "COC_EVIDENCE_MISSING").length;
   const shortages = isLiveServerConnected
-    ? Number(live?.md07_exceptions ?? live?.shortages ?? 0)
+    ? Number(live?.mrp?.md07_exceptions ?? live?.md07_exceptions ?? live?.shortages ?? 0)
     : DEMO_MD04_ROWS.filter((r) => r.exception !== null).length;
   const pmOutages = isLiveServerConnected
-    ? Number(live?.pm_outages ?? 0)
+    ? Number(
+        liveMaint?.active_breakdowns_count ??
+          liveMaint?.active_breakdowns ??
+          liveFlat?.active_breakdowns ??
+          live?.pm_outages ??
+          0,
+      )
     : DEMO_CM25_GANTT.flatMap((w) => w.bars).filter((b) => b.kind === "pm-outage").length;
   const remnantCount = isLiveServerConnected
-    ? Number(live?.remnant_count ?? 0)
+    ? Number(live?.inventory?.remnant_count ?? live?.remnant_count ?? 0)
     : DEMO_REMNANTS.length;
 
-  const liveAlerts = Array.isArray(live?.alerts) ? live.alerts : null;
+  const liveAlerts = Array.isArray(live?.alerts) ? live.alerts : [];
+  const overviewErr = overviewQuery.isError ? formatApiError(overviewQuery.error) : null;
 
   return (
     <>
@@ -83,24 +106,117 @@ export function OpsOverviewView() {
             </h2>
           </div>
           <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            {isLiveServerConnected && liveAlerts ? (
-              liveAlerts.length === 0 ? (
-                <div className="banner banner-ok">
-                  No active CoC holds or work-center breakdown blockers in {activeTenant}.
+            {isLiveServerConnected ? (
+              overviewQuery.isLoading ? (
+                <div className="banner banner-info">
+                  Loading live operations status for {activeTenant}…
                 </div>
-              ) : (
-                liveAlerts.map((alert, idx) => (
-                  <div
-                    key={alert.id ?? idx}
-                    className={`banner ${alert.severity === "error" || alert.severity === "critical" ? "banner-error" : "banner-warn"}`}
-                    style={{ justifyContent: "space-between", alignItems: "center" }}
-                  >
-                    <div>
-                      <strong>{alert.title}</strong>
-                      {alert.detail && <div style={{ fontSize: "var(--text-xs)" }}>{alert.detail}</div>}
-                    </div>
+              ) : overviewErr ? (
+                <div
+                  className="banner banner-error"
+                  style={{ justifyContent: "space-between", alignItems: "center", gap: 10 }}
+                >
+                  <div>
+                    <strong>Failed to load live overview ({overviewErr.title})</strong>
+                    <div style={{ fontSize: "var(--text-xs)" }}>{overviewErr.message}</div>
                   </div>
-                ))
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void overviewQuery.refetch()}
+                  >
+                    <RefreshCw size={13} />
+                    <span>Retry</span>
+                  </button>
+                </div>
+              ) : liveAlerts.length > 0 ? (
+                liveAlerts.map((alert, idx) => {
+                  const targetDest = asDestinationId(alert.destination);
+                  return (
+                    <div
+                      key={alert.id ?? idx}
+                      className={`banner ${alert.severity === "error" || alert.severity === "critical" ? "banner-error" : "banner-warn"}`}
+                      style={{ justifyContent: "space-between", alignItems: "center" }}
+                    >
+                      <div>
+                        <strong>{alert.title}</strong>
+                        {alert.detail && (
+                          <div style={{ fontSize: "var(--text-xs)" }}>{alert.detail}</div>
+                        )}
+                      </div>
+                      {targetDest && (
+                        <button type="button" className="btn" onClick={() => navigate(targetDest)}>
+                          <span>Open</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })
+              ) : blockedCoc > 0 || pmOutages > 0 || shortages > 0 ? (
+                <>
+                  {blockedCoc > 0 && (
+                    <div
+                      className="banner banner-error"
+                      style={{ justifyContent: "space-between", alignItems: "center" }}
+                    >
+                      <div>
+                        <strong>
+                          {blockedCoc} Fail-Closed CoC Hold{blockedCoc === 1 ? "" : "s"} (COC_EVIDENCE_MISSING)
+                        </strong>
+                        <div style={{ fontSize: "var(--text-xs)" }}>
+                          Physical QA measurements are required before CoC or Cert Packet release.
+                        </div>
+                      </div>
+                      <button type="button" className="btn" onClick={() => navigate("ops.quality")}>
+                        <ShieldAlert size={13} />
+                        <span>Inspect</span>
+                      </button>
+                    </div>
+                  )}
+                  {pmOutages > 0 && (
+                    <div
+                      className="banner banner-warn"
+                      style={{ justifyContent: "space-between", alignItems: "center" }}
+                    >
+                      <div>
+                        <strong>
+                          {pmOutages} Active Maintenance Breakdown{pmOutages === 1 ? "" : "s"}
+                        </strong>
+                        <div style={{ fontSize: "var(--text-xs)" }}>
+                          Review impacted work centers and finite-capacity schedule on CM25.
+                        </div>
+                      </div>
+                      <button type="button" className="btn" onClick={() => navigate("ops.planning")}>
+                        <Activity size={13} />
+                        <span>Open CM25</span>
+                      </button>
+                    </div>
+                  )}
+                  {shortages > 0 && (
+                    <div
+                      className="banner banner-warn"
+                      style={{ justifyContent: "space-between", alignItems: "center" }}
+                    >
+                      <div>
+                        <strong>
+                          {shortages} Open MD07 Planning Exception{shortages === 1 ? "" : "s"}
+                        </strong>
+                        <div style={{ fontSize: "var(--text-xs)" }}>
+                          Review material shortages and reschedule suggestions in MD07.
+                        </div>
+                      </div>
+                      <button type="button" className="btn" onClick={() => navigate("ops.planning")}>
+                        <Activity size={13} />
+                        <span>Review MD07</span>
+                      </button>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="banner banner-ok">
+                  No active CoC holds, planning exceptions, or work-center breakdown blockers in{" "}
+                  {activeTenant}.
+                </div>
               )
             ) : (
               <>

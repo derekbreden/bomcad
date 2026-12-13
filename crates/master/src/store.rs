@@ -13,7 +13,10 @@ use crate::coa_templates::{
     coa_template_for_profile,
 };
 use crate::schema::ensure_master_schema;
-use crate::types::{BusinessProfile, EntityKind, MasterEntity};
+use crate::types::{
+    BusinessProfile, EcoRecord, EntityKind, ForecastPirRecord, MasterEntity,
+    QuotaArrangementRecord, SourceListRecord, StockTransferOrderRecord,
+};
 
 const DEFAULT_PAGE_LIMIT: usize = 50;
 const MAX_PAGE_LIMIT: usize = 1_000;
@@ -1081,6 +1084,305 @@ impl MasterStore {
             offset,
         })
     }
+
+    // ========================================================================
+    // Companion Tables (Migration v2: STO, ECO, PIR, Source List, Quota)
+    // ========================================================================
+
+    /// Ensures the v2 companion tables exist on standalone connections that did not run
+    /// `bomcad_platform_db::run_migrations`.
+    pub fn ensure_companion_schema(conn: &Connection) -> ErpResult<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS proj_stos (
+                sto_id TEXT PRIMARY KEY, company TEXT NOT NULL, supplying_plant TEXT NOT NULL,
+                receiving_plant TEXT NOT NULL, part_id TEXT NOT NULL, qty_ordered_str TEXT NOT NULL,
+                qty_in_transit_str TEXT NOT NULL, qty_received_str TEXT NOT NULL, due_date TEXT,
+                status TEXT NOT NULL, segment TEXT, payload_json TEXT NOT NULL,
+                updated_seq INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS proj_ecos (
+                eco_id TEXT PRIMARY KEY, company TEXT NOT NULL, part_id TEXT NOT NULL,
+                from_rev TEXT NOT NULL, to_rev TEXT NOT NULL, title TEXT NOT NULL,
+                status TEXT NOT NULL, process_kind TEXT, before_file_id TEXT, after_file_id TEXT,
+                payload_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mrp_pirs (
+                pir_id TEXT PRIMARY KEY, company TEXT NOT NULL, plant TEXT NOT NULL,
+                part_id TEXT NOT NULL, period_date TEXT NOT NULL, qty_str TEXT NOT NULL,
+                consumed_qty_str TEXT NOT NULL DEFAULT '0', consumption_mode TEXT NOT NULL DEFAULT 'backward_forward',
+                bwd_days INTEGER NOT NULL DEFAULT 30, fwd_days INTEGER NOT NULL DEFAULT 30,
+                version TEXT NOT NULL DEFAULT '00', active INTEGER NOT NULL DEFAULT 1,
+                payload_json TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mrp_source_lists (
+                id TEXT PRIMARY KEY, company TEXT NOT NULL, plant TEXT NOT NULL, part_id TEXT NOT NULL,
+                vendor_id TEXT NOT NULL, valid_from TEXT NOT NULL, valid_to TEXT NOT NULL,
+                fixed_vendor INTEGER NOT NULL DEFAULT 0, blocked INTEGER NOT NULL DEFAULT 0,
+                supply_plant TEXT, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mrp_quota_arrangements (
+                id TEXT PRIMARY KEY, company TEXT NOT NULL, plant TEXT NOT NULL, part_id TEXT NOT NULL,
+                valid_from TEXT NOT NULL, valid_to TEXT NOT NULL, payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_sto(conn: &Connection, sto: &StockTransferOrderRecord) -> ErpResult<()> {
+        Self::ensure_companion_schema(conn)?;
+        let now = format_utc(Utc::now());
+        let payload_json = serde_json::to_string(sto)?;
+        conn.execute(
+            "INSERT INTO proj_stos (sto_id, company, supplying_plant, receiving_plant, part_id,
+                qty_ordered_str, qty_in_transit_str, qty_received_str, due_date, status, segment,
+                payload_json, updated_seq, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13)
+             ON CONFLICT(sto_id) DO UPDATE SET
+                supplying_plant = excluded.supplying_plant,
+                receiving_plant = excluded.receiving_plant,
+                part_id = excluded.part_id,
+                qty_ordered_str = excluded.qty_ordered_str,
+                qty_in_transit_str = excluded.qty_in_transit_str,
+                qty_received_str = excluded.qty_received_str,
+                due_date = excluded.due_date,
+                status = excluded.status,
+                segment = excluded.segment,
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at",
+            params![
+                sto.sto_id,
+                sto.company.as_str(),
+                sto.supplying_plant.as_str(),
+                sto.receiving_plant.as_str(),
+                sto.part_id.as_str(),
+                sto.qty_ordered.normalize().to_string(),
+                sto.qty_in_transit.normalize().to_string(),
+                sto.qty_received.normalize().to_string(),
+                sto.due_date.map(|d| d.to_string()),
+                sto.status,
+                sto.segment,
+                payload_json,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_stos(conn: &Connection, company: &str) -> ErpResult<Vec<StockTransferOrderRecord>> {
+        Self::ensure_companion_schema(conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM proj_stos WHERE company = ?1 ORDER BY due_date ASC, sto_id ASC",
+        )?;
+        let rows = stmt.query_map(params![company], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_eco(conn: &Connection, eco: &EcoRecord) -> ErpResult<()> {
+        Self::ensure_companion_schema(conn)?;
+        let now = format_utc(Utc::now());
+        let payload_json = serde_json::to_string(eco)?;
+        conn.execute(
+            "INSERT INTO proj_ecos (eco_id, company, part_id, from_rev, to_rev, title, status,
+                process_kind, before_file_id, after_file_id, payload_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+             ON CONFLICT(eco_id) DO UPDATE SET
+                part_id = excluded.part_id,
+                from_rev = excluded.from_rev,
+                to_rev = excluded.to_rev,
+                title = excluded.title,
+                status = excluded.status,
+                process_kind = excluded.process_kind,
+                before_file_id = excluded.before_file_id,
+                after_file_id = excluded.after_file_id,
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at",
+            params![
+                eco.eco_id,
+                eco.company.as_str(),
+                eco.part_id.as_str(),
+                eco.from_rev.as_str(),
+                eco.to_rev.as_str(),
+                eco.title,
+                eco.status,
+                eco.process_kind,
+                eco.before_file_id,
+                eco.after_file_id,
+                payload_json,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_ecos(conn: &Connection, company: &str) -> ErpResult<Vec<EcoRecord>> {
+        Self::ensure_companion_schema(conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM proj_ecos WHERE company = ?1 ORDER BY updated_at DESC, eco_id ASC",
+        )?;
+        let rows = stmt.query_map(params![company], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_pir(conn: &Connection, pir: &ForecastPirRecord) -> ErpResult<()> {
+        Self::ensure_companion_schema(conn)?;
+        let now = format_utc(Utc::now());
+        let payload_json = serde_json::to_string(pir)?;
+        conn.execute(
+            "INSERT INTO mrp_pirs (pir_id, company, plant, part_id, period_date, qty_str,
+                consumed_qty_str, consumption_mode, bwd_days, fwd_days, version, active, payload_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(pir_id) DO UPDATE SET
+                plant = excluded.plant,
+                part_id = excluded.part_id,
+                period_date = excluded.period_date,
+                qty_str = excluded.qty_str,
+                consumed_qty_str = excluded.consumed_qty_str,
+                consumption_mode = excluded.consumption_mode,
+                bwd_days = excluded.bwd_days,
+                fwd_days = excluded.fwd_days,
+                version = excluded.version,
+                active = excluded.active,
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at",
+            params![
+                pir.pir_id,
+                pir.company.as_str(),
+                pir.plant_id.as_str(),
+                pir.part_id.as_str(),
+                pir.period_date.to_string(),
+                pir.qty.normalize().to_string(),
+                pir.consumed_qty.normalize().to_string(),
+                pir.consumption_mode,
+                i64::from(pir.bwd_days),
+                i64::from(pir.fwd_days),
+                pir.version,
+                i64::from(pir.active),
+                payload_json,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pirs(conn: &Connection, company: &str) -> ErpResult<Vec<ForecastPirRecord>> {
+        Self::ensure_companion_schema(conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM mrp_pirs WHERE company = ?1 ORDER BY period_date ASC, pir_id ASC",
+        )?;
+        let rows = stmt.query_map(params![company], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_source_list(conn: &Connection, rec: &SourceListRecord) -> ErpResult<()> {
+        Self::ensure_companion_schema(conn)?;
+        let now = format_utc(Utc::now());
+        let payload_json = serde_json::to_string(rec)?;
+        conn.execute(
+            "INSERT INTO mrp_source_lists (id, company, plant, part_id, vendor_id, valid_from,
+                valid_to, fixed_vendor, blocked, supply_plant, payload_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                plant = excluded.plant,
+                part_id = excluded.part_id,
+                vendor_id = excluded.vendor_id,
+                valid_from = excluded.valid_from,
+                valid_to = excluded.valid_to,
+                fixed_vendor = excluded.fixed_vendor,
+                blocked = excluded.blocked,
+                supply_plant = excluded.supply_plant,
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at",
+            params![
+                rec.id,
+                rec.company.as_str(),
+                rec.plant_id.as_str(),
+                rec.part_id.as_str(),
+                rec.vendor_id.as_str(),
+                rec.valid_from.to_string(),
+                rec.valid_to.to_string(),
+                i64::from(rec.fixed_vendor),
+                i64::from(rec.blocked),
+                rec.supply_plant.as_ref().map(|p| p.as_str()),
+                payload_json,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_source_lists(conn: &Connection, company: &str) -> ErpResult<Vec<SourceListRecord>> {
+        Self::ensure_companion_schema(conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM mrp_source_lists WHERE company = ?1 ORDER BY plant ASC, part_id ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![company], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_quota_arrangement(
+        conn: &Connection,
+        rec: &QuotaArrangementRecord,
+    ) -> ErpResult<()> {
+        Self::ensure_companion_schema(conn)?;
+        let now = format_utc(Utc::now());
+        let payload_json = serde_json::to_string(rec)?;
+        conn.execute(
+            "INSERT INTO mrp_quota_arrangements (id, company, plant, part_id, valid_from, valid_to,
+                payload_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                plant = excluded.plant,
+                part_id = excluded.part_id,
+                valid_from = excluded.valid_from,
+                valid_to = excluded.valid_to,
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at",
+            params![
+                rec.id,
+                rec.company.as_str(),
+                rec.plant_id.as_str(),
+                rec.part_id.as_str(),
+                rec.valid_from.to_string(),
+                rec.valid_to.to_string(),
+                payload_json,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_quota_arrangements(
+        conn: &Connection,
+        company: &str,
+    ) -> ErpResult<Vec<QuotaArrangementRecord>> {
+        Self::ensure_companion_schema(conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM mrp_quota_arrangements WHERE company = ?1 ORDER BY plant ASC, part_id ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![company], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -1346,7 +1648,10 @@ mod tests {
                 fixed_lot_size: Some(d("50")),
                 min_lot_size: Some(d("10")),
                 max_lot_size: Some(d("500")),
+                max_stock_level: Some(d("750")),
+                reorder_point: Some(d("40")),
                 rounding_value: Some(d("5")),
+                planning_calendar: Some("US-6DAY".into()),
                 safety_stock: d("25"),
                 safety_time_days: 2,
                 gr_processing_days: 1,
@@ -1401,6 +1706,9 @@ mod tests {
             cad_part_id: Some("part_spindle_mount".into()),
             cad_file: Some("cad/spindle_mount.step".into()),
             cad_digest: Some("sha256:abc123".into()),
+            min_remaining_shelf_life_days: None,
+            total_shelf_life_days: None,
+            valuation_method: Some("fifo".into()),
             plant_mrp,
         };
         let mut item2 = item1.clone();
@@ -1451,6 +1759,12 @@ mod tests {
                 is_phantom: false,
                 operation_seq: Some(10),
                 is_optional: false,
+                effective_from: None,
+                effective_to: None,
+                alt_group: None,
+                usage_probability_pct: None,
+                is_co_product: false,
+                is_by_product: false,
             }],
         };
         let mut bom2 = bom1.clone();
@@ -1504,7 +1818,9 @@ mod tests {
             name: "Haas UMC-750 5-Axis Mill".into(),
             daily_capacity_minutes: 960,
             shifts_per_day: 2,
+            machine_count: 1,
             labor_rate_per_hr: d("42.50"),
+            setup_rate_per_hr: Some(d("65.00")),
             machine_overhead_rate_per_hr: d("95.00"),
             alternate_wc_id: Some("WC-HAAS-VF4".into()),
             equipment_ids: vec!["EQ-UMC750-01".into()],

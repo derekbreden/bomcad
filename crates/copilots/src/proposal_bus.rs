@@ -20,33 +20,56 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use rust_decimal::RoundingStrategy;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use bomcad_books::{ActionSignOff, BooksWorkspace, dispatch_json};
+use bomcad_books::{
+    AccountRole, ActionSignOff, BankSplitLineInput, BatchInvoicingMode, BatchInvoicingRequest,
+    BillLineInput, BooksBuildComponent, BooksBuildRecord, BooksEstimate, BooksWorkspace,
+    BuildComponentInput, CreateEstimateV2Request, CreateFromLineRequest, CreateInvoiceV3Request,
+    CreatePoV2Request, CreateSplitFromLineRequest, EstimateMode, EstimateOptionTotal,
+    InvoiceLineInput, InvoiceLineV2, PoLineInput, RecordBillV2Request, RecordBuildV2Request,
+    create_and_match_from_statement, create_customer_invoice_v3, create_estimate,
+    create_purchase_order, create_split_and_match_from_statement, dispatch_json_with_workspace,
+    is_read_only_books_op, list_service_customers, list_statement_lines, load_accounts_catalog,
+    record_build, record_vendor_bill, run_batch_invoicing,
+};
+use bomcad_compliance::UsRateTable;
+use bomcad_compliance::us_tax::{TaxableCategory, evaluate_category_taxability};
 use bomcad_erp_core::contracts::{
     DeepLink, ProposalRecord, ProposalSource, ProposalStatus, ProposalVerification,
     VerificationCheck, WorkspaceArea,
 };
 use bomcad_erp_core::{
-    Actor, Authorizer, CompanyCode, Currency, ErpError, ErpResult, EventEnvelope, EventFilter,
-    EventStore, FiscalPeriod, JournalEntry, JournalLine, Money, PartId, PeriodStatus, Permission,
-    PlantId, Role, StorageLocation, Unit, VendorId, accounts,
+    AccountCode, AccountType, Actor, Authorizer, CompanyCode, CostCenter, Currency, DimensionTags,
+    ErpError, ErpResult, EventEnvelope, EventFilter, EventStore, FiscalPeriod, JournalEntry,
+    JournalLine, LotId, Money, PartId, PeriodStatus, Permission, PlantId, Qty, Revision, Role,
+    SerialNo, StorageLocation, Unit, VendorId, WbsId, accounts,
 };
 use bomcad_finance::FinanceEngine;
 use bomcad_fit::{CONTACT_RESIDUE_MM3, Options as FitOptions};
-use bomcad_ledger::{StockBucket, StockLedger};
-use bomcad_master::{CompanyRecord, ListQuery, MasterStore, PlantRecord};
-use bomcad_platform_db::TenantDb;
+use bomcad_ledger::{
+    InventoryClass, LedgerPolicy, LedgerService, MovementRequest, PartValuationConfig, StockBucket,
+    StockLedger, ValuationMethod,
+};
+use bomcad_master::{
+    BomLineRecord, BomRecord, CompanyRecord, ItemRecord, LandedCostAllocationMethod,
+    LandedCostLine, ListQuery, MasterStore, PlantRecord, PoLineRecord, PurchaseOrderRecord,
+    PurchaseOrderStatus, RoutingRecord, WorkOrderRecord,
+};
+use bomcad_ops::{OpsEngine, WorkOrderId};
+use bomcad_platform_db::{EcoRow, StoRow, TenantDb};
 use bomcad_procure::{PoLine, PurchaseOrder};
 use bomcad_scene::{Format, Scene, Solid, Units, Up};
 
 use crate::queue::{
-    EVENT_AP_INVOICE_BLOCKED, EVENT_BOM_SUBSTITUTE_SWAPPED, EVENT_STO_CREATED,
-    has_human_decision_role, is_agent_only_actor,
+    EVENT_AP_INVOICE_BLOCKED, EVENT_BOM_SUBSTITUTE_SWAPPED, EVENT_SAP_B1_STOCKOUT_RESCUED,
+    EVENT_SAP_BOM_CYCLE_BROKEN, EVENT_SAP_COUNTERPARTY_CREATED, EVENT_SAP_IC_PRICE_ALIGNED,
+    EVENT_SAP_UOM_STANDARDIZED, EVENT_STO_CREATED, has_human_decision_role, is_agent_only_actor,
 };
 use crate::shortage::{SubstituteFitSpec, evaluate_substitute_geometry};
 
@@ -78,13 +101,16 @@ pub enum ProposalKind {
     BomSubstitute,
     InvoiceThreeWayBlock,
     SapRepair,
+    ReschedulePo,
+    CancelPo,
+    RescheduleWo,
     // Engineering
     EcoProposal,
 }
 
 impl ProposalKind {
     /// Parses a canonical short kind (e.g. `"journal"`, `"purchase_order"`, `"eco_proposal"`)
-    /// or area-prefixed alias (e.g. `"books.journal"`, `"operations.stock_transfer"`).
+    /// or area-prefixed alias (e.g. `"books.journal"`, `"operations.bom_build"`, `"operations.stock_transfer"`).
     pub fn parse(raw: &str) -> Option<Self> {
         let lower = raw.trim().to_ascii_lowercase();
         let stripped = lower
@@ -100,12 +126,15 @@ impl ProposalKind {
             "quote" | "estimate" => Some(Self::Quote),
             "batch_invoices" | "batch_invoice" => Some(Self::BatchInvoices),
             "journal" | "manual_journal" | "journal_entry" => Some(Self::Journal),
-            "build" | "assembly_build" => Some(Self::Build),
+            "build" | "assembly_build" | "bom_build" => Some(Self::Build),
             "purchase_order" | "draft_po" | "po" => Some(Self::PurchaseOrder),
             "stock_transfer" | "sto" | "intercompany_sto" => Some(Self::StockTransfer),
             "bom_substitute" | "substitute_swap" => Some(Self::BomSubstitute),
             "invoice_three_way_block" | "invoice_block" => Some(Self::InvoiceThreeWayBlock),
             "sap_repair" | "sap_dirty_data_repair" => Some(Self::SapRepair),
+            "reschedule_po" | "po_reschedule" => Some(Self::ReschedulePo),
+            "cancel_po" | "po_cancel" => Some(Self::CancelPo),
+            "reschedule_wo" | "wo_reschedule" => Some(Self::RescheduleWo),
             "eco_proposal" | "eco" => Some(Self::EcoProposal),
             _ => None,
         }
@@ -124,6 +153,9 @@ impl ProposalKind {
             Self::BomSubstitute => "bom_substitute",
             Self::InvoiceThreeWayBlock => "invoice_three_way_block",
             Self::SapRepair => "sap_repair",
+            Self::ReschedulePo => "reschedule_po",
+            Self::CancelPo => "cancel_po",
+            Self::RescheduleWo => "reschedule_wo",
             Self::EcoProposal => "eco_proposal",
         }
     }
@@ -140,8 +172,25 @@ impl ProposalKind {
             | Self::StockTransfer
             | Self::BomSubstitute
             | Self::InvoiceThreeWayBlock
-            | Self::SapRepair => WorkspaceArea::Operations,
+            | Self::SapRepair
+            | Self::ReschedulePo
+            | Self::CancelPo
+            | Self::RescheduleWo => WorkspaceArea::Operations,
             Self::EcoProposal => WorkspaceArea::Engineering,
+        }
+    }
+
+    /// Returns `true` when `area` is an accepted workspace area for `self`.
+    /// `Build` spans both Books (FIFO/WIP/COGS accounting) and Operations (`operations.bom_build`).
+    pub const fn accepts_area(self, area: WorkspaceArea) -> bool {
+        match self {
+            Self::Build => matches!(area, WorkspaceArea::Books | WorkspaceArea::Operations),
+            _ => matches!(
+                (self.area(), area),
+                (WorkspaceArea::Books, WorkspaceArea::Books)
+                    | (WorkspaceArea::Operations, WorkspaceArea::Operations)
+                    | (WorkspaceArea::Engineering, WorkspaceArea::Engineering)
+            ),
         }
     }
 
@@ -154,7 +203,10 @@ impl ProposalKind {
             | Self::Journal => vec![Role::Accountant, Role::Admin],
             Self::Quote => vec![Role::SalesRep, Role::Accountant, Role::Admin],
             Self::Build => vec![Role::Planner, Role::Accountant, Role::Admin],
-            Self::PurchaseOrder => vec![Role::Buyer, Role::Planner, Role::Admin],
+            Self::PurchaseOrder | Self::ReschedulePo | Self::CancelPo => {
+                vec![Role::Buyer, Role::Planner, Role::Admin]
+            }
+            Self::RescheduleWo => vec![Role::Planner, Role::ShopFloorOperator, Role::Admin],
             Self::StockTransfer => {
                 vec![Role::Planner, Role::WarehouseOperator, Role::Buyer, Role::Admin]
             }
@@ -164,6 +216,1322 @@ impl ProposalKind {
                 vec![Role::Admin, Role::Buyer, Role::Accountant, Role::Engineer]
             }
             Self::EcoProposal => vec![Role::Engineer, Role::Admin],
+        }
+    }
+}
+
+// ============================================================================
+// Canonical Shared Typed Proposal Payloads (shared across ProposalBus, Server & MCP tools)
+// ============================================================================
+
+fn de_dec_flex<'de, D>(deserializer: D) -> Result<Decimal, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    parse_dec_value(&val)
+        .ok_or_else(|| serde::de::Error::custom(format!("invalid decimal value: {val}")))
+}
+
+fn de_opt_dec_flex<'de, D>(deserializer: D) -> Result<Option<Decimal>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(ref s)) if s.trim().is_empty() => Ok(None),
+        Some(v) => parse_dec_value(&v)
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid optional decimal: {v}"))),
+    }
+}
+
+fn ser_dec<S>(d: &Decimal, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(&d.normalize().to_string())
+}
+
+fn ser_opt_dec<S>(d: &Option<Decimal>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match d {
+        Some(v) => serializer.serialize_some(&v.normalize().to_string()),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn round_ccy_2(d: Decimal) -> Decimal {
+    d.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
+}
+
+/// Parses an arbitrary JSON object into [`DimensionTags`], preserving all known structured fields
+/// AND capturing any additional string/primitive keys into `DimensionTags::custom`.
+pub fn parse_dimensions_value(val: &Value) -> Option<DimensionTags> {
+    let obj = val.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    let mut dims: DimensionTags = serde_json::from_value(val.clone()).unwrap_or_default();
+    const KNOWN_KEYS: &[&str] = &[
+        "class",
+        "enterprise",
+        "field_tract",
+        "job_id",
+        "property_id",
+        "crew_id",
+        "tax_line_hint",
+        "ledger",
+        "profit_center",
+        "segment",
+        "doc_type",
+        "tx_key",
+        "clearing_doc",
+        "clearing_date",
+        "residual_ref",
+        "po_number",
+        "po_line",
+        "group_currency",
+        "group_debit",
+        "group_credit",
+        "custom",
+    ];
+    for (k, v) in obj {
+        if KNOWN_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        match v {
+            Value::String(s) if !s.trim().is_empty() => {
+                dims.custom.insert(k.clone(), s.trim().to_string());
+            }
+            Value::Number(n) => {
+                dims.custom.insert(k.clone(), n.to_string());
+            }
+            Value::Bool(b) => {
+                dims.custom.insert(k.clone(), b.to_string());
+            }
+            _ => {}
+        }
+    }
+    (!dims.is_empty()).then_some(dims)
+}
+
+fn merge_dimensions(
+    base: Option<DimensionTags>,
+    override_dims: Option<DimensionTags>,
+) -> Option<DimensionTags> {
+    match (base, override_dims) {
+        (None, None) => None,
+        (Some(b), None) => Some(b),
+        (None, Some(o)) => Some(o),
+        (Some(mut b), Some(o)) => {
+            if o.class.is_some() {
+                b.class = o.class;
+            }
+            if o.enterprise.is_some() {
+                b.enterprise = o.enterprise;
+            }
+            if o.field_tract.is_some() {
+                b.field_tract = o.field_tract;
+            }
+            if o.job_id.is_some() {
+                b.job_id = o.job_id;
+            }
+            if o.property_id.is_some() {
+                b.property_id = o.property_id;
+            }
+            if o.crew_id.is_some() {
+                b.crew_id = o.crew_id;
+            }
+            if o.tax_line_hint.is_some() {
+                b.tax_line_hint = o.tax_line_hint;
+            }
+            if o.ledger.is_some() {
+                b.ledger = o.ledger;
+            }
+            if o.profit_center.is_some() {
+                b.profit_center = o.profit_center;
+            }
+            if o.segment.is_some() {
+                b.segment = o.segment;
+            }
+            if o.doc_type.is_some() {
+                b.doc_type = o.doc_type;
+            }
+            if o.tx_key.is_some() {
+                b.tx_key = o.tx_key;
+            }
+            if o.clearing_doc.is_some() {
+                b.clearing_doc = o.clearing_doc;
+            }
+            if o.clearing_date.is_some() {
+                b.clearing_date = o.clearing_date;
+            }
+            if o.residual_ref.is_some() {
+                b.residual_ref = o.residual_ref;
+            }
+            if o.po_number.is_some() {
+                b.po_number = o.po_number;
+            }
+            if o.po_line.is_some() {
+                b.po_line = o.po_line;
+            }
+            if o.group_currency.is_some() {
+                b.group_currency = o.group_currency;
+            }
+            if o.group_debit.is_some() {
+                b.group_debit = o.group_debit;
+            }
+            if o.group_credit.is_some() {
+                b.group_credit = o.group_credit;
+            }
+            for (k, v) in o.custom {
+                b.custom.insert(k, v);
+            }
+            Some(b)
+        }
+    }
+}
+
+/// Canonical line item inside [`JournalPayload`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JournalLinePayload {
+    #[serde(alias = "account_code")]
+    pub account: String,
+    #[serde(default, deserialize_with = "de_dec_flex", serialize_with = "ser_dec")]
+    pub debit: Decimal,
+    #[serde(default, deserialize_with = "de_dec_flex", serialize_with = "ser_dec")]
+    pub credit: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, alias = "description", skip_serializing_if = "Option::is_none")]
+    pub memo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_center: Option<String>,
+    #[serde(default, alias = "wbs_id", skip_serializing_if = "Option::is_none")]
+    pub wbs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner_company: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<Value>,
+}
+
+/// Canonical payload for [`ProposalKind::Journal`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JournalPayload {
+    #[serde(default, alias = "journal_id", skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    #[serde(default, alias = "date", skip_serializing_if = "Option::is_none")]
+    pub posting_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, alias = "period_13_adjustment")]
+    pub period_13: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_center: Option<String>,
+    #[serde(default, alias = "wbs_id", skip_serializing_if = "Option::is_none")]
+    pub wbs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<Value>,
+    pub lines: Vec<JournalLinePayload>,
+}
+
+/// Single split allocation inside [`BankCategorizationItemPayload`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BankCategorizationSplitPayload {
+    #[serde(alias = "account_code", alias = "category_account", alias = "offset_account")]
+    pub account: String,
+    #[serde(deserialize_with = "de_dec_flex", serialize_with = "ser_dec")]
+    pub amount: Decimal,
+    #[serde(default, alias = "description", skip_serializing_if = "Option::is_none")]
+    pub memo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<Value>,
+}
+
+/// Single bank / credit-card statement line categorization inside [`BankCategorizationsPayload`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BankCategorizationItemPayload {
+    #[serde(alias = "statement_line_id")]
+    pub line_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(
+        default,
+        alias = "offset_account",
+        alias = "category_account",
+        alias = "account",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub account_code: Option<String>,
+    #[serde(
+        default,
+        alias = "expected_amount",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub amount: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub split_total: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<BankCategorizationSplitPayload>,
+    #[serde(default, alias = "posted_date", skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(
+        default,
+        alias = "description",
+        alias = "payee",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub memo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<Value>,
+}
+
+/// Canonical payload for [`ProposalKind::BankCategorizations`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BankCategorizationsPayload {
+    #[serde(
+        default,
+        alias = "bank_account_code",
+        alias = "bank_account",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub account_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_type: Option<String>,
+    #[serde(alias = "categorizations", alias = "lines")]
+    pub items: Vec<BankCategorizationItemPayload>,
+}
+
+/// Single line inside [`VendorBillPayload`].
+///
+/// NOTE: `line_total` (alias `amount`) is ALWAYS treated as the already-extended line total —
+/// NEVER multiplied by `quantity`! Only when `line_total`/`amount` is absent is `quantity * unit_price` computed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VendorBillLinePayload {
+    #[serde(
+        default,
+        alias = "account",
+        alias = "expense_account",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub account_code: Option<String>,
+    #[serde(default, alias = "memo", skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+    #[serde(
+        default,
+        alias = "qty",
+        alias = "total_qty",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quantity: Option<Decimal>,
+    #[serde(
+        default,
+        alias = "unit_cost",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unit_price: Option<Decimal>,
+    #[serde(
+        default,
+        alias = "amount",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub line_total: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<Value>,
+}
+
+impl VendorBillLinePayload {
+    /// Resolves the canonical extended line amount without ever multiplying `qty * amount`.
+    pub fn resolved_line_total(&self) -> ErpResult<Decimal> {
+        if let Some(lt) = self.line_total {
+            if lt == Decimal::ZERO {
+                return Err(ErpError::Validation(
+                    "vendor bill line amount/line_total must be non-zero".into(),
+                ));
+            }
+            return Ok(round_ccy_2(lt));
+        }
+        let qty = self.quantity.unwrap_or(Decimal::ONE);
+        if qty <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "vendor bill line quantity must be positive, got {qty}"
+            )));
+        }
+        let up = self.unit_price.ok_or_else(|| {
+            ErpError::Validation(
+                "vendor bill line requires either line_total/amount or positive unit_price/unit_cost"
+                    .into(),
+            )
+        })?;
+        if up <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "vendor bill line unit_price must be positive, got {up}"
+            )));
+        }
+        let ext = qty
+            .checked_mul(up)
+            .ok_or_else(|| ErpError::Validation("vendor bill line qty * unit_price overflow".into()))?;
+        Ok(round_ccy_2(ext))
+    }
+}
+
+/// Canonical payload for [`ProposalKind::VendorBill`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VendorBillPayload {
+    #[serde(default, alias = "invoice_id", skip_serializing_if = "Option::is_none")]
+    pub bill_id: Option<String>,
+    #[serde(default, alias = "vendor", skip_serializing_if = "Option::is_none")]
+    pub vendor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_name: Option<String>,
+    #[serde(default, alias = "bill_date", skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub po_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printed_reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<Value>,
+    pub lines: Vec<VendorBillLinePayload>,
+}
+
+/// Single line or mutually exclusive quantity-break tier inside [`QuotePayload`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuoteLinePayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+    #[serde(default, alias = "tier_label", skip_serializing_if = "Option::is_none")]
+    pub option_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(alias = "qty", deserialize_with = "de_dec_flex", serialize_with = "ser_dec")]
+    pub quantity: Decimal,
+    #[serde(
+        alias = "unit_cost",
+        alias = "rate",
+        deserialize_with = "de_dec_flex",
+        serialize_with = "ser_dec"
+    )]
+    pub unit_price: Decimal,
+    #[serde(
+        default,
+        alias = "setup_nre_fee",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub setup_fee: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_time: Option<String>,
+    #[serde(default)]
+    pub is_service: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revenue_account: Option<String>,
+}
+
+/// Canonical payload for [`ProposalKind::Quote`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotePayload {
+    #[serde(default, alias = "estimate_id", skip_serializing_if = "Option::is_none")]
+    pub quote_id: Option<String>,
+    #[serde(default, alias = "customer", skip_serializing_if = "Option::is_none")]
+    pub customer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<String>,
+    /// `"standard"` (additive lines) or `"qty_breaks"` / `"quantity_breaks"` (mutually exclusive tiers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(
+        default,
+        alias = "setup_nre_fee",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub setup_fee: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub estimated_tax: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<QuoteLinePayload>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tiers: Vec<QuoteLinePayload>,
+}
+
+impl QuotePayload {
+    pub fn is_qty_breaks(&self) -> bool {
+        if let Some(ref m) = self.mode {
+            let lower = m.trim().to_ascii_lowercase();
+            if matches!(lower.as_str(), "qty_breaks" | "quantity_breaks" | "tiers") {
+                return true;
+            }
+            if lower == "standard" && self.tiers.is_empty() {
+                return false;
+            }
+        }
+        if !self.tiers.is_empty() {
+            return true;
+        }
+        self.lines.len() > 1
+            && self
+                .lines
+                .iter()
+                .all(|l| l.option_label.as_deref().is_some_and(|s| !s.trim().is_empty()))
+    }
+
+    pub fn effective_rows(&self) -> &[QuoteLinePayload] {
+        if !self.tiers.is_empty() {
+            &self.tiers
+        } else {
+            &self.lines
+        }
+    }
+}
+
+/// Single line inside [`BatchInvoiceItemPayload`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchInvoiceLinePayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+    #[serde(default, alias = "service_description", skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(
+        default,
+        alias = "qty",
+        alias = "total_qty",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quantity: Option<Decimal>,
+    #[serde(
+        default,
+        alias = "unit_cost",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unit_price: Option<Decimal>,
+    #[serde(
+        default,
+        alias = "amount",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub line_total: Option<Decimal>,
+    #[serde(default)]
+    pub is_service: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revenue_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<Value>,
+}
+
+/// Single invoice entry inside [`BatchInvoicesPayload`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchInvoiceItemPayload {
+    #[serde(default, alias = "id", skip_serializing_if = "Option::is_none")]
+    pub invoice_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_id: Option<String>,
+    #[serde(default, alias = "description", skip_serializing_if = "Option::is_none")]
+    pub service_description: Option<String>,
+    #[serde(
+        default,
+        alias = "qty",
+        alias = "total_qty",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quantity: Option<Decimal>,
+    #[serde(
+        default,
+        alias = "unit_cost",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unit_price: Option<Decimal>,
+    #[serde(
+        default,
+        alias = "total",
+        alias = "grand_total",
+        alias = "amount",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub line_total: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tax_amount: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tax_rate: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_city: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_postal_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revenue_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visit_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<BatchInvoiceLinePayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<Value>,
+}
+
+/// Canonical payload for [`ProposalKind::BatchInvoices`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchInvoicesPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    #[serde(
+        default,
+        alias = "invoice_date",
+        alias = "date",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub billing_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visit_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub customer_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tax_zone_rates: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invoices: Vec<BatchInvoiceItemPayload>,
+}
+
+/// Component consumption line inside [`BuildPayload`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BuildComponentPayload {
+    #[serde(alias = "item_id", alias = "component_item_id")]
+    pub part_id: String,
+    #[serde(
+        default,
+        alias = "qty_per",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub qty_per_unit: Option<Decimal>,
+    #[serde(
+        default,
+        alias = "qty",
+        alias = "total_qty",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quantity: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub gross_required: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scrap_pct: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_id: Option<String>,
+}
+
+impl BuildComponentPayload {
+    /// Resolves effective per-unit component quantity for `units` finished goods.
+    pub fn resolved_qty_per_unit(&self, units: Decimal) -> ErpResult<Decimal> {
+        if units <= Decimal::ZERO {
+            return Err(ErpError::Validation("build units must be positive".into()));
+        }
+        if let Some(gross) = self.gross_required
+            && gross > Decimal::ZERO
+        {
+            return Ok(gross / units);
+        }
+        if let Some(qpu) = self.qty_per_unit
+            && qpu > Decimal::ZERO
+        {
+            let scrap = self.scrap_pct.unwrap_or(Decimal::ZERO);
+            if scrap > Decimal::ZERO {
+                return Ok(qpu * (Decimal::ONE + scrap / Decimal::from(100)));
+            }
+            return Ok(qpu);
+        }
+        if let Some(total_q) = self.quantity
+            && total_q > Decimal::ZERO
+        {
+            return Ok(total_q / units);
+        }
+        Err(ErpError::Validation(format!(
+            "build component '{}' requires positive qty_per_unit, gross_required, or quantity",
+            self.part_id
+        )))
+    }
+}
+
+/// Optional nested conversion-cost structure inside [`BuildPayload`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BuildConversionCostsPayload {
+    #[serde(
+        default,
+        alias = "labor",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub labor_cost: Option<Decimal>,
+    #[serde(
+        default,
+        alias = "overhead",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub overhead_cost: Option<Decimal>,
+    #[serde(
+        default,
+        alias = "outside_process",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub outside_process_cost: Option<Decimal>,
+}
+
+/// Canonical payload for [`ProposalKind::Build`] (`"build"` / `"operations.bom_build"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BuildPayload {
+    #[serde(
+        default,
+        alias = "build_id",
+        alias = "wo_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub work_order_id: Option<String>,
+    #[serde(
+        alias = "finished_item_id",
+        alias = "part_id",
+        alias = "assembly_id",
+        alias = "item_id"
+    )]
+    pub finished_part: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, alias = "build_date", skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(
+        alias = "quantity",
+        alias = "qty",
+        deserialize_with = "de_dec_flex",
+        serialize_with = "ser_dec"
+    )]
+    pub units: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component_part: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component_lot: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub component_qty_per_unit: Option<Decimal>,
+    #[serde(
+        default,
+        alias = "bom_lines",
+        alias = "component_consumption",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub components: Vec<BuildComponentPayload>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub labor_cost: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub overhead_cost: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub outside_process_cost: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversion_costs: Option<BuildConversionCostsPayload>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scrap_qty: Option<Decimal>,
+    #[serde(default, alias = "serial_numbers", skip_serializing_if = "Vec::is_empty")]
+    pub serials: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+/// Optional landed cost estimate embedded in [`PurchaseOrderPayload`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LandedCostEstimatePayload {
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub freight: Option<Decimal>,
+    #[serde(
+        default,
+        alias = "tariff",
+        alias = "tariff_duty",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub duty: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub brokerage: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub insurance: Option<Decimal>,
+    #[serde(default, alias = "allocation_method", skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+}
+
+/// Single line inside [`PurchaseOrderPayload`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PurchaseOrderLinePayload {
+    #[serde(alias = "item_id")]
+    pub part_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(alias = "qty", deserialize_with = "de_dec_flex", serialize_with = "ser_dec")]
+    pub quantity: Decimal,
+    #[serde(
+        alias = "unit_cost",
+        alias = "unit_price",
+        deserialize_with = "de_dec_flex",
+        serialize_with = "ser_dec"
+    )]
+    pub unit_cost_6dp: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(
+        default,
+        alias = "needed_by",
+        alias = "expected_date",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_delivery: Option<String>,
+    #[serde(default, alias = "wbs_id", skip_serializing_if = "Option::is_none")]
+    pub wbs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_storage_location: Option<String>,
+    #[serde(default)]
+    pub require_mtr_cert: bool,
+}
+
+/// Canonical payload for [`ProposalKind::PurchaseOrder`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PurchaseOrderPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub po_id: Option<String>,
+    #[serde(alias = "vendor")]
+    pub vendor_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_name: Option<String>,
+    #[serde(default, alias = "plant_id", skip_serializing_if = "Option::is_none")]
+    pub plant: Option<String>,
+    #[serde(default, alias = "order_date", skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(
+        default,
+        alias = "needed_by",
+        alias = "expected_date",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_delivery: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub functional_currency: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fx_rate_to_functional: Option<Decimal>,
+    #[serde(default)]
+    pub is_subcontract: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_wo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_cost_estimate: Option<LandedCostEstimatePayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<PurchaseOrderLinePayload>,
+    // Legacy single-line fallback fields
+    #[serde(default, alias = "item_id", skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(
+        default,
+        alias = "qty",
+        alias = "total_qty",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quantity: Option<Decimal>,
+    #[serde(
+        default,
+        alias = "unit_cost",
+        alias = "unit_price",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unit_cost_6dp: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, alias = "wbs_id", skip_serializing_if = "Option::is_none")]
+    pub wbs: Option<String>,
+}
+
+/// Canonical payload for [`ProposalKind::StockTransfer`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StockTransferPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sto_id: Option<String>,
+    #[serde(default, alias = "source_company", skip_serializing_if = "Option::is_none")]
+    pub from_company: Option<String>,
+    #[serde(alias = "source_plant")]
+    pub from_plant: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_storage_location: Option<String>,
+    #[serde(default, alias = "target_company", skip_serializing_if = "Option::is_none")]
+    pub to_company: Option<String>,
+    #[serde(default, alias = "target_plant", skip_serializing_if = "Option::is_none")]
+    pub to_plant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_storage_location: Option<String>,
+    #[serde(alias = "item_id")]
+    pub part_id: String,
+    #[serde(alias = "qty", deserialize_with = "de_dec_flex", serialize_with = "ser_dec")]
+    pub quantity: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<String>,
+}
+
+/// Canonical payload for [`ProposalKind::BomSubstitute`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BomSubstitutePayload {
+    #[serde(alias = "parent_item_id")]
+    pub parent_part_id: String,
+    #[serde(alias = "replaces_part_id")]
+    pub original_part_id: String,
+    #[serde(alias = "new_part_id")]
+    pub substitute_part_id: String,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub qty_per: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_min_gap_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_interference_mm3: Option<f64>,
+}
+
+/// Canonical payload for [`ProposalKind::InvoiceThreeWayBlock`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InvoiceThreeWayBlockPayload {
+    pub invoice_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub po_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_block_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line_discrepancies: Vec<Value>,
+}
+
+/// Canonical payload for [`ProposalKind::SapRepair`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SapRepairPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, alias = "repair_kind", skip_serializing_if = "Option::is_none")]
+    pub anomaly_code: Option<String>,
+    #[serde(default, alias = "record_id", skip_serializing_if = "Option::is_none")]
+    pub record_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bom_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_part: Option<String>,
+    #[serde(default, alias = "to_uom", alias = "target_uom", skip_serializing_if = "Option::is_none")]
+    pub standardized_uom: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_child: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b1_po_doc_num: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_unit_price: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legs: Vec<Value>,
+}
+
+/// Single BOM mutation inside [`EcoProposalPayload`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EcoBomChangePayload {
+    /// `"add"`, `"remove"`, `"replace"`, or `"update_qty"`.
+    pub action: String,
+    #[serde(alias = "part_id", alias = "component_item_id")]
+    pub component_part_id: String,
+    #[serde(default, alias = "new_part_id", skip_serializing_if = "Option::is_none")]
+    pub replacement_part_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub old_qty: Option<Decimal>,
+    #[serde(
+        default,
+        alias = "qty_per",
+        alias = "quantity",
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub new_qty: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+}
+
+/// Canonical payload for [`ProposalKind::EcoProposal`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EcoProposalPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eco_id: Option<String>,
+    #[serde(default, alias = "affected_part_id", skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+    #[serde(default, alias = "from_rev", skip_serializing_if = "Option::is_none")]
+    pub from_revision: Option<String>,
+    #[serde(default, alias = "to_rev", skip_serializing_if = "Option::is_none")]
+    pub to_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(
+        default,
+        alias = "description",
+        alias = "change_summary",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cad_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cad_digest: Option<String>,
+    #[serde(default, alias = "changes", skip_serializing_if = "Vec::is_empty")]
+    pub bom_changes: Vec<EcoBomChangePayload>,
+    #[serde(default)]
+    pub place_mes_hold: bool,
+}
+
+/// Canonical payload for [`ProposalKind::ReschedulePo`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReschedulePoPayload {
+    pub po_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_no: Option<u32>,
+    #[serde(alias = "target_date")]
+    pub new_expected_delivery: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_expected_delivery: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Canonical payload for [`ProposalKind::CancelPo`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CancelPoPayload {
+    pub po_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Canonical payload for [`ProposalKind::RescheduleWo`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RescheduleWoPayload {
+    pub work_order_id: String,
+    pub new_planned_start: String,
+    #[serde(alias = "target_date")]
+    pub new_planned_due: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_planned_due: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Canonical strongly-typed payload union shared across `ProposalBus`, `/api/v2/proposals/*`,
+/// and MCP `propose_*` tools.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "proposal_kind", rename_all = "snake_case")]
+pub enum ProposalPayload {
+    Journal(JournalPayload),
+    BankCategorizations(BankCategorizationsPayload),
+    VendorBill(VendorBillPayload),
+    Quote(QuotePayload),
+    BatchInvoices(BatchInvoicesPayload),
+    Build(BuildPayload),
+    PurchaseOrder(PurchaseOrderPayload),
+    StockTransfer(StockTransferPayload),
+    BomSubstitute(BomSubstitutePayload),
+    InvoiceThreeWayBlock(InvoiceThreeWayBlockPayload),
+    SapRepair(SapRepairPayload),
+    EcoProposal(EcoProposalPayload),
+    ReschedulePo(ReschedulePoPayload),
+    CancelPo(CancelPoPayload),
+    RescheduleWo(RescheduleWoPayload),
+}
+
+impl ProposalPayload {
+    pub const fn kind(&self) -> ProposalKind {
+        match self {
+            Self::Journal(_) => ProposalKind::Journal,
+            Self::BankCategorizations(_) => ProposalKind::BankCategorizations,
+            Self::VendorBill(_) => ProposalKind::VendorBill,
+            Self::Quote(_) => ProposalKind::Quote,
+            Self::BatchInvoices(_) => ProposalKind::BatchInvoices,
+            Self::Build(_) => ProposalKind::Build,
+            Self::PurchaseOrder(_) => ProposalKind::PurchaseOrder,
+            Self::StockTransfer(_) => ProposalKind::StockTransfer,
+            Self::BomSubstitute(_) => ProposalKind::BomSubstitute,
+            Self::InvoiceThreeWayBlock(_) => ProposalKind::InvoiceThreeWayBlock,
+            Self::SapRepair(_) => ProposalKind::SapRepair,
+            Self::EcoProposal(_) => ProposalKind::EcoProposal,
+            Self::ReschedulePo(_) => ProposalKind::ReschedulePo,
+            Self::CancelPo(_) => ProposalKind::CancelPo,
+            Self::RescheduleWo(_) => ProposalKind::RescheduleWo,
+        }
+    }
+
+    /// Serializes the inner canonical payload object (without the outer discriminator tag) for
+    /// embedding in [`StageProposalRequest::payload`].
+    pub fn to_payload_value(&self) -> ErpResult<Value> {
+        let v = match self {
+            Self::Journal(p) => serde_json::to_value(p)?,
+            Self::BankCategorizations(p) => serde_json::to_value(p)?,
+            Self::VendorBill(p) => serde_json::to_value(p)?,
+            Self::Quote(p) => serde_json::to_value(p)?,
+            Self::BatchInvoices(p) => serde_json::to_value(p)?,
+            Self::Build(p) => serde_json::to_value(p)?,
+            Self::PurchaseOrder(p) => serde_json::to_value(p)?,
+            Self::StockTransfer(p) => serde_json::to_value(p)?,
+            Self::BomSubstitute(p) => serde_json::to_value(p)?,
+            Self::InvoiceThreeWayBlock(p) => serde_json::to_value(p)?,
+            Self::SapRepair(p) => serde_json::to_value(p)?,
+            Self::EcoProposal(p) => serde_json::to_value(p)?,
+            Self::ReschedulePo(p) => serde_json::to_value(p)?,
+            Self::CancelPo(p) => serde_json::to_value(p)?,
+            Self::RescheduleWo(p) => serde_json::to_value(p)?,
+        };
+        Ok(v)
+    }
+
+    /// Deserializes a raw JSON payload according to `kind` with full backwards-compatible aliases.
+    pub fn parse_for_kind(kind: ProposalKind, value: &Value) -> ErpResult<Self> {
+        let map_err = |e: serde_json::Error| {
+            ErpError::Validation(format!("invalid {} proposal payload: {e}", kind.as_str()))
+        };
+        match kind {
+            ProposalKind::Journal => Ok(Self::Journal(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::BankCategorizations => Ok(Self::BankCategorizations(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::VendorBill => Ok(Self::VendorBill(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::Quote => Ok(Self::Quote(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::BatchInvoices => Ok(Self::BatchInvoices(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::Build => Ok(Self::Build(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::PurchaseOrder => Ok(Self::PurchaseOrder(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::StockTransfer => Ok(Self::StockTransfer(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::BomSubstitute => Ok(Self::BomSubstitute(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::InvoiceThreeWayBlock => Ok(Self::InvoiceThreeWayBlock(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::SapRepair => Ok(Self::SapRepair(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::EcoProposal => Ok(Self::EcoProposal(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::ReschedulePo => Ok(Self::ReschedulePo(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::CancelPo => Ok(Self::CancelPo(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::RescheduleWo => Ok(Self::RescheduleWo(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
         }
     }
 }
@@ -268,15 +1636,15 @@ impl<'a> VerificationContext<'a> {
     }
 }
 
-/// Executes an explicit `books.*` command embedded in a Books [`ProposalRecord`] strictly inside
-/// `vault_root` with verified human [`ActionSignOff`], rejecting host-path vault operations.
-pub fn execute_books_op_in_vault(
-    vault_root: &std::path::Path,
-    op_name: &str,
+/// Executes an explicit `books.*` command directly against an already-open [`BooksWorkspace`]
+/// (including single-DB `TenantDb`-mounted workspaces via [`BooksWorkspace::open_on_tenant_db`]
+/// with ZERO shadow `books_vaults/<co>/server.sqlite`), rejecting host-path vault operations.
+pub fn execute_books_op_on_workspace(
+    ws: &BooksWorkspace,
+    op: &str,
     mut params: Value,
-    sign_off: ActionSignOff,
 ) -> ErpResult<Value> {
-    let op = op_name.trim();
+    let op = op.trim();
     if !op.starts_with("books.") {
         return Err(ErpError::Validation(format!(
             "invalid Books op '{op}'; must start with 'books.'"
@@ -293,18 +1661,32 @@ pub fn execute_books_op_in_vault(
             "books_op '{op}' is not permitted inside tenant proposal execution"
         )));
     }
-    let _ = BooksWorkspace::open(vault_root)?;
     if let Some(obj) = params.as_object_mut() {
-        obj.insert(
-            "vault_path".to_string(),
-            Value::String(vault_root.to_string_lossy().to_string()),
-        );
+        obj.remove("vault_path");
+    }
+    dispatch_json_with_workspace(ws, op, params)
+}
+
+/// Executes an explicit `books.*` command embedded in a Books [`ProposalRecord`] strictly inside
+/// `vault_root` with verified human [`ActionSignOff`], rejecting host-path vault operations.
+pub fn execute_books_op_in_vault(
+    vault_root: &std::path::Path,
+    op_name: &str,
+    mut params: Value,
+    sign_off: ActionSignOff,
+) -> ErpResult<Value> {
+    let ws = BooksWorkspace::open(vault_root)?;
+    if let Some(obj) = params.as_object_mut() {
         obj.insert(
             "sign_off".to_string(),
             serde_json::to_value(sign_off).unwrap_or(Value::Null),
         );
     }
-    dispatch_json(op, params)
+    if is_read_only_books_op(op_name) {
+        execute_books_op_on_workspace(&ws, op_name, params)
+    } else {
+        ws.transact(|ws| execute_books_op_on_workspace(ws, op_name, params))
+    }
 }
 
 /// Status counts for a set of proposals visible to an actor.
@@ -464,7 +1846,7 @@ pub fn verify_proposal(
                 .with_code("PROP-KIND-001"),
             );
         }
-        Some(kind) if kind.area() != req.area => {
+        Some(kind) if !kind.accepts_area(req.area) => {
             checks.push(
                 VerificationCheck::fail(
                     "area_kind_alignment",
@@ -535,7 +1917,7 @@ fn verify_kind_payload(
         }
         ProposalKind::VendorBill => verify_vendor_bill_payload(req, ctx, checks, evidence),
         ProposalKind::Quote => verify_quote_payload(req, checks, evidence),
-        ProposalKind::BatchInvoices => verify_batch_invoices_payload(req, checks, evidence),
+        ProposalKind::BatchInvoices => verify_batch_invoices_payload(req, ctx, checks, evidence),
         ProposalKind::Build => verify_build_payload(req, checks, evidence),
         ProposalKind::PurchaseOrder => verify_purchase_order_payload(req, checks, evidence),
         ProposalKind::StockTransfer => verify_stock_transfer_payload(req, actor, ctx, checks, evidence),
@@ -545,6 +1927,9 @@ fn verify_kind_payload(
         }
         ProposalKind::SapRepair => verify_sap_repair_payload(req, checks, evidence),
         ProposalKind::EcoProposal => verify_eco_proposal_payload(req, ctx, checks, evidence),
+        ProposalKind::ReschedulePo => verify_reschedule_po_payload(req, checks, evidence),
+        ProposalKind::CancelPo => verify_cancel_po_payload(req, checks, evidence),
+        ProposalKind::RescheduleWo => verify_reschedule_wo_payload(req, checks, evidence),
     }
 }
 
@@ -715,11 +2100,22 @@ fn verify_journal_payload(
 
     check_coa_accounts(&accounts_used, ctx, checks);
 
+    let period_13 = p
+        .get("period_13")
+        .or_else(|| p.get("period_13_adjustment"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    evidence.insert("period_13".to_string(), json!(period_13));
+
     if let Some(date_str) = get_opt_str(p, &["posting_date", "date"]) {
         match NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
             Ok(dt) => {
                 if let Some(store) = ctx.store {
-                    let period = FiscalPeriod::from_date(dt);
+                    let period = if period_13 {
+                        FiscalPeriod::new(dt.year(), 13).unwrap_or_else(|_| FiscalPeriod::from_date(dt))
+                    } else {
+                        FiscalPeriod::from_date(dt)
+                    };
                     let fe = FinanceEngine::new("proposal-verifier");
                     match fe.period_status(store, &req.company, period) {
                         Ok(PeriodStatus::Closed) => {
@@ -782,7 +2178,7 @@ fn verify_bank_categorizations_payload(
         checks.push(
             VerificationCheck::fail(
                 "categorizations_present",
-                "Bank categorizations payload must include a non-empty 'categorizations' array",
+                "Bank categorizations payload must include a non-empty 'items' or 'categorizations' array",
             )
             .with_code("BANK-CAT-001"),
         );
@@ -800,12 +2196,15 @@ fn verify_bank_categorizations_payload(
     }
 
     let mut accounts_used = BTreeSet::new();
-    if let Some(bank_acct) = get_opt_str(p, &["bank_account_code", "bank_account"]) {
-        accounts_used.insert(bank_acct.to_string());
+    let bank_acct = get_opt_str(p, &["account_code", "bank_account_code", "bank_account"]);
+    if let Some(ba) = bank_acct {
+        accounts_used.insert(ba.to_string());
+        evidence.insert("account_code".to_string(), Value::String(ba.to_string()));
     }
     let mut seen_lines = BTreeSet::new();
     let mut errors = Vec::new();
     let mut total_abs = Decimal::ZERO;
+    let mut split_count = 0usize;
 
     for (idx, item) in items.iter().enumerate() {
         let row = idx + 1;
@@ -817,28 +2216,86 @@ fn verify_bank_categorizations_payload(
             }
             None => errors.push(format!("row {row}: missing line_id")),
         }
-        match get_opt_str(item, &["account_code", "category_account", "account"]) {
-            Some(acct) => {
-                accounts_used.insert(acct.to_string());
+
+        let splits = item.get("splits").and_then(Value::as_array);
+        let single_acct = get_opt_str(
+            item,
+            &["account_code", "offset_account", "category_account", "account"],
+        );
+
+        if let Some(split_arr) = splits
+            && !split_arr.is_empty()
+        {
+            split_count += 1;
+            let mut split_sum = Decimal::ZERO;
+            for (si, sp) in split_arr.iter().enumerate() {
+                let s_no = si + 1;
+                match get_opt_str(
+                    sp,
+                    &["account", "account_code", "category_account", "offset_account"],
+                ) {
+                    Some(sacct) => {
+                        if bank_acct == Some(sacct) {
+                            errors.push(format!(
+                                "row {row} split {s_no}: split account '{sacct}' cannot equal bank account"
+                            ));
+                        }
+                        accounts_used.insert(sacct.to_string());
+                    }
+                    None => errors.push(format!("row {row} split {s_no}: missing split account")),
+                }
+                match get_opt_dec(sp, &["amount"]) {
+                    Some(samt) if !samt.is_zero() => {
+                        split_sum = split_sum.saturating_add(samt);
+                    }
+                    _ => errors.push(format!("row {row} split {s_no}: amount must be non-zero")),
+                }
             }
-            None => errors.push(format!("row {row}: missing category account_code")),
-        }
-        if let Some(amt) = get_opt_dec(item, &["amount"]) {
-            if amt.is_zero() {
-                errors.push(format!("row {row}: amount must be non-zero"));
-            } else {
-                total_abs = total_abs.saturating_add(amt.abs());
+            let expected_amt = get_opt_dec(item, &["amount", "expected_amount", "split_total"]);
+            if let Some(exp) = expected_amt
+                && !exp.is_zero()
+                && round_ccy_2(split_sum.abs()) != round_ccy_2(exp.abs())
+            {
+                errors.push(format!(
+                    "row {row}: split sum ({split_sum}) does not equal expected amount ({exp})"
+                ));
+            }
+            total_abs = total_abs.saturating_add(split_sum.abs());
+        } else {
+            match single_acct {
+                Some(acct) => {
+                    if bank_acct == Some(acct) {
+                        errors.push(format!(
+                            "row {row}: offset account '{acct}' cannot equal bank account"
+                        ));
+                    }
+                    accounts_used.insert(acct.to_string());
+                }
+                None => errors.push(format!(
+                    "row {row}: missing category account_code / offset_account or splits"
+                )),
+            }
+            if let Some(amt) = get_opt_dec(item, &["amount", "expected_amount"]) {
+                if amt.is_zero() {
+                    errors.push(format!("row {row}: amount must be non-zero"));
+                } else {
+                    total_abs = total_abs.saturating_add(amt.abs());
+                }
             }
         }
     }
 
     evidence.insert("batch_count".to_string(), json!(items.len()));
+    evidence.insert("split_count".to_string(), json!(split_count));
     evidence.insert("total_abs_amount".to_string(), Value::String(total_abs.to_string()));
 
     if errors.is_empty() {
         checks.push(VerificationCheck::pass(
             "categorization_rows_valid",
-            format!("Verified {} unique bank categorization rows", items.len()),
+            format!(
+                "Verified {} unique bank categorization rows ({split_count} split)",
+                items.len()
+            ),
         ));
     } else {
         checks.push(
@@ -889,22 +2346,37 @@ fn verify_vendor_bill_payload(
         if let Some(acct) = get_opt_str(line, &["account_code", "expense_account", "account"]) {
             accounts_used.insert(acct.to_string());
         }
-        let qty = get_opt_dec(line, &["quantity", "qty"]).unwrap_or(Decimal::ONE);
-        let unit_cost = get_opt_dec(line, &["unit_cost", "unit_price", "amount"]);
-        if qty <= Decimal::ZERO {
-            errors.push(format!("line {ln}: quantity must be positive, got {qty}"));
+        // CRITICAL: `line_total` / `amount` is ALREADY the extended line total — NEVER multiply `qty * amount`!
+        let explicit_total = get_opt_dec(line, &["line_total", "amount"]);
+        let qty_opt = get_opt_dec(line, &["quantity", "qty"]);
+        if let Some(q) = qty_opt
+            && q <= Decimal::ZERO
+        {
+            errors.push(format!("line {ln}: quantity must be positive, got {q}"));
             continue;
         }
-        match unit_cost {
-            Some(cost) if cost > Decimal::ZERO => match qty.checked_mul(cost) {
-                Some(ext) => match total.checked_add(ext) {
-                    Some(t) => total = t,
-                    None => errors.push(format!("line {ln}: bill total overflow")),
+        if let Some(ext) = explicit_total {
+            if ext == Decimal::ZERO {
+                errors.push(format!("line {ln}: amount must be non-zero"));
+                continue;
+            }
+            match total.checked_add(round_ccy_2(ext)) {
+                Some(t) => total = t,
+                None => errors.push(format!("line {ln}: bill total overflow")),
+            }
+        } else {
+            let qty = qty_opt.unwrap_or(Decimal::ONE);
+            match get_opt_dec(line, &["unit_cost", "unit_price"]) {
+                Some(cost) if cost > Decimal::ZERO => match qty.checked_mul(cost) {
+                    Some(ext) => match total.checked_add(round_ccy_2(ext)) {
+                        Some(t) => total = t,
+                        None => errors.push(format!("line {ln}: bill total overflow")),
+                    },
+                    None => errors.push(format!("line {ln}: qty * unit_cost overflow")),
                 },
-                None => errors.push(format!("line {ln}: qty * unit_cost overflow")),
-            },
-            Some(cost) => errors.push(format!("line {ln}: unit_cost must be positive, got {cost}")),
-            None => errors.push(format!("line {ln}: missing positive unit_cost / amount")),
+                Some(cost) => errors.push(format!("line {ln}: unit_cost must be positive, got {cost}")),
+                None => errors.push(format!("line {ln}: missing positive line_total/amount or unit_cost")),
+            }
         }
     }
 
@@ -915,7 +2387,7 @@ fn verify_vendor_bill_payload(
         checks.push(
             VerificationCheck::pass(
                 "positive_qty_and_cost",
-                format!("All {} bill lines have positive qty and unit cost (total {total})", lines.len()),
+                format!("All {} bill lines valid (total {total})", lines.len()),
             )
             .with_code("BILL-AMT-001"),
         );
@@ -951,37 +2423,84 @@ fn verify_quote_payload(
         checks.push(VerificationCheck::pass("customer_present", "Customer identity present"));
     }
 
-    let Some(lines) = p.get("lines").and_then(Value::as_array) else {
-        checks.push(
-            VerificationCheck::fail("quote_lines_present", "Quote requires a 'lines' array")
+    let tiers_arr = p.get("tiers").and_then(Value::as_array);
+    let lines_arr = p.get("lines").and_then(Value::as_array);
+    let rows = match (tiers_arr, lines_arr) {
+        (Some(t), _) if !t.is_empty() => t,
+        (_, Some(l)) => l,
+        (Some(t), None) => t,
+        (None, None) => {
+            checks.push(
+                VerificationCheck::fail(
+                    "quote_lines_present",
+                    "Quote requires a non-empty 'lines' or 'tiers' array",
+                )
                 .with_code("QUOTE-LINES-001"),
-        );
-        return;
+            );
+            return;
+        }
     };
-    if lines.is_empty() {
+    if rows.is_empty() {
         checks.push(
-            VerificationCheck::fail("quote_lines_non_empty", "Quote must have at least 1 line")
+            VerificationCheck::fail("quote_lines_non_empty", "Quote must have at least 1 line or tier")
                 .with_code("QUOTE-LINES-002"),
         );
         return;
     }
 
-    let mut total = Decimal::ZERO;
+    let mode_str = get_opt_str(p, &["mode"]).unwrap_or("").to_ascii_lowercase();
+    let is_qty_breaks = matches!(mode_str.as_str(), "qty_breaks" | "quantity_breaks" | "tiers")
+        || tiers_arr.is_some_and(|t| !t.is_empty())
+        || (rows.len() > 1
+            && rows
+                .iter()
+                .all(|r| get_opt_str(r, &["option_label", "tier_label"]).is_some()));
+
+    let header_setup = get_opt_dec(p, &["setup_fee", "setup_nre_fee"]).unwrap_or(Decimal::ZERO);
     let mut errors = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
+    if header_setup < Decimal::ZERO {
+        errors.push(format!("setup_fee cannot be negative, got {header_setup}"));
+    }
+
+    let mut standard_total = Decimal::ZERO;
+    let mut option_totals: Vec<Value> = Vec::new();
+    for (idx, line) in rows.iter().enumerate() {
         let ln = idx + 1;
         let qty = get_opt_dec(line, &["quantity", "qty"]).unwrap_or(Decimal::ZERO);
         let price = get_opt_dec(line, &["unit_price", "unit_cost", "rate"]);
+        let row_setup = get_opt_dec(line, &["setup_fee", "setup_nre_fee"]).unwrap_or(header_setup);
+        if row_setup < Decimal::ZERO {
+            errors.push(format!("line {ln}: setup_fee cannot be negative, got {row_setup}"));
+        }
         if qty <= Decimal::ZERO {
             errors.push(format!("line {ln}: quantity must be positive, got {qty}"));
             continue;
         }
         match price {
             Some(pr) if pr > Decimal::ZERO => match qty.checked_mul(pr) {
-                Some(ext) => match total.checked_add(ext) {
-                    Some(t) => total = t,
-                    None => errors.push(format!("line {ln}: quote total overflow")),
-                },
+                Some(ext) => {
+                    let ext_r = round_ccy_2(ext);
+                    if is_qty_breaks {
+                        let tier_total = round_ccy_2(ext_r + row_setup);
+                        let label = get_opt_str(line, &["option_label", "tier_label", "description"])
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| format!("Qty {}", qty.normalize()));
+                        option_totals.push(json!({
+                            "option_index": idx,
+                            "option_label": label,
+                            "quantity": qty.normalize().to_string(),
+                            "unit_price": pr.normalize().to_string(),
+                            "setup_fee": row_setup.normalize().to_string(),
+                            "extended_total": ext_r.to_string(),
+                            "tier_total": tier_total.to_string(),
+                        }));
+                    } else {
+                        match standard_total.checked_add(ext_r) {
+                            Some(t) => standard_total = t,
+                            None => errors.push(format!("line {ln}: quote total overflow")),
+                        }
+                    }
+                }
                 None => errors.push(format!("line {ln}: qty * unit_price overflow")),
             },
             Some(pr) => errors.push(format!("line {ln}: unit_price must be positive, got {pr}")),
@@ -989,14 +2508,40 @@ fn verify_quote_payload(
         }
     }
 
-    evidence.insert("computed_total".to_string(), Value::String(total.to_string()));
-    evidence.insert("line_count".to_string(), json!(lines.len()));
+    evidence.insert(
+        "mode".to_string(),
+        Value::String(if is_qty_breaks { "qty_breaks" } else { "standard" }.to_string()),
+    );
+    evidence.insert("line_count".to_string(), json!(rows.len()));
+    if is_qty_breaks {
+        evidence.insert("option_totals".to_string(), Value::Array(option_totals.clone()));
+    } else {
+        let total_with_setup = round_ccy_2(standard_total + header_setup);
+        evidence.insert("computed_total".to_string(), Value::String(total_with_setup.to_string()));
+    }
 
-    if errors.is_empty() && total > Decimal::ZERO {
+    let ok_amt = if is_qty_breaks {
+        errors.is_empty() && !option_totals.is_empty()
+    } else {
+        errors.is_empty() && (standard_total + header_setup) > Decimal::ZERO
+    };
+
+    if ok_amt {
         checks.push(
             VerificationCheck::pass(
                 "positive_qty_and_price",
-                format!("All {} quote lines have positive qty and unit price (total {total})", lines.len()),
+                if is_qty_breaks {
+                    format!(
+                        "Verified {} mutually exclusive quantity-break quote tier(s) (never summed)",
+                        option_totals.len()
+                    )
+                } else {
+                    format!(
+                        "All {} quote lines have positive qty and unit price (total {})",
+                        rows.len(),
+                        round_ccy_2(standard_total + header_setup)
+                    )
+                },
             )
             .with_code("QUOTE-AMT-001"),
         );
@@ -1010,10 +2555,26 @@ fn verify_quote_payload(
 
 fn verify_batch_invoices_payload(
     req: &StageProposalRequest,
+    ctx: &VerificationContext<'_>,
     checks: &mut Vec<VerificationCheck>,
     evidence: &mut serde_json::Map<String, Value>,
 ) {
     let p = &req.payload;
+    if let Some(d) = get_opt_str(p, &["billing_date", "invoice_date", "date"]) {
+        if NaiveDate::parse_from_str(d, "%Y-%m-%d").is_err() {
+            checks.push(
+                VerificationCheck::fail(
+                    "billing_date_valid",
+                    format!("Invalid billing_date '{d}'; expected YYYY-MM-DD"),
+                )
+                .with_code("INV-DATE-001"),
+            );
+        } else {
+            evidence.insert("billing_date".to_string(), Value::String(d.to_string()));
+        }
+    }
+
+    let mut accounts_used = BTreeSet::new();
     if let Some(invoices) = p.get("invoices").and_then(Value::as_array) {
         if invoices.is_empty() {
             checks.push(
@@ -1029,33 +2590,58 @@ fn verify_batch_invoices_payload(
             if get_opt_str(inv, &["customer_id", "customer_name"]).is_none() {
                 errors.push(format!("invoice {n}: missing customer_id"));
             }
-            if let Some(lines) = inv.get("lines").and_then(Value::as_array) {
-                if lines.is_empty() {
-                    errors.push(format!("invoice {n}: lines cannot be empty"));
-                }
+            if let Some(rev) = get_opt_str(inv, &["revenue_account"]) {
+                accounts_used.insert(rev.to_string());
+            }
+            if let Some(lines) = inv.get("lines").and_then(Value::as_array)
+                && !lines.is_empty()
+            {
                 for (li, line) in lines.iter().enumerate() {
-                    let qty = get_opt_dec(line, &["quantity", "qty"]).unwrap_or(Decimal::ONE);
-                    let pr = get_opt_dec(line, &["unit_price", "unit_cost", "amount"])
-                        .unwrap_or(Decimal::ZERO);
-                    if qty <= Decimal::ZERO || pr <= Decimal::ZERO {
-                        errors.push(format!(
-                            "invoice {n} line {}: qty and unit_price must be positive",
-                            li + 1
-                        ));
-                    } else if let Some(ext) = qty.checked_mul(pr) {
-                        grand_total = grand_total.saturating_add(ext);
+                    if let Some(rev) = get_opt_str(line, &["revenue_account"]) {
+                        accounts_used.insert(rev.to_string());
+                    }
+                    if let Some(lt) = get_opt_dec(line, &["line_total", "amount"]) {
+                        if lt <= Decimal::ZERO {
+                            errors.push(format!(
+                                "invoice {n} line {}: line_total must be positive",
+                                li + 1
+                            ));
+                        } else {
+                            grand_total = grand_total.saturating_add(round_ccy_2(lt));
+                        }
                     } else {
-                        errors.push(format!("invoice {n} line {}: amount overflow", li + 1));
+                        let qty = get_opt_dec(line, &["quantity", "qty"]).unwrap_or(Decimal::ONE);
+                        let pr = get_opt_dec(line, &["unit_price", "unit_cost"])
+                            .unwrap_or(Decimal::ZERO);
+                        if qty <= Decimal::ZERO || pr <= Decimal::ZERO {
+                            errors.push(format!(
+                                "invoice {n} line {}: qty and unit_price must be positive",
+                                li + 1
+                            ));
+                        } else if let Some(ext) = qty.checked_mul(pr) {
+                            grand_total = grand_total.saturating_add(round_ccy_2(ext));
+                        } else {
+                            errors.push(format!("invoice {n} line {}: amount overflow", li + 1));
+                        }
                     }
                 }
-            } else if let Some(amt) = get_opt_dec(inv, &["total", "grand_total", "amount"]) {
+            } else if let Some(amt) = get_opt_dec(inv, &["line_total", "total", "grand_total", "amount"]) {
                 if amt <= Decimal::ZERO {
                     errors.push(format!("invoice {n}: total must be positive, got {amt}"));
                 } else {
-                    grand_total = grand_total.saturating_add(amt);
+                    grand_total = grand_total.saturating_add(round_ccy_2(amt));
+                }
+            } else if let Some(pr) = get_opt_dec(inv, &["unit_price", "unit_cost"]) {
+                let qty = get_opt_dec(inv, &["quantity", "qty"]).unwrap_or(Decimal::ONE);
+                if qty <= Decimal::ZERO || pr <= Decimal::ZERO {
+                    errors.push(format!("invoice {n}: qty and unit_price must be positive"));
+                } else if let Some(ext) = qty.checked_mul(pr) {
+                    grand_total = grand_total.saturating_add(round_ccy_2(ext));
+                } else {
+                    errors.push(format!("invoice {n}: amount overflow"));
                 }
             } else {
-                errors.push(format!("invoice {n}: requires positive lines or total"));
+                errors.push(format!("invoice {n}: requires positive lines, line_total, or total"));
             }
         }
         evidence.insert("invoice_count".to_string(), json!(invoices.len()));
@@ -1071,6 +2657,7 @@ fn verify_batch_invoices_payload(
                     .with_code("INV-BATCH-002"),
             );
         }
+        check_coa_accounts(&accounts_used, ctx, checks);
     } else if let Some(ids) = p
         .get("visit_ids")
         .or_else(|| p.get("customer_ids"))
@@ -1099,17 +2686,26 @@ fn verify_build_payload(
     evidence: &mut serde_json::Map<String, Value>,
 ) {
     let p = &req.payload;
-    let item = get_opt_str(p, &["finished_item_id", "part_id", "assembly_id", "item_id"]);
+    let item = get_opt_str(
+        p,
+        &["finished_part", "finished_item_id", "part_id", "assembly_id", "item_id"],
+    );
     if item.is_none() {
         checks.push(
-            VerificationCheck::fail("build_item_present", "Build proposal requires finished_item_id / part_id")
-                .with_code("BUILD-ITEM-001"),
+            VerificationCheck::fail(
+                "build_item_present",
+                "Build proposal requires finished_part / finished_item_id / part_id",
+            )
+            .with_code("BUILD-ITEM-001"),
         );
     } else {
-        checks.push(VerificationCheck::pass("build_item_present", "Finished assembly item present"));
+        checks.push(VerificationCheck::pass(
+            "build_item_present",
+            format!("Finished assembly item '{}' present", item.unwrap()),
+        ));
     }
 
-    let qty = get_opt_dec(p, &["quantity", "qty"]).unwrap_or(Decimal::ZERO);
+    let qty = get_opt_dec(p, &["units", "quantity", "qty"]).unwrap_or(Decimal::ZERO);
     if qty <= Decimal::ZERO {
         checks.push(
             VerificationCheck::fail("build_qty_positive", format!("Build quantity must be positive, got {qty}"))
@@ -1122,9 +2718,36 @@ fn verify_build_payload(
         ));
     }
 
+    if let Some(serials) = p
+        .get("serials")
+        .or_else(|| p.get("serial_numbers"))
+        .and_then(Value::as_array)
+        && !serials.is_empty()
+    {
+        let units_int = qty.normalize().to_string().parse::<usize>().ok();
+        if units_int != Some(serials.len()) {
+            checks.push(
+                VerificationCheck::fail(
+                    "build_serials_match_units",
+                    format!(
+                        "Serial count ({}) must match build units ({qty})",
+                        serials.len()
+                    ),
+                )
+                .with_code("BUILD-SER-001"),
+            );
+        } else {
+            checks.push(VerificationCheck::pass(
+                "build_serials_match_units",
+                format!("Serial count ({}) matches build units", serials.len()),
+            ));
+        }
+    }
+
     if let Some(comps) = p
         .get("components")
         .or_else(|| p.get("bom_lines"))
+        .or_else(|| p.get("component_consumption"))
         .and_then(Value::as_array)
     {
         let mut bad = Vec::new();
@@ -1132,7 +2755,11 @@ fn verify_build_payload(
             if get_opt_str(c, &["part_id", "item_id", "component_item_id"]).is_none() {
                 bad.push(format!("component {}: missing part_id", i + 1));
             }
-            let cqty = get_opt_dec(c, &["quantity", "qty", "qty_per"]).unwrap_or(Decimal::ZERO);
+            let cqty = get_opt_dec(
+                c,
+                &["qty_per_unit", "qty_per", "gross_required", "total_qty", "quantity", "qty"],
+            )
+            .unwrap_or(Decimal::ZERO);
             if cqty <= Decimal::ZERO {
                 bad.push(format!("component {}: qty must be positive", i + 1));
             }
@@ -1183,7 +2810,7 @@ fn verify_purchase_order_payload(
                 errors.push(format!("line {ln}: missing part_id"));
             }
             let qty = get_opt_dec(line, &["quantity", "qty"]).unwrap_or(Decimal::ZERO);
-            let cost = get_opt_dec(line, &["unit_cost", "unit_price"]);
+            let cost = get_opt_dec(line, &["unit_cost_6dp", "unit_cost", "unit_price"]);
             if qty <= Decimal::ZERO {
                 errors.push(format!("line {ln}: quantity must be positive, got {qty}"));
                 continue;
@@ -1197,7 +2824,7 @@ fn verify_purchase_order_payload(
                     None => errors.push(format!("line {ln}: qty * unit_cost overflow")),
                 },
                 Some(c) => errors.push(format!("line {ln}: unit_cost must be positive, got {c}")),
-                None => errors.push(format!("line {ln}: missing unit_cost / unit_price")),
+                None => errors.push(format!("line {ln}: missing unit_cost_6dp / unit_cost / unit_price")),
             }
         }
     } else {
@@ -1206,7 +2833,7 @@ fn verify_purchase_order_payload(
             errors.push("PO requires either 'lines' array or top-level 'part_id'".to_string());
         }
         let qty = get_opt_dec(p, &["quantity", "qty"]).unwrap_or(Decimal::ZERO);
-        let cost = get_opt_dec(p, &["unit_cost", "unit_price"]);
+        let cost = get_opt_dec(p, &["unit_cost_6dp", "unit_cost", "unit_price"]);
         if qty <= Decimal::ZERO {
             errors.push(format!("PO quantity must be positive, got {qty}"));
         }
@@ -1216,18 +2843,21 @@ fn verify_purchase_order_payload(
                 None => errors.push("PO qty * unit_cost overflow".to_string()),
             },
             Some(c) => errors.push(format!("PO unit_cost must be positive, got {c}")),
-            None => errors.push("PO missing positive unit_cost / unit_price".to_string()),
+            None => errors.push("PO missing positive unit_cost_6dp / unit_cost / unit_price".to_string()),
         }
     }
 
     evidence.insert("line_count".to_string(), json!(line_count));
-    evidence.insert("computed_total".to_string(), Value::String(total.to_string()));
+    evidence.insert("computed_total".to_string(), Value::String(round_ccy_2(total).to_string()));
 
     if errors.is_empty() && total > Decimal::ZERO {
         checks.push(
             VerificationCheck::pass(
                 "po_positive_qty_and_cost",
-                format!("PO lines valid with positive qty & unit cost (total {total})"),
+                format!(
+                    "PO lines valid with positive qty & unit cost (total {})",
+                    round_ccy_2(total)
+                ),
             )
             .with_code("PO-AMT-001"),
         );
@@ -1236,6 +2866,121 @@ fn verify_purchase_order_payload(
             VerificationCheck::fail("po_positive_qty_and_cost", errors.join("; "))
                 .with_code("PO-AMT-001"),
         );
+    }
+}
+
+fn verify_reschedule_po_payload(
+    req: &StageProposalRequest,
+    checks: &mut Vec<VerificationCheck>,
+    evidence: &mut serde_json::Map<String, Value>,
+) {
+    let p = &req.payload;
+    match get_opt_str(p, &["po_id"]) {
+        Some(po_id) => {
+            evidence.insert("po_id".to_string(), Value::String(po_id.to_string()));
+            checks.push(VerificationCheck::pass("po_id_present", format!("PO '{po_id}' identified")));
+        }
+        None => {
+            checks.push(
+                VerificationCheck::fail("po_id_present", "Reschedule PO requires po_id")
+                    .with_code("PO-RESCH-001"),
+            );
+        }
+    }
+    match get_opt_str(p, &["new_expected_delivery", "target_date"])
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+    {
+        Some(dt) => {
+            evidence.insert("new_expected_delivery".to_string(), Value::String(dt.to_string()));
+            checks.push(VerificationCheck::pass(
+                "reschedule_date_valid",
+                format!("Target delivery date {dt} valid"),
+            ));
+        }
+        None => {
+            checks.push(
+                VerificationCheck::fail(
+                    "reschedule_date_valid",
+                    "Reschedule PO requires valid YYYY-MM-DD new_expected_delivery",
+                )
+                .with_code("PO-RESCH-002"),
+            );
+        }
+    }
+}
+
+fn verify_cancel_po_payload(
+    req: &StageProposalRequest,
+    checks: &mut Vec<VerificationCheck>,
+    evidence: &mut serde_json::Map<String, Value>,
+) {
+    let p = &req.payload;
+    match get_opt_str(p, &["po_id"]) {
+        Some(po_id) => {
+            evidence.insert("po_id".to_string(), Value::String(po_id.to_string()));
+            checks.push(VerificationCheck::pass("po_id_present", format!("PO '{po_id}' identified")));
+        }
+        None => {
+            checks.push(
+                VerificationCheck::fail("po_id_present", "Cancel PO requires po_id")
+                    .with_code("PO-CANC-001"),
+            );
+        }
+    }
+}
+
+fn verify_reschedule_wo_payload(
+    req: &StageProposalRequest,
+    checks: &mut Vec<VerificationCheck>,
+    evidence: &mut serde_json::Map<String, Value>,
+) {
+    let p = &req.payload;
+    match get_opt_str(p, &["work_order_id", "wo_id"]) {
+        Some(wo_id) => {
+            evidence.insert("work_order_id".to_string(), Value::String(wo_id.to_string()));
+            checks.push(VerificationCheck::pass(
+                "wo_id_present",
+                format!("Work order '{wo_id}' identified"),
+            ));
+        }
+        None => {
+            checks.push(
+                VerificationCheck::fail("wo_id_present", "Reschedule WO requires work_order_id")
+                    .with_code("WO-RESCH-001"),
+            );
+        }
+    }
+    let start = get_opt_str(p, &["new_planned_start"])
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+    let due = get_opt_str(p, &["new_planned_due", "target_date"])
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+    match (start, due) {
+        (Some(s), Some(d)) if d >= s => {
+            evidence.insert("new_planned_start".to_string(), Value::String(s.to_string()));
+            evidence.insert("new_planned_due".to_string(), Value::String(d.to_string()));
+            checks.push(VerificationCheck::pass(
+                "reschedule_dates_valid",
+                format!("Work order window {s} -> {d} valid"),
+            ));
+        }
+        (Some(s), Some(d)) => {
+            checks.push(
+                VerificationCheck::fail(
+                    "reschedule_dates_valid",
+                    format!("new_planned_due ({d}) precedes new_planned_start ({s})"),
+                )
+                .with_code("WO-RESCH-002"),
+            );
+        }
+        _ => {
+            checks.push(
+                VerificationCheck::fail(
+                    "reschedule_dates_valid",
+                    "Reschedule WO requires valid YYYY-MM-DD new_planned_start and new_planned_due",
+                )
+                .with_code("WO-RESCH-002"),
+            );
+        }
     }
 }
 
@@ -2264,6 +4009,23 @@ impl ProposalBus {
         })
     }
 
+    /// Idempotently executes an `Approved` proposal directly against a canonical [`TenantDb`]
+    /// and optional single-DB [`BooksWorkspace`], committing real Books subledger, `MasterStore`,
+    /// `proj_stos`, `proj_ecos`, and `EventStore` mutations.
+    pub fn execute_on_tenant(
+        &mut self,
+        db: &TenantDb,
+        ws: Option<&BooksWorkspace>,
+        proposal_id: &str,
+        actor: &Actor,
+        sign_off: ActionSignOff,
+    ) -> ErpResult<ProposalRecord> {
+        let writer = self.writer_id.clone();
+        self.execute_with(db, proposal_id, actor, |prop| {
+            execute_bus_proposal_on_tenant(prop, actor, db, ws, sign_off, &writer)
+        })
+    }
+
     /// Idempotently executes an `Approved` proposal using a caller-supplied domain executor.
     pub fn execute_with<F>(
         &mut self,
@@ -2704,6 +4466,261 @@ fn parse_date_or_today(val: Option<&str>) -> NaiveDate {
         .unwrap_or_else(|| Utc::now().date_naive())
 }
 
+fn human_sign_off_for_actor(actor: &Actor, override_sign_off: Option<ActionSignOff>) -> ActionSignOff {
+    if let Some(mut so) = override_sign_off {
+        so.confirmed = true;
+        if so.actor_id.is_none() {
+            so.actor_id = Some(actor.id.clone());
+        }
+        if so.display_name.is_none() {
+            so.display_name = Some(actor.display_name.clone());
+        }
+        return so;
+    }
+    let role_str = if actor.roles.contains(&Role::Admin) {
+        "admin"
+    } else if actor.roles.contains(&Role::Accountant) {
+        "accountant"
+    } else {
+        "owner"
+    };
+    ActionSignOff {
+        confirmed: true,
+        actor_id: Some(actor.id.clone()),
+        display_name: Some(actor.display_name.clone()),
+        role: Some(role_str.to_string()),
+    }
+}
+
+fn elevated_books_sign_off(actor: &Actor, sign_off: &ActionSignOff) -> ActionSignOff {
+    ActionSignOff {
+        confirmed: sign_off.confirmed,
+        actor_id: sign_off.actor_id.clone().or_else(|| Some(actor.id.clone())),
+        display_name: sign_off
+            .display_name
+            .clone()
+            .or_else(|| Some(actor.display_name.clone())),
+        role: Some("owner".to_string()),
+    }
+}
+
+fn is_liability_bank_account(
+    bank_acct: &str,
+    explicit_type: Option<&str>,
+    ws: Option<&BooksWorkspace>,
+    db: Option<&TenantDb>,
+    company: &CompanyCode,
+) -> bool {
+    if let Some(ws) = ws
+        && let Ok(catalog) = load_accounts_catalog(ws)
+        && let Some(acct) = catalog.get(&AccountCode::from(bank_acct))
+    {
+        return acct.account_type == AccountType::Liability
+            || matches!(
+                acct.role,
+                AccountRole::CreditCard | AccountRole::OperatingLoc | AccountRole::LoanPayable
+            );
+    }
+    if let Some(db) = db
+        && let Ok(accts) = db.with_reader(|conn| MasterStore::list_accounts(conn, company.as_str(), false))
+        && let Some(acct) = accts.into_iter().find(|a| a.code.as_str() == bank_acct)
+    {
+        return acct.account_type == AccountType::Liability
+            || acct.role.as_deref().is_some_and(|r| {
+                matches!(
+                    r.trim().to_ascii_lowercase().as_str(),
+                    "credit_card" | "operating_loc" | "loan_payable"
+                )
+            });
+    }
+    if let Some(raw_ty) = explicit_type.map(str::trim).filter(|s| !s.is_empty()) {
+        match raw_ty.to_ascii_lowercase().as_str() {
+            "liability" | "credit_card" | "cc" | "loc" | "operating_loc" | "loan" => return true,
+            "asset" | "checking" | "bank" | "savings" => return false,
+            _ => {}
+        }
+    }
+    bank_acct == accounts::CREDIT_CARD || bank_acct.starts_with('2')
+}
+
+fn builtin_proposal_tax_zone_rate(zone_upper: &str) -> Option<Decimal> {
+    let s = match zone_upper {
+        "EXEMPT" | "NONTAXABLE" | "NONE" | "ZERO" | "MO-EXEMPT" | "MO-KANSAS-CITY" | "MO-KC" => {
+            "0.00"
+        }
+        "NE-OMAHA" | "NE-DOUGLAS" => "0.07",
+        "NE-LINCOLN" => "0.0725",
+        "NE-WAHOO" => "0.075",
+        "NE-SARPY" | "NE-BELLEVUE" | "NE-PAPILLION" | "NE-STATE" => "0.055",
+        "KS-OVERLAND-PARK" => "0.091",
+        "KS-LEAWOOD" | "KS-SHAWNEE" => "0.096",
+        "KS-OLATHE" | "KS-LENEXA" => "0.09475",
+        "KS-STATE" => "0.065",
+        "IA-COUNCIL-BLUFFS" => "0.07",
+        "TX-AUSTIN" => "0.0825",
+        "CA-LA" => "0.095",
+        "IL-CHICAGO" => "0.1025",
+        "MI-DETROIT" => "0.06",
+        "NY-NYC" => "0.08875",
+        _ => return None,
+    };
+    s.parse::<Decimal>().ok()
+}
+
+fn resolve_batch_invoice_tax_rate(
+    inv: &BatchInvoiceItemPayload,
+    cust: Option<&bomcad_books::ServiceCustomer>,
+    prop: Option<&bomcad_books::ServiceProperty>,
+    zone_rates: &BTreeMap<String, Decimal>,
+) -> (Option<String>, Decimal, String) {
+    if cust.is_some_and(|c| c.tax_exempt) {
+        return (None, Decimal::ZERO, "Tax-exempt customer".to_string());
+    }
+    if let Some(explicit_rate) = inv.tax_rate {
+        if explicit_rate > Decimal::ZERO {
+            let pct = round_ccy_2(explicit_rate * Decimal::from(100));
+            return (
+                inv.tax_zone.clone(),
+                explicit_rate,
+                format!("Explicit sales tax ({pct}%)"),
+            );
+        }
+        return (inv.tax_zone.clone(), Decimal::ZERO, "No sales tax charged".to_string());
+    }
+
+    let zone = inv
+        .tax_zone
+        .clone()
+        .or_else(|| prop.and_then(|p| p.tax_zone.clone()))
+        .or_else(|| cust.and_then(|c| c.default_tax_zone.clone()))
+        .map(|z| z.trim().to_string())
+        .filter(|z| !z.is_empty());
+
+    if let Some(ref z) = zone {
+        let upper = z.to_ascii_uppercase();
+        if let Some(&rate) = zone_rates.get(&upper) {
+            let pct = round_ccy_2(rate * Decimal::from(100));
+            return (Some(z.clone()), rate, format!("Tax zone {z} ({pct}%)"));
+        }
+        if let Some(rate) = builtin_proposal_tax_zone_rate(&upper) {
+            let pct = round_ccy_2(rate * Decimal::from(100));
+            return (
+                Some(z.clone()),
+                rate,
+                if rate.is_zero() {
+                    format!("Tax zone {z} (exempt)")
+                } else {
+                    format!("Tax zone {z} ({pct}%)")
+                },
+            );
+        }
+    }
+
+    let state = inv
+        .ship_to_state
+        .as_deref()
+        .or_else(|| prop.map(|p| p.state.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let city = inv
+        .ship_to_city
+        .as_deref()
+        .or_else(|| prop.map(|p| p.city.as_str()))
+        .map(str::trim)
+        .unwrap_or("");
+    let postal = inv
+        .ship_to_postal_code
+        .as_deref()
+        .or_else(|| prop.map(|p| p.postal_code.as_str()))
+        .map(str::trim)
+        .unwrap_or("");
+
+    if let Some(st) = state {
+        let is_service = inv.service_description.is_some()
+            || inv.property_id.is_some()
+            || inv.route_id.is_some()
+            || !inv.visit_ids.is_empty();
+        if is_service {
+            let taxability =
+                evaluate_category_taxability(st, TaxableCategory::LawnCareMaintenance, false);
+            if !taxability.taxable {
+                return (
+                    zone.or_else(|| Some(format!("{}-EXEMPT", st.to_ascii_uppercase()))),
+                    Decimal::ZERO,
+                    taxability
+                        .reason
+                        .unwrap_or_else(|| format!("Service exempt in {}", st.to_ascii_uppercase())),
+                );
+            }
+        }
+        let table = UsRateTable::with_default_hubs();
+        let entry = table
+            .lookup(st, city, postal)
+            .or_else(|| table.state_baseline(st));
+        if let Some(rule) = entry {
+            let rate = rule.combined_rate();
+            let pct = round_ccy_2(rate * Decimal::from(100));
+            let label = zone.unwrap_or_else(|| {
+                if postal.is_empty() {
+                    st.to_ascii_uppercase()
+                } else {
+                    format!("{}-{}", st.to_ascii_uppercase(), postal)
+                }
+            });
+            return (
+                Some(label.clone()),
+                rate,
+                format!("US sales tax {label} ({pct}%)"),
+            );
+        }
+    }
+
+    (zone, Decimal::ZERO, "No sales tax charged".to_string())
+}
+
+fn build_landed_cost_lines(
+    est: Option<&LandedCostEstimatePayload>,
+    ccy: Currency,
+) -> Vec<LandedCostLine> {
+    let Some(e) = est else {
+        return Vec::new();
+    };
+    let method = match e
+        .method
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("by_value")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "by_weight" | "weight" => LandedCostAllocationMethod::ByWeight,
+        "by_quantity" | "quantity" => LandedCostAllocationMethod::ByQuantity,
+        "equal" => LandedCostAllocationMethod::Equal,
+        _ => LandedCostAllocationMethod::ByValue,
+    };
+    let mut out = Vec::new();
+    for (charge_type, desc, amt_opt) in [
+        ("freight", "Estimated freight", e.freight),
+        ("tariff", "Estimated duty / tariff", e.duty),
+        ("brokerage", "Estimated customs brokerage", e.brokerage),
+        ("insurance", "Estimated transit insurance", e.insurance),
+    ] {
+        if let Some(amt) = amt_opt
+            && amt > Decimal::ZERO
+        {
+            out.push(LandedCostLine {
+                charge_type: charge_type.to_string(),
+                description: desc.to_string(),
+                amount: round_ccy_2(amt),
+                currency: ccy,
+                allocation_method: method,
+                vendor_id: None,
+            });
+        }
+    }
+    out
+}
+
 /// Default domain executor committing real event-sourced mutations into `store` when an approved
 /// proposal is executed.
 pub fn execute_bus_proposal_default(
@@ -2712,17 +4729,65 @@ pub fn execute_bus_proposal_default(
     store: &dyn EventStore,
     writer_id: &str,
 ) -> ErpResult<Value> {
+    execute_bus_proposal_internal(proposal, actor, store, None, None, None, writer_id)
+}
+
+/// Canonical tenant-backed domain executor committing real `BooksWorkspace`, `MasterStore`,
+/// `proj_stos`, `proj_ecos`, and `EventStore` mutations directly against `TenantDb`.
+pub fn execute_bus_proposal_on_tenant(
+    proposal: &ProposalRecord,
+    actor: &Actor,
+    db: &TenantDb,
+    ws: Option<&BooksWorkspace>,
+    sign_off: ActionSignOff,
+    writer_id: &str,
+) -> ErpResult<Value> {
+    execute_bus_proposal_internal(
+        proposal,
+        actor,
+        db,
+        Some(db),
+        ws,
+        Some(sign_off),
+        writer_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_bus_proposal_internal(
+    proposal: &ProposalRecord,
+    actor: &Actor,
+    store: &dyn EventStore,
+    db_opt: Option<&TenantDb>,
+    ws_opt: Option<&BooksWorkspace>,
+    sign_off_opt: Option<ActionSignOff>,
+    writer_id: &str,
+) -> ErpResult<Value> {
     let kind = ProposalKind::parse(&proposal.kind).ok_or_else(|| {
         ErpError::Validation(format!("unsupported proposal kind '{}'", proposal.kind))
     })?;
     let p = &proposal.payload;
     let today = Utc::now().date_naive();
+    let sign_off = human_sign_off_for_actor(actor, sign_off_opt);
 
     match kind {
         ProposalKind::Journal => {
             Authorizer::check(actor, Permission::PostJournal, &proposal.company, None)?;
-            let posting_date = parse_date_or_today(get_opt_str(p, &["posting_date", "date"]));
-            let period = FiscalPeriod::from_date(posting_date);
+            let parsed = match ProposalPayload::parse_for_kind(ProposalKind::Journal, p)? {
+                ProposalPayload::Journal(j) => j,
+                _ => unreachable!(),
+            };
+            let posting_date = parse_date_or_today(parsed.posting_date.as_deref());
+            let doc_date = parsed
+                .document_date
+                .as_deref()
+                .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+                .unwrap_or(posting_date);
+            let period = if parsed.period_13 {
+                FiscalPeriod::new(posting_date.year(), 13)?
+            } else {
+                FiscalPeriod::from_date(posting_date)
+            };
             let fe = FinanceEngine::new(writer_id);
             if fe.period_status(store, &proposal.company, period)? == PeriodStatus::Closed {
                 return Err(ErpError::ClosedPeriod {
@@ -2730,35 +4795,110 @@ pub fn execute_bus_proposal_default(
                     period: period.key(),
                 });
             }
-            let ccy = parse_currency(get_opt_str(p, &["currency"]));
-            let lines_arr = p
-                .get("lines")
-                .and_then(Value::as_array)
-                .ok_or_else(|| ErpError::Validation("journal missing lines".into()))?;
-            let mut jl = Vec::with_capacity(lines_arr.len());
-            for raw in lines_arr {
-                let acct = get_opt_str(raw, &["account", "account_code"])
-                    .ok_or_else(|| ErpError::Validation("journal line missing account".into()))?;
-                let dr = get_opt_dec(raw, &["debit"]).unwrap_or(Decimal::ZERO);
-                let cr = get_opt_dec(raw, &["credit"]).unwrap_or(Decimal::ZERO);
-                let memo = get_opt_str(raw, &["memo", "description"]).unwrap_or(&proposal.title);
-                let line_ccy = get_opt_str(raw, &["currency"]).map(|c| parse_currency(Some(c))).unwrap_or(ccy);
-                if dr > Decimal::ZERO {
-                    jl.push(JournalLine::debit(acct, dr, line_ccy, memo));
-                } else {
-                    jl.push(JournalLine::credit(acct, cr, line_ccy, memo));
-                }
+            let ccy = parse_currency(parsed.currency.as_deref());
+            let header_dims = parsed.dimensions.as_ref().and_then(parse_dimensions_value);
+            let header_cc = parsed
+                .cost_center
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(CostCenter::new);
+            let header_wbs = parsed
+                .wbs
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(WbsId::new);
+            let default_memo = parsed
+                .memo
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&proposal.title);
+
+            if parsed.lines.len() < 2 {
+                return Err(ErpError::Validation(
+                    "journal entry must have at least 2 lines".into(),
+                ));
             }
-            let je_id = get_opt_str(p, &["entry_id", "journal_id"])
+            let mut jl = Vec::with_capacity(parsed.lines.len());
+            for line in &parsed.lines {
+                let acct = line.account.trim();
+                if acct.is_empty() {
+                    return Err(ErpError::Validation("journal line missing account".into()));
+                }
+                let memo = line
+                    .memo
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_memo);
+                let line_ccy = line
+                    .currency
+                    .as_deref()
+                    .map(|c| parse_currency(Some(c)))
+                    .unwrap_or(ccy);
+                let mut jline = if line.debit > Decimal::ZERO {
+                    JournalLine::debit(acct, line.debit, line_ccy, memo)
+                } else {
+                    JournalLine::credit(acct, line.credit, line_ccy, memo)
+                };
+                jline.cost_center = line
+                    .cost_center
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(CostCenter::new)
+                    .or_else(|| header_cc.clone());
+                jline.wbs = line
+                    .wbs
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(WbsId::new)
+                    .or_else(|| header_wbs.clone());
+                jline.partner_company = line
+                    .partner_company
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(CompanyCode::new);
+                jline.part_id = line
+                    .part_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PartId::new);
+                jline.lot_id = line
+                    .lot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(LotId::new);
+                let line_dims = line.dimensions.as_ref().and_then(parse_dimensions_value);
+                if let Some(merged) = merge_dimensions(header_dims.clone(), line_dims) {
+                    jline = jline.with_dimensions(merged);
+                }
+                jl.push(jline);
+            }
+            let je_id = parsed
+                .entry_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| format!("JE-{}", proposal.id));
             let entry = JournalEntry {
                 id: je_id.clone(),
                 company: proposal.company.clone(),
                 posting_date,
-                document_date: posting_date,
+                document_date: doc_date,
                 period,
-                reference: get_opt_str(p, &["reference"])
+                reference: parsed
+                    .reference
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or(&proposal.id)
                     .to_string(),
                 source_event_id: None,
@@ -2782,39 +4922,266 @@ pub fn execute_bus_proposal_default(
                 "action": "journal_posted",
                 "journal_entry_id": je_id,
                 "period": period.key(),
+                "period_13": parsed.period_13,
+                "line_count": entry.lines.len(),
                 "events_appended": appended.len(),
             }))
         }
+
         ProposalKind::BankCategorizations => {
             Authorizer::check(actor, Permission::PostJournal, &proposal.company, None)?;
-            let bank_acct = get_opt_str(p, &["bank_account_code", "bank_account"])
+            let parsed =
+                match ProposalPayload::parse_for_kind(ProposalKind::BankCategorizations, p)? {
+                    ProposalPayload::BankCategorizations(b) => b,
+                    _ => unreachable!(),
+                };
+            if parsed.items.is_empty() {
+                return Err(ErpError::Validation("missing categorizations array".into()));
+            }
+            let bank_acct = parsed
+                .account_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or(accounts::CASH);
-            let ccy = parse_currency(get_opt_str(p, &["currency"]));
-            let items = p
-                .get("categorizations")
-                .or_else(|| p.get("lines"))
-                .or_else(|| p.get("items"))
-                .and_then(Value::as_array)
-                .ok_or_else(|| ErpError::Validation("missing categorizations array".into()))?;
+            let ccy = parse_currency(parsed.currency.as_deref());
+            let is_liability = is_liability_bank_account(
+                bank_acct,
+                parsed.account_type.as_deref(),
+                ws_opt,
+                db_opt,
+                &proposal.company,
+            );
+
+            // Check which statement line IDs already exist in BooksWorkspace so we can call
+            // canonical `create_and_match_from_statement` / `create_split_and_match_from_statement`.
+            let imported_line_ids: BTreeSet<String> = ws_opt
+                .and_then(|ws| list_statement_lines(ws, bank_acct).ok())
+                .map(|lines| lines.into_iter().map(|l| l.line_id).collect())
+                .unwrap_or_default();
+
+            let books_so = elevated_books_sign_off(actor, &sign_off);
             let mut events = Vec::new();
             let mut matched_ids = Vec::new();
-            for (idx, item) in items.iter().enumerate() {
-                let line_id = get_opt_str(item, &["line_id", "statement_line_id"])
-                    .ok_or_else(|| ErpError::Validation("missing line_id".into()))?;
-                let cat_acct = get_opt_str(item, &["account_code", "category_account", "account"])
-                    .ok_or_else(|| ErpError::Validation("missing category account_code".into()))?;
-                let date = parse_date_or_today(get_opt_str(item, &["date", "posted_date"]));
-                let amt = get_opt_dec(item, &["amount"]).unwrap_or(Decimal::ZERO);
-                let memo = get_opt_str(item, &["memo", "description", "payee"])
+            let mut journal_ids = Vec::new();
+
+            for (idx, item) in parsed.items.iter().enumerate() {
+                let line_id = item.line_id.trim();
+                if line_id.is_empty() {
+                    return Err(ErpError::Validation("missing line_id".into()));
+                }
+                let memo = item
+                    .memo
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or(&proposal.title);
-                let je_id = format!("JE-CAT-{}-{}", proposal.id, idx + 1);
-                if !amt.is_zero() {
-                    let abs_amt = amt.abs();
-                    let (dr_acct, cr_acct) = if amt < Decimal::ZERO {
-                        (cat_acct, bank_acct)
+                let item_dims = item.dimensions.as_ref().and_then(parse_dimensions_value);
+
+                // Path A: Statement line exists in BooksWorkspace -> execute via canonical Books banking engine!
+                if let Some(ws) = ws_opt
+                    && imported_line_ids.contains(line_id)
+                {
+                    let match_rec = if !item.splits.is_empty() {
+                        let splits: Vec<BankSplitLineInput> = item
+                            .splits
+                            .iter()
+                            .map(|sp| BankSplitLineInput {
+                                account_code: sp.account.trim().to_string(),
+                                amount: round_ccy_2(sp.amount),
+                                memo: sp
+                                    .memo
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                dimensions: merge_dimensions(
+                                    item_dims.clone(),
+                                    sp.dimensions.as_ref().and_then(parse_dimensions_value),
+                                ),
+                            })
+                            .collect();
+                        create_split_and_match_from_statement(
+                            ws,
+                            CreateSplitFromLineRequest {
+                                line_id: line_id.to_string(),
+                                splits,
+                                memo: memo.to_string(),
+                                sign_off: books_so.clone(),
+                            },
+                        )?
                     } else {
-                        (bank_acct, cat_acct)
+                        let cat_acct = item
+                            .account_code
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                ErpError::Validation(
+                                    "missing category account_code / offset_account".into(),
+                                )
+                            })?;
+                        if let Some(dims) = item_dims {
+                            // Use split-and-match with 1 split to preserve DimensionTags on the GL line!
+                            let live_amt = list_statement_lines(ws, bank_acct)?
+                                .into_iter()
+                                .find(|l| l.line_id == line_id)
+                                .map(|l| l.amount.abs())
+                                .or_else(|| item.amount.map(|d| d.abs()))
+                                .unwrap_or(Decimal::ZERO);
+                            create_split_and_match_from_statement(
+                                ws,
+                                CreateSplitFromLineRequest {
+                                    line_id: line_id.to_string(),
+                                    splits: vec![BankSplitLineInput {
+                                        account_code: cat_acct.to_string(),
+                                        amount: round_ccy_2(live_amt),
+                                        memo: memo.to_string(),
+                                        dimensions: Some(dims),
+                                    }],
+                                    memo: memo.to_string(),
+                                    sign_off: books_so.clone(),
+                                },
+                            )?
+                        } else {
+                            create_and_match_from_statement(
+                                ws,
+                                CreateFromLineRequest {
+                                    line_id: line_id.to_string(),
+                                    category_account: cat_acct.to_string(),
+                                    memo: memo.to_string(),
+                                    sign_off: books_so.clone(),
+                                },
+                            )?
+                        }
                     };
+                    journal_ids.push(match_rec.journal_entry_id);
+                    matched_ids.push(match_rec.line_id);
+                    continue;
+                }
+
+                // Path B: Direct EventStore posting (non-imported statement lines / in-memory tests).
+                // Sign rules match `bomcad_books::banking` verbatim:
+                // - Asset (e.g. 1100 Checking): +amt => Dr 1100 / Cr Category; -amt => Dr Category / Cr 1100.
+                // - Liability (e.g. 2050 Credit Card / 2510 LOC): +charge => Dr Expense / Cr 2050 (increases liability!);
+                //   -payment/refund => Dr 2050 / Cr Offset (reduces liability!).
+                let date = parse_date_or_today(item.date.as_deref());
+                let je_id = format!("JE-CAT-{}-{}", proposal.id, idx + 1);
+
+                let (raw_amt, je_lines) = if !item.splits.is_empty() {
+                    let split_sum: Decimal = item.splits.iter().map(|s| round_ccy_2(s.amount)).sum();
+                    let signed_amt = item
+                        .amount
+                        .or(item.split_total)
+                        .filter(|a| !a.is_zero())
+                        .unwrap_or(split_sum);
+                    let abs_amt = round_ccy_2(signed_amt.abs());
+                    if abs_amt.is_zero() {
+                        return Err(ErpError::Validation(format!(
+                            "bank categorization split '{line_id}' amount must be non-zero"
+                        )));
+                    }
+                    let bank_is_debit = if is_liability {
+                        signed_amt < Decimal::ZERO
+                    } else {
+                        signed_amt > Decimal::ZERO
+                    };
+                    let mut lines = Vec::with_capacity(item.splits.len() + 1);
+                    lines.push(if bank_is_debit {
+                        JournalLine::debit(bank_acct, abs_amt, ccy, memo)
+                    } else {
+                        JournalLine::credit(bank_acct, abs_amt, ccy, memo)
+                    });
+                    let split_sign_flip =
+                        split_sum < Decimal::ZERO && round_ccy_2(split_sum.abs()) == abs_amt;
+                    let mut check_sum = Decimal::ZERO;
+                    for sp in &item.splits {
+                        let sacct = sp.account.trim();
+                        if sacct.is_empty() {
+                            return Err(ErpError::Validation("split line missing account".into()));
+                        }
+                        let samt = if split_sign_flip {
+                            round_ccy_2(-sp.amount)
+                        } else {
+                            round_ccy_2(sp.amount)
+                        };
+                        check_sum += samt;
+                        let smemo = sp
+                            .memo
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(memo);
+                        let split_is_debit = if bank_is_debit {
+                            samt < Decimal::ZERO
+                        } else {
+                            samt > Decimal::ZERO
+                        };
+                        let mut jl = if split_is_debit {
+                            JournalLine::debit(sacct, samt.abs(), ccy, smemo)
+                        } else {
+                            JournalLine::credit(sacct, samt.abs(), ccy, smemo)
+                        };
+                        let sp_dims = merge_dimensions(
+                            item_dims.clone(),
+                            sp.dimensions.as_ref().and_then(parse_dimensions_value),
+                        );
+                        if let Some(d) = sp_dims {
+                            jl = jl.with_dimensions(d);
+                        }
+                        lines.push(jl);
+                    }
+                    if round_ccy_2(check_sum.abs()) != abs_amt {
+                        return Err(ErpError::Validation(format!(
+                            "split lines for '{line_id}' sum to {check_sum} != {abs_amt}"
+                        )));
+                    }
+                    (signed_amt, lines)
+                } else {
+                    let cat_acct = item
+                        .account_code
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            ErpError::Validation(
+                                "missing category account_code / offset_account".into(),
+                            )
+                        })?;
+                    let signed_amt = item.amount.unwrap_or(Decimal::ZERO);
+                    let mut lines = Vec::new();
+                    if !signed_amt.is_zero() {
+                        let abs_amt = round_ccy_2(signed_amt.abs());
+                        let bank_is_debit = if is_liability {
+                            signed_amt < Decimal::ZERO
+                        } else {
+                            signed_amt > Decimal::ZERO
+                        };
+                        let (mut dr_line, mut cr_line) = if bank_is_debit {
+                            (
+                                JournalLine::debit(bank_acct, abs_amt, ccy, memo),
+                                JournalLine::credit(cat_acct, abs_amt, ccy, memo),
+                            )
+                        } else {
+                            (
+                                JournalLine::debit(cat_acct, abs_amt, ccy, memo),
+                                JournalLine::credit(bank_acct, abs_amt, ccy, memo),
+                            )
+                        };
+                        if let Some(d) = item_dims {
+                            if bank_is_debit {
+                                cr_line = cr_line.with_dimensions(d);
+                            } else {
+                                dr_line = dr_line.with_dimensions(d);
+                            }
+                        }
+                        lines.push(dr_line);
+                        lines.push(cr_line);
+                    }
+                    (signed_amt, lines)
+                };
+
+                if !je_lines.is_empty() {
                     let entry = JournalEntry {
                         id: je_id.clone(),
                         company: proposal.company.clone(),
@@ -2824,10 +5191,7 @@ pub fn execute_bus_proposal_default(
                         reference: line_id.to_string(),
                         source_event_id: None,
                         reverses_entry_id: None,
-                        lines: vec![
-                            JournalLine::debit(dr_acct, abs_amt, ccy, memo),
-                            JournalLine::credit(cr_acct, abs_amt, ccy, memo),
-                        ],
+                        lines: je_lines,
                         posted_by: actor.id.clone(),
                     };
                     entry.validate_balanced()?;
@@ -2841,6 +5205,7 @@ pub fn execute_bus_proposal_default(
                         "journal.posted",
                         serde_json::to_value(&entry)?,
                     ));
+                    journal_ids.push(je_id.clone());
                 }
                 events.push(EventEnvelope::new(
                     proposal.company.clone(),
@@ -2852,50 +5217,185 @@ pub fn execute_bus_proposal_default(
                     "books.statement_line_matched",
                     json!({
                         "line_id": line_id,
+                        "account_code": bank_acct,
                         "journal_entry_id": je_id,
-                        "account_code": cat_acct,
+                        "matched_signed_impact": round_ccy_2(raw_amt).to_string(),
+                        "created_new_journal": !raw_amt.is_zero(),
                     }),
                 ));
                 matched_ids.push(line_id.to_string());
             }
-            let appended = store.append(&events)?;
+
+            let target_store: &dyn EventStore = match ws_opt {
+                Some(ws) => ws.store(),
+                None => store,
+            };
+            let appended_count = if events.is_empty() {
+                0
+            } else {
+                target_store.append(&events)?.len()
+            };
             Ok(json!({
                 "action": "bank_categorizations_posted",
+                "account_code": bank_acct,
+                "is_liability_account": is_liability,
                 "categorized_count": matched_ids.len(),
                 "line_ids": matched_ids,
-                "events_appended": appended.len(),
+                "journal_entry_ids": journal_ids,
+                "events_appended": appended_count,
             }))
         }
+
         ProposalKind::VendorBill => {
             Authorizer::check(actor, Permission::PostInvoice, &proposal.company, None)?;
-            let vendor_id = get_opt_str(p, &["vendor_id", "vendor_name", "vendor"])
+            let parsed = match ProposalPayload::parse_for_kind(ProposalKind::VendorBill, p)? {
+                ProposalPayload::VendorBill(b) => b,
+                _ => unreachable!(),
+            };
+            let vendor_id = parsed
+                .vendor_id
+                .as_deref()
+                .or(parsed.vendor_name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| ErpError::Validation("vendor_bill missing vendor".into()))?;
-            let bill_id = get_opt_str(p, &["bill_id", "invoice_id"])
+            let vendor_name = parsed
+                .vendor_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(vendor_id);
+            let bill_id = parsed
+                .bill_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| format!("BILL-{}", proposal.id));
-            let ccy = parse_currency(get_opt_str(p, &["currency"]));
-            let bill_date = parse_date_or_today(get_opt_str(p, &["date", "bill_date"]));
-            let due_date = parse_date_or_today(get_opt_str(p, &["due_date"]));
-            let lines = p
-                .get("lines")
-                .and_then(Value::as_array)
-                .ok_or_else(|| ErpError::Validation("vendor_bill missing lines".into()))?;
-            let mut je_lines = Vec::new();
+            let ccy = parse_currency(parsed.currency.as_deref());
+            let bill_date = parse_date_or_today(parsed.date.as_deref());
+            let due_date = parsed
+                .due_date
+                .as_deref()
+                .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+                .unwrap_or_else(|| bill_date + chrono::Duration::days(30));
+            let header_dims = parsed.dimensions.as_ref().and_then(parse_dimensions_value);
+
+            if parsed.lines.is_empty() {
+                return Err(ErpError::Validation("vendor_bill missing lines".into()));
+            }
+
+            // Default account resolution when a line omits `account_code` (e.g. 3-way matched PO invoice).
+            let default_acct = if parsed.receipt_id.is_some() || parsed.po_id.is_some() {
+                accounts::GR_IR_CLEARING
+            } else {
+                accounts::OFFICE_SHOP_SUPPLIES
+            };
+
+            let mut bill_lines: Vec<BillLineInput> = Vec::with_capacity(parsed.lines.len());
             let mut total = Decimal::ZERO;
-            for line in lines {
-                let qty = get_opt_dec(line, &["quantity", "qty"]).unwrap_or(Decimal::ONE);
-                let cost = get_opt_dec(line, &["unit_cost", "unit_price", "amount"])
-                    .ok_or_else(|| ErpError::Validation("vendor_bill line missing unit_cost".into()))?;
-                let ext = qty
-                    .checked_mul(cost)
-                    .ok_or_else(|| ErpError::Validation("vendor_bill line overflow".into()))?;
-                let acct = get_opt_str(line, &["account_code", "expense_account", "account"])
-                    .unwrap_or(accounts::OFFICE_SHOP_SUPPLIES);
-                let memo = get_opt_str(line, &["description", "memo"]).unwrap_or(&proposal.title);
-                je_lines.push(JournalLine::debit(acct, ext, ccy, memo));
+            for line in &parsed.lines {
+                // CRITICAL: NEVER multiply qty * amount when amount/line_total is already extended!
+                let ext = line.resolved_line_total()?;
+                let acct = line
+                    .account_code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_acct);
+                let memo = line
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&proposal.title);
+                let line_dims = merge_dimensions(
+                    header_dims.clone(),
+                    line.dimensions.as_ref().and_then(parse_dimensions_value),
+                );
+                bill_lines.push(BillLineInput {
+                    account_code: acct.to_string(),
+                    amount: ext,
+                    memo: memo.to_string(),
+                    dimensions: line_dims,
+                });
                 total = total
                     .checked_add(ext)
                     .ok_or_else(|| ErpError::Validation("vendor_bill total overflow".into()))?;
+            }
+            if total <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "vendor_bill total must be positive, got {total}"
+                )));
+            }
+
+            // Path A: Canonical BooksWorkspace execution -> records real BooksBill + balanced GL!
+            if let Some(ws) = ws_opt {
+                let catalog = load_accounts_catalog(ws)?;
+                let fallback_exp = catalog
+                    .values()
+                    .find(|a| a.active && a.account_type == AccountType::Expense)
+                    .map(|a| a.code.as_str().to_string())
+                    .unwrap_or_else(|| accounts::OFFICE_SHOP_SUPPLIES.to_string());
+                for bl in &mut bill_lines {
+                    if !catalog.contains_key(&AccountCode::from(bl.account_code.as_str())) {
+                        bl.account_code = fallback_exp.clone();
+                    }
+                }
+                let recorded = record_vendor_bill(
+                    ws,
+                    RecordBillV2Request {
+                        bill_id: bill_id.clone(),
+                        date: bill_date,
+                        due_date: Some(due_date),
+                        vendor_id: vendor_id.to_string(),
+                        vendor_name: vendor_name.to_string(),
+                        printed_reference: parsed
+                            .printed_reference
+                            .clone()
+                            .unwrap_or_else(|| bill_id.clone()),
+                        receipt_id: parsed.receipt_id.clone(),
+                        offset_account: None,
+                        description: parsed
+                            .notes
+                            .clone()
+                            .unwrap_or_else(|| proposal.title.clone()),
+                        amount: Some(total),
+                        lines: bill_lines,
+                        dimensions: header_dims,
+                        final_receipt_match: false,
+                        attachment_id: None,
+                        sign_off: elevated_books_sign_off(actor, &sign_off),
+                    },
+                )?;
+                return Ok(json!({
+                    "action": "vendor_bill_posted",
+                    "bill_id": recorded.bill_id,
+                    "internal_bill_id": recorded.internal_bill_id,
+                    "journal_entry_id": recorded.journal_entry_id,
+                    "vendor_id": recorded.vendor_id,
+                    "total": recorded.amount.to_string(),
+                    "currency": ccy.as_str(),
+                }));
+            }
+
+            // Path B: Direct EventStore execution (in-memory / non-workspace callers).
+            let mut je_lines = Vec::with_capacity(bill_lines.len() + 1);
+            for bl in &bill_lines {
+                let mut jl = if bl.amount >= Decimal::ZERO {
+                    JournalLine::debit(bl.account_code.as_str(), bl.amount, ccy, bl.memo.as_str())
+                } else {
+                    JournalLine::credit(
+                        bl.account_code.as_str(),
+                        bl.amount.abs(),
+                        ccy,
+                        bl.memo.as_str(),
+                    )
+                };
+                if let Some(ref dims) = bl.dimensions {
+                    jl = jl.with_dimensions(dims.clone());
+                }
+                je_lines.push(jl);
             }
             je_lines.push(JournalLine::credit(
                 accounts::ACCOUNTS_PAYABLE,
@@ -2917,22 +5417,49 @@ pub fn execute_bus_proposal_default(
                 posted_by: actor.id.clone(),
             };
             entry.validate_balanced()?;
+            let internal_id = format!("{vendor_id}::{bill_id}");
+            let offset_acct = bill_lines[0].account_code.clone();
             let ev_bill = EventEnvelope::new(
                 proposal.company.clone(),
                 proposal.plant.clone(),
                 &actor.id,
                 writer_id,
                 "ap",
-                &bill_id,
+                &internal_id,
                 "ap.invoice_posted",
                 json!({
-                    "invoice_id": bill_id,
+                    "invoice_id": internal_id,
                     "vendor_id": vendor_id,
                     "date": bill_date.to_string(),
                     "due_date": due_date.to_string(),
                     "total_amount": total.to_string(),
                     "currency": ccy.as_str(),
                     "journal_entry_id": je_id,
+                }),
+            );
+            let ev_books_bill = EventEnvelope::new(
+                proposal.company.clone(),
+                proposal.plant.clone(),
+                &actor.id,
+                writer_id,
+                "books_bill",
+                &internal_id,
+                "books.bill_recorded",
+                json!({
+                    "internal_bill_id": internal_id,
+                    "bill_id": bill_id,
+                    "vendor_id": vendor_id,
+                    "vendor_name": vendor_name,
+                    "printed_reference": parsed.printed_reference.clone().unwrap_or_else(|| bill_id.clone()),
+                    "date": bill_date.to_string(),
+                    "due_date": due_date.to_string(),
+                    "receipt_id": parsed.receipt_id,
+                    "offset_account": offset_acct,
+                    "description": parsed.notes.clone().unwrap_or_else(|| proposal.title.clone()),
+                    "amount": total.to_string(),
+                    "journal_entry_id": je_id,
+                    "attachment_id": Value::Null,
+                    "lines": bill_lines,
                 }),
             );
             let ev_je = EventEnvelope::new(
@@ -2945,10 +5472,11 @@ pub fn execute_bus_proposal_default(
                 "journal.posted",
                 serde_json::to_value(&entry)?,
             );
-            let appended = store.append(&[ev_bill, ev_je])?;
+            let appended = store.append(&[ev_bill, ev_books_bill, ev_je])?;
             Ok(json!({
                 "action": "vendor_bill_posted",
                 "bill_id": bill_id,
+                "internal_bill_id": internal_id,
                 "journal_entry_id": je_id,
                 "vendor_id": vendor_id,
                 "total": total.to_string(),
@@ -2956,26 +5484,205 @@ pub fn execute_bus_proposal_default(
                 "events_appended": appended.len(),
             }))
         }
+
         ProposalKind::Quote => {
-            let quote_id = get_opt_str(p, &["quote_id", "estimate_id"])
+            let parsed = match ProposalPayload::parse_for_kind(ProposalKind::Quote, p)? {
+                ProposalPayload::Quote(q) => q,
+                _ => unreachable!(),
+            };
+            let quote_id = parsed
+                .quote_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| format!("QT-{}", proposal.id));
-            let customer_id = get_opt_str(p, &["customer_id", "customer_name", "customer"])
+            let customer_id = parsed
+                .customer_id
+                .as_deref()
+                .or(parsed.customer_name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("UNKNOWN");
-            let ccy = parse_currency(get_opt_str(p, &["currency"]));
-            let total: Decimal = p
-                .get("lines")
-                .and_then(Value::as_array)
-                .map(|ls| {
-                    ls.iter()
-                        .filter_map(|l| {
-                            let q = get_opt_dec(l, &["quantity", "qty"])?;
-                            let pr = get_opt_dec(l, &["unit_price", "unit_cost", "rate"])?;
-                            q.checked_mul(pr)
-                        })
-                        .sum()
+            let customer_name = parsed
+                .customer_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(customer_id);
+            let ccy = parse_currency(parsed.currency.as_deref());
+            let quote_date = parse_date_or_today(parsed.date.as_deref());
+            let valid_until = parsed
+                .valid_until
+                .as_deref()
+                .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+                .unwrap_or_else(|| quote_date + chrono::Duration::days(30));
+            let is_qty_breaks = parsed.is_qty_breaks();
+            let rows = parsed.effective_rows();
+            if rows.is_empty() {
+                return Err(ErpError::Validation("quote requires at least one line or tier".into()));
+            }
+            let header_setup = parsed.setup_fee.unwrap_or(Decimal::ZERO);
+
+            let inv_lines_v2: Vec<InvoiceLineV2> = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| {
+                    let label = r
+                        .option_label
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            is_qty_breaks.then(|| format!("Qty {}", r.quantity.normalize()))
+                        });
+                    let desc = r
+                        .description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| {
+                            if let Some(ref l) = label {
+                                l.clone()
+                            } else {
+                                format!("Line {}", idx + 1)
+                            }
+                        });
+                    InvoiceLineV2 {
+                        part_id: r
+                            .part_id
+                            .clone()
+                            .or_else(|| parsed.part_id.clone())
+                            .unwrap_or_default(),
+                        description: desc,
+                        quantity: r.quantity,
+                        unit_price: r.unit_price,
+                        is_service: r.is_service,
+                        revenue_account: r.revenue_account.clone(),
+                        deduction_expense_account: None,
+                        dimensions: None,
+                        option_label: label,
+                    }
                 })
-                .unwrap_or(Decimal::ZERO);
+                .collect();
+
+            // Distinct tier rows for qty_breaks — NEVER sum mutually exclusive tiers!
+            let tier_summaries: Vec<Value> = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| {
+                    let ext = round_ccy_2(r.quantity * r.unit_price);
+                    let row_setup = round_ccy_2(r.setup_fee.unwrap_or(header_setup));
+                    let tier_total = round_ccy_2(ext + row_setup);
+                    let label = r
+                        .option_label
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("Qty {}", r.quantity.normalize()));
+                    json!({
+                        "option_index": idx,
+                        "option_label": label,
+                        "quantity": r.quantity.normalize().to_string(),
+                        "unit_price": r.unit_price.normalize().to_string(),
+                        "setup_fee": row_setup.to_string(),
+                        "extended_total": ext.to_string(),
+                        "tier_total": tier_total.to_string(),
+                        "lead_time": r.lead_time,
+                    })
+                })
+                .collect();
+
+            let (standard_subtotal, standard_total, estimate_mode) = if is_qty_breaks {
+                (None, None, EstimateMode::QtyBreaks)
+            } else {
+                let sub: Decimal = rows
+                    .iter()
+                    .map(|r| round_ccy_2(r.quantity * r.unit_price))
+                    .sum();
+                let tax = round_ccy_2(parsed.estimated_tax.unwrap_or(Decimal::ZERO));
+                let tot = round_ccy_2(sub + round_ccy_2(header_setup) + tax);
+                (Some(sub), Some(tot), EstimateMode::Standard)
+            };
+
+            if let Some(ws) = ws_opt {
+                let _est = create_estimate(
+                    ws,
+                    CreateEstimateV2Request {
+                        estimate_id: quote_id.clone(),
+                        date: quote_date,
+                        valid_until: Some(valid_until),
+                        customer_id: customer_id.to_string(),
+                        customer_name: customer_name.to_string(),
+                        mode: estimate_mode,
+                        lines: inv_lines_v2.clone(),
+                        estimated_tax: parsed.estimated_tax,
+                        sign_off: elevated_books_sign_off(actor, &sign_off),
+                    },
+                )?;
+            } else {
+                let basic_lines: Vec<InvoiceLineInput> =
+                    inv_lines_v2.iter().map(InvoiceLineV2::to_basic).collect();
+                let option_totals: Vec<EstimateOptionTotal> = if is_qty_breaks {
+                    inv_lines_v2
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, l)| EstimateOptionTotal {
+                            option_index: idx,
+                            option_label: l
+                                .option_label
+                                .clone()
+                                .unwrap_or_else(|| format!("Qty {}", l.quantity.normalize())),
+                            quantity: l.quantity,
+                            unit_price: l.unit_price,
+                            extended_total: round_ccy_2(l.quantity * l.unit_price),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let est = BooksEstimate {
+                    estimate_id: quote_id.clone(),
+                    date: quote_date,
+                    valid_until,
+                    customer_id: customer_id.to_string(),
+                    customer_name: customer_name.to_string(),
+                    lines: basic_lines,
+                    subtotal: standard_subtotal.unwrap_or(Decimal::ZERO),
+                    estimated_tax: round_ccy_2(parsed.estimated_tax.unwrap_or(Decimal::ZERO)),
+                    total: standard_total.unwrap_or(Decimal::ZERO),
+                    status: "open".to_string(),
+                    converted_invoice_id: None,
+                    mode: estimate_mode,
+                    converted_invoice_ids: Vec::new(),
+                    line_details: inv_lines_v2.clone(),
+                    option_totals,
+                };
+                let ev_est = EventEnvelope::new(
+                    proposal.company.clone(),
+                    proposal.plant.clone(),
+                    &actor.id,
+                    writer_id,
+                    "books_estimate",
+                    &quote_id,
+                    "books.estimate_created",
+                    serde_json::to_value(&est)?,
+                );
+                store.append(&[ev_est])?;
+            }
+
+            let quote_event_payload = json!({
+                "id": quote_id,
+                "customer_id": customer_id,
+                "customer_name": customer_name,
+                "date": quote_date.to_string(),
+                "valid_until": valid_until.to_string(),
+                "mode": if is_qty_breaks { "qty_breaks" } else { "standard" },
+                "setup_fee": round_ccy_2(header_setup).to_string(),
+                "total_amount": standard_total.map(|d| d.to_string()),
+                "currency": ccy.as_str(),
+                "lines": inv_lines_v2,
+                "tiers": if is_qty_breaks { Value::Array(tier_summaries.clone()) } else { Value::Null },
+            });
             let ev = EventEnvelope::new(
                 proposal.company.clone(),
                 proposal.plant.clone(),
@@ -2984,50 +5691,405 @@ pub fn execute_bus_proposal_default(
                 "quote",
                 &quote_id,
                 "quote.created",
-                json!({
-                    "id": quote_id,
-                    "customer_id": customer_id,
-                    "date": today.to_string(),
-                    "total_amount": total.to_string(),
-                    "currency": ccy.as_str(),
-                    "lines": p.get("lines").cloned().unwrap_or_else(|| json!([])),
-                }),
+                quote_event_payload,
             );
             store.append(&[ev])?;
             Ok(json!({
                 "action": "quote_created",
                 "quote_id": quote_id,
                 "customer_id": customer_id,
-                "total": total.to_string(),
+                "mode": if is_qty_breaks { "qty_breaks" } else { "standard" },
+                "setup_fee": round_ccy_2(header_setup).to_string(),
+                "total": standard_total.map(|d| d.to_string()),
+                "option_totals": if is_qty_breaks { Value::Array(tier_summaries) } else { json!([]) },
                 "currency": ccy.as_str(),
             }))
         }
+
         ProposalKind::BatchInvoices => {
             Authorizer::check(actor, Permission::PostInvoice, &proposal.company, None)?;
-            let ccy = parse_currency(get_opt_str(p, &["currency"]));
-            let inv_date = parse_date_or_today(get_opt_str(p, &["date", "invoice_date"]));
-            let mut events = Vec::new();
-            let mut created_ids = Vec::new();
-            if let Some(invoices) = p.get("invoices").and_then(Value::as_array) {
-                for (idx, inv) in invoices.iter().enumerate() {
-                    let inv_id = get_opt_str(inv, &["invoice_id", "id"])
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| format!("INV-{}-{}", proposal.id, idx + 1));
-                    let customer_id = get_opt_str(inv, &["customer_id", "customer_name"])
-                        .unwrap_or("UNKNOWN");
-                    let total = if let Some(lines) = inv.get("lines").and_then(Value::as_array) {
-                        lines
-                            .iter()
-                            .filter_map(|l| {
-                                let q = get_opt_dec(l, &["quantity", "qty"]).unwrap_or(Decimal::ONE);
-                                let pr = get_opt_dec(l, &["unit_price", "unit_cost", "amount"])?;
-                                q.checked_mul(pr)
-                            })
-                            .sum()
-                    } else {
-                        get_opt_dec(inv, &["total", "grand_total", "amount"]).unwrap_or(Decimal::ZERO)
+            let parsed = match ProposalPayload::parse_for_kind(ProposalKind::BatchInvoices, p)? {
+                ProposalPayload::BatchInvoices(b) => b,
+                _ => unreachable!(),
+            };
+            let ccy = parse_currency(parsed.currency.as_deref());
+            let inv_date = parse_date_or_today(parsed.billing_date.as_deref());
+            let default_due_date = parsed
+                .due_date
+                .as_deref()
+                .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
+            let batch_id = parsed
+                .batch_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("BATCH-{}", proposal.id));
+
+            let mut zone_rates: BTreeMap<String, Decimal> = BTreeMap::new();
+            for (k, v) in &parsed.tax_zone_rates {
+                if let Some(d) = parse_dec_value(v) {
+                    zone_rates.insert(k.trim().to_ascii_uppercase(), d);
+                }
+            }
+
+            // Sub-case A: No explicit `invoices` array; delegate directly to `bomcad_books::run_batch_invoicing`!
+            if parsed.invoices.is_empty() {
+                if let Some(ws) = ws_opt {
+                    let mode = match parsed
+                        .mode
+                        .as_deref()
+                        .unwrap_or("completed_visits")
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "recurring_due" => BatchInvoicingMode::RecurringDue,
+                        _ => BatchInvoicingMode::CompletedVisits,
                     };
+                    let filter_ids = if !parsed.visit_ids.is_empty() {
+                        parsed.visit_ids.clone()
+                    } else {
+                        parsed.customer_ids.clone()
+                    };
+                    let res = run_batch_invoicing(
+                        ws,
+                        BatchInvoicingRequest {
+                            batch_id: batch_id.clone(),
+                            mode,
+                            invoice_date: inv_date,
+                            through_date: parsed
+                                .through_date
+                                .as_deref()
+                                .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok()),
+                            filter_ids,
+                            tax_zone_rates: zone_rates,
+                            invoice_prefix: None,
+                            sign_off: elevated_books_sign_off(actor, &sign_off),
+                        },
+                    )?;
+                    let inv_ids: Vec<String> =
+                        res.invoices.iter().map(|i| i.invoice_id.clone()).collect();
+                    return Ok(json!({
+                        "action": "batch_invoices_posted",
+                        "batch_id": res.batch_id,
+                        "invoice_ids": inv_ids,
+                        "invoice_count": res.invoice_count,
+                        "billed_visit_count": res.billed_visit_count,
+                        "total_subtotal": res.total_subtotal.to_string(),
+                        "total_tax": res.total_tax.to_string(),
+                        "total_grand_total": res.total_grand_total.to_string(),
+                    }));
+                }
+
+                let ev = EventEnvelope::new(
+                    proposal.company.clone(),
+                    None,
+                    &actor.id,
+                    writer_id,
+                    "ar",
+                    &batch_id,
+                    "ar.batch_invoiced",
+                    p.clone(),
+                );
+                let appended = store.append(&[ev])?;
+                return Ok(json!({
+                    "action": "batch_invoices_posted",
+                    "batch_id": batch_id,
+                    "invoice_ids": vec![batch_id],
+                    "events_appended": appended.len(),
+                }));
+            }
+
+            // Sub-case B: Explicit `invoices` array (e.g. `propose_batch_invoices`) -> real Books invoices + tax + visit billing!
+            let customers_by_id: BTreeMap<String, bomcad_books::ServiceCustomer> = ws_opt
+                .and_then(|ws| list_service_customers(ws).ok())
+                .map(|cs| cs.into_iter().map(|c| (c.customer_id.clone(), c)).collect())
+                .unwrap_or_default();
+            let catalog_opt = ws_opt.and_then(|ws| load_accounts_catalog(ws).ok());
+
+            let books_so = elevated_books_sign_off(actor, &sign_off);
+            let mut created_ids = Vec::with_capacity(parsed.invoices.len());
+            let mut billed_visit_ids: Vec<String> = Vec::new();
+            let mut total_subtotal = Decimal::ZERO;
+            let mut total_tax = Decimal::ZERO;
+            let mut total_grand = Decimal::ZERO;
+            let mut extra_events: Vec<EventEnvelope> = Vec::new();
+
+            for (idx, inv) in parsed.invoices.iter().enumerate() {
+                let inv_id = inv
+                    .invoice_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("INV-{}-{:03}", proposal.id, idx + 1));
+                let customer_id = inv
+                    .customer_id
+                    .as_deref()
+                    .or(inv.customer_name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("UNKNOWN");
+                let cust_rec = customers_by_id.get(customer_id);
+                let customer_name = inv
+                    .customer_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| cust_rec.map(|c| c.name.as_str()))
+                    .unwrap_or(customer_id);
+                let prop_rec = cust_rec.and_then(|c| {
+                    inv.property_id
+                        .as_deref()
+                        .and_then(|pid| c.properties.iter().find(|pr| pr.property_id == pid))
+                        .or_else(|| c.properties.first())
+                });
+
+                let mut base_dims = inv.dimensions.as_ref().and_then(parse_dimensions_value);
+                if let Some(ref pid) = inv.property_id
+                    && !pid.trim().is_empty()
+                {
+                    let d = base_dims.get_or_insert_with(DimensionTags::new);
+                    if d.property_id.is_none() {
+                        d.property_id = Some(pid.trim().to_string());
+                    }
+                }
+                if let Some(ref rid) = inv.route_id
+                    && !rid.trim().is_empty()
+                {
+                    let d = base_dims.get_or_insert_with(DimensionTags::new);
+                    d.custom
+                        .entry("route_id".to_string())
+                        .or_insert_with(|| rid.trim().to_string());
+                }
+
+                let is_service_inv = inv.service_description.is_some()
+                    || inv.property_id.is_some()
+                    || inv.route_id.is_some()
+                    || !inv.visit_ids.is_empty();
+
+                let preferred_rev = inv
+                    .revenue_account
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| cust_rec.map(|c| c.default_revenue_account.as_str()))
+                    .unwrap_or(if is_service_inv {
+                        accounts::SERVICE_REVENUE
+                    } else {
+                        accounts::PRODUCT_REVENUE
+                    });
+                let resolved_rev = if let Some(ref catalog) = catalog_opt {
+                    if catalog.contains_key(&AccountCode::from(preferred_rev)) {
+                        preferred_rev.to_string()
+                    } else if catalog.contains_key(&AccountCode::from(accounts::SERVICE_REVENUE))
+                        && is_service_inv
+                    {
+                        accounts::SERVICE_REVENUE.to_string()
+                    } else if catalog.contains_key(&AccountCode::from(accounts::PRODUCT_REVENUE)) {
+                        accounts::PRODUCT_REVENUE.to_string()
+                    } else {
+                        catalog
+                            .values()
+                            .find(|a| a.active && a.account_type == AccountType::Revenue)
+                            .map(|a| a.code.as_str().to_string())
+                            .unwrap_or_else(|| accounts::PRODUCT_REVENUE.to_string())
+                    }
+                } else {
+                    preferred_rev.to_string()
+                };
+
+                let mut inv_lines: Vec<InvoiceLineV2> = Vec::new();
+                let mut subtotal = Decimal::ZERO;
+                if !inv.lines.is_empty() {
+                    for l in &inv.lines {
+                        let qty = l.quantity.unwrap_or(Decimal::ONE);
+                        let (eff_qty, eff_up, ext) = if let Some(lt) = l.line_total {
+                            let ext_r = round_ccy_2(lt);
+                            let up = if qty > Decimal::ZERO {
+                                ext_r / qty
+                            } else {
+                                ext_r
+                            };
+                            (qty, up, ext_r)
+                        } else {
+                            let up = l.unit_price.unwrap_or(Decimal::ZERO);
+                            let ext_r = round_ccy_2(qty * up);
+                            (qty, up, ext_r)
+                        };
+                        subtotal += ext;
+                        let l_dims = merge_dimensions(
+                            base_dims.clone(),
+                            l.dimensions.as_ref().and_then(parse_dimensions_value),
+                        );
+                        inv_lines.push(InvoiceLineV2 {
+                            part_id: l
+                                .part_id
+                                .clone()
+                                .or_else(|| inv.property_id.clone())
+                                .unwrap_or_default(),
+                            description: l
+                                .description
+                                .clone()
+                                .unwrap_or_else(|| format!("Invoice {inv_id} line")),
+                            quantity: eff_qty,
+                            unit_price: eff_up,
+                            is_service: l.is_service || is_service_inv,
+                            revenue_account: l
+                                .revenue_account
+                                .clone()
+                                .or_else(|| Some(resolved_rev.clone())),
+                            deduction_expense_account: None,
+                            dimensions: l_dims,
+                            option_label: None,
+                        });
+                    }
+                } else {
+                    let qty = inv.quantity.unwrap_or(Decimal::ONE);
+                    let (eff_qty, eff_up, ext) = if let Some(lt) = inv.line_total {
+                        let ext_r = round_ccy_2(lt);
+                        let up = inv
+                            .unit_price
+                            .filter(|u| round_ccy_2(qty * *u) == ext_r)
+                            .unwrap_or_else(|| if qty > Decimal::ZERO { ext_r / qty } else { ext_r });
+                        (qty, up, ext_r)
+                    } else if let Some(up) = inv.unit_price {
+                        (qty, up, round_ccy_2(qty * up))
+                    } else {
+                        return Err(ErpError::Validation(format!(
+                            "batch invoice '{inv_id}' requires positive line_total, lines, or unit_price"
+                        )));
+                    };
+                    if ext <= Decimal::ZERO {
+                        return Err(ErpError::Validation(format!(
+                            "batch invoice '{inv_id}' subtotal must be positive, got {ext}"
+                        )));
+                    }
+                    subtotal = ext;
+                    inv_lines.push(InvoiceLineV2 {
+                        part_id: inv.property_id.clone().unwrap_or_default(),
+                        description: inv
+                            .service_description
+                            .clone()
+                            .unwrap_or_else(|| format!("Service invoice {inv_id}")),
+                        quantity: eff_qty,
+                        unit_price: eff_up,
+                        is_service: is_service_inv,
+                        revenue_account: Some(resolved_rev.clone()),
+                        deduction_expense_account: None,
+                        dimensions: base_dims.clone(),
+                        option_label: None,
+                    });
+                }
+
+                let (tax_amount, tax_note) = if let Some(explicit_tax) = inv.tax_amount {
+                    (
+                        round_ccy_2(explicit_tax),
+                        "Explicit sales tax".to_string(),
+                    )
+                } else {
+                    let (_zone, rate, note) =
+                        resolve_batch_invoice_tax_rate(inv, cust_rec, prop_rec, &zone_rates);
+                    (round_ccy_2(subtotal * rate), note)
+                };
+                let grand_total = round_ccy_2(subtotal + tax_amount);
+                let due_date = default_due_date.unwrap_or_else(|| {
+                    let terms = cust_rec.map(|c| c.payment_terms_days as i64).unwrap_or(15);
+                    inv_date + chrono::Duration::days(terms)
+                });
+
+                if let Some(ws) = ws_opt {
+                    let created = create_customer_invoice_v3(
+                        ws,
+                        CreateInvoiceV3Request {
+                            invoice_id: inv_id.clone(),
+                            date: inv_date,
+                            due_date: Some(due_date),
+                            customer_id: customer_id.to_string(),
+                            customer_name: customer_name.to_string(),
+                            shipment_id: None,
+                            estimate_id: None,
+                            selected_option_index: None,
+                            customer_po: None,
+                            revenue_account: Some(resolved_rev.clone()),
+                            lines: inv_lines,
+                            dimensions: base_dims,
+                            tax_amount: Some(tax_amount),
+                            tax_note,
+                            ship_to_street: prop_rec.map(|pr| pr.street.clone()),
+                            ship_to_city: inv
+                                .ship_to_city
+                                .clone()
+                                .or_else(|| prop_rec.map(|pr| pr.city.clone())),
+                            ship_to_state: inv
+                                .ship_to_state
+                                .clone()
+                                .or_else(|| prop_rec.map(|pr| pr.state.clone())),
+                            ship_to_postal_code: inv
+                                .ship_to_postal_code
+                                .clone()
+                                .or_else(|| prop_rec.map(|pr| pr.postal_code.clone())),
+                            ship_to_country: Some("US".to_string()),
+                            marketplace_facilitator: false,
+                            auto_calculate_tax: false,
+                            item_category: None,
+                            exemption_certificate_id: None,
+                            nexus_states: Vec::new(),
+                            payment_link_url: None,
+                            sign_off: books_so.clone(),
+                        },
+                    )?;
+                    for vid in &inv.visit_ids {
+                        let clean_vid = vid.trim();
+                        if !clean_vid.is_empty() {
+                            extra_events.push(EventEnvelope::new(
+                                proposal.company.clone(),
+                                None,
+                                &actor.id,
+                                writer_id,
+                                "books_route_visit",
+                                clean_vid,
+                                "books.route_visit_billed",
+                                json!({
+                                    "visit_id": clean_vid,
+                                    "invoice_id": created.invoice_id,
+                                    "batch_id": batch_id,
+                                }),
+                            ));
+                            billed_visit_ids.push(clean_vid.to_string());
+                        }
+                    }
+                    created_ids.push(created.invoice_id);
+                    total_subtotal += created.subtotal;
+                    total_tax += created.tax_amount;
+                    total_grand += created.grand_total;
+                } else {
                     let je_id = format!("JE-{inv_id}");
+                    let mut je_lines = vec![JournalLine::debit(
+                        accounts::ACCOUNTS_RECEIVABLE,
+                        grand_total,
+                        ccy,
+                        format!("AR invoice {inv_id}"),
+                    )];
+                    let mut rev_jl = JournalLine::credit(
+                        resolved_rev.as_str(),
+                        subtotal,
+                        ccy,
+                        format!("Revenue {inv_id}"),
+                    );
+                    if let Some(ref d) = base_dims {
+                        rev_jl = rev_jl.with_dimensions(d.clone());
+                    }
+                    je_lines.push(rev_jl);
+                    if tax_amount > Decimal::ZERO {
+                        je_lines.push(JournalLine::credit(
+                            accounts::TAX_PAYABLE,
+                            tax_amount,
+                            ccy,
+                            format!("Sales tax {inv_id}: {tax_note}"),
+                        ));
+                    }
                     let entry = JournalEntry {
                         id: je_id.clone(),
                         company: proposal.company.clone(),
@@ -3037,24 +6099,13 @@ pub fn execute_bus_proposal_default(
                         reference: inv_id.clone(),
                         source_event_id: None,
                         reverses_entry_id: None,
-                        lines: vec![
-                            JournalLine::debit(
-                                accounts::ACCOUNTS_RECEIVABLE,
-                                total,
-                                ccy,
-                                format!("AR invoice {inv_id}"),
-                            ),
-                            JournalLine::credit(
-                                accounts::PRODUCT_REVENUE,
-                                total,
-                                ccy,
-                                format!("Revenue {inv_id}"),
-                            ),
-                        ],
+                        lines: je_lines,
                         posted_by: actor.id.clone(),
                     };
                     entry.validate_balanced()?;
-                    events.push(EventEnvelope::new(
+                    let basic_lines: Vec<InvoiceLineInput> =
+                        inv_lines.iter().map(InvoiceLineV2::to_basic).collect();
+                    extra_events.push(EventEnvelope::new(
                         proposal.company.clone(),
                         None,
                         &actor.id,
@@ -3066,12 +6117,39 @@ pub fn execute_bus_proposal_default(
                             "invoice_id": inv_id,
                             "customer_id": customer_id,
                             "date": inv_date.to_string(),
-                            "grand_total": total.to_string(),
+                            "due_date": due_date.to_string(),
+                            "subtotal": subtotal.to_string(),
+                            "tax_amount": tax_amount.to_string(),
+                            "grand_total": grand_total.to_string(),
                             "currency": ccy.as_str(),
                             "journal_entry_id": je_id,
                         }),
                     ));
-                    events.push(EventEnvelope::new(
+                    extra_events.push(EventEnvelope::new(
+                        proposal.company.clone(),
+                        None,
+                        &actor.id,
+                        writer_id,
+                        "books_invoice",
+                        &inv_id,
+                        "books.invoice_recorded",
+                        json!({
+                            "invoice_id": inv_id,
+                            "date": inv_date.to_string(),
+                            "due_date": due_date.to_string(),
+                            "customer_id": customer_id,
+                            "customer_name": customer_name,
+                            "revenue_account": resolved_rev,
+                            "lines": basic_lines,
+                            "line_details": inv_lines,
+                            "subtotal": subtotal.to_string(),
+                            "tax_amount": tax_amount.to_string(),
+                            "tax_note": tax_note,
+                            "grand_total": grand_total.to_string(),
+                            "journal_entry_id": je_id,
+                        }),
+                    ));
+                    extra_events.push(EventEnvelope::new(
                         proposal.company.clone(),
                         None,
                         &actor.id,
@@ -3081,130 +6159,571 @@ pub fn execute_bus_proposal_default(
                         "journal.posted",
                         serde_json::to_value(&entry)?,
                     ));
+                    for vid in &inv.visit_ids {
+                        let clean_vid = vid.trim();
+                        if !clean_vid.is_empty() {
+                            extra_events.push(EventEnvelope::new(
+                                proposal.company.clone(),
+                                None,
+                                &actor.id,
+                                writer_id,
+                                "books_route_visit",
+                                clean_vid,
+                                "books.route_visit_billed",
+                                json!({
+                                    "visit_id": clean_vid,
+                                    "invoice_id": inv_id,
+                                    "batch_id": batch_id,
+                                }),
+                            ));
+                            billed_visit_ids.push(clean_vid.to_string());
+                        }
+                    }
                     created_ids.push(inv_id);
+                    total_subtotal += subtotal;
+                    total_tax += tax_amount;
+                    total_grand += grand_total;
                 }
-            } else {
-                let batch_id = format!("BATCH-INV-{}", proposal.id);
-                events.push(EventEnvelope::new(
-                    proposal.company.clone(),
-                    None,
-                    &actor.id,
-                    writer_id,
-                    "ar",
-                    &batch_id,
-                    "ar.batch_invoiced",
-                    p.clone(),
-                ));
-                created_ids.push(batch_id);
             }
-            let appended = store.append(&events)?;
+
+            let target_store: &dyn EventStore = match ws_opt {
+                Some(ws) => ws.store(),
+                None => store,
+            };
+            let appended_count = if extra_events.is_empty() {
+                0
+            } else {
+                target_store.append(&extra_events)?.len()
+            };
             Ok(json!({
                 "action": "batch_invoices_posted",
+                "batch_id": batch_id,
+                "billing_date": inv_date.to_string(),
                 "invoice_ids": created_ids,
-                "events_appended": appended.len(),
+                "invoice_count": created_ids.len(),
+                "billed_visit_ids": billed_visit_ids,
+                "billed_visit_count": billed_visit_ids.len(),
+                "total_subtotal": total_subtotal.to_string(),
+                "total_tax": total_tax.to_string(),
+                "total_grand_total": total_grand.to_string(),
+                "events_appended": appended_count,
             }))
         }
+
         ProposalKind::Build => {
-            let build_id = get_opt_str(p, &["build_id", "wo_id"])
+            let parsed = match ProposalPayload::parse_for_kind(ProposalKind::Build, p)? {
+                ProposalPayload::Build(b) => b,
+                _ => unreachable!(),
+            };
+            let build_id = parsed
+                .work_order_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| format!("BLD-{}", proposal.id));
-            let part_id = get_opt_str(p, &["finished_item_id", "part_id", "assembly_id", "item_id"])
-                .unwrap_or("UNKNOWN");
-            let qty = get_opt_dec(p, &["quantity", "qty"]).unwrap_or(Decimal::ONE);
+            let finished_part = parsed.finished_part.trim();
+            if finished_part.is_empty() {
+                return Err(ErpError::Validation("build missing finished_part".into()));
+            }
+            let units = parsed.units;
+            if units <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "build units must be positive, got {units}"
+                )));
+            }
+            let build_date = parse_date_or_today(parsed.date.as_deref());
+            let revision = parsed
+                .revision
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("R1")
+                .to_string();
+            let labor_cost = parsed
+                .labor_cost
+                .or_else(|| parsed.conversion_costs.as_ref().and_then(|c| c.labor_cost));
+            let overhead_cost = parsed
+                .overhead_cost
+                .or_else(|| parsed.conversion_costs.as_ref().and_then(|c| c.overhead_cost));
+            let outside_process_cost = parsed.outside_process_cost.or_else(|| {
+                parsed
+                    .conversion_costs
+                    .as_ref()
+                    .and_then(|c| c.outside_process_cost)
+            });
+            let scrap_qty = parsed.scrap_qty;
+
+            let mut build_components: Vec<BuildComponentInput> =
+                Vec::with_capacity(parsed.components.len());
+            for c in &parsed.components {
+                let qpu = c.resolved_qty_per_unit(units)?;
+                build_components.push(BuildComponentInput {
+                    part_id: c.part_id.trim().to_string(),
+                    lot_id: c
+                        .lot_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    qty_per_unit: qpu,
+                    unit: c.unit.as_deref().and_then(|u| Unit::parse(u).ok()),
+                });
+            }
+            if build_components.is_empty()
+                && let Some(ref cp) = parsed.component_part
+                && !cp.trim().is_empty()
+            {
+                build_components.push(BuildComponentInput {
+                    part_id: cp.trim().to_string(),
+                    lot_id: parsed.component_lot.clone(),
+                    qty_per_unit: parsed.component_qty_per_unit.unwrap_or(Decimal::ONE),
+                    unit: None,
+                });
+            }
+
+            // Path A: Call REAL `bomcad_books::builds_sales::record_build` whenever BooksWorkspace
+            // is available AND components aren't exclusively staged in a non-MAIN custom plant.
+            if let Some(ws) = ws_opt {
+                let cur_ledger = StockLedger::project(ws.store(), ws.company())?;
+                let use_non_main_plant = !build_components.is_empty()
+                    && build_components.iter().all(|c| {
+                        let main_qty: Decimal = cur_ledger
+                            .non_zero_positions()
+                            .filter(|pos| {
+                                pos.key.part_id.as_str() == c.part_id
+                                    && pos.key.plant.as_str() == bomcad_books::DEFAULT_PLANT
+                                    && pos.key.bucket == StockBucket::Unrestricted
+                            })
+                            .map(|pos| pos.on_hand)
+                            .sum();
+                        let other_qty: Decimal = cur_ledger
+                            .non_zero_positions()
+                            .filter(|pos| {
+                                pos.key.part_id.as_str() == c.part_id
+                                    && pos.key.plant.as_str() != bomcad_books::DEFAULT_PLANT
+                                    && pos.key.bucket == StockBucket::Unrestricted
+                            })
+                            .map(|pos| pos.on_hand)
+                            .sum();
+                        main_qty < (units + scrap_qty.unwrap_or(Decimal::ZERO)) * c.qty_per_unit
+                            && other_qty >= (units + scrap_qty.unwrap_or(Decimal::ZERO)) * c.qty_per_unit
+                    });
+
+                if !build_components.is_empty() && !use_non_main_plant {
+                    let req = RecordBuildV2Request {
+                        work_order_id: build_id.clone(),
+                        date: build_date,
+                        component_part: parsed.component_part.clone().unwrap_or_default(),
+                        component_lot: parsed.component_lot.clone().unwrap_or_default(),
+                        components: build_components,
+                        finished_part: finished_part.to_string(),
+                        revision,
+                        units,
+                        component_qty_per_unit: parsed
+                            .component_qty_per_unit
+                            .unwrap_or(Decimal::ONE),
+                        serials: parsed.serials.clone(),
+                        labor_cost,
+                        overhead_cost,
+                        outside_process_cost,
+                        scrap_qty,
+                        sign_off: elevated_books_sign_off(actor, &sign_off),
+                    };
+                    let rec = record_build(ws, req)?;
+                    return Ok(json!({
+                        "action": "build_recorded",
+                        "build_id": rec.work_order_id,
+                        "work_order_id": rec.work_order_id,
+                        "finished_part": rec.finished_part,
+                        "part_id": rec.finished_part,
+                        "revision": rec.revision,
+                        "quantity": rec.units_built.to_string(),
+                        "serials": rec.serials,
+                        "total_material_cost": rec.total_material_cost.to_string(),
+                        "total_build_cost": rec.total_build_cost.to_string(),
+                        "actual_unit_cost": rec.actual_unit_cost.to_string(),
+                        "issue_journal_ids": rec.all_issue_journal_ids,
+                        "receipt_journal_ids": rec.receipt_journal_ids,
+                    }));
+                }
+            }
+
+            // Path B: Real FIFO `LedgerService` build + `books.build_recorded` (ZERO dead `wo.build_recorded` stub!)
+            // Handles raw `&dyn EventStore` callers AND builds whose raw stock was received at a custom plant/sloc.
+            let target_store: &dyn EventStore = match ws_opt {
+                Some(ws) => ws.store(),
+                None => store,
+            };
+            let ccy = ws_opt.map(BooksWorkspace::currency).unwrap_or(Currency::USD);
+            let units_usize: usize = units
+                .normalize()
+                .to_string()
+                .parse()
+                .map_err(|_| {
+                    ErpError::Validation("serialized build units must be a positive integer".into())
+                })?;
+            let serials: Vec<String> = if parsed.serials.is_empty() {
+                (1..=units_usize)
+                    .map(|i| format!("{build_id}-{i:02}"))
+                    .collect()
+            } else {
+                if parsed.serials.len() != units_usize {
+                    return Err(ErpError::Validation(format!(
+                        "serial count ({}) must match build units ({units_usize})",
+                        parsed.serials.len()
+                    )));
+                }
+                parsed.serials.clone()
+            };
+
+            let ledger_snap = StockLedger::project(target_store, &proposal.company)?;
+            let fg_part = PartId::new(finished_part);
+            let mut policy = LedgerPolicy::new(ccy)
+                .with_writer(writer_id)
+                .with_part(PartValuationConfig::new(
+                    fg_part.clone(),
+                    Unit::Ea,
+                    ValuationMethod::Fifo,
+                    InventoryClass::FinishedGoods,
+                    ccy,
+                ));
+
+            let scrap = scrap_qty.unwrap_or(Decimal::ZERO);
+            let started_units = units + scrap;
+            let mut total_material_cost = Decimal::ZERO;
+            let mut built_components = Vec::with_capacity(build_components.len());
+            let mut all_issue_je_ids = Vec::new();
+            let mut fg_plant = proposal
+                .plant
+                .clone()
+                .unwrap_or_else(|| PlantId::new(bomcad_books::DEFAULT_PLANT));
+            let mut fg_sloc = StorageLocation::new(bomcad_books::DEFAULT_STORAGE_LOCATION);
+
+            for comp in &build_components {
+                let comp_part = PartId::new(comp.part_id.as_str());
+                let pos_match = ledger_snap
+                    .non_zero_positions()
+                    .find(|pos| {
+                        pos.key.part_id == comp_part
+                            && pos.key.bucket == StockBucket::Unrestricted
+                            && pos.on_hand >= started_units * comp.qty_per_unit
+                    })
+                    .or_else(|| {
+                        ledger_snap.non_zero_positions().find(|pos| {
+                            pos.key.part_id == comp_part
+                                && pos.key.bucket == StockBucket::Unrestricted
+                        })
+                    });
+                let (comp_plant, comp_sloc, comp_unit) = match pos_match {
+                    Some(pos) => (
+                        pos.key.plant.clone(),
+                        pos.key.storage_location.clone(),
+                        comp.unit.unwrap_or(pos.base_unit),
+                    ),
+                    None => (
+                        fg_plant.clone(),
+                        fg_sloc.clone(),
+                        comp.unit.unwrap_or(Unit::Ea),
+                    ),
+                };
+                if proposal.plant.is_none() {
+                    fg_plant = comp_plant.clone();
+                    fg_sloc = comp_sloc.clone();
+                }
+                policy.register_part(PartValuationConfig::new(
+                    comp_part.clone(),
+                    comp_unit,
+                    ValuationMethod::Fifo,
+                    InventoryClass::Raw,
+                    ccy,
+                ));
+                let total_comp_qty = started_units * comp.qty_per_unit;
+                let mut issue_req = MovementRequest::goods_issue_to_order(
+                    proposal.company.clone(),
+                    comp_plant,
+                    comp_sloc,
+                    comp_part.clone(),
+                    Qty::new(total_comp_qty, comp_unit),
+                    build_date,
+                    &build_id,
+                );
+                issue_req.lot_id = comp.lot_id.as_deref().map(LotId::new);
+                let issue_res = LedgerService::post_movement(target_store, actor, &policy, issue_req)?;
+                let mat_cost = issue_res.total_value.amount;
+                let je_id = issue_res
+                    .journal_entry
+                    .as_ref()
+                    .map(|j| j.id.clone())
+                    .unwrap_or_default();
+                total_material_cost += mat_cost;
+                if !je_id.is_empty() {
+                    all_issue_je_ids.push(je_id.clone());
+                }
+                built_components.push(BooksBuildComponent {
+                    part_id: comp_part,
+                    lot_id: comp.lot_id.as_deref().map(LotId::new),
+                    qty_per_unit: comp.qty_per_unit,
+                    total_qty_issued: total_comp_qty,
+                    unit: comp_unit,
+                    material_cost: mat_cost,
+                    issue_journal_id: je_id,
+                });
+            }
+
+            let labor = round_ccy_2(labor_cost.unwrap_or(Decimal::ZERO));
+            let overhead = round_ccy_2(overhead_cost.unwrap_or(Decimal::ZERO));
+            let outside = round_ccy_2(outside_process_cost.unwrap_or(Decimal::ZERO));
+            let conversion = labor + overhead + outside;
+            let total_build_cost = round_ccy_2(total_material_cost + conversion);
+            let actual_unit_cost = if units > Decimal::ZERO {
+                (total_build_cost / units).round_dp(6)
+            } else {
+                Decimal::ZERO
+            };
+
+            let mut receipt_je_ids = Vec::with_capacity(serials.len());
+            let mut allocated_so_far = Decimal::ZERO;
+            for (idx, sn) in serials.iter().enumerate() {
+                let unit_val = if idx + 1 == serials.len() {
+                    (total_build_cost - allocated_so_far).max(Decimal::ZERO)
+                } else {
+                    let v = round_ccy_2(total_build_cost / units);
+                    allocated_so_far += v;
+                    v
+                };
+                let mut rcpt = MovementRequest::goods_receipt_from_order(
+                    proposal.company.clone(),
+                    fg_plant.clone(),
+                    fg_sloc.clone(),
+                    fg_part.clone(),
+                    Qty::each(1),
+                    unit_val,
+                    build_date,
+                    format!("{build_id}:{sn}"),
+                );
+                rcpt.serial_no = Some(SerialNo::new(sn.clone()));
+                let res = LedgerService::post_movement(target_store, actor, &policy, rcpt)?;
+                if let Some(j) = res.journal_entry {
+                    receipt_je_ids.push(j.id);
+                }
+            }
+
+            let primary_comp = built_components
+                .first()
+                .map(|c| c.part_id.clone())
+                .unwrap_or_else(|| PartId::new(""));
+            let primary_lot = built_components
+                .first()
+                .and_then(|c| c.lot_id.clone())
+                .unwrap_or_else(|| LotId::new(""));
+            let primary_qpu = built_components
+                .first()
+                .map(|c| c.qty_per_unit)
+                .unwrap_or(Decimal::ONE);
+            let build_record = BooksBuildRecord {
+                work_order_id: build_id.clone(),
+                date: build_date,
+                component_part: primary_comp,
+                component_lot: primary_lot,
+                finished_part: fg_part.clone(),
+                revision: revision.clone(),
+                units_built: units,
+                component_qty_per_unit: primary_qpu,
+                serials: serials.clone(),
+                total_material_cost,
+                actual_unit_cost,
+                issue_journal_id: all_issue_je_ids.first().cloned().unwrap_or_default(),
+                receipt_journal_ids: receipt_je_ids.clone(),
+                components: built_components,
+                labor_cost: labor,
+                overhead_cost: overhead,
+                outside_process_cost: outside,
+                scrap_qty: scrap,
+                scrap_cost: Decimal::ZERO,
+                total_build_cost,
+                all_issue_journal_ids: all_issue_je_ids.clone(),
+            };
             let ev = EventEnvelope::new(
                 proposal.company.clone(),
-                proposal.plant.clone(),
+                Some(fg_plant),
                 &actor.id,
                 writer_id,
-                "wo",
+                "books_build",
                 &build_id,
-                "wo.build_recorded",
-                json!({
-                    "build_id": build_id,
-                    "part_id": part_id,
-                    "quantity": qty.to_string(),
-                    "date": today.to_string(),
-                    "components": p.get("components").cloned().unwrap_or_else(|| json!([])),
-                }),
+                "books.build_recorded",
+                serde_json::to_value(&build_record)?,
             );
-            store.append(&[ev])?;
+            target_store.append(&[ev])?;
             Ok(json!({
                 "action": "build_recorded",
                 "build_id": build_id,
-                "part_id": part_id,
-                "quantity": qty.to_string(),
+                "work_order_id": build_id,
+                "finished_part": finished_part,
+                "part_id": finished_part,
+                "revision": revision,
+                "quantity": units.to_string(),
+                "serials": serials,
+                "total_material_cost": total_material_cost.to_string(),
+                "total_build_cost": total_build_cost.to_string(),
+                "actual_unit_cost": actual_unit_cost.to_string(),
+                "issue_journal_ids": all_issue_je_ids,
+                "receipt_journal_ids": receipt_je_ids,
             }))
         }
+
         ProposalKind::PurchaseOrder => {
+            let parsed = match ProposalPayload::parse_for_kind(ProposalKind::PurchaseOrder, p)? {
+                ProposalPayload::PurchaseOrder(po) => po,
+                _ => unreachable!(),
+            };
             let plant = proposal
                 .plant
                 .clone()
-                .or_else(|| get_opt_str(p, &["plant", "plant_id"]).map(PlantId::new))
+                .or_else(|| {
+                    parsed
+                        .plant
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PlantId::new)
+                })
                 .unwrap_or_else(|| PlantId::new(format!("{}-01", proposal.company.as_str())));
-            let vendor_id = VendorId::new(
-                get_opt_str(p, &["vendor_id", "vendor"])
-                    .ok_or_else(|| ErpError::Validation("purchase_order missing vendor_id".into()))?,
-            );
-            let po_id = get_opt_str(p, &["po_id"])
+            let vendor_id_str = parsed.vendor_id.trim();
+            if vendor_id_str.is_empty() {
+                return Err(ErpError::Validation("purchase_order missing vendor_id".into()));
+            }
+            let vendor_id = VendorId::new(vendor_id_str);
+            let vendor_name = parsed
+                .vendor_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(vendor_id_str);
+            let po_id = parsed
+                .po_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| format!("PO-{}", proposal.id));
-            let ccy = parse_currency(get_opt_str(p, &["currency"]));
-            let func_ccy = get_opt_str(p, &["functional_currency"])
+            let ccy = parse_currency(parsed.currency.as_deref());
+            let func_ccy = parsed
+                .functional_currency
+                .as_deref()
                 .map(|c| parse_currency(Some(c)))
                 .unwrap_or(ccy);
-            let fx = get_opt_dec(p, &["fx_rate_to_functional"]).unwrap_or(Decimal::ONE);
-            let needed_by = get_opt_str(p, &["needed_by", "expected_date"])
+            let fx = parsed.fx_rate_to_functional.unwrap_or(Decimal::ONE);
+            let order_date = parse_date_or_today(parsed.date.as_deref());
+            let header_expected = parsed
+                .expected_delivery
+                .as_deref()
                 .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
 
-            let po_lines: Vec<PoLine> = if let Some(lines) = p.get("lines").and_then(Value::as_array) {
-                lines
-                    .iter()
-                    .enumerate()
-                    .map(|(i, l)| {
-                        let pid = get_opt_str(l, &["part_id", "item_id"])
-                            .ok_or_else(|| ErpError::Validation("PO line missing part_id".into()))?;
-                        let qty = get_opt_dec(l, &["quantity", "qty"]).unwrap_or(Decimal::ZERO);
-                        let cost = get_opt_dec(l, &["unit_cost", "unit_price"])
-                            .unwrap_or(Decimal::ZERO);
-                        Ok(PoLine {
-                            line_no: (i + 1) as u32,
-                            part_id: PartId::new(pid),
-                            description: get_opt_str(l, &["description"])
-                                .unwrap_or(pid)
-                                .to_string(),
-                            ordered_qty: qty,
-                            received_qty: Decimal::ZERO,
-                            invoiced_qty: Decimal::ZERO,
-                            unit: parse_unit(get_opt_str(l, &["unit"])),
-                            unit_price: cost,
-                            weight_kg_per_unit: None,
-                            wbs_id: None,
-                            expected_delivery: needed_by,
-                        })
-                    })
-                    .collect::<ErpResult<Vec<_>>>()?
+            let normalized_lines: Vec<PurchaseOrderLinePayload> = if !parsed.lines.is_empty() {
+                parsed.lines.clone()
             } else {
-                let pid = get_opt_str(p, &["part_id", "item_id"])
+                let pid = parsed
+                    .part_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| ErpError::Validation("PO missing part_id".into()))?;
-                let qty = get_opt_dec(p, &["quantity", "qty"]).unwrap_or(Decimal::ZERO);
-                let cost = get_opt_dec(p, &["unit_cost", "unit_price"]).unwrap_or(Decimal::ZERO);
-                vec![PoLine {
-                    line_no: 1,
-                    part_id: PartId::new(pid),
-                    description: get_opt_str(p, &["description"]).unwrap_or(pid).to_string(),
-                    ordered_qty: qty,
-                    received_qty: Decimal::ZERO,
-                    invoiced_qty: Decimal::ZERO,
-                    unit: parse_unit(get_opt_str(p, &["unit"])),
-                    unit_price: cost,
-                    weight_kg_per_unit: None,
-                    wbs_id: None,
-                    expected_delivery: needed_by,
+                let qty = parsed.quantity.unwrap_or(Decimal::ZERO);
+                let cost = parsed.unit_cost_6dp.unwrap_or(Decimal::ZERO);
+                vec![PurchaseOrderLinePayload {
+                    part_id: pid.to_string(),
+                    description: parsed.description.clone(),
+                    quantity: qty,
+                    unit_cost_6dp: cost,
+                    unit: parsed.unit.clone(),
+                    expected_delivery: parsed.expected_delivery.clone(),
+                    wbs: parsed.wbs.clone(),
+                    target_storage_location: None,
+                    require_mtr_cert: false,
                 }]
             };
 
-            let po = PurchaseOrder::draft(
-                po_id,
+            let po_lines: Vec<PoLine> = normalized_lines
+                .iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    let pid = l.part_id.trim();
+                    if pid.is_empty() {
+                        return Err(ErpError::Validation("PO line missing part_id".into()));
+                    }
+                    let line_due = l
+                        .expected_delivery
+                        .as_deref()
+                        .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+                        .or(header_expected);
+                    let wbs_id = l
+                        .wbs
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(WbsId::new);
+                    Ok(PoLine {
+                        line_no: (i + 1) as u32,
+                        part_id: PartId::new(pid),
+                        description: l
+                            .description
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(pid)
+                            .to_string(),
+                        ordered_qty: l.quantity,
+                        received_qty: Decimal::ZERO,
+                        invoiced_qty: Decimal::ZERO,
+                        unit: parse_unit(l.unit.as_deref()),
+                        unit_price: l.unit_cost_6dp,
+                        weight_kg_per_unit: None,
+                        wbs_id,
+                        expected_delivery: line_due,
+                    })
+                })
+                .collect::<ErpResult<Vec<_>>>()?;
+
+            // 1. If BooksWorkspace is mounted, also create the Books PO (`books.po_created`) FIRST
+            //    so `books.po.list` / `books.po.receive` stay unified, while `po.drafted` below
+            //    sets the authoritative plant & expected_date in `proj_purchase_orders`.
+            if let Some(ws) = ws_opt {
+                let books_lines: Vec<PoLineInput> = po_lines
+                    .iter()
+                    .map(|l| PoLineInput {
+                        part_id: l.part_id.as_str().to_string(),
+                        description: l.description.clone(),
+                        quantity: l.ordered_qty,
+                        unit_cost: l.unit_price,
+                        unit: l.unit,
+                        line_no: Some(l.line_no),
+                    })
+                    .collect();
+                let _ = create_purchase_order(
+                    ws,
+                    CreatePoV2Request {
+                        po_id: po_id.clone(),
+                        date: order_date,
+                        vendor_id: vendor_id_str.to_string(),
+                        vendor_name: vendor_name.to_string(),
+                        part_id: String::new(),
+                        description: parsed
+                            .notes
+                            .clone()
+                            .unwrap_or_else(|| proposal.title.clone()),
+                        quantity: None,
+                        unit_price: None,
+                        unit: None,
+                        lines: books_lines,
+                        sign_off: elevated_books_sign_off(actor, &sign_off),
+                    },
+                )?;
+            }
+
+            // 2. Emit canonical `bomcad-procure` `po.drafted` (+ `po.approved` when authorized).
+            let mut po = PurchaseOrder::draft(
+                po_id.clone(),
                 proposal.company.clone(),
                 plant.clone(),
                 vendor_id.clone(),
@@ -3212,25 +6731,97 @@ pub fn execute_bus_proposal_default(
                 func_ccy,
                 fx,
                 None,
-                po_lines,
+                po_lines.clone(),
                 actor,
                 store,
                 writer_id,
             )?;
+            let mut po_approved = false;
+            if actor.has_permission(Permission::ApprovePo)
+                && po.approve(actor, store, writer_id).is_ok()
+            {
+                po_approved = true;
+            }
+
+            // 3. Persist real `PurchaseOrderRecord` into `MasterStore` (`Status::Issued`) so MD04,
+            //    MasterDataView, and `/procure/landed-cost` immediately see the PO!
+            let mut master_persisted = false;
+            if let Some(db) = db_opt {
+                let master_lines: Vec<PoLineRecord> = normalized_lines
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| PoLineRecord {
+                        line_no: (i + 1) as u32,
+                        item_id: PartId::new(l.part_id.trim()),
+                        description: l
+                            .description
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(l.part_id.trim())
+                            .to_string(),
+                        unit_cost: l.unit_cost_6dp,
+                        unit: parse_unit(l.unit.as_deref()),
+                        qty_ordered: l.quantity,
+                        qty_received: Decimal::ZERO,
+                        require_mtr_cert: l.require_mtr_cert,
+                    })
+                    .collect();
+                let master_po = PurchaseOrderRecord {
+                    id: po.id.clone(),
+                    company: proposal.company.clone(),
+                    plant_id: plant.clone(),
+                    vendor_id: vendor_id.clone(),
+                    order_date,
+                    expected_date: header_expected
+                        .or_else(|| po.lines.iter().filter_map(|l| l.expected_delivery).min()),
+                    currency: ccy,
+                    is_subcontract: parsed.is_subcontract,
+                    parent_wo_id: parsed.parent_wo_id.clone(),
+                    status: PurchaseOrderStatus::Issued,
+                    lines: master_lines,
+                    landed_cost_charges: build_landed_cost_lines(
+                        parsed.landed_cost_estimate.as_ref(),
+                        ccy,
+                    ),
+                };
+                db.with_writer_tx(|tx| {
+                    MasterStore::init_schema(tx)?;
+                    match MasterStore::get::<PurchaseOrderRecord>(tx, &master_po.id)? {
+                        Some(existing) => {
+                            MasterStore::update(tx, &master_po, existing.version)?;
+                        }
+                        None => {
+                            MasterStore::create(tx, &master_po)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+                master_persisted = true;
+            }
+
             let total_amt: Decimal = po
                 .lines
                 .iter()
                 .map(|l| l.ordered_qty * l.unit_price)
                 .sum();
             Ok(json!({
-                "action": "purchase_order_drafted",
+                "action": if master_persisted || po_approved {
+                    "purchase_order_issued"
+                } else {
+                    "purchase_order_drafted"
+                },
                 "po_id": po.id,
                 "vendor_id": vendor_id,
                 "plant": plant,
+                "status": if master_persisted { "issued" } else if po_approved { "approved" } else { "draft" },
+                "expected_delivery": header_expected.map(|d| d.to_string()),
                 "line_count": po.lines.len(),
                 "estimated_total": Money::new(total_amt, ccy).rounded(),
+                "master_store_persisted": master_persisted,
             }))
         }
+
         ProposalKind::StockTransfer => {
             let from_co = get_opt_str(p, &["from_company", "source_company"])
                 .map(CompanyCode::new)
@@ -3261,7 +6852,10 @@ pub fn execute_bus_proposal_default(
             let to_sloc = StorageLocation::new(
                 get_opt_str(p, &["to_storage_location"]).unwrap_or("RAW1"),
             );
-            let result = json!({
+            let due_date = get_opt_str(p, &["due_date", "expected_delivery"]).map(ToOwned::to_owned);
+            let segment = get_opt_str(p, &["segment"]).map(ToOwned::to_owned);
+
+            let mut result = json!({
                 "action": "stock_transfer_created",
                 "sto_id": sto_id,
                 "from_company": from_co,
@@ -3272,6 +6866,8 @@ pub fn execute_bus_proposal_default(
                 "to_storage_location": to_sloc,
                 "part_id": part_id,
                 "quantity": qty.to_string(),
+                "due_date": due_date,
+                "segment": segment,
             });
             let env = EventEnvelope::new(
                 proposal.company.clone(),
@@ -3283,9 +6879,37 @@ pub fn execute_bus_proposal_default(
                 EVENT_STO_CREATED,
                 result.clone(),
             );
-            store.append(&[env])?;
+            let appended = store.append(&[env])?;
+            let seq = appended.first().and_then(|e| e.seq).unwrap_or(0);
+
+            let mut persisted_sto = false;
+            if let Some(db) = db_opt {
+                let row = StoRow {
+                    sto_id: sto_id.clone(),
+                    company: proposal.company.clone(),
+                    supplying_plant: from_pl.as_str().to_string(),
+                    receiving_plant: to_pl.as_str().to_string(),
+                    part_id: part_id.to_string(),
+                    qty_ordered_str: qty.normalize().to_string(),
+                    qty_in_transit_str: "0".to_string(),
+                    qty_received_str: "0".to_string(),
+                    due_date: due_date.clone(),
+                    status: "open".to_string(),
+                    segment: segment.clone(),
+                    payload_json: serde_json::to_string(&result)
+                        .unwrap_or_else(|_| "{}".to_string()),
+                    updated_seq: seq,
+                    updated_at: Utc::now().to_rfc3339(),
+                };
+                db.upsert_sto(&row)?;
+                persisted_sto = true;
+            }
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("proj_sto_persisted".to_string(), json!(persisted_sto));
+            }
             Ok(result)
         }
+
         ProposalKind::BomSubstitute => {
             Authorizer::check(
                 actor,
@@ -3300,7 +6924,7 @@ pub fn execute_bus_proposal_default(
             let sub = get_opt_str(p, &["substitute_part_id", "new_part_id"])
                 .ok_or_else(|| ErpError::Validation("bom_substitute missing substitute_part_id".into()))?;
             let qty_per = get_opt_dec(p, &["qty_per"]).unwrap_or(Decimal::ONE);
-            let result = json!({
+            let mut result = json!({
                 "action": "bom_substitute_swapped",
                 "parent_part_id": parent,
                 "original_part_id": orig,
@@ -3318,8 +6942,54 @@ pub fn execute_bus_proposal_default(
                 result.clone(),
             );
             store.append(&[env])?;
+
+            if let Some(db) = db_opt {
+                let mut updated_boms = 0usize;
+                db.with_writer_tx(|tx| {
+                    MasterStore::init_schema(tx)?;
+                    let page = MasterStore::list::<BomRecord>(
+                        tx,
+                        &ListQuery {
+                            company: Some(proposal.company.as_str().to_string()),
+                            include_archived: false,
+                            limit: Some(500),
+                            ..Default::default()
+                        },
+                    )?;
+                    for item in page.items {
+                        let mut bom = item.data;
+                        if bom.parent_item_id.as_str() != parent {
+                            continue;
+                        }
+                        if let Some(ref pl) = proposal.plant
+                            && &bom.plant_id != pl
+                        {
+                            continue;
+                        }
+                        let mut changed = false;
+                        for line in &mut bom.lines {
+                            if line.component_item_id.as_str() == orig {
+                                line.component_item_id = PartId::new(sub);
+                                if get_opt_dec(p, &["qty_per"]).is_some() {
+                                    line.qty_per = qty_per;
+                                }
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            MasterStore::update(tx, &bom, item.version)?;
+                            updated_boms += 1;
+                        }
+                    }
+                    Ok(())
+                })?;
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert("master_boms_updated".to_string(), json!(updated_boms));
+                }
+            }
             Ok(result)
         }
+
         ProposalKind::InvoiceThreeWayBlock => {
             let invoice_id = get_opt_str(p, &["invoice_id"])
                 .ok_or_else(|| ErpError::Validation("missing invoice_id".into()))?;
@@ -3342,6 +7012,7 @@ pub fn execute_bus_proposal_default(
             store.append(&[env])?;
             Ok(result)
         }
+
         ProposalKind::SapRepair => {
             Authorizer::check(
                 actor,
@@ -3349,27 +7020,284 @@ pub fn execute_bus_proposal_default(
                 &proposal.company,
                 proposal.plant.as_ref(),
             )?;
-            let agg_id = get_opt_str(p, &["record_key", "record_id", "part_id"])
-                .unwrap_or(&proposal.id);
+            let parsed = match ProposalPayload::parse_for_kind(ProposalKind::SapRepair, p)? {
+                ProposalPayload::SapRepair(r) => r,
+                _ => unreachable!(),
+            };
+            let agg_id = parsed
+                .record_key
+                .as_deref()
+                .or(parsed.part_id.as_deref())
+                .unwrap_or(&proposal.id)
+                .to_string();
+            let action_lower = parsed
+                .action
+                .as_deref()
+                .or(parsed.anomaly_code.as_deref())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            let mut master_records_mutated = 0usize;
+            let mut stos_created: Vec<String> = Vec::new();
+            let mut domain_events: Vec<EventEnvelope> = Vec::new();
+
+            // 1. UoM standardization mutation in MasterStore (`ItemRecord` + `BomRecord`)
+            if let Some(ref std_uom_raw) = parsed.standardized_uom
+                && let Ok(std_unit) = Unit::parse(std_uom_raw)
+            {
+                let target_part = parsed
+                    .part_id
+                    .as_deref()
+                    .or(parsed.record_key.as_deref())
+                    .unwrap_or("");
+                if let Some(db) = db_opt
+                    && !target_part.is_empty()
+                {
+                    db.with_writer_tx(|tx| {
+                        MasterStore::init_schema(tx)?;
+                        if let Some(se) = MasterStore::get::<ItemRecord>(tx, target_part)? {
+                            let mut item = se.data;
+                            item.base_unit = std_unit;
+                            MasterStore::update(tx, &item, se.version)?;
+                            master_records_mutated += 1;
+                        }
+                        let boms = MasterStore::list::<BomRecord>(
+                            tx,
+                            &ListQuery {
+                                company: Some(proposal.company.as_str().to_string()),
+                                include_archived: false,
+                                limit: Some(500),
+                                ..Default::default()
+                            },
+                        )?;
+                        for b in boms.items {
+                            if let Some(ref bid) = parsed.bom_id
+                                && b.data.id != *bid
+                            {
+                                continue;
+                            }
+                            let mut bom = b.data;
+                            let mut changed = false;
+                            for line in &mut bom.lines {
+                                if line.component_item_id.as_str() == target_part {
+                                    line.unit = std_unit;
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                MasterStore::update(tx, &bom, b.version)?;
+                                master_records_mutated += 1;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+                domain_events.push(EventEnvelope::new(
+                    proposal.company.clone(),
+                    proposal.plant.clone(),
+                    &actor.id,
+                    writer_id,
+                    "sap_master_data",
+                    &agg_id,
+                    EVENT_SAP_UOM_STANDARDIZED,
+                    p.clone(),
+                ));
+            }
+
+            // 2. Break circular BOM edge in MasterStore (`BomRecord`)
+            if let (Some(edge_parent), Some(edge_child)) =
+                (parsed.edge_parent.as_deref(), parsed.edge_child.as_deref())
+            {
+                if let Some(db) = db_opt {
+                    db.with_writer_tx(|tx| {
+                        MasterStore::init_schema(tx)?;
+                        let boms = MasterStore::list::<BomRecord>(
+                            tx,
+                            &ListQuery {
+                                company: Some(proposal.company.as_str().to_string()),
+                                include_archived: false,
+                                limit: Some(500),
+                                ..Default::default()
+                            },
+                        )?;
+                        for b in boms.items {
+                            if b.data.parent_item_id.as_str() != edge_parent {
+                                continue;
+                            }
+                            if let Some(ref bid) = parsed.bom_id
+                                && b.data.id != *bid
+                            {
+                                continue;
+                            }
+                            let mut bom = b.data;
+                            let before = bom.lines.len();
+                            bom.lines
+                                .retain(|l| l.component_item_id.as_str() != edge_child);
+                            if bom.lines.len() < before {
+                                MasterStore::update(tx, &bom, b.version)?;
+                                master_records_mutated += 1;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+                domain_events.push(EventEnvelope::new(
+                    proposal.company.clone(),
+                    proposal.plant.clone(),
+                    &actor.id,
+                    writer_id,
+                    "sap_bom",
+                    format!("{edge_parent}->{edge_child}"),
+                    EVENT_SAP_BOM_CYCLE_BROKEN,
+                    p.clone(),
+                ));
+            }
+
+            // 3. Intercompany price alignment in MasterStore (`PurchaseOrderRecord` / `ItemRecord`)
+            if let Some(target_price) = parsed.target_unit_price {
+                if let Some(db) = db_opt {
+                    db.with_writer_tx(|tx| {
+                        MasterStore::init_schema(tx)?;
+                        if let Some(ref po_doc) = parsed.b1_po_doc_num
+                            && let Some(se) = MasterStore::get::<PurchaseOrderRecord>(tx, po_doc)?
+                        {
+                            let mut po = se.data;
+                            let mut changed = false;
+                            for line in &mut po.lines {
+                                if parsed
+                                    .part_id
+                                    .as_deref()
+                                    .is_none_or(|pid| line.item_id.as_str() == pid)
+                                {
+                                    line.unit_cost = target_price;
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                MasterStore::update(tx, &po, se.version)?;
+                                master_records_mutated += 1;
+                            }
+                        } else if let Some(ref pid) = parsed.part_id
+                            && let Some(se) = MasterStore::get::<ItemRecord>(tx, pid)?
+                        {
+                            let mut item = se.data;
+                            item.standard_unit_cost_6dp = target_price;
+                            MasterStore::update(tx, &item, se.version)?;
+                            master_records_mutated += 1;
+                        }
+                        Ok(())
+                    })?;
+                }
+                domain_events.push(EventEnvelope::new(
+                    proposal.company.clone(),
+                    proposal.plant.clone(),
+                    &actor.id,
+                    writer_id,
+                    "sap_intercompany",
+                    &agg_id,
+                    EVENT_SAP_IC_PRICE_ALIGNED,
+                    p.clone(),
+                ));
+            }
+
+            // 4. B1 Stockout rescue legs -> persist real `proj_stos` rows!
+            if !parsed.legs.is_empty() {
+                for (i, leg) in parsed.legs.iter().enumerate() {
+                    let sto_id = format!("STO-SAP-{}-{}", proposal.id, i + 1);
+                    let from_pl = get_opt_str(leg, &["from_plant"]).unwrap_or("DE-01");
+                    let to_pl = get_opt_str(leg, &["to_plant"])
+                        .or_else(|| proposal.plant.as_ref().map(PlantId::as_str))
+                        .unwrap_or("MX-01");
+                    let part = parsed
+                        .part_id
+                        .as_deref()
+                        .or_else(|| get_opt_str(p, &["canonical_part_id"]))
+                        .unwrap_or("UNKNOWN");
+                    let qty = get_opt_dec(leg, &["transfer_qty", "quantity"])
+                        .unwrap_or(Decimal::ZERO);
+                    let sto_payload = json!({
+                        "sto_id": sto_id,
+                        "from_plant": from_pl,
+                        "to_plant": to_pl,
+                        "part_id": part,
+                        "quantity": qty.to_string(),
+                    });
+                    domain_events.push(EventEnvelope::new(
+                        proposal.company.clone(),
+                        proposal.plant.clone(),
+                        &actor.id,
+                        writer_id,
+                        "sto",
+                        &sto_id,
+                        EVENT_STO_CREATED,
+                        sto_payload.clone(),
+                    ));
+                    if let Some(db) = db_opt {
+                        db.upsert_sto(&StoRow {
+                            sto_id: sto_id.clone(),
+                            company: proposal.company.clone(),
+                            supplying_plant: from_pl.to_string(),
+                            receiving_plant: to_pl.to_string(),
+                            part_id: part.to_string(),
+                            qty_ordered_str: qty.normalize().to_string(),
+                            qty_in_transit_str: "0".to_string(),
+                            qty_received_str: "0".to_string(),
+                            due_date: None,
+                            status: "open".to_string(),
+                            segment: None,
+                            payload_json: serde_json::to_string(&sto_payload)
+                                .unwrap_or_else(|_| "{}".to_string()),
+                            updated_seq: 0,
+                            updated_at: Utc::now().to_rfc3339(),
+                        })?;
+                    }
+                    stos_created.push(sto_id);
+                }
+                domain_events.push(EventEnvelope::new(
+                    proposal.company.clone(),
+                    proposal.plant.clone(),
+                    &actor.id,
+                    writer_id,
+                    "sap_atp_rescue",
+                    &agg_id,
+                    EVENT_SAP_B1_STOCKOUT_RESCUED,
+                    p.clone(),
+                ));
+            } else if action_lower.contains("counterparty") {
+                domain_events.push(EventEnvelope::new(
+                    proposal.company.clone(),
+                    proposal.plant.clone(),
+                    &actor.id,
+                    writer_id,
+                    "sap_intercompany",
+                    &agg_id,
+                    EVENT_SAP_COUNTERPARTY_CREATED,
+                    p.clone(),
+                ));
+            }
+
             let result = json!({
                 "action": "sap_repair_applied",
                 "proposal_id": proposal.id,
                 "record_key": agg_id,
+                "master_records_mutated": master_records_mutated,
+                "stos_created": stos_created,
                 "details": p,
             });
-            let env = EventEnvelope::new(
+            domain_events.push(EventEnvelope::new(
                 proposal.company.clone(),
                 proposal.plant.clone(),
                 &actor.id,
                 writer_id,
                 "sap_repair",
-                agg_id,
+                &agg_id,
                 EVENT_SAP_REPAIR_APPLIED,
                 result.clone(),
-            );
-            store.append(&[env])?;
+            ));
+            store.append(&domain_events)?;
             Ok(result)
         }
+
         ProposalKind::EcoProposal => {
             Authorizer::check(
                 actor,
@@ -3377,12 +7305,232 @@ pub fn execute_bus_proposal_default(
                 &proposal.company,
                 proposal.plant.as_ref(),
             )?;
-            let eco_id = get_opt_str(p, &["eco_id", "part_id"]).unwrap_or(&proposal.id);
+            let parsed = match ProposalPayload::parse_for_kind(ProposalKind::EcoProposal, p)? {
+                ProposalPayload::EcoProposal(e) => e,
+                _ => unreachable!(),
+            };
+            let eco_id = parsed
+                .eco_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&proposal.id)
+                .to_string();
+            let part_id = parsed
+                .part_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&eco_id)
+                .to_string();
+            let from_rev = parsed
+                .from_revision
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("A")
+                .to_string();
+            let to_rev = parsed
+                .to_revision
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let effective_date = parsed
+                .effective_date
+                .as_deref()
+                .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
+            let reason = parsed
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&proposal.summary)
+                .to_string();
+
+            let mut persisted_eco = false;
+            let mut master_boms_updated = 0usize;
+            let mut master_routings_updated = 0usize;
+            let mut master_items_updated = 0usize;
+            let mut held_work_orders: Vec<String> = Vec::new();
+
+            if let Some(db) = db_opt {
+                let now_rfc = Utc::now().to_rfc3339();
+                let to_rev_eff = to_rev.clone().unwrap_or_else(|| from_rev.clone());
+                let eco_row = EcoRow {
+                    eco_id: eco_id.clone(),
+                    company: proposal.company.clone(),
+                    part_id: part_id.clone(),
+                    from_rev: from_rev.clone(),
+                    to_rev: to_rev_eff.clone(),
+                    title: parsed
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| proposal.title.clone()),
+                    status: "implemented".to_string(),
+                    process_kind: parsed.process_kind.clone(),
+                    before_file_id: parsed.before_file_id.clone(),
+                    after_file_id: parsed.after_file_id.clone(),
+                    payload_json: serde_json::to_string(p).unwrap_or_else(|_| "{}".to_string()),
+                    created_at: now_rfc.clone(),
+                    updated_at: now_rfc,
+                };
+
+                db.with_writer_tx(|tx| {
+                    MasterStore::init_schema(tx)?;
+                    TenantDb::upsert_eco_in_tx(tx, &eco_row)?;
+                    persisted_eco = true;
+
+                    // 1. Update matching MasterStore BomRecord(s): bump revision + apply bom_changes.
+                    let boms = MasterStore::list::<BomRecord>(
+                        tx,
+                        &ListQuery {
+                            company: Some(proposal.company.as_str().to_string()),
+                            include_archived: false,
+                            limit: Some(500),
+                            ..Default::default()
+                        },
+                    )?;
+                    let mut matched_any_bom = false;
+                    for se in boms.items {
+                        if se.data.parent_item_id.as_str() != part_id {
+                            continue;
+                        }
+                        if let Some(ref pl) = proposal.plant
+                            && &se.data.plant_id != pl
+                        {
+                            continue;
+                        }
+                        matched_any_bom = true;
+                        let mut bom = se.data;
+                        if let Some(ref next_rev) = to_rev {
+                            bom.revision = Revision::new(next_rev);
+                        }
+                        if let Some(eff) = effective_date {
+                            bom.valid_from = Some(eff);
+                        }
+                        apply_eco_bom_changes(&mut bom.lines, &parsed.bom_changes, effective_date);
+                        MasterStore::update(tx, &bom, se.version)?;
+                        master_boms_updated += 1;
+                    }
+                    // If ECO defines BOM additions for a part that has no BomRecord yet, create it cleanly.
+                    if !matched_any_bom && !parsed.bom_changes.is_empty() {
+                        let mut lines = Vec::new();
+                        apply_eco_bom_changes(&mut lines, &parsed.bom_changes, effective_date);
+                        if !lines.is_empty() {
+                            let plant = proposal
+                                .plant
+                                .clone()
+                                .unwrap_or_else(|| PlantId::new(format!("{}-01", proposal.company.as_str())));
+                            let new_bom = BomRecord {
+                                id: format!("BOM-{}-{}", part_id, to_rev_eff),
+                                company: proposal.company.clone(),
+                                plant_id: plant,
+                                parent_item_id: PartId::new(&part_id),
+                                revision: Revision::new(&to_rev_eff),
+                                alt_bom: "01".to_string(),
+                                valid_from: effective_date,
+                                valid_to: None,
+                                base_qty: Decimal::ONE,
+                                lines,
+                            };
+                            MasterStore::create(tx, &new_bom)?;
+                            master_boms_updated += 1;
+                        }
+                    }
+
+                    // 2. Bump RoutingRecord revision(s) for `part_id` when `to_rev` is specified.
+                    if let Some(ref next_rev) = to_rev {
+                        let routings = MasterStore::list::<RoutingRecord>(
+                            tx,
+                            &ListQuery {
+                                company: Some(proposal.company.as_str().to_string()),
+                                include_archived: false,
+                                limit: Some(500),
+                                ..Default::default()
+                            },
+                        )?;
+                        for se in routings.items {
+                            if se.data.item_id.as_str() != part_id {
+                                continue;
+                            }
+                            if let Some(ref pl) = proposal.plant
+                                && &se.data.plant_id != pl
+                            {
+                                continue;
+                            }
+                            let mut rt = se.data;
+                            rt.revision = Revision::new(next_rev);
+                            MasterStore::update(tx, &rt, se.version)?;
+                            master_routings_updated += 1;
+                        }
+                    }
+
+                    // 3. Update ItemRecord CAD/revision metadata if the item exists in MasterStore.
+                    if let Some(se) = MasterStore::get::<ItemRecord>(tx, &part_id)? {
+                        let mut item = se.data;
+                        if let Some(ref model) = parsed.cad_model {
+                            item.cad_file = Some(model.clone());
+                        }
+                        if let Some(ref digest) = parsed.cad_digest {
+                            item.cad_digest = Some(digest.clone());
+                        }
+                        if let Some(ref next_rev) = to_rev {
+                            let tag = format!("[Rev {next_rev} via {eco_id}]");
+                            if !item.description.contains(&tag) {
+                                if item.description.trim().is_empty() {
+                                    item.description = tag;
+                                } else {
+                                    item.description = format!("{} {tag}", item.description.trim());
+                                }
+                            }
+                        }
+                        MasterStore::update(tx, &item, se.version)?;
+                        master_items_updated += 1;
+                    }
+                    Ok(())
+                })?;
+
+                // 4. Place MES Stop-Work Hold on open work orders for `part_id` when requested
+                //    (or when `to_revision` advances an item with live open work orders).
+                if (parsed.place_mes_hold || to_rev.is_some())
+                    && actor.has_permission(Permission::ReleaseProduction)
+                {
+                    let mut ops = OpsEngine::new(writer_id);
+                    if ops.replay_orders_from_store(db, Some(&proposal.company)).is_ok() {
+                        let open_wo_ids: Vec<WorkOrderId> = ops
+                            .work_orders()
+                            .values()
+                            .filter(|wo| {
+                                wo.part_id.as_str() == part_id && wo.status.is_open_for_scheduling()
+                            })
+                            .map(|wo| wo.id.clone())
+                            .collect();
+                        for wo_id in open_wo_ids {
+                            if ops
+                                .place_eco_hold(db, actor, &wo_id, &eco_id, &reason, today, true)
+                                .is_ok()
+                            {
+                                held_work_orders.push(wo_id.as_str().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+
             let result = json!({
                 "action": "eco_proposal_released",
                 "eco_id": eco_id,
+                "part_id": part_id,
+                "from_revision": from_rev,
+                "to_revision": to_rev,
                 "proposal_id": proposal.id,
                 "released_by": actor.id,
+                "persisted_eco": persisted_eco,
+                "master_boms_updated": master_boms_updated,
+                "master_routings_updated": master_routings_updated,
+                "master_items_updated": master_items_updated,
+                "held_work_orders": held_work_orders,
                 "details": p,
             });
             let env = EventEnvelope::new(
@@ -3391,12 +7539,225 @@ pub fn execute_bus_proposal_default(
                 &actor.id,
                 writer_id,
                 "eco",
-                eco_id,
+                &eco_id,
                 EVENT_ECO_PROPOSAL_RELEASED,
                 result.clone(),
             );
             store.append(&[env])?;
             Ok(result)
+        }
+
+        ProposalKind::ReschedulePo => {
+            let parsed = match ProposalPayload::parse_for_kind(ProposalKind::ReschedulePo, p)? {
+                ProposalPayload::ReschedulePo(r) => r,
+                _ => unreachable!(),
+            };
+            let new_date = NaiveDate::parse_from_str(parsed.new_expected_delivery.trim(), "%Y-%m-%d")
+                .map_err(|_| {
+                    ErpError::Validation(format!(
+                        "invalid new_expected_delivery '{}'; expected YYYY-MM-DD",
+                        parsed.new_expected_delivery
+                    ))
+                })?;
+            let reason = parsed
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&proposal.summary)
+                .to_string();
+            let mut po = PurchaseOrder::replay_from_store_for_company(
+                store,
+                &proposal.company,
+                parsed.po_id.trim(),
+            )?;
+            let ev = match parsed.line_no {
+                Some(ln) => po.reschedule(&[(ln, new_date)], &reason, actor, store, writer_id)?,
+                None => po.reschedule_all_lines(new_date, &reason, actor, store, writer_id)?,
+            };
+            if let Some(db) = db_opt {
+                let _ = db.with_writer_tx(|tx| {
+                    if let Some(se) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.id)? {
+                        let mut rec = se.data;
+                        rec.expected_date = Some(new_date);
+                        MasterStore::update(tx, &rec, se.version)?;
+                    }
+                    Ok(())
+                });
+            }
+            Ok(json!({
+                "action": "reschedule_po",
+                "po_id": po.id,
+                "line_no": parsed.line_no,
+                "new_expected_delivery": new_date.to_string(),
+                "reason": reason,
+                "domain_event_id": ev.id,
+            }))
+        }
+
+        ProposalKind::CancelPo => {
+            let parsed = match ProposalPayload::parse_for_kind(ProposalKind::CancelPo, p)? {
+                ProposalPayload::CancelPo(c) => c,
+                _ => unreachable!(),
+            };
+            let reason = parsed
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&proposal.summary)
+                .to_string();
+            let mut po = PurchaseOrder::replay_from_store_for_company(
+                store,
+                &proposal.company,
+                parsed.po_id.trim(),
+            )?;
+            let ev = po.cancel(&reason, actor, store, writer_id)?;
+            if let Some(db) = db_opt {
+                let _ = db.with_writer_tx(|tx| {
+                    if let Some(se) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.id)? {
+                        let mut rec = se.data;
+                        rec.status = PurchaseOrderStatus::Cancelled;
+                        MasterStore::update(tx, &rec, se.version)?;
+                    }
+                    Ok(())
+                });
+            }
+            Ok(json!({
+                "action": "cancel_po",
+                "po_id": po.id,
+                "status": "cancelled",
+                "reason": reason,
+                "domain_event_id": ev.id,
+            }))
+        }
+
+        ProposalKind::RescheduleWo => {
+            let parsed = match ProposalPayload::parse_for_kind(ProposalKind::RescheduleWo, p)? {
+                ProposalPayload::RescheduleWo(r) => r,
+                _ => unreachable!(),
+            };
+            let start = NaiveDate::parse_from_str(parsed.new_planned_start.trim(), "%Y-%m-%d")
+                .map_err(|_| {
+                    ErpError::Validation(format!(
+                        "invalid new_planned_start '{}'; expected YYYY-MM-DD",
+                        parsed.new_planned_start
+                    ))
+                })?;
+            let due = NaiveDate::parse_from_str(parsed.new_planned_due.trim(), "%Y-%m-%d")
+                .map_err(|_| {
+                    ErpError::Validation(format!(
+                        "invalid new_planned_due '{}'; expected YYYY-MM-DD",
+                        parsed.new_planned_due
+                    ))
+                })?;
+            let reason = parsed
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&proposal.summary)
+                .to_string();
+            let wo_id = WorkOrderId::new(parsed.work_order_id.trim());
+            let mut ops = OpsEngine::new(writer_id);
+            ops.replay_orders_from_store(store, Some(&proposal.company))?;
+            let outcome =
+                ops.reschedule_work_order(store, actor, &wo_id, start, due, &reason)?;
+            if let Some(db) = db_opt {
+                let _ = db.with_writer_tx(|tx| {
+                    if let Some(se) = MasterStore::get::<WorkOrderRecord>(tx, wo_id.as_str())? {
+                        let mut rec = se.data;
+                        rec.start_date = start;
+                        rec.due_date = due;
+                        MasterStore::update(tx, &rec, se.version)?;
+                    }
+                    Ok(())
+                });
+            }
+            Ok(json!({
+                "action": "reschedule_wo",
+                "work_order_id": outcome.order.id,
+                "new_planned_start": start.to_string(),
+                "new_planned_due": due.to_string(),
+                "reason": reason,
+                "domain_event_id": outcome.events.first().map(|e| e.id),
+            }))
+        }
+    }
+}
+
+fn apply_eco_bom_changes(
+    lines: &mut Vec<BomLineRecord>,
+    changes: &[EcoBomChangePayload],
+    effective_date: Option<NaiveDate>,
+) {
+    for ch in changes {
+        let comp = ch.component_part_id.trim();
+        if comp.is_empty() {
+            continue;
+        }
+        match ch.action.trim().to_ascii_lowercase().as_str() {
+            "add" => {
+                let qty = ch.new_qty.unwrap_or(Decimal::ONE);
+                if let Some(existing) = lines
+                    .iter_mut()
+                    .find(|l| l.component_item_id.as_str() == comp)
+                {
+                    existing.qty_per = qty;
+                    if effective_date.is_some() {
+                        existing.effective_from = effective_date;
+                    }
+                } else {
+                    lines.push(BomLineRecord {
+                        component_item_id: PartId::new(comp),
+                        qty_per: qty,
+                        unit: parse_unit(ch.unit.as_deref()),
+                        component_scrap_pct: Decimal::ZERO,
+                        is_phantom: false,
+                        operation_seq: None,
+                        is_optional: false,
+                        effective_from: effective_date,
+                        effective_to: None,
+                        alt_group: None,
+                        usage_probability_pct: None,
+                        is_co_product: false,
+                        is_by_product: false,
+                    });
+                }
+            }
+            "remove" => {
+                lines.retain(|l| l.component_item_id.as_str() != comp);
+            }
+            "replace" => {
+                if let Some(repl) = ch
+                    .replacement_part_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    for l in lines.iter_mut() {
+                        if l.component_item_id.as_str() == comp {
+                            l.component_item_id = PartId::new(repl);
+                            if let Some(q) = ch.new_qty {
+                                l.qty_per = q;
+                            }
+                            if effective_date.is_some() {
+                                l.effective_from = effective_date;
+                            }
+                        }
+                    }
+                }
+            }
+            "update_qty" => {
+                if let Some(q) = ch.new_qty {
+                    for l in lines.iter_mut() {
+                        if l.component_item_id.as_str() == comp {
+                            l.qty_per = q;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -3999,5 +8360,897 @@ mod tests {
         let summary = replayed.summary_for_actor(&admin, Some(&CompanyCode::new("US01")));
         assert_eq!(summary.executed, ids.len());
         assert_eq!(summary.rejected, 1);
+    }
+
+    #[test]
+    fn canonical_all_eight_proposal_kinds_execute_cleanly_on_tenant_db_books_workspace() {
+        use bomcad_books::{
+            ImportStatementRequest, RawStatementLine, ReceivePoV2Request, StatementFormat,
+            StatementSignConvention, import_statement, list_builds, list_customer_invoices,
+            list_estimates, list_purchase_orders, list_vendor_bills, receive_purchase_order,
+        };
+        use bomcad_finance::FinanceEngine;
+        use bomcad_master::{
+            BomLineRecord, BomRecord, BusinessProfile, ItemKind, ItemRecord, RoutingOpRecord,
+            RoutingRecord,
+        };
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Arc::new(
+            TenantDb::open(tmp.path().join("workspace.sqlite")).expect("open tenant db"),
+        );
+        let co = CompanyCode::new("US01");
+        let plant = PlantId::new("MAIN");
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&db),
+            co.clone(),
+            tmp.path().join("attachments"),
+            Some(BusinessProfile::HardwareD2c),
+        )
+        .expect("open books workspace on tenant db");
+
+        // Verify ZERO shadow `books_vaults/` directory is created anywhere!
+        assert!(
+            !tmp.path().join("books_vaults").exists(),
+            "single-DB TenantDb workspace must NEVER create shadow books_vaults/"
+        );
+
+        let agent = agent_actor("US01");
+        let admin = human_actor("admin-1", vec![Role::Admin], vec!["US01"]);
+        let sign_off = ActionSignOff::owner_confirmed("admin-1");
+        let mut ctx = VerificationContext::from_tenant_db(&db, &co).expect("ctx");
+        // Seed Books COA into VerificationContext so all accounts validate deterministically.
+        let accts: BTreeSet<String> = load_accounts_catalog(&ws)
+            .expect("coa")
+            .keys()
+            .map(|a| a.as_str().to_string())
+            .collect();
+        ctx.valid_accounts = Some(accts);
+        ctx.valid_companies = Some(BTreeSet::from([co.as_str().to_string()]));
+        ctx.valid_plants = Some(BTreeMap::from([(
+            co.as_str().to_string(),
+            BTreeSet::from([plant.as_str().to_string(), "WEST".to_string()]),
+        )]));
+
+        // Seed MasterStore Item + BOM + Routing for ECO & Build verification.
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: PartId::new("DRIFT-V1"),
+                    company: co.clone(),
+                    sku: "DRIFT-V1".into(),
+                    name: "DriftSense Sensor".into(),
+                    description: "DriftSense Rev A".into(),
+                    kind: ItemKind::Manufactured,
+                    base_unit: Unit::Ea,
+                    uom_conversions: vec![],
+                    standard_unit_cost_6dp: Decimal::new(4500, 2),
+                    default_sell_price: Decimal::new(14900, 2),
+                    revenue_account: None,
+                    cogs_account: None,
+                    inventory_account: None,
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: Some("fifo".into()),
+                    plant_mrp: BTreeMap::new(),
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &BomRecord {
+                    id: "BOM-DRIFT-V1".into(),
+                    company: co.clone(),
+                    plant_id: plant.clone(),
+                    parent_item_id: PartId::new("DRIFT-V1"),
+                    revision: Revision::new("A"),
+                    alt_bom: "01".into(),
+                    valid_from: None,
+                    valid_to: None,
+                    base_qty: Decimal::ONE,
+                    lines: vec![BomLineRecord {
+                        component_item_id: PartId::new("PCBA-V1"),
+                        qty_per: Decimal::ONE,
+                        unit: Unit::Ea,
+                        component_scrap_pct: Decimal::ZERO,
+                        is_phantom: false,
+                        operation_seq: None,
+                        is_optional: false,
+                        effective_from: None,
+                        effective_to: None,
+                        alt_group: None,
+                        usage_probability_pct: None,
+                        is_co_product: false,
+                        is_by_product: false,
+                    }],
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &RoutingRecord {
+                    id: "RTG-DRIFT-V1".into(),
+                    company: co.clone(),
+                    plant_id: plant.clone(),
+                    item_id: PartId::new("DRIFT-V1"),
+                    revision: Revision::new("A"),
+                    ops: vec![RoutingOpRecord {
+                        op_seq: 10,
+                        name: "Final Assembly".into(),
+                        work_center_id: "WC-ASSY".into(),
+                        setup_minutes: Decimal::new(15, 0),
+                        run_minutes_per_unit: Decimal::new(5, 0),
+                        is_outside_process: false,
+                        subcontract_vendor_id: None,
+                        outside_min_lot_charge: None,
+                        outside_per_unit_charge: None,
+                        inspection_plan_id: None,
+                    }],
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed master");
+
+        // 0. `execute_books_op_on_workspace` works directly on TenantDb without shadow vault!
+        let coa_res = execute_books_op_on_workspace(&ws, "books.accounts.list", json!({}))
+            .expect("books.accounts.list on TenantDb");
+        assert!(coa_res.is_object() || coa_res.is_array());
+        assert!(!tmp.path().join("books_vaults").exists());
+
+        let mut bus = ProposalBus::replay(db.as_ref()).expect("replay");
+
+        // Helper: stage -> approve -> execute_on_tenant
+        let mut run_proposal =
+            |id: &str, area: WorkspaceArea, kind: &str, payload: Value| -> ProposalRecord {
+                let staged = bus
+                    .propose(
+                        db.as_ref(),
+                        &agent,
+                        StageProposalRequest {
+                            id: Some(id.into()),
+                            area,
+                            kind: kind.into(),
+                            company: co.clone(),
+                            plant: Some(plant.clone()),
+                            title: format!("Canonical {id}"),
+                            summary: format!("Verify {kind}"),
+                            source: ProposalSource::ExternalAgent,
+                            required_roles: vec![],
+                            payload,
+                            tenant_slug: Some("driftsense".into()),
+                        },
+                        &ctx,
+                    )
+                    .unwrap_or_else(|e| panic!("stage {id} ({kind}) failed: {e}"));
+                assert_eq!(
+                    staged.status,
+                    ProposalStatus::PendingApproval,
+                    "{id} verification failed: {:?}",
+                    staged.verification
+                );
+                bus.approve(db.as_ref(), id, &admin, Some("Approved".into()))
+                    .unwrap_or_else(|e| panic!("approve {id} failed: {e}"));
+                bus.execute_on_tenant(
+                    db.as_ref(),
+                    Some(&ws),
+                    id,
+                    &admin,
+                    sign_off.clone(),
+                )
+                .unwrap_or_else(|e| panic!("execute {id} ({kind}) failed: {e}"))
+            };
+
+        // 1. PurchaseOrder: preserves 6-dp `unit_cost_6dp`, `expected_delivery`, `landed_cost_estimate`,
+        //    writes BOTH Books PO AND real MasterStore PurchaseOrderRecord (Status::Issued)!
+        let po_exec = run_proposal(
+            "PROP-CANON-PO",
+            WorkspaceArea::Operations,
+            "purchase_order",
+            json!({
+                "po_id": "PO-JLC-100",
+                "vendor_id": "V-JLCPCB",
+                "vendor_name": "JLCPCB",
+                "date": "2026-06-01",
+                "expected_delivery": "2026-06-15",
+                "currency": "USD",
+                "wbs": "WBS-PROD-1",
+                "landed_cost_estimate": {
+                    "freight": "120.00",
+                    "tariff_duty": "85.50",
+                    "allocation_method": "by_value"
+                },
+                "lines": [{
+                    "part_id": "PCBA-V1",
+                    "description": "DriftSense PCBA Rev A",
+                    "quantity": "100",
+                    "unit_cost_6dp": "14.800000",
+                    "unit": "EA"
+                }]
+            }),
+        );
+        let po_res = po_exec.execution_result.as_ref().unwrap();
+        assert_eq!(po_res["master_store_persisted"], true);
+        assert_eq!(po_res["status"], "issued");
+        assert_eq!(po_res["estimated_total"]["amount"], "1480.00");
+        let books_pos = list_purchase_orders(&ws).expect("list books pos");
+        assert!(books_pos.iter().any(|p| p.po_id == "PO-JLC-100"));
+        let master_po = db
+            .with_reader(|conn| MasterStore::get::<PurchaseOrderRecord>(conn, "PO-JLC-100"))
+            .expect("read master po")
+            .expect("master po exists");
+        assert_eq!(master_po.data.status, PurchaseOrderStatus::Issued);
+        assert_eq!(master_po.data.lines[0].unit_cost, Decimal::new(14800000, 6));
+        assert_eq!(master_po.data.landed_cost_charges.len(), 2);
+
+        // Receive 100 PCBAs into MAIN/WH-MAIN so the serialized Build below consumes REAL FIFO stock!
+        receive_purchase_order(
+            &ws,
+            ReceivePoV2Request {
+                receipt_id: "GR-JLC-100".into(),
+                po_id: "PO-JLC-100".into(),
+                date: NaiveDate::from_ymd_opt(2026, 6, 10).unwrap(),
+                lot_id: "LOT-JLC-A".into(),
+                quantity: Some(Decimal::new(100, 0)),
+                unit_cost: None,
+                unit: None,
+                lines: vec![],
+                landed_cost_charges: vec![],
+                sign_off: sign_off.clone(),
+            },
+        )
+        .expect("receive PO");
+
+        // 2. Build (`"operations.bom_build"` alias!): MUST parse as `ProposalKind::Build`,
+        //    accept `WorkspaceArea::Operations`, call REAL `record_build` (FIFO consumption +
+        //    WIP/FG GL + conversion cost absorption + serial numbers)!
+        assert_eq!(
+            ProposalKind::parse("operations.bom_build"),
+            Some(ProposalKind::Build)
+        );
+        let bld_exec = run_proposal(
+            "PROP-CANON-BLD",
+            WorkspaceArea::Operations,
+            "operations.bom_build",
+            json!({
+                "work_order_id": "WO-DRIFT-01",
+                "date": "2026-06-12",
+                "finished_part": "DRIFT-V1",
+                "revision": "A",
+                "units": "5",
+                "serial_numbers": ["DS-001", "DS-002", "DS-003", "DS-004", "DS-005"],
+                "component_consumption": [{
+                    "part_id": "PCBA-V1",
+                    "lot_id": "LOT-JLC-A",
+                    "total_qty": "5"
+                }],
+                "conversion_costs": {
+                    "labor_cost": "75.00",
+                    "overhead_cost": "25.00"
+                }
+            }),
+        );
+        let bld_res = bld_exec.execution_result.as_ref().unwrap();
+        assert_eq!(bld_res["action"], "build_recorded");
+        assert_eq!(bld_res["quantity"], "5");
+        assert_eq!(bld_res["total_material_cost"], "74.00");
+        assert_eq!(bld_res["total_build_cost"], "174.00");
+        assert_eq!(bld_res["serials"].as_array().unwrap().len(), 5);
+        let builds = list_builds(&ws).expect("list builds");
+        assert!(builds.iter().any(|b| b.work_order_id == "WO-DRIFT-01"));
+        // Verify FIFO raw stock deducted from 100 -> 95 and FG increased to 5!
+        let ledger = StockLedger::project(ws.store(), &co).expect("ledger");
+        let raw_on_hand: Decimal = ledger
+            .non_zero_positions()
+            .filter(|p| p.key.part_id.as_str() == "PCBA-V1")
+            .map(|p| p.on_hand)
+            .sum();
+        let fg_on_hand: Decimal = ledger
+            .non_zero_positions()
+            .filter(|p| p.key.part_id.as_str() == "DRIFT-V1")
+            .map(|p| p.on_hand)
+            .sum();
+        assert_eq!(raw_on_hand, Decimal::new(95, 0));
+        assert_eq!(fg_on_hand, Decimal::new(5, 0));
+
+        // 3. VendorBill: `quantity: 100, amount: "1480.00"` MUST NOT multiply 100 * 1480 = $148,000!
+        let bill_exec = run_proposal(
+            "PROP-CANON-BILL",
+            WorkspaceArea::Books,
+            "vendor_bill",
+            json!({
+                "bill_id": "INV-JLC-8821",
+                "vendor_id": "V-JLCPCB",
+                "vendor_name": "JLCPCB",
+                "date": "2026-06-12",
+                "due_date": "2026-07-12",
+                "lines": [{
+                    "description": "100x DriftSense PCBAs",
+                    "account_code": "6320",
+                    "quantity": "100",
+                    "amount": "1480.00"
+                }]
+            }),
+        );
+        let bill_res = bill_exec.execution_result.as_ref().unwrap();
+        assert_eq!(
+            bill_res["total"], "1480.00",
+            "VendorBill MUST NOT multiply qty * extended amount (100x bug!)"
+        );
+        let as_of = NaiveDate::from_ymd_opt(2026, 6, 30).unwrap();
+        let bills = list_vendor_bills(&ws, as_of).expect("list vendor bills");
+        let posted_bill = bills
+            .bills
+            .iter()
+            .find(|b| b.bill_id == "INV-JLC-8821")
+            .expect("bill visible in books.bills.list");
+        assert_eq!(posted_bill.amount, Decimal::new(148000, 2));
+
+        // 4. BankCategorizations on Credit Card `2050` (BOTH single `offset_account` AND `splits[]`):
+        //    MUST post `Dr Expense / Cr 2050` (NEVER `Dr 2050 / Cr Expense`, NEVER default to `1100`!).
+        let imp = import_statement(
+            &ws,
+            ImportStatementRequest {
+                account_code: "2050".into(),
+                format: StatementFormat::JsonLines,
+                source_label: "chase-ink-jun.jsonl".into(),
+                sign_convention: Some(StatementSignConvention::CreditCard),
+                statement_id: Some("STMT-CC-2026-06".into()),
+                period_start: None,
+                period_end: None,
+                opening_balance: None,
+                closing_balance: None,
+                raw_content: None,
+                lines: vec![
+                    RawStatementLine {
+                        date: NaiveDate::from_ymd_opt(2026, 6, 13).unwrap(),
+                        external_id: Some("CC-QT-01".into()),
+                        description: "QuikTrip #0214 Fuel".into(),
+                        amount: Decimal::new(9418, 2), // +94.18 CC charge
+                        pending: false,
+                        replaces_pending_id: None,
+                        removed: false,
+                        check_number: None,
+                    },
+                    RawStatementLine {
+                        date: NaiveDate::from_ymd_opt(2026, 6, 14).unwrap(),
+                        external_id: Some("CC-SITEONE-02".into()),
+                        description: "SiteOne Fertilizer + Supplies".into(),
+                        amount: Decimal::new(48620, 2), // +486.20 CC split charge
+                        pending: false,
+                        replaces_pending_id: None,
+                        removed: false,
+                        check_number: None,
+                    },
+                ],
+                sign_off: sign_off.clone(),
+            },
+        )
+        .expect("import 2050 CC statement");
+        assert_eq!(imp.imported_count, 2);
+        let cc_lines = list_statement_lines(&ws, "2050").expect("list 2050 lines");
+        let qt_id = cc_lines
+            .iter()
+            .find(|l| l.external_id.as_deref() == Some("CC-QT-01"))
+            .unwrap()
+            .line_id
+            .clone();
+        let so_id = cc_lines
+            .iter()
+            .find(|l| l.external_id.as_deref() == Some("CC-SITEONE-02"))
+            .unwrap()
+            .line_id
+            .clone();
+
+        let cc_exec = run_proposal(
+            "PROP-CANON-CC",
+            WorkspaceArea::Books,
+            "books.bank_categorizations",
+            json!({
+                "account_code": "2050",
+                "items": [
+                    {
+                        "line_id": qt_id,
+                        "offset_account": "6320",
+                        "expected_amount": "94.18",
+                        "memo": "QuikTrip fuel"
+                    },
+                    {
+                        "line_id": so_id,
+                        "expected_amount": "486.20",
+                        "splits": [
+                            { "account": "6320", "amount": "300.00", "memo": "Supplies" },
+                            { "account": "6340", "amount": "186.20", "memo": "Materials" }
+                        ],
+                        "memo": "SiteOne split"
+                    }
+                ]
+            }),
+        );
+        let cc_res = cc_exec.execution_result.as_ref().unwrap();
+        assert_eq!(cc_res["account_code"], "2050");
+        assert_eq!(cc_res["is_liability_account"], true);
+        assert_eq!(cc_res["categorized_count"], 2);
+        let fe = FinanceEngine::new("test");
+        let tb = fe
+            .trial_balance(ws.store(), &co, as_of)
+            .expect("trial balance");
+        // Credit card liability 2050 MUST have CREDIT balance = 94.18 + 486.20 = 580.38
+        // (debit - credit = -580.38), NEVER a debit balance!
+        assert_eq!(
+            tb.account_debit_minus_credit("2050"),
+            Decimal::new(-58038, 2),
+            "CC 2050 expenses MUST credit 2050 (Dr Expense / Cr 2050)!"
+        );
+        // Checking 1100 MUST remain untouched ($0.00) by CC categorizations!
+        assert_eq!(tb.account_debit_minus_credit("1100"), Decimal::ZERO);
+
+        // Also test Path B (direct EventStore without imported statement line) for CC 2050 sign!
+        let cc_direct = run_proposal(
+            "PROP-CANON-CC-DIRECT",
+            WorkspaceArea::Books,
+            "bank_categorizations",
+            json!({
+                "account_code": "2050",
+                "items": [{
+                    "line_id": "CC-UNIMPORTED-99",
+                    "date": "2026-06-15",
+                    "offset_account": "6320",
+                    "expected_amount": "50.00",
+                    "memo": "Unimported CC charge"
+                }]
+            }),
+        );
+        assert_eq!(cc_direct.status, ProposalStatus::Executed);
+        let tb2 = fe.trial_balance(ws.store(), &co, as_of).expect("tb2");
+        assert_eq!(
+            tb2.account_debit_minus_credit("2050"),
+            Decimal::new(-63038, 2),
+            "Direct EventStore CC 2050 charge must also Dr Expense / Cr 2050!"
+        );
+
+        // 5. BatchInvoices: reads `billing_date`, `line_total`, applies KS tax zone, creates visible
+        //    BooksInvoice, AND marks underlying visit billed!
+        let bi_exec = run_proposal(
+            "PROP-CANON-BATCH-INV",
+            WorkspaceArea::Books,
+            "batch_invoices",
+            json!({
+                "batch_id": "FRI-2026-06-19",
+                "billing_date": "2026-06-19",
+                "invoices": [{
+                    "invoice_id": "INV-GL-001",
+                    "customer_id": "CUST-HENDERSON",
+                    "customer_name": "Henderson Residence",
+                    "tax_zone": "KS-OVERLAND-PARK",
+                    "revenue_account": "4000",
+                    "line_total": "120.00",
+                    "description": "Weekly Mowing + Edging",
+                    "visit_ids": ["VST-101"]
+                }]
+            }),
+        );
+        let bi_res = bi_exec.execution_result.as_ref().unwrap();
+        assert_eq!(bi_res["invoice_count"], 1);
+        assert_eq!(bi_res["billed_visit_count"], 1);
+        let invs = list_customer_invoices(&ws, as_of).expect("list invoices");
+        let posted_inv = invs
+            .invoices
+            .iter()
+            .find(|i| i.invoice_id == "INV-GL-001")
+            .expect("invoice visible in books.invoices.list");
+        assert_eq!(posted_inv.subtotal, Decimal::new(12000, 2));
+        assert!(
+            posted_inv.tax_amount > Decimal::ZERO,
+            "KS-OVERLAND-PARK invoice must include real sales tax"
+        );
+        assert_eq!(
+            posted_inv.grand_total,
+            posted_inv.subtotal + posted_inv.tax_amount
+        );
+
+        // 6. Quote: mutually exclusive `50 / 250 / 1000` qty-break tiers MUST NEVER be summed!
+        let qt_exec = run_proposal(
+            "PROP-CANON-QUOTE",
+            WorkspaceArea::Books,
+            "quote",
+            json!({
+                "quote_id": "QT-CNC-500",
+                "customer_id": "CUST-AERO",
+                "customer_name": "Aero Systems",
+                "date": "2026-06-18",
+                "mode": "qty_breaks",
+                "setup_fee": "350.00",
+                "tiers": [
+                    { "option_label": "Qty 50", "quantity": "50", "unit_price": "42.00" },
+                    { "option_label": "Qty 250", "quantity": "250", "unit_price": "28.00" },
+                    { "option_label": "Qty 1000", "quantity": "1000", "unit_price": "19.50" }
+                ]
+            }),
+        );
+        let qt_res = qt_exec.execution_result.as_ref().unwrap();
+        assert_eq!(qt_res["mode"], "qty_breaks");
+        assert_eq!(qt_res["setup_fee"], "350.00");
+        assert!(
+            qt_res["total"].is_null(),
+            "Qty-break quotes must NEVER produce a summed total across mutually exclusive tiers!"
+        );
+        let opt_totals = qt_res["option_totals"].as_array().unwrap();
+        assert_eq!(opt_totals.len(), 3);
+        assert_eq!(opt_totals[0]["extended_total"], "2100.00");
+        assert_eq!(opt_totals[0]["tier_total"], "2450.00");
+        assert_eq!(opt_totals[1]["extended_total"], "7000.00");
+        assert_eq!(opt_totals[2]["extended_total"], "19500.00");
+        let ests = list_estimates(&ws).expect("list estimates");
+        let est = ests
+            .iter()
+            .find(|e| e.estimate_id == "QT-CNC-500")
+            .expect("estimate persisted in books");
+        assert_eq!(est.mode, EstimateMode::QtyBreaks);
+        assert_eq!(est.option_totals.len(), 3);
+
+        // 7. Journal: preserves `DimensionTags` (including custom keys), `cost_center`, `wbs`, and `period_13`!
+        let je_exec = run_proposal(
+            "PROP-CANON-JE-P13",
+            WorkspaceArea::Books,
+            "journal",
+            json!({
+                "entry_id": "JE-CPA-P13-01",
+                "posting_date": "2026-12-31",
+                "period_13_adjustment": true,
+                "cost_center": "CC-MFG",
+                "wbs": "WBS-Q4",
+                "dimensions": { "class": "R&D", "job_id": "DRIFT-V1", "cpa_adj": "macrs" },
+                "lines": [
+                    { "account": "6320", "debit": "500.00", "credit": "0" },
+                    { "account": "1100", "debit": "0", "credit": "500.00" }
+                ]
+            }),
+        );
+        let je_res = je_exec.execution_result.as_ref().unwrap();
+        assert_eq!(je_res["period"], "2026-13");
+        assert_eq!(je_res["period_13"], true);
+        let je_events = db
+            .query(&EventFilter {
+                company: Some(co.clone()),
+                event_type: Some("journal.posted".into()),
+                aggregate_id: Some("JE-CPA-P13-01".into()),
+                ..Default::default()
+            })
+            .expect("query journal event");
+        assert_eq!(je_events.len(), 1);
+        let posted_je: JournalEntry =
+            serde_json::from_value(je_events[0].payload.clone()).expect("parse JE");
+        assert_eq!(posted_je.period.key(), "2026-13");
+        assert_eq!(
+            posted_je.lines[0].cost_center.as_ref().map(|c| c.as_str()),
+            Some("CC-MFG")
+        );
+        assert_eq!(
+            posted_je.lines[0].wbs.as_ref().map(|w| w.as_str()),
+            Some("WBS-Q4")
+        );
+        let dims = posted_je.lines[0]
+            .dimensions
+            .as_ref()
+            .expect("dimensions preserved");
+        assert_eq!(dims.class.as_deref(), Some("R&D"));
+        assert_eq!(dims.job_id.as_deref(), Some("DRIFT-V1"));
+        assert_eq!(dims.custom.get("cpa_adj").map(String::as_str), Some("macrs"));
+
+        // 8. EcoProposal: persists real `EcoRow` in `proj_ecos` AND updates MasterStore BOM rev & lines!
+        let eco_exec = run_proposal(
+            "PROP-CANON-ECO",
+            WorkspaceArea::Engineering,
+            "eco_proposal",
+            json!({
+                "eco_id": "ECO-DRIFT-B",
+                "part_id": "DRIFT-V1",
+                "from_revision": "A",
+                "to_revision": "B",
+                "reason": "Upgrade PCBA to Rev B + add thermal pad",
+                "bom_changes": [
+                    {
+                        "action": "replace",
+                        "component_part_id": "PCBA-V1",
+                        "replacement_part_id": "PCBA-V2",
+                        "new_qty": "1"
+                    },
+                    {
+                        "action": "add",
+                        "component_part_id": "THERM-PAD-1",
+                        "new_qty": "2",
+                        "unit": "EA"
+                    }
+                ]
+            }),
+        );
+        let eco_res = eco_exec.execution_result.as_ref().unwrap();
+        assert_eq!(eco_res["action"], "eco_proposal_released");
+        assert_eq!(eco_res["persisted_eco"], true);
+        assert_eq!(eco_res["master_boms_updated"], 1);
+        assert_eq!(eco_res["master_routings_updated"], 1);
+        assert_eq!(eco_res["master_items_updated"], 1);
+        let eco_row = db
+            .get_eco("ECO-DRIFT-B")
+            .expect("get_eco")
+            .expect("EcoRow persisted in proj_ecos");
+        assert_eq!(eco_row.status, "implemented");
+        assert_eq!(eco_row.to_rev, "B");
+        let updated_bom = db
+            .with_reader(|conn| MasterStore::get::<BomRecord>(conn, "BOM-DRIFT-V1"))
+            .expect("read bom")
+            .expect("bom exists");
+        assert_eq!(updated_bom.data.revision.as_str(), "B");
+        assert!(
+            updated_bom
+                .data
+                .lines
+                .iter()
+                .any(|l| l.component_item_id.as_str() == "PCBA-V2")
+        );
+        assert!(
+            updated_bom
+                .data
+                .lines
+                .iter()
+                .any(|l| l.component_item_id.as_str() == "THERM-PAD-1" && l.qty_per == Decimal::TWO)
+        );
+
+        // 9. StockTransfer: persists real `StoRow` into `proj_stos`!
+        let sto_exec = run_proposal(
+            "PROP-CANON-STO",
+            WorkspaceArea::Operations,
+            "stock_transfer",
+            json!({
+                "sto_id": "STO-MAIN-01",
+                "from_company": "US01",
+                "from_plant": "MAIN",
+                "to_company": "US01",
+                "to_plant": "WEST",
+                "part_id": "PCBA-V1",
+                "qty": "10",
+                "unit": "EA"
+            }),
+        );
+        assert_eq!(sto_exec.status, ProposalStatus::Executed);
+        let sto_row = db
+            .get_sto("STO-MAIN-01")
+            .expect("get_sto")
+            .expect("StoRow persisted in proj_stos");
+        assert_eq!(sto_row.part_id, "PCBA-V1");
+        assert_eq!(sto_row.qty_ordered_str, "10");
+
+        // 10. SapRepair: applies real MasterStore UoM mutation!
+        let rep_exec = run_proposal(
+            "PROP-CANON-SAP-REP",
+            WorkspaceArea::Operations,
+            "sap_repair",
+            json!({
+                "repair_id": "REP-UOM-1",
+                "repair_kind": "standardize_uom",
+                "target_system": "S4Hana",
+                "part_id": "DRIFT-V1",
+                "to_uom": "KG",
+                "reason": "Harmonize UoM"
+            }),
+        );
+        let rep_res = rep_exec.execution_result.as_ref().unwrap();
+        assert_eq!(rep_res["master_records_mutated"], 1);
+        let updated_item = db
+            .with_reader(|conn| MasterStore::get::<ItemRecord>(conn, "DRIFT-V1"))
+            .expect("read item")
+            .expect("item exists");
+        assert_eq!(updated_item.data.base_unit, Unit::Kg);
+
+        // Final check: ZERO shadow `books_vaults/` directory ever created!
+        assert!(!tmp.path().join("books_vaults").exists());
+    }
+
+    #[test]
+    fn approval_queue_supports_mrp_omdu_reschedule_po_cancel_po_and_reschedule_wo() {
+        use crate::queue::{
+            ApprovalQueue, CopilotKind, ProposalAction, ProposalRequest, ProposalSeverity,
+        };
+        use bomcad_erp_core::BusinessCalendar;
+        use bomcad_ops::{
+            CreateWorkOrderInput, Routing, RoutingId, RoutingOperation, WorkCenter, WorkCenterId,
+            WorkCenterKind,
+        };
+        use bomcad_procure::{PoLine, PurchaseOrder};
+
+        let store = InMemoryEventStore::new();
+        let co = CompanyCode::new("US01");
+        let plant = PlantId::new("US-01");
+        let agent = agent_actor("US01");
+        let admin = human_actor("admin-1", vec![Role::Admin], vec!["US01"]);
+
+        // Seed real PO and WO in EventStore
+        let po = PurchaseOrder::draft(
+            "PO-OMDU-1",
+            co.clone(),
+            plant.clone(),
+            VendorId::new("V-ACME"),
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            None,
+            vec![PoLine {
+                line_no: 1,
+                part_id: PartId::new("BOLT-M8"),
+                description: "M8 Bolt".into(),
+                ordered_qty: Decimal::new(100, 0),
+                received_qty: Decimal::ZERO,
+                invoiced_qty: Decimal::ZERO,
+                unit: Unit::Ea,
+                unit_price: Decimal::new(50, 2),
+                weight_kg_per_unit: None,
+                wbs_id: None,
+                expected_delivery: Some(NaiveDate::from_ymd_opt(2026, 7, 20).unwrap()),
+            }],
+            &admin,
+            &store,
+            "test-seed",
+        )
+        .expect("draft po");
+        assert_eq!(po.id, "PO-OMDU-1");
+
+        let mut ops = OpsEngine::new("test-seed");
+        ops.register_work_center(WorkCenter::new(
+            WorkCenterId::new("WC-1"),
+            plant.clone(),
+            "Assembly Bench",
+            WorkCenterKind::Assembly,
+            480,
+            Decimal::new(50, 0),
+            Decimal::new(25, 0),
+            BusinessCalendar::standard_mon_fri("US"),
+        ))
+        .expect("register wc");
+        ops.register_routing(Routing {
+            id: RoutingId::new("RTG-ASSY-1"),
+            part_id: PartId::new("ASSY-1"),
+            revision: Revision::new("A"),
+            plant: plant.clone(),
+            operations: vec![RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-1"),
+                description: "Assemble".into(),
+                setup_minutes: Decimal::new(10, 0),
+                run_minutes_per_unit: Decimal::new(5, 0),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            }],
+        })
+        .expect("register routing");
+        ops.create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: WorkOrderId::new("WO-OMDU-1"),
+                company: co.clone(),
+                plant: plant.clone(),
+                part_id: PartId::new("ASSY-1"),
+                revision: Revision::new("A"),
+                planned_qty: Qty::each(10),
+                routing_id: RoutingId::new("RTG-ASSY-1"),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::new(5000, 2)),
+                planned_start: NaiveDate::from_ymd_opt(2026, 7, 15).unwrap(),
+                planned_due: NaiveDate::from_ymd_opt(2026, 7, 25).unwrap(),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+        .expect("create wo");
+
+        let mut queue = ApprovalQueue::new();
+
+        // 1. ReschedulePo
+        let p_resched_po = queue
+            .propose(
+                &store,
+                &agent,
+                ProposalRequest {
+                    id: None,
+                    copilot_kind: CopilotKind::ShortageReschedule,
+                    severity: ProposalSeverity::High,
+                    company: co.clone(),
+                    plant: Some(plant.clone()),
+                    title: "Expedite PO-OMDU-1".into(),
+                    summary: "OMDU Exception 10".into(),
+                    evidence: serde_json::json!({ "exception": "10" }),
+                    required_human_roles: vec![Role::Buyer, Role::Admin],
+                    action_payload: ProposalAction::ReschedulePo {
+                        po_id: "PO-OMDU-1".into(),
+                        line_no: Some(1),
+                        new_expected_delivery: NaiveDate::from_ymd_opt(2026, 7, 10).unwrap(),
+                        previous_expected_delivery: Some(
+                            NaiveDate::from_ymd_opt(2026, 7, 20).unwrap(),
+                        ),
+                        reason: "Pull in for shortage".into(),
+                    },
+                },
+            )
+            .expect("propose reschedule po");
+        queue
+            .approve(&store, &p_resched_po.id, &admin, Some("OK".into()))
+            .expect("approve reschedule po");
+        let ex1 = queue
+            .execute(&store, &p_resched_po.id, &admin)
+            .expect("execute reschedule po");
+        assert_eq!(ex1.status, crate::queue::ProposalStatus::Executed);
+
+        // 2. RescheduleWo
+        let p_resched_wo = queue
+            .propose(
+                &store,
+                &agent,
+                ProposalRequest {
+                    id: None,
+                    copilot_kind: CopilotKind::ShortageReschedule,
+                    severity: ProposalSeverity::Warning,
+                    company: co.clone(),
+                    plant: Some(plant.clone()),
+                    title: "Reschedule WO-OMDU-1".into(),
+                    summary: "OMDU Exception 15".into(),
+                    evidence: serde_json::json!({ "exception": "15" }),
+                    required_human_roles: vec![Role::Planner, Role::Admin],
+                    action_payload: ProposalAction::RescheduleWo {
+                        work_order_id: WorkOrderId::new("WO-OMDU-1"),
+                        new_planned_start: NaiveDate::from_ymd_opt(2026, 7, 25).unwrap(),
+                        new_planned_due: NaiveDate::from_ymd_opt(2026, 8, 5).unwrap(),
+                        previous_planned_due: Some(NaiveDate::from_ymd_opt(2026, 7, 25).unwrap()),
+                        reason: "Align with revised delivery".into(),
+                    },
+                },
+            )
+            .expect("propose reschedule wo");
+        queue
+            .approve(&store, &p_resched_wo.id, &admin, Some("OK".into()))
+            .expect("approve reschedule wo");
+        let ex2 = queue
+            .execute(&store, &p_resched_wo.id, &admin)
+            .expect("execute reschedule wo");
+        assert_eq!(ex2.status, crate::queue::ProposalStatus::Executed);
+
+        // 3. CancelPo
+        let p_cancel_po = queue
+            .propose(
+                &store,
+                &agent,
+                ProposalRequest {
+                    id: None,
+                    copilot_kind: CopilotKind::ShortageReschedule,
+                    severity: ProposalSeverity::Warning,
+                    company: co.clone(),
+                    plant: Some(plant.clone()),
+                    title: "Cancel PO-OMDU-1".into(),
+                    summary: "OMDU Exception 20".into(),
+                    evidence: serde_json::json!({ "exception": "20" }),
+                    required_human_roles: vec![Role::Buyer, Role::Admin],
+                    action_payload: ProposalAction::CancelPo {
+                        po_id: "PO-OMDU-1".into(),
+                        reason: "Surplus supply".into(),
+                    },
+                },
+            )
+            .expect("propose cancel po");
+        queue
+            .approve(&store, &p_cancel_po.id, &admin, Some("OK".into()))
+            .expect("approve cancel po");
+        let ex3 = queue
+            .execute(&store, &p_cancel_po.id, &admin)
+            .expect("execute cancel po");
+        assert_eq!(ex3.status, crate::queue::ProposalStatus::Executed);
     }
 }

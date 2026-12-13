@@ -2,37 +2,63 @@
 //! MES Clocking (Setup / Run / Unattended Spindle -> WIP GL), Scrap & Remake, Job Costing,
 //! and Mutually Exclusive Qty-Break Quote Matrix routes under `/api/v2/tenants/{tenant}/*`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use bomcad_docs_pdf::{
+    PartyAddress, QtyBreakTier, QuoteLineItem, QuotePdfDoc, QuotePricing, render_quote_pdf,
+};
 use bomcad_erp_core::{
-    BusinessCalendar, CompanyCode, CostCenter, Currency, EventEnvelope, EventId, EventStore,
-    JournalEntry, LotId, PartId, Permission, PlantId, Qty, SerialNo, StorageLocation,
-    Unit, WbsId,
+    BusinessCalendar, CompanyBranding, CompanyCode, CostCenter, Currency, CustomerId,
+    EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod, JournalEntry, JournalLine,
+    LotId, PartId, Permission, PlantId, Qty, Revision, SerialNo, StorageLocation, Unit, VendorId,
+    WbsId,
 };
 use bomcad_ledger::{
     BarRemnantRecord, CutBlanksRequest, InventoryClass, LedgerPolicy, LedgerService,
     MovementRequest, MovementType, PartValuationConfig, ReceiveBarRequest, RemnantLedger,
-    RemnantService, RemnantStatus, StockBucket, StockLedger, ValuationMethod,
+    RemnantService, RemnantStatus, ReturnRemnantRequest, StockBucket, StockLedger,
+    UnifiedStockPositionView, ValuationMethod,
 };
 use bomcad_master::{
-    CompanyRecord, ItemKind, ItemRecord, ListQuery, MasterEntity, MasterStore, PlantRecord,
-    RoutingRecord, WorkCenterRecord, WorkOrderRecord,
+    BomRecord, CompanyRecord, CustomerRecord, ItemKind, ItemRecord, ListQuery, MasterEntity,
+    MasterStore, PlantRecord, PoLineRecord, PurchaseOrderRecord, PurchaseOrderStatus,
+    PurchaseRequisitionRecord, PurchaseRequisitionStatus, QuoteEstimateRecord, QuoteLineRecord,
+    QuoteMode, QuoteQtyBreakOption, QuoteStatus, RoutingRecord, SalesOrderLineRecord,
+    SalesOrderRecord, SalesOrderStatus as MasterSalesOrderStatus, WorkCenterRecord,
+    WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_mes::{ClockAction, MesEngine, MesStation, StationId};
 use bomcad_ops::{
-    CreateWorkOrderInput, OpsEngine, Routing, RoutingId, RoutingOperation, ScrapAndRemakeInput,
-    WorkCenter, WorkCenterId, WorkCenterKind, WorkOrderId, compute_job_costing_sheet_with_quote,
+    CompleteOrderInput, ComponentReservation, CreateWorkOrderInput, KitIssueLine,
+    OperationConfirmationInput, OpsEngine, OutsideProcessReceiptInput, OutsideProcessSendInput,
+    RemnantReturnInput, Routing, RoutingId, RoutingOperation, ScrapAndRemakeInput, WorkCenter,
+    WorkCenterExtensions, WorkCenterId, WorkCenterKind, WorkOrder, WorkOrderId,
+    WorkOrderStatus as OpsWorkOrderStatus, compute_job_costing_sheet_with_quote,
 };
 use bomcad_platform_db::TenantDb;
-use bomcad_procure::{LandedCostCharge, PurchaseOrder, capitalize_landed_cost_to_receipt};
-use bomcad_sales::{JobQuoteCostModel, evaluate_qty_break_matrix};
+use bomcad_procure::{
+    GoodsReceiptLineInput, GoodsReceiptRequest, LandedCostCharge, PoLine, PurchaseOrder,
+    capitalize_landed_cost_to_receipt,
+};
+use bomcad_sales::{
+    JobQuoteCostModel, JobQuoteCostModelV2, SalesOrder, SalesOrderLine, ShipmentLineInput,
+    ShipmentRequest, evaluate_qty_break_matrix, evaluate_qty_break_matrix_v2, ship_sales_order,
+};
+use bomcad_wms::{
+    AllocationStrategy, BinLocation, BinSlotKey, BinStockSlot, PickWave, PutawayConfirmationInput,
+    ScanSession, WarehouseZone, WaveDemandLine, WaveDemandSource, WmsProjection, plan_wave_picks,
+};
 use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::v2::finance_routes::{enforce_tenant_read, enforce_tenant_write, resolve_company_code};
 use crate::v2::middleware::{
@@ -174,8 +200,9 @@ fn hydrate_ops_engine(
 
     let wcs = list_all_master::<WorkCenterRecord>(db, company)?;
     for wc in wcs {
+        let wc_id = WorkCenterId::new(&wc.id);
         let _ = ops.register_work_center(WorkCenter {
-            id: WorkCenterId::new(wc.id),
+            id: wc_id,
             plant: wc.plant_id,
             name: wc.name,
             kind: WorkCenterKind::Cnc,
@@ -186,6 +213,15 @@ fn hydrate_ops_engine(
             cost_center: None,
             calendar: calendar.clone(),
         });
+        let _ = ops.register_work_center_extensions(
+            wc.id.clone(),
+            WorkCenterExtensions {
+                alternate_wc_id: wc.alternate_wc_id,
+                machine_count: wc.machine_count.max(1),
+                shifts_per_day: wc.shifts_per_day.max(1),
+                setup_rate_per_hr: wc.setup_rate_per_hr,
+            },
+        );
     }
 
     let routings = list_all_master::<RoutingRecord>(db, company)?;
@@ -237,6 +273,198 @@ fn hydrate_ops_engine(
     Ok(ops)
 }
 
+fn map_ops_wo_status_to_master(ops: &OpsEngine, order: &WorkOrder) -> MasterWorkOrderStatus {
+    if ops.is_order_cancelled(&order.id) {
+        return MasterWorkOrderStatus::Cancelled;
+    }
+    if ops.eco_hold_for(&order.id).is_some() {
+        return MasterWorkOrderStatus::OnHold;
+    }
+    match order.status {
+        OpsWorkOrderStatus::Planned => MasterWorkOrderStatus::Planned,
+        OpsWorkOrderStatus::Released | OpsWorkOrderStatus::Kitted => {
+            MasterWorkOrderStatus::Released
+        }
+        OpsWorkOrderStatus::InProgress => MasterWorkOrderStatus::InProgress,
+        OpsWorkOrderStatus::Completed => MasterWorkOrderStatus::Completed,
+        OpsWorkOrderStatus::Closed => MasterWorkOrderStatus::Closed,
+    }
+}
+
+fn sync_wo_to_master(db: &TenantDb, ops: &OpsEngine, order: &WorkOrder) {
+    let status = map_ops_wo_status_to_master(ops, order);
+    let _ = db.with_writer_tx(|tx| {
+        if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, order.id.as_str())? {
+            stored.data.qty_completed = order.completed_qty;
+            stored.data.qty_scrapped = order.scrapped_qty;
+            stored.data.start_date = order.planned_start;
+            stored.data.due_date = order.planned_due;
+            stored.data.status = status;
+            stored.data.actual_material_cost = order.wip_material_cost;
+            stored.data.actual_labor_cost = order.wip_labor_cost;
+            stored.data.actual_overhead_cost = order.wip_machine_cost;
+            stored.data.actual_scrap_cost = order.wip_scrapped_cost;
+            let _ = MasterStore::update(tx, &stored.data, stored.version);
+        }
+        Ok(())
+    });
+}
+
+fn build_wo_reservations_from_bom(
+    db: &TenantDb,
+    company: &CompanyCode,
+    part_id: &PartId,
+    bom_id: Option<&str>,
+    qty_ordered: Decimal,
+) -> Result<Vec<ComponentReservation>, ApiV2Err> {
+    let boms = list_all_master::<BomRecord>(db, company)?;
+    let chosen_bom = bom_id
+        .and_then(|bid| boms.iter().find(|b| b.id == bid))
+        .or_else(|| boms.iter().find(|b| &b.parent_item_id == part_id));
+    let Some(bom) = chosen_bom else {
+        return Ok(Vec::new());
+    };
+    let items = list_all_master::<ItemRecord>(db, company)?;
+    let item_costs: BTreeMap<&str, Decimal> = items
+        .iter()
+        .map(|i| (i.id.as_str(), i.standard_unit_cost_6dp))
+        .collect();
+
+    let base = if bom.base_qty > Decimal::ZERO {
+        bom.base_qty
+    } else {
+        Decimal::ONE
+    };
+    let mut reservations = Vec::new();
+    for line in &bom.lines {
+        if line.is_phantom || line.qty_per <= Decimal::ZERO {
+            continue;
+        }
+        let scrap_mult = Decimal::ONE + (line.component_scrap_pct / Decimal::from(100));
+        let req_qty = ((line.qty_per / base) * qty_ordered * scrap_mult).round_dp(4);
+        if req_qty <= Decimal::ZERO {
+            continue;
+        }
+        let std_cost = item_costs
+            .get(line.component_item_id.as_str())
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        reservations.push(ComponentReservation {
+            part_id: line.component_item_id.clone(),
+            required_qty: Qty::new(req_qty, line.unit),
+            issued_qty: Decimal::ZERO,
+            unit_standard_cost: std_cost,
+            storage_location: StorageLocation::new("MAIN"),
+            backflush: false,
+        });
+    }
+    Ok(reservations)
+}
+
+fn resolve_real_routing_for_wo(
+    db: &TenantDb,
+    ops: &mut OpsEngine,
+    company: &CompanyCode,
+    plant: &PlantId,
+    part_id: &PartId,
+    revision: &Revision,
+    routing_id_opt: Option<&str>,
+    op_seq_hint: Option<u32>,
+) -> Result<RoutingId, ApiV2Err> {
+    // 1. Prefer explicitly requested routing_id if registered in OpsEngine.
+    if let Some(rid_str) = routing_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        let rid = RoutingId::new(rid_str);
+        if ops.routing(&rid).is_some() {
+            return Ok(rid);
+        }
+    }
+
+    // 2. Match any real MasterStore RoutingRecord for this part_id (preferring matching plant + rev).
+    let routings = list_all_master::<RoutingRecord>(db, company)?;
+    let matched_rt = routings
+        .iter()
+        .find(|r| &r.item_id == part_id && &r.plant_id == plant && &r.revision == revision)
+        .or_else(|| routings.iter().find(|r| &r.item_id == part_id && &r.plant_id == plant))
+        .or_else(|| routings.iter().find(|r| &r.item_id == part_id));
+    if let Some(rt) = matched_rt
+        && !rt.ops.is_empty()
+    {
+        let rid = RoutingId::new(&rt.id);
+        if ops.routing(&rid).is_some() {
+            return Ok(rid);
+        }
+    }
+
+    // 3. Fallback when tenant has no routing yet for this part: prefer a REAL MasterStore
+    //    WorkCenter in the same plant (or company) instead of inventing a dummy work center.
+    let currency = company_currency(db, company)?;
+    let master_wcs = list_all_master::<WorkCenterRecord>(db, company)?;
+    let wc_id = if let Some(real_wc) = master_wcs
+        .iter()
+        .find(|w| &w.plant_id == plant)
+        .or_else(|| master_wcs.first())
+    {
+        let wid = WorkCenterId::new(&real_wc.id);
+        if ops.work_center(&wid).is_none() {
+            let _ = ops.register_work_center(WorkCenter {
+                id: wid.clone(),
+                plant: real_wc.plant_id.clone(),
+                name: real_wc.name.clone(),
+                kind: WorkCenterKind::Cnc,
+                daily_capacity_minutes: real_wc.daily_capacity_minutes.max(1),
+                labor_rate_per_hr: real_wc.labor_rate_per_hr,
+                machine_rate_per_hr: real_wc.machine_overhead_rate_per_hr,
+                currency,
+                cost_center: None,
+                calendar: BusinessCalendar::standard_mon_fri("STD"),
+            });
+        }
+        wid
+    } else {
+        let wid = WorkCenterId::new(format!("WC-{}-SHOP", plant.as_str()));
+        if ops.work_center(&wid).is_none() {
+            let _ = ops.register_work_center(WorkCenter {
+                id: wid.clone(),
+                plant: plant.clone(),
+                name: format!("{} Shop Work Center", plant.as_str()),
+                kind: WorkCenterKind::Cnc,
+                daily_capacity_minutes: 480,
+                labor_rate_per_hr: Decimal::from(65),
+                machine_rate_per_hr: Decimal::from(45),
+                currency,
+                cost_center: None,
+                calendar: BusinessCalendar::standard_mon_fri("STD"),
+            });
+        }
+        wid
+    };
+
+    let fallback_rid = RoutingId::new(
+        routing_id_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("RT-{}", part_id.as_str())),
+    );
+    let seq = op_seq_hint.unwrap_or(10);
+    let _ = ops.register_routing(Routing {
+        id: fallback_rid.clone(),
+        part_id: part_id.clone(),
+        revision: revision.clone(),
+        plant: plant.clone(),
+        operations: vec![RoutingOperation {
+            seq,
+            work_center_id: wc_id,
+            description: format!("Operation {seq} for {}", part_id.as_str()),
+            setup_minutes: Decimal::from(15),
+            run_minutes_per_unit: Decimal::from(10),
+            queue_minutes: Decimal::ZERO,
+            linked_plate_or_guide: None,
+        }],
+    });
+    Ok(fallback_rid)
+}
+
 fn ensure_wo_in_ops(
     db: &TenantDb,
     ops: &mut OpsEngine,
@@ -245,8 +473,20 @@ fn ensure_wo_in_ops(
     wo_id: &WorkOrderId,
     op_seq_hint: Option<u32>,
 ) -> Result<bomcad_ops::WorkOrder, ApiV2Err> {
-    if let Some(existing) = ops.work_order(wo_id) {
-        return Ok(existing.clone());
+    if let Some(existing) = ops.work_order(wo_id).cloned() {
+        if ops.routing(&existing.routing_id).is_none() {
+            let _ = resolve_real_routing_for_wo(
+                db,
+                ops,
+                company,
+                &existing.plant,
+                &existing.part_id,
+                &existing.revision,
+                Some(existing.routing_id.as_str()),
+                op_seq_hint,
+            )?;
+        }
+        return Ok(existing);
     }
     let stored = db
         .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, wo_id.as_str()))
@@ -261,44 +501,30 @@ fn ensure_wo_in_ops(
     }
 
     let currency = company_currency(db, company)?;
-    let routing_id = RoutingId::new(
-        rec.routing_id
-            .clone()
-            .unwrap_or_else(|| format!("RT-{}", rec.item_id.as_str())),
-    );
-    if ops.routing(&routing_id).is_none() {
-        let wc_id = WorkCenterId::new(format!("WC-{}-SHOP", rec.plant_id.as_str()));
-        if ops.work_center(&wc_id).is_none() {
-            let _ = ops.register_work_center(WorkCenter {
-                id: wc_id.clone(),
-                plant: rec.plant_id.clone(),
-                name: "Shop Work Center".to_string(),
-                kind: WorkCenterKind::Cnc,
-                daily_capacity_minutes: 480,
-                labor_rate_per_hr: Decimal::from(65),
-                machine_rate_per_hr: Decimal::from(45),
-                currency,
-                cost_center: None,
-                calendar: BusinessCalendar::standard_mon_fri("STD"),
-            });
-        }
-        let seq = op_seq_hint.unwrap_or(10);
-        let _ = ops.register_routing(Routing {
-            id: routing_id.clone(),
-            part_id: rec.item_id.clone(),
-            revision: rec.revision.clone(),
-            plant: rec.plant_id.clone(),
-            operations: vec![RoutingOperation {
-                seq,
-                work_center_id: wc_id,
-                description: format!("Operation {seq} for {}", rec.item_id.as_str()),
-                setup_minutes: Decimal::from(15),
-                run_minutes_per_unit: Decimal::from(10),
-                queue_minutes: Decimal::ZERO,
-                linked_plate_or_guide: None,
-            }],
-        });
-    }
+    let routing_id = resolve_real_routing_for_wo(
+        db,
+        ops,
+        company,
+        &rec.plant_id,
+        &rec.item_id,
+        &rec.revision,
+        rec.routing_id.as_deref(),
+        op_seq_hint,
+    )?;
+    let reservations = build_wo_reservations_from_bom(
+        db,
+        company,
+        &rec.item_id,
+        rec.bom_id.as_deref(),
+        rec.qty_ordered,
+    )?;
+    let item_std_cost = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<ItemRecord>(conn, rec.item_id.as_str())?
+                .map(|i| i.data.standard_unit_cost_6dp)
+                .filter(|c| *c > Decimal::ZERO))
+        })
+        .map_err(map_erp_err_v2)?;
 
     let created = ops
         .create_work_order(
@@ -316,11 +542,11 @@ fn ensure_wo_in_ops(
                 currency,
                 functional_currency: currency,
                 fx_rate: Decimal::ONE,
-                standard_unit_cost: None,
+                standard_unit_cost: item_std_cost,
                 planned_start: rec.start_date,
                 planned_due: rec.due_date,
                 git_commit: rec.cad_commit.clone(),
-                reservations: Vec::new(),
+                reservations,
             },
         )
         .map_err(map_erp_err_v2)?;
@@ -441,73 +667,137 @@ pub async fn get_ledger_stock(
 
     let ledger = StockLedger::project(db.as_ref(), &company).map_err(map_erp_err_v2)?;
     let mut positions = Vec::new();
+    let mut unified_positions = Vec::new();
     let mut total_value = Decimal::ZERO;
     let mut unrestricted_value = Decimal::ZERO;
     let mut project_q_value = Decimal::ZERO;
     let mut subcontractor_value = Decimal::ZERO;
+    let mut remnant_value = Decimal::ZERO;
+    let mut remnant_count = 0usize;
 
-    for pos in ledger.positions() {
-        if !principal
-            .actor
-            .can_access_scope(&pos.key.company, Some(&pos.key.plant))
-        {
-            continue;
+    for view in ledger.unified_stock_positions() {
+        match view {
+            UnifiedStockPositionView::Standard {
+                position: pos,
+                batch_dates,
+            } => {
+                if !principal
+                    .actor
+                    .can_access_scope(&pos.key.company, Some(&pos.key.plant))
+                {
+                    continue;
+                }
+                if let Some(pl) = plant_filter
+                    && pos.key.plant.as_str() != pl
+                {
+                    continue;
+                }
+                if let Some(pt) = part_filter
+                    && pos.key.part_id.as_str() != pt
+                {
+                    continue;
+                }
+                let val = if pos.key.bucket.is_vendor_consignment_k() {
+                    Decimal::ZERO
+                } else {
+                    pos.total_value()
+                };
+                total_value += val;
+                match &pos.key.bucket {
+                    StockBucket::Unrestricted => unrestricted_value += val,
+                    StockBucket::ProjectQStock(_) => project_q_value += val,
+                    StockBucket::AtSubcontractor { .. } => subcontractor_value += val,
+                    StockBucket::Quarantine
+                    | StockBucket::InTransit
+                    | StockBucket::Blocked
+                    | StockBucket::SalesOrderEStock { .. }
+                    | StockBucket::VendorConsignmentKStock { .. }
+                    | StockBucket::CustomerReturns => {}
+                }
+                let row = json!({
+                    "kind": "standard",
+                    "company": pos.key.company.as_str(),
+                    "plant": pos.key.plant.as_str(),
+                    "storage_location": pos.key.storage_location.as_str(),
+                    "part_id": pos.key.part_id.as_str(),
+                    "bucket": pos.key.bucket,
+                    "lot_id": pos.key.lot_id,
+                    "serial_no": pos.key.serial_no,
+                    "base_unit": pos.base_unit,
+                    "on_hand": pos.on_hand.to_string(),
+                    "reserved": pos.reserved.to_string(),
+                    "available": pos.available().to_string(),
+                    "total_value": val.to_string(),
+                    "unit_cost": pos.average_unit_cost().map(|d| d.to_string()),
+                    "valuation_method": pos.valuation_method,
+                    "layers": pos.layers,
+                    "batch_dates": batch_dates,
+                });
+                positions.push(row.clone());
+                unified_positions.push(row);
+            }
+            UnifiedStockPositionView::BarRemnant { remnant: rem } => {
+                if !principal
+                    .actor
+                    .can_access_scope(&rem.company, Some(&rem.plant))
+                {
+                    continue;
+                }
+                if let Some(pl) = plant_filter
+                    && rem.plant.as_str() != pl
+                {
+                    continue;
+                }
+                if let Some(pt) = part_filter
+                    && rem.part_id.as_str() != pt
+                {
+                    continue;
+                }
+                remnant_count += 1;
+                remnant_value += rem.remaining_value;
+                total_value += rem.remaining_value;
+                unrestricted_value += rem.remaining_value;
+                let row = json!({
+                    "kind": "bar_remnant",
+                    "remnant_id": rem.remnant_id,
+                    "company": rem.company.as_str(),
+                    "plant": rem.plant.as_str(),
+                    "storage_location": rem.rack_location,
+                    "part_id": rem.part_id.as_str(),
+                    "bucket": StockBucket::Unrestricted,
+                    "lot_id": rem.lot_id,
+                    "serial_no": Value::Null,
+                    "base_unit": Unit::In,
+                    "on_hand": rem.remaining_length_in.to_string(),
+                    "reserved": "0",
+                    "available": rem.remaining_length_in.to_string(),
+                    "total_value": rem.remaining_value.to_string(),
+                    "unit_cost": rem.unit_cost_per_in.to_string(),
+                    "valuation_method": "fifo",
+                    "alloy": rem.alloy,
+                    "heat_number": rem.heat_number,
+                    "rack_location": rem.rack_location,
+                    "status": rem.status,
+                    "layers": [],
+                });
+                positions.push(row.clone());
+                unified_positions.push(row);
+            }
         }
-        if let Some(pl) = plant_filter
-            && pos.key.plant.as_str() != pl
-        {
-            continue;
-        }
-        if let Some(pt) = part_filter
-            && pos.key.part_id.as_str() != pt
-        {
-            continue;
-        }
-        let val = if pos.key.bucket.is_vendor_consignment_k() {
-            Decimal::ZERO
-        } else {
-            pos.total_value()
-        };
-        total_value += val;
-        match &pos.key.bucket {
-            StockBucket::Unrestricted => unrestricted_value += val,
-            StockBucket::ProjectQStock(_) => project_q_value += val,
-            StockBucket::AtSubcontractor { .. } => subcontractor_value += val,
-            StockBucket::Quarantine
-            | StockBucket::InTransit
-            | StockBucket::Blocked
-            | StockBucket::SalesOrderEStock { .. }
-            | StockBucket::VendorConsignmentKStock { .. }
-            | StockBucket::CustomerReturns => {}
-        }
-        positions.push(json!({
-            "company": pos.key.company.as_str(),
-            "plant": pos.key.plant.as_str(),
-            "storage_location": pos.key.storage_location.as_str(),
-            "part_id": pos.key.part_id.as_str(),
-            "bucket": pos.key.bucket,
-            "lot_id": pos.key.lot_id,
-            "serial_no": pos.key.serial_no,
-            "base_unit": pos.base_unit,
-            "on_hand": pos.on_hand.to_string(),
-            "reserved": pos.reserved.to_string(),
-            "available": pos.available().to_string(),
-            "total_value": val.to_string(),
-            "unit_cost": pos.average_unit_cost().map(|d| d.to_string()),
-            "valuation_method": pos.valuation_method,
-            "layers": pos.layers,
-        }));
     }
 
     ok_v2(json!({
         "company": company.as_str(),
         "plant_filter": plant_filter,
         "position_count": positions.len(),
+        "remnant_count": remnant_count,
         "total_value": total_value.to_string(),
         "unrestricted_value": unrestricted_value.to_string(),
+        "remnant_value": remnant_value.to_string(),
         "project_q_stock_value": project_q_value.to_string(),
         "at_subcontractor_value": subcontractor_value.to_string(),
         "positions": positions,
+        "unified_positions": unified_positions,
     }))
 }
 
@@ -554,6 +844,10 @@ pub struct PostMovementBody {
     pub reference: Option<String>,
     #[serde(default)]
     pub order_id: Option<String>,
+    #[serde(default)]
+    pub po_id: Option<String>,
+    #[serde(default)]
+    pub so_id: Option<String>,
     #[serde(default)]
     pub wbs_id: Option<String>,
     #[serde(default)]
@@ -688,12 +982,82 @@ pub async fn post_ledger_movement(
         }
     }
 
+    let linked_order_id = req
+        .order_id
+        .or(req.po_id)
+        .or(req.so_id)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // Pre-validate against MasterStore open order quantities when `order_id` is supplied on
+    // `101` (PO GR), `101-WO` (WO FG receipt), or `601` (SO GI) so raw ledger movements NEVER
+    // over-receive/over-ship or silently create 2× phantom MRP supply!
+    if let Some(ref oid) = linked_order_id {
+        match mvt_type {
+            MovementType::GoodsReceiptPo => {
+                if let Some(po_rec) = db
+                    .with_reader(|conn| Ok(MasterStore::get::<PurchaseOrderRecord>(conn, oid)?.map(|s| s.data)))
+                    .map_err(map_erp_err_v2)?
+                    && po_rec.company == company
+                {
+                    let open_qty: Decimal = po_rec
+                        .lines
+                        .iter()
+                        .filter(|l| l.item_id == part_id)
+                        .map(|l| (l.qty_ordered - l.qty_received).max(Decimal::ZERO))
+                        .sum();
+                    if open_qty > Decimal::ZERO && qty_val > open_qty {
+                        return Err(ApiV2Err::validation(format!(
+                            "PO '{oid}' goods receipt qty ({qty_val}) exceeds open unreceived qty ({open_qty}) for part '{}'",
+                            part_id.as_str()
+                        )));
+                    }
+                }
+            }
+            MovementType::GoodsReceiptFromOrder => {
+                if let Some(wo_rec) = db
+                    .with_reader(|conn| Ok(MasterStore::get::<WorkOrderRecord>(conn, oid)?.map(|s| s.data)))
+                    .map_err(map_erp_err_v2)?
+                    && wo_rec.company == company
+                {
+                    let open_qty = (wo_rec.qty_ordered - wo_rec.qty_completed).max(Decimal::ZERO);
+                    if open_qty > Decimal::ZERO && qty_val > open_qty {
+                        return Err(ApiV2Err::validation(format!(
+                            "WO '{oid}' FG receipt qty ({qty_val}) exceeds open remaining qty ({open_qty})"
+                        )));
+                    }
+                }
+            }
+            MovementType::SalesDelivery => {
+                if let Some(so_rec) = db
+                    .with_reader(|conn| Ok(MasterStore::get::<SalesOrderRecord>(conn, oid)?.map(|s| s.data)))
+                    .map_err(map_erp_err_v2)?
+                    && so_rec.company == company
+                {
+                    let open_qty: Decimal = so_rec
+                        .lines
+                        .iter()
+                        .filter(|l| l.item_id == part_id)
+                        .map(|l| (l.qty_ordered - l.qty_shipped).max(Decimal::ZERO))
+                        .sum();
+                    if open_qty > Decimal::ZERO && qty_val > open_qty {
+                        return Err(ApiV2Err::validation(format!(
+                            "SO '{oid}' shipment qty ({qty_val}) exceeds open unshipped qty ({open_qty}) for part '{}'",
+                            part_id.as_str()
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     let movement = MovementRequest {
         movement_type: mvt_type,
         company: company.clone(),
         plant: plant.clone(),
         storage_location: StorageLocation::new(req.storage_location),
-        part_id,
+        part_id: part_id.clone(),
         qty: Qty::new(qty_val, unit),
         posting_date,
         occurred_at: None,
@@ -709,7 +1073,7 @@ pub async fn post_ledger_movement(
         reference: req
             .reference
             .unwrap_or_else(|| format!("MVT-{}", mvt_type.sap_code())),
-        order_id: req.order_id,
+        order_id: linked_order_id.clone(),
         planned_qty: None,
         wbs_id: req.wbs_id.map(WbsId::new),
         cost_center: req.cost_center.map(CostCenter::new),
@@ -730,6 +1094,96 @@ pub async fn post_ledger_movement(
     let res = LedgerService::post_movement(db.as_ref(), &principal.actor, &policy, movement)
         .map_err(map_erp_err_v2)?;
 
+    // Mirror open order quantities in MasterStore atomically when `order_id` was supplied on
+    // `101` / `101-WO` / `601` to eliminate 2× phantom supply/demand in MRP!
+    let mut order_synced = false;
+    if let Some(ref oid) = linked_order_id {
+        match mvt_type {
+            MovementType::GoodsReceiptPo => {
+                let _ = db.with_writer_tx(|tx| {
+                    if let Some(mut stored) = MasterStore::get::<PurchaseOrderRecord>(tx, oid)?
+                        && stored.data.company == company
+                    {
+                        let mut rem = qty_val;
+                        for line in &mut stored.data.lines {
+                            if line.item_id == part_id && rem > Decimal::ZERO {
+                                let open = (line.qty_ordered - line.qty_received).max(Decimal::ZERO);
+                                let take = rem.min(open);
+                                if take > Decimal::ZERO {
+                                    line.qty_received += take;
+                                    rem -= take;
+                                }
+                            }
+                        }
+                        if stored
+                            .data
+                            .lines
+                            .iter()
+                            .all(|l| l.qty_received >= l.qty_ordered)
+                        {
+                            stored.data.status = PurchaseOrderStatus::Received;
+                        } else if stored.data.lines.iter().any(|l| l.qty_received > Decimal::ZERO) {
+                            stored.data.status = PurchaseOrderStatus::PartiallyReceived;
+                        }
+                        let _ = MasterStore::update(tx, &stored.data, stored.version);
+                        order_synced = true;
+                    }
+                    Ok(())
+                });
+            }
+            MovementType::GoodsReceiptFromOrder => {
+                let _ = db.with_writer_tx(|tx| {
+                    if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, oid)?
+                        && stored.data.company == company
+                    {
+                        stored.data.qty_completed += qty_val;
+                        if stored.data.qty_completed >= stored.data.qty_ordered {
+                            stored.data.status = MasterWorkOrderStatus::Completed;
+                        } else {
+                            stored.data.status = MasterWorkOrderStatus::InProgress;
+                        }
+                        let _ = MasterStore::update(tx, &stored.data, stored.version);
+                        order_synced = true;
+                    }
+                    Ok(())
+                });
+            }
+            MovementType::SalesDelivery => {
+                let _ = db.with_writer_tx(|tx| {
+                    if let Some(mut stored) = MasterStore::get::<SalesOrderRecord>(tx, oid)?
+                        && stored.data.company == company
+                    {
+                        let mut rem = qty_val;
+                        for line in &mut stored.data.lines {
+                            if line.item_id == part_id && rem > Decimal::ZERO {
+                                let open = (line.qty_ordered - line.qty_shipped).max(Decimal::ZERO);
+                                let take = rem.min(open);
+                                if take > Decimal::ZERO {
+                                    line.qty_shipped += take;
+                                    rem -= take;
+                                }
+                            }
+                        }
+                        if stored
+                            .data
+                            .lines
+                            .iter()
+                            .all(|l| l.qty_shipped >= l.qty_ordered)
+                        {
+                            stored.data.status = MasterSalesOrderStatus::Shipped;
+                        } else if stored.data.lines.iter().any(|l| l.qty_shipped > Decimal::ZERO) {
+                            stored.data.status = MasterSalesOrderStatus::PartiallyShipped;
+                        }
+                        let _ = MasterStore::update(tx, &stored.data, stored.version);
+                        order_synced = true;
+                    }
+                    Ok(())
+                });
+            }
+            _ => {}
+        }
+    }
+
     state.publish_tenant_event(
         &tenant,
         json!({
@@ -737,6 +1191,7 @@ pub async fn post_ledger_movement(
             "company": company.as_str(),
             "sap_code": mvt_type.sap_code(),
             "stock_event_id": res.stock_event_id,
+            "order_synced": order_synced,
             "actor": principal.actor.id,
         }),
     );
@@ -750,6 +1205,7 @@ pub async fn post_ledger_movement(
         "base_qty": res.base_qty,
         "total_value": res.total_value,
         "variance": res.variance,
+        "order_synced": order_synced,
     }))
 }
 
@@ -1283,27 +1739,32 @@ pub async fn post_mes_clock(
             .map_err(map_erp_err_v2)?;
     }
 
-    // Auto-register station if supplied and not yet registered in MES.
-    if let Some(st_id) = station_opt
-        && mes.station(st_id).is_none()
-    {
-        let wc_id = routing_opt
-            .as_ref()
-            .and_then(|r| r.operation(op_seq))
-            .map(|o| o.work_center_id.clone())
-            .unwrap_or_else(|| WorkCenterId::new(format!("WC-{}-SHOP", order.plant.as_str())));
-        let station = MesStation::new(
-            st_id.clone(),
-            order.company.clone(),
-            order.plant.clone(),
-            wc_id,
-            req.station_name
-                .clone()
-                .unwrap_or_else(|| format!("Station {}", st_id.as_str())),
-            true,
-        );
-        mes.register_station(db.as_ref(), &principal.actor, station)
-            .map_err(map_erp_err_v2)?;
+    // Auto-register station if supplied and not yet registered in MES, and sign in
+    // the authenticated human operator when the kiosk station has no active login.
+    if let Some(st_id) = station_opt {
+        if mes.station(st_id).is_none() {
+            let wc_id = routing_opt
+                .as_ref()
+                .and_then(|r| r.operation(op_seq))
+                .map(|o| o.work_center_id.clone())
+                .unwrap_or_else(|| WorkCenterId::new(format!("WC-{}-SHOP", order.plant.as_str())));
+            let station = MesStation::new(
+                st_id.clone(),
+                order.company.clone(),
+                order.plant.clone(),
+                wc_id,
+                req.station_name
+                    .clone()
+                    .unwrap_or_else(|| format!("Station {}", st_id.as_str())),
+                true,
+            );
+            mes.register_station(db.as_ref(), &principal.actor, station)
+                .map_err(map_erp_err_v2)?;
+        }
+        if mes.station(st_id).is_some_and(|s| s.active_operator.is_none()) {
+            mes.station_login(db.as_ref(), &principal.actor, st_id, Utc::now())
+                .map_err(map_erp_err_v2)?;
+        }
     }
 
     let response_data = match req.clock {
@@ -1385,6 +1846,8 @@ pub async fn post_mes_clock(
                 Some(&out.work_order.plant),
                 &out.journal_entries,
             )?;
+            // Mirror updated completed_qty, scrapped_qty, absorbed labor/overhead, and status to MasterStore!
+            sync_wo_to_master(&db, &ops, &out.work_order);
             json!({
                 "action": "complete_operation",
                 "execution": out.execution,
@@ -1609,17 +2072,6 @@ pub async fn get_work_order_costing(
 // 6. Mutually Exclusive Qty-Break Job Quote Matrix (Qty 1 / 5 / 10 / 25)
 // ============================================================================
 
-#[derive(Debug, Deserialize)]
-pub struct QuoteMatrixRequest {
-    #[serde(default)]
-    pub company: Option<String>,
-    #[serde(flatten)]
-    pub model: JobQuoteCostModel,
-    /// Quantity tiers to evaluate independently (defaults to `[1, 5, 10, 25]`).
-    #[serde(default = "default_qty_breaks")]
-    pub quantities: Vec<u32>,
-}
-
 fn default_qty_breaks() -> Vec<u32> {
     vec![1, 5, 10, 25]
 }
@@ -1627,6 +2079,8 @@ fn default_qty_breaks() -> Vec<u32> {
 /// `POST /api/v2/tenants/{tenant}/sales/quote-matrix`
 ///
 /// Evaluates mutually exclusive quantity-break tiers (e.g. Qty 1 / 5 / 10 / 25) via
+/// [`bomcad_sales::evaluate_qty_break_matrix_v2`] (for V2 cost models with FAI NRE, unattended
+/// spindle rates, tooling wear, and multi-step outside processing) OR backward-compatible V1
 /// [`bomcad_sales::evaluate_qty_break_matrix`] — NEVER summing across mutually exclusive tiers.
 pub async fn post_sales_quote_matrix(
     State(state): State<Arc<V2State>>,
@@ -1635,14 +2089,67 @@ pub async fn post_sales_quote_matrix(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
-    let req: QuoteMatrixRequest = parse_json_body(&body)?;
+    let mut payload: Value = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
-    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let req_co = payload
+        .get("company")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let company = resolve_company_code(&db, &principal, req_co.as_deref())?;
     enforce_tenant_read(&principal, &company)?;
 
-    let matrix = evaluate_qty_break_matrix(&req.model, &req.quantities).map_err(map_erp_err_v2)?;
+    let quantities: Vec<u32> = payload
+        .get("quantities")
+        .and_then(|v| serde_json::from_value::<Vec<u32>>(v.clone()).ok())
+        .filter(|q| !q.is_empty())
+        .unwrap_or_else(default_qty_breaks);
+
+    let is_v2 = payload.as_object().is_some_and(|obj| {
+        obj.contains_key("outside_process_min_lot_charge")
+            || obj.contains_key("material_scrap_factor")
+            || obj.contains_key("fai_nre_flat")
+            || obj.contains_key("unattended_spindle_minutes_per_pc")
+            || obj.contains_key("unattended_spindle_rate_per_hr")
+            || obj.contains_key("tooling_cost_per_part")
+            || obj.contains_key("extra_outside_processes")
+            || obj
+                .get("model_version")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("v2"))
+    });
+
+    if is_v2 {
+        // Normalize any V1 alias fields (`outside_process_min_lot`, `scrap_allowance_pct`) if mixed.
+        if let Some(obj) = payload.as_object_mut() {
+            if !obj.contains_key("outside_process_min_lot_charge")
+                && let Some(v) = obj.get("outside_process_min_lot").cloned()
+            {
+                obj.insert("outside_process_min_lot_charge".to_string(), v);
+            }
+            if !obj.contains_key("material_scrap_factor") {
+                let pct = obj
+                    .get("scrap_allowance_pct")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<Decimal>().ok())
+                    .unwrap_or(Decimal::ZERO);
+                obj.insert(
+                    "material_scrap_factor".to_string(),
+                    Value::String((pct / Decimal::from(100)).to_string()),
+                );
+            }
+        }
+        let model_v2: JobQuoteCostModelV2 = serde_json::from_value(payload)
+            .map_err(|e| ApiV2Err::validation(format!("invalid JobQuoteCostModelV2 payload: {e}")))?;
+        let matrix =
+            evaluate_qty_break_matrix_v2(&model_v2, &quantities).map_err(map_erp_err_v2)?;
+        return ok_v2(matrix);
+    }
+
+    let model_v1: JobQuoteCostModel = serde_json::from_value(payload)
+        .map_err(|e| ApiV2Err::validation(format!("invalid JobQuoteCostModel payload: {e}")))?;
+    let matrix = evaluate_qty_break_matrix(&model_v1, &quantities).map_err(map_erp_err_v2)?;
     ok_v2(matrix)
 }
 
@@ -2077,4 +2584,3704 @@ pub async fn post_resolve_breakdown(
         "resolution": resolution,
         "seq": last_seq,
     }))
+}
+
+// ============================================================================
+// 8. Section 5 Atomic Execution Routes (MES, Work Orders, Procure, Sales, Quotes, WMS)
+// ============================================================================
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum FlexDec {
+    Str(String),
+    Float(f64),
+    Int(i64),
+}
+
+impl FlexDec {
+    fn parse(&self, field: &str) -> Result<Decimal, ApiV2Err> {
+        match self {
+            Self::Str(s) => s.trim().parse::<Decimal>().map_err(|_| {
+                ApiV2Err::validation(format!("invalid decimal '{}' for '{field}'", s.trim()))
+            }),
+            Self::Float(f) => {
+                if !f.is_finite() {
+                    return Err(ApiV2Err::validation(format!(
+                        "non-finite number for '{field}'"
+                    )));
+                }
+                Decimal::try_from(*f)
+                    .map_err(|_| ApiV2Err::validation(format!("invalid decimal for '{field}'")))
+            }
+            Self::Int(n) => Ok(Decimal::from(*n)),
+        }
+    }
+}
+
+fn company_branding_ops(db: &TenantDb, company: &CompanyCode) -> Result<CompanyBranding, ApiV2Err> {
+    let rec = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?.map(|s| s.data))
+        })
+        .map_err(map_erp_err_v2)?;
+    Ok(match rec {
+        Some(c) => CompanyBranding {
+            legal_name: if c.legal_name.trim().is_empty() {
+                c.company_code.as_str().to_string()
+            } else {
+                c.legal_name
+            },
+            street: c.street,
+            city: c.city,
+            state: c.state,
+            postal_code: c.postal_code,
+            country_iso2: if c.country_iso2.trim().is_empty() {
+                "US".to_string()
+            } else {
+                c.country_iso2
+            },
+            phone: c.phone.unwrap_or_default(),
+            email: c.email.unwrap_or_default(),
+            website: c.website.unwrap_or_default(),
+            tax_id: c.tax_id,
+            remit_to_note: c.remit_to_note.unwrap_or_default(),
+            logo_png_base64: c.logo_base64,
+            show_barcode: c.show_barcode,
+        },
+        None => CompanyBranding::minimal(company.as_str()),
+    })
+}
+
+fn ops_pdf_response(bytes: Vec<u8>, stem: &str) -> ApiV2Result {
+    let safe_stem: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let filename = format!("{}.pdf", safe_stem.trim_matches('-'));
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/pdf"),
+    );
+    if let Ok(cd) = HeaderValue::from_str(&format!("inline; filename=\"{filename}\"")) {
+        resp_headers.insert(header::CONTENT_DISPOSITION, cd);
+    }
+    if let Ok(sha_val) = HeaderValue::from_str(&sha) {
+        resp_headers.insert(HeaderName::from_static("x-bomcad-sha256"), sha_val);
+    }
+    Ok((StatusCode::OK, resp_headers, bytes).into_response())
+}
+
+// ----------------------------------------------------------------------------
+// 8.1 GET /mes/executions
+// ----------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct ListMesExecutionsQuery {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    work_order_id: Option<String>,
+}
+
+async fn get_mes_executions(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<ListMesExecutionsQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let wo_filter = query
+        .work_order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut mes = MesEngine::new("v2-mes-read");
+    mes.replay_from_store(db.as_ref(), Some(&company))
+        .map_err(map_erp_err_v2)?;
+
+    let executions: Vec<Value> = mes
+        .executions()
+        .values()
+        .filter(|ex| principal.actor.can_access_scope(&ex.company, Some(&ex.plant)))
+        .filter(|ex| wo_filter.is_none_or(|wo| ex.work_order_id.as_str() == wo))
+        .map(|ex| {
+            let phase_str = format!("{:?}", ex.active_phase).to_ascii_lowercase();
+            let unattended_mins =
+                (Decimal::from(ex.unattended_elapsed_secs) / Decimal::from(60)).round_dp(2);
+            json!({
+                "execution_id": format!("{}:{}", ex.work_order_id.as_str(), ex.routing_step_seq),
+                "work_order_id": ex.work_order_id.as_str(),
+                "routing_step_seq": ex.routing_step_seq,
+                "parent_serial": ex.parent_serial,
+                "company": ex.company.as_str(),
+                "plant": ex.plant.as_str(),
+                "station_id": ex.station_id.as_str(),
+                "operator_id": ex.operator_id,
+                "phase": phase_str,
+                "status": ex.status,
+                "good_qty": ex.good_qty.to_string(),
+                "scrap_qty": ex.scrap_qty.to_string(),
+                "setup_minutes": ex.actual_setup_minutes.to_string(),
+                "run_minutes": ex.actual_run_minutes.to_string(),
+                "unattended_spindle_minutes": unattended_mins.to_string(),
+                "labor_minutes": ex.actual_labor_minutes.to_string(),
+                "machine_minutes": ex.actual_machine_minutes.to_string(),
+                "started_at": ex.started_at,
+                "completed_at": ex.completed_at,
+                "efficiency_pct": ex.labor_efficiency_pct.map(|d| d.to_string()),
+                "machine_efficiency_pct": ex.machine_efficiency_pct.map(|d| d.to_string()),
+            })
+        })
+        .collect();
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "executions": executions,
+    }))
+}
+
+// ----------------------------------------------------------------------------
+// 8.2 Work Orders: GET/POST /ops/work-orders & atomic lifecycle routes
+// ----------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct ListWorkOrdersQuery {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    plant: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateWorkOrderBody {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default, alias = "plant")]
+    plant_id: Option<String>,
+    #[serde(alias = "part_id")]
+    item_id: String,
+    #[serde(default = "default_rev_a_ops")]
+    revision: String,
+    qty_ordered: FlexDec,
+    #[serde(default)]
+    start_date: Option<String>,
+    #[serde(default)]
+    due_date: Option<String>,
+    #[serde(default)]
+    sales_order_id: Option<String>,
+    #[serde(default)]
+    wbs_id: Option<String>,
+    #[serde(default)]
+    bom_id: Option<String>,
+    #[serde(default)]
+    routing_id: Option<String>,
+    #[serde(default)]
+    cad_commit: Option<String>,
+    #[serde(default)]
+    quoted_total: Option<FlexDec>,
+    #[serde(default = "default_true_ops")]
+    auto_release: bool,
+}
+
+fn default_rev_a_ops() -> String {
+    "A".to_string()
+}
+
+fn default_true_ops() -> bool {
+    true
+}
+
+async fn get_ops_work_orders(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<ListWorkOrdersQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let plant_filter = query
+        .plant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let status_filter = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let ops = hydrate_ops_engine(&db, &company, "v2-ops-list")?;
+    let master_wos = list_all_master::<WorkOrderRecord>(&db, &company)?;
+    let mut merged: Vec<Value> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    for rec in master_wos {
+        if !principal
+            .actor
+            .can_access_scope(&rec.company, Some(&rec.plant_id))
+        {
+            continue;
+        }
+        if let Some(pl) = plant_filter
+            && rec.plant_id.as_str() != pl
+        {
+            continue;
+        }
+        seen.insert(rec.id.clone());
+        let ops_opt = ops.work_order(&WorkOrderId::new(&rec.id));
+        let eff_status = ops_opt
+            .map(|o| map_ops_wo_status_to_master(&ops, o))
+            .unwrap_or(rec.status);
+        if let Some(st) = status_filter
+            && !eff_status.as_str().eq_ignore_ascii_case(st)
+        {
+            continue;
+        }
+        let mut row = serde_json::to_value(&rec).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert("status".to_string(), json!(eff_status));
+            if let Some(o) = ops_opt {
+                obj.insert("qty_completed".to_string(), json!(o.completed_qty.to_string()));
+                obj.insert("qty_scrapped".to_string(), json!(o.scrapped_qty.to_string()));
+                obj.insert(
+                    "actual_material_cost".to_string(),
+                    json!(o.wip_material_cost.to_string()),
+                );
+                obj.insert(
+                    "actual_labor_cost".to_string(),
+                    json!(o.wip_labor_cost.to_string()),
+                );
+                obj.insert(
+                    "actual_overhead_cost".to_string(),
+                    json!(o.wip_machine_cost.to_string()),
+                );
+                obj.insert(
+                    "wip_balance".to_string(),
+                    json!(o.wip_functional_balance.to_string()),
+                );
+                obj.insert(
+                    "eco_hold".to_string(),
+                    json!(ops.eco_hold_for(&o.id)),
+                );
+            }
+        }
+        merged.push(row);
+    }
+
+    for wo in ops.work_orders().values() {
+        if seen.contains(wo.id.as_str()) {
+            continue;
+        }
+        if !principal
+            .actor
+            .can_access_scope(&wo.company, Some(&wo.plant))
+        {
+            continue;
+        }
+        if let Some(pl) = plant_filter
+            && wo.plant.as_str() != pl
+        {
+            continue;
+        }
+        let st = map_ops_wo_status_to_master(&ops, wo);
+        if let Some(sf) = status_filter
+            && !st.as_str().eq_ignore_ascii_case(sf)
+        {
+            continue;
+        }
+        merged.push(json!({
+            "id": wo.id.as_str(),
+            "company": wo.company.as_str(),
+            "plant_id": wo.plant.as_str(),
+            "item_id": wo.part_id.as_str(),
+            "revision": wo.revision.as_str(),
+            "qty_ordered": wo.planned_qty.value.to_string(),
+            "qty_completed": wo.completed_qty.to_string(),
+            "qty_scrapped": wo.scrapped_qty.to_string(),
+            "start_date": wo.planned_start.to_string(),
+            "due_date": wo.planned_due.to_string(),
+            "routing_id": wo.routing_id.as_str(),
+            "wbs_id": wo.wbs_id,
+            "status": st,
+            "actual_material_cost": wo.wip_material_cost.to_string(),
+            "actual_labor_cost": wo.wip_labor_cost.to_string(),
+            "actual_overhead_cost": wo.wip_machine_cost.to_string(),
+            "wip_balance": wo.wip_functional_balance.to_string(),
+        }));
+    }
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "work_orders": merged,
+    }))
+}
+
+async fn post_ops_create_work_order(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: CreateWorkOrderBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let plant = match req
+        .plant_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => PlantId::new(p),
+        None => default_plant_for_company(&db, &company)?,
+    };
+    enforce_tenant_write(
+        &principal,
+        &company,
+        Some(&plant),
+        Permission::ReleaseProduction,
+    )?;
+
+    let item_str = req.item_id.trim();
+    if item_str.is_empty() {
+        return Err(ApiV2Err::validation("item_id must not be empty"));
+    }
+    let qty_ordered = req.qty_ordered.parse("qty_ordered")?;
+    if qty_ordered <= Decimal::ZERO {
+        return Err(ApiV2Err::validation("qty_ordered must be positive"));
+    }
+    let today = Utc::now().date_naive();
+    let start_date = parse_date_opt(req.start_date.as_deref(), "start_date")?.unwrap_or(today);
+    let due_date = parse_date_opt(req.due_date.as_deref(), "due_date")?
+        .unwrap_or(start_date + chrono::Duration::days(7));
+    if due_date < start_date {
+        return Err(ApiV2Err::validation("due_date cannot precede start_date"));
+    }
+
+    let wo_id_str = match req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => explicit.to_string(),
+        None => {
+            let seq = db
+                .next_sequence(&format!("WO-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            format!("WO-{}-{seq:04}", start_date.format("%Y"))
+        }
+    };
+    let wo_id = WorkOrderId::new(&wo_id_str);
+    let part_id = PartId::new(item_str);
+    let revision = Revision::new(if req.revision.trim().is_empty() {
+        "A"
+    } else {
+        req.revision.trim()
+    });
+    let currency = company_currency(&db, &company)?;
+    let quoted_total = match req.quoted_total {
+        Some(v) => Some(v.parse("quoted_total")?),
+        None => None,
+    };
+
+    let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-wo")?;
+    let routing_id = resolve_real_routing_for_wo(
+        &db,
+        &mut ops,
+        &company,
+        &plant,
+        &part_id,
+        &revision,
+        req.routing_id.as_deref(),
+        None,
+    )?;
+    let reservations = build_wo_reservations_from_bom(
+        &db,
+        &company,
+        &part_id,
+        req.bom_id.as_deref(),
+        qty_ordered,
+    )?;
+    let item_std_cost = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<ItemRecord>(conn, part_id.as_str())?
+                .map(|i| i.data.standard_unit_cost_6dp)
+                .filter(|c| *c > Decimal::ZERO))
+        })
+        .map_err(map_erp_err_v2)?;
+
+    let created = ops
+        .create_work_order(
+            db.as_ref(),
+            &principal.actor,
+            CreateWorkOrderInput {
+                id: wo_id.clone(),
+                company: company.clone(),
+                plant: plant.clone(),
+                part_id: part_id.clone(),
+                revision: revision.clone(),
+                planned_qty: Qty::new(qty_ordered, Unit::Ea),
+                routing_id: routing_id.clone(),
+                wbs_id: req.wbs_id.clone().map(WbsId::new),
+                currency,
+                functional_currency: currency,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: item_std_cost,
+                planned_start: start_date,
+                planned_due: due_date,
+                git_commit: req.cad_commit.clone(),
+                reservations,
+            },
+        )
+        .map_err(map_erp_err_v2)?;
+
+    let order = if req.auto_release {
+        ops.release_work_order(db.as_ref(), &principal.actor, &created.order.id, start_date)
+            .map_err(map_erp_err_v2)?
+            .order
+    } else {
+        created.order
+    };
+
+    if let Some(qt) = quoted_total
+        && qt > Decimal::ZERO
+    {
+        let _ = ops.link_quoted_revenue(db.as_ref(), &principal.actor, &order.id, qt, None, None);
+    }
+
+    let master_rec = WorkOrderRecord {
+        id: wo_id_str.clone(),
+        company: company.clone(),
+        plant_id: plant.clone(),
+        item_id: part_id,
+        revision,
+        qty_ordered,
+        qty_completed: Decimal::ZERO,
+        qty_scrapped: Decimal::ZERO,
+        qty_remake: Decimal::ZERO,
+        sales_order_id: req.sales_order_id,
+        wbs_id: req.wbs_id.map(WbsId::new),
+        bom_id: req.bom_id,
+        routing_id: Some(routing_id.as_str().to_string()),
+        start_date,
+        due_date,
+        status: map_ops_wo_status_to_master(&ops, &order),
+        cad_commit: req.cad_commit,
+        quoted_total,
+        actual_material_cost: Decimal::ZERO,
+        actual_labor_cost: Decimal::ZERO,
+        actual_overhead_cost: Decimal::ZERO,
+        actual_outside_cost: Decimal::ZERO,
+        actual_scrap_cost: Decimal::ZERO,
+    };
+    db.with_writer_tx(|tx| {
+        if let Some(existing) = MasterStore::get::<WorkOrderRecord>(tx, &master_rec.id)? {
+            MasterStore::update(tx, &master_rec, existing.version)?;
+        } else {
+            MasterStore::create(tx, &master_rec)?;
+        }
+        Ok(())
+    })
+    .map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "wo.created",
+            "company": company.as_str(),
+            "work_order_id": wo_id_str,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "work_order": order,
+        "record": master_rec,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct KitLineInput {
+    #[serde(alias = "part_id")]
+    item_id: String,
+    qty: FlexDec,
+    #[serde(default)]
+    lot_id: Option<String>,
+    #[serde(default)]
+    unit_cost: Option<FlexDec>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KitWorkOrderBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    posting_date: Option<String>,
+    #[serde(default = "default_sloc")]
+    storage_location: String,
+    #[serde(default)]
+    lines: Vec<KitLineInput>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/ops/work-orders/{id}/kit`
+async fn post_ops_kit_work_order(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, wo_id_str)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: KitWorkOrderBody = if body.is_empty() {
+        KitWorkOrderBody::default()
+    } else {
+        parse_json_body(&body)?
+    };
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let wo_id = WorkOrderId::new(&wo_id_str);
+
+    let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-kit")?;
+    let order = ensure_wo_in_ops(&db, &mut ops, &principal.actor, &company, &wo_id, None)?;
+    enforce_tenant_write(&principal, &order.company, Some(&order.plant), Permission::PostStock)?;
+
+    let issue_date =
+        parse_date_opt(req.posting_date.as_deref(), "posting_date")?.unwrap_or_else(|| Utc::now().date_naive());
+    let policy = build_tenant_ledger_policy(&db, &order.company, "v2-ops-kit")?;
+
+    // Determine lines to issue: explicit caller lines OR remaining WO BOM reservations.
+    let target_lines: Vec<(PartId, Decimal, Option<LotId>, Option<Decimal>, Unit)> =
+        if !req.lines.is_empty() {
+            let mut out = Vec::with_capacity(req.lines.len());
+            for l in req.lines {
+                let pid = PartId::new(l.item_id.trim());
+                let q = l.qty.parse("qty")?;
+                let uc = match l.unit_cost {
+                    Some(v) => Some(v.parse("unit_cost")?),
+                    None => None,
+                };
+                let unit = policy.part_config_for(&order.company, &pid).base_unit;
+                out.push((pid, q, l.lot_id.map(LotId::new), uc, unit));
+            }
+            out
+        } else {
+            order
+                .reservations
+                .iter()
+                .filter_map(|r| {
+                    let rem = (r.required_qty.value - r.issued_qty).max(Decimal::ZERO);
+                    (rem > Decimal::ZERO).then_some((
+                        r.part_id.clone(),
+                        rem,
+                        None,
+                        Some(r.unit_standard_cost),
+                        r.required_qty.unit,
+                    ))
+                })
+                .collect()
+        };
+
+    if target_lines.is_empty() {
+        return Err(ApiV2Err::validation(format!(
+            "work order '{wo_id_str}' has no BOM reservations or explicit kit lines to issue"
+        )));
+    }
+
+    // Post real SAP `261` GoodsIssueToOrder movements for each component line (StockLedger + WIP GL).
+    let mut stock_event_ids = Vec::new();
+    let mut ledger_jes = Vec::new();
+    let mut kit_lines_for_ops = Vec::new();
+    let mut any_posted_via_ledger = false;
+    let mut all_posted_via_ledger = true;
+
+    let res_parts: BTreeSet<PartId> = order
+        .reservations
+        .iter()
+        .map(|r| r.part_id.clone())
+        .collect();
+
+    for (pid, qty, lot_opt, uc_opt, unit) in &target_lines {
+        let bucket = match &order.wbs_id {
+            Some(wbs) => StockBucket::ProjectQStock(wbs.clone()),
+            None => StockBucket::Unrestricted,
+        };
+        let mut mvt = MovementRequest {
+            movement_type: MovementType::GoodsIssueToOrder,
+            company: order.company.clone(),
+            plant: order.plant.clone(),
+            storage_location: StorageLocation::new(&req.storage_location),
+            part_id: pid.clone(),
+            qty: Qty::new(*qty, *unit),
+            posting_date: issue_date,
+            occurred_at: None,
+            bucket,
+            dest_plant: None,
+            dest_storage_location: None,
+            dest_bucket: None,
+            unit_cost: *uc_opt,
+            currency: Some(order.currency),
+            fx_rate: None,
+            lot_id: lot_opt.clone(),
+            serial_no: None,
+            reference: format!("KIT-{wo_id_str}"),
+            order_id: Some(wo_id_str.clone()),
+            planned_qty: None,
+            wbs_id: order.wbs_id.clone(),
+            cost_center: None,
+            partner_company: None,
+            source_plant: None,
+            source_storage_location: None,
+            consume_reservation: false,
+            reason: Some(format!("Kit issue to WO {wo_id_str}")),
+            git_commit: None,
+            correlation_id: None,
+            reverses_event_id: None,
+            service_fee_total: None,
+            dest_inventory_class: None,
+            target_layer_id: None,
+        };
+        // Try WBS Q-Stock first if WBS-bound, else fallback to Unrestricted.
+        let mvt_res = match LedgerService::post_movement(db.as_ref(), &principal.actor, &policy, mvt.clone()) {
+            Ok(r) => Ok(r),
+            Err(_) if mvt.bucket != StockBucket::Unrestricted => {
+                mvt.bucket = StockBucket::Unrestricted;
+                LedgerService::post_movement(db.as_ref(), &principal.actor, &policy, mvt)
+            }
+            Err(e) => Err(e),
+        };
+
+        let resolved_uc = match mvt_res {
+            Ok(r) => {
+                any_posted_via_ledger = true;
+                stock_event_ids.push(r.stock_event_id);
+                let total_amt = r.total_value.amount;
+                if let Some(je) = r.journal_entry {
+                    ledger_jes.push(je);
+                }
+                if *qty > Decimal::ZERO && total_amt > Decimal::ZERO {
+                    Some((total_amt / *qty).round_dp(6))
+                } else {
+                    *uc_opt
+                }
+            }
+            Err(_) => {
+                all_posted_via_ledger = false;
+                *uc_opt
+            }
+        };
+
+        if res_parts.contains(pid) {
+            kit_lines_for_ops.push(KitIssueLine {
+                part_id: pid.clone(),
+                qty: *qty,
+                actual_unit_cost: resolved_uc,
+            });
+        }
+    }
+
+    if !any_posted_via_ledger && kit_lines_for_ops.is_empty() {
+        return Err(ApiV2Err::validation(format!(
+            "insufficient stock in StockLedger and no matching BOM reservation for kit lines on WO '{wo_id_str}'"
+        )));
+    }
+
+    let final_order = if !kit_lines_for_ops.is_empty() {
+        let out = ops
+            .issue_kit(
+                db.as_ref(),
+                &principal.actor,
+                &wo_id,
+                issue_date,
+                Some(kit_lines_for_ops),
+            )
+            .map_err(map_erp_err_v2)?;
+        if !all_posted_via_ledger {
+            append_journal_entries_to_db(
+                &db,
+                &principal.actor.id,
+                "v2-ops-kit",
+                Some(&out.order.plant),
+                &out.journal_entries,
+            )?;
+            ledger_jes.extend(out.journal_entries);
+        }
+        sync_wo_to_master(&db, &ops, &out.order);
+        out.order
+    } else {
+        // Explicit ad-hoc component lines not on BOM reservations: update MasterStore WIP material cost.
+        let issued_val: Decimal = ledger_jes
+            .iter()
+            .flat_map(|je| je.lines.iter())
+            .filter(|l| l.account.as_str() == "1310")
+            .map(|l| l.debit)
+            .sum();
+        let _ = db.with_writer_tx(|tx| {
+            if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, &wo_id_str)? {
+                stored.data.actual_material_cost += issued_val;
+                if matches!(
+                    stored.data.status,
+                    MasterWorkOrderStatus::Planned | MasterWorkOrderStatus::Released
+                ) {
+                    stored.data.status = MasterWorkOrderStatus::InProgress;
+                }
+                let _ = MasterStore::update(tx, &stored.data, stored.version);
+            }
+            Ok(())
+        });
+        order
+    };
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "wo.kitted",
+            "company": company.as_str(),
+            "work_order_id": wo_id_str,
+            "stock_event_count": stock_event_ids.len(),
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "work_order": final_order,
+        "stock_event_ids": stock_event_ids,
+        "journal_entries": ledger_jes,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkOrderRemnantReturnBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    remnant_id: Option<String>,
+    #[serde(default)]
+    part_id: Option<String>,
+    #[serde(alias = "returned_length_in")]
+    remaining_length_in: FlexDec,
+    #[serde(default)]
+    unit_cost_per_in: Option<FlexDec>,
+    #[serde(default)]
+    rack_location: Option<String>,
+    #[serde(default)]
+    return_date: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/ops/work-orders/{id}/remnant-return`
+async fn post_ops_remnant_return(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, wo_id_str)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: WorkOrderRemnantReturnBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let wo_id = WorkOrderId::new(&wo_id_str);
+
+    let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-remnant")?;
+    let order = ensure_wo_in_ops(&db, &mut ops, &principal.actor, &company, &wo_id, None)?;
+    enforce_tenant_write(&principal, &order.company, Some(&order.plant), Permission::PostStock)?;
+
+    let returned_len = req.remaining_length_in.parse("remaining_length_in")?;
+    if returned_len <= Decimal::ZERO {
+        return Err(ApiV2Err::validation("remaining_length_in must be positive"));
+    }
+    let return_date =
+        parse_date_opt(req.return_date.as_deref(), "return_date")?.unwrap_or_else(|| Utc::now().date_naive());
+    let unit_cost_override = match req.unit_cost_per_in {
+        Some(v) => Some(v.parse("unit_cost_per_in")?),
+        None => None,
+    };
+
+    // Resolve `remnant_id` either explicitly or from prior `stock.remnant_cut` events for this WO.
+    let resolved_remnant_id = if let Some(rid) = req
+        .remnant_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(rid.to_string())
+    } else {
+        let cut_events = db
+            .query(&EventFilter {
+                company: Some(company.clone()),
+                aggregate_type: Some("remnant".to_string()),
+                event_type: Some("stock.remnant_cut".to_string()),
+                ..Default::default()
+            })
+            .map_err(map_erp_err_v2)?;
+        cut_events.into_iter().rev().find_map(|ev| {
+            (ev.payload.get("order_id").and_then(Value::as_str) == Some(wo_id_str.as_str()))
+                .then(|| ev.payload.get("remnant_id").and_then(Value::as_str).map(ToOwned::to_owned))
+                .flatten()
+        })
+    };
+
+    let mut remnant_result_json = Value::Null;
+    let mut posted_gl_via_remnant = false;
+    let mut part_for_ops = req
+        .part_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PartId::new)
+        .unwrap_or_else(|| order.part_id.clone());
+    let mut ops_unit_cost = unit_cost_override;
+    let mut remnant_lot_ref = resolved_remnant_id.clone();
+
+    if let Some(ref rid) = resolved_remnant_id {
+        let rem_res = RemnantService::return_remnant(
+            db.as_ref(),
+            &principal.actor,
+            "v2-ops-remnant",
+            ReturnRemnantRequest {
+                company: order.company.clone(),
+                remnant_id: rid.clone(),
+                order_id: wo_id_str.clone(),
+                returned_length_in: returned_len,
+                unit_cost_per_in_override: unit_cost_override,
+                posting_date: return_date,
+                reference: format!("REM-RET-{wo_id_str}"),
+                wbs_id: order.wbs_id.clone(),
+                rack_location_override: req.rack_location.clone(),
+            },
+        )
+        .map_err(map_erp_err_v2)?;
+        posted_gl_via_remnant = true;
+        part_for_ops = rem_res.remnant.part_id.clone();
+        ops_unit_cost = Some(rem_res.remnant.unit_cost_per_in);
+        remnant_lot_ref = Some(rem_res.remnant.remnant_id.clone());
+        remnant_result_json = json!({
+            "remnant": rem_res.remnant,
+            "returned_length_in": rem_res.returned_length_in.to_string(),
+            "credit_value": rem_res.credit_value,
+            "journal_entry": rem_res.journal_entry,
+        });
+    }
+
+    let ops_out = ops
+        .record_remnant_return(
+            db.as_ref(),
+            &principal.actor,
+            &wo_id,
+            RemnantReturnInput {
+                part_id: part_for_ops,
+                remnant_lot_id: remnant_lot_ref,
+                returned_qty: Qty::new(returned_len, Unit::In),
+                unit_cost: ops_unit_cost,
+                return_date,
+                note: req.notes,
+            },
+        )
+        .map_err(map_erp_err_v2)?;
+
+    if !posted_gl_via_remnant {
+        append_journal_entries_to_db(
+            &db,
+            &principal.actor.id,
+            "v2-ops-remnant",
+            Some(&ops_out.order.plant),
+            &ops_out.journal_entries,
+        )?;
+    }
+    sync_wo_to_master(&db, &ops, &ops_out.order);
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "wo.remnant_returned",
+            "company": company.as_str(),
+            "work_order_id": wo_id_str,
+            "returned_length_in": returned_len.to_string(),
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "work_order": ops_out.order,
+        "remnant_return": remnant_result_json,
+        "journal_entries": if posted_gl_via_remnant { Vec::new() } else { ops_out.journal_entries },
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct OutsideProcessSendBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    op_seq: Option<u32>,
+    vendor_id: String,
+    qty: FlexDec,
+    #[serde(default)]
+    transferred_wip_value: Option<FlexDec>,
+    #[serde(default)]
+    posting_date: Option<String>,
+    #[serde(default)]
+    po_id: Option<String>,
+    #[serde(default)]
+    process_spec: Option<String>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/ops/work-orders/{id}/outside-process/send`
+async fn post_ops_outside_process_send(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, wo_id_str)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: OutsideProcessSendBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let wo_id = WorkOrderId::new(&wo_id_str);
+
+    let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-sub")?;
+    let order = ensure_wo_in_ops(&db, &mut ops, &principal.actor, &company, &wo_id, req.op_seq)?;
+    enforce_tenant_write(&principal, &order.company, Some(&order.plant), Permission::PostStock)?;
+
+    let qty = req.qty.parse("qty")?;
+    let sent_date =
+        parse_date_opt(req.posting_date.as_deref(), "posting_date")?.unwrap_or_else(|| Utc::now().date_naive());
+    let op_seq = req.op_seq.unwrap_or_else(|| {
+        ops.routing(&order.routing_id)
+            .and_then(|r| r.operations.last().map(|o| o.seq))
+            .unwrap_or(10)
+    });
+    let wip_val = match req.transferred_wip_value {
+        Some(v) => v.parse("transferred_wip_value")?,
+        None => {
+            if order.wip_functional_balance > Decimal::ZERO && order.planned_qty.value > Decimal::ZERO {
+                ((order.wip_functional_balance / order.planned_qty.value) * qty).round_dp(2)
+            } else {
+                Decimal::ZERO
+            }
+        }
+    };
+
+    let out = ops
+        .send_to_outside_process(
+            db.as_ref(),
+            &principal.actor,
+            OutsideProcessSendInput {
+                work_order_id: wo_id.clone(),
+                seq: op_seq,
+                vendor_id: req.vendor_id.trim().to_string(),
+                qty,
+                transferred_wip_value: wip_val,
+                sent_date,
+                po_ref: req.po_id.clone(),
+                process_spec: req.process_spec.clone(),
+            },
+        )
+        .map_err(map_erp_err_v2)?;
+
+    append_journal_entries_to_db(
+        &db,
+        &principal.actor.id,
+        "v2-ops-sub",
+        Some(&out.order.plant),
+        &out.journal_entries,
+    )?;
+    sync_wo_to_master(&db, &ops, &out.order);
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "wo.outside_process_sent",
+            "company": company.as_str(),
+            "work_order_id": wo_id_str,
+            "vendor_id": req.vendor_id,
+            "sap_code": "541",
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "sap_code": "541",
+        "work_order": out.order,
+        "journal_entries": out.journal_entries,
+        "event_ids": out.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct OutsideProcessReceiveBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    op_seq: Option<u32>,
+    #[serde(default)]
+    vendor_id: Option<String>,
+    qty: FlexDec,
+    #[serde(default)]
+    unit_charge: Option<FlexDec>,
+    #[serde(default)]
+    outside_service_cost: Option<FlexDec>,
+    #[serde(default)]
+    posting_date: Option<String>,
+    #[serde(default)]
+    cert_ref: Option<String>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/ops/work-orders/{id}/outside-process/receive`
+async fn post_ops_outside_process_receive(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, wo_id_str)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: OutsideProcessReceiveBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let wo_id = WorkOrderId::new(&wo_id_str);
+
+    let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-sub")?;
+    let order = ensure_wo_in_ops(&db, &mut ops, &principal.actor, &company, &wo_id, req.op_seq)?;
+    enforce_tenant_write(&principal, &order.company, Some(&order.plant), Permission::PostStock)?;
+
+    let qty = req.qty.parse("qty")?;
+    let received_date =
+        parse_date_opt(req.posting_date.as_deref(), "posting_date")?.unwrap_or_else(|| Utc::now().date_naive());
+    let prior = ops.outside_process_records(&wo_id).to_vec();
+    let op_seq = req
+        .op_seq
+        .or_else(|| prior.last().map(|r| r.seq))
+        .unwrap_or(10);
+    let vendor_id = req
+        .vendor_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| prior.last().map(|r| r.vendor_id.clone()))
+        .ok_or_else(|| ApiV2Err::validation("vendor_id is required for outside-process receive"))?;
+
+    let service_cost = if let Some(tot) = req.outside_service_cost {
+        tot.parse("outside_service_cost")?
+    } else if let Some(uc) = req.unit_charge {
+        (uc.parse("unit_charge")? * qty).round_dp(2)
+    } else {
+        Decimal::ZERO
+    };
+
+    let out = ops
+        .receive_from_outside_process(
+            db.as_ref(),
+            &principal.actor,
+            OutsideProcessReceiptInput {
+                work_order_id: wo_id.clone(),
+                seq: op_seq,
+                vendor_id: vendor_id.clone(),
+                qty_received: qty,
+                outside_service_cost: service_cost,
+                release_wip_at_subcontractor: None,
+                received_date,
+                cert_ref: req.cert_ref,
+                vendor_invoice_ref: None,
+            },
+        )
+        .map_err(map_erp_err_v2)?;
+
+    append_journal_entries_to_db(
+        &db,
+        &principal.actor.id,
+        "v2-ops-sub",
+        Some(&out.order.plant),
+        &out.journal_entries,
+    )?;
+    sync_wo_to_master(&db, &ops, &out.order);
+    let _ = db.with_writer_tx(|tx| {
+        if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, &wo_id_str)? {
+            stored.data.actual_outside_cost += service_cost;
+            let _ = MasterStore::update(tx, &stored.data, stored.version);
+        }
+        Ok(())
+    });
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "wo.outside_process_received",
+            "company": company.as_str(),
+            "work_order_id": wo_id_str,
+            "vendor_id": vendor_id,
+            "sap_code": "101-SUB",
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "sap_code": "101-SUB",
+        "work_order": out.order,
+        "outside_service_cost": service_cost.to_string(),
+        "journal_entries": out.journal_entries,
+        "event_ids": out.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ConfirmWorkOrderBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default, alias = "op_seq")]
+    seq: Option<u32>,
+    #[serde(default)]
+    actual_setup_minutes: Option<FlexDec>,
+    #[serde(default)]
+    actual_run_minutes: Option<FlexDec>,
+    #[serde(default)]
+    actual_labor_minutes: Option<FlexDec>,
+    #[serde(default)]
+    actual_machine_minutes: Option<FlexDec>,
+    #[serde(default)]
+    good_qty: Option<FlexDec>,
+    #[serde(default)]
+    scrap_qty: Option<FlexDec>,
+    #[serde(default)]
+    scrap_reason: Option<String>,
+    #[serde(default)]
+    confirmed_at: Option<String>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/ops/work-orders/{id}/confirm`
+async fn post_ops_confirm_work_order(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, wo_id_str)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: ConfirmWorkOrderBody = if body.is_empty() {
+        ConfirmWorkOrderBody::default()
+    } else {
+        parse_json_body(&body)?
+    };
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let wo_id = WorkOrderId::new(&wo_id_str);
+
+    let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-confirm")?;
+    let order = ensure_wo_in_ops(&db, &mut ops, &principal.actor, &company, &wo_id, req.seq)?;
+    enforce_tenant_write(&principal, &order.company, Some(&order.plant), Permission::PostStock)?;
+
+    let seq = req.seq.unwrap_or_else(|| {
+        ops.routing(&order.routing_id)
+            .and_then(|r| r.operations.first().map(|o| o.seq))
+            .unwrap_or(10)
+    });
+    let setup_min = match req.actual_setup_minutes {
+        Some(v) => v.parse("actual_setup_minutes")?,
+        None => Decimal::ZERO,
+    };
+    let run_min = match req.actual_run_minutes {
+        Some(v) => v.parse("actual_run_minutes")?,
+        None => Decimal::ZERO,
+    };
+    let labor_min = match req.actual_labor_minutes {
+        Some(v) => v.parse("actual_labor_minutes")?,
+        None => setup_min + run_min,
+    };
+    let machine_min = match req.actual_machine_minutes {
+        Some(v) => v.parse("actual_machine_minutes")?,
+        None => run_min,
+    };
+    let good_qty = match req.good_qty {
+        Some(v) => v.parse("good_qty")?,
+        None => (order.planned_qty.value - order.completed_qty).max(Decimal::ZERO),
+    };
+    let scrap_qty = match req.scrap_qty {
+        Some(v) => v.parse("scrap_qty")?,
+        None => Decimal::ZERO,
+    };
+    let confirmed_at =
+        parse_date_opt(req.confirmed_at.as_deref(), "confirmed_at")?.unwrap_or_else(|| Utc::now().date_naive());
+
+    let out = ops
+        .confirm_operation(
+            db.as_ref(),
+            &principal.actor,
+            &wo_id,
+            OperationConfirmationInput {
+                seq,
+                actual_setup_minutes: setup_min,
+                actual_run_minutes: run_min,
+                actual_labor_minutes: labor_min,
+                actual_machine_minutes: machine_min,
+                good_qty,
+                scrap_qty,
+                scrap_reason: req.scrap_reason,
+                confirmed_at,
+            },
+        )
+        .map_err(map_erp_err_v2)?;
+
+    append_journal_entries_to_db(
+        &db,
+        &principal.actor.id,
+        "v2-ops-confirm",
+        Some(&out.order.plant),
+        &out.journal_entries,
+    )?;
+    sync_wo_to_master(&db, &ops, &out.order);
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "wo.operation_confirmed",
+            "company": company.as_str(),
+            "work_order_id": wo_id_str,
+            "seq": seq,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "work_order": out.order,
+        "journal_entries": out.journal_entries,
+        "event_ids": out.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CompleteWorkOrderBody {
+    #[serde(default)]
+    company: Option<String>,
+    good_qty: FlexDec,
+    #[serde(default)]
+    scrap_qty: Option<FlexDec>,
+    #[serde(default)]
+    completion_date: Option<String>,
+    #[serde(default = "default_sloc")]
+    storage_location: String,
+    #[serde(default)]
+    lot_id: Option<String>,
+    #[serde(default)]
+    backflush_remaining: Option<bool>,
+    #[serde(default)]
+    close_when_complete: Option<bool>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/ops/work-orders/{id}/complete`
+///
+/// Atomically completes production: receives Finished Goods into `StockLedger` (`101-WO`),
+/// settles WIP in `OpsEngine::complete_order`, optionally closes the WO when fully completed,
+/// and mirrors `qty_completed` & `status` to `MasterStore` so MRP never sees 2× phantom supply!
+async fn post_ops_complete_work_order(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, wo_id_str)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: CompleteWorkOrderBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let wo_id = WorkOrderId::new(&wo_id_str);
+
+    let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-complete")?;
+    let order = ensure_wo_in_ops(&db, &mut ops, &principal.actor, &company, &wo_id, None)?;
+    enforce_tenant_write(&principal, &order.company, Some(&order.plant), Permission::PostStock)?;
+
+    let good_qty = req.good_qty.parse("good_qty")?;
+    if good_qty <= Decimal::ZERO {
+        return Err(ApiV2Err::validation("good_qty must be positive"));
+    }
+    let scrap_qty = match req.scrap_qty {
+        Some(v) => v.parse("scrap_qty")?,
+        None => Decimal::ZERO,
+    };
+    let completion_date = parse_date_opt(req.completion_date.as_deref(), "completion_date")?
+        .unwrap_or_else(|| Utc::now().date_naive());
+
+    let out = ops
+        .complete_order(
+            db.as_ref(),
+            &principal.actor,
+            &wo_id,
+            CompleteOrderInput {
+                good_qty,
+                completion_date,
+                backflush_remaining: req.backflush_remaining.unwrap_or(false),
+            },
+        )
+        .map_err(map_erp_err_v2)?;
+
+    let fg_unit_cost = if good_qty > Decimal::ZERO && out.order.wip_completed_fg_cost > Decimal::ZERO {
+        (out.order.wip_completed_fg_cost / out.order.completed_qty.max(good_qty)).round_dp(6)
+    } else if out.order.standard_unit_cost > Decimal::ZERO {
+        out.order.standard_unit_cost
+    } else {
+        db.with_reader(|conn| {
+            Ok(MasterStore::get::<ItemRecord>(conn, out.order.part_id.as_str())?
+                .map(|i| i.data.standard_unit_cost_6dp)
+                .unwrap_or(Decimal::ZERO))
+        })
+        .map_err(map_erp_err_v2)?
+    };
+
+    // Post real `101-WO` Finished Goods receipt into `StockLedger` (which emits the single
+    // canonical `DR 1320 FG / CR 1310 WIP` GL entry alongside the FIFO FG layer).
+    let policy = build_tenant_ledger_policy(&db, &out.order.company, "v2-ops-complete")?;
+    let base_unit = policy
+        .part_config_for(&out.order.company, &out.order.part_id)
+        .base_unit;
+    let bucket = match &out.order.wbs_id {
+        Some(wbs) => StockBucket::ProjectQStock(wbs.clone()),
+        None => StockBucket::Unrestricted,
+    };
+    let mvt = MovementRequest {
+        movement_type: MovementType::GoodsReceiptFromOrder,
+        company: out.order.company.clone(),
+        plant: out.order.plant.clone(),
+        storage_location: StorageLocation::new(req.storage_location),
+        part_id: out.order.part_id.clone(),
+        qty: Qty::new(good_qty, base_unit),
+        posting_date: completion_date,
+        occurred_at: None,
+        bucket,
+        dest_plant: None,
+        dest_storage_location: None,
+        dest_bucket: None,
+        unit_cost: Some(fg_unit_cost),
+        currency: Some(out.order.currency),
+        fx_rate: None,
+        lot_id: req.lot_id.map(LotId::new),
+        serial_no: None,
+        reference: format!("FG-{wo_id_str}"),
+        order_id: Some(wo_id_str.clone()),
+        planned_qty: Some(out.order.planned_qty),
+        wbs_id: out.order.wbs_id.clone(),
+        cost_center: None,
+        partner_company: None,
+        source_plant: None,
+        source_storage_location: None,
+        consume_reservation: false,
+        reason: Some(format!("Work order {wo_id_str} completion FG receipt")),
+        git_commit: out.order.git_commit.clone(),
+        correlation_id: None,
+        reverses_event_id: None,
+        service_fee_total: None,
+        dest_inventory_class: Some(InventoryClass::FinishedGoods),
+        target_layer_id: None,
+    };
+    let mvt_res = LedgerService::post_movement(db.as_ref(), &principal.actor, &policy, mvt)
+        .map_err(map_erp_err_v2)?;
+
+    // Append any non-FG-receipt variance/backflush JEs from OpsEngine without duplicating DR 1320 / CR 1310.
+    let extra_jes: Vec<JournalEntry> = out
+        .journal_entries
+        .into_iter()
+        .filter(|je| {
+            let is_fg_settle = je
+                .lines
+                .iter()
+                .any(|l| l.account.as_str() == "1320" && l.debit > Decimal::ZERO)
+                && je
+                    .lines
+                    .iter()
+                    .any(|l| l.account.as_str() == "1310" && l.credit > Decimal::ZERO);
+            !is_fg_settle || mvt_res.journal_entry.is_none()
+        })
+        .collect();
+    append_journal_entries_to_db(
+        &db,
+        &principal.actor.id,
+        "v2-ops-complete",
+        Some(&out.order.plant),
+        &extra_jes,
+    )?;
+
+    let mut final_order = out.order;
+    if req.close_when_complete.unwrap_or(false)
+        && final_order.status == OpsWorkOrderStatus::Completed
+        && let Ok(closed) = ops.close_order(db.as_ref(), &principal.actor, &wo_id, completion_date)
+    {
+        append_journal_entries_to_db(
+            &db,
+            &principal.actor.id,
+            "v2-ops-complete",
+            Some(&closed.order.plant),
+            &closed.journal_entries,
+        )?;
+        final_order = closed.order;
+    }
+
+    sync_wo_to_master(&db, &ops, &final_order);
+    if scrap_qty > Decimal::ZERO {
+        let _ = db.with_writer_tx(|tx| {
+            if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, &wo_id_str)? {
+                stored.data.qty_scrapped += scrap_qty;
+                let _ = MasterStore::update(tx, &stored.data, stored.version);
+            }
+            Ok(())
+        });
+    }
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "wo.completed",
+            "company": company.as_str(),
+            "work_order_id": wo_id_str,
+            "good_qty": good_qty.to_string(),
+            "stock_event_id": mvt_res.stock_event_id,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "work_order": final_order,
+        "stock_event_id": mvt_res.stock_event_id,
+        "fg_journal_entry": mvt_res.journal_entry,
+        "extra_journal_entries": extra_jes,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RescheduleBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    start_date: Option<String>,
+    #[serde(default)]
+    due_date: Option<String>,
+    #[serde(default)]
+    expected_date: Option<String>,
+    #[serde(default)]
+    requested_date: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CancelBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn post_ops_reschedule_work_order(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, wo_id_str)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: RescheduleBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let wo_id = WorkOrderId::new(&wo_id_str);
+
+    let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-resched")?;
+    let order = ensure_wo_in_ops(&db, &mut ops, &principal.actor, &company, &wo_id, None)?;
+    enforce_tenant_write(
+        &principal,
+        &order.company,
+        Some(&order.plant),
+        Permission::ReleaseProduction,
+    )?;
+
+    let new_due = parse_date_opt(req.due_date.as_deref().or(req.expected_date.as_deref()), "due_date")?
+        .unwrap_or(order.planned_due);
+    let new_start = parse_date_opt(req.start_date.as_deref(), "start_date")?
+        .unwrap_or_else(|| order.planned_start.min(new_due));
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Rescheduled via API")
+        .to_string();
+
+    let out = ops
+        .reschedule_work_order(db.as_ref(), &principal.actor, &wo_id, new_start, new_due, reason)
+        .map_err(map_erp_err_v2)?;
+    sync_wo_to_master(&db, &ops, &out.order);
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "wo.rescheduled",
+            "company": company.as_str(),
+            "work_order_id": wo_id_str,
+            "start_date": new_start.to_string(),
+            "due_date": new_due.to_string(),
+            "actor": principal.actor.id,
+        }),
+    );
+
+    ok_v2(json!({ "work_order": out.order }))
+}
+
+async fn post_ops_cancel_work_order(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, wo_id_str)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: CancelBody = if body.is_empty() {
+        CancelBody::default()
+    } else {
+        parse_json_body(&body)?
+    };
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let wo_id = WorkOrderId::new(&wo_id_str);
+
+    let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-cancel")?;
+    let order = ensure_wo_in_ops(&db, &mut ops, &principal.actor, &company, &wo_id, None)?;
+    enforce_tenant_write(
+        &principal,
+        &order.company,
+        Some(&order.plant),
+        Permission::ReleaseProduction,
+    )?;
+
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Cancelled via API")
+        .to_string();
+    let out = ops
+        .cancel_work_order(
+            db.as_ref(),
+            &principal.actor,
+            &wo_id,
+            Utc::now().date_naive(),
+            reason,
+        )
+        .map_err(map_erp_err_v2)?;
+    sync_wo_to_master(&db, &ops, &out.order);
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "wo.cancelled",
+            "company": company.as_str(),
+            "work_order_id": wo_id_str,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    ok_v2(json!({ "work_order": out.order }))
+}
+
+// ----------------------------------------------------------------------------
+// 8.3 Procurement Atomic Execution: PO receive/reschedule/cancel & PR->PO
+// ----------------------------------------------------------------------------
+
+fn ensure_po_in_event_store(
+    db: &TenantDb,
+    actor: &bomcad_erp_core::Actor,
+    company: &CompanyCode,
+    po_id: &str,
+) -> Result<(PurchaseOrder, Option<PurchaseOrderRecord>), ApiV2Err> {
+    let master_opt = db
+        .with_reader(|conn| Ok(MasterStore::get::<PurchaseOrderRecord>(conn, po_id)?.map(|s| s.data)))
+        .map_err(map_erp_err_v2)?;
+
+    if let Ok(po) = PurchaseOrder::replay_from_store_for_company(db, company, po_id) {
+        return Ok((po, master_opt));
+    }
+
+    let Some(rec) = master_opt.clone() else {
+        return Err(ApiV2Err::not_found(format!(
+            "purchase order '{po_id}' not found"
+        )));
+    };
+    if &rec.company != company {
+        return Err(ApiV2Err::not_found(format!(
+            "purchase order '{po_id}' not found in company '{}'",
+            company.as_str()
+        )));
+    }
+    let lines: Vec<PoLine> = rec
+        .lines
+        .iter()
+        .map(|l| PoLine {
+            line_no: l.line_no,
+            part_id: l.item_id.clone(),
+            description: if l.description.trim().is_empty() {
+                l.item_id.as_str().to_string()
+            } else {
+                l.description.clone()
+            },
+            ordered_qty: l.qty_ordered,
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: l.unit,
+            unit_price: l.unit_cost,
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: rec.expected_date,
+        })
+        .collect();
+    let mut po = PurchaseOrder::draft(
+        &rec.id,
+        rec.company.clone(),
+        rec.plant_id.clone(),
+        rec.vendor_id.clone(),
+        rec.currency,
+        rec.currency,
+        Decimal::ONE,
+        None,
+        lines,
+        actor,
+        db,
+        "v2-procure",
+    )
+    .map_err(map_erp_err_v2)?;
+    let _ = po.approve(actor, db, "v2-procure");
+    Ok((po, master_opt))
+}
+
+#[derive(Debug, Deserialize)]
+struct ReceivePoLineBody {
+    po_line_no: u32,
+    quantity_received: FlexDec,
+    #[serde(default)]
+    lot_id: Option<String>,
+    #[serde(default)]
+    storage_location: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReceivePoBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    receipt_id: Option<String>,
+    #[serde(default)]
+    posting_date: Option<String>,
+    #[serde(default = "default_sloc")]
+    storage_location: String,
+    #[serde(default)]
+    delivery_note: Option<String>,
+    lines: Vec<ReceivePoLineBody>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/procure/purchase-orders/{id}/receive`
+///
+/// Atomic SAP `101` Goods Receipt: posts FIFO inventory layer + `DR 1300 / CR 2110 GR/IR` via
+/// [`LedgerService::post_movement`], records `po.received` via [`PurchaseOrder::receive_goods`],
+/// and updates `MasterStore::PurchaseOrderRecord` line `qty_received` & `status` (zero 2× supply!).
+async fn post_procure_receive_po(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, po_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: ReceivePoBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let (mut po, _master_opt) = ensure_po_in_event_store(&db, &principal.actor, &company, &po_id)?;
+    enforce_tenant_write(&principal, &po.company, Some(&po.plant), Permission::PostStock)?;
+
+    if po.status == bomcad_procure::PoStatus::Draft {
+        po.approve(&principal.actor, db.as_ref(), "v2-procure")
+            .map_err(map_erp_err_v2)?;
+    }
+
+    let receipt_date =
+        parse_date_opt(req.posting_date.as_deref(), "posting_date")?.unwrap_or_else(|| Utc::now().date_naive());
+    let gr_id = match req
+        .receipt_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => {
+            let seq = db
+                .next_sequence(&format!("GR-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            format!("GR-{}-{seq:04}", receipt_date.format("%Y"))
+        }
+    };
+
+    let mut gr_lines = Vec::with_capacity(req.lines.len());
+    for l in &req.lines {
+        gr_lines.push(GoodsReceiptLineInput {
+            po_line_no: l.po_line_no,
+            quantity_received: l.quantity_received.parse("quantity_received")?,
+            lot_id: l.lot_id.clone().map(LotId::new),
+            storage_location: Some(
+                l.storage_location
+                    .clone()
+                    .unwrap_or_else(|| req.storage_location.clone()),
+            ),
+        });
+    }
+
+    // 1. Validate & record `po.received` in event store first (enforces open qty & idempotency).
+    let (receipt, po_je) = po
+        .receive_goods(
+            GoodsReceiptRequest {
+                gr_id: gr_id.clone(),
+                receipt_date,
+                delivery_note: req.delivery_note,
+                fx_rate_to_functional: None,
+                lines: gr_lines,
+            },
+            &principal.actor,
+            db.as_ref(),
+            "v2-procure",
+        )
+        .map_err(map_erp_err_v2)?;
+
+    // 2. Post matching `101` StockLedger receipt + single canonical `DR 1300/1330 / CR 2110` GL JE.
+    let policy = build_tenant_ledger_policy(&db, &po.company, "v2-procure")?;
+    let mut stock_event_ids = Vec::new();
+    let mut journal_entries = Vec::new();
+    for gl in &receipt.lines {
+        let bucket = match &gl.wbs_id {
+            Some(wbs) => StockBucket::ProjectQStock(wbs.clone()),
+            None => StockBucket::Unrestricted,
+        };
+        let mvt = MovementRequest {
+            movement_type: MovementType::GoodsReceiptPo,
+            company: po.company.clone(),
+            plant: po.plant.clone(),
+            storage_location: StorageLocation::new(
+                gl.storage_location
+                    .as_deref()
+                    .unwrap_or(&req.storage_location),
+            ),
+            part_id: gl.part_id.clone(),
+            qty: Qty::new(gl.quantity_received, gl.unit),
+            posting_date: receipt_date,
+            occurred_at: None,
+            bucket,
+            dest_plant: None,
+            dest_storage_location: None,
+            dest_bucket: None,
+            unit_cost: Some(gl.unit_price),
+            currency: Some(po.currency),
+            fx_rate: Some(po.fx_rate_to_functional),
+            lot_id: gl.lot_id.clone(),
+            serial_no: None,
+            reference: format!("GR:{gr_id}"),
+            order_id: Some(po.id.clone()),
+            planned_qty: None,
+            wbs_id: gl.wbs_id.clone(),
+            cost_center: None,
+            partner_company: None,
+            source_plant: None,
+            source_storage_location: None,
+            consume_reservation: false,
+            reason: Some(format!("PO {} line {} goods receipt", po.id, gl.po_line_no)),
+            git_commit: None,
+            correlation_id: None,
+            reverses_event_id: None,
+            service_fee_total: None,
+            dest_inventory_class: None,
+            target_layer_id: None,
+        };
+        let res = LedgerService::post_movement(db.as_ref(), &principal.actor, &policy, mvt)
+            .map_err(map_erp_err_v2)?;
+        stock_event_ids.push(res.stock_event_id);
+        if let Some(je) = res.journal_entry {
+            journal_entries.push(je);
+        }
+    }
+
+    // 3. Mirror updated `qty_received` & `status` to MasterStore::PurchaseOrderRecord atomically!
+    let master_status = match po.status {
+        bomcad_procure::PoStatus::Draft => PurchaseOrderStatus::Draft,
+        bomcad_procure::PoStatus::Approved => PurchaseOrderStatus::Issued,
+        bomcad_procure::PoStatus::PartiallyReceived => PurchaseOrderStatus::PartiallyReceived,
+        bomcad_procure::PoStatus::Received | bomcad_procure::PoStatus::Invoiced => {
+            PurchaseOrderStatus::Received
+        }
+        bomcad_procure::PoStatus::Closed => PurchaseOrderStatus::Closed,
+        bomcad_procure::PoStatus::Cancelled => PurchaseOrderStatus::Cancelled,
+    };
+    let _ = db.with_writer_tx(|tx| {
+        if let Some(mut stored) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.id)? {
+            for pl in &mut stored.data.lines {
+                if let Some(updated_line) = po.lines.iter().find(|l| l.line_no == pl.line_no) {
+                    pl.qty_received = updated_line.received_qty;
+                }
+            }
+            stored.data.status = master_status;
+            let _ = MasterStore::update(tx, &stored.data, stored.version);
+        }
+        Ok(())
+    });
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "po.received",
+            "company": company.as_str(),
+            "po_id": po.id,
+            "gr_id": gr_id,
+            "status": master_status,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "purchase_order": po,
+        "receipt": receipt,
+        "stock_event_ids": stock_event_ids,
+        "journal_entries": journal_entries,
+        "gr_ir_preview_journal": po_je,
+    }))
+}
+
+async fn post_procure_reschedule_po(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, po_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: RescheduleBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let (mut po, _) = ensure_po_in_event_store(&db, &principal.actor, &company, &po_id)?;
+    enforce_tenant_write(&principal, &po.company, Some(&po.plant), Permission::WriteDraft)?;
+
+    let new_date = parse_date_opt(
+        req.expected_date.as_deref().or(req.due_date.as_deref()),
+        "expected_date",
+    )?
+    .ok_or_else(|| ApiV2Err::validation("expected_date or due_date is required"))?;
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Rescheduled via API")
+        .to_string();
+
+    po.reschedule_all_lines(new_date, reason, &principal.actor, db.as_ref(), "v2-procure")
+        .map_err(map_erp_err_v2)?;
+
+    let _ = db.with_writer_tx(|tx| {
+        if let Some(mut stored) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.id)? {
+            stored.data.expected_date = Some(new_date);
+            let _ = MasterStore::update(tx, &stored.data, stored.version);
+        }
+        Ok(())
+    });
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "po.rescheduled",
+            "company": company.as_str(),
+            "po_id": po.id,
+            "expected_date": new_date.to_string(),
+            "actor": principal.actor.id,
+        }),
+    );
+
+    ok_v2(json!({ "purchase_order": po }))
+}
+
+async fn post_procure_cancel_po(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, po_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: CancelBody = if body.is_empty() {
+        CancelBody::default()
+    } else {
+        parse_json_body(&body)?
+    };
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let (mut po, _) = ensure_po_in_event_store(&db, &principal.actor, &company, &po_id)?;
+    enforce_tenant_write(&principal, &po.company, Some(&po.plant), Permission::ApprovePo)?;
+
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Cancelled via API")
+        .to_string();
+    po.cancel(reason, &principal.actor, db.as_ref(), "v2-procure")
+        .map_err(map_erp_err_v2)?;
+
+    let _ = db.with_writer_tx(|tx| {
+        if let Some(mut stored) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.id)? {
+            stored.data.status = PurchaseOrderStatus::Cancelled;
+            let _ = MasterStore::update(tx, &stored.data, stored.version);
+        }
+        Ok(())
+    });
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "po.cancelled",
+            "company": company.as_str(),
+            "po_id": po.id,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    ok_v2(json!({ "purchase_order": po }))
+}
+
+#[derive(Debug, Deserialize)]
+struct ConvertRequisitionsBody {
+    #[serde(default)]
+    company: Option<String>,
+    requisition_ids: Vec<String>,
+    #[serde(default)]
+    vendor_id: Option<String>,
+    #[serde(default)]
+    order_date: Option<String>,
+    #[serde(default)]
+    expected_date: Option<String>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/procure/requisitions/convert-to-po`
+async fn post_procure_convert_requisitions_to_po(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: ConvertRequisitionsBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    if req.requisition_ids.is_empty() {
+        return Err(ApiV2Err::validation(
+            "requisition_ids must contain at least one requisition",
+        ));
+    }
+
+    let mut req_records = Vec::new();
+    for rid in &req.requisition_ids {
+        let stored = db
+            .with_reader(|conn| MasterStore::get::<PurchaseRequisitionRecord>(conn, rid.trim()))
+            .map_err(map_erp_err_v2)?
+            .ok_or_else(|| ApiV2Err::not_found(format!("requisition '{rid}' not found")))?;
+        if stored.data.company != company {
+            return Err(ApiV2Err::not_found(format!(
+                "requisition '{rid}' not found in company '{}'",
+                company.as_str()
+            )));
+        }
+        if matches!(
+            stored.data.status,
+            PurchaseRequisitionStatus::Converted | PurchaseRequisitionStatus::Cancelled
+        ) {
+            return Err(ApiV2Err::conflict(format!(
+                "requisition '{rid}' is already {:?}",
+                stored.data.status
+            )));
+        }
+        req_records.push(stored);
+    }
+
+    let plant = req_records[0].data.plant_id.clone();
+    enforce_tenant_write(&principal, &company, Some(&plant), Permission::ApprovePo)?;
+
+    let vendor_id = req
+        .vendor_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(VendorId::new)
+        .or_else(|| req_records.iter().find_map(|r| r.data.preferred_vendor_id.clone()))
+        .ok_or_else(|| {
+            ApiV2Err::validation("vendor_id is required when requisitions have no preferred_vendor_id")
+        })?;
+
+    let order_date =
+        parse_date_opt(req.order_date.as_deref(), "order_date")?.unwrap_or_else(|| Utc::now().date_naive());
+    let expected_date = parse_date_opt(req.expected_date.as_deref(), "expected_date")?
+        .or_else(|| req_records.iter().map(|r| r.data.needed_date).min())
+        .unwrap_or(order_date + chrono::Duration::days(14));
+    let currency = company_currency(&db, &company)?;
+
+    let po_seq = db
+        .next_sequence(&format!("PO-{}", company.as_str()))
+        .map_err(map_erp_err_v2)?;
+    let po_id = format!("PO-{}-{po_seq:04}", order_date.format("%Y"));
+
+    let mut po_lines = Vec::with_capacity(req_records.len());
+    let mut master_lines = Vec::with_capacity(req_records.len());
+    for (idx, stored) in req_records.iter().enumerate() {
+        let pr = &stored.data;
+        let item_opt = db
+            .with_reader(|conn| Ok(MasterStore::get::<ItemRecord>(conn, pr.item_id.as_str())?.map(|s| s.data)))
+            .map_err(map_erp_err_v2)?;
+        let unit_cost = item_opt
+            .as_ref()
+            .map(|i| i.standard_unit_cost_6dp)
+            .unwrap_or(Decimal::ZERO);
+        let desc = item_opt
+            .as_ref()
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| pr.item_id.as_str().to_string());
+        let line_no = ((idx + 1) * 10) as u32;
+        po_lines.push(PoLine {
+            line_no,
+            part_id: pr.item_id.clone(),
+            description: desc.clone(),
+            ordered_qty: pr.qty,
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: pr.unit,
+            unit_price: unit_cost,
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: Some(expected_date),
+        });
+        master_lines.push(PoLineRecord {
+            line_no,
+            item_id: pr.item_id.clone(),
+            description: desc,
+            unit_cost,
+            unit: pr.unit,
+            qty_ordered: pr.qty,
+            qty_received: Decimal::ZERO,
+            require_mtr_cert: false,
+        });
+    }
+
+    let mut po = PurchaseOrder::draft(
+        &po_id,
+        company.clone(),
+        plant.clone(),
+        vendor_id.clone(),
+        currency,
+        currency,
+        Decimal::ONE,
+        None,
+        po_lines,
+        &principal.actor,
+        db.as_ref(),
+        "v2-procure",
+    )
+    .map_err(map_erp_err_v2)?;
+    let _ = po.approve(&principal.actor, db.as_ref(), "v2-procure");
+
+    let master_po = PurchaseOrderRecord {
+        id: po_id.clone(),
+        company: company.clone(),
+        plant_id: plant,
+        vendor_id,
+        order_date,
+        expected_date: Some(expected_date),
+        currency,
+        is_subcontract: false,
+        parent_wo_id: None,
+        status: PurchaseOrderStatus::Issued,
+        lines: master_lines,
+        landed_cost_charges: Vec::new(),
+    };
+
+    db.with_writer_tx(|tx| {
+        MasterStore::create(tx, &master_po)?;
+        for stored in &req_records {
+            let mut updated_pr = stored.data.clone();
+            updated_pr.status = PurchaseRequisitionStatus::Converted;
+            updated_pr.converted_po_id = Some(po_id.clone());
+            MasterStore::update(tx, &updated_pr, stored.version)?;
+        }
+        Ok(())
+    })
+    .map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "procure.requisitions_converted",
+            "company": company.as_str(),
+            "po_id": po_id,
+            "requisition_ids": req.requisition_ids,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "purchase_order": po,
+        "record": master_po,
+        "converted_requisition_ids": req.requisition_ids,
+    }))
+}
+
+// ----------------------------------------------------------------------------
+// 8.4 Sales Orders Atomic Execution: ship, reschedule, cancel
+// ----------------------------------------------------------------------------
+
+fn ensure_so_in_event_store(
+    db: &TenantDb,
+    actor: &bomcad_erp_core::Actor,
+    company: &CompanyCode,
+    so_id: &str,
+) -> Result<(SalesOrder, Option<SalesOrderRecord>), ApiV2Err> {
+    let master_opt = db
+        .with_reader(|conn| Ok(MasterStore::get::<SalesOrderRecord>(conn, so_id)?.map(|s| s.data)))
+        .map_err(map_erp_err_v2)?;
+
+    if let Ok(so) = SalesOrder::replay_from_store_for_company(db, company, so_id) {
+        return Ok((so, master_opt));
+    }
+
+    let Some(rec) = master_opt.clone() else {
+        return Err(ApiV2Err::not_found(format!(
+            "sales order '{so_id}' not found"
+        )));
+    };
+    if &rec.company != company {
+        return Err(ApiV2Err::not_found(format!(
+            "sales order '{so_id}' not found in company '{}'",
+            company.as_str()
+        )));
+    }
+    let lines: Vec<SalesOrderLine> = rec
+        .lines
+        .iter()
+        .map(|l| SalesOrderLine {
+            line_no: l.line_no,
+            part_id: l.item_id.clone(),
+            description: if l.description.trim().is_empty() {
+                l.item_id.as_str().to_string()
+            } else {
+                l.description.clone()
+            },
+            ordered_qty: l.qty_ordered,
+            allocated_qty: Decimal::ZERO,
+            shipped_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: l.unit,
+            list_unit_price: l.unit_price,
+            discount_pct: Decimal::ZERO,
+            net_unit_price: l.unit_price,
+            line_total: (l.qty_ordered * l.unit_price).round_dp(2),
+            commodity_code: None,
+            wbs_id: l.wbs_id.clone(),
+            source_plant: Some(rec.plant_id.clone()),
+            fulfillment_path: None,
+            promised_date: l.requested_date.or(rec.requested_date),
+        })
+        .collect();
+    let so = SalesOrder::create(
+        &rec.id,
+        rec.company.clone(),
+        rec.plant_id.clone(),
+        rec.customer_id.clone(),
+        None,
+        rec.customer_po.clone(),
+        rec.currency,
+        rec.currency,
+        Decimal::ONE,
+        rec.order_date,
+        rec.requested_date.unwrap_or(rec.order_date),
+        lines,
+        None,
+        actor,
+        db,
+        "v2-sales",
+    )
+    .map_err(map_erp_err_v2)?;
+    Ok((so, master_opt))
+}
+
+#[derive(Debug, Deserialize)]
+struct ShipSoLineBody {
+    #[serde(alias = "so_line_no")]
+    line_no: u32,
+    #[serde(alias = "quantity")]
+    quantity_shipped: FlexDec,
+    #[serde(default)]
+    lot_id: Option<String>,
+    #[serde(default)]
+    serial_nos: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShipSoBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    shipment_id: Option<String>,
+    #[serde(default)]
+    posting_date: Option<String>,
+    #[serde(default = "default_sloc")]
+    storage_location: String,
+    #[serde(default)]
+    carrier: Option<String>,
+    #[serde(default)]
+    tracking_no: Option<String>,
+    lines: Vec<ShipSoLineBody>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/sales/orders/{id}/ship`
+///
+/// Atomic SAP `601` Goods Issue + COGS (`DR 5000 / CR 1320`) via [`bomcad_sales::ship_sales_order`]
+/// + synchronous `MasterStore::SalesOrderRecord` `qty_shipped` & `status` update!
+async fn post_sales_ship_order(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, so_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: ShipSoBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let (mut so, _) = ensure_so_in_event_store(&db, &principal.actor, &company, &so_id)?;
+    enforce_tenant_write(&principal, &so.company, Some(&so.plant), Permission::PostStock)?;
+
+    let ship_date =
+        parse_date_opt(req.posting_date.as_deref(), "posting_date")?.unwrap_or_else(|| Utc::now().date_naive());
+    let shipment_id = match req
+        .shipment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => {
+            let seq = db
+                .next_sequence(&format!("SHP-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            format!("SHP-{}-{seq:04}", ship_date.format("%Y"))
+        }
+    };
+
+    let mut ship_lines = Vec::with_capacity(req.lines.len());
+    for l in &req.lines {
+        ship_lines.push(ShipmentLineInput {
+            so_line_no: l.line_no,
+            quantity: l.quantity_shipped.parse("quantity_shipped")?,
+            storage_location: StorageLocation::new(&req.storage_location),
+            lot_id: l.lot_id.clone().map(LotId::new),
+            serial_nos: l.serial_nos.iter().map(SerialNo::new).collect(),
+            source_bucket: None,
+            consume_reservation: false,
+        });
+    }
+
+    let policy = build_tenant_ledger_policy(&db, &so.company, "v2-sales")?;
+    let ship_plant = so.plant.clone();
+    let shipment = ship_sales_order(
+        &mut so,
+        ShipmentRequest {
+            shipment_id: shipment_id.clone(),
+            ship_date,
+            ship_from_plant: Some(ship_plant),
+            carrier: req.carrier.unwrap_or_else(|| "Standard Freight".to_string()),
+            tracking_no: req.tracking_no,
+            lines: ship_lines,
+        },
+        &policy,
+        &principal.actor,
+        db.as_ref(),
+        "v2-sales",
+    )
+    .map_err(map_erp_err_v2)?;
+
+    let master_status = match so.status {
+        bomcad_sales::SalesOrderStatus::Created | bomcad_sales::SalesOrderStatus::Allocated => {
+            MasterSalesOrderStatus::Confirmed
+        }
+        bomcad_sales::SalesOrderStatus::PartiallyShipped => {
+            MasterSalesOrderStatus::PartiallyShipped
+        }
+        bomcad_sales::SalesOrderStatus::Shipped => MasterSalesOrderStatus::Shipped,
+        bomcad_sales::SalesOrderStatus::Invoiced => MasterSalesOrderStatus::Invoiced,
+        bomcad_sales::SalesOrderStatus::Closed => MasterSalesOrderStatus::Closed,
+        bomcad_sales::SalesOrderStatus::Cancelled => MasterSalesOrderStatus::Cancelled,
+    };
+    let _ = db.with_writer_tx(|tx| {
+        if let Some(mut stored) = MasterStore::get::<SalesOrderRecord>(tx, &so.id)? {
+            for sl in &mut stored.data.lines {
+                if let Some(updated) = so.lines.iter().find(|l| l.line_no == sl.line_no) {
+                    sl.qty_shipped = updated.shipped_qty;
+                }
+            }
+            stored.data.status = master_status;
+            let _ = MasterStore::update(tx, &stored.data, stored.version);
+        }
+        Ok(())
+    });
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "so.shipped",
+            "company": company.as_str(),
+            "sales_order_id": so.id,
+            "shipment_id": shipment_id,
+            "status": master_status,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "sales_order": so,
+        "shipment": shipment,
+    }))
+}
+
+async fn post_sales_reschedule_order(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, so_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: RescheduleBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let stored = db
+        .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, &so_id))
+        .map_err(map_erp_err_v2)?
+        .ok_or_else(|| ApiV2Err::not_found(format!("sales order '{so_id}' not found")))?;
+    if stored.data.company != company {
+        return Err(ApiV2Err::not_found(format!(
+            "sales order '{so_id}' not found in company '{}'",
+            company.as_str()
+        )));
+    }
+    enforce_tenant_write(
+        &principal,
+        &company,
+        Some(&stored.data.plant_id),
+        Permission::WriteDraft,
+    )?;
+
+    let new_date = parse_date_opt(
+        req.requested_date.as_deref().or(req.due_date.as_deref()),
+        "requested_date",
+    )?
+    .ok_or_else(|| ApiV2Err::validation("requested_date or due_date is required"))?;
+
+    let mut updated = stored.data;
+    updated.requested_date = Some(new_date);
+    for l in &mut updated.lines {
+        l.requested_date = Some(new_date);
+    }
+    db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))
+        .map_err(map_erp_err_v2)?;
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(updated.plant_id.clone()),
+        &principal.actor.id,
+        "v2-sales",
+        "so",
+        &so_id,
+        "so.rescheduled",
+        json!({
+            "sales_order_id": so_id,
+            "new_requested_date": new_date.to_string(),
+            "reason": req.reason.unwrap_or_else(|| "Rescheduled via API".to_string()),
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "so.rescheduled",
+            "company": company.as_str(),
+            "sales_order_id": updated.id,
+            "requested_date": new_date.to_string(),
+            "actor": principal.actor.id,
+        }),
+    );
+
+    ok_v2(json!({ "sales_order": updated }))
+}
+
+async fn post_sales_cancel_order(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, so_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: CancelBody = if body.is_empty() {
+        CancelBody::default()
+    } else {
+        parse_json_body(&body)?
+    };
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let stored = db
+        .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, &so_id))
+        .map_err(map_erp_err_v2)?
+        .ok_or_else(|| ApiV2Err::not_found(format!("sales order '{so_id}' not found")))?;
+    if stored.data.company != company {
+        return Err(ApiV2Err::not_found(format!(
+            "sales order '{so_id}' not found in company '{}'",
+            company.as_str()
+        )));
+    }
+    enforce_tenant_write(
+        &principal,
+        &company,
+        Some(&stored.data.plant_id),
+        Permission::WriteDraft,
+    )?;
+
+    if stored.data.lines.iter().any(|l| l.qty_shipped > Decimal::ZERO) {
+        return Err(ApiV2Err::validation(format!(
+            "sales order '{so_id}' already has shipped quantities and cannot be cancelled"
+        )));
+    }
+
+    let mut updated = stored.data;
+    updated.status = MasterSalesOrderStatus::Cancelled;
+    db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))
+        .map_err(map_erp_err_v2)?;
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(updated.plant_id.clone()),
+        &principal.actor.id,
+        "v2-sales",
+        "so",
+        &so_id,
+        "so.cancelled",
+        json!({
+            "sales_order_id": so_id,
+            "reason": req.reason.unwrap_or_else(|| "Cancelled via API".to_string()),
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "so.cancelled",
+            "company": company.as_str(),
+            "sales_order_id": updated.id,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    ok_v2(json!({ "sales_order": updated }))
+}
+
+// ----------------------------------------------------------------------------
+// 8.5 Sales Quotes: GET/POST /sales/quotes, /award, /pdf
+// ----------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct ListSalesQuotesQuery {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    customer_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateSalesQuoteBody {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    company: Option<String>,
+    customer_id: String,
+    title: String,
+    #[serde(default)]
+    quote_date: Option<String>,
+    #[serde(default)]
+    valid_until: Option<String>,
+    #[serde(default)]
+    mode: Option<QuoteMode>,
+    #[serde(default)]
+    lines: Vec<QuoteLineRecord>,
+    #[serde(default)]
+    qty_options: Vec<QuoteQtyBreakOption>,
+    #[serde(default)]
+    tax_amount: Option<FlexDec>,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+async fn get_sales_quotes(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<ListSalesQuotesQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let cust_filter = query
+        .customer_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let quotes: Vec<QuoteEstimateRecord> = list_all_master::<QuoteEstimateRecord>(&db, &company)?
+        .into_iter()
+        .filter(|q| cust_filter.is_none_or(|cid| q.customer_id.as_str() == cid))
+        .collect();
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "quotes": quotes,
+    }))
+}
+
+async fn post_sales_quote(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: CreateSalesQuoteBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    if req.customer_id.trim().is_empty() {
+        return Err(ApiV2Err::validation("customer_id must not be empty"));
+    }
+    if req.title.trim().is_empty() {
+        return Err(ApiV2Err::validation("title must not be empty"));
+    }
+
+    let today = Utc::now().date_naive();
+    let quote_date = parse_date_opt(req.quote_date.as_deref(), "quote_date")?.unwrap_or(today);
+    let valid_until = parse_date_opt(req.valid_until.as_deref(), "valid_until")?
+        .or_else(|| Some(quote_date + chrono::Duration::days(30)));
+    let quote_id = match req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => id.to_string(),
+        None => {
+            let seq = db
+                .next_sequence(&format!("QT-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            format!("QT-{}-{seq:04}", quote_date.format("%Y"))
+        }
+    };
+    let mode = req.mode.unwrap_or_else(|| {
+        if !req.qty_options.is_empty() {
+            QuoteMode::MutuallyExclusiveQtyBreaks
+        } else {
+            QuoteMode::StandardLines
+        }
+    });
+    let tax_amount = match req.tax_amount {
+        Some(v) => v.parse("tax_amount")?,
+        None => Decimal::ZERO,
+    };
+
+    let quote = QuoteEstimateRecord {
+        id: quote_id.clone(),
+        company: company.clone(),
+        customer_id: CustomerId::new(req.customer_id.trim()),
+        quote_date,
+        valid_until,
+        title: req.title.trim().to_string(),
+        mode,
+        lines: req.lines,
+        qty_options: req.qty_options,
+        tax_amount,
+        status: QuoteStatus::Sent,
+        converted_invoice_ids: Vec::new(),
+        converted_so_id: None,
+        approval_token: None,
+        approved_at: None,
+        notes: req.notes,
+    };
+
+    db.with_writer_tx(|tx| MasterStore::create(tx, &quote))
+        .map_err(map_erp_err_v2)?;
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &principal.actor.id,
+        "v2-sales",
+        "quote",
+        &quote_id,
+        "quote.created",
+        serde_json::to_value(&quote)
+            .map_err(|e| ApiV2Err::internal(format!("serializing quote: {e}")))?,
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "quote.created",
+            "company": company.as_str(),
+            "quote_id": quote_id,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({ "quote": quote }))
+}
+
+#[derive(Debug, Deserialize)]
+struct AwardSalesQuoteBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    plant: Option<String>,
+    selected_qty: FlexDec,
+    #[serde(default)]
+    customer_po: Option<String>,
+    #[serde(default)]
+    create_work_order: bool,
+    #[serde(default)]
+    deposit_pct: Option<FlexDec>,
+    #[serde(default)]
+    part_id: Option<String>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/sales/quotes/{id}/award`
+///
+/// Awards a persisted quote: creates a real [`SalesOrderRecord`] (+ `so.created`), optionally
+/// launches a real [`WorkOrderRecord`] (+ `wo.created` + `wo.quote_linked`), and optionally
+/// records a balanced Customer Deposit (`Dr 1100 Cash / Cr 2400 Unearned Revenue`).
+async fn post_sales_award_quote(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, quote_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: AwardSalesQuoteBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let plant = match req.plant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PlantId::new(p),
+        None => default_plant_for_company(&db, &company)?,
+    };
+    enforce_tenant_write(&principal, &company, Some(&plant), Permission::WriteDraft)?;
+
+    let stored = db
+        .with_reader(|conn| MasterStore::get::<QuoteEstimateRecord>(conn, &quote_id))
+        .map_err(map_erp_err_v2)?
+        .ok_or_else(|| ApiV2Err::not_found(format!("quote '{quote_id}' not found")))?;
+    let mut quote = stored.data;
+    if quote.company != company {
+        return Err(ApiV2Err::not_found(format!(
+            "quote '{quote_id}' not found in company '{}'",
+            company.as_str()
+        )));
+    }
+    if quote.status == QuoteStatus::Converted && quote.converted_so_id.is_some() {
+        return Err(ApiV2Err::conflict(format!(
+            "quote '{quote_id}' was already awarded to SO '{}'",
+            quote.converted_so_id.as_deref().unwrap_or("")
+        )));
+    }
+
+    let selected_qty = req.selected_qty.parse("selected_qty")?;
+    if selected_qty <= Decimal::ZERO {
+        return Err(ApiV2Err::validation("selected_qty must be positive"));
+    }
+    let currency = company_currency(&db, &company)?;
+    let today = Utc::now().date_naive();
+
+    let so_seq = db
+        .next_sequence(&format!("SO-{}", company.as_str()))
+        .map_err(map_erp_err_v2)?;
+    let so_id = format!("SO-{}-{so_seq:04}", today.format("%Y"));
+
+    // Resolve line pricing from selected qty-break tier OR standard lines.
+    let mut lead_days: i64 = 14;
+    let mut so_master_lines: Vec<SalesOrderLineRecord> = Vec::new();
+    let mut order_total = Decimal::ZERO;
+
+    if !quote.qty_options.is_empty() {
+        let opt = quote
+            .qty_options
+            .iter_mut()
+            .find(|o| o.qty == selected_qty)
+            .ok_or_else(|| {
+                ApiV2Err::validation(format!(
+                    "selected_qty '{selected_qty}' does not match any quantity break option on quote '{quote_id}'"
+                ))
+            })?;
+        opt.selected = true;
+        if let Some(ld) = opt.lead_time_days {
+            lead_days = ld.max(1) as i64;
+        }
+        let item_id = req
+            .part_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PartId::new)
+            .or_else(|| quote.lines.first().and_then(|l| l.item_id.clone()))
+            .unwrap_or_else(|| PartId::new(format!("PART-{}", quote.id)));
+        let eff_unit_price = if opt.total_price > Decimal::ZERO && selected_qty > Decimal::ZERO {
+            (opt.total_price / selected_qty).round_dp(6)
+        } else {
+            opt.unit_price
+        };
+        order_total = if opt.total_price > Decimal::ZERO {
+            opt.total_price
+        } else {
+            (selected_qty * opt.unit_price + opt.setup_fee).round_dp(2)
+        };
+        so_master_lines.push(SalesOrderLineRecord {
+            line_no: 10,
+            item_id,
+            description: format!("{} ({})", quote.title, opt.label),
+            qty_ordered: selected_qty,
+            qty_shipped: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: eff_unit_price,
+            requested_date: Some(today + chrono::Duration::days(lead_days)),
+            wbs_id: None,
+        });
+    } else if !quote.lines.is_empty() {
+        for l in &quote.lines {
+            let item_id = l
+                .item_id
+                .clone()
+                .or_else(|| req.part_id.as_deref().map(PartId::new))
+                .unwrap_or_else(|| PartId::new(format!("PART-{}-{}", quote.id, l.line_no)));
+            let ext = (l.qty * l.unit_price).round_dp(2);
+            order_total += ext;
+            so_master_lines.push(SalesOrderLineRecord {
+                line_no: l.line_no,
+                item_id,
+                description: l.description.clone(),
+                qty_ordered: l.qty,
+                qty_shipped: Decimal::ZERO,
+                unit: l.unit,
+                unit_price: l.unit_price,
+                requested_date: Some(today + chrono::Duration::days(lead_days)),
+                wbs_id: None,
+            });
+        }
+    } else {
+        return Err(ApiV2Err::validation(format!(
+            "quote '{quote_id}' has neither qty_options nor lines to award"
+        )));
+    }
+
+    let requested_date = today + chrono::Duration::days(lead_days);
+    let so_record = SalesOrderRecord {
+        id: so_id.clone(),
+        company: company.clone(),
+        plant_id: plant.clone(),
+        customer_id: quote.customer_id.clone(),
+        customer_po: req.customer_po.clone(),
+        order_date: today,
+        requested_date: Some(requested_date),
+        currency,
+        payment_terms_days: 30,
+        bill_to: None,
+        ship_to: None,
+        status: MasterSalesOrderStatus::Confirmed,
+        lines: so_master_lines.clone(),
+    };
+
+    let so_domain_lines: Vec<SalesOrderLine> = so_master_lines
+        .iter()
+        .map(|l| SalesOrderLine {
+            line_no: l.line_no,
+            part_id: l.item_id.clone(),
+            description: l.description.clone(),
+            ordered_qty: l.qty_ordered,
+            allocated_qty: Decimal::ZERO,
+            shipped_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: l.unit,
+            list_unit_price: l.unit_price,
+            discount_pct: Decimal::ZERO,
+            net_unit_price: l.unit_price,
+            line_total: (l.qty_ordered * l.unit_price).round_dp(2),
+            commodity_code: None,
+            wbs_id: None,
+            source_plant: Some(plant.clone()),
+            fulfillment_path: None,
+            promised_date: Some(requested_date),
+        })
+        .collect();
+
+    let domain_so = SalesOrder::create(
+        &so_id,
+        company.clone(),
+        plant.clone(),
+        quote.customer_id.clone(),
+        Some(quote.id.clone()),
+        req.customer_po.clone(),
+        currency,
+        currency,
+        Decimal::ONE,
+        today,
+        requested_date,
+        so_domain_lines,
+        None,
+        &principal.actor,
+        db.as_ref(),
+        "v2-sales",
+    )
+    .map_err(map_erp_err_v2)?;
+
+    // Optional Work Order creation linked to the awarded Sales Order & quoted revenue.
+    let mut created_wo_json = Value::Null;
+    if req.create_work_order
+        && let Some(first_line) = so_master_lines.first()
+    {
+        let wo_seq = db
+            .next_sequence(&format!("WO-{}", company.as_str()))
+            .map_err(map_erp_err_v2)?;
+        let wo_id_str = format!("WO-{}-{wo_seq:04}", today.format("%Y"));
+        let wo_id = WorkOrderId::new(&wo_id_str);
+        let mut ops = hydrate_ops_engine(&db, &company, "v2-sales-award")?;
+        let rev = Revision::new("A");
+        let routing_id = resolve_real_routing_for_wo(
+            &db,
+            &mut ops,
+            &company,
+            &plant,
+            &first_line.item_id,
+            &rev,
+            None,
+            None,
+        )?;
+        let reservations = build_wo_reservations_from_bom(
+            &db,
+            &company,
+            &first_line.item_id,
+            None,
+            first_line.qty_ordered,
+        )?;
+        let created = ops
+            .create_work_order(
+                db.as_ref(),
+                &principal.actor,
+                CreateWorkOrderInput {
+                    id: wo_id.clone(),
+                    company: company.clone(),
+                    plant: plant.clone(),
+                    part_id: first_line.item_id.clone(),
+                    revision: rev.clone(),
+                    planned_qty: Qty::new(first_line.qty_ordered, first_line.unit),
+                    routing_id: routing_id.clone(),
+                    wbs_id: None,
+                    currency,
+                    functional_currency: currency,
+                    fx_rate: Decimal::ONE,
+                    standard_unit_cost: None,
+                    planned_start: today,
+                    planned_due: requested_date,
+                    git_commit: None,
+                    reservations,
+                },
+            )
+            .map_err(map_erp_err_v2)?;
+        let released = ops
+            .release_work_order(db.as_ref(), &principal.actor, &created.order.id, today)
+            .map_err(map_erp_err_v2)?;
+        let _ = ops.link_quoted_revenue(
+            db.as_ref(),
+            &principal.actor,
+            &released.order.id,
+            order_total,
+            None,
+            Some(quote.id.clone()),
+        );
+        let wo_rec = WorkOrderRecord {
+            id: wo_id_str.clone(),
+            company: company.clone(),
+            plant_id: plant.clone(),
+            item_id: first_line.item_id.clone(),
+            revision: rev,
+            qty_ordered: first_line.qty_ordered,
+            qty_completed: Decimal::ZERO,
+            qty_scrapped: Decimal::ZERO,
+            qty_remake: Decimal::ZERO,
+            sales_order_id: Some(so_id.clone()),
+            wbs_id: None,
+            bom_id: None,
+            routing_id: Some(routing_id.as_str().to_string()),
+            start_date: today,
+            due_date: requested_date,
+            status: MasterWorkOrderStatus::Released,
+            cad_commit: None,
+            quoted_total: Some(order_total),
+            actual_material_cost: Decimal::ZERO,
+            actual_labor_cost: Decimal::ZERO,
+            actual_overhead_cost: Decimal::ZERO,
+            actual_outside_cost: Decimal::ZERO,
+            actual_scrap_cost: Decimal::ZERO,
+        };
+        db.with_writer_tx(|tx| MasterStore::create(tx, &wo_rec))
+            .map_err(map_erp_err_v2)?;
+        created_wo_json = json!(wo_rec);
+    }
+
+    // Optional Customer Deposit (`Dr 1100 Cash / Cr 2400 Customer Deposits / Unearned Revenue`).
+    let mut deposit_json = Value::Null;
+    if let Some(pct_flex) = req.deposit_pct {
+        let pct = pct_flex.parse("deposit_pct")?;
+        if pct < Decimal::ZERO || pct > Decimal::from(100) {
+            return Err(ApiV2Err::validation("deposit_pct must be between 0 and 100"));
+        }
+        if pct > Decimal::ZERO && order_total > Decimal::ZERO {
+            let dep_amt = (order_total * pct / Decimal::from(100)).round_dp(2);
+            if dep_amt > Decimal::ZERO {
+                let dep_seq = db
+                    .next_sequence(&format!("DEP-{}", company.as_str()))
+                    .map_err(map_erp_err_v2)?;
+                let dep_id = format!("DEP-{}-{dep_seq:04}", today.format("%Y"));
+                let je = JournalEntry {
+                    id: format!("JE-{dep_id}"),
+                    company: company.clone(),
+                    posting_date: today,
+                    document_date: today,
+                    period: FiscalPeriod::from_date(today),
+                    reference: format!("QUOTE-AWARD:{}:{}", quote.id, so_id),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    posted_by: principal.actor.id.clone(),
+                    lines: vec![
+                        JournalLine::debit(
+                            "1100",
+                            dep_amt,
+                            currency,
+                            format!("Customer deposit ({pct}%) on quote {} / SO {}", quote.id, so_id),
+                        ),
+                        JournalLine::credit(
+                            "2400",
+                            dep_amt,
+                            currency,
+                            format!("Unearned customer deposit ({pct}%) on SO {}", so_id),
+                        ),
+                    ],
+                };
+                append_journal_entries_to_db(
+                    &db,
+                    &principal.actor.id,
+                    "v2-sales-award",
+                    Some(&plant),
+                    std::slice::from_ref(&je),
+                )?;
+                deposit_json = json!({
+                    "deposit_id": dep_id,
+                    "amount": dep_amt.to_string(),
+                    "account": "2400",
+                    "journal_entry": je,
+                });
+            }
+        }
+    }
+
+    quote.status = QuoteStatus::Converted;
+    quote.converted_so_id = Some(so_id.clone());
+    quote.approved_at = Some(Utc::now());
+
+    db.with_writer_tx(|tx| {
+        MasterStore::create(tx, &so_record)?;
+        MasterStore::update(tx, &quote, stored.version)?;
+        Ok(())
+    })
+    .map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "quote.awarded",
+            "company": company.as_str(),
+            "quote_id": quote.id,
+            "sales_order_id": so_id,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "quote": quote,
+        "sales_order": domain_so,
+        "sales_order_record": so_record,
+        "work_order": created_wo_json,
+        "deposit": deposit_json,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct QuotePdfQuery {
+    #[serde(default)]
+    company: Option<String>,
+}
+
+/// `GET /api/v2/tenants/{tenant}/sales/quotes/{id}/pdf`
+async fn get_sales_quote_pdf(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, quote_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<QuotePdfQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let stored = db
+        .with_reader(|conn| MasterStore::get::<QuoteEstimateRecord>(conn, &quote_id))
+        .map_err(map_erp_err_v2)?
+        .ok_or_else(|| ApiV2Err::not_found(format!("quote '{quote_id}' not found")))?;
+    let quote = stored.data;
+    if quote.company != company {
+        return Err(ApiV2Err::not_found(format!(
+            "quote '{quote_id}' not found in company '{}'",
+            company.as_str()
+        )));
+    }
+
+    let branding = company_branding_ops(&db, &company)?;
+    let currency = company_currency(&db, &company)?;
+    let customer = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<CustomerRecord>(conn, quote.customer_id.as_str())?.map(|s| s.data))
+        })
+        .map_err(map_erp_err_v2)?
+        .map(|c| {
+            let addr = c.billing_address.as_ref().or(c.shipping_address.as_ref());
+            PartyAddress {
+                name: c.name,
+                attention: None,
+                street: addr.map(|a| a.street.clone()).unwrap_or_default(),
+                city: addr.map(|a| a.city.clone()).unwrap_or_default(),
+                state: addr.map(|a| a.state.clone()).unwrap_or_default(),
+                postal_code: addr.map(|a| a.postal_code.clone()).unwrap_or_default(),
+                country_iso2: addr
+                    .map(|a| a.country_iso2.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "US".to_string()),
+                tax_id: c.exemption_cert_no,
+                email: c.email,
+                phone: c.phone,
+            }
+        })
+        .unwrap_or_else(|| PartyAddress {
+            name: quote.customer_id.as_str().to_string(),
+            attention: None,
+            street: String::new(),
+            city: String::new(),
+            state: String::new(),
+            postal_code: String::new(),
+            country_iso2: "US".to_string(),
+            tax_id: None,
+            email: None,
+            phone: None,
+        });
+
+    let pricing = if !quote.qty_options.is_empty() {
+        let part_num = quote
+            .lines
+            .first()
+            .and_then(|l| l.item_id.as_ref())
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_else(|| quote.id.clone());
+        let tiers: Vec<QtyBreakTier> = quote
+            .qty_options
+            .iter()
+            .map(|o| QtyBreakTier {
+                quantity: o.qty,
+                unit_price: o.unit_price,
+                setup_nre_fee: o.setup_fee,
+                lead_time: o
+                    .lead_time_days
+                    .map(|d| format!("{d} business days"))
+                    .unwrap_or_else(|| "10 business days".to_string()),
+                notes: Some(o.label.clone()),
+            })
+            .collect();
+        QuotePricing::QtyBreakMatrix {
+            part_number: part_num,
+            part_description: quote.title.clone(),
+            revision: None,
+            material_spec: None,
+            finish_spec: None,
+            setup_nre_amount: quote.qty_options.first().map(|o| o.setup_fee),
+            setup_nre_note: None,
+            tiers,
+        }
+    } else {
+        let lines: Vec<QuoteLineItem> = quote
+            .lines
+            .iter()
+            .map(|l| QuoteLineItem {
+                line_no: l.line_no,
+                item_code: l.item_id.as_ref().map(|p| p.as_str().to_string()),
+                description: l.description.clone(),
+                quantity: l.qty,
+                unit: l.unit.to_string(),
+                unit_price: l.unit_price,
+                taxable: l.taxable,
+            })
+            .collect();
+        QuotePricing::LineItems {
+            lines,
+            tax_rate_pct: None,
+            tax_amount: quote.tax_amount,
+            discount_amount: Decimal::ZERO,
+        }
+    };
+
+    let doc = QuotePdfDoc {
+        quote_number: quote.id.clone(),
+        quote_date: quote.quote_date,
+        valid_until: quote
+            .valid_until
+            .unwrap_or(quote.quote_date + chrono::Duration::days(30)),
+        currency,
+        branding,
+        customer,
+        service_or_property_address: None,
+        project_title: Some(quote.title.clone()),
+        payment_terms: Some("Net 30".to_string()),
+        pricing,
+        scope_notes: quote.notes.into_iter().collect(),
+        terms_and_conditions: Vec::new(),
+        include_acceptance_signature: true,
+        page_size_a4: false,
+    };
+
+    let bytes = render_quote_pdf(&doc)
+        .map_err(|e| ApiV2Err::validation(format!("quote PDF rendering failed: {e}")))?;
+    ops_pdf_response(bytes, &format!("quote-{}", quote.id))
+}
+
+// ----------------------------------------------------------------------------
+// 8.6 Live FEFO Warehouse Management (`GET /wms/bins`, `POST /wms/waves/pick`)
+// ----------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct WmsBinsQuery {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    plant: Option<String>,
+}
+
+fn synthesize_bins_from_stock_ledger(
+    db: &TenantDb,
+    company: &CompanyCode,
+    plant: &PlantId,
+) -> Result<(Vec<BinLocation>, Vec<BinStockSlot>), ApiV2Err> {
+    let ledger = StockLedger::project(db, company).map_err(map_erp_err_v2)?;
+    let mut bins_map: BTreeMap<String, BinLocation> = BTreeMap::new();
+    let mut slots: Vec<BinStockSlot> = Vec::new();
+    let now = Utc::now();
+
+    for view in ledger.unified_stock_positions() {
+        let UnifiedStockPositionView::Standard {
+            position: pos,
+            batch_dates,
+        } = view
+        else {
+            continue;
+        };
+        if &pos.key.plant != plant || pos.available() <= Decimal::ZERO {
+            continue;
+        }
+        let zone = WarehouseZone::required_for_bucket(&pos.key.bucket)
+            .unwrap_or(WarehouseZone::ForwardPick);
+        let sloc = pos.key.storage_location.as_str();
+        let bin_id_str = format!("{sloc}-A01-01");
+        bins_map.entry(bin_id_str.clone()).or_insert_with(|| {
+            BinLocation::new(
+                bin_id_str.clone(),
+                plant.clone(),
+                pos.key.storage_location.clone(),
+                zone,
+                "A01",
+                1,
+                1,
+                Decimal::from(10000),
+                Decimal::from(100),
+            )
+        });
+        let received_at = pos
+            .layers
+            .first()
+            .map(|l| l.received_at)
+            .unwrap_or(now);
+        let expiry_date = batch_dates.as_ref().and_then(|bd| bd.vfdat);
+        let key = BinSlotKey::new(
+            bin_id_str,
+            pos.key.part_id.clone(),
+            pos.key.bucket.clone(),
+            pos.key.lot_id.clone(),
+        );
+        slots.push(
+            BinStockSlot::new(
+                key,
+                pos.base_unit,
+                pos.on_hand,
+                Decimal::ONE,
+                Decimal::new(1, 3),
+                received_at,
+                expiry_date,
+            )
+            .with_reserved(pos.reserved),
+        );
+    }
+
+    Ok((bins_map.into_values().collect(), slots))
+}
+
+/// `GET /api/v2/tenants/{tenant}/wms/bins`
+async fn get_wms_bins(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<WmsBinsQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+    let plant = match query
+        .plant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => PlantId::new(p),
+        None => default_plant_for_company(&db, &company)?,
+    };
+    if !principal.actor.can_access_scope(&company, Some(&plant)) {
+        return Err(ApiV2Err::forbidden("plant is outside caller scope"));
+    }
+
+    let proj = WmsProjection::replay_for_company(db.as_ref(), &company, &plant)
+        .map_err(|e| ApiV2Err::internal(format!("WMS replay error: {e}")))?;
+
+    let (source, bins, slots): (&str, Vec<BinLocation>, Vec<BinStockSlot>) = if !proj.bins.is_empty() {
+        (
+            "wms_projection",
+            proj.bins.values().cloned().collect(),
+            proj.slots.values().cloned().collect(),
+        )
+    } else {
+        let (b, s) = synthesize_bins_from_stock_ledger(&db, &company, &plant)?;
+        ("stock_ledger_derived", b, s)
+    };
+
+    let mut slots_by_bin: BTreeMap<String, Vec<&BinStockSlot>> = BTreeMap::new();
+    for s in &slots {
+        slots_by_bin
+            .entry(s.key.bin_id.as_str().to_string())
+            .or_default()
+            .push(s);
+    }
+
+    let bin_views: Vec<Value> = bins
+        .iter()
+        .map(|b| {
+            let b_slots = slots_by_bin
+                .get(b.bin_id.as_str())
+                .cloned()
+                .unwrap_or_default();
+            json!({
+                "bin": b,
+                "slot_count": b_slots.len(),
+                "slots": b_slots,
+            })
+        })
+        .collect();
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "plant": plant.as_str(),
+        "source": source,
+        "bin_count": bin_views.len(),
+        "bins": bin_views,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct WaveDemandInput {
+    #[serde(default)]
+    line_id: Option<String>,
+    #[serde(default)]
+    source_kind: Option<String>,
+    #[serde(default)]
+    order_id: Option<String>,
+    part_id: String,
+    qty: FlexDec,
+    #[serde(default)]
+    unit: Option<String>,
+    #[serde(default)]
+    required_lot_id: Option<String>,
+    #[serde(default)]
+    min_expiry_date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WavePickBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    plant: Option<String>,
+    #[serde(default)]
+    wave_id: Option<String>,
+    #[serde(default)]
+    strategy: Option<String>,
+    #[serde(default)]
+    planning_date: Option<String>,
+    #[serde(default = "default_true_ops")]
+    persist_wave: bool,
+    demands: Vec<WaveDemandInput>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/wms/waves/pick`
+///
+/// Plans an outbound pick wave using live FEFO / FIFO allocation via [`bomcad_wms::plan_wave_picks`]
+/// and persists `wms.wave_created` + `wms.wave_released` via [`ScanSession`] when requested.
+async fn post_wms_wave_pick(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: WavePickBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let plant = match req.plant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PlantId::new(p),
+        None => default_plant_for_company(&db, &company)?,
+    };
+    enforce_tenant_write(&principal, &company, Some(&plant), Permission::PostStock)?;
+
+    let strategy = match req
+        .strategy
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("fefo")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "fifo" => AllocationStrategy::Fifo,
+        "fefo" => AllocationStrategy::Fefo,
+        other => {
+            return Err(ApiV2Err::validation(format!(
+                "invalid WMS allocation strategy '{other}'; expected 'fefo' or 'fifo'"
+            )));
+        }
+    };
+    let planning_date = parse_date_opt(req.planning_date.as_deref(), "planning_date")?
+        .unwrap_or_else(|| Utc::now().date_naive());
+    let wave_id = match req
+        .wave_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => {
+            let seq = db
+                .next_sequence(&format!("WAVE-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            format!("WAVE-{}-{seq:04}", planning_date.format("%Y"))
+        }
+    };
+
+    let mut demand_lines = Vec::with_capacity(req.demands.len());
+    for (idx, d) in req.demands.into_iter().enumerate() {
+        let pid = PartId::new(d.part_id.trim());
+        let qty = d.qty.parse("qty")?;
+        let unit = match d.unit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => Unit::parse(u).map_err(map_erp_err_v2)?,
+            None => Unit::Ea,
+        };
+        let oid = d.order_id.unwrap_or_else(|| format!("ORD-{}", idx + 1));
+        let source = match d
+            .source_kind
+            .as_deref()
+            .unwrap_or("sales_order")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "work_order" | "work_order_kit" | "wo" => WaveDemandSource::WorkOrderKit(oid),
+            _ => WaveDemandSource::SalesOrder(oid),
+        };
+        let mut line = WaveDemandLine::new(
+            d.line_id.unwrap_or_else(|| format!("L-{}", idx + 1)),
+            source,
+            pid,
+            StockBucket::Unrestricted,
+            qty,
+            unit,
+        );
+        if let Some(lot) = d.required_lot_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            line = line.with_required_lot(lot);
+        }
+        if let Some(exp) = parse_date_opt(d.min_expiry_date.as_deref(), "min_expiry_date")? {
+            line = line.with_min_expiry_date(exp);
+        }
+        demand_lines.push(line);
+    }
+
+    let draft_wave = PickWave::new_draft(
+        &wave_id,
+        company.clone(),
+        plant.clone(),
+        strategy,
+        planning_date,
+        demand_lines,
+    )
+    .map_err(|e| ApiV2Err::validation(format!("invalid pick wave: {e}")))?;
+
+    let proj = WmsProjection::replay_for_company(db.as_ref(), &company, &plant)
+        .map_err(|e| ApiV2Err::internal(format!("WMS replay error: {e}")))?;
+
+    if req.persist_wave {
+        let session = ScanSession::new(
+            format!("api-{}", wave_id),
+            company.clone(),
+            plant.clone(),
+            principal.actor.clone(),
+        );
+        if proj.bins.is_empty() {
+            let (synth_bins, synth_slots) =
+                synthesize_bins_from_stock_ledger(&db, &company, &plant)?;
+            for b in &synth_bins {
+                let _ = session.register_bin(db.as_ref(), b.clone());
+            }
+            for s in &synth_slots {
+                if let Some(bin) = synth_bins.iter().find(|b| b.bin_id == s.key.bin_id) {
+                    let _ = session.confirm_putaway_detailed(
+                        db.as_ref(),
+                        PutawayConfirmationInput {
+                            bin_barcode: bin.barcode.clone(),
+                            part_id: s.key.part_id.clone(),
+                            bucket: s.key.bucket.clone(),
+                            lot_id: s.key.lot_id.clone(),
+                            unit: s.unit,
+                            qty: s.qty,
+                            weight_kg: s.weight_kg,
+                            volume_m3: s.volume_m3,
+                            received_at: Some(s.received_at),
+                            expiry_date: s.expiry_date,
+                            is_hazmat: s.is_hazmat,
+                        },
+                    );
+                }
+            }
+        }
+        session
+            .create_wave(db.as_ref(), draft_wave)
+            .map_err(|e| ApiV2Err::validation(format!("WMS wave creation failed: {e}")))?;
+        let (released, _ev) = session
+            .release_wave(db.as_ref(), &wave_id)
+            .map_err(|e| ApiV2Err::validation(format!("WMS wave FEFO allocation failed: {e}")))?;
+
+        state.publish_tenant_event(
+            &tenant,
+            json!({
+                "kind": "wms.wave_released",
+                "company": company.as_str(),
+                "plant": plant.as_str(),
+                "wave_id": wave_id,
+                "strategy": strategy,
+                "pick_count": released.tasks.len(),
+                "actor": principal.actor.id,
+            }),
+        );
+
+        return created_v2(json!({
+            "wave": released,
+            "tasks": released.tasks,
+            "strategy": strategy,
+            "pick_count": released.tasks.len(),
+        }));
+    }
+
+    let (bins, slots) = if !proj.bins.is_empty() {
+        (
+            proj.bins.values().cloned().collect(),
+            proj.slots.values().cloned().collect(),
+        )
+    } else {
+        synthesize_bins_from_stock_ledger(&db, &company, &plant)?
+    };
+    let tasks = plan_wave_picks(&draft_wave, &bins, &slots)
+        .map_err(|e| ApiV2Err::validation(format!("WMS wave FEFO allocation failed: {e}")))?;
+
+    created_v2(json!({
+        "wave": draft_wave,
+        "tasks": tasks,
+        "strategy": strategy,
+        "pick_count": tasks.len(),
+    }))
+}
+
+/// Extension router hook populated by Wave 2 (`BE-W2-C`) for additional `/ops/*`, `/procure/*`,
+/// `/sales/*`, `/mes/*`, `/maintenance/*`, and `/wms/*` routes.
+pub fn extra_router() -> axum::Router<Arc<V2State>> {
+    axum::Router::new()
+        .route("/tenants/{tenant}/mes/executions", get(get_mes_executions))
+        .route(
+            "/tenants/{tenant}/ops/work-orders",
+            get(get_ops_work_orders).post(post_ops_create_work_order),
+        )
+        .route(
+            "/tenants/{tenant}/ops/work-orders/{id}/kit",
+            post(post_ops_kit_work_order),
+        )
+        .route(
+            "/tenants/{tenant}/ops/work-orders/{id}/remnant-return",
+            post(post_ops_remnant_return),
+        )
+        .route(
+            "/tenants/{tenant}/ops/work-orders/{id}/outside-process/send",
+            post(post_ops_outside_process_send),
+        )
+        .route(
+            "/tenants/{tenant}/ops/work-orders/{id}/outside-process/receive",
+            post(post_ops_outside_process_receive),
+        )
+        .route(
+            "/tenants/{tenant}/ops/work-orders/{id}/confirm",
+            post(post_ops_confirm_work_order),
+        )
+        .route(
+            "/tenants/{tenant}/ops/work-orders/{id}/complete",
+            post(post_ops_complete_work_order),
+        )
+        .route(
+            "/tenants/{tenant}/ops/work-orders/{id}/reschedule",
+            post(post_ops_reschedule_work_order),
+        )
+        .route(
+            "/tenants/{tenant}/ops/work-orders/{id}/cancel",
+            post(post_ops_cancel_work_order),
+        )
+        .route(
+            "/tenants/{tenant}/procure/purchase-orders/{id}/receive",
+            post(post_procure_receive_po),
+        )
+        .route(
+            "/tenants/{tenant}/procure/purchase-orders/{id}/reschedule",
+            post(post_procure_reschedule_po),
+        )
+        .route(
+            "/tenants/{tenant}/procure/purchase-orders/{id}/cancel",
+            post(post_procure_cancel_po),
+        )
+        .route(
+            "/tenants/{tenant}/procure/requisitions/convert-to-po",
+            post(post_procure_convert_requisitions_to_po),
+        )
+        .route(
+            "/tenants/{tenant}/sales/orders/{id}/ship",
+            post(post_sales_ship_order),
+        )
+        .route(
+            "/tenants/{tenant}/sales/orders/{id}/reschedule",
+            post(post_sales_reschedule_order),
+        )
+        .route(
+            "/tenants/{tenant}/sales/orders/{id}/cancel",
+            post(post_sales_cancel_order),
+        )
+        .route(
+            "/tenants/{tenant}/sales/quotes",
+            get(get_sales_quotes).post(post_sales_quote),
+        )
+        .route(
+            "/tenants/{tenant}/sales/quotes/{id}/award",
+            post(post_sales_award_quote),
+        )
+        .route(
+            "/tenants/{tenant}/sales/quotes/{id}/pdf",
+            get(get_sales_quote_pdf),
+        )
+        .route("/tenants/{tenant}/wms/bins", get(get_wms_bins))
+        .route("/tenants/{tenant}/wms/waves/pick", post(post_wms_wave_pick))
 }

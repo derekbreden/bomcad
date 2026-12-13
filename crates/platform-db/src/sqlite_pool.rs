@@ -18,11 +18,22 @@ use bomcad_erp_core::{
 
 use crate::migrations::{apply_custom_migration, run_migrations};
 use crate::projections::{
-    BankLineRow, CompanyProjectionRow, DocumentRow, GlBalanceRow, GlEntryRow, PlannedOrderRow,
-    PmOutageRow, ProposalRow, StockPositionRow, TenantHealthStats, project_event_in_tx,
-    read_bank_lines, read_company_projections, read_documents, read_gl_balances, read_gl_entries,
-    read_health_stats, read_known_companies, read_planned_orders, read_pm_outages, read_proposals,
-    read_stock_positions, rebuild_all_projections_in_tx, row_to_event,
+    BankLineRow, CompanyProjectionRow, DocumentRow, EcoRow, GlBalanceRow, GlEntryRow,
+    HanaBaselineSnapshotRow, MrpExceptionTriageRow, MrpPirRow, MrpQuotaArrangementRow,
+    MrpSourceListRow, PlannedOrderRow, PmOutageRow, ProposalRow, PurchaseOrderProjRow,
+    RequisitionProjRow, SalesOrderProjRow, StoRow, StockPositionRow, TenantFileRow,
+    TenantHealthStats, WebhookIdempotencyRow, WorkOrderProjRow,
+    capture_hana_baseline_master_snapshot, insert_tenant_file_row, insert_webhook_idempotency,
+    project_event_in_tx, read_bank_lines, read_company_projections, read_documents, read_eco_by_id,
+    read_ecos, read_gl_balances, read_gl_entries, read_hana_baseline_snapshot, read_health_stats,
+    read_known_companies, read_mrp_exception_triage, read_mrp_pirs, read_mrp_quotas,
+    read_mrp_source_lists, read_planned_orders, read_pm_outages, read_proposals,
+    read_purchase_orders, read_requisitions, read_sales_orders, read_sto_by_id,
+    read_stock_positions, read_stos, read_tenant_file_by_id, read_tenant_file_by_sha256,
+    read_tenant_files, read_webhook_idempotency, read_work_orders, rebuild_all_projections_in_tx,
+    restore_hana_baseline_master_snapshot, row_to_event, save_hana_baseline_snapshot_rows,
+    update_webhook_idempotency, upsert_eco_row, upsert_mrp_exception_triage_row,
+    upsert_mrp_pir_row, upsert_mrp_quota_row, upsert_mrp_source_list_row, upsert_sto_row,
 };
 
 /// Default number of concurrent `SQLITE_OPEN_READ_ONLY` WAL reader connections per tenant database.
@@ -369,6 +380,43 @@ impl TenantDb {
         self.with_writer_tx(|tx| rebuild_all_projections_in_tx(tx, &self.upcasters))
     }
 
+    /// Appends `events` to `events` and updates all materialized CQRS `proj_*` tables inside an
+    /// active caller-owned writer transaction (idempotently skipping duplicate `event_id`s).
+    /// Returns the newly inserted [`EventEnvelope`]s with their assigned `seq`.
+    pub fn append_events_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
+        let mut appended = Vec::with_capacity(events.len());
+        for ev in events {
+            let Some(seq) = insert_event_row(tx, ev)? else {
+                continue;
+            };
+            project_event_in_tx(tx, ev, seq)?;
+            let mut ret = ev.clone();
+            ret.seq = Some(seq);
+            appended.push(ret);
+        }
+        Ok(appended)
+    }
+
+    /// Rebuilds all event-derived `proj_*` materialized tables inside an active caller-owned
+    /// writer transaction (preserving `proj_sequences`, static tenant metadata, and companion CRUD
+    /// tables such as `hana_baseline_master_snapshot` and `tenant_files`).
+    pub fn rebuild_projections_in_tx(tx: &rusqlite::Transaction<'_>) -> ErpResult<()> {
+        let upcasters = UpcasterRegistry::new();
+        rebuild_all_projections_in_tx(tx, &upcasters)?;
+        Ok(())
+    }
+
+    /// Same as [`TenantDb::rebuild_projections_in_tx`] with custom upcasters, returning the replay count.
+    pub fn rebuild_projections_in_tx_with_upcasters(
+        tx: &rusqlite::Transaction<'_>,
+        upcasters: &UpcasterRegistry,
+    ) -> ErpResult<u64> {
+        rebuild_all_projections_in_tx(tx, upcasters)
+    }
+
     /// Exports the entire canonical event log to a Git-traceable, deterministic JSONL file at `dest`.
     ///
     /// Uses a pooled reader connection (zero writer blocking) and atomically renames the written file.
@@ -573,6 +621,245 @@ impl TenantDb {
     ) -> ErpResult<Vec<ProposalRow>> {
         self.with_reader(|conn| read_proposals(conn, company.as_str(), status))
     }
+
+    // ---- V2 Indexed Execution Order Projections (PO, WO, SO, PR) ----
+
+    pub fn query_purchase_orders(
+        &self,
+        company: &CompanyCode,
+        status: Option<&str>,
+    ) -> ErpResult<Vec<PurchaseOrderProjRow>> {
+        self.with_reader(|conn| read_purchase_orders(conn, company.as_str(), status))
+    }
+
+    pub fn query_work_orders(
+        &self,
+        company: &CompanyCode,
+        status: Option<&str>,
+    ) -> ErpResult<Vec<WorkOrderProjRow>> {
+        self.with_reader(|conn| read_work_orders(conn, company.as_str(), status))
+    }
+
+    pub fn query_sales_orders(
+        &self,
+        company: &CompanyCode,
+        status: Option<&str>,
+    ) -> ErpResult<Vec<SalesOrderProjRow>> {
+        self.with_reader(|conn| read_sales_orders(conn, company.as_str(), status))
+    }
+
+    pub fn query_requisitions(
+        &self,
+        company: &CompanyCode,
+        status: Option<&str>,
+    ) -> ErpResult<Vec<RequisitionProjRow>> {
+        self.with_reader(|conn| read_requisitions(conn, company.as_str(), status))
+    }
+
+    // ---- V2 Companion Tables (STO, ECO, MRP PIRs/Source Lists/Quotas/Triage, Files, Webhooks, HANA) ----
+
+    pub fn upsert_sto(&self, row: &StoRow) -> ErpResult<()> {
+        self.with_writer_tx(|tx| upsert_sto_row(tx, row))
+    }
+
+    pub fn upsert_sto_in_tx(tx: &rusqlite::Transaction<'_>, row: &StoRow) -> ErpResult<()> {
+        upsert_sto_row(tx, row)
+    }
+
+    pub fn get_sto(&self, sto_id: &str) -> ErpResult<Option<StoRow>> {
+        self.with_reader(|conn| read_sto_by_id(conn, sto_id))
+    }
+
+    pub fn list_stos(
+        &self,
+        company: &CompanyCode,
+        receiving_plant: Option<&str>,
+        status: Option<&str>,
+    ) -> ErpResult<Vec<StoRow>> {
+        self.with_reader(|conn| read_stos(conn, company.as_str(), receiving_plant, status))
+    }
+
+    pub fn upsert_eco(&self, row: &EcoRow) -> ErpResult<()> {
+        self.with_writer_tx(|tx| upsert_eco_row(tx, row))
+    }
+
+    pub fn upsert_eco_in_tx(tx: &rusqlite::Transaction<'_>, row: &EcoRow) -> ErpResult<()> {
+        upsert_eco_row(tx, row)
+    }
+
+    pub fn get_eco(&self, eco_id: &str) -> ErpResult<Option<EcoRow>> {
+        self.with_reader(|conn| read_eco_by_id(conn, eco_id))
+    }
+
+    pub fn list_ecos(
+        &self,
+        company: &CompanyCode,
+        part_id: Option<&str>,
+        status: Option<&str>,
+    ) -> ErpResult<Vec<EcoRow>> {
+        self.with_reader(|conn| read_ecos(conn, company.as_str(), part_id, status))
+    }
+
+    pub fn upsert_mrp_pir(&self, row: &MrpPirRow) -> ErpResult<()> {
+        self.with_writer_tx(|tx| upsert_mrp_pir_row(tx, row))
+    }
+
+    pub fn upsert_mrp_pir_in_tx(tx: &rusqlite::Transaction<'_>, row: &MrpPirRow) -> ErpResult<()> {
+        upsert_mrp_pir_row(tx, row)
+    }
+
+    pub fn list_mrp_pirs(
+        &self,
+        company: &CompanyCode,
+        plant: Option<&str>,
+        part_id: Option<&str>,
+    ) -> ErpResult<Vec<MrpPirRow>> {
+        self.with_reader(|conn| read_mrp_pirs(conn, company.as_str(), plant, part_id))
+    }
+
+    pub fn delete_mrp_pir(&self, pir_id: &str) -> ErpResult<bool> {
+        self.with_writer_tx(|tx| {
+            let n = tx.execute("DELETE FROM mrp_pirs WHERE pir_id = ?1", params![pir_id])?;
+            Ok(n > 0)
+        })
+    }
+
+    pub fn upsert_mrp_source_list(&self, row: &MrpSourceListRow) -> ErpResult<()> {
+        self.with_writer_tx(|tx| upsert_mrp_source_list_row(tx, row))
+    }
+
+    pub fn upsert_mrp_source_list_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        row: &MrpSourceListRow,
+    ) -> ErpResult<()> {
+        upsert_mrp_source_list_row(tx, row)
+    }
+
+    pub fn list_mrp_source_lists(
+        &self,
+        company: &CompanyCode,
+        plant: Option<&str>,
+        part_id: Option<&str>,
+    ) -> ErpResult<Vec<MrpSourceListRow>> {
+        self.with_reader(|conn| read_mrp_source_lists(conn, company.as_str(), plant, part_id))
+    }
+
+    pub fn upsert_mrp_quota_arrangement(&self, row: &MrpQuotaArrangementRow) -> ErpResult<()> {
+        self.with_writer_tx(|tx| upsert_mrp_quota_row(tx, row))
+    }
+
+    pub fn upsert_mrp_quota_arrangement_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        row: &MrpQuotaArrangementRow,
+    ) -> ErpResult<()> {
+        upsert_mrp_quota_row(tx, row)
+    }
+
+    pub fn list_mrp_quota_arrangements(
+        &self,
+        company: &CompanyCode,
+        plant: Option<&str>,
+        part_id: Option<&str>,
+    ) -> ErpResult<Vec<MrpQuotaArrangementRow>> {
+        self.with_reader(|conn| read_mrp_quotas(conn, company.as_str(), plant, part_id))
+    }
+
+    pub fn upsert_mrp_exception_triage(&self, row: &MrpExceptionTriageRow) -> ErpResult<()> {
+        self.with_writer_tx(|tx| upsert_mrp_exception_triage_row(tx, row))
+    }
+
+    pub fn list_mrp_exception_triage(
+        &self,
+        company: &CompanyCode,
+    ) -> ErpResult<Vec<MrpExceptionTriageRow>> {
+        self.with_reader(|conn| read_mrp_exception_triage(conn, company.as_str()))
+    }
+
+    pub fn check_webhook_idempotency(
+        &self,
+        provider: &str,
+        external_event_id: &str,
+    ) -> ErpResult<Option<WebhookIdempotencyRow>> {
+        self.with_reader(|conn| read_webhook_idempotency(conn, provider, external_event_id))
+    }
+
+    pub fn record_webhook_idempotency(&self, row: &WebhookIdempotencyRow) -> ErpResult<bool> {
+        self.with_writer_tx(|tx| insert_webhook_idempotency(tx, row))
+    }
+
+    pub fn update_webhook_idempotency_status(
+        &self,
+        provider: &str,
+        external_event_id: &str,
+        status: &str,
+        response_json: Option<&str>,
+    ) -> ErpResult<()> {
+        self.with_writer_tx(|tx| {
+            update_webhook_idempotency(tx, provider, external_event_id, status, response_json)
+        })
+    }
+
+    pub fn insert_tenant_file(&self, row: &TenantFileRow) -> ErpResult<()> {
+        self.with_writer_tx(|tx| insert_tenant_file_row(tx, row))
+    }
+
+    pub fn get_tenant_file(&self, file_id: &str) -> ErpResult<Option<TenantFileRow>> {
+        self.with_reader(|conn| read_tenant_file_by_id(conn, file_id))
+    }
+
+    pub fn get_tenant_file_by_sha256(
+        &self,
+        company: &CompanyCode,
+        sha256: &str,
+    ) -> ErpResult<Option<TenantFileRow>> {
+        self.with_reader(|conn| read_tenant_file_by_sha256(conn, company.as_str(), sha256))
+    }
+
+    pub fn list_tenant_files(
+        &self,
+        company: &CompanyCode,
+        linked_entity_id: Option<&str>,
+    ) -> ErpResult<Vec<TenantFileRow>> {
+        self.with_reader(|conn| read_tenant_files(conn, company.as_str(), linked_entity_id))
+    }
+
+    pub fn save_hana_baseline_master_snapshot_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        sandbox_id: &str,
+        rows: &[(&str, &str, &str)],
+    ) -> ErpResult<usize> {
+        save_hana_baseline_snapshot_rows(tx, sandbox_id, rows)
+    }
+
+    pub fn capture_hana_baseline_master_snapshot_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        sandbox_id: &str,
+    ) -> ErpResult<usize> {
+        capture_hana_baseline_master_snapshot(tx, sandbox_id)
+    }
+
+    pub fn load_hana_baseline_master_snapshot_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        sandbox_id: &str,
+        table_name: Option<&str>,
+    ) -> ErpResult<Vec<HanaBaselineSnapshotRow>> {
+        read_hana_baseline_snapshot(tx, sandbox_id, table_name)
+    }
+
+    pub fn load_hana_baseline_master_snapshot(
+        &self,
+        sandbox_id: &str,
+        table_name: Option<&str>,
+    ) -> ErpResult<Vec<HanaBaselineSnapshotRow>> {
+        self.with_reader(|conn| read_hana_baseline_snapshot(conn, sandbox_id, table_name))
+    }
+
+    pub fn restore_hana_baseline_master_snapshot_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        sandbox_id: &str,
+    ) -> ErpResult<usize> {
+        restore_hana_baseline_master_snapshot(tx, sandbox_id)
+    }
 }
 
 impl EventStore for TenantDb {
@@ -614,17 +901,7 @@ impl EventStore for TenantDb {
                 }
             }
 
-            let mut appended = Vec::with_capacity(events.len());
-            for ev in events {
-                let Some(seq) = insert_event_row(tx, ev)? else {
-                    continue;
-                };
-                project_event_in_tx(tx, ev, seq)?;
-                let mut ret = ev.clone();
-                ret.seq = Some(seq);
-                appended.push(ret);
-            }
-            Ok(appended)
+            Self::append_events_in_tx(tx, events)
         })
     }
 

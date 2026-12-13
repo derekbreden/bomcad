@@ -10,8 +10,11 @@ use serde_json::Value;
 
 use bomcad_erp_core::Currency;
 
-use crate::hana::basis::{MarmConversion, ResolvedFxRate, SapMaterialStatusRule, SapOrgTopology};
-use crate::hana::source::HanaSourceKind;
+use crate::hana::basis::{
+    MarmConversion, ResolvedFxRate, SapClientInfo, SapFyvDefinition, SapLedgerInfo,
+    SapMaterialStatusRule, SapOb52PeriodRule, SapOrgTopology, SapTaxCodeRule,
+};
+use crate::hana::source::{DEFAULT_HANA_CHUNK_SIZE, HanaSourceKind};
 
 // ============================================================================
 // Import Options, Report & Dual-Write Counts
@@ -49,6 +52,117 @@ impl Default for HanaImportOptions {
             target_kurst: "M".to_string(),
             commit: true,
         }
+    }
+}
+
+fn default_hana_chunk_size() -> usize {
+    DEFAULT_HANA_CHUNK_SIZE
+}
+
+/// Extended production ingestion configuration wrapping [`HanaImportOptions`] with streaming
+/// chunk sizes, fiscal-year cutoffs, table allowlist/denylist, fail-closed GDPR controls, and
+/// sanitized source connection metadata for live `compare_vs_source_live`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HanaImportConfig {
+    pub options: HanaImportOptions,
+    /// Optional SAP HANA schema prefix (e.g. `"SAPHANADB"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    /// Optional fiscal year lower bound (`GJAHR >= fiscal_year_from`) pushed to SQL for high-volume
+    /// transactional tables (`ACDOCA`, `BKPF`, `MATDOC`, `EKBE`, `CDHDR`, `CDPOS`, `FEBKO`, `FEBEP`, `REGUH`, `FQM_FLOW`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fiscal_year_from: Option<i32>,
+    /// Optional explicit posting date lower bound (`BUDAT >= posting_date_from`) for transactional tables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posting_date_from: Option<NaiveDate>,
+    /// Optional canonical table allowlist (empty = allow all non-denied tables).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_allowlist: Vec<String>,
+    /// Optional additional table denylist (merged with the fail-closed GDPR HR/Security denylist).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_denylist: Vec<String>,
+    /// Explicit non-default opt-in to ingest GDPR HR/Payroll/Security tables (`PCL2`, `PA0002`,
+    /// `PA0008`, `PA0009`, `PA0105`, `USR02`, `USH02`). Defaults to `false` (fail-closed!).
+    #[serde(default)]
+    pub allow_gdpr_sensitive_tables: bool,
+    /// Streaming batch size for [`crate::hana::HanaSqlSource::query_rows_chunked`] (default 5,000).
+    #[serde(default = "default_hana_chunk_size")]
+    pub chunk_size: usize,
+    /// Optional sanitized source locator (e.g. confined file path or schema label; never raw secrets)
+    /// persisted in `hana_sandbox_runs` so `compare_vs_source_live` can re-open read-only sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_locator: Option<String>,
+}
+
+impl Default for HanaImportConfig {
+    fn default() -> Self {
+        Self::from(HanaImportOptions::default())
+    }
+}
+
+impl From<HanaImportOptions> for HanaImportConfig {
+    fn from(options: HanaImportOptions) -> Self {
+        Self {
+            options,
+            schema: None,
+            fiscal_year_from: None,
+            posting_date_from: None,
+            table_allowlist: Vec::new(),
+            table_denylist: Vec::new(),
+            allow_gdpr_sensitive_tables: false,
+            chunk_size: DEFAULT_HANA_CHUNK_SIZE,
+            source_locator: None,
+        }
+    }
+}
+
+impl HanaImportConfig {
+    pub fn with_schema(mut self, schema: impl Into<String>) -> Self {
+        self.schema = Some(schema.into());
+        self
+    }
+
+    pub fn with_fiscal_year_from(mut self, year: i32) -> Self {
+        self.fiscal_year_from = Some(year);
+        self
+    }
+
+    pub fn with_posting_date_from(mut self, date: NaiveDate) -> Self {
+        self.posting_date_from = Some(date);
+        self
+    }
+
+    pub fn with_table_allowlist<I, S>(mut self, tables: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.table_allowlist = tables.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_table_denylist<I, S>(mut self, tables: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.table_denylist = tables.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_allow_gdpr_sensitive_tables(mut self, allow: bool) -> Self {
+        self.allow_gdpr_sensitive_tables = allow;
+        self
+    }
+
+    pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
+        self.chunk_size = chunk_size.max(1);
+        self
+    }
+
+    pub fn with_source_locator(mut self, locator: impl Into<String>) -> Self {
+        self.source_locator = Some(locator.into());
+        self
     }
 }
 
@@ -103,6 +217,48 @@ pub enum TableMappingStatus {
     MappedFirstClass,
     PreservedCustomZ,
     PreservedRaw,
+    ExcludedGdpr,
+    ExcludedByPolicy,
+}
+
+/// Transparent audit note for a table excluded by fail-closed GDPR denylist or explicit import policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExcludedTableNote {
+    pub sap_table: String,
+    pub policy: String,
+    pub reason: String,
+    pub columns_discovered: usize,
+}
+
+/// Paginated slice of rows from a custom `Z*` or raw preserved table (`hana_custom_tables`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomTablePage {
+    pub sap_table: String,
+    pub total_rows: usize,
+    pub limit: usize,
+    pub offset: usize,
+    pub rows_truncated: bool,
+    pub rows: Vec<CustomTableRowRecord>,
+}
+
+/// Detailed multi-store rollback summary returned by [`crate::hana::HanaSandboxStore::reset_to_snapshot_detailed`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetSnapshotReport {
+    pub reverted_delta_count: usize,
+    pub reverted_event_count: usize,
+    pub restored_master_rows: usize,
+    pub restored_domain_projections: usize,
+}
+
+/// Run report plus internal baseline-reset and source-reopen metadata persisted in `hana_sandbox_runs`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HanaRunMetadata {
+    pub report: HanaImportReport,
+    pub baseline_max_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_locator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_schema: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,11 +310,17 @@ pub struct CoverageScorecard {
     pub tables_custom_z: usize,
     pub tables_preserved_raw: usize,
     pub tables_unmapped: Vec<UnmappedTableNote>,
+    #[serde(default)]
+    pub tables_excluded_gdpr: Vec<ExcludedTableNote>,
+    #[serde(default)]
+    pub tables_excluded_policy: Vec<ExcludedTableNote>,
     pub columns_discovered: usize,
     pub columns_mapped_first_class: usize,
     pub columns_preserved_as_extensions: usize,
     pub columns_silently_dropped: usize,
     pub column_coverage_pct: f64,
+    #[serde(default)]
+    pub first_class_column_coverage_pct: f64,
     pub mandt: String,
     pub pii_masked: bool,
     pub tie_out_checks: TieOutChecks,
@@ -292,8 +454,11 @@ pub mod domain_keys {
     pub const PROCURE_MM: &str = "procure_mm";
     pub const FINANCE_FI: &str = "finance_fi";
     pub const ENGINEERING_PLM: &str = "engineering_plm";
+    pub const TREASURY_FI: &str = "treasury_fi";
+    pub const CHANGE_AUDIT: &str = "change_audit";
+    pub const OPS_WM_PM_QM: &str = "ops_wm_pm_qm";
 
-    pub const ALL: [&str; 8] = [
+    pub const ALL: [&str; 11] = [
         BASIS_ORG,
         BUSINESS_PARTNERS,
         SALES_SD,
@@ -302,7 +467,54 @@ pub mod domain_keys {
         PROCURE_MM,
         FINANCE_FI,
         ENGINEERING_PLM,
+        TREASURY_FI,
+        CHANGE_AUDIT,
+        OPS_WM_PM_QM,
     ];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaCostCenterView {
+    pub kokrs: String,
+    pub kostl: String,
+    pub bukrs: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prctr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub khinr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<NaiveDate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaProfitCenterView {
+    pub kokrs: String,
+    pub prctr: String,
+    pub segment: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<NaiveDate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaWbsElementView {
+    #[serde(default)]
+    pub pspnr: String,
+    pub posid: String,
+    pub description: String,
+    pub pbukr: String,
+    pub prctr: String,
+    #[serde(default)]
+    pub level: u8,
+}
+
+fn default_currency_usd() -> Currency {
+    Currency::USD
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,6 +524,18 @@ pub struct HanaBasisOrgProjection {
     pub topology: SapOrgTopology,
     pub tcurx: BTreeMap<String, u8>,
     pub fx_rates: Vec<ResolvedFxRate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_info: Option<SapClientInfo>,
+    #[serde(default)]
+    pub ledgers: Vec<SapLedgerInfo>,
+    #[serde(default = "default_currency_usd")]
+    pub group_currency: Currency,
+    #[serde(default)]
+    pub cost_centers: Vec<HanaCostCenterView>,
+    #[serde(default)]
+    pub profit_centers: Vec<HanaProfitCenterView>,
+    #[serde(default)]
+    pub wbs_elements: Vec<HanaWbsElementView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,6 +658,12 @@ pub struct HanaSalesLineView {
     #[serde(with = "rust_decimal::serde::str")]
     pub contribution_margin_pct: Decimal,
     pub variant_characteristics: BTreeMap<String, String>,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub invoiced_qty: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_plan_fplnr: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,9 +716,124 @@ pub struct HanaSalesOrderView {
     pub document_flow: Vec<HanaDocFlowEdge>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaDeliveryLineView {
+    pub posnr: String,
+    pub matnr: String,
+    pub werks: String,
+    pub lgort: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charg: Option<String>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    pub uom: String,
+    pub ref_sales_order: String,
+    pub ref_sales_item: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaDeliveryView {
+    pub vbeln: String,
+    pub lfart: String,
+    pub vstel: String,
+    pub ship_to_kunnr: String,
+    pub wbstk: String,
+    pub pgi_posted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_gi_date: Option<NaiveDate>,
+    pub lines: Vec<HanaDeliveryLineView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaBillingLineView {
+    pub posnr: String,
+    pub matnr: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub billed_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub net_value: Decimal,
+    pub ref_delivery: String,
+    pub ref_sales_order: String,
+    pub ref_sales_item: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaBillingDocView {
+    pub vbeln: String,
+    pub fkart: String,
+    pub vkorg: String,
+    pub company_code: String,
+    pub payer_kunrg: String,
+    pub currency: Currency,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_date: Option<NaiveDate>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub net_value: Decimal,
+    pub is_cancelled: bool,
+    pub lines: Vec<HanaBillingLineView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaBillingMilestoneView {
+    pub fpltr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_date: Option<NaiveDate>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub percentage: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount: Decimal,
+    pub currency: Currency,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_block_faksp: Option<String>,
+    pub billing_status_fksaf: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaBillingPlanView {
+    pub fplnr: String,
+    pub fplart: String,
+    pub vbeln: String,
+    pub posnr: String,
+    pub milestones: Vec<HanaBillingMilestoneView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaCustomerPartnerFuncView {
+    pub parvw: String,
+    pub partner_kunn2: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaCustomerSalesAreaView {
+    pub kunnr: String,
+    pub vkorg: String,
+    pub vtweg: String,
+    pub spart: String,
+    pub currency: Currency,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incoterms: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_terms: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_group: Option<String>,
+    #[serde(default)]
+    pub delivery_priority: String,
+    #[serde(default)]
+    pub partner_functions: Vec<HanaCustomerPartnerFuncView>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HanaSalesSdProjection {
     pub orders: Vec<HanaSalesOrderView>,
+    #[serde(default)]
+    pub deliveries: Vec<HanaDeliveryView>,
+    #[serde(default)]
+    pub billing_docs: Vec<HanaBillingDocView>,
+    #[serde(default)]
+    pub billing_plans: Vec<HanaBillingPlanView>,
+    #[serde(default)]
+    pub customer_sales_areas: Vec<HanaCustomerSalesAreaView>,
 }
 
 // ---- Inventory / MMBE 5-Way Special Stock & QM ----
@@ -537,6 +882,16 @@ pub struct HanaInspectionLot {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ebeln: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifnr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aufnr: Option<String>,
+    #[serde(default)]
+    pub jest_statuses: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -622,6 +977,121 @@ pub struct HanaPlantMaterialMeta {
     pub revlv: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zz_critical_spare: Option<String>,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub standard_unit_cost: Decimal,
+    #[serde(default = "default_currency_usd")]
+    pub valuation_currency: Currency,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub trame_in_transit: Decimal,
+    #[serde(default)]
+    pub disls: String,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub bstmi: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub bstma: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub bstrf: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub minbe_reorder_point: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub mabst_max_stock: Decimal,
+    #[serde(default)]
+    pub dzeit_inhouse_days: u32,
+    #[serde(default)]
+    pub webaz_gr_days: u32,
+    #[serde(default)]
+    pub deleted_lvorm: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaPurchaseRequisitionView {
+    pub banfn: String,
+    pub bnfpo: String,
+    pub matnr: String,
+    pub werks: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub ordered_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub open_qty: Decimal,
+    pub uom: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_date: Option<NaiveDate>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_vendor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converted_po: Option<String>,
+    pub is_closed_or_deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaPlannedOrderView {
+    pub plnum: String,
+    pub matnr: String,
+    pub werks: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    pub uom: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_date: Option<NaiveDate>,
+    pub order_type_paart: String,
+    pub is_firmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sales_order_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sales_order_item: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaPirForecastView {
+    pub bdzei: String,
+    pub matnr: String,
+    pub werks: String,
+    pub version: String,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_date: Option<NaiveDate>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub planned_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub withdrawn_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub open_qty: Decimal,
+    pub uom: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaPurchasingInfoRecordView {
+    pub infnr: String,
+    pub matnr: String,
+    pub vendor_id: String,
+    pub ekorg: String,
+    pub werks: String,
+    pub esokz: String,
+    pub is_subcontract: bool,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub net_price_normalized: Decimal,
+    pub currency: Currency,
+    pub planned_delivery_days_aplfz: u32,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub min_order_qty_minbm: Decimal,
+    pub uom: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaInTransitStockView {
+    pub company_code: String,
+    pub plant: String,
+    pub sloc: String,
+    pub matnr: String,
+    pub source_field: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    pub uom: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -631,6 +1101,16 @@ pub struct HanaMrpBomProjection {
     pub source_lists: Vec<HanaSourceListEntry>,
     pub plant_materials: Vec<HanaPlantMaterialMeta>,
     pub marm_conversions: Vec<MarmConversion>,
+    #[serde(default)]
+    pub purchase_requisitions: Vec<HanaPurchaseRequisitionView>,
+    #[serde(default)]
+    pub planned_orders: Vec<HanaPlannedOrderView>,
+    #[serde(default)]
+    pub pir_forecasts: Vec<HanaPirForecastView>,
+    #[serde(default)]
+    pub purchasing_info_records: Vec<HanaPurchasingInfoRecordView>,
+    #[serde(default)]
+    pub in_transit_stock: Vec<HanaInTransitStockView>,
 }
 
 impl HanaMrpBomProjection {
@@ -670,6 +1150,23 @@ pub struct HanaEkbeEvent {
     pub currency: Currency,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posting_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_currency: Option<Currency>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rust_decimal::serde::str_option")]
+    pub local_amount_scaled: Option<Decimal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaPoScheduleLine {
+    pub etenr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_date: Option<NaiveDate>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub scheduled_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub received_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub open_qty: Decimal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -701,6 +1198,16 @@ pub struct HanaPoLineView {
     #[serde(with = "rust_decimal::serde::str")]
     pub gr_ir_imbalance_value: Decimal,
     pub ekbe_history: Vec<HanaEkbeEvent>,
+    #[serde(default)]
+    pub schedule_lines: Vec<HanaPoScheduleLine>,
+    #[serde(default)]
+    pub elikz_delivery_completed: bool,
+    #[serde(default)]
+    pub erekz_final_invoice: bool,
+    #[serde(default)]
+    pub loekz_deleted: bool,
+    #[serde(default)]
+    pub knttp: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -716,6 +1223,12 @@ pub struct HanaPurchaseOrderView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scaling_note: Option<String>,
     pub lines: Vec<HanaPoLineView>,
+    #[serde(default)]
+    pub bsart: String,
+    #[serde(default)]
+    pub is_sto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_delivery_date: Option<NaiveDate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -800,6 +1313,22 @@ pub struct HanaAcdocaLineView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scaling_note: Option<String>,
     pub sgtxt: String,
+    #[serde(default)]
+    pub poper: u8,
+    #[serde(default)]
+    pub bstat: String,
+    #[serde(default)]
+    pub is_carryforward: bool,
+    #[serde(default)]
+    pub koart: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mwskz: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xblnr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversal_doc: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -854,6 +1383,12 @@ pub struct HanaAssetAreaValue {
     pub accum_depreciation: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub net_book_value: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gjahr: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub afasl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub useful_life_years: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -869,6 +1404,12 @@ pub struct HanaDualBookAssetView {
     pub areas: Vec<HanaAssetAreaValue>,
     #[serde(with = "rust_decimal::serde::str")]
     pub book_tax_basis_delta: Decimal,
+    #[serde(default)]
+    pub is_retired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deactivation_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_center: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -886,14 +1427,39 @@ pub struct HanaMaterialLedgerView {
     pub actual_pup_pvprs: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub price_diff_prd: Decimal,
+    #[serde(default)]
+    pub curtp: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HanaFinanceProjection {
     pub acdoca_lines: Vec<HanaAcdocaLineView>,
     pub miro_invoices: Vec<HanaMiroInvoiceView>,
     pub fixed_assets: Vec<HanaDualBookAssetView>,
     pub material_ledger: Vec<HanaMaterialLedgerView>,
+    #[serde(default)]
+    pub recon_accounts_ar: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub recon_accounts_ap: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub bkpf_headers_count: usize,
+    #[serde(default = "default_currency_usd")]
+    pub group_currency: Currency,
+}
+
+impl Default for HanaFinanceProjection {
+    fn default() -> Self {
+        Self {
+            acdoca_lines: Vec::new(),
+            miro_invoices: Vec::new(),
+            fixed_assets: Vec::new(),
+            material_ledger: Vec::new(),
+            recon_accounts_ar: BTreeMap::new(),
+            recon_accounts_ap: BTreeMap::new(),
+            bkpf_headers_count: 0,
+            group_currency: Currency::USD,
+        }
+    }
 }
 
 // ---- Engineering PLM / ECM / DMS / Classification ----
@@ -943,6 +1509,15 @@ pub struct HanaWoConfirmation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaWoOperationView {
+    pub vornr: String,
+    pub work_center: String,
+    pub description: String,
+    #[serde(default)]
+    pub control_key_steus: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HanaProductionOrderView {
     pub aufnr: String,
     pub company_code: String,
@@ -958,6 +1533,22 @@ pub struct HanaProductionOrderView {
     pub finish_date: Option<NaiveDate>,
     pub confirmations: Vec<HanaWoConfirmation>,
     pub reservations: Vec<HanaWoReservation>,
+    #[serde(default)]
+    pub operations: Vec<HanaWoOperationView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sales_order_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sales_order_item: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs_id: Option<String>,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub delivered_qty_wemng: Decimal,
+    #[serde(default)]
+    pub status_codes: Vec<String>,
+    #[serde(default)]
+    pub is_closed_or_deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aennr: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -970,6 +1561,10 @@ pub struct HanaDmsDocView {
     pub description: String,
     pub linked_object_type: String,
     pub linked_object_key: String,
+    #[serde(default)]
+    pub doktl: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -978,6 +1573,8 @@ pub struct HanaClassificationView {
     pub class_type: String,
     pub class_name: String,
     pub attributes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub allowed_values: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1002,4 +1599,226 @@ pub struct HanaEngineeringPlmProjection {
     pub classifications: Vec<HanaClassificationView>,
     pub plant_status_rules: Vec<SapMaterialStatusRule>,
     pub material_plant_statuses: Vec<HanaMaterialPlantStatusView>,
+}
+
+// ---- Treasury / Banking / Payment Runs / Liquidity / VAT / OB52 / FYV ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaBankStatementLineView {
+    pub esnum: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posting_date: Option<NaiveDate>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount: Decimal,
+    pub currency: Currency,
+    pub direction: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterparty_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterparty_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fi_doc_belnr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remittance_note: Option<String>,
+    pub pii_masked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaBankStatementView {
+    pub kukey: String,
+    pub bukrs: String,
+    pub house_bank_hbkid: String,
+    pub account_id_hktid: String,
+    pub statement_no_aznum: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_date: Option<NaiveDate>,
+    pub currency: Currency,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub opening_balance: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub closing_balance: Decimal,
+    pub lines: Vec<HanaBankStatementLineView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaPaymentRunView {
+    pub laufd: String,
+    pub laufi: String,
+    pub bukrs: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_lifnr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_kunnr: Option<String>,
+    pub payee_name: String,
+    pub payment_method: String,
+    pub currency: Currency,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_doc_vblnr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iban_masked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank_account_masked: Option<String>,
+    pub pii_masked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaCashFlowView {
+    pub flow_id: String,
+    pub bukrs: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_date: Option<NaiveDate>,
+    pub currency: Currency,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount: Decimal,
+    pub planning_level: String,
+    pub certainty_level: String,
+    pub flow_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank_account: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HanaTreasuryProjection {
+    pub bank_statements: Vec<HanaBankStatementView>,
+    pub payment_runs: Vec<HanaPaymentRunView>,
+    pub cash_flows: Vec<HanaCashFlowView>,
+    pub vat_codes: Vec<SapTaxCodeRule>,
+    pub ob52_periods: Vec<SapOb52PeriodRule>,
+    pub fyv_rules: Vec<SapFyvDefinition>,
+}
+
+// ---- Change Document Audit (CDHDR / CDPOS with PII masking) ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaChangeAuditEntry {
+    pub changenr: String,
+    pub objectclas: String,
+    pub objectid: String,
+    pub tabname: String,
+    pub fname: String,
+    pub value_old: String,
+    pub value_new: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udate: Option<NaiveDate>,
+    #[serde(default)]
+    pub utime: String,
+    pub username: String,
+    #[serde(default)]
+    pub tcode: String,
+    #[serde(default)]
+    pub chngind: String,
+    pub pii_masked: bool,
+    pub is_sensitive_bank_change: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HanaChangeAuditProjection {
+    pub changes: Vec<HanaChangeAuditEntry>,
+}
+
+// ---- Shop-Floor WM (LQUA), PM (EQUI / IFLOT / AFIH) & QM (QMEL / QMFE) ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaWmQuantView {
+    pub lgnum: String,
+    pub lgtyp: String,
+    pub lgpla: String,
+    pub werks: String,
+    pub lgort: String,
+    pub matnr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charg: Option<String>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub available_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub pick_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub putaway_qty: Decimal,
+    pub stock_category_bestq: String,
+    pub is_quarantine_or_blocked: bool,
+    pub uom: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaEquipmentView {
+    pub equnr: String,
+    pub name: String,
+    pub werks: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub functional_location_tplnr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub functional_location_desc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_center: Option<String>,
+    pub equipment_category: String,
+    pub status_codes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaMaintenanceOrderView {
+    pub aufnr: String,
+    pub company_code: String,
+    pub werks: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equnr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub functional_location_tplnr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_center: Option<String>,
+    pub short_text: String,
+    pub order_type: String,
+    pub priority: String,
+    pub is_breakdown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_date: Option<NaiveDate>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub estimated_downtime_hours: Decimal,
+    pub status_codes: Vec<String>,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaQualityDefectView {
+    pub fenum: String,
+    pub defect_group: String,
+    pub defect_code: String,
+    pub description: String,
+    pub defect_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaQualityNotificationView {
+    pub qmnum: String,
+    pub qmart: String,
+    pub werks: String,
+    pub matnr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_no: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_kunnr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_lifnr: Option<String>,
+    pub short_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_eco_aennr: Option<String>,
+    pub status_codes: Vec<String>,
+    pub defects: Vec<HanaQualityDefectView>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HanaOpsWmPmQmProjection {
+    pub wm_quants: Vec<HanaWmQuantView>,
+    pub equipment: Vec<HanaEquipmentView>,
+    pub maintenance_orders: Vec<HanaMaintenanceOrderView>,
+    pub quality_notifications: Vec<HanaQualityNotificationView>,
 }

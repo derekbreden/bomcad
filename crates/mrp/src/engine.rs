@@ -1,16 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{BusinessCalendar, ErpError, ErpResult, PartId, PlantId};
-use chrono::NaiveDate;
+use chrono::{Datelike, Duration, NaiveDate};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
 use crate::bom::{MultiPlantBom, MultiPlantDagEdge, MultiPlantEdgeKind};
 use crate::model::{
-    DemandSource, DiscontinuationTransfer, ForecastConsumption, LotSizingRule, MakeOrBuyV2,
-    Md04ElementKind, Md04List, Md04Row, MrpException, MrpExceptionKind, MrpInput, MrpOutput,
-    MrpPartV2, MrpType, MrpV2Input, PeggingLink, PlannedOrder, PlannedOrderKind, PlanningSegment,
-    PlanningStrategy, PlantPartKey, RescheduledReceipt, ScheduledReceipt, SubcontractPlannedOrder,
+    BatchExpiryExclusion, ByProductPlannedReceipt, DemandSource, DiscontinuationTransfer,
+    ForecastConsumption, LotSizingPolicy, LotSizingRule, MakeOrBuyV2, Md04ElementKind, Md04List,
+    Md04Row, MrpException, MrpExceptionKind, MrpInput, MrpOutput, MrpPartV2, MrpType, MrpV2Input,
+    PeggingLink, PlannedOrder, PlannedOrderKind, PlanningSegment, PlanningStrategy, PlantPartKey,
+    RescheduledReceipt, RootPegChain, ScheduledReceipt, SubcontractPlannedOrder, SupplyPeggingLink,
+    SupplyRef, SupplySource,
+};
+use crate::sap_extensions::{
+    AltItemGroupAllocation, AltItemMemberAllocation, BatchExpiryRecord, DateEffectiveBomEdge,
+    QuotaAllocationResult, QuotaArrangement, SourceListEntry, allocate_by_quota_and_source_list_on,
+    split_qty_by_weights,
 };
 
 const MAX_DISCRETE_LOTS_PER_BUCKET: usize = 10_000;
@@ -22,6 +29,7 @@ pub(crate) struct DemandSlot {
     pub reference_id: String,
     pub is_independent: bool,
     pub is_reservation: bool,
+    pub is_by_product_supply: bool,
     pub source: DemandSource,
     pub parent_planned_order_id: Option<String>,
     pub parent_part_id: Option<PartId>,
@@ -35,7 +43,7 @@ pub(crate) struct DemandSlot {
 #[derive(Debug, Clone)]
 enum SupplySlot {
     InitialStock { remaining: Decimal },
-    ScheduledReceipt { remaining: Decimal },
+    ScheduledReceipt { id: String, remaining: Decimal },
     PlannedOrder { id: String, remaining: Decimal },
 }
 
@@ -293,6 +301,244 @@ pub fn apply_lot_sizing_lots(
     }
 }
 
+/// Rounds positive `qty` up to the nearest integer multiple of `rounding_value` (`MARC-BSTRF`).
+pub fn round_up_to_multiple(qty: Decimal, rounding_value: Decimal) -> ErpResult<Decimal> {
+    if qty <= Decimal::ZERO {
+        return Ok(Decimal::ZERO);
+    }
+    if rounding_value <= Decimal::ZERO {
+        return Err(ErpError::Validation(format!(
+            "rounding_value (BSTRF) must be strictly positive, got {rounding_value}"
+        )));
+    }
+    if qty % rounding_value == Decimal::ZERO {
+        return Ok(qty);
+    }
+    let mult = qty
+        .checked_div(rounding_value)
+        .ok_or_else(|| {
+            ErpError::Validation("numeric overflow dividing qty by rounding_value (BSTRF)".into())
+        })?
+        .ceil();
+    mult.checked_mul(rounding_value).ok_or_else(|| {
+        ErpError::Validation("numeric overflow multiplying rounded BSTRF multiple".into())
+    })
+}
+
+fn iso_week_end(date: NaiveDate) -> NaiveDate {
+    let days_to_sunday = 6_i64 - i64::from(date.weekday().num_days_from_monday());
+    date.checked_add_signed(Duration::days(days_to_sunday))
+        .unwrap_or(date)
+}
+
+fn calendar_month_end(date: NaiveDate) -> NaiveDate {
+    let (next_year, next_month) = if date.month() == 12 {
+        (date.year() + 1, 1)
+    } else {
+        (date.year(), date.month() + 1)
+    };
+    NaiveDate::from_ymd_opt(next_year, next_month, 1)
+        .and_then(|first| first.pred_opt())
+        .unwrap_or(date)
+}
+
+fn collect_window_extra_deficit(
+    bucket_date: NaiveDate,
+    window_end: NaiveDate,
+    future_net_changes: &[(NaiveDate, Decimal)],
+) -> ErpResult<Decimal> {
+    let mut running = Decimal::ZERO;
+    let mut extra_needed = Decimal::ZERO;
+    for &(d, net_delta) in future_net_changes {
+        if d <= bucket_date {
+            continue;
+        }
+        if d > window_end {
+            break;
+        }
+        running = running.checked_add(net_delta).ok_or_else(|| {
+            ErpError::Validation("numeric overflow computing bucket-window running balance".into())
+        })?;
+        if running < -extra_needed {
+            extra_needed = -running;
+        }
+    }
+    Ok(extra_needed)
+}
+
+/// Applies an extended SAP [`LotSizingPolicy`] (`EX`, `FX`, `PackMultiple`, `PeriodOfSupply`,
+/// `HB` Replenish-to-Max, calendar-aligned `WB` WeeklyBucket, calendar-aligned `MB` MonthlyBucket)
+/// to a net requirement at `bucket_date`.
+pub fn apply_lot_sizing_policy(
+    policy: LotSizingPolicy,
+    net_req: Decimal,
+    bucket_date: NaiveDate,
+    future_net_changes: &[(NaiveDate, Decimal)],
+    calendar: &BusinessCalendar,
+    current_projected: Decimal,
+) -> ErpResult<Decimal> {
+    if net_req <= Decimal::ZERO {
+        return Ok(Decimal::ZERO);
+    }
+    match policy {
+        LotSizingPolicy::LotForLot => Ok(net_req),
+        LotSizingPolicy::FixedOrderQty(foq) => apply_lot_sizing(
+            LotSizingRule::FixedOrderQty(foq),
+            net_req,
+            bucket_date,
+            future_net_changes,
+            calendar,
+        ),
+        LotSizingPolicy::PackMultiple(pack) => apply_lot_sizing(
+            LotSizingRule::PackMultiple(pack),
+            net_req,
+            bucket_date,
+            future_net_changes,
+            calendar,
+        ),
+        LotSizingPolicy::PeriodOfSupply(days) => apply_lot_sizing(
+            LotSizingRule::PeriodOfSupply(days),
+            net_req,
+            bucket_date,
+            future_net_changes,
+            calendar,
+        ),
+        LotSizingPolicy::ReplenishToMax { max_stock_level } => {
+            if max_stock_level <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "ReplenishToMax (HB) max_stock_level must be strictly positive, got {max_stock_level}"
+                )));
+            }
+            let to_max = max_stock_level
+                .checked_sub(current_projected)
+                .ok_or_else(|| {
+                    ErpError::Validation(
+                        "numeric overflow computing HB ReplenishToMax order quantity".into(),
+                    )
+                })?;
+            Ok(to_max.max(net_req))
+        }
+        LotSizingPolicy::WeeklyBucket => {
+            let week_end = iso_week_end(bucket_date);
+            let extra = collect_window_extra_deficit(bucket_date, week_end, future_net_changes)?;
+            net_req.checked_add(extra).ok_or_else(|| {
+                ErpError::Validation("numeric overflow computing WeeklyBucket (WB) order qty".into())
+            })
+        }
+        LotSizingPolicy::MonthlyBucket => {
+            let month_end = calendar_month_end(bucket_date);
+            let extra = collect_window_extra_deficit(bucket_date, month_end, future_net_changes)?;
+            net_req.checked_add(extra).ok_or_else(|| {
+                ErpError::Validation(
+                    "numeric overflow computing MonthlyBucket (MB) order qty".into(),
+                )
+            })
+        }
+    }
+}
+
+/// Extended discrete lot-sizing engine applying [`LotSizingPolicy`] (`EX`/`FX`/`WB`/`MB`/`HB`),
+/// `BSTMI` (`min_lot_size`), `BSTMA` (`max_lot_size`), AND universal `BSTRF` (`rounding_value`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_lot_sizing_policy_lots(
+    policy: LotSizingPolicy,
+    net_req: Decimal,
+    bucket_date: NaiveDate,
+    future_net_changes: &[(NaiveDate, Decimal)],
+    calendar: &BusinessCalendar,
+    current_projected: Decimal,
+    min_lot_size: Option<Decimal>,
+    max_lot_size: Option<Decimal>,
+    rounding_value: Option<Decimal>,
+) -> ErpResult<Vec<Decimal>> {
+    if net_req <= Decimal::ZERO {
+        return Ok(Vec::new());
+    }
+    if let Some(rv) = rounding_value {
+        if rv <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "rounding_value (BSTRF) must be strictly positive, got {rv}"
+            )));
+        }
+    }
+
+    let mut lots = match policy {
+        LotSizingPolicy::LotForLot => apply_lot_sizing_lots(
+            LotSizingRule::LotForLot,
+            net_req,
+            bucket_date,
+            future_net_changes,
+            calendar,
+            min_lot_size,
+            max_lot_size,
+        )?,
+        LotSizingPolicy::FixedOrderQty(foq) => apply_lot_sizing_lots(
+            LotSizingRule::FixedOrderQty(foq),
+            net_req,
+            bucket_date,
+            future_net_changes,
+            calendar,
+            min_lot_size,
+            max_lot_size,
+        )?,
+        LotSizingPolicy::PackMultiple(pack) => apply_lot_sizing_lots(
+            LotSizingRule::PackMultiple(pack),
+            net_req,
+            bucket_date,
+            future_net_changes,
+            calendar,
+            min_lot_size,
+            max_lot_size,
+        )?,
+        LotSizingPolicy::PeriodOfSupply(days) => apply_lot_sizing_lots(
+            LotSizingRule::PeriodOfSupply(days),
+            net_req,
+            bucket_date,
+            future_net_changes,
+            calendar,
+            min_lot_size,
+            max_lot_size,
+        )?,
+        LotSizingPolicy::ReplenishToMax { .. }
+        | LotSizingPolicy::WeeklyBucket
+        | LotSizingPolicy::MonthlyBucket => {
+            let mut total = apply_lot_sizing_policy(
+                policy,
+                net_req,
+                bucket_date,
+                future_net_changes,
+                calendar,
+                current_projected,
+            )?;
+            if let Some(rv) = rounding_value {
+                total = round_up_to_multiple(total, rv)?;
+            }
+            apply_lot_sizing_lots(
+                LotSizingRule::LotForLot,
+                total,
+                bucket_date,
+                &[],
+                calendar,
+                min_lot_size,
+                max_lot_size,
+            )?
+        }
+    };
+
+    if let Some(rv) = rounding_value {
+        for lot in &mut lots {
+            *lot = round_up_to_multiple(*lot, rv)?;
+        }
+    }
+    Ok(lots)
+}
+
+/// Multi-level recursive upward pegging trace from any supply document ID (`PO`, `WO`, `PR`,
+/// `STO`, `PLO`, or `"ON_HAND"`) up to every impacted root Customer Sales Order / WBS / Forecast.
+pub fn trace_supply_to_root_demands(plan: &MrpOutput, doc_id: &str) -> Vec<RootPegChain> {
+    plan.trace_supply_to_root_demands(doc_id)
+}
+
 /// Executes full level-by-level time-phased multi-plant MRP (`MD04`) on a legacy [`MrpInput`].
 ///
 /// Routes directly through the v2 multi-plant MRP II engine, delivering strict per-plant stock
@@ -340,6 +586,7 @@ pub fn filter_mrp_output_by_plant(output: &MrpOutput, plant_id: &PlantId) -> Mrp
 pub(crate) struct CompiledMrpPlan {
     pub planning_date: NaiveDate,
     pub calendar: BusinessCalendar,
+    pub plant_calendars: BTreeMap<PlantId, BusinessCalendar>,
     pub rescheduling_horizon_days: u32,
     pub isolate_wbs_segments: bool,
     pub bom: MultiPlantBom,
@@ -353,6 +600,17 @@ pub(crate) struct CompiledMrpPlan {
     pub firmed_by_key: BTreeMap<PlantPartKey, Vec<PlannedOrder>>,
     pub initial_demands: BTreeMap<PlantPartKey, Vec<DemandSlot>>,
     pub transfer_targets: BTreeMap<(PartId, PlantId), (PlantId, u32)>,
+    pub date_effective_bom_by_parent: BTreeMap<(PartId, PlantId), Vec<DateEffectiveBomEdge>>,
+    pub batch_stock_by_node: BTreeMap<(PartId, PlantId), Vec<BatchExpiryRecord>>,
+    pub source_list_by_node: BTreeMap<(PartId, PlantId), Vec<SourceListEntry>>,
+    pub quota_by_node: BTreeMap<(PartId, PlantId), Vec<QuotaArrangement>>,
+    pub subcontractor_stock: BTreeMap<(PartId, PlantId, String), Decimal>,
+}
+
+impl CompiledMrpPlan {
+    pub fn calendar_for_plant(&self, plant: &PlantId) -> &BusinessCalendar {
+        self.plant_calendars.get(plant).unwrap_or(&self.calendar)
+    }
 }
 
 pub(crate) struct NodePlanOutcome {
@@ -361,6 +619,7 @@ pub(crate) struct NodePlanOutcome {
     pub controller: Option<String>,
     pub planned_orders: Vec<PlannedOrder>,
     pub pegging_links: Vec<PeggingLink>,
+    pub supply_pegging_links: Vec<SupplyPeggingLink>,
     pub exceptions: Vec<MrpException>,
     pub md04_lists: Vec<(PlantPartKey, Md04List)>,
     pub outgoing_demands: Vec<(PlantPartKey, DemandSlot)>,
@@ -370,6 +629,12 @@ pub(crate) struct NodePlanOutcome {
     pub forecast_consumptions: Vec<ForecastConsumption>,
     pub discontinuation_transfers: Vec<DiscontinuationTransfer>,
     pub rescheduled_receipts: Vec<RescheduledReceipt>,
+    pub by_product_receipts: Vec<ByProductPlannedReceipt>,
+    pub alt_item_allocations: Vec<AltItemGroupAllocation>,
+    pub vendor_sourcing_plans: Vec<(String, QuotaAllocationResult)>,
+    pub planned_order_vendors: Vec<(String, String)>,
+    pub blocked_sourcing_errors: Vec<String>,
+    pub expired_batch_exclusions: Vec<BatchExpiryExclusion>,
     pub planned_spend: Decimal,
 }
 
@@ -460,6 +725,22 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
                 )));
             }
         }
+        if let Some(rv) = p.rounding_value {
+            if rv <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "part '{}@{}' rounding_value (BSTRF) must be strictly positive, got {rv}",
+                    p.part_id, p.plant
+                )));
+            }
+        }
+        if let Some(LotSizingPolicy::ReplenishToMax { max_stock_level }) = p.lot_sizing_policy {
+            if max_stock_level <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "part '{}@{}' HB max_stock_level must be strictly positive, got {max_stock_level}",
+                    p.part_id, p.plant
+                )));
+            }
+        }
 
         let key = (p.part_id.clone(), p.plant.clone());
         part_map.insert(key, p.clone());
@@ -527,9 +808,9 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
         }
     }
     for pe in &input.plant_bom_edges {
-        if pe.qty_per <= Decimal::ZERO {
+        if pe.qty_per.is_zero() {
             return Err(ErpError::Validation(format!(
-                "plant BOM edge ({}) {} -> {} must have qty_per > 0",
+                "plant BOM edge ({}) {} -> {} must have non-zero qty_per",
                 pe.plant, pe.parent, pe.child
             )));
         }
@@ -544,17 +825,98 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
         known_plants.insert(pe.plant.clone());
     }
 
+    let mut date_effective_bom_by_parent: BTreeMap<(PartId, PlantId), Vec<DateEffectiveBomEdge>> =
+        BTreeMap::new();
+    for de in &input.date_effective_bom {
+        let _ = de.checked_effective_qty_per()?;
+        explicit_nodes.insert((de.parent.clone(), de.plant.clone()));
+        explicit_nodes.insert((de.child.clone(), de.plant.clone()));
+        known_plants.insert(de.plant.clone());
+        date_effective_bom_by_parent
+            .entry((de.parent.clone(), de.plant.clone()))
+            .or_default()
+            .push(de.clone());
+    }
+
+    let mut batch_stock_by_node: BTreeMap<(PartId, PlantId), Vec<BatchExpiryRecord>> =
+        BTreeMap::new();
+    for b in &input.batch_stock {
+        explicit_nodes.insert((b.part_id.clone(), b.plant.clone()));
+        known_plants.insert(b.plant.clone());
+        batch_stock_by_node
+            .entry((b.part_id.clone(), b.plant.clone()))
+            .or_default()
+            .push(b.clone());
+    }
+    for list in batch_stock_by_node.values_mut() {
+        // FEFO order: earliest vfdat first, non-expiring batches last, tie-break by batch_id.
+        list.sort_by(|a, b| match (a.vfdat, b.vfdat) {
+            (Some(da), Some(db)) => da.cmp(&db).then_with(|| a.batch_id.cmp(&b.batch_id)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.batch_id.cmp(&b.batch_id),
+        });
+    }
+
+    let mut source_list_by_node: BTreeMap<(PartId, PlantId), Vec<SourceListEntry>> =
+        BTreeMap::new();
+    for sl in &input.source_list {
+        source_list_by_node
+            .entry((sl.part_id.clone(), sl.plant.clone()))
+            .or_default()
+            .push(sl.clone());
+    }
+
+    let mut quota_by_node: BTreeMap<(PartId, PlantId), Vec<QuotaArrangement>> = BTreeMap::new();
+    for qa in &input.quota_arrangements {
+        quota_by_node
+            .entry((qa.part_id.clone(), qa.plant.clone()))
+            .or_default()
+            .push(qa.clone());
+    }
+
+    let mut subcontractor_stock = input.subcontractor_stock.clone();
+    for (k, &qty) in &input.segment_initial_stock {
+        if let PlanningSegment::SubcontractorOStock { vendor_id } = &k.segment {
+            if qty > Decimal::ZERO {
+                *subcontractor_stock
+                    .entry((k.part_id.clone(), k.plant_id.clone(), vendor_id.clone()))
+                    .or_insert(Decimal::ZERO) += qty;
+            }
+        }
+    }
+    for (part_id, plant_id) in input.in_transit_stock.keys() {
+        explicit_nodes.insert((part_id.clone(), plant_id.clone()));
+        known_plants.insert(plant_id.clone());
+    }
+
     // Build combined MultiPlantDagEdge list:
-    //   1) Plant-specific BOM edges (`plant_bom_edges`)
-    //   2) Plant-agnostic BOM edges (`bom_edges`) resolved per parent's plant(s)
-    //   3) `SOBSL=40` STO Transfer edges `(part, dest_plant) -> (part, source_plant)`
-    //   4) `DISKZ=1` Discontinuation edges `(part, plant) -> (followup_part, plant)`
+    //   1) Live date-effective BOM edges (`date_effective_bom`)
+    //   2) Plant-specific BOM edges (`plant_bom_edges`)
+    //   3) Plant-agnostic BOM edges (`bom_edges`) resolved per parent's plant(s)
+    //   4) `SOBSL=40` STO Transfer edges `(part, dest_plant) -> (part, source_plant)`
+    //   5) `DISKZ=1` Discontinuation edges `(part, plant) -> (followup_part, plant)`
     let mut dag_edges: Vec<MultiPlantDagEdge> = Vec::new();
     let mut plant_bom_parents: BTreeSet<(PartId, PlantId)> = BTreeSet::new();
 
+    for de in &input.date_effective_bom {
+        let eff = de.checked_effective_qty_per()?;
+        plant_bom_parents.insert((de.parent.clone(), de.plant.clone()));
+        dag_edges.push(MultiPlantDagEdge {
+            from: (de.parent.clone(), de.plant.clone()),
+            to: (de.child.clone(), de.plant.clone()),
+            kind: MultiPlantEdgeKind::Bom,
+            effective_qty_per: eff,
+        });
+    }
+
     for pe in &input.plant_bom_edges {
+        let parent_key = (pe.parent.clone(), pe.plant.clone());
+        if date_effective_bom_by_parent.contains_key(&parent_key) {
+            continue;
+        }
         let eff = pe.checked_effective_qty_per()?;
-        plant_bom_parents.insert((pe.parent.clone(), pe.plant.clone()));
+        plant_bom_parents.insert(parent_key);
         dag_edges.push(MultiPlantDagEdge {
             from: (pe.parent.clone(), pe.plant.clone()),
             to: (pe.child.clone(), pe.plant.clone()),
@@ -565,9 +927,9 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
 
     // Validate all plant-agnostic BOM edges first (even if parent is undeclared!).
     for e in &input.bom_edges {
-        if e.qty_per <= Decimal::ZERO {
+        if e.qty_per.is_zero() {
             return Err(ErpError::Validation(format!(
-                "BOM edge {} -> {} must have qty_per > 0, got {}",
+                "BOM edge {} -> {} must have non-zero qty_per, got {}",
                 e.parent, e.child, e.qty_per
             )));
         }
@@ -718,6 +1080,43 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
         receipts_by_key.entry(key).or_default().push(r.clone());
     }
 
+    // Net `SOBSL=40` cross-plant `in_transit_stock` as incoming StockTransferOrder receipts
+    // arriving at destination plant after transit lead time (or planning_date if non-transfer).
+    for ((part_id, dest_plant), &transit_qty) in &input.in_transit_stock {
+        if transit_qty <= Decimal::ZERO {
+            continue;
+        }
+        let cal = input
+            .plant_calendars
+            .get(dest_plant)
+            .unwrap_or(&input.calendar);
+        let arrival_days = part_map
+            .get(&(part_id.clone(), dest_plant.clone()))
+            .map(|p| match p.make_or_buy {
+                MakeOrBuyV2::Transfer { transit_days, .. } => i64::from(transit_days),
+                _ => 0,
+            })
+            .unwrap_or(0);
+        let due_date = if arrival_days > 0 {
+            cal.add_working_days(input.planning_date, arrival_days)
+        } else {
+            input.planning_date
+        };
+        let key = PlantPartKey::unrestricted(part_id.clone(), dest_plant.clone());
+        let transit_id = format!("IN-TRANSIT-{}-{}", dest_plant.0, part_id.0);
+        let list = receipts_by_key.entry(key).or_default();
+        if !list.iter().any(|r| r.id == transit_id) {
+            list.push(ScheduledReceipt {
+                id: transit_id,
+                part_id: part_id.clone(),
+                plant: dest_plant.clone(),
+                source: SupplySource::StockTransferOrder,
+                due_date,
+                qty: transit_qty,
+            });
+        }
+    }
+
     // Index firmed planned orders strictly by `PlantPartKey`.
     let mut firmed_by_key: BTreeMap<PlantPartKey, Vec<PlannedOrder>> = BTreeMap::new();
     for f in &input.firmed_planned_orders {
@@ -762,6 +1161,7 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
             reference_id: d.id.clone(),
             is_independent: true,
             is_reservation: false,
+            is_by_product_supply: false,
             source: d.source.clone(),
             parent_planned_order_id: None,
             parent_part_id: None,
@@ -792,6 +1192,7 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
             reference_id: format!("RESB:{}:{}", res.work_order_id, res.reservation_id),
             is_independent: false,
             is_reservation: true,
+            is_by_product_supply: false,
             source: root_source.clone(),
             parent_planned_order_id: Some(res.work_order_id.clone()),
             parent_part_id: None,
@@ -806,6 +1207,7 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
     Ok(CompiledMrpPlan {
         planning_date: input.planning_date,
         calendar: input.calendar.clone(),
+        plant_calendars: input.plant_calendars.clone(),
         rescheduling_horizon_days: input.rescheduling_horizon_days,
         isolate_wbs_segments: input.isolate_wbs_segments,
         bom,
@@ -819,6 +1221,11 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
         firmed_by_key,
         initial_demands,
         transfer_targets,
+        date_effective_bom_by_parent,
+        batch_stock_by_node,
+        source_list_by_node,
+        quota_by_node,
+        subcontractor_stock,
     })
 }
 
@@ -920,6 +1327,9 @@ pub(crate) fn plan_node_at_level(
             subcontract_vendor: None,
             discontinuation_date: None,
             followup_part: None,
+            lot_sizing_policy: None,
+            rounding_value: None,
+            min_remaining_shelf_life_days: 0,
         });
 
     // Collect every active segment for `(part_id, plant_id)`.
@@ -950,6 +1360,7 @@ pub(crate) fn plan_node_at_level(
         controller: part.mrp_controller.clone(),
         planned_orders: Vec::new(),
         pegging_links: Vec::new(),
+        supply_pegging_links: Vec::new(),
         exceptions: Vec::new(),
         md04_lists: Vec::new(),
         outgoing_demands: Vec::new(),
@@ -959,6 +1370,12 @@ pub(crate) fn plan_node_at_level(
         forecast_consumptions: Vec::new(),
         discontinuation_transfers: Vec::new(),
         rescheduled_receipts: Vec::new(),
+        by_product_receipts: Vec::new(),
+        alt_item_allocations: Vec::new(),
+        vendor_sourcing_plans: Vec::new(),
+        planned_order_vendors: Vec::new(),
+        blocked_sourcing_errors: Vec::new(),
+        expired_batch_exclusions: Vec::new(),
         planned_spend: Decimal::ZERO,
     };
 
@@ -982,12 +1399,72 @@ fn plan_single_segment(
     level: u32,
     part: &MrpPartV2,
     key: &PlantPartKey,
-    mut demands: Vec<DemandSlot>,
+    incoming_slots: Vec<DemandSlot>,
     outcome: &mut NodePlanOutcome,
 ) -> ErpResult<()> {
-    let initial_on_hand = resolve_initial_on_hand(plan, key);
+    let cal = plan.calendar_for_plant(&part.plant);
+
+    // Separate incoming planned by-product supply credits (SAP 531) from real demands.
+    let mut demands: Vec<DemandSlot> = Vec::with_capacity(incoming_slots.len());
     let mut receipts = plan.receipts_by_key.get(key).cloned().unwrap_or_default();
+    for slot in incoming_slots {
+        if slot.is_by_product_supply {
+            if slot.qty > Decimal::ZERO {
+                receipts.push(ScheduledReceipt {
+                    id: slot.reference_id,
+                    part_id: part.part_id.clone(),
+                    plant: part.plant.clone(),
+                    source: SupplySource::ByProduct531,
+                    due_date: slot.date,
+                    qty: slot.qty,
+                });
+            }
+        } else {
+            demands.push(slot);
+        }
+    }
     receipts.sort_by(|a, b| a.due_date.cmp(&b.due_date).then_with(|| a.id.cmp(&b.id)));
+
+    // Resolve initial on-hand and optional FEFO batch expiry pool (`VFDAT` + `MHDRZ`) on PlantUnrestricted.
+    let mut fefo_batches: Vec<(String, Decimal, Option<NaiveDate>)> = Vec::new();
+    let initial_on_hand = if key.segment.is_unrestricted()
+        && let Some(batches) = plan
+            .batch_stock_by_node
+            .get(&(part.part_id.clone(), part.plant.clone()))
+    {
+        let mut usable_total = Decimal::ZERO;
+        for b in batches {
+            let qty = b.unrestricted_qty.max(Decimal::ZERO);
+            if qty <= Decimal::ZERO {
+                continue;
+            }
+            if let Some(vfdat) = b.vfdat {
+                let rem_days = (vfdat - plan.planning_date).num_days();
+                if rem_days < i64::from(part.min_remaining_shelf_life_days) {
+                    outcome.expired_batch_exclusions.push(BatchExpiryExclusion {
+                        part_id: part.part_id.clone(),
+                        plant: part.plant.clone(),
+                        batch_id: b.batch_id.clone(),
+                        excluded_qty: qty,
+                        vfdat,
+                        demand_date: plan.planning_date,
+                        min_remaining_shelf_life_days: part.min_remaining_shelf_life_days,
+                    });
+                    continue;
+                }
+            }
+            usable_total = usable_total.checked_add(qty).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "numeric overflow summing usable batch stock for '{}'",
+                    part.part_id
+                ))
+            })?;
+            fefo_batches.push((b.batch_id.clone(), qty, b.vfdat));
+        }
+        usable_total
+    } else {
+        resolve_initial_on_hand(plan, key)
+    };
 
     let mut firmed_orders = plan.firmed_by_key.get(key).cloned().unwrap_or_default();
     firmed_orders.sort_by(|a, b| a.due_date.cmp(&b.due_date).then_with(|| a.id.cmp(&b.id)));
@@ -1010,7 +1487,7 @@ fn plan_single_segment(
             let consumptions = apply_strategy_40_consumption(
                 &part.part_id,
                 &part.plant,
-                &plan.calendar,
+                cal,
                 backward_days,
                 forward_days,
                 &mut demands,
@@ -1105,6 +1582,7 @@ fn plan_single_segment(
                                 reference_id: dem.reference_id.clone(),
                                 is_independent: false,
                                 is_reservation: false,
+                                is_by_product_supply: false,
                                 source: dem.root_source.clone(),
                                 parent_planned_order_id: dem.parent_planned_order_id.clone(),
                                 parent_part_id: dem
@@ -1146,15 +1624,13 @@ fn plan_single_segment(
             ))
         })?;
     let effective_lead_days = part.effective_lead_days();
+    let effective_policy = part.effective_lot_sizing_policy();
     let fence_end = if part.planning_time_fence_days > 0 {
-        Some(
-            plan.calendar
-                .add_working_days(plan.planning_date, part.planning_time_fence_days),
-        )
+        Some(cal.add_working_days(plan.planning_date, part.planning_time_fence_days))
     } else {
         None
     };
-    let first_post_fence_day = fence_end.map(|fe| plan.calendar.add_working_days(fe, 1));
+    let first_post_fence_day = fence_end.map(|fe| cal.add_working_days(fe, 1));
 
     let mut part_exceptions: Vec<MrpException> = Vec::new();
     let mut part_planned_orders: Vec<PlannedOrder> = Vec::new();
@@ -1189,6 +1665,8 @@ fn plan_single_segment(
             pulled_forward: false,
         })
         .collect();
+
+    let mut total_expired_batch_qty = Decimal::ZERO;
 
     // 4. SAP `VB` Manual Reorder Point Planning:
     if let MrpType::VbReorderPoint { reorder_point } = part.mrp_type {
@@ -1231,10 +1709,7 @@ fn plan_single_segment(
                 kind: MrpExceptionKind::SafetyStockBreach,
                 reference_id: "INITIAL_STOCK".into(),
                 date: plan.planning_date,
-                recommended_date: Some(
-                    plan.calendar
-                        .add_working_days(plan.planning_date, effective_lead_days),
-                ),
+                recommended_date: Some(cal.add_working_days(plan.planning_date, effective_lead_days)),
                 qty: init_def,
                 message: format!(
                     "Initial stock ({initial_on_hand}) below safety stock ({seg_safety_stock})"
@@ -1252,70 +1727,60 @@ fn plan_single_segment(
                     part.part_id
                 ))
             })?;
-            let gross_req = deficit.checked_mul(scrap_factor).ok_or_else(|| {
+            let base_req = match effective_policy {
+                LotSizingPolicy::ReplenishToMax { max_stock_level } => {
+                    max_stock_level.checked_sub(available).unwrap_or(deficit).max(deficit)
+                }
+                _ => deficit,
+            };
+            let gross_req = base_req.checked_mul(scrap_factor).ok_or_else(|| {
                 ErpError::Validation(format!(
                     "numeric overflow applying assembly scrap in VB for '{}'",
                     part.part_id
                 ))
             })?;
-            let lots = apply_lot_sizing_lots(
-                part.lot_sizing,
+            let lots = apply_lot_sizing_policy_lots(
+                match effective_policy {
+                    LotSizingPolicy::ReplenishToMax { .. } => LotSizingPolicy::LotForLot,
+                    other => other,
+                },
                 gross_req,
                 plan.planning_date,
                 &[],
-                &plan.calendar,
+                cal,
+                available,
                 part.min_lot_size,
                 part.max_lot_size,
+                part.rounding_value,
             )?;
-            let raw_due = plan
-                .calendar
-                .add_working_days(plan.planning_date, effective_lead_days);
+            let raw_due = cal.add_working_days(plan.planning_date, effective_lead_days);
             let actual_due = match (fence_end, first_post_fence_day) {
                 (Some(fe), Some(post)) if raw_due <= fe => post,
                 _ => raw_due,
             };
-            let start_date = plan
-                .calendar
-                .sub_working_days(actual_due, effective_lead_days);
+            let start_date = cal.sub_working_days(actual_due, effective_lead_days);
             let kind = planned_order_kind(&part.make_or_buy);
             for lot_qty in lots {
-                let plo_id = next_stable_plo_id(
-                    &part.plant,
-                    &part.part_id,
-                    &key.segment,
+                emit_planned_order_with_sourcing(
+                    plan,
+                    part,
+                    key,
+                    level,
+                    &kind,
+                    lot_qty,
+                    start_date,
                     actual_due,
+                    false,
+                    plan.planning_date,
+                    actual_due,
+                    effective_lead_days,
+                    deficit,
                     &mut seq_by_due_date,
                     &mut used_order_ids,
-                );
-                let est_cost = lot_qty.checked_mul(part.unit_cost).ok_or_else(|| {
-                    ErpError::Validation(format!(
-                        "numeric overflow computing VB estimated cost for '{}'",
-                        part.part_id
-                    ))
-                })?;
-                outcome.planned_spend = outcome
-                    .planned_spend
-                    .checked_add(est_cost)
-                    .ok_or_else(|| {
-                        ErpError::Validation(format!(
-                            "numeric overflow accumulating planned spend at '{}'",
-                            part.part_id
-                        ))
-                    })?;
-                outcome
-                    .order_segments
-                    .push((plo_id.clone(), key.segment.clone()));
-                part_planned_orders.push(PlannedOrder {
-                    id: plo_id,
-                    part_id: part.part_id.clone(),
-                    plant: part.plant.clone(),
-                    kind: kind.clone(),
-                    llc: level,
-                    start_date,
-                    due_date: actual_due,
-                    qty: lot_qty,
-                    estimated_cost: est_cost,
-                });
+                    &mut part_planned_orders,
+                    &mut part_exceptions,
+                    outcome,
+                )?;
             }
         }
     } else {
@@ -1444,10 +1909,7 @@ fn plan_single_segment(
                 kind: MrpExceptionKind::SafetyStockBreach,
                 reference_id: "INITIAL_STOCK".into(),
                 date: plan.planning_date,
-                recommended_date: Some(
-                    plan.calendar
-                        .add_working_days(plan.planning_date, effective_lead_days),
-                ),
+                recommended_date: Some(cal.add_working_days(plan.planning_date, effective_lead_days)),
                 qty: initial_deficit,
                 message: format!(
                     "Initial stock ({initial_on_hand}) below safety stock ({seg_safety_stock})"
@@ -1458,7 +1920,7 @@ fn plan_single_segment(
             });
         }
 
-        // 5.4 Chronological netting + iterative `OMDU` expedite rescheduling.
+        // 5.4 Chronological netting + iterative `OMDU` expedite rescheduling + FEFO batch expiry.
         let mut projected = initial_on_hand;
         let mut deferred_fence_supply = Decimal::ZERO;
         let mut fence_supply_applied = false;
@@ -1479,6 +1941,39 @@ fn plan_single_segment(
                 }
             }
 
+            // Expire any remaining FEFO batches whose `VFDAT` fails `dt + MHDRZ`.
+            if !fefo_batches.is_empty() {
+                for (batch_id, rem_qty, vfdat_opt) in &mut fefo_batches {
+                    if *rem_qty <= Decimal::ZERO {
+                        continue;
+                    }
+                    if let Some(vfdat) = *vfdat_opt {
+                        let rem_days = (vfdat - dt).num_days();
+                        if rem_days < i64::from(part.min_remaining_shelf_life_days) {
+                            let expired = *rem_qty;
+                            *rem_qty = Decimal::ZERO;
+                            total_expired_batch_qty =
+                                total_expired_batch_qty.saturating_add(expired);
+                            projected = projected.checked_sub(expired).ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "numeric overflow deducting expired batch '{}' for '{}'",
+                                    batch_id, part.part_id
+                                ))
+                            })?;
+                            outcome.expired_batch_exclusions.push(BatchExpiryExclusion {
+                                part_id: part.part_id.clone(),
+                                plant: part.plant.clone(),
+                                batch_id: batch_id.clone(),
+                                excluded_qty: expired,
+                                vfdat,
+                                demand_date: dt,
+                                min_remaining_shelf_life_days: part.min_remaining_shelf_life_days,
+                            });
+                        }
+                    }
+                }
+            }
+
             // Sum receipts arriving on `dt` that were NOT already expedited earlier.
             let mut sup_r = Decimal::ZERO;
             for tr in &tracked_receipts {
@@ -1493,6 +1988,21 @@ fn plan_single_segment(
             }
             let sup_f = firmed_by_date.get(&dt).copied().unwrap_or(Decimal::ZERO);
             let dem = demands_by_date.get(&dt).copied().unwrap_or(Decimal::ZERO);
+
+            // Consume FEFO batches first against demand on `dt`.
+            if dem > Decimal::ZERO && !fefo_batches.is_empty() {
+                let mut to_consume = dem;
+                for (_, rem_qty, _) in &mut fefo_batches {
+                    if to_consume <= Decimal::ZERO {
+                        break;
+                    }
+                    if *rem_qty > Decimal::ZERO {
+                        let take = to_consume.min(*rem_qty);
+                        *rem_qty -= take;
+                        to_consume -= take;
+                    }
+                }
+            }
 
             projected = projected
                 .checked_add(sup_r)
@@ -1542,9 +2052,8 @@ fn plan_single_segment(
                 // Iterative `OMDU` Expedite: pull forward open scheduled receipts within
                 // `rescheduling_horizon_days` to cover `deficit` and suppress duplicate PLOs!
                 if plan.rescheduling_horizon_days > 0 {
-                    let horizon_end = plan
-                        .calendar
-                        .add_working_days(dt, plan.rescheduling_horizon_days as i64);
+                    let horizon_end =
+                        cal.add_working_days(dt, plan.rescheduling_horizon_days as i64);
                     for tr in &mut tracked_receipts {
                         if deficit <= Decimal::ZERO {
                             break;
@@ -1656,6 +2165,7 @@ fn plan_single_segment(
                                 reference_id: format!("DISC-FROM:{}", part.part_id),
                                 is_independent: false,
                                 is_reservation: false,
+                                is_by_product_supply: false,
                                 source: root_src.clone(),
                                 parent_planned_order_id: None,
                                 parent_part_id: Some(part.part_id.clone()),
@@ -1687,31 +2197,39 @@ fn plan_single_segment(
                 }
 
                 // Compute lot-sized order quantities respecting `AUSSS` assembly scrap,
-                // discrete `FX` splitting, `BSTMI` min lot, and `BSTMA` max lot splitting!
-                let (lots, exact_good_match_total) = match part.lot_sizing {
-                    LotSizingRule::PeriodOfSupply(days) => {
-                        // Look-ahead uses un-scrapped net deltas; then apply assembly scrap + min/max splitting!
-                        let good_total = apply_lot_sizing(
-                            LotSizingRule::PeriodOfSupply(days),
+                // `HB`/`WB`/`MB`/`EX`/`FX`/`BSTRF` rounding, `BSTMI` min lot, and `BSTMA` max lot!
+                let cur_eff_projected = projected
+                    .checked_add(deferred_fence_supply)
+                    .unwrap_or(effective_projected);
+                let (lots, exact_good_match_total) = match effective_policy {
+                    LotSizingPolicy::PeriodOfSupply(_)
+                    | LotSizingPolicy::WeeklyBucket
+                    | LotSizingPolicy::MonthlyBucket
+                    | LotSizingPolicy::ReplenishToMax { .. } => {
+                        let good_total = apply_lot_sizing_policy(
+                            effective_policy,
                             deficit,
                             dt,
                             &bucket_net_changes,
-                            &plan.calendar,
+                            cal,
+                            cur_eff_projected,
                         )?;
                         let gross_total = good_total.checked_mul(scrap_factor).ok_or_else(|| {
                             ErpError::Validation(format!(
-                                "numeric overflow applying assembly scrap to PeriodOfSupply for '{}'",
+                                "numeric overflow applying assembly scrap to lot-sizing policy for '{}'",
                                 part.part_id
                             ))
                         })?;
-                        let split = apply_lot_sizing_lots(
-                            LotSizingRule::LotForLot,
+                        let split = apply_lot_sizing_policy_lots(
+                            LotSizingPolicy::LotForLot,
                             gross_total,
                             dt,
                             &[],
-                            &plan.calendar,
+                            cal,
+                            cur_eff_projected,
                             part.min_lot_size,
                             part.max_lot_size,
+                            part.rounding_value,
                         )?;
                         (split, Some((gross_total, good_total)))
                     }
@@ -1722,14 +2240,16 @@ fn plan_single_segment(
                                 part.part_id
                             ))
                         })?;
-                        let split = apply_lot_sizing_lots(
+                        let split = apply_lot_sizing_policy_lots(
                             other,
                             gross_req,
                             dt,
                             &bucket_net_changes,
-                            &plan.calendar,
+                            cal,
+                            cur_eff_projected,
                             part.min_lot_size,
                             part.max_lot_size,
+                            part.rounding_value,
                         )?;
                         (split, Some((gross_req, deficit)))
                     }
@@ -1737,7 +2257,7 @@ fn plan_single_segment(
 
                 // Apply `SHZET` Safety Time and `FXHOR` Planning Time Fence!
                 let target_due = if part.safety_time_days > 0 {
-                    plan.calendar.sub_working_days(dt, part.safety_time_days)
+                    cal.sub_working_days(dt, part.safety_time_days)
                 } else {
                     dt
                 };
@@ -1745,9 +2265,7 @@ fn plan_single_segment(
                     (Some(fe), Some(post)) if target_due <= fe => (post, true),
                     _ => (target_due, false),
                 };
-                let start_date = plan
-                    .calendar
-                    .sub_working_days(actual_due, effective_lead_days);
+                let start_date = cal.sub_working_days(actual_due, effective_lead_days);
 
                 let mut total_gross_emitted = Decimal::ZERO;
                 for lot_qty in &lots {
@@ -1760,7 +2278,7 @@ fn plan_single_segment(
                         })?;
                 }
 
-                let mut remaining_good_to_credit =
+                let remaining_good_to_credit =
                     if part.assembly_scrap_pct.is_zero() {
                         total_gross_emitted
                     } else if let Some((expected_gross, exact_good)) = exact_good_match_total {
@@ -1774,96 +2292,26 @@ fn plan_single_segment(
                     };
 
                 for lot_qty in lots {
-                    let plo_id = next_stable_plo_id(
-                        &part.plant,
-                        &part.part_id,
-                        &key.segment,
+                    emit_planned_order_with_sourcing(
+                        plan,
+                        part,
+                        key,
+                        level,
+                        &kind,
+                        lot_qty,
+                        start_date,
                         actual_due,
+                        fenced,
+                        dt,
+                        target_due,
+                        effective_lead_days,
+                        deficit,
                         &mut seq_by_due_date,
                         &mut used_order_ids,
-                    );
-                    let est_cost = lot_qty.checked_mul(part.unit_cost).ok_or_else(|| {
-                        ErpError::Validation(format!(
-                            "numeric overflow computing estimated cost for part '{}' (qty={lot_qty}, unit_cost={})",
-                            part.part_id, part.unit_cost
-                        ))
-                    })?;
-                    outcome.planned_spend = outcome
-                        .planned_spend
-                        .checked_add(est_cost)
-                        .ok_or_else(|| {
-                            ErpError::Validation(format!(
-                                "numeric overflow accumulating total_planned_spend at part '{}'",
-                                part.part_id
-                            ))
-                        })?;
-
-                    if fenced {
-                        part_exceptions.push(MrpException {
-                            part_id: part.part_id.clone(),
-                            kind: MrpExceptionKind::Shortage,
-                            reference_id: plo_id.clone(),
-                            date: dt,
-                            recommended_date: Some(actual_due),
-                            qty: lot_qty,
-                            message: format!(
-                                "Order proposal '{}' pushed past FXHOR planning time fence from {} to {}",
-                                plo_id, target_due, actual_due
-                            ),
-                            plant: Some(part.plant.clone()),
-                            segment: key.segment.clone(),
-                            sap_exception_group: 1,
-                        });
-                    } else if start_date < plan.planning_date {
-                        let earliest_arrival = plan
-                            .calendar
-                            .add_working_days(plan.planning_date, effective_lead_days);
-                        part_exceptions.push(MrpException {
-                            part_id: part.part_id.clone(),
-                            kind: MrpExceptionKind::PastDue,
-                            reference_id: plo_id.clone(),
-                            date: start_date,
-                            recommended_date: Some(plan.planning_date),
-                            qty: lot_qty,
-                            message: format!(
-                                "Planned order '{}' start {} precedes planning date {}",
-                                plo_id, start_date, plan.planning_date
-                            ),
-                            plant: Some(part.plant.clone()),
-                            segment: key.segment.clone(),
-                            sap_exception_group: 2,
-                        });
-                        part_exceptions.push(MrpException {
-                            part_id: part.part_id.clone(),
-                            kind: MrpExceptionKind::Shortage,
-                            reference_id: plo_id.clone(),
-                            date: actual_due,
-                            recommended_date: Some(earliest_arrival),
-                            qty: deficit.min(lot_qty),
-                            message: format!(
-                                "Shortage on {} for '{}': lead time ({}d) pushes earliest receipt to {}",
-                                actual_due, part.part_id, effective_lead_days, earliest_arrival
-                            ),
-                            plant: Some(part.plant.clone()),
-                            segment: key.segment.clone(),
-                            sap_exception_group: 7,
-                        });
-                    }
-
-                    outcome
-                        .order_segments
-                        .push((plo_id.clone(), key.segment.clone()));
-                    part_planned_orders.push(PlannedOrder {
-                        id: plo_id,
-                        part_id: part.part_id.clone(),
-                        plant: part.plant.clone(),
-                        kind: kind.clone(),
-                        llc: level,
-                        start_date,
-                        due_date: actual_due,
-                        qty: lot_qty,
-                        estimated_cost: est_cost,
-                    });
+                        &mut part_planned_orders,
+                        &mut part_exceptions,
+                        outcome,
+                    )?;
                 }
 
                 if fenced {
@@ -1885,8 +2333,6 @@ fn plan_single_segment(
                             ))
                         })?;
                 }
-                remaining_good_to_credit = Decimal::ZERO;
-                let _ = remaining_good_to_credit;
             }
         }
 
@@ -1907,10 +2353,16 @@ fn plan_single_segment(
 
     part_planned_orders.sort_by(|a, b| a.due_date.cmp(&b.due_date).then_with(|| a.id.cmp(&b.id)));
 
-    // 6. FIFO supply-to-demand pegging (using expedited effective due dates on receipts!).
-    let part_pegging = compute_fifo_pegging(
+    // 6. FIFO supply-to-demand pegging (across InitialStock, ScheduledReceipts, and PlannedOrders!).
+    let pegging_initial_on_hand = if total_expired_batch_qty > Decimal::ZERO {
+        (initial_on_hand - total_expired_batch_qty).max(Decimal::ZERO)
+    } else {
+        initial_on_hand
+    };
+    let (part_pegging, part_supply_pegging) = compute_fifo_pegging(
         &part.part_id,
-        initial_on_hand,
+        &part.plant,
+        pegging_initial_on_hand,
         &tracked_receipts,
         &part_planned_orders,
         &demands,
@@ -1918,7 +2370,10 @@ fn plan_single_segment(
 
     // 7. Downstream dependent demand explosion:
     //    (a) `Make` OR `SOBSL=30` (`subcontract_vendor.is_some()`): explode BOM children!
-    //    (b) `SOBSL=40` (`MakeOrBuyV2::Transfer { source_plant, transit_days }`): propagate STO demand to `source_plant`!
+    //        - Supports live per-order date-effective BOM + `ALPGR`/`EWAHR` splits
+    //        - Emits negative BOM edges (`qty_per < 0`) as `ByProduct531` planned supply receipts
+    //        - Nets `SOBSL=30` vendor `O`-stock (`AtSubcontractor`) cleanly before component demand!
+    //    (b) `SOBSL=40` (`MakeOrBuyV2::Transfer { source_plant, transit_days }`): propagate STO demand!
     let mut links_by_plo: BTreeMap<&str, Vec<&PeggingLink>> = BTreeMap::new();
     for l in &part_pegging {
         links_by_plo
@@ -1929,9 +2384,26 @@ fn plan_single_segment(
 
     let explodes_bom =
         matches!(part.make_or_buy, MakeOrBuyV2::Make) || part.subcontract_vendor.is_some();
+    let live_de_edges = plan
+        .date_effective_bom_by_parent
+        .get(&(part.part_id.clone(), part.plant.clone()));
     let children = &plan.bom.bom_children[node_idx as usize];
 
-    if explodes_bom && !children.is_empty() && !part_planned_orders.is_empty() {
+    // Pre-load available `SOBSL=30` vendor `O`-stock for this subcontract vendor so it nets
+    // across planned orders cleanly without double-counting.
+    let mut remaining_o_stock: BTreeMap<PartId, Decimal> = BTreeMap::new();
+    if let Some(vendor) = &part.subcontract_vendor {
+        for ((comp_part, pl, v), &qty) in &plan.subcontractor_stock {
+            if pl == &part.plant && v == vendor && qty > Decimal::ZERO {
+                *remaining_o_stock.entry(comp_part.clone()).or_insert(Decimal::ZERO) += qty;
+            }
+        }
+    }
+
+    if explodes_bom
+        && (live_de_edges.is_some() || !children.is_empty())
+        && !part_planned_orders.is_empty()
+    {
         for plo in &part_planned_orders {
             let pegged_list = links_by_plo.get(plo.id.as_str()).cloned().unwrap_or_default();
             let mut total_pegged = Decimal::ZERO;
@@ -1956,98 +2428,182 @@ fn plan_single_segment(
 
             let mut subcon_components: Vec<(PartId, Decimal)> = Vec::new();
 
-            for &(child_idx, eff_qty_per) in children {
-                let (child_part_id, child_plant_id) = &plan.bom.idx_to_node[child_idx as usize];
-                let child_seg =
-                    resolve_child_segment(plan, child_part_id, child_plant_id, &key.segment);
-                let target_key = PlantPartKey {
-                    part_id: child_part_id.clone(),
-                    plant_id: child_plant_id.clone(),
-                    segment: child_seg,
-                };
+            if let Some(de_edges) = live_de_edges {
+                explode_live_date_effective_for_order(
+                    plan,
+                    part,
+                    key,
+                    plo,
+                    de_edges,
+                    &pegged_list,
+                    unpegged_surplus,
+                    &mut remaining_o_stock,
+                    &mut subcon_components,
+                    outcome,
+                )?;
+            } else {
+                for &(child_idx, eff_qty_per) in children {
+                    let (child_part_id, child_plant_id) = &plan.bom.idx_to_node[child_idx as usize];
+                    let child_seg =
+                        resolve_child_segment(plan, child_part_id, child_plant_id, &key.segment);
+                    let target_key = PlantPartKey {
+                        part_id: child_part_id.clone(),
+                        plant_id: child_plant_id.clone(),
+                        segment: child_seg.clone(),
+                    };
 
-                let total_comp_for_plo = plo.qty.checked_mul(eff_qty_per).ok_or_else(|| {
-                    ErpError::Validation(format!(
-                        "numeric overflow exploding BOM demand {} -> {}",
-                        part.part_id, child_part_id
-                    ))
-                })?;
-                if part.subcontract_vendor.is_some() && total_comp_for_plo > Decimal::ZERO {
-                    subcon_components.push((child_part_id.clone(), total_comp_for_plo));
-                }
+                    // Co-product / by-product yield (`qty_per < 0`): emit planned 531 supply receipt!
+                    if eff_qty_per < Decimal::ZERO {
+                        let yield_qty = plo.qty.checked_mul(eff_qty_per.abs()).ok_or_else(|| {
+                            ErpError::Validation(format!(
+                                "numeric overflow exploding by-product {} -> {}",
+                                part.part_id, child_part_id
+                            ))
+                        })?;
+                        if yield_qty > Decimal::ZERO {
+                            let bp_id = format!("BP531-{}-{}", plo.id, child_part_id.0);
+                            outcome.by_product_receipts.push(ByProductPlannedReceipt {
+                                id: bp_id.clone(),
+                                source_order_id: plo.id.clone(),
+                                parent_part_id: part.part_id.clone(),
+                                part_id: child_part_id.clone(),
+                                plant: child_plant_id.clone(),
+                                segment: child_seg,
+                                due_date: plo.due_date,
+                                qty: yield_qty,
+                            });
+                            outcome.outgoing_demands.push((
+                                target_key,
+                                DemandSlot {
+                                    date: plo.due_date,
+                                    qty: yield_qty,
+                                    reference_id: bp_id,
+                                    is_independent: false,
+                                    is_reservation: false,
+                                    is_by_product_supply: true,
+                                    source: DemandSource::Forecast,
+                                    parent_planned_order_id: Some(plo.id.clone()),
+                                    parent_part_id: Some(part.part_id.clone()),
+                                    root_demand_id: plo.id.clone(),
+                                    root_source: DemandSource::Forecast,
+                                    root_part_id: part.part_id.clone(),
+                                    root_due_date: plo.due_date,
+                                    level: 0,
+                                },
+                            ));
+                        }
+                        continue;
+                    }
 
-                for link in &pegged_list {
-                    let child_qty = link.pegged_qty.checked_mul(eff_qty_per).ok_or_else(|| {
+                    let total_comp_for_plo = plo.qty.checked_mul(eff_qty_per).ok_or_else(|| {
                         ErpError::Validation(format!(
                             "numeric overflow exploding BOM demand {} -> {}",
                             part.part_id, child_part_id
                         ))
                     })?;
-                    if child_qty > Decimal::ZERO {
-                        outcome.outgoing_demands.push((
-                            target_key.clone(),
-                            DemandSlot {
-                                date: plo.start_date,
-                                qty: child_qty,
-                                reference_id: plo.id.clone(),
-                                is_independent: false,
-                                is_reservation: false,
-                                source: link.root_source.clone(),
-                                parent_planned_order_id: Some(plo.id.clone()),
-                                parent_part_id: Some(part.part_id.clone()),
-                                root_demand_id: link.root_demand_id.clone(),
-                                root_source: link.root_source.clone(),
-                                root_part_id: link.root_part_id.clone(),
-                                root_due_date: link.root_due_date,
-                                level: link.level + 1,
-                            },
-                        ));
-                    }
-                }
 
-                if unpegged_surplus > Decimal::ZERO {
-                    let child_qty = unpegged_surplus.checked_mul(eff_qty_per).ok_or_else(|| {
-                        ErpError::Validation(format!(
-                            "numeric overflow exploding surplus BOM demand {} -> {}",
-                            part.part_id, child_part_id
-                        ))
-                    })?;
-                    let (root_id, root_src, root_part, root_due, lvl) =
-                        if let Some(first) = pegged_list.first() {
-                            (
-                                first.root_demand_id.clone(),
-                                first.root_source.clone(),
-                                first.root_part_id.clone(),
-                                first.root_due_date,
-                                first.level + 1,
-                            )
+                    // `SOBSL=30`: net vendor `O`-stock cleanly before emitting component demand!
+                    let mut o_stock_credit = if part.subcontract_vendor.is_some() {
+                        if let Some(avail_o) = remaining_o_stock.get_mut(child_part_id) {
+                            let used = total_comp_for_plo.min(*avail_o);
+                            *avail_o -= used;
+                            used
                         } else {
-                            (
-                                format!("SAFETY-STOCK:{}", plo.id),
-                                DemandSource::Forecast,
-                                part.part_id.clone(),
-                                plo.due_date,
-                                1,
-                            )
-                        };
-                    outcome.outgoing_demands.push((
-                        target_key,
-                        DemandSlot {
-                            date: plo.start_date,
-                            qty: child_qty,
-                            reference_id: plo.id.clone(),
-                            is_independent: false,
-                            is_reservation: false,
-                            source: root_src.clone(),
-                            parent_planned_order_id: Some(plo.id.clone()),
-                            parent_part_id: Some(part.part_id.clone()),
-                            root_demand_id: root_id,
-                            root_source: root_src,
-                            root_part_id: root_part,
-                            root_due_date: root_due,
-                            level: lvl,
-                        },
-                    ));
+                            Decimal::ZERO
+                        }
+                    } else {
+                        Decimal::ZERO
+                    };
+                    let net_comp_for_plo = (total_comp_for_plo - o_stock_credit).max(Decimal::ZERO);
+                    if part.subcontract_vendor.is_some() && net_comp_for_plo > Decimal::ZERO {
+                        subcon_components.push((child_part_id.clone(), net_comp_for_plo));
+                    }
+
+                    for link in &pegged_list {
+                        let raw_child_qty =
+                            link.pegged_qty.checked_mul(eff_qty_per).ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "numeric overflow exploding BOM demand {} -> {}",
+                                    part.part_id, child_part_id
+                                ))
+                            })?;
+                        let cover = o_stock_credit.min(raw_child_qty);
+                        o_stock_credit -= cover;
+                        let child_qty = raw_child_qty - cover;
+                        if child_qty > Decimal::ZERO {
+                            outcome.outgoing_demands.push((
+                                target_key.clone(),
+                                DemandSlot {
+                                    date: plo.start_date,
+                                    qty: child_qty,
+                                    reference_id: plo.id.clone(),
+                                    is_independent: false,
+                                    is_reservation: false,
+                                    is_by_product_supply: false,
+                                    source: link.root_source.clone(),
+                                    parent_planned_order_id: Some(plo.id.clone()),
+                                    parent_part_id: Some(part.part_id.clone()),
+                                    root_demand_id: link.root_demand_id.clone(),
+                                    root_source: link.root_source.clone(),
+                                    root_part_id: link.root_part_id.clone(),
+                                    root_due_date: link.root_due_date,
+                                    level: link.level + 1,
+                                },
+                            ));
+                        }
+                    }
+
+                    if unpegged_surplus > Decimal::ZERO {
+                        let raw_child_qty =
+                            unpegged_surplus.checked_mul(eff_qty_per).ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "numeric overflow exploding surplus BOM demand {} -> {}",
+                                    part.part_id, child_part_id
+                                ))
+                            })?;
+                        let cover = o_stock_credit.min(raw_child_qty);
+                        o_stock_credit -= cover;
+                        let child_qty = raw_child_qty - cover;
+                        if child_qty > Decimal::ZERO {
+                            let (root_id, root_src, root_part, root_due, lvl) =
+                                if let Some(first) = pegged_list.first() {
+                                    (
+                                        first.root_demand_id.clone(),
+                                        first.root_source.clone(),
+                                        first.root_part_id.clone(),
+                                        first.root_due_date,
+                                        first.level + 1,
+                                    )
+                                } else {
+                                    (
+                                        format!("SAFETY-STOCK:{}", plo.id),
+                                        DemandSource::Forecast,
+                                        part.part_id.clone(),
+                                        plo.due_date,
+                                        1,
+                                    )
+                                };
+                            outcome.outgoing_demands.push((
+                                target_key,
+                                DemandSlot {
+                                    date: plo.start_date,
+                                    qty: child_qty,
+                                    reference_id: plo.id.clone(),
+                                    is_independent: false,
+                                    is_reservation: false,
+                                    is_by_product_supply: false,
+                                    source: root_src.clone(),
+                                    parent_planned_order_id: Some(plo.id.clone()),
+                                    parent_part_id: Some(part.part_id.clone()),
+                                    root_demand_id: root_id,
+                                    root_source: root_src,
+                                    root_part_id: root_part,
+                                    root_due_date: root_due,
+                                    level: lvl,
+                                },
+                            ));
+                        }
+                    }
                 }
             }
 
@@ -2111,6 +2667,7 @@ fn plan_single_segment(
                             reference_id: plo.id.clone(),
                             is_independent: false,
                             is_reservation: false,
+                            is_by_product_supply: false,
                             source: l.root_source.clone(),
                             parent_planned_order_id: Some(plo.id.clone()),
                             parent_part_id: Some(part.part_id.clone()),
@@ -2155,6 +2712,7 @@ fn plan_single_segment(
                         reference_id: plo.id.clone(),
                         is_independent: false,
                         is_reservation: false,
+                        is_by_product_supply: false,
                         source: root_src.clone(),
                         parent_planned_order_id: Some(plo.id.clone()),
                         parent_part_id: Some(part.part_id.clone()),
@@ -2185,6 +2743,7 @@ fn plan_single_segment(
 
     outcome.planned_orders.extend(part_planned_orders);
     outcome.pegging_links.extend(part_pegging);
+    outcome.supply_pegging_links.extend(part_supply_pegging);
     outcome.exceptions.extend(part_exceptions);
 
     Ok(())
@@ -2207,6 +2766,7 @@ pub(crate) fn assemble_mrp_output(
 
     let mut all_planned_orders: Vec<PlannedOrder> = Vec::new();
     let mut all_pegging_links: Vec<PeggingLink> = Vec::new();
+    let mut all_supply_pegging_links: Vec<SupplyPeggingLink> = Vec::new();
     let mut all_exceptions: Vec<MrpException> = Vec::new();
     let mut md04_by_key: BTreeMap<PlantPartKey, Md04List> = BTreeMap::new();
     let mut md04_legacy: BTreeMap<PartId, Md04List> = BTreeMap::new();
@@ -2217,6 +2777,12 @@ pub(crate) fn assemble_mrp_output(
     let mut forecast_consumptions: Vec<ForecastConsumption> = Vec::new();
     let mut discontinuation_transfers: Vec<DiscontinuationTransfer> = Vec::new();
     let mut rescheduled_receipts: Vec<RescheduledReceipt> = Vec::new();
+    let mut by_product_receipts: Vec<ByProductPlannedReceipt> = Vec::new();
+    let mut alt_item_allocations: Vec<AltItemGroupAllocation> = Vec::new();
+    let mut vendor_sourcing_plans: BTreeMap<String, QuotaAllocationResult> = BTreeMap::new();
+    let mut planned_order_vendors: BTreeMap<String, String> = BTreeMap::new();
+    let mut blocked_sourcing_errors: Vec<String> = Vec::new();
+    let mut expired_batch_exclusions: Vec<BatchExpiryExclusion> = Vec::new();
     let mut total_planned_spend = Decimal::ZERO;
 
     for out in outcomes {
@@ -2230,6 +2796,7 @@ pub(crate) fn assemble_mrp_output(
             })?;
         all_planned_orders.extend(out.planned_orders);
         all_pegging_links.extend(out.pegging_links);
+        all_supply_pegging_links.extend(out.supply_pegging_links);
         all_exceptions.extend(out.exceptions);
         for id in out.firmed_order_ids {
             firmed_order_ids.insert(id);
@@ -2241,6 +2808,16 @@ pub(crate) fn assemble_mrp_output(
         forecast_consumptions.extend(out.forecast_consumptions);
         discontinuation_transfers.extend(out.discontinuation_transfers);
         rescheduled_receipts.extend(out.rescheduled_receipts);
+        by_product_receipts.extend(out.by_product_receipts);
+        alt_item_allocations.extend(out.alt_item_allocations);
+        for (k, v) in out.vendor_sourcing_plans {
+            vendor_sourcing_plans.insert(k, v);
+        }
+        for (k, v) in out.planned_order_vendors {
+            planned_order_vendors.insert(k, v);
+        }
+        blocked_sourcing_errors.extend(out.blocked_sourcing_errors);
+        expired_batch_exclusions.extend(out.expired_batch_exclusions);
         for (k, list) in out.md04_lists {
             if k.segment.is_unrestricted() && !md04_legacy.contains_key(&k.part_id) {
                 md04_legacy.insert(k.part_id.clone(), list.clone());
@@ -2273,7 +2850,463 @@ pub(crate) fn assemble_mrp_output(
         forecast_consumptions,
         discontinuation_transfers,
         rescheduled_receipts,
+        by_product_receipts,
+        alt_item_allocations,
+        vendor_sourcing_plans,
+        planned_order_vendors,
+        blocked_sourcing_errors,
+        expired_batch_exclusions,
+        supply_pegging_links: all_supply_pegging_links,
     })
+}
+
+/// Emits one or more [`PlannedOrder`]s for `lot_qty`, applying native SAP `EORD` source-list
+/// (`FESKZ='X'` fixed / `NOTKZ='X'` blocked) and `EQUK`/`EQUP` quota splits when configured on
+/// `Buy` materials.
+#[allow(clippy::too_many_arguments)]
+fn emit_planned_order_with_sourcing(
+    plan: &CompiledMrpPlan,
+    part: &MrpPartV2,
+    key: &PlantPartKey,
+    level: u32,
+    kind: &PlannedOrderKind,
+    lot_qty: Decimal,
+    start_date: NaiveDate,
+    actual_due: NaiveDate,
+    fenced: bool,
+    bucket_date: NaiveDate,
+    target_due: NaiveDate,
+    effective_lead_days: i64,
+    deficit: Decimal,
+    seq_by_due_date: &mut BTreeMap<NaiveDate, u32>,
+    used_order_ids: &mut BTreeSet<String>,
+    part_planned_orders: &mut Vec<PlannedOrder>,
+    part_exceptions: &mut Vec<MrpException>,
+    outcome: &mut NodePlanOutcome,
+) -> ErpResult<()> {
+    let cal = plan.calendar_for_plant(&part.plant);
+    let node_key = (part.part_id.clone(), part.plant.clone());
+    let has_sourcing = matches!(kind, PlannedOrderKind::Buy)
+        && (plan.source_list_by_node.contains_key(&node_key)
+            || plan.quota_by_node.contains_key(&node_key));
+
+    let vendor_splits: Vec<(Decimal, Option<String>)> = if has_sourcing {
+        let quotas = plan
+            .quota_by_node
+            .get(&node_key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let source_list = plan
+            .source_list_by_node
+            .get(&node_key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        match allocate_by_quota_and_source_list_on(lot_qty, quotas, source_list, Some(start_date)) {
+            Ok(res) if !res.allocations.is_empty() => {
+                let splits = res
+                    .allocations
+                    .iter()
+                    .filter(|a| a.allocated_qty > Decimal::ZERO)
+                    .map(|a| (a.allocated_qty, Some(a.vendor_id.clone())))
+                    .collect();
+                outcome.vendor_sourcing_plans.push((
+                    format!("{}@{}", part.part_id.0, part.plant.0),
+                    res,
+                ));
+                splits
+            }
+            Ok(_) => vec![(lot_qty, None)],
+            Err(err) => {
+                let msg = format!(
+                    "EORD/EQUK sourcing blocked for '{}@{}' on {}: {err}",
+                    part.part_id, part.plant, start_date
+                );
+                outcome.blocked_sourcing_errors.push(msg.clone());
+                part_exceptions.push(MrpException {
+                    part_id: part.part_id.clone(),
+                    kind: MrpExceptionKind::Shortage,
+                    reference_id: format!("EORD-BLOCK:{}:{}", part.part_id.0, start_date),
+                    date: start_date,
+                    recommended_date: None,
+                    qty: lot_qty,
+                    message: msg,
+                    plant: Some(part.plant.clone()),
+                    segment: key.segment.clone(),
+                    sap_exception_group: 7,
+                });
+                vec![(lot_qty, None)]
+            }
+        }
+    } else {
+        vec![(lot_qty, None)]
+    };
+
+    for (qty_slice, vendor_opt) in vendor_splits {
+        let plo_id = next_stable_plo_id(
+            &part.plant,
+            &part.part_id,
+            &key.segment,
+            actual_due,
+            seq_by_due_date,
+            used_order_ids,
+        );
+        let est_cost = qty_slice.checked_mul(part.unit_cost).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "numeric overflow computing estimated cost for part '{}' (qty={qty_slice}, unit_cost={})",
+                part.part_id, part.unit_cost
+            ))
+        })?;
+        outcome.planned_spend = outcome
+            .planned_spend
+            .checked_add(est_cost)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "numeric overflow accumulating total_planned_spend at part '{}'",
+                    part.part_id
+                ))
+            })?;
+
+        if fenced {
+            part_exceptions.push(MrpException {
+                part_id: part.part_id.clone(),
+                kind: MrpExceptionKind::Shortage,
+                reference_id: plo_id.clone(),
+                date: bucket_date,
+                recommended_date: Some(actual_due),
+                qty: qty_slice,
+                message: format!(
+                    "Order proposal '{}' pushed past FXHOR planning time fence from {} to {}",
+                    plo_id, target_due, actual_due
+                ),
+                plant: Some(part.plant.clone()),
+                segment: key.segment.clone(),
+                sap_exception_group: 1,
+            });
+        } else if start_date < plan.planning_date {
+            let earliest_arrival = cal.add_working_days(plan.planning_date, effective_lead_days);
+            part_exceptions.push(MrpException {
+                part_id: part.part_id.clone(),
+                kind: MrpExceptionKind::PastDue,
+                reference_id: plo_id.clone(),
+                date: start_date,
+                recommended_date: Some(plan.planning_date),
+                qty: qty_slice,
+                message: format!(
+                    "Planned order '{}' start {} precedes planning date {}",
+                    plo_id, start_date, plan.planning_date
+                ),
+                plant: Some(part.plant.clone()),
+                segment: key.segment.clone(),
+                sap_exception_group: 2,
+            });
+            part_exceptions.push(MrpException {
+                part_id: part.part_id.clone(),
+                kind: MrpExceptionKind::Shortage,
+                reference_id: plo_id.clone(),
+                date: actual_due,
+                recommended_date: Some(earliest_arrival),
+                qty: deficit.min(qty_slice),
+                message: format!(
+                    "Shortage on {} for '{}': lead time ({}d) pushes earliest receipt to {}",
+                    actual_due, part.part_id, effective_lead_days, earliest_arrival
+                ),
+                plant: Some(part.plant.clone()),
+                segment: key.segment.clone(),
+                sap_exception_group: 7,
+            });
+        }
+
+        if let Some(vid) = vendor_opt {
+            outcome.planned_order_vendors.push((plo_id.clone(), vid));
+        }
+        outcome
+            .order_segments
+            .push((plo_id.clone(), key.segment.clone()));
+        part_planned_orders.push(PlannedOrder {
+            id: plo_id,
+            part_id: part.part_id.clone(),
+            plant: part.plant.clone(),
+            kind: kind.clone(),
+            llc: level,
+            start_date,
+            due_date: actual_due,
+            qty: qty_slice,
+            estimated_cost: est_cost,
+        });
+    }
+    Ok(())
+}
+
+/// Live per-order date-effective BOM explosion (`STPO.DATUV`/`DATUB`) evaluated against
+/// `plo.start_date` with `ALPGR`/`EWAHR` probability splits, negative by-products (`531`),
+/// and `SOBSL=30` vendor `O`-stock netting.
+#[allow(clippy::too_many_arguments)]
+fn explode_live_date_effective_for_order(
+    plan: &CompiledMrpPlan,
+    part: &MrpPartV2,
+    key: &PlantPartKey,
+    plo: &PlannedOrder,
+    edges: &[DateEffectiveBomEdge],
+    pegged_list: &[&PeggingLink],
+    unpegged_surplus: Decimal,
+    remaining_o_stock: &mut BTreeMap<PartId, Decimal>,
+    subcon_components: &mut Vec<(PartId, Decimal)>,
+    outcome: &mut NodePlanOutcome,
+) -> ErpResult<()> {
+    let active: Vec<&DateEffectiveBomEdge> = edges
+        .iter()
+        .filter(|e| e.is_active_on(plo.start_date))
+        .collect();
+    if active.is_empty() {
+        return Ok(());
+    }
+
+    let mut regular: Vec<&DateEffectiveBomEdge> = Vec::new();
+    let mut grouped: BTreeMap<String, Vec<&DateEffectiveBomEdge>> = BTreeMap::new();
+    for e in active {
+        if let Some(g) = e
+            .alt_item_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            grouped.entry(g.to_string()).or_default().push(e);
+        } else {
+            regular.push(e);
+        }
+    }
+
+    // Helper closure to emit a single child component requirement (netting O-stock & preserving pegging).
+    let mut emit_child_requirement = |child_part_id: &PartId,
+                                      child_plant_id: &PlantId,
+                                      total_qty: Decimal,
+                                      is_by_product: bool|
+     -> ErpResult<()> {
+        let child_seg = resolve_child_segment(plan, child_part_id, child_plant_id, &key.segment);
+        let target_key = PlantPartKey {
+            part_id: child_part_id.clone(),
+            plant_id: child_plant_id.clone(),
+            segment: child_seg.clone(),
+        };
+
+        if is_by_product {
+            let yield_qty = total_qty.abs();
+            if yield_qty > Decimal::ZERO {
+                let bp_id = format!("BP531-{}-{}", plo.id, child_part_id.0);
+                outcome.by_product_receipts.push(ByProductPlannedReceipt {
+                    id: bp_id.clone(),
+                    source_order_id: plo.id.clone(),
+                    parent_part_id: part.part_id.clone(),
+                    part_id: child_part_id.clone(),
+                    plant: child_plant_id.clone(),
+                    segment: child_seg,
+                    due_date: plo.due_date,
+                    qty: yield_qty,
+                });
+                outcome.outgoing_demands.push((
+                    target_key,
+                    DemandSlot {
+                        date: plo.due_date,
+                        qty: yield_qty,
+                        reference_id: bp_id,
+                        is_independent: false,
+                        is_reservation: false,
+                        is_by_product_supply: true,
+                        source: DemandSource::Forecast,
+                        parent_planned_order_id: Some(plo.id.clone()),
+                        parent_part_id: Some(part.part_id.clone()),
+                        root_demand_id: plo.id.clone(),
+                        root_source: DemandSource::Forecast,
+                        root_part_id: part.part_id.clone(),
+                        root_due_date: plo.due_date,
+                        level: 0,
+                    },
+                ));
+            }
+            return Ok(());
+        }
+
+        if total_qty <= Decimal::ZERO {
+            return Ok(());
+        }
+
+        // Net `SOBSL=30` vendor `O`-stock first.
+        let o_credit = if part.subcontract_vendor.is_some() {
+            if let Some(avail_o) = remaining_o_stock.get_mut(child_part_id) {
+                let used = total_qty.min(*avail_o);
+                *avail_o -= used;
+                used
+            } else {
+                Decimal::ZERO
+            }
+        } else {
+            Decimal::ZERO
+        };
+        let net_qty = (total_qty - o_credit).max(Decimal::ZERO);
+        if part.subcontract_vendor.is_some() && net_qty > Decimal::ZERO {
+            subcon_components.push((child_part_id.clone(), net_qty));
+        }
+        if net_qty <= Decimal::ZERO {
+            return Ok(());
+        }
+
+        // Distribute `net_qty` proportionally across pegged parent links (preserving root traceability).
+        if !pegged_list.is_empty() && plo.qty > Decimal::ZERO {
+            let mut weights: Vec<Decimal> = pegged_list.iter().map(|l| l.pegged_qty).collect();
+            if unpegged_surplus > Decimal::ZERO {
+                weights.push(unpegged_surplus);
+            }
+            let shares = split_qty_by_weights(net_qty, &weights)?;
+            for (idx, share) in shares.into_iter().enumerate() {
+                if share <= Decimal::ZERO {
+                    continue;
+                }
+                if let Some(link) = pegged_list.get(idx) {
+                    outcome.outgoing_demands.push((
+                        target_key.clone(),
+                        DemandSlot {
+                            date: plo.start_date,
+                            qty: share,
+                            reference_id: plo.id.clone(),
+                            is_independent: false,
+                            is_reservation: false,
+                            is_by_product_supply: false,
+                            source: link.root_source.clone(),
+                            parent_planned_order_id: Some(plo.id.clone()),
+                            parent_part_id: Some(part.part_id.clone()),
+                            root_demand_id: link.root_demand_id.clone(),
+                            root_source: link.root_source.clone(),
+                            root_part_id: link.root_part_id.clone(),
+                            root_due_date: link.root_due_date,
+                            level: link.level + 1,
+                        },
+                    ));
+                } else {
+                    let first = pegged_list[0];
+                    outcome.outgoing_demands.push((
+                        target_key.clone(),
+                        DemandSlot {
+                            date: plo.start_date,
+                            qty: share,
+                            reference_id: plo.id.clone(),
+                            is_independent: false,
+                            is_reservation: false,
+                            is_by_product_supply: false,
+                            source: first.root_source.clone(),
+                            parent_planned_order_id: Some(plo.id.clone()),
+                            parent_part_id: Some(part.part_id.clone()),
+                            root_demand_id: first.root_demand_id.clone(),
+                            root_source: first.root_source.clone(),
+                            root_part_id: first.root_part_id.clone(),
+                            root_due_date: first.root_due_date,
+                            level: first.level + 1,
+                        },
+                    ));
+                }
+            }
+        } else {
+            outcome.outgoing_demands.push((
+                target_key,
+                DemandSlot {
+                    date: plo.start_date,
+                    qty: net_qty,
+                    reference_id: plo.id.clone(),
+                    is_independent: false,
+                    is_reservation: false,
+                    is_by_product_supply: false,
+                    source: DemandSource::Forecast,
+                    parent_planned_order_id: Some(plo.id.clone()),
+                    parent_part_id: Some(part.part_id.clone()),
+                    root_demand_id: format!("SAFETY-STOCK:{}", plo.id),
+                    root_source: DemandSource::Forecast,
+                    root_part_id: part.part_id.clone(),
+                    root_due_date: plo.due_date,
+                    level: 1,
+                },
+            ));
+        }
+        Ok(())
+    };
+
+    for e in regular {
+        let eff_per = e.checked_effective_qty_per()?;
+        let total = plo.qty.checked_mul(eff_per).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "numeric overflow exploding date-effective BOM edge {} -> {}",
+                e.parent, e.child
+            ))
+        })?;
+        emit_child_requirement(&e.child, &e.plant, total, eff_per < Decimal::ZERO)?;
+    }
+
+    for (group_id, mut members) in grouped {
+        members.sort_by(|a, b| {
+            a.alt_priority
+                .unwrap_or(u32::MAX)
+                .cmp(&b.alt_priority.unwrap_or(u32::MAX))
+                .then_with(|| a.item_no.cmp(&b.item_no))
+                .then_with(|| a.child.cmp(&b.child))
+        });
+        let eff_list: Vec<Decimal> = members
+            .iter()
+            .map(|m| m.checked_effective_qty_per())
+            .collect::<ErpResult<Vec<_>>>()?;
+        let weights: Vec<Decimal> = members
+            .iter()
+            .map(|m| m.usage_prob_pct.unwrap_or(Decimal::ZERO))
+            .collect();
+
+        let all_same = eff_list.windows(2).all(|w| w[0] == w[1]);
+        let (group_total, member_qtys) = if all_same {
+            let target = plo.qty.checked_mul(eff_list[0]).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "numeric overflow exploding ALPGR '{group_id}' on '{}'",
+                    part.part_id
+                ))
+            })?;
+            let split = split_qty_by_weights(target, &weights)?;
+            (target.normalize(), split)
+        } else {
+            let parent_shares = split_qty_by_weights(plo.qty, &weights)?;
+            let mut qtys = Vec::with_capacity(members.len());
+            let mut total = Decimal::ZERO;
+            for (share, eff) in parent_shares.into_iter().zip(eff_list.iter()) {
+                let q = share.checked_mul(*eff).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "numeric overflow exploding ALPGR '{group_id}' member on '{}'",
+                        part.part_id
+                    ))
+                })?;
+                total += q;
+                qtys.push(q.normalize());
+            }
+            (total.normalize(), qtys)
+        };
+
+        let mut member_allocs = Vec::with_capacity(members.len());
+        for (edge, allocated_qty) in members.iter().zip(member_qtys.into_iter()) {
+            member_allocs.push(AltItemMemberAllocation {
+                child: edge.child.clone(),
+                priority: edge.alt_priority.unwrap_or(1),
+                usage_prob_pct: edge.usage_prob_pct.unwrap_or(Decimal::ZERO),
+                allocated_qty,
+                eco_number: edge.eco_number.clone(),
+            });
+            if allocated_qty > Decimal::ZERO {
+                emit_child_requirement(&edge.child, &edge.plant, allocated_qty, false)?;
+            }
+        }
+        outcome.alt_item_allocations.push(AltItemGroupAllocation {
+            plant: part.plant.clone(),
+            parent: part.part_id.clone(),
+            alt_item_group: group_id,
+            demand_date: plo.start_date,
+            total_required_qty: group_total,
+            allocations: member_allocs,
+        });
+    }
+
+    Ok(())
 }
 
 fn planned_order_kind(mob: &MakeOrBuyV2) -> PlannedOrderKind {
@@ -2508,7 +3541,7 @@ fn analyze_defer_and_cancel(
     // Evaluate latest-to-earliest so redundant surplus receipts are cleanly identified.
     for idx in (0..tracked_receipts.len()).rev() {
         let target = &tracked_receipts[idx];
-        if target.pulled_forward {
+        if target.pulled_forward || target.receipt.source == SupplySource::ByProduct531 {
             continue;
         }
 
@@ -2609,17 +3642,19 @@ fn analyze_defer_and_cancel(
     Ok(())
 }
 
-/// Chronological FIFO supply-to-demand pegging linking each `PlannedOrder` to the exact
-/// `DemandSlot`s (and thus parent planned orders and root Sales Orders/WBS) it satisfies.
+/// Chronological FIFO supply-to-demand pegging linking `InitialStock`, open `ScheduledReceipt`s
+/// (PO/WO/PR/STO/ByProduct531), AND `PlannedOrder`s to the exact `DemandSlot`s (parent orders &
+/// root Sales Orders/WBS/Forecasts) they satisfy.
 fn compute_fifo_pegging(
     part_id: &PartId,
+    plant: &PlantId,
     initial_on_hand: Decimal,
     receipts: &[TrackedReceipt],
     planned_orders: &[PlannedOrder],
     demands: &[DemandSlot],
-) -> ErpResult<Vec<PeggingLink>> {
-    if planned_orders.is_empty() || demands.is_empty() {
-        return Ok(Vec::new());
+) -> ErpResult<(Vec<PeggingLink>, Vec<SupplyPeggingLink>)> {
+    if demands.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let mut supplies: Vec<(NaiveDate, u8, SupplySlot)> = Vec::new();
@@ -2637,6 +3672,7 @@ fn compute_fifo_pegging(
             tr.effective_due_date,
             1,
             SupplySlot::ScheduledReceipt {
+                id: tr.receipt.id.clone(),
                 remaining: tr.receipt.qty,
             },
         ));
@@ -2654,6 +3690,7 @@ fn compute_fifo_pegging(
     supplies.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut raw_links: Vec<PeggingLink> = Vec::new();
+    let mut raw_supply_links: Vec<SupplyPeggingLink> = Vec::new();
     let mut s_idx = 0usize;
 
     if initial_on_hand < Decimal::ZERO {
@@ -2661,7 +3698,7 @@ fn compute_fifo_pegging(
         while deficit > Decimal::ZERO && s_idx < supplies.len() {
             let depleted = match &mut supplies[s_idx].2 {
                 SupplySlot::InitialStock { remaining }
-                | SupplySlot::ScheduledReceipt { remaining }
+                | SupplySlot::ScheduledReceipt { remaining, .. }
                 | SupplySlot::PlannedOrder { remaining, .. } => {
                     if *remaining <= Decimal::ZERO {
                         true
@@ -2682,34 +3719,58 @@ fn compute_fifo_pegging(
     for dem in demands {
         let mut need = dem.qty;
         while need > Decimal::ZERO && s_idx < supplies.len() {
-            let (take, plo_id, depleted) = match &mut supplies[s_idx].2 {
-                SupplySlot::InitialStock { remaining }
-                | SupplySlot::ScheduledReceipt { remaining } => {
+            let (take, supply_ref_opt, emit_legacy_plo_link, depleted) = match &mut supplies[s_idx].2
+            {
+                SupplySlot::InitialStock { remaining } => {
                     if *remaining <= Decimal::ZERO {
-                        (Decimal::ZERO, None, true)
+                        (Decimal::ZERO, None, false, true)
                     } else {
                         let t = need.min(*remaining);
                         *remaining -= t;
-                        (t, None, *remaining <= Decimal::ZERO)
+                        (t, Some(SupplyRef::OnHand), false, *remaining <= Decimal::ZERO)
+                    }
+                }
+                SupplySlot::ScheduledReceipt { id, remaining } => {
+                    if *remaining <= Decimal::ZERO {
+                        (Decimal::ZERO, None, false, true)
+                    } else {
+                        let t = need.min(*remaining);
+                        *remaining -= t;
+                        (
+                            t,
+                            Some(SupplyRef::ScheduledReceipt(id.clone())),
+                            true,
+                            *remaining <= Decimal::ZERO,
+                        )
                     }
                 }
                 SupplySlot::PlannedOrder { id, remaining } => {
                     if *remaining <= Decimal::ZERO {
-                        (Decimal::ZERO, None, true)
+                        (Decimal::ZERO, None, false, true)
                     } else {
                         let t = need.min(*remaining);
                         *remaining -= t;
-                        (t, Some(id.clone()), *remaining <= Decimal::ZERO)
+                        (
+                            t,
+                            Some(SupplyRef::PlannedOrder(id.clone())),
+                            true,
+                            *remaining <= Decimal::ZERO,
+                        )
                     }
                 }
             };
 
             need -= take;
-            if let Some(id) = plo_id {
-                raw_links.push(PeggingLink {
-                    planned_order_id: id,
+            if let Some(sref) = supply_ref_opt
+                && take > Decimal::ZERO
+            {
+                let doc_id = sref.doc_id().to_string();
+                raw_supply_links.push(SupplyPeggingLink {
+                    supply_ref: sref,
+                    supply_doc_id: doc_id.clone(),
                     part_id: part_id.clone(),
-                    parent_planned_order_id: dem.parent_planned_order_id.clone(),
+                    plant: plant.clone(),
+                    parent_doc_id: dem.parent_planned_order_id.clone(),
                     parent_part_id: dem.parent_part_id.clone(),
                     root_demand_id: dem.root_demand_id.clone(),
                     root_source: dem.root_source.clone(),
@@ -2718,6 +3779,20 @@ fn compute_fifo_pegging(
                     level: dem.level,
                     pegged_qty: take,
                 });
+                if emit_legacy_plo_link {
+                    raw_links.push(PeggingLink {
+                        planned_order_id: doc_id,
+                        part_id: part_id.clone(),
+                        parent_planned_order_id: dem.parent_planned_order_id.clone(),
+                        parent_part_id: dem.parent_part_id.clone(),
+                        root_demand_id: dem.root_demand_id.clone(),
+                        root_source: dem.root_source.clone(),
+                        root_part_id: dem.root_part_id.clone(),
+                        root_due_date: dem.root_due_date,
+                        level: dem.level,
+                        pegged_qty: take,
+                    });
+                }
             }
             if depleted {
                 s_idx += 1;
@@ -2746,7 +3821,30 @@ fn compute_fifo_pegging(
             merged.push(link);
         }
     }
-    Ok(merged)
+
+    let mut merged_supply: Vec<SupplyPeggingLink> = Vec::new();
+    for link in raw_supply_links {
+        if let Some(existing) = merged_supply.iter_mut().find(|m| {
+            m.supply_ref == link.supply_ref
+                && m.parent_doc_id == link.parent_doc_id
+                && m.root_demand_id == link.root_demand_id
+                && m.level == link.level
+        }) {
+            existing.pegged_qty = existing
+                .pegged_qty
+                .checked_add(link.pegged_qty)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "numeric overflow merging supply pegging qty for '{}'",
+                        existing.supply_doc_id
+                    ))
+                })?;
+        } else {
+            merged_supply.push(link);
+        }
+    }
+
+    Ok((merged, merged_supply))
 }
 
 #[allow(clippy::too_many_arguments)]

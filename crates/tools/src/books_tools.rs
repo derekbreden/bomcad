@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use bomcad_books::{
     AccountingBasis, BooksWorkspace, DEFAULT_CREW_HOURLY_RATE, DEFAULT_SERVICE_MILEAGE_RATE,
@@ -27,8 +28,9 @@ use bomcad_books::{
     list_vendor_bills, load_accounts_catalog, owner_dashboard, suggest_statement_categorizations,
 };
 use bomcad_erp_core::contracts::{DeepLink, WorkspaceArea};
-use bomcad_erp_core::{CompanyCode, ErpError};
-use bomcad_master::{CompanyRecord, EntityKind, ListQuery, MasterStore};
+use bomcad_erp_core::{CompanyCode, ErpError, EventFilter, EventStore, Unit};
+use bomcad_ledger::{InventoryClass, StockLedger, UnifiedStockPositionView};
+use bomcad_master::{BusinessProfile, CompanyRecord, EntityKind, ListQuery, MasterStore};
 use bomcad_mcp::ToolResult;
 use bomcad_platform_db::{ProposalRow, TENANT_DB_FILENAME, TenantDb};
 use chrono::{Datelike, NaiveDate, Utc};
@@ -312,8 +314,63 @@ pub(crate) struct ResolvedBooks {
     pub source_mode: &'static str,
 }
 
-/// Resolves and opens a [`BooksWorkspace`] strictly read-only from either a standalone Books
-/// company directory or a tenant directory (`books_vaults/<company>/`).
+/// Checks whether `workspace.sqlite` already holds live non-proposal domain events (journals,
+/// invoices, bills, stock, remnants, bank statements, etc.) for `company`.
+pub(crate) fn has_tenant_domain_events(db: &TenantDb, company: &CompanyCode) -> bool {
+    db.query(&EventFilter {
+        company: Some(company.clone()),
+        ..Default::default()
+    })
+    .map(|events| events.iter().any(|ev| ev.aggregate_type != "proposal"))
+    .unwrap_or(false)
+}
+
+/// Resolves the [`BusinessProfile`] for `company` from `MasterStore` or `TenantDb` metadata.
+pub(crate) fn resolve_business_profile_from_db(
+    db: &TenantDb,
+    company: &CompanyCode,
+) -> Option<BusinessProfile> {
+    let from_master = db
+        .with_reader(|conn| {
+            match MasterStore::get::<CompanyRecord>(conn, company.as_str()) {
+                Ok(rec) => Ok(rec.map(|s| s.data.business_profile)),
+                Err(err) if is_missing_master_table(&err) => Ok(None),
+                Err(err) => Err(err),
+            }
+        })
+        .ok()
+        .flatten();
+    from_master.or_else(|| {
+        db.health_stats()
+            .ok()
+            .and_then(|s| s.business_profile)
+            .and_then(|raw| raw.parse::<BusinessProfile>().ok())
+    })
+}
+
+/// Mounts a canonical v2 [`BooksWorkspace`] directly onto `db` (`workspace.sqlite`) with zero
+/// shadow `books_vaults/<company>/server.sqlite`.
+pub(crate) fn open_tenant_books_workspace(
+    db: Arc<TenantDb>,
+    tenant_root: &Path,
+    company: &CompanyCode,
+) -> Out<BooksWorkspace> {
+    let profile = resolve_business_profile_from_db(&db, company);
+    let attachments_dir = tenant_root.join("attachments");
+    BooksWorkspace::open_on_tenant_db(db, company.clone(), attachments_dir, profile).map_err(|e| {
+        ToolResult::error(
+            format!(
+                "could not mount BooksWorkspace on TenantDb at {}: {e}",
+                tenant_root.display()
+            ),
+            "Ensure workspace.sqlite is healthy and writable.",
+        )
+    })
+}
+
+/// Resolves and opens a [`BooksWorkspace`] from a standalone Books directory, a canonical v2
+/// tenant directory (`workspace.sqlite` via [`BooksWorkspace::open_on_tenant_db`]), or a legacy
+/// `books_vaults/<company>/` directory.
 pub(crate) fn resolve_books_workspace(
     tools: &Tools,
     arguments: &Map<String, Value>,
@@ -348,6 +405,51 @@ pub(crate) fn resolve_books_workspace(
         });
     }
 
+    let db_path = root.join(TENANT_DB_FILENAME);
+    if db_path.is_file() {
+        let db = Arc::new(TenantDb::open(&db_path).map_err(|e| {
+            ToolResult::error(
+                format!("could not open TenantDb {}: {e}", db_path.display()),
+                "Ensure workspace.sqlite is readable and not a symlink.",
+            )
+        })?);
+
+        let company = requested_company
+            .map(CompanyCode::new)
+            .or_else(|| infer_primary_company_from_db(&db))
+            .unwrap_or_else(|| CompanyCode::new("US01"));
+
+        // Prefer canonical single-DB v2 TenantDb whenever it already holds domain events OR no
+        // legacy `books_vaults/<co>/server.sqlite` shadow vault exists. Fall back to legacy
+        // `books_vaults/<co>/` ONLY when a legacy fixture has 0 accounting events in workspace.sqlite.
+        let legacy_vault = find_books_vault_under_tenant(&root, requested_company)
+            .ok()
+            .flatten();
+        if let Some(vault_dir) = legacy_vault
+            && !has_tenant_domain_events(&db, &company)
+        {
+            let ws = BooksWorkspace::open(&vault_dir).map_err(|e| {
+                ToolResult::error(
+                    format!("could not open tenant Books vault {}: {e}", vault_dir.display()),
+                    "Verify the company's Books vault under books_vaults/ is intact.",
+                )
+            })?;
+            let vault_company = ws.company().clone();
+            return Ok(ResolvedBooks {
+                ws,
+                company: vault_company,
+                source_mode: "tenant_books_vault",
+            });
+        }
+
+        let ws = open_tenant_books_workspace(db, &root, &company)?;
+        return Ok(ResolvedBooks {
+            ws,
+            company,
+            source_mode: "tenant_db",
+        });
+    }
+
     if let Some(vault_dir) = find_books_vault_under_tenant(&root, requested_company)? {
         let ws = BooksWorkspace::open(&vault_dir).map_err(|e| {
             ToolResult::error(
@@ -365,16 +467,17 @@ pub(crate) fn resolve_books_workspace(
 
     Err(ToolResult::error(
         format!(
-            "no Books company vault found at {} (expected vault.json + server.sqlite, or books_vaults/<company>/)",
+            "no workspace.sqlite or Books company vault found at {}",
             root.display()
         ),
-        "Pass `vault_path` pointing to a standalone Books company directory, or `tenant_dir` pointing to a tenant directory containing books_vaults/<company>/.",
+        "Pass `tenant_dir` pointing to a Bomcad v2 tenant folder containing workspace.sqlite, or `vault_path` pointing to a standalone Books company directory.",
     ))
 }
 
 /// Locates an existing `workspace.sqlite` for read-only TenantDb queries WITHOUT creating files on disk.
 pub(crate) struct ResolvedTenantRead {
-    pub db: Option<TenantDb>,
+    pub db: Option<Arc<TenantDb>>,
+    pub tenant_root: PathBuf,
     pub default_company: Option<CompanyCode>,
     pub tenant_slug: String,
     pub source_mode: &'static str,
@@ -389,12 +492,12 @@ pub(crate) fn resolve_tenant_db_read(
 
     let direct_db = root.join(TENANT_DB_FILENAME);
     if direct_db.is_file() {
-        let db = TenantDb::open(&direct_db).map_err(|e| {
+        let db = Arc::new(TenantDb::open(&direct_db).map_err(|e| {
             ToolResult::error(
                 format!("could not open TenantDb {}: {e}", direct_db.display()),
                 "Ensure workspace.sqlite is readable and not a symlink.",
             )
-        })?;
+        })?);
         let slug = db
             .health_stats()
             .ok()
@@ -403,6 +506,7 @@ pub(crate) fn resolve_tenant_db_read(
         let default_company = requested_company.or_else(|| infer_primary_company_from_db(&db));
         return Ok(ResolvedTenantRead {
             db: Some(db),
+            tenant_root: root,
             default_company,
             tenant_slug: slug,
             source_mode: "tenant_db",
@@ -416,12 +520,12 @@ pub(crate) fn resolve_tenant_db_read(
     {
         let parent_db = tenant_root.join(TENANT_DB_FILENAME);
         if parent_db.is_file() && tools.folders.check(tenant_root).is_ok() {
-            let db = TenantDb::open(&parent_db).map_err(|e| {
+            let db = Arc::new(TenantDb::open(&parent_db).map_err(|e| {
                 ToolResult::error(
                     format!("could not open parent TenantDb {}: {e}", parent_db.display()),
                     "Ensure the tenant's workspace.sqlite is readable.",
                 )
-            })?;
+            })?);
             let slug = db
                 .health_stats()
                 .ok()
@@ -433,6 +537,7 @@ pub(crate) fn resolve_tenant_db_read(
                 .or_else(|| infer_primary_company_from_db(&db));
             return Ok(ResolvedTenantRead {
                 db: Some(db),
+                tenant_root: tenant_root.to_path_buf(),
                 default_company,
                 tenant_slug: slug,
                 source_mode: "parent_tenant_db",
@@ -450,6 +555,7 @@ pub(crate) fn resolve_tenant_db_read(
         })?;
         return Ok(ResolvedTenantRead {
             db: None,
+            tenant_root: root.clone(),
             default_company: requested_company.or_else(|| Some(ws.company().clone())),
             tenant_slug: dir_slug(&root),
             source_mode: "standalone_books_vault_without_tenant_db",
@@ -465,10 +571,37 @@ pub(crate) fn resolve_tenant_db_read(
     ))
 }
 
+/// Strictly read-only helper that requires an existing `workspace.sqlite` (NEVER creating files
+/// on disk) and mounts a live `BooksWorkspace` directly over `TenantDb` (`open_on_tenant_db`).
+pub(crate) fn require_live_tenant_db_read(
+    tools: &Tools,
+    arguments: &Map<String, Value>,
+) -> Out<ResolvedTenantStage> {
+    let read = resolve_tenant_db_read(tools, arguments)?;
+    let db = read.db.ok_or_else(|| {
+        ToolResult::error(
+            format!("no workspace.sqlite found at {}", read.tenant_root.display()),
+            "Pass `tenant_dir` pointing to a Bomcad v2 tenant directory containing workspace.sqlite.",
+        )
+    })?;
+    let company = opt_str(arguments, "company")
+        .map(CompanyCode::new)
+        .or(read.default_company)
+        .unwrap_or_else(|| CompanyCode::new("US01"));
+    let books_ws = open_tenant_books_workspace(Arc::clone(&db), &read.tenant_root, &company).ok();
+    Ok(ResolvedTenantStage {
+        db,
+        company,
+        tenant_slug: read.tenant_slug,
+        books_ws,
+    })
+}
+
 /// Locates or initializes `workspace.sqlite` for staging `proposal.created` events into
-/// `TenantDb` (`proj_proposals`), NEVER mutating a Books vault's `server.sqlite`.
+/// `TenantDb` (`proj_proposals`), mounting [`BooksWorkspace::open_on_tenant_db`] directly
+/// onto the canonical `Arc<TenantDb>` with zero shadow `books_vaults/<co>/server.sqlite`.
 pub(crate) struct ResolvedTenantStage {
-    pub db: TenantDb,
+    pub db: Arc<TenantDb>,
     pub company: CompanyCode,
     pub tenant_slug: String,
     pub books_ws: Option<BooksWorkspace>,
@@ -498,12 +631,12 @@ pub(crate) fn resolve_tenant_db_stage(
     };
 
     let db_path = tenant_root.join(TENANT_DB_FILENAME);
-    let db = TenantDb::open(&db_path).map_err(|e| {
+    let db = Arc::new(TenantDb::open(&db_path).map_err(|e| {
         ToolResult::error(
             format!("could not open TenantDb at {}: {e}", db_path.display()),
             "Ensure the tenant directory is writable and workspace.sqlite is not a symlink.",
         )
-    })?;
+    })?);
 
     let tenant_slug = db
         .health_stats()
@@ -518,20 +651,26 @@ pub(crate) fn resolve_tenant_db_stage(
         .or_else(|| infer_primary_company_from_db(&db))
         .unwrap_or_else(|| CompanyCode::new("US01"));
 
-    // 3. Optionally open matching BooksWorkspace read-only for deterministic pre-flight checks.
+    // 3. Mount BooksWorkspace directly on `db` (`open_on_tenant_db`), preserving read-only
+    //    compatibility with legacy `books_vaults/<co>/` fixtures that have 0 events in TenantDb.
     let books_ws = if let Some(ws) = direct_books_ws {
         Some(ws)
     } else {
-        find_books_vault_under_tenant(&tenant_root, Some(company.as_str()))
+        let legacy_dir = find_books_vault_under_tenant(&tenant_root, Some(company.as_str()))
             .ok()
             .flatten()
-            .and_then(|dir| BooksWorkspace::open(&dir).ok())
             .or_else(|| {
                 find_books_vault_under_tenant(&tenant_root, None)
                     .ok()
                     .flatten()
-                    .and_then(|dir| BooksWorkspace::open(&dir).ok())
-            })
+            });
+        if let Some(dir) = legacy_dir
+            && !has_tenant_domain_events(&db, &company)
+        {
+            BooksWorkspace::open(&dir).ok()
+        } else {
+            open_tenant_books_workspace(Arc::clone(&db), &tenant_root, &company).ok()
+        }
     };
 
     Ok(ResolvedTenantStage {
@@ -793,7 +932,7 @@ pub(crate) fn books_dimension_pnl(
 // 4. books_stock
 // ============================================================================
 
-/// `books_stock`: Live FIFO stock & bar-stock remnants summary.
+/// `books_stock`: Live FIFO stock & real `StockLedger::unified_stock_positions()` (incl. `RemnantLedger`).
 pub(crate) fn books_stock(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
     let resolved = resolve_books_workspace(tools, arguments)?;
     let as_of = parse_opt_date(arguments, "as_of")?.unwrap_or(NaiveDate::MAX);
@@ -804,54 +943,102 @@ pub(crate) fn books_stock(tools: &Tools, arguments: &Map<String, Value>) -> Out<
         )
     })?;
 
+    let ledger = StockLedger::project(resolved.ws.store(), &resolved.company).map_err(|e| {
+        ToolResult::error(
+            format!("failed projecting unified StockLedger: {e}"),
+            "Check the company's event store.",
+        )
+    })?;
+
     let part_filter = opt_str(arguments, "part_id");
+    let matches_part = |pid: &str| {
+        part_filter.is_none_or(|f| {
+            pid.eq_ignore_ascii_case(f)
+                || pid.to_ascii_lowercase().contains(&f.to_ascii_lowercase())
+        })
+    };
+
     let positions: Vec<_> = report
         .positions
         .iter()
-        .filter(|p| {
-            part_filter.is_none_or(|f| {
-                p.part_id.as_str().eq_ignore_ascii_case(f)
-                    || p.part_id
-                        .as_str()
-                        .to_ascii_lowercase()
-                        .contains(&f.to_ascii_lowercase())
-            })
-        })
+        .filter(|p| matches_part(p.part_id.as_str()))
         .cloned()
         .collect();
 
-    // Identify bar-stock & remnant positions (e.g. BAR-/REM-/DROP- part/lot identifiers or
-    // fractional raw stock quantities).
-    let bar_stock_remnants: Vec<Value> = positions
-        .iter()
-        .filter(|p| {
-            let pid = p.part_id.as_str().to_ascii_lowercase();
-            let lot = p
-                .lot_id
-                .as_ref()
-                .map(|l| l.as_str().to_ascii_lowercase())
-                .unwrap_or_default();
-            pid.contains("bar")
-                || pid.contains("remnant")
-                || pid.contains("rod")
-                || pid.contains("stock")
-                || lot.contains("rem")
-                || lot.contains("drop")
-                || lot.contains("bar")
-                || !p.on_hand.fract().is_zero()
-        })
-        .map(|p| {
-            json!({
-                "part_id": p.part_id.as_str(),
-                "inventory_class": p.inventory_class,
-                "lot_id": p.lot_id.as_ref().map(|l| l.as_str()),
-                "on_hand": p.on_hand.to_string(),
-                "total_value": p.total_value.to_string(),
-                "average_unit_cost": p.average_unit_cost,
-            })
-        })
-        .collect();
+    let unified_all = ledger.unified_stock_positions();
+    let mut unified_positions = Vec::new();
+    let mut bar_stock_remnants: Vec<Value> = Vec::new();
+    let mut remnant_records: Vec<Value> = Vec::new();
+    let mut unit_bar_positions: Vec<Value> = Vec::new();
 
+    for view in &unified_all {
+        match view {
+            UnifiedStockPositionView::BarRemnant { remnant } => {
+                if !matches_part(remnant.part_id.as_str()) {
+                    continue;
+                }
+                let rem_json = json!({
+                    "source": "remnant_ledger",
+                    "remnant_id": remnant.remnant_id,
+                    "part_id": remnant.part_id.as_str(),
+                    "plant": remnant.plant.as_str(),
+                    "rack_location": remnant.rack_location,
+                    "alloy": remnant.alloy,
+                    "cross_section": remnant.cross_section,
+                    "heat_number": remnant.heat_number,
+                    "lot_id": remnant.lot_id.as_ref().map(|l| l.as_str()),
+                    "dfars_melt_country": remnant.dfars_melt_country,
+                    "dfars_compliant": remnant.is_dfars_compliant(),
+                    "mtr_attachment_id": remnant.mtr_attachment_id,
+                    "original_length_in": remnant.original_length_in.to_string(),
+                    "remaining_length_in": remnant.remaining_length_in.to_string(),
+                    "on_hand": remnant.remaining_length_in.to_string(),
+                    "unit": "in",
+                    "unit_cost_per_in": remnant.unit_cost_per_in.to_string(),
+                    "total_value": remnant.remaining_value.to_string(),
+                    "status": remnant.status,
+                });
+                bar_stock_remnants.push(rem_json.clone());
+                remnant_records.push(rem_json);
+                unified_positions.push(serde_json::to_value(view).unwrap_or(Value::Null));
+            }
+            UnifiedStockPositionView::Standard { position, .. } => {
+                if !matches_part(position.key.part_id.as_str()) {
+                    continue;
+                }
+                unified_positions.push(serde_json::to_value(view).unwrap_or(Value::Null));
+                // Track standard linear-unit (`in`/`ft`) raw bar stock positions cleanly so
+                // legacy `books.po.receive` bar receipts still surface when RemnantLedger is empty.
+                if matches!(position.base_unit, Unit::In | Unit::Ft)
+                    && matches!(position.inventory_class, InventoryClass::Raw)
+                {
+                    let val = position.total_value();
+                    let avg = if position.on_hand > Decimal::ZERO {
+                        Some((val / position.on_hand).round_dp(6).to_string())
+                    } else {
+                        None
+                    };
+                    unit_bar_positions.push(json!({
+                        "source": "fifo_linear_bar_stock",
+                        "part_id": position.key.part_id.as_str(),
+                        "inventory_class": format!("{:?}", position.inventory_class),
+                        "lot_id": position.key.lot_id.as_ref().map(|l| l.as_str()),
+                        "on_hand": position.on_hand.to_string(),
+                        "unit": position.base_unit.to_string(),
+                        "total_value": val.to_string(),
+                        "average_unit_cost": avg,
+                    }));
+                }
+            }
+        }
+    }
+
+    if bar_stock_remnants.is_empty() && !unit_bar_positions.is_empty() {
+        bar_stock_remnants = unit_bar_positions;
+    }
+
+    let remnant_raw_value = ledger.remnant_raw_value();
+    let total_stock_value = report.total_stock_value;
     let link = DeepLink::new(
         WorkspaceArea::Books,
         resolved.company.as_str(),
@@ -865,10 +1052,15 @@ pub(crate) fn books_stock(tools: &Tools, arguments: &Map<String, Value>) -> Out<
         "as_of": if as_of == NaiveDate::MAX { "live".to_string() } else { as_of.to_string() },
         "position_count": positions.len(),
         "positions": positions,
+        "unified_position_count": unified_positions.len(),
+        "unified_positions": unified_positions,
+        "remnant_count": remnant_records.len(),
+        "remnants": remnant_records,
+        "remnant_raw_value": remnant_raw_value.to_string(),
         "bar_stock_remnants_count": bar_stock_remnants.len(),
         "bar_stock_remnants": bar_stock_remnants,
         "total_units": report.total_units.to_string(),
-        "total_stock_value": report.total_stock_value.to_string(),
+        "total_stock_value": total_stock_value.to_string(),
         "total_wip_value": report.total_wip_value.to_string(),
         "gl_inventory_balance": report.gl_inventory_balance.to_string(),
         "reconciles_to_gl": report.reconciles_to_gl,

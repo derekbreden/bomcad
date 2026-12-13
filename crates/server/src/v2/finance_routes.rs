@@ -5,34 +5,37 @@
 //! - Every route fails closed via [`authenticate_for_tenant`] (ignoring `X-Bomcad-*` headers).
 //! - All mutating routes strictly reject `principal.is_agent` with `HTTP 403 FORBIDDEN` and
 //!   enforce RBAC (`Permission::PostJournal`, `Permission::ClosePeriod`).
-//! - Per-tenant Books SQLite vaults live strictly inside `<tenant_dir>/books_vaults/<company>/`
-//!   and bidirectionally sync events (idempotently by `EventId`) with `TenantDb` (`workspace.sqlite`)
-//!   so Books, Finance, Master COA, and CQRS projections share one consistent ledger.
+//! - Every Books workspace mounts directly onto the single canonical per-tenant [`TenantDb`]
+//!   (`workspace.sqlite`) via [`BooksWorkspace::open_on_tenant_db`] with zero shadow
+//!   `server.sqlite` and zero `O(N)` event copying.
 //! - Host filesystem paths are never accepted from callers and never leaked in responses.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
+use axum::routing::get;
 use bomcad_auth::AuthenticatedPrincipal;
+use bomcad_books::tax_payroll::payroll_tax_filing_summary;
 use bomcad_books::{
-    AccountRole, AccountingBasis, ActionSignOff, BooksWorkspace, CloseMonthRequest,
-    CreateAccountV2Request, CreateCompanyRequest, PostManualJournalRequest, ReopenMonthRequest,
-    ReverseJournalRequest, build_accountant_zip_bytes, build_finance_engine, close_month,
-    compute_1099_summary, create_account, dimension_profit_and_loss, dispatch_json,
-    financial_statements, import_cpa_adjusting_entries_csv, load_accounts_catalog,
-    post_manual_journal, reopen_month, reverse_journal,
+    AccountingBasis, ActionSignOff, BooksWorkspace, CloseMonthRequest, PostManualJournalRequest,
+    ReopenMonthRequest, ReverseJournalRequest, build_accountant_zip_bytes_extended,
+    build_finance_engine, close_month, compute_1099_summary, default_books_accounts,
+    dimension_profit_and_loss, dispatch_json_with_workspace, financial_statements,
+    import_cpa_adjusting_entries_csv_with_options, is_read_only_books_op, post_manual_journal,
+    reopen_month, reverse_journal,
 };
 use bomcad_erp_core::{
-    AccountCode, AccountType, CompanyCode, Currency, ErpError, EventEnvelope, EventFilter,
-    EventId, EventStore, FiscalPeriod, FxTable, Permission, PlantId, Role, SqliteWalServerStore,
+    AccountCode, AccountType, CompanyCode, Currency, ErpError, EventEnvelope, EventId, EventStore,
+    FiscalPeriod, FxTable, Permission, PlantId, Role, SqliteWalServerStore,
 };
-use bomcad_finance::{AccountDef, BalanceSheet, ChartOfAccounts, FinanceEngine, combine_balance_sheets};
-use bomcad_master::{CompanyRecord, ListQuery, MasterStore};
+use bomcad_finance::{
+    AccountDef, BalanceSheet, ChartOfAccounts, FinanceEngine, combine_balance_sheets,
+};
+use bomcad_master::{BusinessProfile, CompanyRecord, ListQuery, MasterStore};
 use bomcad_platform_db::TenantDb;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -145,185 +148,50 @@ pub(crate) fn principal_sign_off(principal: &AuthenticatedPrincipal) -> ActionSi
     }
 }
 
-fn sanitize_company_dir_name(code: &str) -> String {
-    let clean: String = code
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if clean.is_empty() {
-        "default".to_string()
-    } else {
-        clean
-    }
-}
-
-fn tenant_books_vault_dir(
+/// Mounts a [`BooksWorkspace`] directly onto the canonical per-tenant [`TenantDb`]
+/// (`workspace.sqlite`) with zero shadow `server.sqlite` and zero `O(N)` event replay.
+///
+/// Signature preserved for Wave 2 parallel-caller compatibility (R10).
+pub(crate) fn open_synced_books_workspace(
     state: &V2State,
     tenant_slug: &str,
+    _db: &TenantDb,
     company: &CompanyCode,
-) -> Result<PathBuf, ApiV2Err> {
+) -> Result<BooksWorkspace, ApiV2Err> {
+    let tenant_db = state
+        .open_tenant_for_master(tenant_slug)
+        .map_err(map_erp_err_v2)?;
     let tenant_dir = state
         .tenants
         .tenant_dir(tenant_slug)
         .map_err(map_erp_err_v2)?;
-    Ok(tenant_dir
-        .join("books_vaults")
-        .join(sanitize_company_dir_name(company.as_str())))
-}
+    let attachments_dir = tenant_dir.join("attachments");
 
-fn map_master_account_role(role: Option<&str>, account_type: AccountType) -> AccountRole {
-    if let Some(r) = role.map(str::trim).filter(|s| !s.is_empty()) {
-        match r.to_ascii_lowercase().as_str() {
-            "bank" | "cash" | "checking" | "savings" => return AccountRole::Bank,
-            "credit_card" | "card" => return AccountRole::CreditCard,
-            "processor_clearing" | "clearing" => return AccountRole::ProcessorClearing,
-            "receivable" | "ar" => return AccountRole::Receivable,
-            "inventory" => return AccountRole::Inventory,
-            "payable" | "ap" => return AccountRole::Payable,
-            "receipt_clearing" | "gr_ir" => return AccountRole::ReceiptClearing,
-            "tax_payable" | "tax" => return AccountRole::TaxPayable,
-            "equity" => return AccountRole::Equity,
-            "revenue" | "income" => return AccountRole::Revenue,
-            "cogs" => return AccountRole::Cogs,
-            "expense" => return AccountRole::Expense,
-            _ => {}
-        }
-    }
-    match account_type {
-        AccountType::Asset => AccountRole::Other,
-        AccountType::ContraAsset => AccountRole::Other,
-        AccountType::Liability => AccountRole::Payable,
-        AccountType::Clearing => AccountRole::ReceiptClearing,
-        AccountType::Equity => AccountRole::Equity,
-        AccountType::Revenue => AccountRole::Revenue,
-        AccountType::Expense => AccountRole::Expense,
-    }
-}
-
-/// Opens (auto-bootstrapping if needed) the isolated per-tenant Books vault for `company`,
-/// syncs any missing Chart-of-Accounts definitions from `MasterStore`, and idempotently
-/// replays any newer events from `TenantDb` into the Books vault.
-pub(crate) fn open_synced_books_workspace(
-    state: &V2State,
-    tenant_slug: &str,
-    db: &TenantDb,
-    company: &CompanyCode,
-) -> Result<BooksWorkspace, ApiV2Err> {
-    let vault_dir = tenant_books_vault_dir(state, tenant_slug, company)?;
-
-    let company_rec: Option<CompanyRecord> = db
+    let company_profile: Option<BusinessProfile> = tenant_db
         .with_reader(|conn| {
-            Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?.map(|s| s.data))
+            Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?
+                .map(|s| s.data.business_profile))
         })
         .map_err(map_erp_err_v2)?;
+    let tenant_profile = company_profile.or_else(|| {
+        tenant_db
+            .health_stats()
+            .ok()
+            .and_then(|s| s.business_profile)
+            .and_then(|raw| raw.parse::<BusinessProfile>().ok())
+    });
 
-    if !vault_dir.join("vault.json").is_file() {
-        let req = match company_rec.as_ref() {
-            Some(c) => CreateCompanyRequest {
-                company_code: c.company_code.as_str().to_string(),
-                legal_name: if c.legal_name.trim().is_empty() {
-                    c.company_code.as_str().to_string()
-                } else {
-                    c.legal_name.clone()
-                },
-                currency: c.base_currency,
-                fiscal_year_start_month: c.fiscal_year_start_month.clamp(1, 12),
-                linked_cad_project: None,
-                tax_id: (!c.tax_id.trim().is_empty()).then(|| c.tax_id.clone()),
-                street: (!c.street.trim().is_empty()).then(|| c.street.clone()),
-                city: (!c.city.trim().is_empty()).then(|| c.city.clone()),
-                state: (!c.state.trim().is_empty()).then(|| c.state.clone()),
-                postal_code: (!c.postal_code.trim().is_empty()).then(|| c.postal_code.clone()),
-                country_iso2: if c.country_iso2.trim().is_empty() {
-                    "US".to_string()
-                } else {
-                    c.country_iso2.clone()
-                },
-            },
-            None => CreateCompanyRequest {
-                company_code: company.as_str().to_string(),
-                legal_name: company.as_str().to_string(),
-                currency: Currency::USD,
-                fiscal_year_start_month: 1,
-                linked_cad_project: None,
-                tax_id: None,
-                street: None,
-                city: None,
-                state: None,
-                postal_code: None,
-                country_iso2: "US".to_string(),
-            },
-        };
-        let _ = BooksWorkspace::create_blank(&vault_dir, req).map_err(map_erp_err_v2)?;
-    }
-
-    let ws = BooksWorkspace::open(&vault_dir).map_err(map_erp_err_v2)?;
-
-    // 1. Sync custom MasterStore COA accounts into the Books vault so industry templates work seamlessly.
-    let master_accounts = db
-        .with_reader(|conn| MasterStore::list_accounts(conn, company.as_str(), false))
-        .map_err(map_erp_err_v2)?;
-    if !master_accounts.is_empty() {
-        let catalog = load_accounts_catalog(&ws).map_err(map_erp_err_v2)?;
-        let sys_sign_off = ActionSignOff::owner_confirmed("tenant-coa-sync");
-        for acct in master_accounts {
-            if !catalog.contains_key(&acct.code) {
-                let _ = create_account(
-                    &ws,
-                    CreateAccountV2Request {
-                        code: acct.code.as_str().to_string(),
-                        name: acct.name,
-                        account_type: acct.account_type,
-                        role: map_master_account_role(acct.role.as_deref(), acct.account_type),
-                        parent_code: acct.parent_code.map(|p| p.as_str().to_string()),
-                        tax_line_hint: acct.tax_line_hint,
-                        sign_off: sys_sign_off.clone(),
-                    },
-                );
-            }
-        }
-    }
-
-    // 2. Sync any TenantDb events (e.g. from Ledger, Ops, Procure, OData) into the Books vault.
-    let tenant_events = db
-        .query(&EventFilter {
-            company: Some(company.clone()),
-            ..Default::default()
-        })
-        .map_err(map_erp_err_v2)?;
-    if !tenant_events.is_empty() {
-        ws.store()
-            .append(&tenant_events)
-            .map_err(map_erp_err_v2)?;
-    }
-
-    Ok(ws)
+    BooksWorkspace::open_on_tenant_db(tenant_db, company.clone(), attachments_dir, tenant_profile)
+        .map_err(map_erp_err_v2)
 }
 
-/// Idempotently replicates all events from `ws` into `TenantDb`, updating CQRS materialized views
-/// (`proj_gl_balances`, `proj_gl_entries`, `proj_bank_lines`, `proj_documents`, `proj_meta`).
+/// O(1) compatibility shim (R10): [`BooksWorkspace`] writes directly into [`TenantDb`], so all
+/// events and CQRS projections are already committed atomically with zero secondary sync.
 pub(crate) fn sync_books_events_to_tenant_db(
-    ws: &BooksWorkspace,
-    db: &TenantDb,
+    _ws: &BooksWorkspace,
+    _db: &TenantDb,
 ) -> Result<usize, ApiV2Err> {
-    let all = ws
-        .store()
-        .query(&EventFilter {
-            company: Some(ws.company().clone()),
-            ..Default::default()
-        })
-        .map_err(map_erp_err_v2)?;
-    if all.is_empty() {
-        return Ok(0);
-    }
-    let inserted = db.append(&all).map_err(map_erp_err_v2)?;
-    Ok(inserted.len())
+    Ok(0)
 }
 
 fn parse_optional_date(raw: Option<&str>, field: &str) -> Result<Option<NaiveDate>, ApiV2Err> {
@@ -440,6 +308,18 @@ pub struct AccountantDownloadQuery {
     pub to: Option<String>,
     #[serde(default)]
     pub profile: Option<String>,
+    #[serde(default, alias = "include_supplemental")]
+    pub extended: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PayrollFilingSummaryQuery {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub year: Option<i32>,
+    #[serde(default)]
+    pub tax_year: Option<i32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -473,6 +353,8 @@ pub struct ImportCpaAdjustmentsBody {
     pub company: Option<String>,
     #[serde(alias = "csv")]
     pub csv_text: String,
+    #[serde(default)]
+    pub period_13: bool,
 }
 
 // ============================================================================
@@ -774,6 +656,60 @@ pub async fn get_1099_summary(
     ok_v2(summary)
 }
 
+/// `GET /api/v2/tenants/{tenant}/finance/payroll-filing-summary?year=&company=`
+pub async fn get_payroll_filing_summary(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<PayrollFilingSummaryQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let tax_year = query
+        .year
+        .or(query.tax_year)
+        .unwrap_or_else(|| today_utc().year());
+    let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
+    let summary = payroll_tax_filing_summary(&ws, tax_year).map_err(map_erp_err_v2)?;
+
+    let mut payload = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("year".to_string(), json!(tax_year));
+        obj.insert("company".to_string(), json!(company.as_str()));
+        obj.insert(
+            "form_941".to_string(),
+            json!({
+                "batch_count": summary.form_941_batch_count,
+            }),
+        );
+        obj.insert(
+            "form_943".to_string(),
+            json!({
+                "batch_count": summary.form_943_batch_count,
+                "h2a_exempt_wages": summary.total_h2a_exempt_wages.to_string(),
+            }),
+        );
+        obj.insert(
+            "totals".to_string(),
+            json!({
+                "batch_count": summary.batch_count,
+                "gross_wages": summary.total_gross_wages.to_string(),
+                "fica_subject_wages": summary.total_fica_subject_wages.to_string(),
+                "h2a_exempt_wages": summary.total_h2a_exempt_wages.to_string(),
+                "employer_taxes": summary.total_employer_taxes.to_string(),
+                "employee_withholdings": summary.total_employee_withholdings.to_string(),
+                "net_pay": summary.total_net_pay.to_string(),
+            }),
+        );
+    }
+    ok_v2(payload)
+}
+
 // ============================================================================
 // Authenticated Tenant-Isolated Books Op Bridge
 // ============================================================================
@@ -785,50 +721,6 @@ fn is_blocked_host_path_books_op(op: &str) -> bool {
             | "books.vault.export"
             | "books.vault.restore"
             | "books.export.accountant"
-    )
-}
-
-fn is_read_only_books_op(op: &str) -> bool {
-    matches!(
-        op,
-        "books.vault.summary"
-            | "books.dashboard"
-            | "books.accounts.list"
-            | "books.po.list"
-            | "books.receipts_po.list"
-            | "books.bills.list"
-            | "books.builds.list"
-            | "books.stock.list"
-            | "books.estimates.list"
-            | "books.shipments.list"
-            | "books.invoices.pdf"
-            | "books.invoices.list"
-            | "books.statements.list"
-            | "books.statements.undeposited_list"
-            | "books.statements.rules.list"
-            | "books.statements.suggest"
-            | "books.reconcile.status"
-            | "books.checks.list"
-            | "books.checks.next_number"
-            | "books.service.customers.list"
-            | "books.service.routes.list"
-            | "books.service.visits.list"
-            | "books.service.profitability"
-            | "books.receipts.list"
-            | "books.attachments.read"
-            | "books.tax.profile.get"
-            | "books.tax.quote"
-            | "books.fuel.summary"
-            | "books.assets.list"
-            | "books.assets.schedule"
-            | "books.loans.list"
-            | "books.loans.amortization"
-            | "books.vendors.tax_profile.list"
-            | "books.1099.summary"
-            | "books.reports.statements"
-            | "books.reports.dimension_pnl"
-            | "books.quote.list"
-            | "books.export.accountant_zip"
     )
 }
 
@@ -847,8 +739,8 @@ fn scrub_vault_paths(value: &mut Value) {
 
 /// `POST /api/v2/tenants/{tenant}/books/op/{op}`
 ///
-/// Fail-closed authenticated bridge executing any `books.*` command strictly against the
-/// tenant's own isolated Books vault and syncing events back into `TenantDb`.
+/// Fail-closed authenticated bridge executing any `books.*` command directly against the
+/// tenant's canonical [`TenantDb`]-backed [`BooksWorkspace`] (zero shadow `server.sqlite`).
 pub async fn post_books_op(
     State(state): State<Arc<V2State>>,
     AxumPath((tenant, op)): AxumPath<(String, String)>,
@@ -901,12 +793,10 @@ pub async fn post_books_op(
     }
 
     let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
-    let vault_root_str = ws.root().to_string_lossy().to_string();
-    drop(ws);
 
     if let Some(obj) = params.as_object_mut() {
         // Hard tenant-isolation invariant: never trust caller-supplied `vault_path`.
-        obj.insert("vault_path".to_string(), Value::String(vault_root_str.clone()));
+        obj.remove("vault_path");
         if !is_read && !obj.contains_key("sign_off") && !obj.contains_key("confirmed") {
             obj.insert(
                 "sign_off".to_string(),
@@ -915,18 +805,17 @@ pub async fn post_books_op(
         }
     }
 
-    let mut result = dispatch_json(op_trimmed, params).map_err(map_erp_err_v2)?;
+    let mut result =
+        dispatch_json_with_workspace(&ws, op_trimmed, params).map_err(map_erp_err_v2)?;
     scrub_vault_paths(&mut result);
 
     if !is_read {
-        let ws_after = BooksWorkspace::open(&vault_root_str).map_err(map_erp_err_v2)?;
-        let synced_events = sync_books_events_to_tenant_db(&ws_after, &db)?;
         state.publish_tenant_event(
             &tenant,
             json!({
                 "kind": op_trimmed,
                 "company": company.as_str(),
-                "synced_events": synced_events,
+                "synced_events": 0,
                 "actor": principal.actor.id,
             }),
         );
@@ -939,10 +828,13 @@ pub async fn post_books_op(
 // CPA Accountant Package Download & Adjusting Entry Round-Trip
 // ============================================================================
 
-/// `GET /api/v2/tenants/{tenant}/exports/accountant/download?from=&to=&profile=`
+/// `GET /api/v2/tenants/{tenant}/exports/accountant/download?from=&to=&profile=&extended=`
+/// (and alias `GET /api/v2/tenants/{tenant}/finance/cpa-zip`)
 ///
 /// Streams real `application/zip` bytes with `Content-Disposition: attachment` and
-/// `X-Bomcad-Sha256` integrity checksum.
+/// `X-Bomcad-Sha256` integrity checksum. Auto-resolves `profile` from the tenant's real
+/// `business_profile` (`ag_farm` -> Schedule F) when omitted or `"auto"`, preserving the
+/// 11-file baseline by default and appending supplemental CPA schedules when `?extended=true`.
 pub async fn download_accountant_zip(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
@@ -964,10 +856,13 @@ pub async fn download_accountant_zip(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("general");
+        .unwrap_or("auto");
+    let include_supplemental = query.extended.unwrap_or(false);
 
     let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
-    let artifact = build_accountant_zip_bytes(&ws, from, to, profile).map_err(map_erp_err_v2)?;
+    let artifact =
+        build_accountant_zip_bytes_extended(&ws, from, to, profile, include_supplemental)
+            .map_err(map_erp_err_v2)?;
 
     let safe_filename: String = artifact
         .filename
@@ -997,7 +892,7 @@ pub async fn download_accountant_zip(
 
 /// `POST /api/v2/tenants/{tenant}/exports/accountant/adjustments`
 ///
-/// Imports CPA adjusting journal entries from CSV (`text/csv` raw body or JSON `{ "csv_text": "..." }`).
+/// Imports CPA adjusting journal entries from CSV (`text/csv` raw body or JSON `{ "csv_text": "...", "period_13": false }`).
 pub async fn post_cpa_adjustments(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
@@ -1015,16 +910,16 @@ pub async fn post_cpa_adjustments(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let (requested_co, csv_text) = if content_type.starts_with("text/csv")
+    let (requested_co, csv_text, period_13) = if content_type.starts_with("text/csv")
         || content_type.starts_with("text/plain")
     {
         let text = std::str::from_utf8(&body)
             .map_err(|_| ApiV2Err::validation("CPA adjustments CSV must be valid UTF-8"))?
             .to_string();
-        (None, text)
+        (None, text, false)
     } else {
         let req: ImportCpaAdjustmentsBody = parse_json_body(&body)?;
-        (req.company, req.csv_text)
+        (req.company, req.csv_text, req.period_13)
     };
 
     let db = state
@@ -1034,8 +929,13 @@ pub async fn post_cpa_adjustments(
     enforce_tenant_write(&principal, &company, None, Permission::PostJournal)?;
 
     let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
-    let imported = import_cpa_adjusting_entries_csv(&ws, &csv_text, principal_sign_off(&principal))
-        .map_err(map_erp_err_v2)?;
+    let imported = import_cpa_adjusting_entries_csv_with_options(
+        &ws,
+        &csv_text,
+        period_13,
+        principal_sign_off(&principal),
+    )
+    .map_err(map_erp_err_v2)?;
     sync_books_events_to_tenant_db(&ws, &db)?;
 
     state.publish_tenant_event(
@@ -1070,6 +970,9 @@ pub struct FinanceConsolidationRequest {
     /// Authorized tenant slugs to consolidate (defaults to `[tenant]` if omitted or empty).
     #[serde(default, alias = "tenants")]
     pub tenant_slugs: Vec<String>,
+    /// Optional explicit company codes to consolidate within a single tenant (multi-company consolidation).
+    #[serde(default)]
+    pub companies: Vec<String>,
     /// As-of date (`YYYY-MM-DD`, defaults to today UTC).
     #[serde(default)]
     pub as_of: Option<String>,
@@ -1099,20 +1002,22 @@ fn parse_account_type_label(raw: &str) -> Option<AccountType> {
 
 /// `POST /api/v2/tenants/{tenant}/finance/consolidation`
 ///
-/// Computes a multi-LLC [`bomcad_finance::CombinedBalanceSheet`] across authorized tenant vaults
-/// using [`bomcad_platform_db::TenantRegistry::read_only_attached_query`] (`ATTACH DATABASE ...
-/// mode=ro` + `PRAGMA query_only = ON`) with automatic matched intercompany AR/AP (`1250`/`2300`)
-/// elimination. Fails closed with `403 FORBIDDEN` if the caller lacks access to any requested slug.
+/// Computes a multi-LLC / multi-company [`bomcad_finance::CombinedBalanceSheet`] across authorized
+/// tenant vaults directly over `TenantDb` using [`bomcad_platform_db::TenantRegistry::read_only_attached_query`]
+/// (`ATTACH DATABASE ... mode=ro` + `PRAGMA query_only = ON`) with automatic matched intercompany
+/// AR/AP (`1250`/`2300`) elimination. Fails closed with `403 FORBIDDEN` if the caller lacks access
+/// to any requested slug or company.
 pub async fn post_finance_consolidation(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiV2Result {
-    let _primary_principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let primary_principal = authenticate_for_tenant(&state, &headers, &tenant)?;
     let req: FinanceConsolidationRequest = if body.is_empty() {
         FinanceConsolidationRequest {
             tenant_slugs: Vec::new(),
+            companies: Vec::new(),
             as_of: None,
             reporting_currency: None,
             fx_rates: Vec::new(),
@@ -1145,31 +1050,63 @@ pub async fn post_finance_consolidation(
     }
 
     // Fail-closed authorization for EVERY requested tenant slug & company before attaching.
-    let mut target_companies: BTreeMap<String, CompanyCode> = BTreeMap::new();
+    let mut targets: Vec<(String, CompanyCode)> = Vec::new();
     let mut primary_currency = Currency::USD;
-    for (idx, slug) in ordered_slugs.iter().enumerate() {
-        let p = authenticate_for_tenant(&state, &headers, slug)?;
+    if ordered_slugs.len() == 1 && !req.companies.is_empty() {
+        let slug = &ordered_slugs[0];
+        let p = if slug == &tenant {
+            primary_principal
+        } else {
+            authenticate_for_tenant(&state, &headers, slug)?
+        };
         let db = state.open_tenant_for_master(slug).map_err(map_erp_err_v2)?;
-        let requested_co = req.company_overrides.get(slug).map(String::as_str);
-        let co = resolve_company_code(&db, &p, requested_co)?;
-        enforce_tenant_read(&p, &co)?;
-        if idx == 0 {
-            if let Ok(Some(rec)) = db.with_reader(|conn| {
-                Ok(MasterStore::get::<CompanyRecord>(conn, co.as_str())?.map(|s| s.data))
-            }) {
+        let mut seen_cos: BTreeSet<String> = BTreeSet::new();
+        for (idx, raw_co) in req.companies.iter().enumerate() {
+            let trimmed = raw_co.trim();
+            if trimmed.is_empty() || !seen_cos.insert(trimmed.to_string()) {
+                continue;
+            }
+            let co = CompanyCode::new(trimmed);
+            enforce_tenant_read(&p, &co)?;
+            if idx == 0
+                && let Ok(Some(rec)) = db.with_reader(|conn| {
+                    Ok(MasterStore::get::<CompanyRecord>(conn, co.as_str())?.map(|s| s.data))
+                })
+            {
                 primary_currency = rec.base_currency;
             }
+            targets.push((slug.clone(), co));
         }
-        target_companies.insert(slug.clone(), co);
+    }
+    if targets.is_empty() {
+        for (idx, slug) in ordered_slugs.iter().enumerate() {
+            let p = authenticate_for_tenant(&state, &headers, slug)?;
+            let db = state.open_tenant_for_master(slug).map_err(map_erp_err_v2)?;
+            let requested_co = req.company_overrides.get(slug).map(String::as_str);
+            let co = resolve_company_code(&db, &p, requested_co)?;
+            enforce_tenant_read(&p, &co)?;
+            if idx == 0
+                && let Ok(Some(rec)) = db.with_reader(|conn| {
+                    Ok(MasterStore::get::<CompanyRecord>(conn, co.as_str())?.map(|s| s.data))
+                })
+            {
+                primary_currency = rec.base_currency;
+            }
+            targets.push((slug.clone(), co));
+        }
     }
 
     let reporting_currency = req.reporting_currency.unwrap_or(primary_currency);
     let mut fx = FxTable::new();
     for item in &req.fx_rates {
         let rate_dec = item.rate.trim().parse::<Decimal>().map_err(|_| {
-            ApiV2Err::validation(format!("invalid FX rate '{}' for {}->{}", item.rate, item.from, item.to))
+            ApiV2Err::validation(format!(
+                "invalid FX rate '{}' for {}->{}",
+                item.rate, item.from, item.to
+            ))
         })?;
-        let eff_date = parse_optional_date(item.as_of.as_deref(), "fx_rates.as_of")?.unwrap_or(as_of);
+        let eff_date =
+            parse_optional_date(item.as_of.as_deref(), "fx_rates.as_of")?.unwrap_or(as_of);
         fx.add_rate(item.from, item.to, rate_dec, eff_date, "request")
             .map_err(map_erp_err_v2)?;
     }
@@ -1178,14 +1115,19 @@ pub async fn post_finance_consolidation(
     let entity_sheets: Vec<BalanceSheet> = state
         .tenants
         .read_only_attached_query(&slug_refs, |conn, attached| {
-            let mut sheets = Vec::with_capacity(attached.len());
-            for (slug, alias) in attached {
-                let company = target_companies
-                    .get(slug)
-                    .cloned()
-                    .unwrap_or_else(|| CompanyCode::new("US01"));
+            let alias_by_slug: BTreeMap<String, String> = attached.iter().cloned().collect();
+            let mut sheets = Vec::with_capacity(targets.len());
+            for (slug, company) in &targets {
+                let Some(alias) = alias_by_slug.get(slug) else {
+                    continue;
+                };
 
                 let mut coa = ChartOfAccounts::standard();
+                // Include canonical Books small-business accounts (2050, 2230, 2400, 2510, 1820, etc.)
+                for acct in default_books_accounts().into_values() {
+                    coa.register(AccountDef::new(acct.code, acct.name, acct.account_type));
+                }
+
                 let has_master_accounts: bool = conn
                     .query_row(
                         &format!(
@@ -1211,6 +1153,32 @@ pub async fn post_finance_consolidation(
                         let (code, name, acct_type_str) = row?;
                         if let Some(at) = parse_account_type_label(&acct_type_str) {
                             coa.register(AccountDef::new(AccountCode::from(code.as_str()), name, at));
+                        }
+                    }
+                }
+
+                // Also register any custom accounts created via `books.accounts.create` events in TenantDb.
+                if let Ok(mut acct_ev_stmt) = conn.prepare(&format!(
+                    "SELECT payload_json FROM {alias}.events \
+                     WHERE company = ?1 AND event_type = 'books.account_created' \
+                     ORDER BY seq ASC"
+                )) && let Ok(acct_rows) =
+                    acct_ev_stmt.query_map([company.as_str()], |r| r.get::<_, String>(0))
+                {
+                    for payload_str in acct_rows.flatten() {
+                        if let Ok(v) = serde_json::from_str::<Value>(&payload_str)
+                            && let (Some(code), Some(name), Some(at_str)) = (
+                                v.get("code").and_then(Value::as_str),
+                                v.get("name").and_then(Value::as_str),
+                                v.get("account_type").and_then(Value::as_str),
+                            )
+                            && let Some(at) = parse_account_type_label(at_str)
+                        {
+                            coa.register(AccountDef::new(
+                                AccountCode::from(code),
+                                name.to_string(),
+                                at,
+                            ));
                         }
                     }
                 }
@@ -1311,7 +1279,7 @@ pub async fn post_finance_consolidation(
                 }
 
                 let engine = FinanceEngine::with_coa("v2-consolidation", coa);
-                let mut bs = engine.balance_sheet(&mem_store, &company, as_of)?;
+                let mut bs = engine.balance_sheet(&mem_store, company, as_of)?;
                 // Preserve entity currency from `proj_companies` when entity has zero posted journals.
                 if envelopes.is_empty() {
                     let ccy_opt: Option<String> = conn
@@ -1340,6 +1308,164 @@ pub async fn post_finance_consolidation(
 
     ok_v2(json!({
         "tenant_slugs": ordered_slugs,
+        "companies": targets.iter().map(|(_, co)| co.as_str()).collect::<Vec<_>>(),
         "combined_balance_sheet": combined,
     }))
+}
+
+/// Extension router hook populated by Wave 2 (`BE-W2-A`) for additional `/finance/*` routes.
+pub fn extra_router() -> axum::Router<Arc<V2State>> {
+    axum::Router::new()
+        .route(
+            "/tenants/{tenant}/finance/payroll-filing-summary",
+            get(get_payroll_filing_summary),
+        )
+        .route(
+            "/tenants/{tenant}/finance/cpa-zip",
+            get(download_accountant_zip),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, Request};
+    use tower::ServiceExt;
+
+    use crate::v2::v2_router;
+
+    async fn call_raw(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        bearer: &str,
+        body: Option<&Value>,
+    ) -> (StatusCode, Vec<u8>) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        let req_body = match body {
+            Some(v) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(serde_json::to_vec(v).unwrap())
+            }
+            None => Body::empty(),
+        };
+        let resp = app
+            .clone()
+            .oneshot(builder.body(req_body).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, bytes.to_vec())
+    }
+
+    #[tokio::test]
+    async fn finance_unified_tenant_db_auto_schedule_f_cpa_zip_and_payroll_filing_summary() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st, _) = call_raw(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "callahan-farm",
+                "company_code": "FARM",
+                "legal_name": "Callahan Creek Grain & Cattle LLC",
+                "business_profile": "ag_farm"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        // Import Form 943 payroll batch with H-2A exempt wages via books/op bridge directly on TenantDb.
+        let (st_pr, pr_bytes) = call_raw(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/callahan-farm/books/op/books.payroll.import",
+            &owner_tok,
+            Some(&json!({
+                "company": "FARM",
+                "batch_id": "PR-943-2026-01",
+                "pay_period_start": "2026-05-01",
+                "pay_period_end": "2026-05-15",
+                "posting_date": "2026-05-15",
+                "bank_account": "1100",
+                "payroll_form": "943",
+                "is_agricultural_form_943": true,
+                "lines": [
+                    {
+                        "cost_center": "CROPS",
+                        "gross_wages": "4000.00",
+                        "employer_taxes": "153.00",
+                        "employee_withholdings": "500.00",
+                        "net_pay": "3500.00",
+                        "is_h2a_exempt": true,
+                        "h2a_exempt_wages": "2000.00"
+                    }
+                ]
+            })),
+        )
+        .await;
+        let pr_json: Value = serde_json::from_slice(&pr_bytes).unwrap();
+        assert_eq!(st_pr, StatusCode::OK, "payroll={pr_json}");
+
+        // GET /finance/payroll-filing-summary?year=2026
+        let (st_fs, fs_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/callahan-farm/finance/payroll-filing-summary?year=2026&company=FARM",
+            &owner_tok,
+            None,
+        )
+        .await;
+        let fs_json: Value = serde_json::from_slice(&fs_bytes).unwrap();
+        assert_eq!(st_fs, StatusCode::OK, "filing={fs_json}");
+        assert_eq!(fs_json["data"]["year"], 2026);
+        assert_eq!(fs_json["data"]["form_943_batch_count"], 1);
+        assert_eq!(fs_json["data"]["total_h2a_exempt_wages"], "2000.00");
+
+        // Default GET /finance/cpa-zip -> auto-resolves `ag_farm` AND preserves exact 11 files (T2)!
+        let (st_zip, zip_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/callahan-farm/finance/cpa-zip?from=2026-01-01&to=2026-12-31&company=FARM",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_zip, StatusCode::OK);
+        let mut archive = zip::ZipArchive::new(Cursor::new(&zip_bytes)).expect("valid 11-file zip");
+        assert_eq!(archive.len(), 11, "default CPA zip must remain exactly 11 files (T2)");
+        let mut manifest_str = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name("manifest.json").unwrap(), &mut manifest_str)
+            .unwrap();
+        let manifest: Value = serde_json::from_str(&manifest_str).unwrap();
+        assert_eq!(manifest["profile"], "ag_farm");
+
+        // Extended GET /exports/accountant/download?extended=true -> 15 files (11 + 4 supplemental)!
+        let (st_ext, ext_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/callahan-farm/exports/accountant/download?from=2026-01-01&to=2026-12-31&company=FARM&extended=true",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_ext, StatusCode::OK);
+        let ext_archive = zip::ZipArchive::new(Cursor::new(&ext_bytes)).expect("valid extended zip");
+        assert_eq!(ext_archive.len(), 15);
+
+        // Verify ZERO shadow `books_vaults/` directory was ever created!
+        let tenant_dir = state.tenants.tenant_dir("callahan-farm").unwrap();
+        assert!(!tenant_dir.join("books_vaults").exists());
+    }
 }

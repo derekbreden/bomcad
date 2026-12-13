@@ -540,12 +540,51 @@ fn allocate_largest_remainder(
     Ok(out)
 }
 
+mod line_key_map {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+    use serde::de::Error as _;
+
+    pub fn serialize<S>(
+        map: &BTreeMap<(String, u32), Money>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let string_map: BTreeMap<String, &Money> = map
+            .iter()
+            .map(|((gr_id, line_no), money)| (format!("{gr_id}:{line_no}"), money))
+            .collect();
+        string_map.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<(String, u32), Money>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let string_map = BTreeMap::<String, Money>::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (k, v) in string_map {
+            let (gr_id, line_str) = k
+                .rsplit_once(':')
+                .ok_or_else(|| D::Error::custom(format!("invalid landed-cost line key '{k}'")))?;
+            let line_no: u32 = line_str
+                .parse()
+                .map_err(|_| D::Error::custom(format!("invalid line number in key '{k}'")))?;
+            out.insert((gr_id.to_string(), line_no), v);
+        }
+        Ok(out)
+    }
+}
+
 /// Summary of allocating multiple landed cost charges (e.g. freight + customs + tariff + brokerage)
 /// onto a set of receipt lines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchLandedCostSummary {
     pub results: Vec<LandedCostAllocationResult>,
     /// Combined allocated landed cost per `(gr_id, po_line_no)` keyed in the charge currency.
+    #[serde(with = "line_key_map")]
     pub total_by_line: BTreeMap<(String, u32), Money>,
     pub grand_total: Money,
 }

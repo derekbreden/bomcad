@@ -9,6 +9,8 @@ import {
   CheckCircle2,
   Cpu,
   Database,
+  Eye,
+  EyeOff,
   Factory,
   FileBarChart2,
   GitCompare,
@@ -26,11 +28,11 @@ import {
 } from "lucide-react";
 import { useAppState } from "../state/AppStateContext";
 import { isHanaSandboxTenant } from "../data/hanaSandboxData";
+import { getDestinationDisplayLabel, getProfileConfig } from "../lib/profiles";
 import {
-  BUSINESS_PROFILE_META,
   DESTINATIONS,
   type BomcadArea,
-  type BusinessProfile,
+  type DestinationDef,
   type DestinationId,
 } from "../types/domain";
 
@@ -83,20 +85,62 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
     navigate,
     tenants,
     activeTenant,
+    activeTenantObj,
+    activeTenantProfile,
     setActiveTenant,
     setCreateTenantOpen,
-    backendLive,
+    isLiveServerConnected,
+    hanaMeta,
+    showAllWorkspaces,
+    setShowAllWorkspaces,
   } = useAppState();
 
   const currentAreaMeta = AREA_META.find((a) => a.id === area) ?? AREA_META[0];
-  const areaDestinations = DESTINATIONS.filter((d) => d.area === area);
-  const activeTenantObj = tenants.find((t) => t.slug === activeTenant) ?? tenants[0];
-  const profileKey = (activeTenantObj?.business_profile ?? "smb_general") as BusinessProfile;
-  const profileMeta = BUSINESS_PROFILE_META[profileKey];
+  const isOfflineHana = !isLiveServerConnected && isHanaSandboxTenant(activeTenant);
+
+  const profileConfig = getProfileConfig(activeTenantProfile, {
+    isLive: isLiveServerConnected,
+    hasHanaSandbox: hanaMeta.active,
+    isOfflineHanaTenant: isOfflineHana,
+    showAllWorkspaces,
+  });
+
+  const baseProfileConfig = getProfileConfig(activeTenantProfile, {
+    isLive: isLiveServerConnected,
+    hasHanaSandbox: hanaMeta.active,
+    isOfflineHanaTenant: isOfflineHana,
+    showAllWorkspaces: false,
+  });
+
+  const primaryIds = new Set<DestinationId>(profileConfig.primaryDestinationsByArea[area]);
+  const areaDestinations: DestinationDef[] = DESTINATIONS.filter(
+    (d) => d.area === area && (primaryIds.has(d.id) || d.id === destination),
+  );
+  const hiddenCountInArea = profileConfig.secondaryDestinationsByArea[area].filter(
+    (id) => id !== destination,
+  ).length;
+  const hasProfileHiddenRoutes = baseProfileConfig.hiddenByDefaultRoutes.length > 0;
+
+  const handleScopeChange = (nextSlug: string) => {
+    setActiveTenant(nextSlug);
+    if (isLiveServerConnected && !showAllWorkspaces) {
+      const nextTenant = tenants.find((t) => t.slug === nextSlug);
+      if (nextTenant) {
+        const nextCfg = getProfileConfig(nextTenant.business_profile, {
+          isLive: true,
+          hasHanaSandbox: Boolean(nextTenant.has_hana_sandbox),
+          showAllWorkspaces: false,
+        });
+        if (nextCfg.hiddenByDefaultRoutes.includes(destination)) {
+          navigate(nextCfg.defaultRoute);
+        }
+      }
+    }
+  };
 
   return (
     <aside className="sidebar" aria-label="Primary workspace navigation">
-      {/* Level 1: Unified Area Switcher */}
+      {/* Level 1: Unified Area Switcher (All 3 areas always present) */}
       <div className="sidebar-level1">
         <div className="area-switcher" role="tablist" aria-label="Bomcad Areas">
           {AREA_META.map((item) => {
@@ -130,7 +174,7 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
             className="scope-select"
             aria-label={`${currentAreaMeta.scopeLabel} scope selector`}
             value={activeTenant}
-            onChange={(e) => setActiveTenant(e.target.value)}
+            onChange={(e) => handleScopeChange(e.target.value)}
           >
             {tenants.map((t) => (
               <option key={t.slug} value={t.slug}>
@@ -152,61 +196,133 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
           <span className="mono" title="Tenant vault slug">
             {activeTenant}
           </span>
-          <span>{profileMeta ? profileMeta.short : profileKey}</span>
+          <span>{profileConfig.shortLabel}</span>
         </div>
-        {isHanaSandboxTenant(activeTenant) && (
+        {hanaMeta.active && (
           <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 2 }}>
             <span className="badge badge-teal mono" data-testid="sidebar-hana-mandt">
-              BKQ · MANDT 100
+              {hanaMeta.sourceSystem} · MANDT {hanaMeta.mandt}
             </span>
-            <span className="badge badge-green" data-testid="sidebar-pii-masked">
-              PII MASKED
+            <span
+              className={`badge ${hanaMeta.piiMasked ? "badge-green" : "badge-orange"}`}
+              data-testid="sidebar-pii-masked"
+            >
+              {hanaMeta.piiMasked ? "PII MASKED" : "PII UNMASKED"}
             </span>
           </div>
         )}
       </div>
 
-      {/* Level 3: Clean Area Destinations */}
+      {/* Level 3: Profile-Aware Area Destinations */}
       <nav className="sidebar-level3" aria-label={`${currentAreaMeta.label} destinations`}>
         <div className="nav-section-title">{currentAreaMeta.label}</div>
-        {areaDestinations.map((dest) => {
-          const active = dest.id === destination;
-          let badge: { text: string; tone?: "alert" | "warn" } | null = null;
-          if (dest.id === "ops.review" && pendingReviewCount > 0) {
-            badge = { text: String(pendingReviewCount), tone: "warn" };
-          } else if (dest.id === "ops.quality" && cocBlockedCount > 0) {
-            badge = { text: `${cocBlockedCount} blocked`, tone: "alert" };
-          } else if (dest.id === "ops.master") {
-            badge = { text: "21" };
-          } else if (dest.id === "books.money-in" && offlineQueuedCount > 0) {
-            badge = { text: `${offlineQueuedCount} q`, tone: "warn" };
-          }
-
-          return (
+        {areaDestinations.length === 0 ? (
+          <div
+            style={{
+              margin: "6px 4px",
+              padding: "10px 10px",
+              borderRadius: "var(--radius-sm)",
+              border: "1px dashed var(--border-strong)",
+              background: "var(--bg-card)",
+              fontSize: "var(--text-xs)",
+              color: "var(--text-secondary)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            <div>
+              {currentAreaMeta.label} workspaces are hidden by default for{" "}
+              <strong>{profileConfig.shortLabel}</strong> vaults.
+            </div>
             <button
-              key={dest.id}
               type="button"
-              className={`nav-item${active ? " active" : ""}`}
-              aria-current={active ? "page" : undefined}
-              onClick={() => navigate(dest.id)}
-              title={dest.description}
+              className="btn"
+              style={{ width: "100%", fontSize: "var(--text-xs)" }}
+              onClick={() => setShowAllWorkspaces(true)}
+            >
+              <Eye size={12} />
+              <span>Show all workspaces</span>
+            </button>
+          </div>
+        ) : (
+          areaDestinations.map((dest) => {
+            const active = dest.id === destination;
+            const displayLabel = getDestinationDisplayLabel(
+              dest.id,
+              dest.label,
+              activeTenantProfile,
+              isLiveServerConnected,
+            );
+            let badge: { text: string; tone?: "alert" | "warn" } | null = null;
+            if (dest.id === "ops.review" && pendingReviewCount > 0) {
+              badge = { text: String(pendingReviewCount), tone: "warn" };
+            } else if (dest.id === "ops.quality" && cocBlockedCount > 0) {
+              badge = { text: `${cocBlockedCount} blocked`, tone: "alert" };
+            } else if (dest.id === "ops.master" && profileConfig.showMasterCountBadge) {
+              badge = { text: "21" };
+            } else if (dest.id === "books.money-in" && offlineQueuedCount > 0) {
+              badge = { text: `${offlineQueuedCount} q`, tone: "warn" };
+            }
+
+            return (
+              <button
+                key={dest.id}
+                type="button"
+                className={`nav-item${active ? " active" : ""}`}
+                aria-current={active ? "page" : undefined}
+                onClick={() => navigate(dest.id)}
+                title={dest.description}
+              >
+                <span className="nav-item-label">
+                  {DEST_ICON[dest.id]}
+                  <span>{displayLabel}</span>
+                </span>
+                {badge ? (
+                  <span className={`nav-badge${badge.tone ? ` ${badge.tone}` : ""}`}>
+                    {badge.text}
+                  </span>
+                ) : dest.shortcut ? (
+                  <span className="kbd" style={{ opacity: 0.7 }}>
+                    {dest.shortcut}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })
+        )}
+
+        {hasProfileHiddenRoutes && (
+          <div style={{ marginTop: "auto", paddingTop: 8 }}>
+            <button
+              type="button"
+              className="nav-item"
+              data-testid="toggle-all-workspaces-btn"
+              aria-pressed={showAllWorkspaces}
+              onClick={() => setShowAllWorkspaces(!showAllWorkspaces)}
+              title={
+                showAllWorkspaces
+                  ? "Return to workspaces tailored for this business profile"
+                  : "Reveal manufacturing, CAD, planning, and quality workspaces"
+              }
+              style={{
+                border: "1px dashed var(--border-hairline)",
+                fontSize: "var(--text-xs)",
+                color: showAllWorkspaces ? "var(--accent)" : "var(--text-muted)",
+              }}
             >
               <span className="nav-item-label">
-                {DEST_ICON[dest.id]}
-                <span>{dest.label}</span>
+                {showAllWorkspaces ? <EyeOff size={13} /> : <Eye size={13} />}
+                <span>{showAllWorkspaces ? "Hide advanced workspaces" : "Show all workspaces"}</span>
               </span>
-              {badge ? (
-                <span className={`nav-badge${badge.tone ? ` ${badge.tone}` : ""}`}>
-                  {badge.text}
+              {!showAllWorkspaces && (
+                <span className="nav-badge">
+                  +{hiddenCountInArea > 0 ? hiddenCountInArea : baseProfileConfig.hiddenByDefaultRoutes.length}
                 </span>
-              ) : dest.shortcut ? (
-                <span className="kbd" style={{ opacity: 0.7 }}>
-                  {dest.shortcut}
-                </span>
-              ) : null}
+              )}
             </button>
-          );
-        })}
+          </div>
+        )}
       </nav>
 
       {/* Subtle Vault Footer */}
@@ -215,9 +331,9 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
           <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
             <CheckCircle2
               size={12}
-              style={{ color: backendLive ? "var(--status-green)" : "var(--status-orange)" }}
+              style={{ color: isLiveServerConnected ? "var(--status-green)" : "var(--status-orange)" }}
             />
-            {backendLive ? "SQLite WAL Live" : "Local Studio Preview"}
+            {isLiveServerConnected ? "SQLite WAL Live" : "Local Studio Preview"}
           </span>
           <span className="mono">v2.0</span>
         </div>

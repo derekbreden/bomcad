@@ -9,14 +9,17 @@ pub mod registry;
 pub mod sqlite_pool;
 
 pub use migrations::{
-    AppliedMigration, LATEST_SCHEMA_VERSION, MIGRATION_V1_SQL, MIGRATIONS, Migration,
-    applied_migrations, apply_custom_migration, current_schema_version, run_migrations,
+    AppliedMigration, LATEST_SCHEMA_VERSION, MIGRATION_V1_SQL, MIGRATION_V2_SQL, MIGRATIONS,
+    Migration, applied_migrations, apply_custom_migration, current_schema_version, run_migrations,
 };
 #[cfg(feature = "postgres")]
 pub use postgres::{POSTGRES_MIGRATION_V1, PostgresTenantDb};
 pub use projections::{
-    BankLineRow, CompanyProjectionRow, DocumentRow, GlBalanceRow, GlEntryRow, PlannedOrderRow,
-    PmOutageRow, ProposalRow, StockPositionRow, TenantHealthStats, stock_position_key_hash,
+    BankLineRow, CompanyProjectionRow, DocumentRow, EcoRow, GlBalanceRow, GlEntryRow,
+    HanaBaselineSnapshotRow, MrpExceptionTriageRow, MrpPirRow, MrpQuotaArrangementRow,
+    MrpSourceListRow, PlannedOrderRow, PmOutageRow, ProposalRow, PurchaseOrderProjRow,
+    RequisitionProjRow, SalesOrderProjRow, StoRow, StockPositionRow, TenantFileRow,
+    TenantHealthStats, WebhookIdempotencyRow, WorkOrderProjRow, stock_position_key_hash,
 };
 pub use registry::{
     MAX_ATTACHED_TENANTS, TENANT_BACKUP_FORMAT_VERSION, TENANT_DB_FILENAME, TenantBackupManifest,
@@ -793,23 +796,27 @@ mod tests {
         assert_eq!(loaded.period, cp.period);
 
         // Custom migration updates PRAGMA user_version idempotently.
+        let custom_ver = LATEST_SCHEMA_VERSION + 1;
         assert!(
             db.apply_custom_migration(
-                2,
-                "v2_test_ext",
+                custom_ver,
+                "v_next_test_ext",
                 "CREATE TABLE ext_notes (id TEXT PRIMARY KEY);"
             )
             .expect("apply custom migration")
         );
         assert!(
             !db.apply_custom_migration(
-                2,
-                "v2_test_ext",
+                custom_ver,
+                "v_next_test_ext",
                 "CREATE TABLE ext_notes (id TEXT PRIMARY KEY);"
             )
             .expect("idempotent custom migration")
         );
-        assert_eq!(db.health_stats().expect("stats v2").schema_version, 2);
+        assert_eq!(
+            db.health_stats().expect("stats custom").schema_version,
+            custom_ver
+        );
     }
 
     #[test]
@@ -1012,5 +1019,227 @@ mod tests {
         std::fs::write(&target_file, b"secret").expect("write target");
         symlink(&target_file, poisoned_dir.join("evil.sqlite-wal")).expect("symlink wal");
         assert!(TenantDb::open(poisoned_dir.join("evil.sqlite")).is_err());
+    }
+
+    #[test]
+    fn migration_v2_in_tx_append_companion_tables_and_full_backup_restore() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = TenantRegistry::open(dir.path()).expect("open registry");
+        let db = registry
+            .create_tenant("farm_v2", Some("ag_farm"))
+            .expect("create tenant");
+        assert_eq!(db.health_stats().unwrap().schema_version, 2);
+
+        let co = CompanyCode::new("FARM01");
+        // Atomic append_events_in_tx + vfdat/hsdat on proj_stock_positions + PO/WO/SO/PR projections.
+        db.with_writer_tx(|tx| {
+            let ev_stk = EventEnvelope::new(
+                "FARM01",
+                Some(PlantId::new("P1")),
+                "wh",
+                "w1",
+                "stock",
+                "SEED-CORN",
+                "stock.received",
+                json!({
+                    "layer_deltas": [{
+                        "stock_key": {
+                            "company": "FARM01",
+                            "plant": "P1",
+                            "storage_location": "BIN1",
+                            "part_id": "SEED-CORN",
+                            "bucket": "unrestricted",
+                            "lot_id": "LOT-2026A"
+                        },
+                        "qty_delta": "100",
+                        "value_delta": "4500.00",
+                        "currency": "USD",
+                        "vfdat": "2027-06-30",
+                        "hsdat": "2026-02-01"
+                    }]
+                }),
+            );
+            let ev_po = EventEnvelope::new(
+                "FARM01",
+                Some(PlantId::new("P1")),
+                "buyer",
+                "w1",
+                "po",
+                "PO-V2-1",
+                "po.created",
+                json!({
+                    "id": "PO-V2-1",
+                    "vendor_id": "V-COOP",
+                    "currency": "USD",
+                    "lines": [{"qty_ordered": "50"}]
+                }),
+            );
+            let appended = TenantDb::append_events_in_tx(tx, &[ev_stk, ev_po])?;
+            assert_eq!(appended.len(), 2);
+            assert!(appended[0].seq.is_some());
+            TenantDb::rebuild_projections_in_tx(tx)?;
+            Ok(())
+        })
+        .expect("in-tx append & rebuild");
+
+        let stock = db.query_stock_positions(&co, Some("P1"), Some("SEED-CORN")).unwrap();
+        assert_eq!(stock.len(), 1);
+        assert_eq!(stock[0].vfdat.as_deref(), Some("2027-06-30"));
+        assert_eq!(stock[0].hsdat.as_deref(), Some("2026-02-01"));
+
+        let pos = db.query_purchase_orders(&co, None).unwrap();
+        assert_eq!(pos.len(), 1);
+        assert_eq!(pos[0].po_id, "PO-V2-1");
+        assert_eq!(pos[0].total_ordered_qty_str, "50");
+
+        // Companion tables roundtrip.
+        db.upsert_sto(&StoRow {
+            sto_id: "STO-1".into(),
+            company: co.clone(),
+            supplying_plant: "P1".into(),
+            receiving_plant: "P2".into(),
+            part_id: "VALVE-01".into(),
+            qty_ordered_str: "20".into(),
+            qty_in_transit_str: "10".into(),
+            qty_received_str: "0".into(),
+            due_date: Some("2026-07-01".into()),
+            status: "in_transit".into(),
+            segment: None,
+            payload_json: "{}".into(),
+            updated_seq: 1,
+            updated_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+        assert_eq!(db.list_stos(&co, Some("P2"), None).unwrap().len(), 1);
+
+        db.upsert_eco(&EcoRow {
+            eco_id: "ECO-1".into(),
+            company: co.clone(),
+            part_id: "BRACKET-01".into(),
+            from_rev: "A".into(),
+            to_rev: "B".into(),
+            title: "Slot width change".into(),
+            status: "open".into(),
+            process_kind: Some("subtractive".into()),
+            before_file_id: Some("FILE-A".into()),
+            after_file_id: Some("FILE-B".into()),
+            payload_json: "{}".into(),
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+        assert_eq!(db.list_ecos(&co, Some("BRACKET-01"), None).unwrap().len(), 1);
+
+        assert!(
+            db.record_webhook_idempotency(&WebhookIdempotencyRow {
+                provider: "stripe".into(),
+                external_event_id: "evt_123".into(),
+                company: Some("FARM01".into()),
+                payload_sha256: "abc".into(),
+                status: "processed".into(),
+                processed_at: Utc::now().to_rfc3339(),
+                response_json: Some("{\"ok\":true}".into()),
+            })
+            .unwrap()
+        );
+        assert!(
+            !db.record_webhook_idempotency(&WebhookIdempotencyRow {
+                provider: "stripe".into(),
+                external_event_id: "evt_123".into(),
+                company: Some("FARM01".into()),
+                payload_sha256: "abc".into(),
+                status: "processed".into(),
+                processed_at: Utc::now().to_rfc3339(),
+                response_json: None,
+            })
+            .unwrap()
+        );
+
+        db.insert_tenant_file(&TenantFileRow {
+            file_id: "FILE-A".into(),
+            company: co.clone(),
+            filename: "bracket_rev_a.step".into(),
+            mime_type: "model/step".into(),
+            sha256: "deadbeef".into(),
+            size_bytes: 128,
+            storage_rel_path: "files/deadbeef_bracket_rev_a.step".into(),
+            linked_entity_kind: Some("item".into()),
+            linked_entity_id: Some("BRACKET-01".into()),
+            uploaded_by: "eng".into(),
+            created_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+        assert_eq!(db.list_tenant_files(&co, Some("BRACKET-01")).unwrap().len(), 1);
+
+        db.upsert_mrp_exception_triage(&MrpExceptionTriageRow {
+            company: co.clone(),
+            exception_key: "10:PO-V2-1".into(),
+            status: "acknowledged".into(),
+            note: Some("Expediting with vendor".into()),
+            updated_by: "elena".into(),
+            updated_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+        assert_eq!(db.list_mrp_exception_triage(&co).unwrap().len(), 1);
+
+        db.with_writer_tx(|tx| {
+            let n = TenantDb::save_hana_baseline_master_snapshot_in_tx(
+                tx,
+                "SBX-1",
+                &[("master_entities", "item:P1", "{\"id\":\"P1\"}")],
+            )?;
+            assert_eq!(n, 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            db.load_hana_baseline_master_snapshot("SBX-1", Some("master_entities"))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Write attachments, books_vaults, files, and vault_credentials.json, then backup & restore.
+        let tdir = registry.tenant_dir("farm_v2").unwrap();
+        std::fs::create_dir_all(tdir.join("attachments/receipts")).unwrap();
+        std::fs::write(tdir.join("attachments/receipts/scale_ticket.pdf"), b"%PDF-1.4-ticket").unwrap();
+        std::fs::create_dir_all(tdir.join("files/sha256")).unwrap();
+        let long_cad_rel = "files/sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_impeller_housing_rev_b.step";
+        std::fs::write(tdir.join(long_cad_rel), b"ISO-10303-21;STEP-DATA").unwrap();
+        std::fs::create_dir_all(tdir.join("books_vaults/FARM01/attachments")).unwrap();
+        std::fs::write(
+            tdir.join("books_vaults/FARM01/attachments/legacy_receipt.jpg"),
+            b"\xff\xd8\xff\xe0JPEG",
+        )
+        .unwrap();
+        std::fs::write(tdir.join("vault_credentials.json"), b"{\"stripe\":\"enc\"}").unwrap();
+
+        let archive = dir.path().join("farm_v2_full.tar.gz");
+        let report = registry.backup_tenant("farm_v2", &archive).expect("backup");
+        assert!(report.manifest.files_sha256.contains_key("attachments/receipts/scale_ticket.pdf"));
+        assert!(report.manifest.files_sha256.contains_key(long_cad_rel));
+        assert!(report.manifest.files_sha256.contains_key("books_vaults/FARM01/attachments/legacy_receipt.jpg"));
+        assert!(report.manifest.files_sha256.contains_key("vault_credentials.json"));
+
+        let (_restored_db, _restored_manifest) = registry
+            .restore_tenant_backup("farm_v2_restored", &archive)
+            .expect("restore");
+        let rdir = registry.tenant_dir("farm_v2_restored").unwrap();
+        assert_eq!(
+            std::fs::read(rdir.join("attachments/receipts/scale_ticket.pdf")).unwrap(),
+            b"%PDF-1.4-ticket"
+        );
+        assert_eq!(
+            std::fs::read(rdir.join(long_cad_rel)).unwrap(),
+            b"ISO-10303-21;STEP-DATA"
+        );
+        assert_eq!(
+            std::fs::read(rdir.join("books_vaults/FARM01/attachments/legacy_receipt.jpg")).unwrap(),
+            b"\xff\xd8\xff\xe0JPEG"
+        );
+        assert_eq!(
+            std::fs::read(rdir.join("vault_credentials.json")).unwrap(),
+            b"{\"stripe\":\"enc\"}"
+        );
     }
 }

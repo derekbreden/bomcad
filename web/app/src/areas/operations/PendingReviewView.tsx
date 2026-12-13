@@ -1,42 +1,255 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCheck, Inbox, ShieldAlert, XCircle } from "lucide-react";
-import { bomcadApi } from "../../api/client";
+import {
+  CheckCheck,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  FileSearch,
+  Inbox,
+  Play,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  XCircle,
+  Zap,
+} from "lucide-react";
+import { bomcadApi, formatApiError } from "../../api/client";
+import { useQueryErrorToast } from "../../api/useQueryErrorToast";
+import { DrawerModal } from "../../components/DrawerModal";
 import { DEMO_PROPOSALS, type DemoProposal } from "../../data/demoWorkspace";
+import { fileToBase64, formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
-import type { BomcadArea } from "../../types/domain";
+import type { BomcadArea, StatusTone } from "../../types/domain";
 
 interface PendingReviewViewProps {
   onPendingCountChange?: (count: number) => void;
 }
 
-function normalizeLiveProposal(raw: Record<string, unknown>, tenant: string): DemoProposal {
+type ProposalLifecycleStatus =
+  | "pending_approval"
+  | "approved"
+  | "executed"
+  | "rejected"
+  | "blocked";
+
+interface ProposalCheckItem {
+  code: string;
+  label: string;
+  passed: boolean;
+  message: string;
+}
+
+interface NormalizedProposal {
+  id: string;
+  area: BomcadArea;
+  kind: string;
+  title: string;
+  summary: string;
+  sourceHarness: string;
+  createdAt: string;
+  checksPassed: number;
+  checksTotal: number;
+  checks: ProposalCheckItem[];
+  verified: boolean;
+  impactValue: string;
+  status: ProposalLifecycleStatus;
+  version: number;
+  evidenceDigest: string;
+  deepLink: string;
+  company?: string;
+  plant?: string;
+  requiredRoles: string[];
+  payload: Record<string, unknown>;
+  diffSummary: string;
+  rejectionReason?: string;
+  approvedBy?: string;
+  executedAt?: string;
+}
+
+const PREVIEW_PROPOSAL_EXTRAS: Record<
+  string,
+  {
+    checks: ProposalCheckItem[];
+    payload: Record<string, unknown>;
+    diffSummary: string;
+  }
+> = {
+  "PROP-2026-0184": {
+    diffSummary: "Reschedule PO-4418 due date 4 days earlier (+18 pcs PRT-CVR-402) to clear EX-904.",
+    checks: [
+      { code: "PO_EXISTS", label: "PO Record Found", passed: true, message: "PO-4418 is issued on Vendor V-MIDWEST-SS." },
+      { code: "PLANT_SCOPE", label: "Plant Scope", passed: true, message: "Plant US01-01 matches actor scope." },
+      { code: "MRP_PEGGING", label: "MD04 Pegging Valid", passed: true, message: "Eliminates -3 EA shortage on WO-8821." },
+      { code: "VENDOR_ACTIVE", label: "Vendor Approved", passed: true, message: "No active EORD source-list block." },
+      { code: "BUDGET_GUARD", label: "Price Unchanged", passed: true, message: "Unit cost $52.10 within 0.0% tolerance." },
+    ],
+    payload: {
+      po_id: "PO-4418",
+      vendor_id: "V-MIDWEST-SS",
+      plant_id: "US01-01",
+      action: "reschedule_in",
+      expedite_days: 4,
+      lines: [
+        { part_id: "PRT-CVR-402", description: "Bearing Seal Cover Plate (304SS)", quantity: "18", unit_cost: "52.10" },
+      ],
+      total_amount: "937.80",
+      currency: "USD",
+    },
+  },
+  "PROP-2026-0185": {
+    diffSummary: "Reclassify 11 matched Chase Ink 2050 card charges to GL 5120 Shop Supplies ($2,418.42).",
+    checks: [
+      { code: "GL_BALANCED", label: "Debits == Credits", passed: true, message: "$2,418.42 Dr == $2,418.42 Cr." },
+      { code: "COA_VALID", label: "Active GL Accounts", passed: true, message: "GL 5120 and GL 2050 exist and are active." },
+      { code: "RECEIPT_MATCH", label: "Receipt Evidence", passed: true, message: "11/11 card lines have SHA-256 receipt attachments." },
+      { code: "PERIOD_OPEN", label: "Open Fiscal Period", passed: true, message: "2026-05 is open for posting." },
+    ],
+    payload: {
+      op: "books.journal.post",
+      date: "2026-05-14",
+      currency: "USD",
+      lines: [
+        { account: "5120", debit: "1684.20", credit: "0.00", memo: "McMaster-Carr shop tooling & fasteners (7 receipts)" },
+        { account: "5120", debit: "734.22", credit: "0.00", memo: "Grainger coolant & abrasive consumables (4 receipts)" },
+        { account: "2050", debit: "0.00", credit: "2418.42", memo: "Chase Ink Business Card settlement clearing" },
+      ],
+    },
+  },
+  "PROP-2026-0186": {
+    diffSummary: "Bump PRT-SHF-405 Rev D -> Rev E (+0.08 mm shoulder clearance) and release rework traveler on 4 WIP units.",
+    checks: [
+      { code: "CAD_DIFF_VERIFIED", label: "3D Geometry Delta", passed: true, message: "Removed volume 412 mm^3; interference resolved (+0.04 mm net gap)." },
+      { code: "WIP_REWORKABLE", label: "Subtractive Rework Check", passed: true, message: "Material removal only; 4/4 WIP units reworkable at Op 20." },
+      { code: "BOM_CONSISTENT", label: "BOM Integrity", passed: true, message: "Parent assembly references updated cleanly." },
+      { code: "NC_DIGEST_FLAG", label: "Stale NC Program Flag", passed: true, message: "O04010 flagged for CAM repost on Rev E." },
+      { code: "COST_ESTIMATE", label: "Rework Cost Bound", passed: true, message: "Estimated rework delta $475.00." },
+      { code: "SERIAL_TRACE", label: "Serial Traceability", passed: true, message: "Lot HT-174PH-2091 serials SN-405-001..004 tracked." },
+    ],
+    payload: {
+      eco_id: "ECO-2026-09",
+      part_id: "PRT-SHF-405",
+      from_rev: "D",
+      to_rev: "E",
+      process_kind: "subtractive_cnc",
+      rework_cost: "475.00",
+      serial_start: "SN-405-001",
+      serial_end: "SN-405-004",
+    },
+  },
+  "PROP-2026-0187": {
+    diffSummary: "Blocked fail-closed: cannot release Certificate of Conformance without recorded physical QA measurements.",
+    checks: [
+      { code: "LOT_FOUND", label: "Heat Lot Present", passed: true, message: "Lot HT-174PH-2091 matched to WO-8824." },
+      { code: "MTR_ATTACHED", label: "Mill Test Report", passed: true, message: "MTR-2026-508 verified on file." },
+      { code: "COC_EVIDENCE_MISSING", label: "Physical QA Inspections", passed: false, message: "0 physical CMM/QA inspections recorded on WO-8824 (HTTP 422 fail-closed)." },
+    ],
+    payload: {
+      shipment_id: "SHP-902",
+      work_order_id: "WO-8824",
+      lot_id: "HT-174PH-2091",
+      recorded_inspections: 0,
+      block_code: "COC_EVIDENCE_MISSING",
+    },
+  },
+};
+
+function demoToNormalized(p: DemoProposal): NormalizedProposal {
+  const extra = PREVIEW_PROPOSAL_EXTRAS[p.id];
+  const status: ProposalLifecycleStatus =
+    p.status === "blocked"
+      ? "blocked"
+      : p.status === "approved"
+        ? "approved"
+        : "pending_approval";
+  const checks =
+    extra?.checks ??
+    Array.from({ length: Math.max(1, p.checksTotal) }, (_, idx) => ({
+      code: `CHECK_${idx + 1}`,
+      label: `Verification Check ${idx + 1}`,
+      passed: idx < p.checksPassed,
+      message: idx < p.checksPassed ? "Passed deterministic rule." : "Failed deterministic verification.",
+    }));
+
+  return {
+    id: p.id,
+    area: p.area,
+    kind: p.kind,
+    title: p.title,
+    summary: p.summary,
+    sourceHarness: p.sourceHarness,
+    createdAt: p.createdAt,
+    checksPassed: p.checksPassed,
+    checksTotal: Math.max(p.checksTotal, checks.length),
+    checks,
+    verified: status === "pending_approval" && p.checksPassed === p.checksTotal,
+    impactValue: p.impactValue,
+    status,
+    version: p.version,
+    evidenceDigest: p.evidenceDigest,
+    deepLink: p.deepLink,
+    requiredRoles: ["Admin", "Accountant", "Buyer"],
+    payload: extra?.payload ?? {},
+    diffSummary: extra?.diffSummary ?? p.summary,
+  };
+}
+
+function normalizeLiveProposal(raw: Record<string, unknown>, tenant: string): NormalizedProposal {
   const id = String(raw.id ?? "PROP-UNKNOWN");
   const areaRaw = String(raw.area ?? "operations").toLowerCase();
   const area: BomcadArea =
     areaRaw === "engineering" ? "engineering" : areaRaw === "books" ? "books" : "operations";
 
   const verification = raw.verification as
-    | { passed?: boolean; checks?: Array<{ passed?: boolean; status?: string }>; digest?: string }
+    | {
+        passed?: boolean;
+        checks?: Array<Record<string, unknown>>;
+        digest?: string;
+        summary?: string;
+        diff_summary?: string;
+      }
     | undefined;
-  const checks = Array.isArray(verification?.checks) ? verification.checks : [];
+
+  const rawChecks = Array.isArray(verification?.checks) ? verification.checks : [];
+  const checks: ProposalCheckItem[] = rawChecks.map((c, idx) => {
+    const passed =
+      c.passed === true ||
+      String(c.status ?? "").toLowerCase() === "pass" ||
+      String(c.status ?? "").toLowerCase() === "passed";
+    const code = String(c.code ?? c.id ?? c.check ?? `CHK-${idx + 1}`);
+    const label = String(c.name ?? c.label ?? code);
+    const message = String(c.message ?? c.detail ?? c.reason ?? (passed ? "Verified" : "Failed check"));
+    return { code, label, passed, message };
+  });
+
   const checksTotal = checks.length > 0 ? checks.length : verification ? 1 : 0;
   const checksPassed =
     checks.length > 0
-      ? checks.filter((c) => c.passed === true || String(c.status ?? "").toLowerCase() === "pass").length
+      ? checks.filter((c) => c.passed).length
       : verification?.passed
         ? 1
         : 0;
 
-  const rawStatus = String(raw.status ?? "draft").toLowerCase();
-  let status: DemoProposal["status"] = "verified";
-  if (rawStatus === "approved" || rawStatus === "executed") {
+  const rawStatus = String(raw.status ?? "pending_approval").toLowerCase();
+  const verificationPassed = verification?.passed !== false && (checks.length === 0 || checksPassed === checks.length);
+
+  let status: ProposalLifecycleStatus = "pending_approval";
+  if (rawStatus === "executed") {
+    status = "executed";
+  } else if (rawStatus === "rejected") {
+    status = "rejected";
+  } else if (rawStatus === "approved") {
     status = "approved";
-  } else if (rawStatus === "rejected" || verification?.passed === false) {
+  } else if (!verificationPassed || rawStatus === "blocked") {
     status = "blocked";
-  } else if (rawStatus === "verified" || rawStatus === "pending_approval" || rawStatus === "draft") {
-    status = "verified";
+  } else {
+    status = "pending_approval";
   }
+
+  const verified =
+    rawStatus === "verified" ||
+    (status === "pending_approval" && verificationPassed);
 
   const deepLinkObj = raw.deep_link as string | { uri?: string } | undefined;
   const deepLink =
@@ -44,14 +257,36 @@ function normalizeLiveProposal(raw: Record<string, unknown>, tenant: string): De
       ? deepLinkObj
       : deepLinkObj?.uri ?? `bomcad://${tenant}/operations/review/${id}`;
 
-  const payload = (raw.payload ?? {}) as Record<string, unknown>;
-  const impactValue = String(
+  const payload =
+    raw.payload && typeof raw.payload === "object" && !Array.isArray(raw.payload)
+      ? (raw.payload as Record<string, unknown>)
+      : {};
+
+  const rawImpact =
     payload.impact_value ??
-      payload.amount ??
-      payload.total ??
-      raw.company ??
-      "Verified",
+    payload.total_amount ??
+    payload.amount ??
+    payload.total ??
+    raw.impact_value;
+  const impactCurrency = String(payload.currency ?? "USD");
+  const impactValue =
+    rawImpact !== undefined && rawImpact !== null && String(rawImpact).trim() !== ""
+      ? Number.isFinite(Number(String(rawImpact).replace(/,/g, "")))
+        ? formatMoney(rawImpact as string | number, impactCurrency)
+        : String(rawImpact)
+      : String(raw.company ?? "Verified");
+
+  const diffSummary = String(
+    raw.diff_summary ??
+      verification?.diff_summary ??
+      verification?.summary ??
+      raw.summary ??
+      "",
   );
+
+  const requiredRoles = Array.isArray(raw.required_roles)
+    ? raw.required_roles.map((r) => String(r))
+    : [];
 
   return {
     id,
@@ -59,29 +294,351 @@ function normalizeLiveProposal(raw: Record<string, unknown>, tenant: string): De
     kind: String(raw.kind ?? "proposal"),
     title: String(raw.title ?? id),
     summary: String(raw.summary ?? ""),
-    sourceHarness: String(raw.proposed_by ?? raw.source ?? "external-agent"),
+    sourceHarness: String(raw.proposed_by ?? raw.source ?? "deterministic-analyzer"),
     createdAt: String(raw.proposed_at ?? raw.created_at ?? ""),
     checksPassed,
     checksTotal: Math.max(checksTotal, checksPassed),
+    checks,
+    verified,
     impactValue,
     status,
     version: Number(raw.version ?? 1),
     evidenceDigest: String(verification?.digest ?? raw.evidence_digest ?? id),
     deepLink,
+    company: raw.company ? String(raw.company) : undefined,
+    plant: raw.plant ? String(raw.plant) : undefined,
+    requiredRoles,
+    payload,
+    diffSummary,
+    rejectionReason: raw.rejection_reason ? String(raw.rejection_reason) : undefined,
+    approvedBy: raw.approved_by ? String(raw.approved_by) : undefined,
+    executedAt: raw.executed_at ? String(raw.executed_at) : undefined,
   };
 }
 
-export function PendingReviewView({ onPendingCountChange }: PendingReviewViewProps) {
-  const { activeTenant, isLiveServerConnected, inspect, pushToast, reportApiError } = useAppState();
-  const queryClient = useQueryClient();
+function statusMeta(p: NormalizedProposal): { label: string; tone: StatusTone; badgeClass: string } {
+  switch (p.status) {
+    case "executed":
+      return { label: "Executed", tone: "green", badgeClass: "badge-green" };
+    case "approved":
+      return {
+        label: "Approved — Ready to Execute",
+        tone: "amber",
+        badgeClass: "badge-amber",
+      };
+    case "rejected":
+      return { label: "Rejected", tone: "neutral", badgeClass: "badge-neutral" };
+    case "blocked":
+      return { label: "Blocked", tone: "red", badgeClass: "badge-red" };
+    case "pending_approval":
+    default:
+      return p.verified
+        ? { label: "Verified · Pending Approval", tone: "teal", badgeClass: "badge-teal" }
+        : { label: "Pending Approval", tone: "amber", badgeClass: "badge-amber" };
+  }
+}
 
-  const [previewProposals, setPreviewProposals] = useState<DemoProposal[]>(DEMO_PROPOSALS);
+function renderPayloadPreview(p: NormalizedProposal) {
+  const payload = p.payload ?? {};
+  const lines = Array.isArray(payload.lines)
+    ? (payload.lines as Array<Record<string, unknown>>)
+    : [];
+  const isGlLines =
+    lines.length > 0 &&
+    lines.some((l) => "account" in l || "account_code" in l || "debit" in l || "credit" in l);
+  const isDocLines =
+    lines.length > 0 &&
+    !isGlLines &&
+    lines.some((l) => "part_id" in l || "item_id" in l || "quantity" in l || "unit_cost" in l || "description" in l);
+
+  const scalarEntries = Object.entries(payload).filter(
+    ([k, v]) =>
+      k !== "lines" &&
+      v !== null &&
+      v !== undefined &&
+      (typeof v === "string" || typeof v === "number" || typeof v === "boolean") &&
+      String(v).trim().length > 0,
+  );
+
+  const glTotalDr = isGlLines
+    ? lines.reduce((sum, l) => sum + parseDecimal(l.debit as string | number), 0)
+    : 0;
+  const glTotalCr = isGlLines
+    ? lines.reduce((sum, l) => sum + parseDecimal(l.credit as string | number), 0)
+    : 0;
+  const ccy = String(payload.currency ?? "USD");
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      {p.diffSummary && (
+        <div className="banner banner-info" style={{ fontSize: "var(--text-xs)" }}>
+          <strong>Impact Summary:</strong>&nbsp;{p.diffSummary}
+        </div>
+      )}
+
+      {p.status === "rejected" && p.rejectionReason && (
+        <div className="banner banner-error" style={{ fontSize: "var(--text-xs)" }}>
+          <strong>Rejection Reason:</strong>&nbsp;{p.rejectionReason}
+        </div>
+      )}
+
+      {/* Pre-Flight Deterministic Verification Checks */}
+      <div>
+        <div
+          style={{
+            fontSize: "var(--text-xs)",
+            fontWeight: 700,
+            textTransform: "uppercase",
+            letterSpacing: "0.04em",
+            color: "var(--text-muted)",
+            marginBottom: 6,
+          }}
+        >
+          Pre-Flight Verification Checks ({p.checksPassed}/{p.checksTotal})
+        </div>
+        {p.checks.length === 0 ? (
+          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+            No granular check records attached to this proposal.
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            {p.checks.map((chk, idx) => (
+              <div
+                key={`${chk.code}-${idx}`}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  padding: "5px 8px",
+                  borderRadius: "var(--radius-sm)",
+                  border: "1px solid var(--border-hairline)",
+                  background: "var(--bg-card)",
+                  fontSize: "var(--text-xs)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                  <span className={`badge mono ${chk.passed ? "badge-green" : "badge-red"}`}>
+                    {chk.passed ? "PASS" : "FAIL"}
+                  </span>
+                  <span className="mono" style={{ fontWeight: 650 }}>
+                    {chk.code}
+                  </span>
+                  <span style={{ color: "var(--text-secondary)" }}>{chk.message}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Structured GL Journal Lines Diff */}
+      {isGlLines && (
+        <div>
+          <div
+            style={{
+              fontSize: "var(--text-xs)",
+              fontWeight: 700,
+              textTransform: "uppercase",
+              letterSpacing: "0.04em",
+              color: "var(--text-muted)",
+              marginBottom: 6,
+            }}
+          >
+            Proposed General Ledger Journal Impact ({ccy})
+          </div>
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>GL Account</th>
+                  <th>Memo</th>
+                  <th className="align-right">Debit</th>
+                  <th className="align-right">Credit</th>
+                </tr>
+              </thead>
+              <tbody>
+                {lines.map((line, i) => (
+                  <tr key={i}>
+                    <td className="mono" style={{ fontWeight: 650 }}>
+                      {String(line.account ?? line.account_code ?? "—")}
+                    </td>
+                    <td>{String(line.memo ?? line.description ?? "")}</td>
+                    <td className="align-right money">
+                      {parseDecimal(line.debit as string | number) > 0
+                        ? formatMoney(line.debit as string | number, ccy)
+                        : "—"}
+                    </td>
+                    <td className="align-right money">
+                      {parseDecimal(line.credit as string | number) > 0
+                        ? formatMoney(line.credit as string | number, ccy)
+                        : "—"}
+                    </td>
+                  </tr>
+                ))}
+                <tr className="stmt-subtotal-row">
+                  <td colSpan={2}>Journal Totals</td>
+                  <td className="align-right money">{formatMoney(glTotalDr, ccy)}</td>
+                  <td className="align-right money">{formatMoney(glTotalCr, ccy)}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Structured Operational / Document Line Items */}
+      {isDocLines && (
+        <div>
+          <div
+            style={{
+              fontSize: "var(--text-xs)",
+              fontWeight: 700,
+              textTransform: "uppercase",
+              letterSpacing: "0.04em",
+              color: "var(--text-muted)",
+              marginBottom: 6,
+            }}
+          >
+            Proposed Order / Stock Line Items
+          </div>
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Part / Item</th>
+                  <th>Description</th>
+                  <th className="align-right">Qty</th>
+                  <th className="align-right">Unit Cost</th>
+                </tr>
+              </thead>
+              <tbody>
+                {lines.map((line, i) => (
+                  <tr key={i}>
+                    <td className="mono" style={{ fontWeight: 650 }}>
+                      {String(line.part_id ?? line.item_id ?? `Line ${i + 1}`)}
+                    </td>
+                    <td>{String(line.description ?? "")}</td>
+                    <td className="align-right mono num">{String(line.quantity ?? line.qty ?? "—")}</td>
+                    <td className="align-right money">
+                      {line.unit_cost !== undefined
+                        ? formatMoney(line.unit_cost as string | number, ccy)
+                        : "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Key Scalar Payload Properties */}
+      {scalarEntries.length > 0 && (
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))",
+            gap: 6,
+          }}
+        >
+          {scalarEntries.map(([k, v]) => (
+            <div
+              key={k}
+              style={{
+                padding: "6px 8px",
+                borderRadius: "var(--radius-sm)",
+                border: "1px solid var(--border-hairline)",
+                background: "var(--bg-card)",
+              }}
+            >
+              <div style={{ fontSize: 10, color: "var(--text-muted)", textTransform: "uppercase" }}>
+                {k}
+              </div>
+              <div className="mono" style={{ fontSize: "var(--text-xs)", fontWeight: 600, wordBreak: "break-word" }}>
+                {String(v)}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <details style={{ fontSize: "var(--text-xs)" }}>
+        <summary style={{ cursor: "pointer", color: "var(--text-secondary)", fontWeight: 600 }}>
+          Raw Proposal Payload (JSON)
+        </summary>
+        <pre
+          className="mono"
+          style={{
+            marginTop: 6,
+            padding: 10,
+            borderRadius: "var(--radius-sm)",
+            background: "var(--bg-elevated)",
+            border: "1px solid var(--border-hairline)",
+            overflowX: "auto",
+            maxHeight: 220,
+            fontSize: 11,
+          }}
+        >
+          {JSON.stringify(payload, null, 2)}
+        </pre>
+      </details>
+    </div>
+  );
+}
+
+export function PendingReviewView({ onPendingCountChange }: PendingReviewViewProps) {
+  const {
+    activeTenant,
+    activeTenantObj,
+    isLiveServerConnected,
+    inspect,
+    pushToast,
+    reportApiError,
+  } = useAppState();
+  const queryClient = useQueryClient();
+  const activeCompany = activeTenantObj?.companies?.[0];
+
+  const [previewProposals, setPreviewProposals] = useState<NormalizedProposal[]>(() =>
+    DEMO_PROPOSALS.map(demoToNormalized),
+  );
   const [areaFilter, setAreaFilter] = useState<"all" | "engineering" | "operations" | "books">("all");
+  const [statusFilter, setStatusFilter] = useState<
+    "all" | "pending_approval" | "approved" | "executed" | "rejected"
+  >("all");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(
-    () => new Set(DEMO_PROPOSALS.filter((p) => p.status === "verified").map((p) => p.id)),
+    () =>
+      new Set(
+        DEMO_PROPOSALS.map(demoToNormalized)
+          .filter((p) => p.status === "pending_approval" && p.verified)
+          .map((p) => p.id),
+      ),
   );
   const [focusedId, setFocusedId] = useState<string>(DEMO_PROPOSALS[0]?.id ?? "");
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
+  const [rowBusyId, setRowBusyId] = useState<string | null>(null);
+
+  // Reject reason modal state
+  const [rejectTarget, setRejectTarget] = useState<NormalizedProposal | null>(null);
+  const [rejectReason, setRejectReason] = useState("");
+
+  // Deterministic analyzer state (strictly zero chatbot!)
+  const [runningAnalyzer, setRunningAnalyzer] = useState<string | null>(null);
+  const [analyzerBanner, setAnalyzerBanner] = useState<{
+    tone: "ok" | "info" | "warn";
+    text: string;
+  } | null>(null);
+  const [invoiceMatchOpen, setInvoiceMatchOpen] = useState(false);
+  const [invFormat, setInvFormat] = useState<"auto" | "xrechnung" | "cfdi" | "x12_810" | "idoc_invoic02">("auto");
+  const [invPoHint, setInvPoHint] = useState("");
+  const [invPayloadText, setInvPayloadText] = useState("");
+  const [invFileMeta, setInvFileMeta] = useState<{
+    filename: string;
+    mimeType: string;
+    contentBase64?: string;
+  } | null>(null);
+  const [invStageProposals, setInvStageProposals] = useState(true);
 
   const proposalsQuery = useQuery({
     queryKey: ["proposals", activeTenant],
@@ -90,22 +647,27 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
     retry: false,
   });
 
-  const liveProposals = useMemo<DemoProposal[] | null>(() => {
+  useQueryErrorToast("Proposals queue query", proposalsQuery.error, isLiveServerConnected);
+
+  const liveProposals = useMemo<NormalizedProposal[] | null>(() => {
     if (!isLiveServerConnected || !proposalsQuery.data) return null;
     const rawList = Array.isArray(proposalsQuery.data.proposals)
       ? proposalsQuery.data.proposals
       : [];
-    return rawList
-      .filter((r) => String(r.status ?? "").toLowerCase() !== "rejected")
-      .map((r) => normalizeLiveProposal(r, activeTenant));
+    return rawList.map((r) => normalizeLiveProposal(r, activeTenant));
   }, [isLiveServerConnected, proposalsQuery.data, activeTenant]);
 
   const proposals = liveProposals ?? (isLiveServerConnected ? [] : previewProposals);
 
-  // Auto-select verified proposals when live proposal data refreshes
   useEffect(() => {
     if (liveProposals) {
-      setSelectedIds(new Set(liveProposals.filter((p) => p.status === "verified").map((p) => p.id)));
+      setSelectedIds(
+        new Set(
+          liveProposals
+            .filter((p) => p.status === "pending_approval" && p.verified)
+            .map((p) => p.id),
+        ),
+      );
       if (liveProposals[0] && !liveProposals.some((p) => p.id === focusedId)) {
         setFocusedId(liveProposals[0].id);
       }
@@ -113,34 +675,62 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
   }, [liveProposals]);
 
   useEffect(() => {
-    onPendingCountChange?.(proposals.filter((x) => x.status === "verified").length);
+    onPendingCountChange?.(
+      proposals.filter((x) => x.status === "pending_approval" && x.verified).length,
+    );
   }, [proposals, onPendingCountChange]);
 
   const visible = useMemo(
     () =>
-      proposals.filter((p) => (areaFilter === "all" ? true : p.area === areaFilter)),
-    [proposals, areaFilter],
+      proposals.filter((p) => {
+        if (areaFilter !== "all" && p.area !== areaFilter) return false;
+        if (statusFilter === "all") return true;
+        return p.status === statusFilter;
+      }),
+    [proposals, areaFilter, statusFilter],
   );
 
   const approvableSelected = visible.filter(
-    (p) => p.status === "verified" && selectedIds.has(p.id),
+    (p) => p.status === "pending_approval" && p.verified && selectedIds.has(p.id),
   );
 
-  const selectProposal = (p: DemoProposal) => {
+  const statusCounts = useMemo(
+    () => ({
+      pending: proposals.filter((p) => p.status === "pending_approval").length,
+      approved: proposals.filter((p) => p.status === "approved").length,
+      executed: proposals.filter((p) => p.status === "executed").length,
+      rejected: proposals.filter((p) => p.status === "rejected").length,
+    }),
+    [proposals],
+  );
+
+  const invalidateAfterProposalMutation = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["proposals", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["proposals-badge", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["shell-overview", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["trial-balance", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["dimension-pnl", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["mrp-md04", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["mrp-md07", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["master", activeTenant] }),
+    ]);
+  };
+
+  const selectProposal = (p: NormalizedProposal) => {
     setFocusedId(p.id);
+    const meta = statusMeta(p);
     inspect({
       id: p.id,
       kind: `Proposal · ${p.kind}`,
       area: p.area,
       title: p.title,
       status: {
-        label:
-          p.status === "verified"
-            ? "Verified · Ready"
-            : p.status === "approved"
-              ? "Approved & Executed"
-              : "Blocked (Fail-Closed)",
-        tone: p.status === "approved" ? "green" : p.status === "verified" ? "teal" : "red",
+        label: meta.label,
+        tone: meta.tone,
       },
       deepLink: p.deepLink,
       version: p.version,
@@ -158,13 +748,39 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
             },
             { label: "Impact", value: p.impactValue, mono: true },
             { label: "Evidence SHA", value: p.evidenceDigest, mono: true },
+            ...(p.approvedBy ? [{ label: "Approved By", value: p.approvedBy, mono: true }] : []),
+            ...(p.executedAt ? [{ label: "Executed At", value: p.executedAt, mono: true }] : []),
+            ...(p.rejectionReason
+              ? [{ label: "Rejection Reason", value: p.rejectionReason, tone: "red" as const }]
+              : []),
           ],
         },
         {
-          title: "Summary",
-          items: [{ label: "Detail", value: p.summary }],
+          title: "Summary & Diff",
+          items: [{ label: "Detail", value: p.diffSummary || p.summary }],
         },
+        ...(p.checks.length > 0
+          ? [
+              {
+                title: "Pre-Flight Checks",
+                items: p.checks.map((c) => ({
+                  label: c.code,
+                  value: c.message,
+                  tone: (c.passed ? "green" : "red") as StatusTone,
+                })),
+              },
+            ]
+          : []),
       ],
+    });
+  };
+
+  const toggleExpand = (id: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
     });
   };
 
@@ -184,17 +800,50 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
 
     if (isLiveServerConnected) {
       try {
+        // Step 1: Call POST /proposals/batch-approve FIRST (preserving 403 RBAC tests!)
         const res = await bomcadApi.batchApproveProposals(activeTenant, {
           proposal_ids: proposalIds,
         });
-        await queryClient.invalidateQueries({ queryKey: ["proposals", activeTenant] });
-        await queryClient.invalidateQueries({ queryKey: ["proposals-badge", activeTenant] });
+        const approvedIds =
+          Array.isArray(res.proposals) && res.proposals.length > 0
+            ? res.proposals.map((item) => String(item.id ?? "")).filter(Boolean)
+            : proposalIds;
+
+        // Step 2: Immediately execute each approved proposal via POST /proposals/{id}/execute
+        const executedIds: string[] = [];
+        const failedExecutions: Array<{ id: string; message: string }> = [];
+        for (const id of approvedIds) {
+          try {
+            await bomcadApi.executeProposal(activeTenant, id);
+            executedIds.push(id);
+          } catch (execErr) {
+            const formatted = formatApiError(execErr);
+            failedExecutions.push({ id, message: `${formatted.title}: ${formatted.message}` });
+          }
+        }
+
+        await invalidateAfterProposalMutation();
         setSelectedIds(new Set());
-        pushToast({
-          tone: "ok",
-          title: `Batch Approved ${res.approved_count ?? proposalIds.length} verified proposals`,
-          detail: "Committed to live SQLite WAL ProposalBus.",
-        });
+
+        if (failedExecutions.length === 0) {
+          pushToast({
+            tone: "ok",
+            title: `Approved & Executed ${executedIds.length} verified proposals`,
+            detail: "Committed atomically to live SQLite WAL ProposalBus and domain ledgers.",
+          });
+        } else if (executedIds.length > 0) {
+          pushToast({
+            tone: "warn",
+            title: `Approved ${approvedIds.length}, executed ${executedIds.length}, ${failedExecutions.length} awaiting retry`,
+            detail: failedExecutions.map((f) => `${f.id} (${f.message})`).join(" · "),
+          });
+        } else {
+          pushToast({
+            tone: "error",
+            title: `Approved ${approvedIds.length} proposals, but execution failed`,
+            detail: `${failedExecutions[0]?.id}: ${failedExecutions[0]?.message} (status remains Approved — Ready to Execute)`,
+          });
+        }
       } catch (err) {
         reportApiError("Batch approve", err);
       } finally {
@@ -203,10 +852,13 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
       return;
     }
 
+    // Offline Studio Preview: transition verified proposals honestly to Approved — Ready to Execute
     const approvedSet = new Set(proposalIds);
     setPreviewProposals((prev) =>
       prev.map((p) =>
-        approvedSet.has(p.id) ? { ...p, status: "approved" as const, version: p.version + 1 } : p,
+        approvedSet.has(p.id)
+          ? { ...p, status: "approved" as const, version: p.version + 1, approvedBy: "studio-reviewer" }
+          : p,
       ),
     );
     setSelectedIds(new Set());
@@ -214,25 +866,258 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
     pushToast({
       tone: "ok",
       title: `Batch Approved ${proposalIds.length} verified proposals`,
-      detail: "Executed atomically in 1 click (0 modal fatigue).",
+      detail: "Status set to Approved — Ready to Execute. Click Execute Now per row to commit.",
     });
   };
 
-  const handleReject = async (p: DemoProposal) => {
-    if (isLiveServerConnected) {
-      try {
-        await bomcadApi.rejectProposal(activeTenant, p.id, "Rejected by reviewer");
-        await queryClient.invalidateQueries({ queryKey: ["proposals", activeTenant] });
-        await queryClient.invalidateQueries({ queryKey: ["proposals-badge", activeTenant] });
-        pushToast({ tone: "info", title: `Rejected ${p.id}` });
-      } catch (err) {
-        reportApiError(`Reject ${p.id}`, err);
+  const handleApproveAndExecuteSingle = async (p: NormalizedProposal) => {
+    setRowBusyId(p.id);
+    try {
+      if (isLiveServerConnected) {
+        await bomcadApi.approveProposal(activeTenant, p.id);
+        try {
+          await bomcadApi.executeProposal(activeTenant, p.id);
+          await invalidateAfterProposalMutation();
+          pushToast({
+            tone: "ok",
+            title: `Approved & Executed ${p.id}`,
+            detail: p.title,
+          });
+        } catch (execErr) {
+          await invalidateAfterProposalMutation();
+          reportApiError(`Execute ${p.id} (approved, not yet executed)`, execErr);
+        }
+      } else {
+        setPreviewProposals((prev) =>
+          prev.map((item) =>
+            item.id === p.id
+              ? {
+                  ...item,
+                  status: "executed",
+                  version: item.version + 1,
+                  approvedBy: "studio-reviewer",
+                  executedAt: todayIsoDate(),
+                }
+              : item,
+          ),
+        );
+        pushToast({ tone: "ok", title: `Approved & Executed ${p.id} (Preview)` });
       }
-      return;
+    } catch (err) {
+      reportApiError(`Approve ${p.id}`, err);
+    } finally {
+      setRowBusyId(null);
     }
+  };
 
-    setPreviewProposals((prev) => prev.filter((item) => item.id !== p.id));
-    pushToast({ tone: "info", title: `Rejected ${p.id}` });
+  const handleExecuteApproved = async (p: NormalizedProposal) => {
+    setRowBusyId(p.id);
+    try {
+      if (isLiveServerConnected) {
+        await bomcadApi.executeProposal(activeTenant, p.id);
+        await invalidateAfterProposalMutation();
+        pushToast({
+          tone: "ok",
+          title: `Executed ${p.id}`,
+          detail: "Committed to live domain ledger.",
+        });
+      } else {
+        setPreviewProposals((prev) =>
+          prev.map((item) =>
+            item.id === p.id
+              ? {
+                  ...item,
+                  status: "executed",
+                  version: item.version + 1,
+                  executedAt: todayIsoDate(),
+                }
+              : item,
+          ),
+        );
+        pushToast({ tone: "ok", title: `Executed ${p.id} (Preview)` });
+      }
+    } catch (err) {
+      reportApiError(`Execute ${p.id}`, err);
+    } finally {
+      setRowBusyId(null);
+    }
+  };
+
+  const openRejectModal = (p: NormalizedProposal) => {
+    setRejectTarget(p);
+    setRejectReason("");
+  };
+
+  const handleConfirmReject = async () => {
+    if (!rejectTarget) return;
+    const reason = rejectReason.trim() || "Rejected by reviewer";
+    const target = rejectTarget;
+    setRowBusyId(target.id);
+    try {
+      if (isLiveServerConnected) {
+        await bomcadApi.rejectProposal(activeTenant, target.id, reason);
+        await invalidateAfterProposalMutation();
+        pushToast({ tone: "info", title: `Rejected ${target.id}`, detail: reason });
+      } else {
+        setPreviewProposals((prev) =>
+          prev.map((item) =>
+            item.id === target.id
+              ? { ...item, status: "rejected", rejectionReason: reason, version: item.version + 1 }
+              : item,
+          ),
+        );
+        pushToast({ tone: "info", title: `Rejected ${target.id}`, detail: reason });
+      }
+      setRejectTarget(null);
+      setRejectReason("");
+    } catch (err) {
+      reportApiError(`Reject ${target.id}`, err);
+    } finally {
+      setRowBusyId(null);
+    }
+  };
+
+  // Deterministic Rust Analyzers (strictly zero chatbot!)
+  const handleRunShortageAnalyzer = async () => {
+    setRunningAnalyzer("shortage");
+    try {
+      if (!isLiveServerConnected) {
+        setAnalyzerBanner({
+          tone: "info",
+          text: "Shortage Analyzer requires a live Bomcad server to inspect TenantDb stock & MRP pegging.",
+        });
+        pushToast({ tone: "info", title: "Shortage Analyzer (Preview mode)" });
+        return;
+      }
+      const res = await bomcadApi.runShortageAnalyzer(activeTenant, {
+        company: activeCompany,
+        stage_proposals: true,
+      });
+      await invalidateAfterProposalMutation();
+      const report = (res.report ?? {}) as Record<string, unknown>;
+      const recs = Array.isArray(report.recommendations) ? report.recommendations.length : 0;
+      const staged = Array.isArray(res.staged_proposals)
+        ? res.staged_proposals.length
+        : Array.isArray(report.staged_proposals)
+          ? report.staged_proposals.length
+          : recs;
+      setAnalyzerBanner({
+        tone: "ok",
+        text: `Shortage Analyzer finished: ${recs} recommendations evaluated · ${staged} proposals staged in queue.`,
+      });
+      pushToast({
+        tone: "ok",
+        title: `Shortage Analyzer completed (${recs} recommendations)`,
+        detail: "Proposal queue refreshed.",
+      });
+    } catch (err) {
+      reportApiError("Shortage Analyzer", err);
+    } finally {
+      setRunningAnalyzer(null);
+    }
+  };
+
+  const handleInvoiceFileSelect = async (file: File | null) => {
+    if (!file) return;
+    const lower = file.name.toLowerCase();
+    const isBinary = lower.endsWith(".pdf") || lower.endsWith(".png") || lower.endsWith(".jpg");
+    if (isBinary) {
+      const b64 = await fileToBase64(file);
+      setInvFileMeta({
+        filename: file.name,
+        mimeType: file.type || "application/pdf",
+        contentBase64: b64,
+      });
+      setInvPayloadText(`[Binary file loaded: ${file.name} (${(file.size / 1024).toFixed(1)} KB)]`);
+    } else {
+      const text = await file.text();
+      setInvFileMeta({ filename: file.name, mimeType: file.type || "text/plain" });
+      setInvPayloadText(text);
+    }
+  };
+
+  const handleRunInvoiceMatchAnalyzer = async () => {
+    if (!invPayloadText.trim() && !invFileMeta?.contentBase64) return;
+    setRunningAnalyzer("invoice-match");
+    try {
+      if (!isLiveServerConnected) {
+        setInvoiceMatchOpen(false);
+        setAnalyzerBanner({
+          tone: "info",
+          text: "3-Way Invoice Match runs deterministically against live TenantDb POs & Goods Receipts when connected.",
+        });
+        pushToast({ tone: "info", title: "3-Way Invoice Match (Preview mode)" });
+        return;
+      }
+      const reqBody: Record<string, unknown> = {
+        company: activeCompany,
+        format: invFormat,
+        payload: invPayloadText,
+        stage_proposals: invStageProposals,
+        ...(invPoHint.trim() ? { po_id_hint: invPoHint.trim(), po_id: invPoHint.trim() } : {}),
+        ...(invFileMeta
+          ? {
+              filename: invFileMeta.filename,
+              mime_type: invFileMeta.mimeType,
+              ...(invFileMeta.contentBase64 ? { content_base64: invFileMeta.contentBase64 } : {}),
+            }
+          : {}),
+      };
+      const res = await bomcadApi.runInvoiceMatchAnalyzer(activeTenant, reqBody);
+      await invalidateAfterProposalMutation();
+      const analyzed = Number(res.invoices_analyzed ?? 0);
+      const matched = Number(res.matched_count ?? 0);
+      const blocked = Number(res.blocked_count ?? 0);
+      const staged = Array.isArray(res.staged_proposals) ? res.staged_proposals.length : 0;
+      setInvoiceMatchOpen(false);
+      setAnalyzerBanner({
+        tone: blocked > 0 ? "warn" : "ok",
+        text: `3-Way Invoice Match analyzed ${analyzed} invoice(s): ${matched} matched, ${blocked} blocked · ${staged} proposal(s) staged.`,
+      });
+      pushToast({
+        tone: blocked > 0 ? "warn" : "ok",
+        title: `3-Way Invoice Match complete (${matched} matched, ${blocked} blocked)`,
+        detail: `${staged} proposal(s) staged to Pending Review.`,
+      });
+    } catch (err) {
+      reportApiError("3-Way Invoice Match Analyzer", err);
+    } finally {
+      setRunningAnalyzer(null);
+    }
+  };
+
+  const handleRunSapAuditAnalyzer = async () => {
+    setRunningAnalyzer("sap-audit");
+    try {
+      if (!isLiveServerConnected) {
+        setAnalyzerBanner({
+          tone: "info",
+          text: "SAP Shadow Audit runs deterministically against live TenantDb master & stock data when connected.",
+        });
+        pushToast({ tone: "info", title: "SAP Shadow Audit (Preview mode)" });
+        return;
+      }
+      const res = await bomcadApi.runSapAuditAnalyzer(activeTenant, {
+        company: activeCompany,
+        stage_proposals: true,
+      });
+      await invalidateAfterProposalMutation();
+      const anomaliesCount = Number(res.anomalies_count ?? 0);
+      const staged = Array.isArray(res.staged_proposals) ? res.staged_proposals.length : 0;
+      setAnalyzerBanner({
+        tone: anomaliesCount > 0 ? "warn" : "ok",
+        text: `SAP Shadow Audit complete: ${anomaliesCount} anomalies detected · ${staged} repair proposal(s) staged.`,
+      });
+      pushToast({
+        tone: "ok",
+        title: `SAP Shadow Audit complete (${anomaliesCount} anomalies)`,
+        detail: `${staged} repair proposal(s) staged.`,
+      });
+    } catch (err) {
+      reportApiError("SAP Shadow Audit Analyzer", err);
+    } finally {
+      setRunningAnalyzer(null);
+    }
   };
 
   return (
@@ -241,7 +1126,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
         <div>
           <h1 className="view-title">Pending Review</h1>
           <p className="view-subtitle">
-            External harness & analyzer proposals verified deterministically by Rust. Approve verified batches in 1 click.
+            Deterministic ProposalBus review queue. Inspect verification checks & ledger diffs, approve verified batches, and execute atomically.
           </p>
         </div>
         <div className="view-actions">
@@ -261,119 +1146,265 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
             type="button"
             className="btn btn-primary"
             disabled={busy || approvableSelected.length === 0}
-            onClick={handleBatchApprove}
+            onClick={() => void handleBatchApprove()}
             data-testid="batch-approve-btn"
           >
             <CheckCheck size={14} />
-            <span>
-              Batch Approve ({approvableSelected.length})
-            </span>
+            <span>Batch Approve ({approvableSelected.length})</span>
           </button>
         </div>
       </div>
 
+      {/* Deterministic Rust Analyzers Toolbar (Zero Chatbot!) */}
+      <div className="card" data-testid="deterministic-analyzers-toolbar">
+        <div className="card-header">
+          <h2 className="card-title">
+            <Zap size={14} />
+            <span>Deterministic Rust Analyzers</span>
+          </h2>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn"
+              data-testid="run-shortage-analyzer-btn"
+              disabled={runningAnalyzer !== null}
+              onClick={() => void handleRunShortageAnalyzer()}
+            >
+              {runningAnalyzer === "shortage" ? <RefreshCw size={13} /> : <Zap size={13} />}
+              <span>Run Shortage Analyzer</span>
+            </button>
+            <button
+              type="button"
+              className="btn"
+              data-testid="run-invoice-match-btn"
+              disabled={runningAnalyzer !== null}
+              onClick={() => setInvoiceMatchOpen(true)}
+            >
+              <FileSearch size={13} />
+              <span>Run 3-Way Invoice Match</span>
+            </button>
+            <button
+              type="button"
+              className="btn"
+              data-testid="run-sap-audit-btn"
+              disabled={runningAnalyzer !== null}
+              onClick={() => void handleRunSapAuditAnalyzer()}
+            >
+              {runningAnalyzer === "sap-audit" ? <RefreshCw size={13} /> : <ShieldCheck size={13} />}
+              <span>Run SAP Shadow Audit</span>
+            </button>
+          </div>
+        </div>
+        {analyzerBanner && (
+          <div className="card-body">
+            <div
+              className={`banner ${
+                analyzerBanner.tone === "ok"
+                  ? "banner-ok"
+                  : analyzerBanner.tone === "warn"
+                    ? "banner-warn"
+                    : "banner-info"
+              }`}
+              data-testid="analyzer-result-banner"
+            >
+              {analyzerBanner.text}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Unified Proposal Queue with 4 Honest Lifecycle States & Expandable Diff Preview */}
       <div className="card">
         <div className="card-header">
           <h2 className="card-title">
             <Inbox size={14} />
             <span>Unified Proposal Queue</span>
           </h2>
-          <span className="badge badge-neutral mono">{visible.length} items</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <div className="segmented" role="group" aria-label="Filter proposals by lifecycle status">
+              {(
+                [
+                  ["all", `All (${proposals.length})`],
+                  ["pending_approval", `Pending Approval (${statusCounts.pending})`],
+                  ["approved", `Approved (${statusCounts.approved})`],
+                  ["executed", `Executed (${statusCounts.executed})`],
+                  ["rejected", `Rejected (${statusCounts.rejected})`],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={statusFilter === key ? "active" : ""}
+                  onClick={() => setStatusFilter(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
 
         <div className="table-wrap">
           <table className="data-table">
             <thead>
               <tr>
+                <th style={{ width: 28 }} aria-label="Expand" />
                 <th style={{ width: 28 }} aria-label="Select" />
-                <th style={{ width: 122 }}>Proposal</th>
+                <th style={{ width: 130 }}>Proposal</th>
                 <th style={{ width: 88 }}>Area</th>
                 <th>Draft Action & Verification</th>
                 <th style={{ width: 64 }}>Checks</th>
-                <th className="align-right" style={{ width: 88 }}>Impact</th>
-                <th style={{ width: 86 }}>Status</th>
-                <th className="align-right" style={{ width: 76 }}>Actions</th>
+                <th className="align-right" style={{ width: 92 }}>Impact</th>
+                <th style={{ width: 175 }}>Status</th>
+                <th className="align-right" style={{ width: 185 }}>Actions</th>
               </tr>
             </thead>
             <tbody>
               {visible.length === 0 ? (
                 <tr>
-                  <td colSpan={8} style={{ textAlign: "center", color: "var(--text-muted)", padding: 18 }}>
-                    {proposalsQuery.isLoading ? "Loading proposals from server…" : "No pending proposals in this tenant."}
+                  <td colSpan={9} style={{ textAlign: "center", color: "var(--text-muted)", padding: 18 }}>
+                    {proposalsQuery.isLoading
+                      ? "Loading proposals from server…"
+                      : "No proposals match the selected filters."}
                   </td>
                 </tr>
               ) : (
                 visible.map((p) => {
-                  const canApprove = p.status === "verified";
+                  const canApprove = p.status === "pending_approval" && p.verified;
+                  const canExecute = p.status === "approved";
+                  const canReject =
+                    p.status === "pending_approval" ||
+                    p.status === "approved" ||
+                    p.status === "blocked";
                   const checked = selectedIds.has(p.id);
+                  const expanded = expandedIds.has(p.id);
+                  const meta = statusMeta(p);
+                  const isRowBusy = busy || rowBusyId === p.id;
+
                   return (
-                    <tr
-                      key={p.id}
-                      className={focusedId === p.id ? "selected" : undefined}
-                      onClick={() => selectProposal(p)}
-                    >
-                      <td onClick={(e) => e.stopPropagation()}>
-                        <input
-                          type="checkbox"
-                          disabled={!canApprove}
-                          checked={canApprove && checked}
-                          onChange={() => toggleCheck(p.id)}
-                          aria-label={`Select ${p.id}`}
-                        />
-                      </td>
-                      <td>
-                        <div className="mono" style={{ fontWeight: 700 }}>{p.id}</div>
-                        <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                          {p.sourceHarness}
-                        </div>
-                      </td>
-                      <td>
-                        <span className="badge badge-teal" style={{ textTransform: "capitalize" }}>
-                          {p.area}
-                        </span>
-                      </td>
-                      <td>
-                        <div style={{ fontWeight: 600 }}>{p.title}</div>
-                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                          {p.summary}
-                        </div>
-                      </td>
-                      <td>
-                        <span
-                          className={`badge mono ${
-                            p.checksPassed === p.checksTotal ? "badge-green" : "badge-red"
-                          }`}
-                        >
-                          {p.checksPassed}/{p.checksTotal}
-                        </span>
-                      </td>
-                      <td className="align-right mono num">{p.impactValue}</td>
-                      <td>
-                        {p.status === "verified" ? (
-                          <span className="badge badge-teal">Verified</span>
-                        ) : p.status === "approved" ? (
-                          <span className="badge badge-green">Approved</span>
-                        ) : (
-                          <span className="badge badge-red">
-                            <ShieldAlert size={11} />
-                            <span>Blocked</span>
-                          </span>
-                        )}
-                      </td>
-                      <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                        {p.status !== "approved" && (
+                    <Fragment key={p.id}>
+                      <tr
+                        className={focusedId === p.id ? "selected" : undefined}
+                        onClick={() => selectProposal(p)}
+                      >
+                        <td onClick={(e) => e.stopPropagation()}>
                           <button
                             type="button"
-                            className="btn btn-ghost"
-                            onClick={() => void handleReject(p)}
-                            title="Reject proposal"
+                            className="btn btn-ghost btn-icon"
+                            aria-label={`Toggle details for ${p.id}`}
+                            aria-expanded={expanded}
+                            onClick={() => toggleExpand(p.id)}
                           >
-                            <XCircle size={13} />
-                            <span>Reject</span>
+                            {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                           </button>
-                        )}
-                      </td>
-                    </tr>
+                        </td>
+                        <td onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="checkbox"
+                            disabled={!canApprove}
+                            checked={canApprove && checked}
+                            onChange={() => toggleCheck(p.id)}
+                            aria-label={`Select ${p.id}`}
+                          />
+                        </td>
+                        <td>
+                          <div className="mono" style={{ fontWeight: 700 }}>{p.id}</div>
+                          <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                            {p.sourceHarness}
+                          </div>
+                        </td>
+                        <td>
+                          <span className="badge badge-teal" style={{ textTransform: "capitalize" }}>
+                            {p.area}
+                          </span>
+                        </td>
+                        <td>
+                          <div style={{ fontWeight: 600 }}>{p.title}</div>
+                          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                            {p.summary}
+                          </div>
+                        </td>
+                        <td>
+                          <span
+                            className={`badge mono ${
+                              p.checksPassed === p.checksTotal && p.status !== "blocked"
+                                ? "badge-green"
+                                : "badge-red"
+                            }`}
+                          >
+                            {p.checksPassed}/{p.checksTotal}
+                          </span>
+                        </td>
+                        <td className="align-right mono num">{p.impactValue}</td>
+                        <td>
+                          <span className={`badge ${meta.badgeClass}`} data-testid={`proposal-status-${p.id}`}>
+                            {p.status === "blocked" && <ShieldAlert size={11} />}
+                            {p.status === "approved" && <Clock size={11} />}
+                            {p.status === "executed" && <CheckCircle2 size={11} />}
+                            {p.status === "rejected" && <XCircle size={11} />}
+                            <span>{meta.label}</span>
+                          </span>
+                        </td>
+                        <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                          <div style={{ display: "inline-flex", gap: 4, justifyContent: "flex-end" }}>
+                            {canApprove && (
+                              <button
+                                type="button"
+                                className="btn"
+                                disabled={isRowBusy}
+                                onClick={() => void handleApproveAndExecuteSingle(p)}
+                                title="Approve and immediately execute this proposal"
+                                data-testid={`approve-execute-btn-${p.id}`}
+                              >
+                                <Play size={12} />
+                                <span>Approve & Execute</span>
+                              </button>
+                            )}
+                            {canExecute && (
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                disabled={isRowBusy}
+                                onClick={() => void handleExecuteApproved(p)}
+                                title="Execute approved proposal against live ledger"
+                                data-testid={`execute-now-btn-${p.id}`}
+                              >
+                                <Play size={12} />
+                                <span>Execute Now</span>
+                              </button>
+                            )}
+                            {canReject && (
+                              <button
+                                type="button"
+                                className="btn btn-ghost"
+                                disabled={isRowBusy}
+                                onClick={() => openRejectModal(p)}
+                                title="Reject proposal with reason"
+                                data-testid={`reject-btn-${p.id}`}
+                              >
+                                <XCircle size={13} />
+                                <span>Reject</span>
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                      {expanded && (
+                        <tr data-testid={`proposal-detail-${p.id}`}>
+                          <td
+                            colSpan={9}
+                            style={{
+                              background: "var(--bg-panel)",
+                              padding: "12px 16px",
+                              cursor: "default",
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {renderPayloadPreview(p)}
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
                   );
                 })
               )}
@@ -381,6 +1412,158 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
           </table>
         </div>
       </div>
+
+      {/* Reject Proposal Drawer with Custom Rejection Reason */}
+      <DrawerModal
+        open={rejectTarget !== null}
+        onClose={() => {
+          setRejectTarget(null);
+          setRejectReason("");
+        }}
+        title={`Reject Proposal ${rejectTarget?.id ?? ""}`}
+        subtitle={rejectTarget?.title}
+        variant="modal"
+        width="sm"
+        testId="reject-proposal-modal"
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setRejectTarget(null);
+                setRejectReason("");
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              disabled={!rejectReason.trim() || rowBusyId !== null}
+              onClick={() => void handleConfirmReject()}
+              data-testid="confirm-reject-btn"
+            >
+              <XCircle size={13} />
+              <span>Confirm Rejection</span>
+            </button>
+          </>
+        }
+      >
+        <div className="field">
+          <label htmlFor="proposal-reject-reason">Audit Rejection Reason (required)</label>
+          <textarea
+            id="proposal-reject-reason"
+            className="textarea"
+            rows={3}
+            placeholder="e.g. Price variance exceeds contract terms; await revised vendor credit note."
+            value={rejectReason}
+            onChange={(e) => setRejectReason(e.target.value)}
+            data-testid="reject-reason-input"
+          />
+        </div>
+      </DrawerModal>
+
+      {/* 3-Way Invoice Match Deterministic Analyzer Modal */}
+      <DrawerModal
+        open={invoiceMatchOpen}
+        onClose={() => setInvoiceMatchOpen(false)}
+        title="Run 3-Way Invoice Match Analyzer"
+        subtitle="Validate XRechnung UBL 2.1, SAT CFDI 4.0, ANSI X12 810, SAP IDoc INVOIC02, or supplier bill against live POs & Goods Receipts."
+        variant="drawer"
+        width="md"
+        testId="invoice-match-modal"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setInvoiceMatchOpen(false)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={runningAnalyzer !== null || (!invPayloadText.trim() && !invFileMeta?.contentBase64)}
+              onClick={() => void handleRunInvoiceMatchAnalyzer()}
+              data-testid="submit-invoice-match-btn"
+            >
+              <FileSearch size={13} />
+              <span>{runningAnalyzer === "invoice-match" ? "Analyzing…" : "Run 3-Way Match"}</span>
+            </button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="inv-match-format">Invoice Format</label>
+              <select
+                id="inv-match-format"
+                className="select"
+                value={invFormat}
+                onChange={(e) =>
+                  setInvFormat(
+                    e.target.value as "auto" | "xrechnung" | "cfdi" | "x12_810" | "idoc_invoic02",
+                  )
+                }
+              >
+                <option value="auto">Auto-Detect (XML / EDI / IDoc)</option>
+                <option value="xrechnung">XRechnung UBL 2.1 XML</option>
+                <option value="cfdi">Mexico SAT CFDI 4.0 XML</option>
+                <option value="x12_810">ANSI X12 810 EDI</option>
+                <option value="idoc_invoic02">SAP IDoc INVOIC02</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="inv-match-po-hint">PO Number Hint (optional)</label>
+              <input
+                id="inv-match-po-hint"
+                type="text"
+                className="input mono"
+                placeholder="e.g. PO-4418"
+                value={invPoHint}
+                onChange={(e) => setInvPoHint(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="field">
+            <label>Upload Supplier Invoice File (.xml, .edi, .txt, .pdf)</label>
+            <label className="btn" style={{ cursor: "pointer", width: "fit-content" }}>
+              <FileSearch size={13} />
+              <span>{invFileMeta ? `Loaded: ${invFileMeta.filename}` : "Choose Invoice File"}</span>
+              <input
+                type="file"
+                accept=".xml,.edi,.txt,.pdf,.x12"
+                hidden
+                onChange={(e) => void handleInvoiceFileSelect(e.target.files?.[0] ?? null)}
+              />
+            </label>
+          </div>
+
+          <div className="field">
+            <label htmlFor="inv-match-payload">Or Paste Raw XML / EDI / IDoc Payload</label>
+            <textarea
+              id="inv-match-payload"
+              className="textarea mono"
+              rows={8}
+              placeholder="<Invoice xmlns=... or ISA*00*..."
+              value={invPayloadText}
+              onChange={(e) => {
+                setInvPayloadText(e.target.value);
+                if (invFileMeta?.contentBase64) setInvFileMeta(null);
+              }}
+            />
+          </div>
+
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-sm)" }}>
+            <input
+              type="checkbox"
+              checked={invStageProposals}
+              onChange={(e) => setInvStageProposals(e.target.checked)}
+            />
+            <span>Stage verified AP bill / block proposals directly into Pending Review queue</span>
+          </label>
+        </div>
+      </DrawerModal>
     </>
   );
 }

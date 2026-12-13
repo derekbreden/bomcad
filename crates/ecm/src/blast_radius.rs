@@ -894,6 +894,16 @@ impl BlastRadiusReport {
         plants
     }
 
+    /// Identifies impacted open work orders requiring a `Stop-Work Hold` and NC/CAM programs
+    /// requiring an `NC Stale` flag on subtractive CNC revision changes.
+    pub fn identify_stop_work_and_stale_nc(
+        &self,
+        eco: &Eco,
+        nc_programs: &[NcProgramRef],
+    ) -> SubtractiveEcoShopFloorImpact {
+        identify_subtractive_stop_work_and_stale_nc(eco, self, nc_programs)
+    }
+
     /// Translates every enumerated stock, PO, and WIP item into concrete executable actions.
     pub fn build_disposition_actions(
         &self,
@@ -2557,5 +2567,382 @@ fn evaluate_work_order(
         geometry_added_mm3: added_mm3,
         geometry_removed_mm3: removed_mm3,
         wip_split: wip_split_result,
+    }
+}
+
+// ============================================================================
+// 8. Subtractive CNC ECO Stop-Work Hold & NC-Stale Identification
+// ============================================================================
+
+/// Reference to a shop-floor CNC / NC program (G-code / CAM post) tied to a part revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NcProgramRef {
+    pub program_id: String,
+    pub part_id: PartId,
+    pub revision: Revision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_center_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_seq: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+}
+
+/// Actionable shop-floor Stop-Work Hold directive for an impacted open work order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkOrderStopWorkHold {
+    pub work_order_id: WorkOrderId,
+    pub plant: PlantId,
+    pub part_id: PartId,
+    pub current_revision: Revision,
+    pub target_revision: Revision,
+    pub status: WorkOrderStatus,
+    pub stop_work_hold: bool,
+    pub nc_stale: bool,
+    pub requires_cam_reprogram: bool,
+    pub recommended_disposition: WipDisposition,
+    pub reason: String,
+}
+
+/// Stale NC / G-code program flagged for CAM regeneration and operator lockout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleNcProgramFlag {
+    pub program_id: String,
+    pub part_id: PartId,
+    pub program_revision: Revision,
+    pub target_revision: Revision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_center_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_seq: Option<u32>,
+    pub affected_work_orders: Vec<WorkOrderId>,
+    pub reason: String,
+}
+
+/// Aggregated shop-floor Stop-Work Hold & Stale NC Program impact for a subtractive rev change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtractiveEcoShopFloorImpact {
+    pub eco_id: EcoId,
+    pub part_id: PartId,
+    pub from_rev: Revision,
+    pub to_rev: Revision,
+    pub process_kind: ManufacturingProcessKind,
+    pub shape_changed: bool,
+    pub adds_material: bool,
+    pub removes_material: bool,
+    pub stop_work_holds: Vec<WorkOrderStopWorkHold>,
+    pub stale_nc_programs: Vec<StaleNcProgramFlag>,
+}
+
+/// Identifies every open work order requiring a `Stop-Work Hold` and every NC/CAM program
+/// requiring an `NC Stale` flag when a subtractive CNC revision change modifies solid geometry
+/// or supersedes an open manufacturing revision.
+pub fn identify_subtractive_stop_work_and_stale_nc(
+    eco: &Eco,
+    report: &BlastRadiusReport,
+    nc_programs: &[NcProgramRef],
+) -> SubtractiveEcoShopFloorImpact {
+    let added_mm3 = report
+        .geometry
+        .as_ref()
+        .and_then(|g| g.added_mm3)
+        .unwrap_or(0.0);
+    let removed_mm3 = report
+        .geometry
+        .as_ref()
+        .and_then(|g| g.removed_mm3)
+        .unwrap_or(0.0);
+    let adds_material = added_mm3 > DEFAULT_SUBTRACTIVE_ADDED_TOLERANCE_MM3;
+    let removes_material = removed_mm3 > DEFAULT_SUBTRACTIVE_ADDED_TOLERANCE_MM3;
+    let shape_changed = report
+        .geometry
+        .as_ref()
+        .map(|g| g.shape_changed)
+        .unwrap_or_else(|| report.from_rev != report.to_rev);
+
+    let is_subtractive = report.process_kind == ManufacturingProcessKind::SubtractiveCnc
+        || report
+            .affected_work_orders
+            .iter()
+            .any(|wo| wo.process_kind == ManufacturingProcessKind::SubtractiveCnc);
+
+    let mut stop_work_holds = Vec::new();
+    let mut held_wo_ids = Vec::new();
+
+    for wo in &report.affected_work_orders {
+        if !wo.status.is_open_for_scheduling() {
+            continue;
+        }
+        let wo_subtractive = is_subtractive || wo.process_kind == ManufacturingProcessKind::SubtractiveCnc;
+        let rev_stale = wo.current_revision != report.to_rev;
+        let disposition_halts = wo.recommended_disposition != WipDisposition::ContinueOldRev;
+        let requires_hold = wo_subtractive
+            && rev_stale
+            && (shape_changed
+                || disposition_halts
+                || eco.interchangeability != Interchangeability::DropIn);
+
+        if !requires_hold {
+            continue;
+        }
+
+        let nc_stale = wo_subtractive && (shape_changed || adds_material || removes_material);
+        let reason = if adds_material {
+            format!(
+                "STOP-WORK HOLD ({}): subtractive rev {} -> {} adds {:.1} mm³ solid material; in-flight WO '{}' ({:?}) cannot cut old rev and NC toolpath is stale",
+                eco.id, report.from_rev, report.to_rev, added_mm3, wo.work_order_id, wo.status
+            )
+        } else if removes_material {
+            format!(
+                "STOP-WORK HOLD ({}): subtractive rev {} -> {} removes {:.1} mm³ geometry; hold WO '{}' ({:?}) until CAM/NC program is updated to rev {}",
+                eco.id, report.from_rev, report.to_rev, removed_mm3, wo.work_order_id, wo.status, report.to_rev
+            )
+        } else {
+            format!(
+                "STOP-WORK HOLD ({}): rev {} -> {} supersedes open WO '{}' ({:?}); verify NC program and cutover disposition ({:?})",
+                eco.id, report.from_rev, report.to_rev, wo.work_order_id, wo.status, wo.recommended_disposition
+            )
+        };
+
+        held_wo_ids.push(wo.work_order_id.clone());
+        stop_work_holds.push(WorkOrderStopWorkHold {
+            work_order_id: wo.work_order_id.clone(),
+            plant: wo.plant.clone(),
+            part_id: wo.part_id.clone(),
+            current_revision: wo.current_revision.clone(),
+            target_revision: report.to_rev.clone(),
+            status: wo.status,
+            stop_work_hold: true,
+            nc_stale,
+            requires_cam_reprogram: nc_stale,
+            recommended_disposition: wo.recommended_disposition,
+            reason,
+        });
+    }
+
+    let mut stale_nc_programs = Vec::new();
+    if is_subtractive && (shape_changed || adds_material || removes_material) {
+        for prog in nc_programs {
+            if prog.part_id != report.part_id || prog.revision == report.to_rev {
+                continue;
+            }
+            let reason = if adds_material {
+                format!(
+                    "NC STALE ({}): program '{}' targets rev {} but rev {} adds {:.1} mm³; lock out machine DNC until CAM reposted",
+                    eco.id, prog.program_id, prog.revision, report.to_rev, added_mm3
+                )
+            } else {
+                format!(
+                    "NC STALE ({}): program '{}' targets rev {} superseded by rev {}; repost CAM toolpath before resuming production",
+                    eco.id, prog.program_id, prog.revision, report.to_rev
+                )
+            };
+            stale_nc_programs.push(StaleNcProgramFlag {
+                program_id: prog.program_id.clone(),
+                part_id: prog.part_id.clone(),
+                program_revision: prog.revision.clone(),
+                target_revision: report.to_rev.clone(),
+                work_center_id: prog.work_center_id.clone(),
+                op_seq: prog.op_seq,
+                affected_work_orders: held_wo_ids.clone(),
+                reason,
+            });
+        }
+    }
+
+    SubtractiveEcoShopFloorImpact {
+        eco_id: eco.id.clone(),
+        part_id: report.part_id.clone(),
+        from_rev: report.from_rev.clone(),
+        to_rev: report.to_rev.clone(),
+        process_kind: report.process_kind,
+        shape_changed,
+        adds_material,
+        removes_material,
+        stop_work_holds,
+        stale_nc_programs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eco::EcoStatus;
+    use bomcad_erp_core::CompanyCode;
+    use chrono::{NaiveDate, Utc};
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn subtractive_rev_change_flags_open_wos_for_stop_work_hold_and_stale_nc_programs() {
+        let part = PartId::new("BRKT-7075");
+        let eco = Eco {
+            id: EcoId::new("ECO-2026-042"),
+            company: CompanyCode::new("US01"),
+            plant: PlantId::new("P-US01"),
+            part_id: part.clone(),
+            from_rev: Revision::new("A"),
+            to_rev: Revision::new("B"),
+            title: "Thicken boss wall +2mm".into(),
+            description: "Adds solid boss material on subtractive CNC bracket".into(),
+            reason: EcoReason::DesignImprovement,
+            interchangeability: Interchangeability::NonInterchangeable,
+            status: EcoStatus::Analyzed,
+            wbs_id: None,
+            effective_date: d(2026, 4, 1),
+            serial_from: None,
+            git_commit: None,
+            currency: Currency::USD,
+            before_bom: vec![],
+            after_bom: vec![],
+            before_unit_cost: Decimal::from(100),
+            after_unit_cost: Decimal::from(105),
+            before_scene: None,
+            after_scene: None,
+            rework_cost_per_unit: None,
+            blast_radius: None,
+            drafted_by: "eng-1".into(),
+            drafted_at: Utc::now(),
+            analyzed_by: None,
+            analyzed_at: None,
+            submitted_by: None,
+            submitted_at: None,
+            approved_by: None,
+            approved_at: None,
+            implemented_by: None,
+            implemented_at: None,
+            rejected_by: None,
+            rejected_at: None,
+            rejection_reason: None,
+        };
+
+        let report = BlastRadiusReport {
+            part_id: part.clone(),
+            from_rev: Revision::new("A"),
+            to_rev: Revision::new("B"),
+            wbs_id: None,
+            process_kind: ManufacturingProcessKind::SubtractiveCnc,
+            geometry: Some(GeometryDelta {
+                shape_changed: true,
+                same_count: 0,
+                remeshed_count: 0,
+                moved_count: 0,
+                changed_count: 1,
+                added_count: 0,
+                removed_count: 0,
+                changed_solids: vec!["BRKT-7075".into()],
+                moved_solids: vec![],
+                added_solids: vec![],
+                removed_solids: vec![],
+                remeshed_solids: vec![],
+                added_mm3: Some(1250.0),
+                removed_mm3: Some(0.0),
+                precision_mm3: 0.1,
+                surface_moved_mm: 2.0,
+                moved_mm: 2.0,
+                mesh_mm: 0.05,
+                size_before: None,
+                size_after: None,
+                summary_text: "boss thickened +2mm".into(),
+                solids: vec![],
+                computed_solids: 1,
+                compare_ms: 1.0,
+            }),
+            bom_diff: compute_bom_diff(&[], &[]),
+            affected_stock: vec![],
+            affected_po_lines: vec![],
+            affected_work_orders: vec![
+                AffectedWorkOrder {
+                    work_order_id: WorkOrderId::new("WO-OPEN-1"),
+                    plant: PlantId::new("P-US01"),
+                    part_id: part.clone(),
+                    current_revision: Revision::new("A"),
+                    status: WorkOrderStatus::InProgress,
+                    wbs_id: None,
+                    impact_source: ImpactSource::PrimaryPart,
+                    planned_qty: Decimal::from(20),
+                    remaining_qty: Decimal::from(15),
+                    wip_balance: Decimal::from(900),
+                    currency: Currency::USD,
+                    recommended_disposition: WipDisposition::ScrapWip,
+                    scrap_writeoff: Decimal::from(900),
+                    rework_cost: Decimal::ZERO,
+                    rationale: SUBTRACTIVE_REWORK_IMPOSSIBLE_REASON.into(),
+                    process_kind: ManufacturingProcessKind::SubtractiveCnc,
+                    geometry_added_mm3: Some(1250.0),
+                    geometry_removed_mm3: Some(0.0),
+                    wip_split: None,
+                },
+                AffectedWorkOrder {
+                    work_order_id: WorkOrderId::new("WO-DONE-2"),
+                    plant: PlantId::new("P-US01"),
+                    part_id: part.clone(),
+                    current_revision: Revision::new("A"),
+                    status: WorkOrderStatus::Completed,
+                    wbs_id: None,
+                    impact_source: ImpactSource::PrimaryPart,
+                    planned_qty: Decimal::from(10),
+                    remaining_qty: Decimal::ZERO,
+                    wip_balance: Decimal::ZERO,
+                    currency: Currency::USD,
+                    recommended_disposition: WipDisposition::ContinueOldRev,
+                    scrap_writeoff: Decimal::ZERO,
+                    rework_cost: Decimal::ZERO,
+                    rationale: "already completed".into(),
+                    process_kind: ManufacturingProcessKind::SubtractiveCnc,
+                    geometry_added_mm3: Some(1250.0),
+                    geometry_removed_mm3: Some(0.0),
+                    wip_split: None,
+                },
+            ],
+            financial_impact: FinancialImpact {
+                currency: Currency::USD,
+                scrap_writeoff: Decimal::from(900),
+                rework_cost: Decimal::ZERO,
+                po_exposure: Decimal::ZERO,
+                po_amendment_cost_delta: Decimal::ZERO,
+                unit_cost_delta: Decimal::from(5),
+                total_transition_cost: Decimal::from(900),
+                total_financial_exposure: Decimal::from(900),
+            },
+            customer_change_order_delta: None,
+        };
+
+        let nc_programs = vec![
+            NcProgramRef {
+                program_id: "O04201-REV-A".into(),
+                part_id: part.clone(),
+                revision: Revision::new("A"),
+                work_center_id: Some("VF-2SS".into()),
+                op_seq: Some(10),
+                file_path: Some("nc/BRKT-7075_RevA_Op10.nc".into()),
+            },
+            NcProgramRef {
+                program_id: "O04201-REV-B".into(),
+                part_id: part,
+                revision: Revision::new("B"),
+                work_center_id: Some("VF-2SS".into()),
+                op_seq: Some(10),
+                file_path: Some("nc/BRKT-7075_RevB_Op10.nc".into()),
+            },
+        ];
+
+        let impact = report.identify_stop_work_and_stale_nc(&eco, &nc_programs);
+        assert!(impact.shape_changed);
+        assert!(impact.adds_material);
+        assert_eq!(impact.stop_work_holds.len(), 1);
+        assert_eq!(impact.stop_work_holds[0].work_order_id, WorkOrderId::new("WO-OPEN-1"));
+        assert!(impact.stop_work_holds[0].stop_work_hold);
+        assert!(impact.stop_work_holds[0].nc_stale);
+        assert!(impact.stop_work_holds[0].requires_cam_reprogram);
+
+        assert_eq!(impact.stale_nc_programs.len(), 1);
+        assert_eq!(impact.stale_nc_programs[0].program_id, "O04201-REV-A");
+        assert_eq!(
+            impact.stale_nc_programs[0].affected_work_orders,
+            vec![WorkOrderId::new("WO-OPEN-1")]
+        );
     }
 }

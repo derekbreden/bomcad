@@ -12,11 +12,19 @@ use crate::accounts::{
     CreateAccountV2Request, create_account, list_accounts, record_opening_balances,
     record_transfer, rename_account, set_account_active,
 };
+use crate::ag_domain::{
+    crop_share_landlord_statement, list_ccc_loans, list_crop_share_leases, list_grain_bins,
+    list_grain_contracts, list_grain_tickets, list_patronage_dividends, record_ccc_loan,
+    record_crop_share_split, record_grain_bin_deposit, record_grain_scale_ticket,
+    record_patronage_dividend, redeem_coop_equity, settle_ccc_loan, upsert_crop_share_lease,
+    upsert_grain_contract,
+};
 use crate::assets_loans::{
-    amortization_schedule, compute_1099_summary, dispose_fixed_asset, fixed_asset_schedule,
-    list_fixed_assets, list_loans, list_vendor_tax_profiles, post_depreciation_run,
-    record_loan_draw, record_loan_payment, record_vendor_1099_payment, register_fixed_asset,
-    register_loan, upsert_vendor_tax_profile,
+    DisposeFixedAssetV2Request, PostDepreciationRunV2Request, RegisterFixedAssetV2Request,
+    amortization_schedule, build_1099_iris_export, compute_1099_summary, dispose_fixed_asset_v2,
+    fixed_asset_schedule, list_fixed_assets, list_loan_draws, list_loan_payments, list_loans,
+    list_vendor_tax_profiles, post_depreciation_run_v2, record_loan_draw, record_loan_payment,
+    record_vendor_1099_payment, register_fixed_asset_v2, register_loan, upsert_vendor_tax_profile,
 };
 use crate::banking::{
     ImportStatementOptionsRequest, complete_reconciliation, create_and_match_from_statement,
@@ -26,25 +34,31 @@ use crate::banking::{
     unmatch_statement_line, upsert_payee_rule,
 };
 use crate::builds_sales::{
-    CreateEstimateV2Request, CreateInvoiceV2Request, RecordBuildV2Request,
-    RecordCustomerCreditV2Request, RecordCustomerPaymentV2Request, create_customer_invoice,
-    create_estimate, create_payment_link, list_builds, list_customer_invoices, list_estimates,
-    list_shipments, list_stock, record_build, record_customer_credit, record_customer_payment,
-    record_processor_payout, ship_goods,
+    CreateEstimateV2Request, CreateInvoiceV3Request, RecordBuildV2Request,
+    RecordCustomerCreditV3Request, RecordCustomerPaymentV2Request, create_customer_invoice_v3,
+    create_estimate, create_payment_link, list_builds, list_customer_deposits,
+    list_customer_invoices, list_estimates, list_shipments, list_stock, record_build,
+    record_customer_credit_v3, record_customer_deposit, record_customer_payment,
+    record_processor_payout, record_warranty_rma_exchange, recognize_customer_deposit, ship_goods,
 };
-use crate::checks::{list_checks, next_check_number, void_check, write_check};
+use crate::checks::{
+    WriteCheckV2Request, build_voucher_check_doc, list_checks, next_check_number, render_check_pdf,
+    void_check, write_check_v2,
+};
 use crate::crm_service::{
-    DEFAULT_CREW_HOURLY_RATE, DEFAULT_SERVICE_MILEAGE_RATE, job_profitability_report,
-    job_profitability_report_with_rates, list_recurring_routes, list_route_visits,
-    list_service_customers, record_route_visit, run_batch_invoicing, upsert_recurring_route,
-    upsert_service_customer,
+    DEFAULT_CREW_HOURLY_RATE, DEFAULT_SERVICE_MILEAGE_RATE, RecordRouteVisitV2Request,
+    attach_visit_photo, job_profitability_report, job_profitability_report_with_rates,
+    list_chemical_applications, list_recurring_routes, list_route_visits, list_service_customers,
+    record_route_visit_v2, run_batch_invoicing, upsert_recurring_route, upsert_service_customer,
 };
-use crate::export_zip::{build_accountant_zip_bytes, import_cpa_adjusting_entries_csv};
+use crate::export_zip::{
+    build_accountant_zip_bytes_extended, import_cpa_adjusting_entries_csv_with_options,
+};
 use crate::pdf::render_domestic_invoice_pdf;
 use crate::purchasing::{
-    CreatePoV2Request, ReceivePoV2Request, RecordBillV2Request, create_purchase_order,
-    list_goods_receipts, list_purchase_orders, list_vendor_bills, pay_vendor_bill,
-    receive_purchase_order, record_vendor_bill, record_vendor_credit,
+    CreatePoV2Request, PayBillV2Request, ReceivePoV2Request, RecordBillV2Request,
+    create_purchase_order, list_goods_receipts, list_purchase_orders, list_vendor_bills,
+    pay_vendor_bill_v2, receive_purchase_order, record_vendor_bill, record_vendor_credit,
 };
 use crate::receipts::{approve_receipt, ingest_receipt, list_receipts};
 use crate::reports::{
@@ -54,13 +68,82 @@ use crate::reports::{
 };
 use crate::tax_payroll::{
     BoundedUsTaxV2Request, PayrollRegisterImportV2Request, calculate_bounded_us_tax_v2,
-    fuel_tax_credit_summary, get_tax_profile, import_payroll_register_v2, record_fuel_purchase,
+    fuel_tax_credit_summary, get_tax_profile, import_payroll_register_v2, list_fuel_purchases,
+    list_payroll_imports, payroll_tax_filing_summary, record_fuel_purchase,
     reverse_payroll_register, upsert_tax_profile,
 };
 use crate::types::{AccountingBasis, ActionSignOff};
 use crate::vault::{BooksWorkspace, CreateCompanyRequest};
 
-/// Unified JSON command dispatcher for native Mac FFI (`crates/ffi/src/books.rs`) and HTTP routes.
+/// Canonical classifier for read-only vs mutating Books operations.
+///
+/// Server HTTP middleware (`is_read_only_books_op`) and CLI/FFI callers can rely on this exact
+/// list so read-only queries never require a mutation sign-off or write lock.
+pub fn is_read_only_books_op(op: &str) -> bool {
+    matches!(
+        op.trim(),
+        "books.vault.summary"
+            | "books.vault.export"
+            | "books.dashboard"
+            | "books.accounts.list"
+            | "books.po.list"
+            | "books.receipts_po.list"
+            | "books.bills.list"
+            | "books.builds.list"
+            | "books.stock.list"
+            | "books.estimates.list"
+            | "books.shipments.list"
+            | "books.invoices.pdf"
+            | "books.invoices.list"
+            | "books.deposits.list"
+            | "books.service.prepaid.list"
+            | "books.statements.list"
+            | "books.statements.undeposited_list"
+            | "books.statements.rules.list"
+            | "books.statements.suggest"
+            | "books.reconcile.status"
+            | "books.checks.list"
+            | "books.checks.next_number"
+            | "books.checks.pdf"
+            | "books.service.customers.list"
+            | "books.service.routes.list"
+            | "books.service.visits.list"
+            | "books.service.chemical_log"
+            | "books.service.profitability"
+            | "books.receipts.list"
+            | "books.attachments.read"
+            | "books.tax.profile.get"
+            | "books.tax.quote"
+            | "books.payroll.list"
+            | "books.payroll.filing_summary"
+            | "books.fuel.list"
+            | "books.fuel.summary"
+            | "books.assets.list"
+            | "books.assets.schedule"
+            | "books.loans.list"
+            | "books.loans.draws"
+            | "books.loans.payments"
+            | "books.loans.amortization"
+            | "books.vendors.tax_profile.list"
+            | "books.1099.summary"
+            | "books.1099.iris_export"
+            | "books.reports.statements"
+            | "books.reports.dimension_pnl"
+            | "books.quote.list"
+            | "books.export.accountant"
+            | "books.export.accountant_zip"
+            | "books.ag.grain.bins"
+            | "books.ag.grain.tickets"
+            | "books.ag.grain.contracts"
+            | "books.ag.patronage.list"
+            | "books.ag.ccc_loan.list"
+            | "books.ag.crop_share.leases"
+            | "books.ag.crop_share.statement"
+    )
+}
+
+/// Unified JSON command dispatcher for native Mac FFI (`crates/ffi/src/books.rs`) and standalone
+/// vault callers.
 ///
 /// Every request (except `books.vault.restore`) expects `"vault_path": "/abs/path/to/private/vault"`.
 /// All mutating ops require `"sign_off": { "confirmed": true, ... }` (or top-level `"confirmed": true`).
@@ -74,100 +157,108 @@ pub fn dispatch_json(op: &str, mut params: Value) -> ErpResult<Value> {
             let ws = BooksWorkspace::create_blank(&vault_path, req)?;
             to_val(ws.summary()?)
         }
-        "books.vault.summary" => {
-            let ws = open_ws(&params)?;
-            to_val(ws.summary()?)
-        }
-        "books.vault.export" => {
-            let ws = open_ws(&params)?;
-            let dest = req_path(&params, "dest_path")?;
-            to_val(ws.export_vault_backup(&dest)?)
-        }
         "books.vault.restore" => {
             let archive = req_path(&params, "archive_path")?;
             let dest = req_path(&params, "dest_path")?;
             let (_ws, report) = BooksWorkspace::restore_vault_backup(&archive, &dest)?;
             to_val(report)
         }
-        "books.dashboard" => {
+        other => {
             let ws = open_ws(&params)?;
+            if is_read_only_books_op(other) {
+                dispatch_json_with_workspace(&ws, other, params)
+            } else {
+                ws.transact(|ws| dispatch_json_with_workspace(ws, other, params))
+            }
+        }
+    }
+}
+
+/// Dispatches any Books JSON command directly against an already-open [`BooksWorkspace`]
+/// (including a single-DB `TenantDb`-mounted workspace via [`BooksWorkspace::open_on_tenant_db`],
+/// with zero shadow `server.sqlite`!).
+///
+/// All mutating ops run inside [`BooksWorkspace::transact`] (which uses `begin_write`/`commit_write`
+/// on standalone vaults and executes directly without pre-locking `TenantDb.writer` on tenant DBs).
+pub fn dispatch_json_with_workspace(
+    ws: &BooksWorkspace,
+    op: &str,
+    mut params: Value,
+) -> ErpResult<Value> {
+    normalize_top_level_sign_off(&mut params);
+
+    match op.trim() {
+        "books.vault.create" | "books.vault.restore" => Err(ErpError::Validation(format!(
+            "operation '{}' creates a standalone vault directory and cannot be executed on an already-mounted workspace",
+            op.trim()
+        ))),
+        "books.vault.summary" => to_val(ws.summary()?),
+        "books.vault.export" => {
+            let dest = req_path(&params, "dest_path")?;
+            to_val(ws.export_vault_backup(&dest)?)
+        }
+        "books.dashboard" => {
             let as_of = opt_date(&params, "as_of")?.unwrap_or_else(today_utc);
-            to_val(owner_dashboard(&ws, as_of)?)
+            to_val(owner_dashboard(ws, as_of)?)
         }
         "books.accounts.list" => {
-            let ws = open_ws(&params)?;
             let as_of = opt_date(&params, "as_of")?.unwrap_or(NaiveDate::MAX);
-            to_val(list_accounts(&ws, as_of)?)
+            to_val(list_accounts(ws, as_of)?)
         }
         "books.accounts.create" => {
-            post(&params, |ws, r: CreateAccountV2Request| create_account(ws, r))
+            post_ws(ws, &params, |ws, r: CreateAccountV2Request| {
+                create_account(ws, r)
+            })
         }
-        "books.accounts.rename" => post(&params, rename_account),
-        "books.accounts.deactivate" => post(&params, set_account_active),
-        "books.opening.record" => post(&params, record_opening_balances),
-        "books.transfer.record" => post(&params, record_transfer),
-        "books.journal.post" => post(&params, post_manual_journal),
-        "books.journal.reverse" => post(&params, reverse_journal),
-        "books.po.create" => {
-            post(&params, |ws, r: CreatePoV2Request| create_purchase_order(ws, r))
-        }
-        "books.po.list" => {
-            let ws = open_ws(&params)?;
-            to_val(list_purchase_orders(&ws)?)
-        }
-        "books.po.receive" => {
-            post(&params, |ws, r: ReceivePoV2Request| receive_purchase_order(ws, r))
-        }
-        "books.receipts_po.list" => {
-            let ws = open_ws(&params)?;
-            to_val(list_goods_receipts(&ws)?)
-        }
-        "books.bills.record" => {
-            post(&params, |ws, r: RecordBillV2Request| record_vendor_bill(ws, r))
-        }
-        "books.bills.pay" => post(&params, pay_vendor_bill),
-        "books.bills.credit" => post(&params, record_vendor_credit),
+        "books.accounts.rename" => post_ws(ws, &params, rename_account),
+        "books.accounts.deactivate" => post_ws(ws, &params, set_account_active),
+        "books.opening.record" => post_ws(ws, &params, record_opening_balances),
+        "books.transfer.record" => post_ws(ws, &params, record_transfer),
+        "books.journal.post" => post_ws(ws, &params, post_manual_journal),
+        "books.journal.reverse" => post_ws(ws, &params, reverse_journal),
+        "books.po.create" => post_ws(ws, &params, |ws, r: CreatePoV2Request| {
+            create_purchase_order(ws, r)
+        }),
+        "books.po.list" => to_val(list_purchase_orders(ws)?),
+        "books.po.receive" => post_ws(ws, &params, |ws, r: ReceivePoV2Request| {
+            receive_purchase_order(ws, r)
+        }),
+        "books.receipts_po.list" => to_val(list_goods_receipts(ws)?),
+        "books.bills.record" => post_ws(ws, &params, |ws, r: RecordBillV2Request| {
+            record_vendor_bill(ws, r)
+        }),
+        "books.bills.pay" => post_ws::<PayBillV2Request, _>(ws, &params, pay_vendor_bill_v2),
+        "books.bills.credit" => post_ws(ws, &params, record_vendor_credit),
         "books.bills.list" => {
-            let ws = open_ws(&params)?;
             let as_of = opt_date(&params, "as_of")?.unwrap_or(NaiveDate::MAX);
-            to_val(list_vendor_bills(&ws, as_of)?)
+            to_val(list_vendor_bills(ws, as_of)?)
         }
-        "books.builds.record" => {
-            post(&params, |ws, r: RecordBuildV2Request| record_build(ws, r))
-        }
-        "books.builds.list" => {
-            let ws = open_ws(&params)?;
-            to_val(list_builds(&ws)?)
-        }
+        "books.builds.record" => post_ws(ws, &params, |ws, r: RecordBuildV2Request| {
+            record_build(ws, r)
+        }),
+        "books.builds.list" => to_val(list_builds(ws)?),
         "books.stock.list" => {
-            let ws = open_ws(&params)?;
             let as_of = opt_date(&params, "as_of")?.unwrap_or(NaiveDate::MAX);
-            to_val(list_stock(&ws, as_of)?)
+            to_val(list_stock(ws, as_of)?)
         }
-        "books.estimates.create" => {
-            post(&params, |ws, r: CreateEstimateV2Request| create_estimate(ws, r))
-        }
-        "books.estimates.list" => {
-            let ws = open_ws(&params)?;
-            to_val(list_estimates(&ws)?)
-        }
-        "books.shipments.record" => post(&params, ship_goods),
-        "books.shipments.list" => {
-            let ws = open_ws(&params)?;
-            to_val(list_shipments(&ws)?)
-        }
+        "books.estimates.create" => post_ws(ws, &params, |ws, r: CreateEstimateV2Request| {
+            create_estimate(ws, r)
+        }),
+        "books.estimates.list" => to_val(list_estimates(ws)?),
+        "books.shipments.record" => post_ws(ws, &params, ship_goods),
+        "books.shipments.list" => to_val(list_shipments(ws)?),
         "books.invoices.create" => {
-            post(&params, |ws, r: CreateInvoiceV2Request| create_customer_invoice(ws, r))
+            post_ws::<CreateInvoiceV3Request, _>(ws, &params, create_customer_invoice_v3)
         }
         "books.invoices.credit" => {
-            post(&params, |ws, r: RecordCustomerCreditV2Request| record_customer_credit(ws, r))
+            post_ws::<RecordCustomerCreditV3Request, _>(ws, &params, record_customer_credit_v3)
         }
+        "books.rma.warranty_exchange" => post_ws(ws, &params, record_warranty_rma_exchange),
         "books.invoices.pdf" => {
-            let ws = open_ws(&params)?;
             let inv_id = req_str(&params, "invoice_id")?;
             let bytes = match opt_date(&params, "as_of")? {
-                Some(day) => crate::pdf::render_invoice_as_of(&ws, &inv_id, day)?,
-                None => render_domestic_invoice_pdf(&ws, &inv_id)?,
+                Some(day) => crate::pdf::render_invoice_as_of(ws, &inv_id, day)?,
+                None => render_domestic_invoice_pdf(ws, &inv_id)?,
             };
             Ok(json!({
                 "invoice_id": inv_id,
@@ -178,95 +269,111 @@ pub fn dispatch_json(op: &str, mut params: Value) -> ErpResult<Value> {
             }))
         }
         "books.invoices.list" => {
-            let ws = open_ws(&params)?;
             let as_of = opt_date(&params, "as_of")?.unwrap_or(NaiveDate::MAX);
-            to_val(list_customer_invoices(&ws, as_of)?)
+            to_val(list_customer_invoices(ws, as_of)?)
         }
-        "books.payments.link" => post(&params, create_payment_link),
+        "books.deposits.record" | "books.service.prepaid.record" => {
+            post_ws(ws, &params, record_customer_deposit)
+        }
+        "books.deposits.recognize"
+        | "books.deposits.apply"
+        | "books.service.prepaid.recognize"
+        | "books.service.prepaid.apply" => post_ws(ws, &params, recognize_customer_deposit),
+        "books.deposits.list" | "books.service.prepaid.list" => to_val(list_customer_deposits(ws)?),
+        "books.payments.link" => post_ws(ws, &params, create_payment_link),
         "books.payments.collect" => {
-            post(&params, |ws, r: RecordCustomerPaymentV2Request| record_customer_payment(ws, r))
+            post_ws(ws, &params, |ws, r: RecordCustomerPaymentV2Request| {
+                record_customer_payment(ws, r)
+            })
         }
-        "books.payments.payout" => post(&params, record_processor_payout),
+        "books.payments.payout" => post_ws(ws, &params, record_processor_payout),
         "books.statements.import" => {
-            post::<ImportStatementOptionsRequest, _>(&params, import_statement_with_options)
+            post_ws::<ImportStatementOptionsRequest, _>(ws, &params, import_statement_with_options)
         }
         "books.statements.list" => {
-            let ws = open_ws(&params)?;
             let acct = req_str(&params, "account_code")?;
-            to_val(list_statement_lines(&ws, &acct)?)
+            to_val(list_statement_lines(ws, &acct)?)
         }
-        "books.statements.match" => post(&params, match_statement_line),
-        "books.statements.unmatch" => post(&params, unmatch_statement_line),
-        "books.statements.create_and_match" => post(&params, create_and_match_from_statement),
-        "books.statements.split_and_match" => post(&params, create_split_and_match_from_statement),
+        "books.statements.match" => post_ws(ws, &params, match_statement_line),
+        "books.statements.unmatch" => post_ws(ws, &params, unmatch_statement_line),
+        "books.statements.create_and_match" => {
+            post_ws(ws, &params, create_and_match_from_statement)
+        }
+        "books.statements.split_and_match" => {
+            post_ws(ws, &params, create_split_and_match_from_statement)
+        }
         "books.statements.undeposited_list" => {
-            let ws = open_ws(&params)?;
             let acct = opt_str(&params, "undeposited_account");
-            to_val(list_undeposited_receipts(&ws, acct.as_deref())?)
+            to_val(list_undeposited_receipts(ws, acct.as_deref())?)
         }
-        "books.statements.undeposited_batch" => post(&params, match_undeposited_batch),
-        "books.statements.rules.upsert" => post(&params, upsert_payee_rule),
-        "books.statements.rules.list" => {
-            let ws = open_ws(&params)?;
-            to_val(list_payee_rules(&ws)?)
-        }
+        "books.statements.undeposited_batch" => post_ws(ws, &params, match_undeposited_batch),
+        "books.statements.rules.upsert" => post_ws(ws, &params, upsert_payee_rule),
+        "books.statements.rules.list" => to_val(list_payee_rules(ws)?),
         "books.statements.suggest" => {
-            let ws = open_ws(&params)?;
             let acct = req_str(&params, "account_code")?;
-            to_val(suggest_statement_categorizations(&ws, &acct)?)
+            to_val(suggest_statement_categorizations(ws, &acct)?)
         }
-        "books.reconcile.status" => {
-            let ws = open_ws(&params)?;
-            to_val(reconciliation_status(&ws, parse_req(&params)?)?)
-        }
-        "books.reconcile.complete" => post(&params, complete_reconciliation),
-        "books.reconcile.reopen" => post(&params, reopen_reconciliation),
-        "books.checks.write" => post(&params, write_check),
-        "books.checks.void" => post(&params, void_check),
-        "books.checks.list" => {
-            let ws = open_ws(&params)?;
-            to_val(list_checks(&ws)?)
-        }
+        "books.reconcile.status" => to_val(reconciliation_status(ws, parse_req(&params)?)?),
+        "books.reconcile.complete" => post_ws(ws, &params, complete_reconciliation),
+        "books.reconcile.reopen" => post_ws(ws, &params, reopen_reconciliation),
+        "books.checks.write" => post_ws::<WriteCheckV2Request, _>(ws, &params, write_check_v2),
+        "books.checks.void" => post_ws(ws, &params, void_check),
+        "books.checks.list" => to_val(list_checks(ws)?),
         "books.checks.next_number" => {
-            let ws = open_ws(&params)?;
             let acct = opt_str(&params, "bank_account_code")
                 .or_else(|| opt_str(&params, "account_code"))
                 .unwrap_or_else(|| "1100".to_string());
-            let next = next_check_number(&ws, &acct)?;
+            let next = next_check_number(ws, &acct)?;
             Ok(json!({
                 "bank_account_code": acct,
                 "next_check_number": next,
             }))
         }
-        "books.service.customers.upsert" => post(&params, upsert_service_customer),
-        "books.service.customers.list" => {
-            let ws = open_ws(&params)?;
-            to_val(list_service_customers(&ws)?)
+        "books.checks.pdf" => {
+            let check_ref = opt_str(&params, "check_id")
+                .or_else(|| opt_str(&params, "check_number"))
+                .ok_or_else(|| {
+                    ErpError::Validation(
+                        "missing required string field 'check_id' or 'check_number'".to_string(),
+                    )
+                })?;
+            let doc = build_voucher_check_doc(ws, &check_ref)?;
+            let bytes = render_check_pdf(ws, &check_ref)?;
+            Ok(json!({
+                "check_id": check_ref,
+                "check_number": doc.check_number,
+                "filename": format!("check-{}.pdf", doc.check_number),
+                "mime_type": "application/pdf",
+                "size_bytes": bytes.len(),
+                "voucher_doc": doc,
+                "pdf_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+            }))
         }
-        "books.service.routes.upsert" => post(&params, upsert_recurring_route),
-        "books.service.routes.list" => {
-            let ws = open_ws(&params)?;
-            to_val(list_recurring_routes(&ws)?)
+        "books.service.customers.upsert" => post_ws(ws, &params, upsert_service_customer),
+        "books.service.customers.list" => to_val(list_service_customers(ws)?),
+        "books.service.routes.upsert" => post_ws(ws, &params, upsert_recurring_route),
+        "books.service.routes.list" => to_val(list_recurring_routes(ws)?),
+        "books.service.visits.record" | "books.crm.record_visit" => {
+            post_ws::<RecordRouteVisitV2Request, _>(ws, &params, record_route_visit_v2)
         }
-        "books.service.visits.record" => post(&params, record_route_visit),
-        "books.service.visits.list" => {
-            let ws = open_ws(&params)?;
-            to_val(list_route_visits(&ws)?)
+        "books.service.visits.attach_photo" => post_ws(ws, &params, attach_visit_photo),
+        "books.service.visits.list" => to_val(list_route_visits(ws)?),
+        "books.service.chemical_log" => {
+            let from = opt_date(&params, "from")?;
+            let to = opt_date(&params, "to")?;
+            to_val(list_chemical_applications(ws, from, to)?)
         }
-        "books.service.batch_invoice" => post(&params, run_batch_invoicing),
+        "books.service.batch_invoice" => post_ws(ws, &params, run_batch_invoicing),
         "books.service.profitability" => {
-            let ws = open_ws(&params)?;
             let to = opt_date(&params, "to")?.unwrap_or_else(today_utc);
             let from = opt_date(&params, "from")?
                 .unwrap_or_else(|| NaiveDate::from_ymd_opt(to.year(), to.month(), 1).unwrap_or(to));
             let crew_rate = opt_decimal(&params, "crew_hourly_rate")?;
             let mile_rate = opt_decimal(&params, "mileage_rate")?;
             let report = match (crew_rate, mile_rate) {
-                (Some(cr), Some(mr)) => {
-                    job_profitability_report_with_rates(&ws, from, to, cr, mr)?
-                }
+                (Some(cr), Some(mr)) => job_profitability_report_with_rates(ws, from, to, cr, mr)?,
                 (Some(cr), None) => job_profitability_report_with_rates(
-                    &ws,
+                    ws,
                     from,
                     to,
                     cr,
@@ -275,7 +382,7 @@ pub fn dispatch_json(op: &str, mut params: Value) -> ErpResult<Value> {
                         .unwrap_or_default(),
                 )?,
                 (None, Some(mr)) => job_profitability_report_with_rates(
-                    &ws,
+                    ws,
                     from,
                     to,
                     DEFAULT_CREW_HOURLY_RATE
@@ -283,18 +390,14 @@ pub fn dispatch_json(op: &str, mut params: Value) -> ErpResult<Value> {
                         .unwrap_or_default(),
                     mr,
                 )?,
-                (None, None) => job_profitability_report(&ws, from, to)?,
+                (None, None) => job_profitability_report(ws, from, to)?,
             };
             to_val(report)
         }
-        "books.receipts.ingest" => post(&params, ingest_receipt),
-        "books.receipts.approve" => post(&params, approve_receipt),
-        "books.receipts.list" => {
-            let ws = open_ws(&params)?;
-            to_val(list_receipts(&ws)?)
-        }
+        "books.receipts.ingest" => post_ws(ws, &params, ingest_receipt),
+        "books.receipts.approve" => post_ws(ws, &params, approve_receipt),
+        "books.receipts.list" => to_val(list_receipts(ws)?),
         "books.attachments.read" => {
-            let ws = open_ws(&params)?;
             let att_id = req_str(&params, "attachment_id")?;
             let (meta, bytes) = ws.read_attachment(&att_id)?;
             Ok(json!({
@@ -302,55 +405,67 @@ pub fn dispatch_json(op: &str, mut params: Value) -> ErpResult<Value> {
                 "content_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
             }))
         }
-        "books.tax.profile.upsert" => post(&params, upsert_tax_profile),
-        "books.tax.profile.get" => {
-            let ws = open_ws(&params)?;
-            to_val(get_tax_profile(&ws)?)
-        }
-        "books.tax.quote" => {
-            let ws = open_ws(&params)?;
-            to_val(calculate_bounded_us_tax_v2(
-                &ws,
-                parse_req::<BoundedUsTaxV2Request>(&params)?,
-            )?)
-        }
+        "books.tax.profile.upsert" => post_ws(ws, &params, upsert_tax_profile),
+        "books.tax.profile.get" => to_val(get_tax_profile(ws)?),
+        "books.tax.quote" => to_val(calculate_bounded_us_tax_v2(
+            ws,
+            parse_req::<BoundedUsTaxV2Request>(&params)?,
+        )?),
         "books.payroll.import" => {
-            post::<PayrollRegisterImportV2Request, _>(&params, import_payroll_register_v2)
+            post_ws::<PayrollRegisterImportV2Request, _>(ws, &params, import_payroll_register_v2)
         }
-        "books.payroll.reverse" => post(&params, reverse_payroll_register),
-        "books.fuel.record" => post(&params, record_fuel_purchase),
+        "books.payroll.reverse" => post_ws(ws, &params, reverse_payroll_register),
+        "books.payroll.list" => to_val(list_payroll_imports(ws)?),
+        "books.payroll.filing_summary" => {
+            let year = opt_i32(&params, "tax_year")?
+                .or(opt_i32(&params, "year")?)
+                .unwrap_or_else(|| today_utc().year());
+            to_val(payroll_tax_filing_summary(ws, year)?)
+        }
+        "books.fuel.record" => post_ws(ws, &params, record_fuel_purchase),
+        "books.fuel.list" => {
+            let year = opt_i32(&params, "tax_year")?.or(opt_i32(&params, "year")?);
+            to_val(list_fuel_purchases(ws, year)?)
+        }
         "books.fuel.summary" => {
-            let ws = open_ws(&params)?;
             let year = opt_i32(&params, "tax_year")?
                 .or(opt_i32(&params, "year")?)
                 .unwrap_or_else(|| today_utc().year());
-            to_val(fuel_tax_credit_summary(&ws, year)?)
+            to_val(fuel_tax_credit_summary(ws, year)?)
         }
-        "books.assets.register" => post(&params, register_fixed_asset),
-        "books.assets.list" => {
-            let ws = open_ws(&params)?;
-            to_val(list_fixed_assets(&ws)?)
+        "books.assets.register" => {
+            post_ws::<RegisterFixedAssetV2Request, _>(ws, &params, register_fixed_asset_v2)
         }
-        "books.assets.depreciate" => post(&params, post_depreciation_run),
-        "books.assets.dispose" => post(&params, dispose_fixed_asset),
+        "books.assets.list" => to_val(list_fixed_assets(ws)?),
+        "books.assets.depreciate" => {
+            post_ws::<PostDepreciationRunV2Request, _>(ws, &params, post_depreciation_run_v2)
+        }
+        "books.assets.dispose" => {
+            post_ws::<DisposeFixedAssetV2Request, _>(ws, &params, dispose_fixed_asset_v2)
+        }
         "books.assets.schedule" => {
-            let ws = open_ws(&params)?;
             let year = opt_i32(&params, "tax_year")?
                 .or(opt_i32(&params, "year")?)
                 .unwrap_or_else(|| today_utc().year());
-            to_val(fixed_asset_schedule(&ws, year)?)
+            to_val(fixed_asset_schedule(ws, year)?)
         }
-        "books.loans.register" => post(&params, register_loan),
-        "books.loans.list" => {
-            let ws = open_ws(&params)?;
-            to_val(list_loans(&ws)?)
+        "books.loans.register" => post_ws(ws, &params, register_loan),
+        "books.loans.list" => to_val(list_loans(ws)?),
+        "books.loans.draw" => post_ws(ws, &params, record_loan_draw),
+        "books.loans.draws" => {
+            let loan_id = opt_str(&params, "loan_id");
+            let year = opt_i32(&params, "tax_year")?.or(opt_i32(&params, "year")?);
+            to_val(list_loan_draws(ws, loan_id.as_deref(), year)?)
         }
-        "books.loans.draw" => post(&params, record_loan_draw),
-        "books.loans.payment" => post(&params, record_loan_payment),
+        "books.loans.payment" => post_ws(ws, &params, record_loan_payment),
+        "books.loans.payments" => {
+            let loan_id = opt_str(&params, "loan_id");
+            let year = opt_i32(&params, "tax_year")?.or(opt_i32(&params, "year")?);
+            to_val(list_loan_payments(ws, loan_id.as_deref(), year)?)
+        }
         "books.loans.amortization" => {
-            let ws = open_ws(&params)?;
             let loan_id = req_str(&params, "loan_id")?;
-            let loans = list_loans(&ws)?;
+            let loans = list_loans(ws)?;
             let loan = loans
                 .iter()
                 .find(|l| l.loan_id == loan_id)
@@ -361,21 +476,22 @@ pub fn dispatch_json(op: &str, mut params: Value) -> ErpResult<Value> {
                 "schedule": schedule,
             }))
         }
-        "books.vendors.tax_profile.upsert" => post(&params, upsert_vendor_tax_profile),
-        "books.vendors.tax_profile.list" => {
-            let ws = open_ws(&params)?;
-            to_val(list_vendor_tax_profiles(&ws)?)
-        }
-        "books.1099.payment.record" => post(&params, record_vendor_1099_payment),
+        "books.vendors.tax_profile.upsert" => post_ws(ws, &params, upsert_vendor_tax_profile),
+        "books.vendors.tax_profile.list" => to_val(list_vendor_tax_profiles(ws)?),
+        "books.1099.payment.record" => post_ws(ws, &params, record_vendor_1099_payment),
         "books.1099.summary" => {
-            let ws = open_ws(&params)?;
             let year = opt_i32(&params, "tax_year")?
                 .or(opt_i32(&params, "year")?)
                 .unwrap_or_else(|| today_utc().year());
-            to_val(compute_1099_summary(&ws, year)?)
+            to_val(compute_1099_summary(ws, year)?)
+        }
+        "books.1099.iris_export" => {
+            let year = opt_i32(&params, "tax_year")?
+                .or(opt_i32(&params, "year")?)
+                .unwrap_or_else(|| today_utc().year());
+            to_val(build_1099_iris_export(ws, year)?)
         }
         "books.reports.statements" => {
-            let ws = open_ws(&params)?;
             let to = opt_date(&params, "to")?.unwrap_or_else(today_utc);
             let from = opt_date(&params, "from")?
                 .unwrap_or_else(|| NaiveDate::from_ymd_opt(to.year(), to.month(), 1).unwrap_or(to));
@@ -389,10 +505,9 @@ pub fn dispatch_json(op: &str, mut params: Value) -> ErpResult<Value> {
                 "cash" => AccountingBasis::Cash,
                 _ => AccountingBasis::Accrual,
             };
-            to_val(financial_statements(&ws, from, to, basis)?)
+            to_val(financial_statements(ws, from, to, basis)?)
         }
         "books.reports.dimension_pnl" => {
-            let ws = open_ws(&params)?;
             let to = opt_date(&params, "to")?.unwrap_or_else(today_utc);
             let from = opt_date(&params, "from")?
                 .unwrap_or_else(|| NaiveDate::from_ymd_opt(to.year(), to.month(), 1).unwrap_or(to));
@@ -418,30 +533,29 @@ pub fn dispatch_json(op: &str, mut params: Value) -> ErpResult<Value> {
                         "missing required string field 'dimension_key'".to_string(),
                     )
                 })?;
-            to_val(dimension_profit_and_loss(&ws, from, to, basis, dim_key)?)
+            to_val(dimension_profit_and_loss(ws, from, to, basis, dim_key)?)
         }
-        "books.quote.compare" => post(&params, evaluate_future_quote),
-        "books.quote.list" => {
-            let ws = open_ws(&params)?;
-            to_val(list_future_quotes(&ws)?)
-        }
-        "books.period.close" => post(&params, close_month),
-        "books.period.reopen" => post(&params, reopen_month),
+        "books.quote.compare" => post_ws(ws, &params, evaluate_future_quote),
+        "books.quote.list" => to_val(list_future_quotes(ws)?),
+        "books.period.close" => post_ws(ws, &params, close_month),
+        "books.period.reopen" => post_ws(ws, &params, reopen_month),
         "books.export.accountant" => {
-            let ws = open_ws(&params)?;
             let dest = req_path(&params, "dest_dir")?;
             let to = opt_date(&params, "to")?.unwrap_or_else(today_utc);
             let from = opt_date(&params, "from")?
                 .unwrap_or_else(|| NaiveDate::from_ymd_opt(to.year(), to.month(), 1).unwrap_or(to));
-            to_val(export_accountant_package(&ws, &dest, from, to)?)
+            to_val(export_accountant_package(ws, &dest, from, to)?)
         }
         "books.export.accountant_zip" => {
-            let ws = open_ws(&params)?;
             let to = opt_date(&params, "to")?.unwrap_or_else(today_utc);
             let from = opt_date(&params, "from")?
                 .unwrap_or_else(|| NaiveDate::from_ymd_opt(to.year(), 1, 1).unwrap_or(to));
-            let profile = opt_str(&params, "profile").unwrap_or_else(|| "general".to_string());
-            let artifact = build_accountant_zip_bytes(&ws, from, to, &profile)?;
+            let profile = opt_str(&params, "profile").unwrap_or_else(|| "auto".to_string());
+            let include_supplemental = opt_bool(&params, "include_supplemental")
+                .or_else(|| opt_bool(&params, "extended"))
+                .unwrap_or(false);
+            let artifact =
+                build_accountant_zip_bytes_extended(ws, from, to, &profile, include_supplemental)?;
             Ok(json!({
                 "filename": artifact.filename,
                 "sha256": artifact.sha256,
@@ -460,16 +574,48 @@ pub fn dispatch_json(op: &str, mut params: Value) -> ErpResult<Value> {
                     ErpError::Validation("missing required string field 'csv_text'".to_string())
                 })?
                 .to_string();
+            let period_13 = opt_bool(&params, "period_13").unwrap_or(false);
             let sign_off: ActionSignOff = match params.get("sign_off") {
                 Some(v) => serde_json::from_value(v.clone())
                     .map_err(|e| ErpError::Validation(format!("invalid sign_off: {e}")))?,
                 None => ActionSignOff::default(),
             };
-            open_ws(&params)?.transact(|ws| {
-                to_val(import_cpa_adjusting_entries_csv(ws, &csv_text, sign_off)?)
-            })
+            to_val(import_cpa_adjusting_entries_csv_with_options(
+                ws, &csv_text, period_13, sign_off,
+            )?)
         }
-        other => Err(ErpError::NotFound(format!("unknown Books operation '{other}'"))),
+        // Agricultural / Farm Domain (`ag_domain.rs`)
+        "books.ag.grain.deposit" => post_ws(ws, &params, record_grain_bin_deposit),
+        "books.ag.grain.bins" => to_val(list_grain_bins(ws)?),
+        "books.ag.grain.contract.upsert" => post_ws(ws, &params, upsert_grain_contract),
+        "books.ag.grain.contracts" => to_val(list_grain_contracts(ws)?),
+        "books.ag.grain.ticket.record" => post_ws(ws, &params, record_grain_scale_ticket),
+        "books.ag.grain.tickets" => {
+            let year = opt_i32(&params, "tax_year")?.or(opt_i32(&params, "year")?);
+            to_val(list_grain_tickets(ws, year)?)
+        }
+        "books.ag.patronage.record" => post_ws(ws, &params, record_patronage_dividend),
+        "books.ag.patronage.redeem" => post_ws(ws, &params, redeem_coop_equity),
+        "books.ag.patronage.list" => {
+            let year = opt_i32(&params, "tax_year")?.or(opt_i32(&params, "year")?);
+            to_val(list_patronage_dividends(ws, year)?)
+        }
+        "books.ag.ccc_loan.record" => post_ws(ws, &params, record_ccc_loan),
+        "books.ag.ccc_loan.settle" => post_ws(ws, &params, settle_ccc_loan),
+        "books.ag.ccc_loan.list" => to_val(list_ccc_loans(ws)?),
+        "books.ag.crop_share.lease.upsert" => post_ws(ws, &params, upsert_crop_share_lease),
+        "books.ag.crop_share.leases" => to_val(list_crop_share_leases(ws)?),
+        "books.ag.crop_share.split.record" => post_ws(ws, &params, record_crop_share_split),
+        "books.ag.crop_share.statement" => {
+            let lease_id = req_str(&params, "lease_id")?;
+            let year = opt_i32(&params, "tax_year")?
+                .or(opt_i32(&params, "year")?)
+                .unwrap_or_else(|| today_utc().year());
+            to_val(crop_share_landlord_statement(ws, &lease_id, year)?)
+        }
+        other => Err(ErpError::NotFound(format!(
+            "unknown Books operation '{other}'"
+        ))),
     }
 }
 
@@ -477,12 +623,13 @@ fn today_utc() -> NaiveDate {
     chrono::Utc::now().date_naive()
 }
 
-fn post<T: DeserializeOwned, R: serde::Serialize>(
+fn post_ws<T: DeserializeOwned, R: serde::Serialize>(
+    ws: &BooksWorkspace,
     params: &Value,
     command: fn(&BooksWorkspace, T) -> ErpResult<R>,
 ) -> ErpResult<Value> {
     let request = parse_req(params)?;
-    open_ws(params)?.transact(|ws| to_val(command(ws, request)?))
+    to_val(command(ws, request)?)
 }
 
 fn open_ws(params: &Value) -> ErpResult<BooksWorkspace> {
@@ -509,6 +656,18 @@ fn opt_str(params: &Value, key: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn opt_bool(params: &Value, key: &str) -> Option<bool> {
+    match params.get(key) {
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn opt_i32(params: &Value, key: &str) -> ErpResult<Option<i32>> {
     match params.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -525,7 +684,9 @@ fn opt_i32(params: &Value, key: &str) -> ErpResult<Option<i32>> {
                 trimmed
                     .parse::<i32>()
                     .map(Some)
-                    .map_err(|_| ErpError::Validation(format!("invalid integer '{trimmed}' for '{key}'")))
+                    .map_err(|_| {
+                        ErpError::Validation(format!("invalid integer '{trimmed}' for '{key}'"))
+                    })
             }
         }
         Some(_) => Err(ErpError::Validation(format!("invalid integer for '{key}'"))),
@@ -540,10 +701,9 @@ fn opt_decimal(params: &Value, key: &str) -> ErpResult<Option<Decimal>> {
             if trimmed.is_empty() {
                 Ok(None)
             } else {
-                trimmed
-                    .parse::<Decimal>()
-                    .map(Some)
-                    .map_err(|_| ErpError::Validation(format!("invalid decimal '{trimmed}' for '{key}'")))
+                trimmed.parse::<Decimal>().map(Some).map_err(|_| {
+                    ErpError::Validation(format!("invalid decimal '{trimmed}' for '{key}'"))
+                })
             }
         }
         Some(Value::Number(n)) => n
@@ -562,9 +722,9 @@ fn req_path(params: &Value, key: &str) -> ErpResult<PathBuf> {
 fn opt_date(params: &Value, key: &str) -> ErpResult<Option<NaiveDate>> {
     match params.get(key).and_then(Value::as_str).map(str::trim) {
         None | Some("") => Ok(None),
-        Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
-            .map(Some)
-            .map_err(|_| ErpError::Validation(format!("invalid date '{s}' for '{key}'; expected YYYY-MM-DD"))),
+        Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d").map(Some).map_err(|_| {
+            ErpError::Validation(format!("invalid date '{s}' for '{key}'; expected YYYY-MM-DD"))
+        }),
     }
 }
 

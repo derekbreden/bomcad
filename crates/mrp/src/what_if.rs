@@ -79,6 +79,41 @@ pub enum WhatIfDelta {
         plant: PlantId,
         profile: MrpPartProfile,
     },
+    /// Reschedules an open Purchase Order scheduled receipt to `new_due_date`.
+    ReschedulePo {
+        receipt_id: String,
+        new_due_date: NaiveDate,
+    },
+    /// Cancels an open Purchase Order scheduled receipt (removes it from scenario supply).
+    CancelPo {
+        receipt_id: String,
+    },
+    /// Reschedules an open Work Order (updates both MRP scheduled receipts / firmed PLOs and APS).
+    RescheduleWo {
+        work_order_id: String,
+        new_due_date: NaiveDate,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_start_date: Option<NaiveDate>,
+    },
+    /// Shifts an independent demand's due date and/or adjusts its quantity (`qty_delta`).
+    DemandShift {
+        demand_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_due_date: Option<NaiveDate>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "rust_decimal::serde::str_option"
+        )]
+        qty_delta: Option<Decimal>,
+    },
+    /// Work-center capacity outage or partial-day reduction (`0` = full outage).
+    CapacityOutage {
+        work_center_id: WorkCenterId,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+        reduced_capacity_minutes: u32,
+    },
 }
 
 /// Complete live-store hydration result produced by [`hydrate_scenario_from_store`].
@@ -346,6 +381,110 @@ pub fn hydrate_scenario_from_store(
                     }
                 }
             }
+            "po.updated" => {
+                if let Some(po) = live_pos.get_mut(&po_id) {
+                    if let Some(st) = ev.payload.get("status").and_then(|v| v.as_str()) {
+                        po.status = st.to_string();
+                    }
+                    let top_delivery = ev
+                        .payload
+                        .get("expected_delivery")
+                        .or_else(|| ev.payload.get("new_expected_delivery"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+                    if let Some(arr) = ev.payload.get("lines").and_then(|v| v.as_array()) {
+                        for line in arr {
+                            let Some(line_no) = line
+                                .get("line_no")
+                                .or_else(|| line.get("po_line_no"))
+                                .and_then(|v| v.as_u64())
+                            else {
+                                continue;
+                            };
+                            if let Some(existing) =
+                                po.lines.iter_mut().find(|l| l.line_no == line_no as u32)
+                            {
+                                if let Some(oq) = parse_json_decimal(line.get("ordered_qty")) {
+                                    existing.ordered_qty = oq;
+                                }
+                                if let Some(ed) = line
+                                    .get("expected_delivery")
+                                    .or_else(|| line.get("new_expected_delivery"))
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                                {
+                                    existing.expected_delivery = Some(ed);
+                                }
+                            } else if let (Some(part_str), Some(oq)) = (
+                                line.get("part_id").and_then(|v| v.as_str()),
+                                parse_json_decimal(line.get("ordered_qty")),
+                            ) {
+                                po.lines.push(LivePoLine {
+                                    line_no: line_no as u32,
+                                    part_id: PartId::new(part_str),
+                                    ordered_qty: oq,
+                                    received_qty: parse_json_decimal(line.get("received_qty"))
+                                        .unwrap_or(Decimal::ZERO),
+                                    wbs_id: line
+                                        .get("wbs_id")
+                                        .and_then(|v| v.as_str())
+                                        .map(ToString::to_string),
+                                    expected_delivery: line
+                                        .get("expected_delivery")
+                                        .or_else(|| line.get("new_expected_delivery"))
+                                        .and_then(|v| v.as_str())
+                                        .and_then(|s| {
+                                            NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
+                                        })
+                                        .or(top_delivery),
+                                });
+                            }
+                        }
+                    } else if let Some(ed) = top_delivery {
+                        for l in &mut po.lines {
+                            l.expected_delivery = Some(ed);
+                        }
+                    }
+                }
+            }
+            "po.rescheduled" => {
+                if let Some(po) = live_pos.get_mut(&po_id) {
+                    if let Some(arr) = ev.payload.get("lines").and_then(|v| v.as_array()) {
+                        for entry in arr {
+                            let Some(line_no) = entry
+                                .get("line_no")
+                                .or_else(|| entry.get("po_line_no"))
+                                .and_then(|v| v.as_u64())
+                            else {
+                                continue;
+                            };
+                            let Some(new_dt) = entry
+                                .get("new_expected_delivery")
+                                .or_else(|| entry.get("expected_delivery"))
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                            else {
+                                continue;
+                            };
+                            if let Some(l) =
+                                po.lines.iter_mut().find(|l| l.line_no == line_no as u32)
+                            {
+                                l.expected_delivery = Some(new_dt);
+                            }
+                        }
+                    } else if let Some(new_dt) = ev
+                        .payload
+                        .get("new_expected_delivery")
+                        .or_else(|| ev.payload.get("expected_delivery"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                    {
+                        for l in &mut po.lines {
+                            l.expected_delivery = Some(new_dt);
+                        }
+                    }
+                }
+            }
             "po.cancelled" => {
                 if let Some(po) = live_pos.get_mut(&po_id) {
                     po.status = "cancelled".into();
@@ -374,6 +513,7 @@ pub fn hydrate_scenario_from_store(
         status: String,
         scheduled_start: NaiveDate,
         scheduled_end: NaiveDate,
+        estimated_downtime_minutes: Option<u32>,
         description: String,
     }
 
@@ -444,6 +584,12 @@ pub fn hydrate_scenario_from_store(
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("PM outage")
                                 .to_string();
+                            let estimated_downtime_minutes = ord
+                                .get("estimated_downtime_minutes")
+                                .or_else(|| ord.get("downtime_minutes"))
+                                .or_else(|| ev.payload.get("estimated_downtime_minutes"))
+                                .and_then(|v| v.as_u64())
+                                .map(|m| m.min(u32::MAX as u64) as u32);
                             pm_orders.insert(
                                 oid.to_string(),
                                 LivePmOrder {
@@ -455,6 +601,7 @@ pub fn hydrate_scenario_from_store(
                                     status,
                                     scheduled_start: s_dt,
                                     scheduled_end: e_dt,
+                                    estimated_downtime_minutes,
                                     description,
                                 },
                             );
@@ -503,7 +650,7 @@ pub fn hydrate_scenario_from_store(
         if !is_open || ord.scheduled_end < as_of {
             continue;
         }
-        let share = pm_equipment
+        let eq_share = pm_equipment
             .get(&ord.equipment_id)
             .map(|e| e.capacity_share)
             .unwrap_or(Decimal::ONE);
@@ -511,6 +658,25 @@ pub fn hydrate_scenario_from_store(
             .get(&ord.equipment_id)
             .map(|e| e.work_center_id.clone())
             .unwrap_or_else(|| ord.work_center_id.clone());
+        let wc_daily_cap = base_aps
+            .and_then(|cfg| {
+                cfg.work_centers
+                    .iter()
+                    .find(|w| w.id == wc_id)
+                    .map(|w| match cfg.wc_extensions.get(w.id.0.as_str()) {
+                        Some(ext) => ext.effective_daily_capacity_minutes(w.daily_capacity_minutes),
+                        None => w.daily_capacity_minutes,
+                    })
+            })
+            .unwrap_or(480)
+            .max(1);
+        let share = match ord.estimated_downtime_minutes {
+            Some(dt_min) if dt_min > 0 && dt_min < wc_daily_cap => {
+                let frac = (Decimal::from(dt_min) / Decimal::from(wc_daily_cap)).min(Decimal::ONE);
+                (eq_share * frac).min(Decimal::ONE)
+            }
+            _ => eq_share,
+        };
         hydrated_pm_outages.push(PmBreakdownOutage {
             order_id: ord.order_id.clone(),
             equipment_id: ord.equipment_id.clone(),
@@ -950,7 +1116,7 @@ impl WhatIfScenario {
 
         let mut scen_v2 = base_v2.clone();
         let mut scen_aps_cfg = base_aps_cfg.clone();
-        apply_deltas_to_v2(&self.deltas, &mut scen_v2, &mut scen_aps_cfg);
+        apply_what_if_deltas_v2(&self.deltas, &mut scen_v2, &mut scen_aps_cfg);
 
         let baseline_mrp = run_mrp_v2(&base_v2)?;
         let scenario_mrp = run_mrp_v2(&scen_v2)?;
@@ -995,6 +1161,73 @@ impl WhatIfScenario {
     }
 }
 
+/// Executes a pure multi-plant SAP PP MRP II (`MrpV2Input`) What-If comparison without ever
+/// downgrading to legacy v1 single-plant stock, returning baseline vs. scenario outputs and [`MrpDiff`].
+pub fn run_what_if_v2_diff(
+    base_input: &MrpV2Input,
+    deltas: &[WhatIfDelta],
+) -> ErpResult<WhatIfResult> {
+    run_what_if_v2_diff_with_aps("what-if-v2", base_input, None, deltas)
+}
+
+/// Executes a pure multi-plant SAP PP MRP II (`MrpV2Input`) + optional finite-capacity APS
+/// What-If comparison, returning baseline vs. scenario outputs and a structured [`MrpDiff`].
+pub fn run_what_if_v2_diff_with_aps(
+    scenario_name: impl Into<String>,
+    base_input: &MrpV2Input,
+    base_aps: Option<&ApsConfig>,
+    deltas: &[WhatIfDelta],
+) -> ErpResult<WhatIfResult> {
+    let mut scen_input = base_input.clone();
+    let mut scen_aps_cfg = base_aps.cloned();
+    apply_what_if_deltas_v2(deltas, &mut scen_input, &mut scen_aps_cfg);
+
+    let baseline_mrp = run_mrp_v2(base_input)?;
+    let scenario_mrp = run_mrp_v2(&scen_input)?;
+
+    let baseline_aps = match base_aps {
+        Some(cfg) => Some(schedule_finite_capacity(
+            base_input.planning_date,
+            cfg,
+            &baseline_mrp.planned_orders,
+            &baseline_mrp.pegging_links,
+        )?),
+        None => None,
+    };
+    let scenario_aps = match &scen_aps_cfg {
+        Some(cfg) => Some(schedule_finite_capacity(
+            scen_input.planning_date,
+            cfg,
+            &scenario_mrp.planned_orders,
+            &scenario_mrp.pegging_links,
+        )?),
+        None => None,
+    };
+
+    let diff = compute_diff(
+        base_input,
+        &scen_input,
+        &baseline_mrp,
+        &scenario_mrp,
+        baseline_aps.as_ref(),
+        scenario_aps.as_ref(),
+    );
+
+    Ok(WhatIfResult {
+        scenario_name: scenario_name.into(),
+        baseline_mrp,
+        scenario_mrp,
+        baseline_aps,
+        scenario_aps,
+        diff,
+        forked_store: None,
+    })
+}
+
+fn matches_receipt_or_po_id(candidate_id: &str, target_id: &str) -> bool {
+    candidate_id == target_id || candidate_id.starts_with(&format!("{target_id}-L"))
+}
+
 fn apply_deltas_to_legacy(
     deltas: &[WhatIfDelta],
     mrp: &mut MrpInput,
@@ -1028,6 +1261,12 @@ fn apply_deltas_to_legacy(
                 start_date,
                 end_date,
                 reduced_capacity_minutes,
+            }
+            | WhatIfDelta::CapacityOutage {
+                work_center_id,
+                start_date,
+                end_date,
+                reduced_capacity_minutes,
             } => {
                 if let Some(cfg) = aps {
                     cfg.set_outage(
@@ -1048,15 +1287,71 @@ fn apply_deltas_to_legacy(
                     .or_insert(Decimal::ZERO);
                 *cur = (*cur + *delta_qty).max(Decimal::ZERO);
             }
-            WhatIfDelta::CancelScheduledReceipt { receipt_id } => {
-                mrp.scheduled_receipts.retain(|r| &r.id != receipt_id);
+            WhatIfDelta::CancelScheduledReceipt { receipt_id }
+            | WhatIfDelta::CancelPo { receipt_id } => {
+                mrp.scheduled_receipts
+                    .retain(|r| !matches_receipt_or_po_id(&r.id, receipt_id));
+            }
+            WhatIfDelta::ReschedulePo {
+                receipt_id,
+                new_due_date,
+            } => {
+                for r in &mut mrp.scheduled_receipts {
+                    if matches_receipt_or_po_id(&r.id, receipt_id) {
+                        r.due_date = *new_due_date;
+                    }
+                }
+            }
+            WhatIfDelta::RescheduleWo {
+                work_order_id,
+                new_due_date,
+                new_start_date,
+            } => {
+                for r in &mut mrp.scheduled_receipts {
+                    if r.id == *work_order_id {
+                        r.due_date = *new_due_date;
+                    }
+                }
+                if let Some(cfg) = aps {
+                    for wo in &mut cfg.open_work_orders {
+                        if wo.id.0 == *work_order_id {
+                            let shift_days = (*new_due_date - wo.planned_due).num_days();
+                            wo.planned_due = *new_due_date;
+                            if let Some(s) = new_start_date {
+                                wo.planned_start = *s;
+                            } else if let Some(shifted) =
+                                wo.planned_start.checked_add_signed(chrono::Duration::days(shift_days))
+                            {
+                                wo.planned_start = shifted;
+                            }
+                        }
+                    }
+                }
+            }
+            WhatIfDelta::DemandShift {
+                demand_id,
+                new_due_date,
+                qty_delta,
+            } => {
+                for dem in &mut mrp.independent_demands {
+                    if dem.id == *demand_id {
+                        if let Some(dt) = new_due_date {
+                            dem.due_date = *dt;
+                        }
+                        if let Some(dq) = qty_delta {
+                            dem.qty = (dem.qty + *dq).max(Decimal::ZERO);
+                        }
+                    }
+                }
             }
             WhatIfDelta::SetPartProfile { .. } => {}
         }
     }
 }
 
-fn apply_deltas_to_v2(
+/// Applies a slice of [`WhatIfDelta`] mutations cleanly to a cloned multi-plant [`MrpV2Input`]
+/// and optional [`ApsConfig`].
+pub fn apply_what_if_deltas_v2(
     deltas: &[WhatIfDelta],
     mrp: &mut MrpV2Input,
     aps: &mut Option<ApsConfig>,
@@ -1083,8 +1378,17 @@ fn apply_deltas_to_v2(
                     }
                 }
             }
-            WhatIfDelta::BomChange(change) => apply_bom_change(change, &mut mrp.bom_edges),
+            WhatIfDelta::BomChange(change) => {
+                apply_bom_change(change, &mut mrp.bom_edges);
+                apply_bom_change_v2(change, &mut mrp.plant_bom_edges, &mut mrp.date_effective_bom);
+            }
             WhatIfDelta::WorkCenterOutage {
+                work_center_id,
+                start_date,
+                end_date,
+                reduced_capacity_minutes,
+            }
+            | WhatIfDelta::CapacityOutage {
                 work_center_id,
                 start_date,
                 end_date,
@@ -1126,8 +1430,75 @@ fn apply_deltas_to_v2(
                     .or_insert(Decimal::ZERO);
                 *cur = (*cur + *delta_qty).max(Decimal::ZERO);
             }
-            WhatIfDelta::CancelScheduledReceipt { receipt_id } => {
-                mrp.scheduled_receipts.retain(|r| &r.id != receipt_id);
+            WhatIfDelta::CancelScheduledReceipt { receipt_id }
+            | WhatIfDelta::CancelPo { receipt_id } => {
+                mrp.scheduled_receipts
+                    .retain(|r| !matches_receipt_or_po_id(&r.id, receipt_id));
+            }
+            WhatIfDelta::ReschedulePo {
+                receipt_id,
+                new_due_date,
+            } => {
+                for r in &mut mrp.scheduled_receipts {
+                    if matches_receipt_or_po_id(&r.id, receipt_id) {
+                        r.due_date = *new_due_date;
+                    }
+                }
+            }
+            WhatIfDelta::RescheduleWo {
+                work_order_id,
+                new_due_date,
+                new_start_date,
+            } => {
+                for r in &mut mrp.scheduled_receipts {
+                    if r.id == *work_order_id {
+                        r.due_date = *new_due_date;
+                    }
+                }
+                for fo in &mut mrp.firmed_planned_orders {
+                    if fo.id == *work_order_id {
+                        let shift_days = (*new_due_date - fo.due_date).num_days();
+                        fo.due_date = *new_due_date;
+                        if let Some(s) = new_start_date {
+                            fo.start_date = *s;
+                        } else if let Some(shifted) =
+                            fo.start_date.checked_add_signed(chrono::Duration::days(shift_days))
+                        {
+                            fo.start_date = shifted;
+                        }
+                    }
+                }
+                if let Some(cfg) = aps {
+                    for wo in &mut cfg.open_work_orders {
+                        if wo.id.0 == *work_order_id {
+                            let shift_days = (*new_due_date - wo.planned_due).num_days();
+                            wo.planned_due = *new_due_date;
+                            if let Some(s) = new_start_date {
+                                wo.planned_start = *s;
+                            } else if let Some(shifted) =
+                                wo.planned_start.checked_add_signed(chrono::Duration::days(shift_days))
+                            {
+                                wo.planned_start = shifted;
+                            }
+                        }
+                    }
+                }
+            }
+            WhatIfDelta::DemandShift {
+                demand_id,
+                new_due_date,
+                qty_delta,
+            } => {
+                for dem in &mut mrp.independent_demands {
+                    if dem.id == *demand_id {
+                        if let Some(dt) = new_due_date {
+                            dem.due_date = *dt;
+                        }
+                        if let Some(dq) = qty_delta {
+                            dem.qty = (dem.qty + *dq).max(Decimal::ZERO);
+                        }
+                    }
+                }
             }
             WhatIfDelta::SetPartProfile {
                 part_id,
@@ -1137,6 +1508,59 @@ fn apply_deltas_to_v2(
                 for p in &mut mrp.parts {
                     if &p.part_id == part_id && &p.plant == plant {
                         p.apply_profile(profile.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_bom_change_v2(
+    change: &BomChangeDelta,
+    plant_bom_edges: &mut Vec<crate::bom::PlantBomEdge>,
+    date_effective_bom: &mut Vec<crate::sap_extensions::DateEffectiveBomEdge>,
+) {
+    match change {
+        BomChangeDelta::AddEdge(_) => {}
+        BomChangeDelta::RemoveEdge { parent, child } => {
+            plant_bom_edges.retain(|e| !(&e.parent == parent && &e.child == child));
+            date_effective_bom.retain(|e| !(&e.parent == parent && &e.child == child));
+        }
+        BomChangeDelta::UpdateQty {
+            parent,
+            child,
+            new_qty_per,
+        } => {
+            for e in plant_bom_edges.iter_mut() {
+                if &e.parent == parent && &e.child == child {
+                    e.qty_per = *new_qty_per;
+                }
+            }
+            for e in date_effective_bom.iter_mut() {
+                if &e.parent == parent && &e.child == child {
+                    e.qty_per = *new_qty_per;
+                }
+            }
+        }
+        BomChangeDelta::SubstituteComponent {
+            parent,
+            old_child,
+            new_child,
+            qty_per,
+        } => {
+            for e in plant_bom_edges.iter_mut() {
+                if &e.parent == parent && &e.child == old_child {
+                    e.child = new_child.clone();
+                    if let Some(q) = qty_per {
+                        e.qty_per = *q;
+                    }
+                }
+            }
+            for e in date_effective_bom.iter_mut() {
+                if &e.parent == parent && &e.child == old_child {
+                    e.child = new_child.clone();
+                    if let Some(q) = qty_per {
+                        e.qty_per = *q;
                     }
                 }
             }
@@ -1317,6 +1741,10 @@ fn root_feasible_dates(
     for plo in &mrp.planned_orders {
         plo_by_id.insert(plo.id.as_str(), plo);
     }
+    let mut rec_by_id: BTreeMap<&str, &ScheduledReceipt> = BTreeMap::new();
+    for rec in &input.scheduled_receipts {
+        rec_by_id.insert(rec.id.as_str(), rec);
+    }
 
     let mut result: BTreeMap<String, (NaiveDate, String)> = BTreeMap::new();
     for dem in &input.independent_demands {
@@ -1355,6 +1783,25 @@ fn root_feasible_dates(
                                     ctp.bottleneck_work_center, plo.part_id, plo.id, ctp.ctp_date
                                 );
                             }
+                        }
+                    }
+                }
+            } else if let Some(rec) = rec_by_id.get(link.planned_order_id.as_str()) {
+                if rec.due_date > dem.due_date && rec.due_date > feasible {
+                    feasible = rec.due_date;
+                    cause = format!(
+                        "Late scheduled receipt '{}' ({}) arriving {} after due {}",
+                        rec.id, rec.part_id, rec.due_date, dem.due_date
+                    );
+                }
+                if let Some(sched) = aps {
+                    if let Some(ctp) = sched.order_ctps.get(&rec.id) {
+                        if ctp.ctp_date > dem.due_date && ctp.ctp_date > feasible {
+                            feasible = ctp.ctp_date;
+                            cause = format!(
+                                "Work order '{}' ({}) finite CTP {} past due {}",
+                                rec.id, rec.part_id, ctp.ctp_date, dem.due_date
+                            );
                         }
                     }
                 }

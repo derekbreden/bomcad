@@ -23,6 +23,17 @@ impl FiscalPeriod {
         Ok(Self { year, period })
     }
 
+    /// Extended fiscal period constructor supporting SAP balance carryforward (`0`),
+    /// regular months (`1..=12`), and SAP K4/V3 special adjustment periods (`13..=16`).
+    pub fn new_extended(year: i32, period: u8) -> ErpResult<Self> {
+        if period > 16 {
+            return Err(ErpError::Validation(format!(
+                "extended fiscal period must be 0..=16, got {period}"
+            )));
+        }
+        Ok(Self { year, period })
+    }
+
     pub fn from_date(date: NaiveDate) -> Self {
         Self {
             year: date.year(),
@@ -65,14 +76,31 @@ impl BusinessCalendar {
         }
     }
 
+    pub fn standard_6day(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            workdays: [1, 2, 3, 4, 5, 6].into_iter().collect(),
+            holidays: BTreeSet::new(),
+        }
+    }
+
+    pub fn standard_7day(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            workdays: [1, 2, 3, 4, 5, 6, 7].into_iter().collect(),
+            holidays: BTreeSet::new(),
+        }
+    }
+
     pub fn for_country(country_iso2: &str, year: i32) -> Self {
-        let mut cal = Self::standard_mon_fri(format!("{country_iso2}-{year}"));
+        let norm_country = country_iso2.trim().to_ascii_uppercase();
+        let mut cal = Self::standard_mon_fri(format!("{norm_country}-{year}"));
         let mut add_holiday = |m, day| {
             if let Some(date) = NaiveDate::from_ymd_opt(year, m, day) {
                 cal.holidays.insert(date);
             }
         };
-        match country_iso2 {
+        match norm_country.as_str() {
             "US" => {
                 for (m, day) in [(1, 1), (7, 4), (11, 26), (12, 25)] {
                     add_holiday(m, day);
@@ -83,12 +111,70 @@ impl BusinessCalendar {
                     add_holiday(m, day);
                 }
             }
+            "NO" => {
+                for (m, day) in [(1, 1), (5, 1), (5, 17), (12, 25), (12, 26)] {
+                    add_holiday(m, day);
+                }
+            }
             "MX" => {
                 for (m, day) in [(1, 1), (5, 1), (9, 16), (12, 25)] {
                     add_holiday(m, day);
                 }
             }
             _ => {}
+        }
+        cal
+    }
+
+    /// Resolves a plant factory calendar from `calendar_code` (e.g. `"STD"`, `"5DAY"`, `"6DAY"`,
+    /// `"7DAY"`, `"US"`, `"DE"`, `"NO"`, `"MX"`, `"US-6DAY"`, `"DE-STD"`) combined with
+    /// `country_iso2` and `year`.
+    pub fn from_code(calendar_code: &str, country_iso2: &str, year: i32) -> Self {
+        let code_upper = calendar_code.trim().to_ascii_uppercase();
+        let country_upper = country_iso2.trim().to_ascii_uppercase();
+
+        let inferred_country = if !country_upper.is_empty() {
+            country_upper.as_str()
+        } else if code_upper == "US" || code_upper.starts_with("US-") || code_upper.starts_with("US_") {
+            "US"
+        } else if code_upper == "DE" || code_upper.starts_with("DE-") || code_upper.starts_with("DE_") {
+            "DE"
+        } else if code_upper == "NO" || code_upper.starts_with("NO-") || code_upper.starts_with("NO_") {
+            "NO"
+        } else if code_upper == "MX" || code_upper.starts_with("MX-") || code_upper.starts_with("MX_") {
+            "MX"
+        } else {
+            ""
+        };
+
+        let is_7day = code_upper.contains("7DAY")
+            || code_upper.contains("7D")
+            || code_upper.contains("24X7")
+            || code_upper.contains("CONTINUOUS");
+        let is_6day = !is_7day && (code_upper.contains("6DAY") || code_upper.contains("6D"));
+
+        let cal_id = if code_upper.is_empty() {
+            format!(
+                "{}-{year}",
+                if inferred_country.is_empty() { "STD" } else { inferred_country }
+            )
+        } else {
+            format!("{code_upper}-{year}")
+        };
+
+        if is_7day {
+            return Self::standard_7day(cal_id);
+        }
+
+        let mut cal = if inferred_country.is_empty() {
+            Self::standard_mon_fri(cal_id.clone())
+        } else {
+            let mut c = Self::for_country(inferred_country, year);
+            c.id = cal_id;
+            c
+        };
+        if is_6day {
+            cal.workdays.insert(6);
         }
         cal
     }
@@ -161,5 +247,57 @@ impl BusinessCalendar {
             }
         }
         count * sign
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fiscal_period_new_and_extended_bounds() {
+        assert!(FiscalPeriod::new(2026, 0).is_err());
+        assert!(FiscalPeriod::new(2026, 1).is_ok());
+        assert!(FiscalPeriod::new(2026, 13).is_ok());
+        assert!(FiscalPeriod::new(2026, 14).is_err());
+
+        for p in 0..=16u8 {
+            let fp = FiscalPeriod::new_extended(2026, p).expect("0..=16 valid");
+            assert_eq!(fp.period, p);
+        }
+        assert!(FiscalPeriod::new_extended(2026, 17).is_err());
+    }
+
+    #[test]
+    fn business_calendar_from_code_variants() {
+        let sat = NaiveDate::from_ymd_opt(2026, 5, 16).unwrap();
+        let sun = NaiveDate::from_ymd_opt(2026, 5, 17).unwrap();
+        let mon = NaiveDate::from_ymd_opt(2026, 5, 18).unwrap();
+        let no_const_day = NaiveDate::from_ymd_opt(2026, 5, 17).unwrap();
+        let de_unity = NaiveDate::from_ymd_opt(2026, 10, 3).unwrap();
+        let us_july4 = NaiveDate::from_ymd_opt(2026, 7, 4).unwrap();
+        let us_jan1 = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+
+        let cal_us = BusinessCalendar::from_code("STD", "US", 2026);
+        assert!(cal_us.is_working_day(mon));
+        assert!(!cal_us.is_working_day(sat));
+        assert!(!cal_us.is_working_day(us_jan1));
+        assert!(!cal_us.is_working_day(us_july4));
+
+        let cal_de = BusinessCalendar::from_code("DE", "", 2026);
+        assert!(!cal_de.is_working_day(de_unity));
+
+        let cal_no = BusinessCalendar::from_code("NO", "NO", 2026);
+        assert!(cal_no.holidays.contains(&no_const_day));
+
+        let cal_6d = BusinessCalendar::from_code("6DAY", "US", 2026);
+        assert!(cal_6d.is_working_day(sat));
+        assert!(!cal_6d.is_working_day(sun));
+        assert!(!cal_6d.is_working_day(us_jan1));
+
+        let cal_7d = BusinessCalendar::from_code("7DAY", "US", 2026);
+        assert!(cal_7d.is_working_day(sat));
+        assert!(cal_7d.is_working_day(sun));
+        assert!(cal_7d.is_working_day(us_jan1));
     }
 }

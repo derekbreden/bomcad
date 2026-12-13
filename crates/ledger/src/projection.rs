@@ -9,10 +9,13 @@ use bomcad_erp_core::{
     JournalEntry, LotId, PartId, PlantId, SerialNo, StorageLocation, Unit, WbsId, accounts,
 };
 
-use crate::remnants::{RemnantCutPayload, RemnantReceivedPayload, RemnantScrappedPayload};
+use crate::remnants::{
+    BarRemnantRecord, RemnantCutPayload, RemnantLedger, RemnantReceivedPayload,
+    RemnantReturnedPayload, RemnantScrappedPayload, RemnantStatus,
+};
 use crate::types::{
-    CostLayer, InventoryClass, LayerDelta, MovementType, ReservationDelta, StockBucket,
-    StockEventPayload, StockKey, ValuationMethod,
+    BatchDates, BatchDatesRecordedPayload, CostLayer, InventoryClass, LayerDelta, MovementType,
+    ReservationDelta, StockBucket, StockEventPayload, StockKey, ValuationMethod,
 };
 
 /// Projected balance and open cost layers for a single [`StockKey`].
@@ -215,11 +218,30 @@ pub struct SerialGenealogy {
     pub downstream_serials: BTreeSet<SerialNo>,
 }
 
+/// Unified inventory view row combining standard [`StockPosition`] balances and active
+/// bar-stock [`BarRemnantRecord`] remnants for `GET /ledger/stock` and valuation reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UnifiedStockPositionView {
+    Standard {
+        position: StockPosition,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch_dates: Option<BatchDates>,
+    },
+    BarRemnant {
+        remnant: BarRemnantRecord,
+    },
+}
+
 /// Projected MATDOC + ACDOCA inventory & valuation state for one company.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StockLedger {
     pub company: CompanyCode,
     positions: BTreeMap<StockKey, StockPosition>,
+    /// Batch shelf-life / manufacture dates (`MCHA-VFDAT` / `MCHA-HSDAT`) stored outside
+    /// [`StockKey`] per R9 so existing 7-tuple `StockKey` struct literals stay unchanged.
+    pub batch_dates: BTreeMap<(CompanyCode, PlantId, PartId, LotId), BatchDates>,
+    remnants: RemnantLedger,
     wip_by_order: BTreeMap<String, Decimal>,
     remnant_raw_value: Decimal,
     gl_balances: BTreeMap<AccountCode, Decimal>,
@@ -249,6 +271,8 @@ impl StockLedger {
         let mut ledger = Self {
             company: company.clone(),
             positions: BTreeMap::new(),
+            batch_dates: BTreeMap::new(),
+            remnants: RemnantLedger::default(),
             wip_by_order: BTreeMap::new(),
             remnant_raw_value: Decimal::ZERO,
             gl_balances: BTreeMap::new(),
@@ -268,13 +292,56 @@ impl StockLedger {
         if ev.company != self.company {
             return Ok(());
         }
-        if ev.aggregate_type == "stock" && ev.event_type.starts_with("stock.") {
+        if ev.aggregate_type == "stock" && ev.event_type == "stock.batch_dates_recorded" {
+            let p: BatchDatesRecordedPayload = serde_json::from_value(ev.payload.clone())?;
+            self.record_batch_dates(
+                p.company,
+                p.plant,
+                p.part_id,
+                p.lot_id,
+                BatchDates {
+                    vfdat: p.vfdat,
+                    hsdat: p.hsdat,
+                },
+            );
+        } else if ev.aggregate_type == "stock" && ev.event_type.starts_with("stock.") {
             if let Some(target) = ev.reverses {
                 self.reversed_event_ids.insert(target);
             }
+            // Extract optional SAP MCHA batch dates (`vfdat` / `hsdat`) from raw JSON if attached.
+            let vfdat = ev
+                .payload
+                .get("vfdat")
+                .and_then(|v| v.as_str())
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+            let hsdat = ev
+                .payload
+                .get("hsdat")
+                .and_then(|v| v.as_str())
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
             let payload: StockEventPayload = serde_json::from_value(ev.payload.clone())?;
+            if (vfdat.is_some() || hsdat.is_some())
+                && let Some(lot_id) = payload.lot_id.clone()
+            {
+                let plant = payload
+                    .dest_key
+                    .as_ref()
+                    .or(payload.source_key.as_ref())
+                    .map(|k| k.plant.clone())
+                    .or_else(|| ev.plant.clone());
+                if let Some(plant) = plant {
+                    self.record_batch_dates(
+                        ev.company.clone(),
+                        plant,
+                        payload.part_id.clone(),
+                        lot_id,
+                        BatchDates { vfdat, hsdat },
+                    );
+                }
+            }
             self.apply_stock_event(ev, payload);
         } else if ev.aggregate_type == "remnant" {
+            self.remnants.apply_envelope(ev)?;
             match ev.event_type.as_str() {
                 "stock.remnant_received" => {
                     let p: RemnantReceivedPayload = serde_json::from_value(ev.payload.clone())?;
@@ -288,6 +355,11 @@ impl StockLedger {
                 "stock.remnant_scrapped" => {
                     let p: RemnantScrappedPayload = serde_json::from_value(ev.payload.clone())?;
                     self.remnant_raw_value -= p.scrapped_value;
+                }
+                "stock.remnant_returned" => {
+                    let p: RemnantReturnedPayload = serde_json::from_value(ev.payload.clone())?;
+                    self.remnant_raw_value += p.credit_value;
+                    *self.wip_by_order.entry(p.order_id).or_insert(Decimal::ZERO) -= p.credit_value;
                 }
                 _ => {}
             }
@@ -445,6 +517,136 @@ impl StockLedger {
             .get(key)
             .map(|p| p.available())
             .unwrap_or(Decimal::ZERO)
+    }
+
+    /// Records or merges SAP `MCHA` batch expiry (`VFDAT`) and manufacture (`HSDAT`) dates in
+    /// the [`StockLedger::batch_dates`] side-map without altering [`StockKey`].
+    pub fn record_batch_dates(
+        &mut self,
+        company: CompanyCode,
+        plant: PlantId,
+        part_id: PartId,
+        lot_id: LotId,
+        dates: BatchDates,
+    ) {
+        let entry = self
+            .batch_dates
+            .entry((company, plant, part_id, lot_id))
+            .or_default();
+        if dates.vfdat.is_some() {
+            entry.vfdat = dates.vfdat;
+        }
+        if dates.hsdat.is_some() {
+            entry.hsdat = dates.hsdat;
+        }
+    }
+
+    /// Looks up recorded batch shelf-life / manufacture dates for `(company, plant, part_id, lot_id)`.
+    pub fn batch_dates_for(
+        &self,
+        company: &CompanyCode,
+        plant: &PlantId,
+        part_id: &PartId,
+        lot_id: &LotId,
+    ) -> Option<&BatchDates> {
+        self.batch_dates
+            .get(&(company.clone(), plant.clone(), part_id.clone(), lot_id.clone()))
+    }
+
+    /// Returns `true` if `key` satisfies shelf-life (`VFDAT` + `MHDRZ`) on `date`.
+    /// Non-lot-tracked keys and lots without a recorded `vfdat` are treated as non-expiring.
+    pub fn is_key_usable_on_date(
+        &self,
+        key: &StockKey,
+        date: NaiveDate,
+        min_remaining_days: u32,
+    ) -> bool {
+        let Some(lot_id) = &key.lot_id else {
+            return true;
+        };
+        match self.batch_dates_for(&key.company, &key.plant, &key.part_id, lot_id) {
+            Some(dates) => dates.is_usable_on(date, min_remaining_days),
+            None => true,
+        }
+    }
+
+    /// Returns the usable available quantity for `key` on `date` requiring at least
+    /// `min_remaining_days` (`MARA-MHDRZ`) remaining shelf life before `VFDAT`.
+    /// Expired or insufficient-shelf-life batches return `0`.
+    pub fn usable_on_date_with_mhdrz(
+        &self,
+        key: &StockKey,
+        date: NaiveDate,
+        min_remaining_days: u32,
+    ) -> Decimal {
+        if !self.is_key_usable_on_date(key, date, min_remaining_days) {
+            return Decimal::ZERO;
+        }
+        self.available(key)
+    }
+
+    /// Aggregates usable unrestricted available stock for `part_id` (optionally filtered by `plant`)
+    /// on `date` enforcing `min_remaining_days` (`MHDRZ`) against recorded `VFDAT` batch dates.
+    pub fn available_for_part_on_date(
+        &self,
+        part_id: &PartId,
+        plant: Option<&PlantId>,
+        date: NaiveDate,
+        min_remaining_days: u32,
+    ) -> Decimal {
+        self.positions
+            .values()
+            .filter(|p| {
+                &p.key.part_id == part_id
+                    && plant.is_none_or(|pl| &p.key.plant == pl)
+                    && matches!(p.key.bucket, StockBucket::Unrestricted)
+            })
+            .fold(Decimal::ZERO, |acc, p| {
+                acc + self.usable_on_date_with_mhdrz(&p.key, date, min_remaining_days)
+            })
+    }
+
+    /// Accesses the unified [`RemnantLedger`] projected alongside standard [`StockPosition`]s.
+    pub fn remnants(&self) -> &RemnantLedger {
+        &self.remnants
+    }
+
+    /// Returns all currently `Available` bar-stock remnants projected in this company ledger.
+    pub fn active_remnants(&self) -> Vec<&BarRemnantRecord> {
+        self.remnants
+            .all()
+            .filter(|r| r.status == RemnantStatus::Available)
+            .collect()
+    }
+
+    /// Total projected Raw Inventory (`1300`) value held in active bar-stock remnants.
+    pub fn remnant_raw_value(&self) -> Decimal {
+        self.remnant_raw_value
+    }
+
+    /// Returns a unified view of all non-zero standard stock positions plus active (`Available`)
+    /// bar-stock remnants so inventory queries (`GET /ledger/stock`) surface both seamlessly.
+    pub fn unified_stock_positions(&self) -> Vec<UnifiedStockPositionView> {
+        let mut out: Vec<UnifiedStockPositionView> = self
+            .non_zero_positions()
+            .map(|pos| {
+                let batch_dates = pos.key.lot_id.as_ref().and_then(|lot| {
+                    self.batch_dates_for(&pos.key.company, &pos.key.plant, &pos.key.part_id, lot)
+                        .cloned()
+                });
+                UnifiedStockPositionView::Standard {
+                    position: pos.clone(),
+                    batch_dates,
+                }
+            })
+            .collect();
+
+        for rem in self.active_remnants() {
+            out.push(UnifiedStockPositionView::BarRemnant {
+                remnant: rem.clone(),
+            });
+        }
+        out
     }
 
     pub fn fifo_layers(&self, key: &StockKey) -> &[CostLayer] {
@@ -844,7 +1046,7 @@ impl StockLedger {
                     MovementType::GoodsIssueToOrder => {
                         issued_to_orders.insert(oid.clone());
                     }
-                    MovementType::GoodsReceiptFromOrder => {
+                    MovementType::GoodsReceiptFromOrder | MovementType::ByProductReceipt531 => {
                         produced_from_orders.insert(oid.clone());
                     }
                     _ => {}
@@ -915,7 +1117,7 @@ impl StockLedger {
                         issued_to_orders.insert(oid.clone());
                         last_terminal_status = Some(SerialStatus::IssuedToOrder { order_id: oid });
                     }
-                    MovementType::GoodsReceiptFromOrder => {
+                    MovementType::GoodsReceiptFromOrder | MovementType::ByProductReceipt531 => {
                         if let Some(oid) = &payload.order_id {
                             produced_from_orders.insert(oid.clone());
                         }
@@ -1008,7 +1210,10 @@ impl StockLedger {
             if self.reversed_event_ids.contains(&env.id) {
                 continue;
             }
-            if payload.movement_type == MovementType::GoodsReceiptFromOrder {
+            if matches!(
+                payload.movement_type,
+                MovementType::GoodsReceiptFromOrder | MovementType::ByProductReceipt531
+            ) {
                 let oid = payload
                     .order_id
                     .as_ref()
@@ -1418,5 +1623,299 @@ mod tests {
             !recon_bad.is_reconciled,
             "offsetting 1300 vs 1320 mismatch must fail per-account reconciliation"
         );
+    }
+
+    #[test]
+    fn batch_dates_side_map_enforces_vfdat_and_mhdrz_without_changing_stock_key() {
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("admin");
+        let co = CompanyCode::new("US01");
+        let pl = PlantId::new("P-US01");
+        let sl = StorageLocation::new("RM-01");
+        let epoxy = PartId::new("ADH-EPOXY-9396");
+        let lot_expiring = LotId::new("LOT-EXP-01");
+        let lot_fresh = LotId::new("LOT-FRESH-02");
+
+        let policy = LedgerPolicy::new(Currency::USD).with_part(PartValuationConfig::new(
+            epoxy.clone(),
+            Unit::Ea,
+            ValuationMethod::Fifo,
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+
+        for (lot, qty) in [(&lot_expiring, "5"), (&lot_fresh, "8")] {
+            let mut req = MovementRequest::goods_receipt_po(
+                co.clone(),
+                pl.clone(),
+                sl.clone(),
+                epoxy.clone(),
+                Qty::new(dec(qty), Unit::Ea),
+                dec("45.00"),
+                d(2026, 3, 1),
+                format!("PO-{lot}"),
+            );
+            req.lot_id = Some(lot.clone());
+            LedgerService::post_movement(&store, &admin, &policy, req).unwrap();
+        }
+
+        LedgerService::record_batch_dates(
+            &store,
+            &admin,
+            "test",
+            co.clone(),
+            pl.clone(),
+            epoxy.clone(),
+            lot_expiring.clone(),
+            BatchDates::new(Some(d(2026, 4, 20)), Some(d(2026, 1, 20))),
+            d(2026, 3, 1),
+        )
+        .unwrap();
+        LedgerService::record_batch_dates(
+            &store,
+            &admin,
+            "test",
+            co.clone(),
+            pl.clone(),
+            epoxy.clone(),
+            lot_fresh.clone(),
+            BatchDates::new(Some(d(2026, 9, 15)), Some(d(2026, 2, 15))),
+            d(2026, 3, 1),
+        )
+        .unwrap();
+
+        let ledger = StockLedger::project(&store, &co).unwrap();
+        let key_exp = StockKey::new(
+            co.clone(),
+            pl.clone(),
+            sl.clone(),
+            epoxy.clone(),
+            StockBucket::Unrestricted,
+            Some(lot_expiring),
+            None,
+        );
+        let key_fresh = StockKey::new(
+            co.clone(),
+            pl.clone(),
+            sl,
+            epoxy.clone(),
+            StockBucket::Unrestricted,
+            Some(lot_fresh),
+            None,
+        );
+
+        // On 2026-04-01 with MHDRZ=30d, lot_expiring only has 19 days left -> 0 usable!
+        assert_eq!(
+            ledger.usable_on_date_with_mhdrz(&key_exp, d(2026, 4, 1), 30),
+            Decimal::ZERO
+        );
+        assert_eq!(
+            ledger.usable_on_date_with_mhdrz(&key_exp, d(2026, 4, 1), 15),
+            dec("5")
+        );
+        assert_eq!(
+            ledger.usable_on_date_with_mhdrz(&key_fresh, d(2026, 4, 1), 30),
+            dec("8")
+        );
+        assert_eq!(
+            ledger.available_for_part_on_date(&epoxy, Some(&pl), d(2026, 4, 1), 30),
+            dec("8")
+        );
+        assert_eq!(
+            ledger.available_for_part_on_date(&epoxy, Some(&pl), d(2026, 4, 1), 10),
+            dec("13")
+        );
+    }
+
+    #[test]
+    fn by_product_receipt_531_credits_wip_and_reconciles_and_reverses() {
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("admin");
+        let co = CompanyCode::new("US01");
+        let pl = PlantId::new("P-US01");
+        let sl = StorageLocation::new("RM-01");
+        let billet = PartId::new("RAW-TI64-BILLET");
+        let swarf = PartId::new("BYPROD-TI64-SWARF");
+
+        let policy = LedgerPolicy::new(Currency::USD)
+            .with_part(PartValuationConfig::new(
+                billet.clone(),
+                Unit::Ea,
+                ValuationMethod::Fifo,
+                InventoryClass::Raw,
+                Currency::USD,
+            ))
+            .with_part(PartValuationConfig::new(
+                swarf.clone(),
+                Unit::Kg,
+                ValuationMethod::MovingAverage,
+                InventoryClass::Raw,
+                Currency::USD,
+            ));
+
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                co.clone(),
+                pl.clone(),
+                sl.clone(),
+                billet.clone(),
+                Qty::new(dec("1"), Unit::Ea),
+                dec("400.00"),
+                d(2026, 3, 2),
+                "PO-TI-1",
+            ),
+        )
+        .unwrap();
+
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_issue_to_order(
+                co.clone(),
+                pl.clone(),
+                sl.clone(),
+                billet,
+                Qty::new(dec("1"), Unit::Ea),
+                d(2026, 3, 3),
+                "WO-531",
+            ),
+        )
+        .unwrap();
+
+        let bp = LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::by_product_receipt_531(
+                co.clone(),
+                pl.clone(),
+                sl.clone(),
+                swarf.clone(),
+                Qty::new(dec("4.5"), Unit::Kg),
+                dec("12.00"),
+                d(2026, 3, 4),
+                "WO-531",
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(bp.total_value.amount, dec("54.00"));
+        let ledger = StockLedger::project(&store, &co).unwrap();
+        assert_eq!(ledger.wip_balance_for_order("WO-531"), dec("346.00"));
+        assert_eq!(ledger.gl_balance(accounts::INVENTORY_RAW), dec("54.00"));
+        assert_eq!(ledger.gl_balance(accounts::INVENTORY_WIP), dec("346.00"));
+        assert!(ledger.reconcile().is_reconciled);
+
+        // Reversal cleanly restores WIP to $400.00 and clears swarf stock.
+        LedgerService::reverse_movement(
+            &store,
+            &admin,
+            bp.stock_event_id,
+            "scale calibration error",
+            d(2026, 3, 5),
+        )
+        .unwrap();
+        let after_rev = StockLedger::project(&store, &co).unwrap();
+        assert_eq!(after_rev.wip_balance_for_order("WO-531"), dec("400.00"));
+        assert_eq!(after_rev.gl_balance(accounts::INVENTORY_RAW), Decimal::ZERO);
+        assert!(after_rev.reconcile().is_reconciled);
+    }
+
+    #[test]
+    fn remnant_return_and_unified_stock_ledger_reconcile_to_zero() {
+        use crate::remnants::{
+            CrossSection, CutBlanksRequest, ReceiveBarRequest, RemnantService, ReturnRemnantRequest,
+        };
+
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("admin");
+        let co = CompanyCode::new("US01");
+        let pl = PlantId::new("P-US01");
+        let bar_part = PartId::new("BAR-7075-3IN");
+
+        RemnantService::receive_bar(
+            &store,
+            &admin,
+            "test",
+            ReceiveBarRequest {
+                remnant_id: "REM-7075-01".into(),
+                company: co.clone(),
+                plant: pl.clone(),
+                part_id: bar_part.clone(),
+                alloy: "7075-T6".into(),
+                cross_section: CrossSection::Round {
+                    diameter_in: dec("3.0"),
+                },
+                original_length_in: dec("72.0"),
+                min_usable_length_in: dec("6.0"),
+                saw_kerf_in: dec("0.125"),
+                unit_cost_per_in: dec("4.00"),
+                currency: Currency::USD,
+                heat_number: "HT-7075-991".into(),
+                dfars_melt_country: Some("USA".into()),
+                mtr_attachment_id: Some("MTR-991".into()),
+                lot_id: Some(LotId::new("LOT-HT-991")),
+                rack_location: "RACK-A1".into(),
+                posting_date: d(2026, 3, 1),
+                reference: "PO-BAR-1".into(),
+            },
+        )
+        .unwrap();
+
+        RemnantService::cut_blanks(
+            &store,
+            &admin,
+            "test",
+            CutBlanksRequest {
+                company: co.clone(),
+                remnant_id: "REM-7075-01".into(),
+                order_id: "WO-7075-1".into(),
+                blank_count: 4,
+                blank_length_in: dec("4.875"),
+                saw_kerf_override_in: None,
+                posting_date: d(2026, 3, 2),
+                reference: "CUT-WO-7075-1".into(),
+                wbs_id: None,
+                cost_center: None,
+            },
+        )
+        .unwrap();
+
+        // Return 5.0 inches back from WO-7075-1 ($20.00 WIP credit -> Raw Inventory).
+        let ret = RemnantService::return_remnant(
+            &store,
+            &admin,
+            "test",
+            ReturnRemnantRequest {
+                company: co.clone(),
+                remnant_id: "REM-7075-01".into(),
+                order_id: "WO-7075-1".into(),
+                returned_length_in: dec("5.0"),
+                unit_cost_per_in_override: None,
+                posting_date: d(2026, 3, 3),
+                reference: "RET-WO-7075-1".into(),
+                wbs_id: None,
+                rack_location_override: Some("RACK-A2".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(ret.credit_value.amount, dec("20.00"));
+        assert_eq!(ret.remnant.remaining_length_in, dec("57.0"));
+
+        let ledger = StockLedger::project(&store, &co).unwrap();
+        assert!(ledger.reconcile().is_reconciled);
+        assert_eq!(ledger.wip_balance_for_order("WO-7075-1"), dec("60.00"));
+        assert_eq!(ledger.remnant_raw_value(), dec("228.00"));
+        assert_eq!(ledger.active_remnants().len(), 1);
+        assert_eq!(ledger.active_remnants()[0].rack_location, "RACK-A2");
+        let unified = ledger.unified_stock_positions();
+        assert!(unified.iter().any(|u| matches!(
+            u,
+            UnifiedStockPositionView::BarRemnant { remnant } if remnant.remnant_id == "REM-7075-01"
+        )));
     }
 }

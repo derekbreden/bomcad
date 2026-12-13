@@ -93,7 +93,7 @@ pub struct CsvColumnMap {
 pub struct ImportStatementRequest {
     pub account_code: String,
     pub format: StatementFormat,
-    #[serde(default)]
+    #[serde(default, alias = "filename")]
     pub source_label: String,
     /// Optional explicit sign convention (auto-inferred from account role / OFX envelope).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,7 +151,7 @@ impl ImportStatementRequest {
 pub struct ImportStatementOptionsRequest {
     pub account_code: String,
     pub format: StatementFormat,
-    #[serde(default)]
+    #[serde(default, alias = "filename")]
     pub source_label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_convention: Option<StatementSignConvention>,
@@ -695,8 +695,10 @@ pub fn is_account_reconcilable(acct: &BooksAccount) -> bool {
 /// Returns `true` when `acct` represents a liability financing account (Credit Card, Operating LOC, Loan)
 /// whose natural GL balance is credit-positive.
 fn is_liability_statement_account(acct: &BooksAccount) -> bool {
-    matches!(acct.role, AccountRole::CreditCard)
-        || acct.account_type == AccountType::Liability
+    matches!(
+        acct.role,
+        AccountRole::CreditCard | AccountRole::OperatingLoc | AccountRole::LoanPayable
+    ) || acct.account_type == AccountType::Liability
         || matches!(
             acct.code.as_str(),
             accounts::CREDIT_CARD | accounts::OPERATING_LOC | accounts::LOANS_PAYABLE
@@ -4619,5 +4621,15 @@ DATA:OFXSGML
             accts_jul.iter().find(|a| a.code.as_str() == "6400").unwrap().balance,
             dec("159.20")
         );
+
+        // C9: Verify `filename` serde alias maps to `source_label` cleanly!
+        let parsed: ImportStatementOptionsRequest = serde_json::from_value(serde_json::json!({
+            "account_code": "1100",
+            "format": "csv",
+            "filename": "chase-2026-07.csv",
+            "raw_content": "Date,Description,Amount\n07/01/2026,Test,-10.00\n"
+        }))
+        .unwrap();
+        assert_eq!(parsed.source_label, "chase-2026-07.csv");
     }
 }

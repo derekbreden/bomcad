@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { attemptLoopbackExchange, bomcadApi } from "./api/client";
 import { useTenantEventStream } from "./api/sse";
+import { useQueryErrorToast } from "./api/useQueryErrorToast";
 import { AuthModal } from "./components/AuthModal";
 import { CommandPalette } from "./components/CommandPalette";
 import { CreateTenantModal } from "./components/CreateTenantModal";
@@ -31,7 +32,14 @@ import { ReportsCpaView } from "./areas/books/ReportsCpaView";
 import { AssetsLoansTaxView } from "./areas/books/AssetsLoansTaxView";
 import { DEMO_PROPOSALS, DEMO_QUALITY_CERTS } from "./data/demoWorkspace";
 import { useOfflineSync } from "./offline/useOfflineSync";
-import { AppStateProvider, useAppState } from "./state/AppStateContext";
+import {
+  AppStateProvider,
+  buildHanaMetaFromCoverage,
+  useAppState,
+} from "./state/AppStateContext";
+import type { TenantSummary } from "./types/domain";
+
+const HANA_PROBE_IGNORE_STATUSES = [404, 401];
 
 function WorkspaceShell() {
   const {
@@ -39,10 +47,13 @@ function WorkspaceShell() {
     sidebarOpen,
     inspectorOpen,
     activeTenant,
+    activeTenantObj,
     setTenants,
     setActiveTenant,
+    setLiveHanaMetaForTenant,
     isLiveServerConnected,
     setIsLiveServerConnected,
+    authUser,
     setAuthUser,
     handleDeepLink,
   } = useAppState();
@@ -51,37 +62,101 @@ function WorkspaceShell() {
     () => DEMO_PROPOSALS.filter((p) => p.status === "verified").length,
   );
 
+  const liveAuthenticated = isLiveServerConnected && Boolean(authUser) && Boolean(activeTenant);
+
   const liveOverviewQuery = useQuery({
     queryKey: ["shell-overview", activeTenant],
     queryFn: () => bomcadApi.getOverview(activeTenant),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const liveProposalsCountQuery = useQuery({
     queryKey: ["proposals-badge", activeTenant],
     queryFn: () => bomcadApi.listProposals(activeTenant),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
+  // Dynamic HANA detection probe (T8): skip spurious 404 probes on live tenants whose
+  // GET /tenants summary reports `has_hana_sandbox: false`, while keeping probes active
+  // for HANA tenants (`true`) and mocked-live tests (`undefined`).
+  const shouldProbeHana = liveAuthenticated && activeTenantObj?.has_hana_sandbox !== false;
+  const hanaCoverageQuery = useQuery({
+    queryKey: ["hana-coverage", activeTenant],
+    queryFn: () => bomcadApi.getHanaCoverage(activeTenant),
+    enabled: shouldProbeHana,
+    retry: false,
+  });
+
+  useQueryErrorToast("SAP HANA coverage probe", hanaCoverageQuery.error, shouldProbeHana, {
+    ignoreStatuses: HANA_PROBE_IGNORE_STATUSES,
+  });
+
+  useEffect(() => {
+    if (!liveAuthenticated) {
+      setLiveHanaMetaForTenant(activeTenant, null);
+      return;
+    }
+    if (hanaCoverageQuery.data) {
+      const meta = buildHanaMetaFromCoverage(
+        hanaCoverageQuery.data,
+        activeTenant,
+        activeTenantObj?.companies ?? [],
+      );
+      setLiveHanaMetaForTenant(activeTenant, meta.active ? meta : null);
+    } else if (hanaCoverageQuery.isError) {
+      setLiveHanaMetaForTenant(activeTenant, null);
+    }
+  }, [
+    activeTenant,
+    activeTenantObj,
+    hanaCoverageQuery.data,
+    hanaCoverageQuery.isError,
+    liveAuthenticated,
+    setLiveHanaMetaForTenant,
+  ]);
+
   useEffect(() => {
     if (!isLiveServerConnected) return;
-    if (liveProposalsCountQuery.data?.proposals) {
+    if (Array.isArray(liveProposalsCountQuery.data?.proposals)) {
       const count = liveProposalsCountQuery.data.proposals.filter((p) => {
         const st = String(p.status ?? "").toLowerCase();
         return st === "verified" || st === "pending_approval";
       }).length;
       setPendingReviewCount(count);
+    } else if (liveOverviewQuery.data) {
+      const count = Number(
+        liveOverviewQuery.data.proposals?.pending_count ??
+          liveOverviewQuery.data.verified_proposals ??
+          liveOverviewQuery.data.pending_proposals ??
+          0,
+      );
+      setPendingReviewCount(Number.isFinite(count) ? count : 0);
     }
-  }, [isLiveServerConnected, liveProposalsCountQuery.data]);
+  }, [isLiveServerConnected, liveProposalsCountQuery.data, liveOverviewQuery.data]);
+
+  const effectivePendingReviewCount = isLiveServerConnected
+    ? Array.isArray(liveProposalsCountQuery.data?.proposals)
+      ? pendingReviewCount
+      : Number(
+          liveOverviewQuery.data?.proposals?.pending_count ??
+            liveOverviewQuery.data?.verified_proposals ??
+            liveOverviewQuery.data?.pending_proposals ??
+            0,
+        )
+    : pendingReviewCount;
 
   const cocBlockedCount = isLiveServerConnected
-    ? Number(liveOverviewQuery.data?.coc_blocked_count ?? 0)
+    ? Number(
+        liveOverviewQuery.data?.quality?.coc_blocked_count ??
+          liveOverviewQuery.data?.coc_blocked_count ??
+          0,
+      )
     : DEMO_QUALITY_CERTS.filter((c) => c.cocStatus === "COC_EVIDENCE_MISSING").length;
 
   const offlineSync = useOfflineSync(activeTenant);
-  const stream = useTenantEventStream(activeTenant, isLiveServerConnected);
+  const stream = useTenantEventStream(activeTenant, liveAuthenticated);
 
   // One-shot startup bootstrap:
   // 1. Discover Tauri v2 local server info / loopback token & pending deep link.
@@ -120,15 +195,22 @@ function WorkspaceShell() {
         if (cancelled) return;
         const email = me.email || me.user?.email || "";
         const displayName = me.display_name || me.user?.display_name || email || "Owner";
-        setAuthUser({ email, display_name: displayName });
-        setIsLiveServerConnected(true);
-        const tenantList = await bomcadApi.listTenants();
-        if (!cancelled && tenantList.tenants.length > 0) {
-          setTenants(tenantList.tenants);
-          if (!tenantList.tenants.some((t) => t.slug === activeTenant)) {
-            setActiveTenant(tenantList.tenants[0].slug);
+        let resolvedTenants: TenantSummary[] = [];
+        try {
+          const tenantList = await bomcadApi.listTenants();
+          resolvedTenants = tenantList.tenants ?? [];
+        } catch {
+          // Keep current tenant list if `/tenants` fails transiently.
+        }
+        if (cancelled) return;
+        if (resolvedTenants.length > 0) {
+          setTenants(resolvedTenants);
+          if (!resolvedTenants.some((t) => t.slug === activeTenant)) {
+            setActiveTenant(resolvedTenants[0].slug);
           }
         }
+        setAuthUser({ email, display_name: displayName });
+        setIsLiveServerConnected(true);
       } catch {
         // Server is live (`isLiveServerConnected = true`), but user is not signed in yet.
       }
@@ -200,7 +282,7 @@ function WorkspaceShell() {
       <Topbar offlineSync={offlineSync} streamStatus={stream.status} />
       {sidebarOpen && (
         <Sidebar
-          pendingReviewCount={pendingReviewCount}
+          pendingReviewCount={effectivePendingReviewCount}
           cocBlockedCount={cocBlockedCount}
           offlineQueuedCount={offlineSync.queued.length}
         />

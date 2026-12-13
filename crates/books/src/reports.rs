@@ -467,16 +467,39 @@ fn is_opening_journal(entry: &JournalEntry, opening_ids: &BTreeSet<String>) -> b
         || entry.reference.starts_with("OPEN:")
 }
 
-fn is_fixed_asset_account(code: &str) -> bool {
-    code == accounts::FIXED_ASSETS
-        || code == accounts::ACCUMULATED_DEPRECIATION
-        || code.starts_with("15")
+fn is_fixed_asset_account(catalog: &BTreeMap<AccountCode, BooksAccount>, code: &AccountCode) -> bool {
+    let s = code.as_str();
+    s == accounts::FIXED_ASSETS
+        || s == accounts::ACCUMULATED_DEPRECIATION
+        || s.starts_with("15")
+        || catalog.get(code).is_some_and(|a| {
+            matches!(a.role, AccountRole::FixedAsset | AccountRole::ContraAsset)
+        })
 }
 
-fn is_financing_liability_account(code: &str) -> bool {
-    code == accounts::OPERATING_LOC
-        || code == accounts::LOANS_PAYABLE
-        || code.starts_with("25")
+fn is_financing_liability_account(
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    code: &AccountCode,
+) -> bool {
+    let s = code.as_str();
+    s == accounts::OPERATING_LOC
+        || s == accounts::LOANS_PAYABLE
+        || s.starts_with("25")
+        || catalog.get(code).is_some_and(|a| {
+            matches!(a.role, AccountRole::OperatingLoc | AccountRole::LoanPayable)
+        })
+}
+
+fn is_depreciation_expense_account(
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    code: &AccountCode,
+) -> bool {
+    let s = code.as_str();
+    s == accounts::DEPRECIATION_EXPENSE
+        || s == "6800"
+        || catalog
+            .get(code)
+            .is_some_and(|a| a.role == AccountRole::Depreciation)
 }
 
 fn compute_multi_bank_cash_flow(
@@ -557,22 +580,29 @@ fn compute_multi_bank_cash_flow(
         }
     }
 
-    // Separate non-cash depreciation on 1590 (operating add-back) from fixed-asset purchases/disposals (investing).
+    // Separate non-cash depreciation on contra-asset (operating add-back) from fixed-asset purchases/disposals (investing).
     let mut period_depreciation_addback = Decimal::ZERO;
     for e in &entries {
         if e.posting_date < from || e.posting_date > to || is_opening_journal(e, &opening_ids) {
             continue;
         }
-        let has_depr_exp = e.lines.iter().any(|l| {
-            l.account.as_str() == accounts::DEPRECIATION_EXPENSE || l.account.as_str() == "6800"
-        });
-        let touches_1500 = e
+        let has_depr_exp = e
             .lines
             .iter()
-            .any(|l| l.account.as_str() == accounts::FIXED_ASSETS);
-        if has_depr_exp && !touches_1500 {
+            .any(|l| is_depreciation_expense_account(&catalog, &l.account));
+        let touches_fixed_asset_cost = e.lines.iter().any(|l| {
+            l.account.as_str() == accounts::FIXED_ASSETS
+                || catalog
+                    .get(&l.account)
+                    .is_some_and(|a| a.role == AccountRole::FixedAsset)
+        });
+        if has_depr_exp && !touches_fixed_asset_cost {
             for l in &e.lines {
-                if l.account.as_str() == accounts::ACCUMULATED_DEPRECIATION {
+                let is_contra = l.account.as_str() == accounts::ACCUMULATED_DEPRECIATION
+                    || catalog
+                        .get(&l.account)
+                        .is_some_and(|a| a.role == AccountRole::ContraAsset);
+                if is_contra {
                     period_depreciation_addback += l.functional_credit - l.functional_debit;
                 }
             }
@@ -582,28 +612,28 @@ fn compute_multi_bank_cash_flow(
     let operating_non_bank_assets = |bs: &BalanceSheet| -> Decimal {
         bs.assets
             .iter()
-            .filter(|(k, _)| !is_bank(k) && !is_fixed_asset_account(k.as_str()))
+            .filter(|(k, _)| !is_bank(k) && !is_fixed_asset_account(&catalog, k))
             .map(|(_, v)| *v)
             .sum()
     };
     let fixed_assets_net = |bs: &BalanceSheet| -> Decimal {
         bs.assets
             .iter()
-            .filter(|(k, _)| is_fixed_asset_account(k.as_str()))
+            .filter(|(k, _)| is_fixed_asset_account(&catalog, k))
             .map(|(_, v)| *v)
             .sum()
     };
     let operating_liabs = |bs: &BalanceSheet| -> Decimal {
         bs.liabilities
             .iter()
-            .filter(|(k, _)| !is_financing_liability_account(k.as_str()))
+            .filter(|(k, _)| !is_financing_liability_account(&catalog, k))
             .map(|(_, v)| *v)
             .sum()
     };
     let financing_liabs = |bs: &BalanceSheet| -> Decimal {
         bs.liabilities
             .iter()
-            .filter(|(k, _)| is_financing_liability_account(k.as_str()))
+            .filter(|(k, _)| is_financing_liability_account(&catalog, k))
             .map(|(_, v)| *v)
             .sum()
     };
@@ -648,16 +678,16 @@ fn compute_multi_bank_cash_flow(
 }
 
 #[derive(Debug, Clone)]
-struct RecognizedPnlLine {
-    account: AccountCode,
+pub(crate) struct RecognizedPnlLine {
+    pub(crate) account: AccountCode,
     /// Revenue: `Cr - Dr`; Expense: `Dr - Cr`.
-    signed_amount: Decimal,
-    dimensions: Option<DimensionTags>,
-    cost_center: Option<CostCenter>,
-    wbs: Option<WbsId>,
+    pub(crate) signed_amount: Decimal,
+    pub(crate) dimensions: Option<DimensionTags>,
+    pub(crate) cost_center: Option<CostCenter>,
+    pub(crate) wbs: Option<WbsId>,
 }
 
-fn collect_cash_basis_pnl_lines(
+pub(crate) fn collect_cash_basis_pnl_lines(
     ws: &BooksWorkspace,
     from: NaiveDate,
     to: NaiveDate,
@@ -729,7 +759,8 @@ fn collect_cash_basis_pnl_lines(
 
     let mut ap_inv_meta: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
     let mut ap_inv_je_ids: BTreeSet<String> = BTreeSet::new();
-    let mut ap_payment_by_je: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
+    // Vec per journal_entry_id so a single check settling multiple AP bills traces EVERY paid bill!
+    let mut ap_payment_by_je: BTreeMap<String, Vec<(String, Decimal)>> = BTreeMap::new();
 
     for ev in ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
@@ -760,7 +791,10 @@ fn collect_cash_basis_pnl_lines(
                         .and_then(|v| v.as_str())
                         .and_then(|s| s.parse::<Decimal>().ok()),
                 ) {
-                    ap_payment_by_je.insert(je_id.to_string(), (inv_id.to_string(), amt));
+                    ap_payment_by_je
+                        .entry(je_id.to_string())
+                        .or_default()
+                        .push((inv_id.to_string(), amt));
                 }
             }
             _ => {}
@@ -776,21 +810,16 @@ fn collect_cash_basis_pnl_lines(
                 | accounts::UNDEPOSITED_FUNDS
                 | accounts::PROCESSOR_CLEARING
                 | accounts::CREDIT_CARD
-        ) || catalog.get(code).is_some_and(|a| {
-            matches!(
-                a.role,
-                AccountRole::Bank | AccountRole::ProcessorClearing | AccountRole::CreditCard
-            )
-        })
+        ) || catalog.get(code).is_some_and(|a| a.role.is_settlement_like())
     };
 
-    let is_non_cash_tax_deduction = |code: &str| -> bool {
-        code == accounts::DEPRECIATION_EXPENSE || code == "6800"
+    let is_non_cash_tax_deduction = |code: &AccountCode| -> bool {
+        is_depreciation_expense_account(&catalog, code)
     };
 
-    let is_inventory_cogs_line = |code: &str| -> bool {
+    let is_inventory_cogs_line = |code: &AccountCode| -> bool {
         matches!(
-            code,
+            code.as_str(),
             accounts::COGS
                 | accounts::SUBCONTRACT_COGS
                 | accounts::PURCHASE_PRICE_VARIANCE
@@ -798,7 +827,15 @@ fn collect_cash_basis_pnl_lines(
                 | accounts::SCRAP_CYCLE_VARIANCE
                 | accounts::DIRECT_LABOR_APPLIED
                 | accounts::MACHINE_OVERHEAD_APPLIED
-        )
+        ) || catalog.get(code).is_some_and(|a| {
+            matches!(
+                a.role,
+                AccountRole::Cogs
+                    | AccountRole::WarrantyRma
+                    | AccountRole::Variance
+                    | AccountRole::CostAbsorption
+            )
+        })
     };
 
     let trace_originating = |out: &mut Vec<RecognizedPnlLine>,
@@ -908,23 +945,26 @@ fn collect_cash_basis_pnl_lines(
             continue;
         }
 
-        // 3. AP bill payment from Bank or Credit Card (IRS Rev. Rul. 78-38) -> trace originating
-        // bill's expense lines (automatically excluding 1500 Fixed Assets, 2110 GR/IR, 3300 Draw).
-        if let Some((bill_id, paid_amt, sign)) = ap_payment_by_je
+        // 3. AP bill payment(s) from Bank or Credit Card (IRS Rev. Rul. 78-38) -> trace originating
+        // bill expense lines (supports multi-bill checks; automatically excludes 1500 Fixed Assets,
+        // 2110 GR/IR, 3300 Draw).
+        if let Some((paid_bills, sign)) = ap_payment_by_je
             .get(&entry.id)
-            .map(|(id, amt)| (id, *amt, Decimal::ONE))
+            .map(|list| (list, Decimal::ONE))
             .or_else(|| {
                 entry.reverses_entry_id.as_ref().and_then(|orig_id| {
                     ap_payment_by_je
                         .get(orig_id)
-                        .map(|(id, amt)| (id, *amt, -Decimal::ONE))
+                        .map(|list| (list, -Decimal::ONE))
                 })
             })
         {
-            if let Some((orig_je_id, orig_grand)) = ap_inv_meta.get(bill_id)
-                && let Some(orig_je) = entries_by_id.get(orig_je_id)
-            {
-                trace_originating(&mut out, orig_je, paid_amt, *orig_grand, sign);
+            for (bill_id, paid_amt) in paid_bills {
+                if let Some((orig_je_id, orig_grand)) = ap_inv_meta.get(bill_id)
+                    && let Some(orig_je) = entries_by_id.get(orig_je_id)
+                {
+                    trace_originating(&mut out, orig_je, *paid_amt, *orig_grand, sign);
+                }
             }
             for l in &entry.lines {
                 let acct_type = engine.coa().classify(&l.account);
@@ -961,12 +1001,6 @@ fn collect_cash_basis_pnl_lines(
         }
 
         // 5. All other journals: evaluate EACH JournalLine individually!
-        //    - If entry touches a settlement account (Bank, 1120 Undeposited Funds, 1150 Processor,
-        //      2050 Credit Card): recognize every Revenue/Expense line while automatically ignoring
-        //      Balance Sheet lines (3300 Owner's Draw, 2310 LOC, 2500 Loans, 1500 Fixed Assets,
-        //      2200/2220/2230 Tax Remittances, 2250 Crew Tips Payable).
-        //    - If entry is non-cash: preserve non-cash tax deductions (6520 Depreciation Expense)
-        //      and §471 inventory COGS / variance realizations (5000/5020/5100..5210).
         let touches_settlement = entry.lines.iter().any(|l| is_settlement_acct(&l.account));
         for l in &entry.lines {
             let acct_type = engine.coa().classify(&l.account);
@@ -974,8 +1008,8 @@ fn collect_cash_basis_pnl_lines(
                 continue;
             }
             let include = touches_settlement
-                || is_non_cash_tax_deduction(l.account.as_str())
-                || is_inventory_cogs_line(l.account.as_str());
+                || is_non_cash_tax_deduction(&l.account)
+                || is_inventory_cogs_line(&l.account);
             if !include {
                 continue;
             }
@@ -999,7 +1033,8 @@ fn collect_cash_basis_pnl_lines(
     Ok(out)
 }
 
-fn compute_cash_basis_income_statement(
+/// Canonical Cash-Basis Income Statement shared by live Books reports and the CPA Accountant ZIP.
+pub fn compute_cash_basis_income_statement(
     ws: &BooksWorkspace,
     from: NaiveDate,
     to: NaiveDate,
@@ -1206,8 +1241,24 @@ pub fn post_manual_journal(
     let default_memo = req.memo.trim().to_string();
     let mut journal_lines = Vec::with_capacity(req.lines.len());
 
+    let std_coa = bomcad_finance::ChartOfAccounts::standard();
     for (idx, l) in req.lines.iter().enumerate() {
-        let acct = require_active_account(&catalog, &l.account)?;
+        let trimmed_acct = l.account.trim();
+        let acct_code = if catalog.contains_key(&AccountCode::from(trimmed_acct)) {
+            require_active_account(&catalog, trimmed_acct)?.code
+        } else if matches!(
+            trimmed_acct,
+            accounts::INTERCOMPANY_RECEIVABLE | accounts::INTERCOMPANY_PAYABLE
+        ) {
+            let code = AccountCode::from(trimmed_acct);
+            std_coa
+                .get(&code)
+                .ok_or_else(|| ErpError::NotFound(format!("unknown account '{trimmed_acct}'")))?
+                .code
+                .clone()
+        } else {
+            require_active_account(&catalog, trimmed_acct)?.code
+        };
         let dr = round_ccy(l.debit.unwrap_or(Decimal::ZERO), ccy);
         let cr = round_ccy(l.credit.unwrap_or(Decimal::ZERO), ccy);
         if dr < Decimal::ZERO || cr < Decimal::ZERO {
@@ -1228,9 +1279,9 @@ pub fn post_manual_journal(
             l.memo.trim().to_string()
         };
         let mut jl = if dr > Decimal::ZERO {
-            JournalLine::debit(acct.code, dr, ccy, line_memo)
+            JournalLine::debit(acct_code, dr, ccy, line_memo)
         } else {
-            JournalLine::credit(acct.code, cr, ccy, line_memo)
+            JournalLine::credit(acct_code, cr, ccy, line_memo)
         };
         if let Some(ref dims) = l.dimensions
             && !dims.is_empty()

@@ -1,14 +1,216 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
-import { CheckCircle2, Landmark, Split, Undo2, Upload } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Landmark,
+  Lock,
+  LogIn,
+  Plus,
+  RefreshCw,
+  SlidersHorizontal,
+  Sparkles,
+  Split,
+  Trash2,
+  Undo2,
+  Unlock,
+  Upload,
+} from "lucide-react";
 import { DataTable } from "../../components/DataTable";
-import { bomcadApi } from "../../api/client";
+import { DrawerModal } from "../../components/DrawerModal";
+import { bomcadApi, formatApiError } from "../../api/client";
+import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DEMO_BANK_LINES, type DemoBankLine } from "../../data/demoWorkspace";
-import { fileToBase64, formatMoney } from "../../lib/format";
+import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
+import type { ImportStatementOptionsRequest } from "../../types/domain";
 
-function extractLiveBankLines(raw: unknown): DemoBankLine[] | null {
+interface MatchCandidateView {
+  journal_entry_id: string;
+  posting_date: string;
+  reference: string;
+  memo: string;
+  signed_account_impact: string;
+  confidence: string;
+  reason: string;
+}
+
+interface BankFeedLine extends DemoBankLine {
+  matchedJournalId?: string;
+  suggestedMatches: MatchCandidateView[];
+}
+
+interface CoaAccountOption {
+  code: string;
+  name: string;
+  role: string;
+  accountType: string;
+  balance: string;
+  active: boolean;
+}
+
+interface UndepositedReceiptItem {
+  journal_entry_id: string;
+  posting_date: string;
+  reference: string;
+  memo: string;
+  undeposited_account: string;
+  amount: string;
+}
+
+interface SplitDraftRow {
+  id: string;
+  account_code: string;
+  amount: string;
+  memo: string;
+}
+
+interface PayeeRuleView {
+  rule_id: string;
+  pattern: string;
+  match_kind: string;
+  target_account: string;
+  account_code_filter?: string;
+  memo_template?: string;
+  priority: number;
+  active: boolean;
+}
+
+interface ReconcileReportView {
+  account_code: string;
+  account_name: string;
+  cutoff_date: string;
+  statement_opening: string;
+  statement_closing: string;
+  books_balance: string;
+  cleared_balance: string;
+  reconciliation_difference: string;
+  is_reconciled: boolean;
+  status: string;
+  closed_reconciliation_id?: string | null;
+  unmatched_count: number;
+  outstanding_count: number;
+}
+
+function extractPayeeRules(raw: unknown): PayeeRuleView[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).rules)
+      ? ((raw as Record<string, unknown>).rules as unknown[])
+      : [];
+  return (list as Array<Record<string, unknown>>)
+    .filter((r) => typeof r?.rule_id === "string")
+    .map((r) => ({
+      rule_id: String(r.rule_id),
+      pattern: String(r.pattern ?? ""),
+      match_kind: String(r.match_kind ?? "contains"),
+      target_account: String(r.target_account ?? ""),
+      account_code_filter:
+        typeof r.account_code_filter === "string" ? r.account_code_filter : undefined,
+      memo_template: typeof r.memo_template === "string" ? r.memo_template : undefined,
+      priority: Number(r.priority ?? 0),
+      active: r.active !== false,
+    }));
+}
+
+function extractReconcileReport(raw: unknown): ReconcileReportView | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.account_code !== "string" && typeof r.cleared_balance === "undefined") return null;
+  return {
+    account_code: String(r.account_code ?? ""),
+    account_name: String(r.account_name ?? ""),
+    cutoff_date: String(r.cutoff_date ?? ""),
+    statement_opening: String(r.statement_opening ?? "0.00"),
+    statement_closing: String(r.statement_closing ?? "0.00"),
+    books_balance: String(r.books_balance ?? "0.00"),
+    cleared_balance: String(r.cleared_balance ?? "0.00"),
+    reconciliation_difference: String(r.reconciliation_difference ?? "0.00"),
+    is_reconciled: Boolean(r.is_reconciled),
+    status: String(r.status ?? "open"),
+    closed_reconciliation_id:
+      typeof r.closed_reconciliation_id === "string" ? r.closed_reconciliation_id : null,
+    unmatched_count: Array.isArray(r.unmatched_statement_lines)
+      ? r.unmatched_statement_lines.length
+      : 0,
+    outstanding_count: Array.isArray(r.outstanding_book_items)
+      ? r.outstanding_book_items.length
+      : 0,
+  };
+}
+
+const DEFAULT_RECONCILABLE_ACCOUNTS: CoaAccountOption[] = [
+  { code: "1100", name: "Operating Checking", role: "bank", accountType: "Asset", balance: "0.00", active: true },
+  { code: "2050", name: "Business Credit Card", role: "credit_card", accountType: "Liability", balance: "0.00", active: true },
+  { code: "2310", name: "Operating Line of Credit (LOC)", role: "operating_loc", accountType: "Liability", balance: "0.00", active: true },
+  { code: "2510", name: "Revolving Line of Credit (LOC)", role: "operating_loc", accountType: "Liability", balance: "0.00", active: true },
+];
+
+const RECONCILABLE_ROLES = new Set([
+  "bank",
+  "credit_card",
+  "operating_loc",
+  "loc",
+  "line_of_credit",
+  "processor_clearing",
+]);
+
+const RECONCILABLE_CODES = new Set(["1100", "1105", "1110", "1150", "2050", "2310", "2510"]);
+
+function detectStatementFormat(filename: string, rawContent: string): "ofx" | "csv" | "json_lines" {
+  const lower = filename.trim().toLowerCase();
+  if (lower.endsWith(".ofx") || lower.endsWith(".qfx") || lower.endsWith(".qbo")) {
+    return "ofx";
+  }
+  if (lower.endsWith(".jsonl") || lower.endsWith(".json")) {
+    return "json_lines";
+  }
+  const head = rawContent.slice(0, 512).toUpperCase();
+  if (head.includes("<OFX>") || head.includes("OFXHEADER:") || head.includes("<STMTTRN>")) {
+    return "ofx";
+  }
+  return "csv";
+}
+
+function extractCoaAccounts(raw: unknown): CoaAccountOption[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
+      ? ((raw as Record<string, unknown>).accounts as unknown[])
+      : [];
+  return (list as Array<Record<string, unknown>>)
+    .filter((a) => a && typeof a.code === "string" && a.code.trim().length > 0)
+    .map((a) => ({
+      code: String(a.code),
+      name: String(a.name ?? `GL ${String(a.code)}`),
+      role: String(a.role ?? "other").toLowerCase(),
+      accountType: String(a.account_type ?? ""),
+      balance: String(a.balance ?? "0.00"),
+      active: a.active !== false,
+    }))
+    .filter((a) => a.active);
+}
+
+function extractUndepositedReceipts(raw: unknown): UndepositedReceiptItem[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).receipts)
+      ? ((raw as Record<string, unknown>).receipts as unknown[])
+      : [];
+  return (list as Array<Record<string, unknown>>)
+    .filter((r) => r && typeof r.journal_entry_id === "string")
+    .map((r) => ({
+      journal_entry_id: String(r.journal_entry_id),
+      posting_date: String(r.posting_date ?? ""),
+      reference: String(r.reference ?? ""),
+      memo: String(r.memo ?? ""),
+      undeposited_account: String(r.undeposited_account ?? "1120"),
+      amount: String(r.amount ?? "0.00"),
+    }));
+}
+
+function extractLiveBankLines(raw: unknown, fallbackAccount: string): BankFeedLine[] | null {
   const list = Array.isArray(raw)
     ? raw
     : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).lines)
@@ -18,71 +220,462 @@ function extractLiveBankLines(raw: unknown): DemoBankLine[] | null {
 
   return (list as Array<Record<string, unknown>>).map((l, idx) => {
     const rawStatus = String(l.status ?? "unmatched").toLowerCase();
-    const status: DemoBankLine["status"] =
-      rawStatus.includes("split")
-        ? "Split"
-        : rawStatus.includes("undeposited")
-          ? "Undeposited Batch"
+    const status: DemoBankLine["status"] = rawStatus.includes("split")
+      ? "Split"
+      : rawStatus.includes("undeposited")
+        ? "Undeposited Batch"
+        : rawStatus.includes("unmatch") || rawStatus.includes("unreconcil")
+          ? "Unmatched"
           : rawStatus.includes("match") || rawStatus.includes("reconcil")
             ? "Matched"
             : "Unmatched";
-    const suggestions = Array.isArray(l.suggested_matches)
+    const rawSuggestions = Array.isArray(l.suggested_matches)
       ? (l.suggested_matches as Array<Record<string, unknown>>)
       : [];
+    const suggestedMatches: MatchCandidateView[] = rawSuggestions
+      .filter((s) => s && typeof s.journal_entry_id === "string")
+      .map((s) => ({
+        journal_entry_id: String(s.journal_entry_id),
+        posting_date: String(s.posting_date ?? ""),
+        reference: String(s.reference ?? ""),
+        memo: String(s.memo ?? ""),
+        signed_account_impact: String(s.signed_account_impact ?? "0.00"),
+        confidence: String(s.confidence ?? "medium"),
+        reason: String(s.reason ?? s.label ?? "Suggested GL match"),
+      }));
+    const firstSuggestion = suggestedMatches[0];
+    const suggestedRule = firstSuggestion
+      ? `Suggested: ${firstSuggestion.journal_entry_id}${firstSuggestion.reason ? ` (${firstSuggestion.reason})` : ""}`
+      : undefined;
+
     return {
       id: String(l.line_id ?? l.id ?? `BANK-${idx + 1}`),
       date: String(l.date ?? ""),
-      account: String(l.account_code ?? "1100"),
+      account: String(l.account_code ?? fallbackAccount),
       payee: String(l.description ?? l.payee ?? "Bank Transaction"),
-      memo: String(l.external_id ?? l.matched_journal_id ?? ""),
+      memo: String(l.matched_journal_id ?? l.external_id ?? ""),
       amount: String(l.amount ?? "0.00"),
       status,
-      suggestedRule: suggestions[0]?.label ? String(suggestions[0].label) : undefined,
+      suggestedRule,
+      matchedJournalId: typeof l.matched_journal_id === "string" ? l.matched_journal_id : undefined,
+      suggestedMatches,
     };
   });
 }
 
 export function BankingReconView() {
-  const { activeTenant, isLiveServerConnected, authUser, inspect, pushToast, reportApiError } =
-    useAppState();
+  const {
+    activeTenant,
+    isLiveServerConnected,
+    authUser,
+    setAuthModalOpen,
+    inspect,
+    pushToast,
+    reportApiError,
+  } = useAppState();
   const queryClient = useQueryClient();
-  const [previewLines, setPreviewLines] = useState<DemoBankLine[]>(DEMO_BANK_LINES);
+
+  const [previewLines, setPreviewLines] = useState<BankFeedLine[]>(() =>
+    DEMO_BANK_LINES.map((l) => ({ ...l, suggestedMatches: [] })),
+  );
+  const [selectedAccount, setSelectedAccount] = useState<string>(() =>
+    isLiveServerConnected ? "1100" : "ALL",
+  );
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  // Live Match modal state
+  const [matchModalLine, setMatchModalLine] = useState<BankFeedLine | null>(null);
+  const [matchJournalId, setMatchJournalId] = useState("");
+
+  // Live Split modal state
+  const [splitModalLine, setSplitModalLine] = useState<BankFeedLine | null>(null);
+  const [splitMemo, setSplitMemo] = useState("");
+  const [splitRows, setSplitRows] = useState<SplitDraftRow[]>([]);
+
+  // Live Undeposited Funds (1120) batch modal state
+  const [batchModalLine, setBatchModalLine] = useState<BankFeedLine | null>(null);
+  const [selectedReceiptIds, setSelectedReceiptIds] = useState<string[]>([]);
+  const [manualReceiptIds, setManualReceiptIds] = useState("");
+
+  // Wave 2: Create & Match (Categorize) drawer state
+  const [createMatchLine, setCreateMatchLine] = useState<BankFeedLine | null>(null);
+  const [createMatchCategory, setCreateMatchCategory] = useState("6320");
+  const [createMatchMemo, setCreateMatchMemo] = useState("");
+  const [saveAsPayeeRule, setSaveAsPayeeRule] = useState(false);
+
+  // Wave 2: Payee Auto-Rules drawer state
+  const [rulesDrawerOpen, setRulesDrawerOpen] = useState(false);
+  const [rulePattern, setRulePattern] = useState("");
+  const [ruleMatchKind, setRuleMatchKind] = useState<"contains" | "regex">("contains");
+  const [ruleTargetAcct, setRuleTargetAcct] = useState("6320");
+  const [ruleMemoTemplate, setRuleMemoTemplate] = useState("");
+
+  // Wave 2: Statement Reconciliation Close / Lock state
+  const [reconcileDrawerOpen, setReconcileDrawerOpen] = useState(false);
+  const [reconCutoffDate, setReconCutoffDate] = useState(todayIsoDate);
+  const [reconOpeningBal, setReconOpeningBal] = useState("0.00");
+  const [reconEndingBal, setReconEndingBal] = useState("0.00");
+  const [syncingPlaid, setSyncingPlaid] = useState(false);
 
   const liveAuthed = isLiveServerConnected && Boolean(authUser);
 
-  const statementsQuery = useQuery({
-    queryKey: ["books-statements", activeTenant],
-    queryFn: () =>
-      bomcadApi.booksOp<unknown>(activeTenant, "books.statements.list", {
-        account_code: "1100",
-      }),
+  // Keep account selector valid when switching between offline preview and live server
+  useEffect(() => {
+    if (isLiveServerConnected && selectedAccount === "ALL") {
+      setSelectedAccount("1100");
+    }
+  }, [isLiveServerConnected, selectedAccount]);
+
+  const accountsQuery = useQuery({
+    queryKey: ["books-accounts", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
     enabled: liveAuthed,
     retry: false,
   });
 
-  const lines = useMemo<DemoBankLine[]>(() => {
-    const live = extractLiveBankLines(statementsQuery.data);
-    if (live) return live;
-    return liveAuthed ? [] : previewLines;
-  }, [statementsQuery.data, liveAuthed, previewLines]);
+  const allCoaAccounts = useMemo<CoaAccountOption[]>(() => {
+    return extractCoaAccounts(accountsQuery.data);
+  }, [accountsQuery.data]);
+
+  const reconcilableAccounts = useMemo<CoaAccountOption[]>(() => {
+    const byCode = new Map<string, CoaAccountOption>();
+    for (const def of DEFAULT_RECONCILABLE_ACCOUNTS) {
+      byCode.set(def.code, def);
+    }
+    for (const acct of allCoaAccounts) {
+      if (RECONCILABLE_ROLES.has(acct.role) || RECONCILABLE_CODES.has(acct.code)) {
+        byCode.set(acct.code, acct);
+      }
+    }
+    return Array.from(byCode.values()).sort((a, b) => a.code.localeCompare(b.code));
+  }, [allCoaAccounts]);
+
+  const activeAccountCode =
+    isLiveServerConnected && selectedAccount === "ALL"
+      ? reconcilableAccounts[0]?.code ?? "1100"
+      : selectedAccount;
+
+  const statementsQuery = useQuery({
+    queryKey: ["books-statements", activeTenant, activeAccountCode],
+    queryFn: () =>
+      bomcadApi.booksOp<unknown>(activeTenant, "books.statements.list", {
+        account_code: activeAccountCode,
+      }),
+    enabled: liveAuthed && activeAccountCode !== "ALL",
+    retry: false,
+  });
+
+  const undepositedQuery = useQuery({
+    queryKey: ["books-undeposited", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.statements.undeposited_list", {}),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  const payeeRulesQuery = useQuery({
+    queryKey: ["books-payee-rules", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.statements.rules.list", {}),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  const suggestQuery = useQuery({
+    queryKey: ["books-statement-suggest", activeTenant, activeAccountCode],
+    queryFn: () =>
+      bomcadApi.booksOp<unknown>(activeTenant, "books.statements.suggest", {
+        account_code: activeAccountCode,
+      }),
+    enabled: liveAuthed && activeAccountCode !== "ALL",
+    retry: false,
+  });
+
+  const reconcileStatusQuery = useQuery({
+    queryKey: [
+      "books-reconcile-status",
+      activeTenant,
+      activeAccountCode,
+      reconCutoffDate,
+      reconOpeningBal,
+      reconEndingBal,
+    ],
+    queryFn: () =>
+      bomcadApi.booksOp<unknown>(activeTenant, "books.reconcile.status", {
+        account_code: activeAccountCode,
+        cutoff_date: reconCutoffDate,
+        ...(reconOpeningBal.trim() !== ""
+          ? { statement_opening: parseDecimal(reconOpeningBal).toFixed(2) }
+          : {}),
+        ...(reconEndingBal.trim() !== ""
+          ? { statement_closing: parseDecimal(reconEndingBal).toFixed(2) }
+          : {}),
+      }),
+    enabled: liveAuthed && activeAccountCode !== "ALL",
+    retry: false,
+  });
+
+  const integrationsStatusQuery = useQuery({
+    queryKey: ["integrations-status", activeTenant],
+    queryFn: () => bomcadApi.getIntegrationsStatus(activeTenant),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  const credentialsQuery = useQuery({
+    queryKey: ["integrations-credentials", activeTenant],
+    queryFn: () => bomcadApi.listIntegrationCredentials(activeTenant),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  useQueryErrorToast("Bank statement feed query", statementsQuery.error, liveAuthed);
+
+  const plaidConfigured = useMemo(() => {
+    const fromCreds = credentialsQuery.data?.credentials?.some(
+      (c) => c.provider.toLowerCase() === "plaid" && c.configured,
+    );
+    const fromAdapters = integrationsStatusQuery.data?.adapters?.some(
+      (a) =>
+        (a.id?.toLowerCase() === "plaid" || a.provider?.toLowerCase() === "plaid") &&
+        Boolean(a.configured),
+    );
+    return Boolean(fromCreds || fromAdapters);
+  }, [credentialsQuery.data, integrationsStatusQuery.data]);
+
+  const payeeRules = useMemo(
+    () => extractPayeeRules(payeeRulesQuery.data),
+    [payeeRulesQuery.data],
+  );
+
+  const suggestedCategoryByLineId = useMemo(() => {
+    const raw = suggestQuery.data;
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).suggestions)
+        ? ((raw as Record<string, unknown>).suggestions as unknown[])
+        : [];
+    const map = new Map<string, { account: string; memo?: string }>();
+    for (const item of list as Array<Record<string, unknown>>) {
+      if (typeof item?.line_id === "string" && typeof item?.suggested_account === "string") {
+        map.set(item.line_id, {
+          account: item.suggested_account,
+          memo: typeof item.suggested_memo === "string" ? item.suggested_memo : undefined,
+        });
+      }
+    }
+    return map;
+  }, [suggestQuery.data]);
+
+  const reconReport = useMemo(
+    () => extractReconcileReport(reconcileStatusQuery.data),
+    [reconcileStatusQuery.data],
+  );
+
+  const undepositedReceipts = useMemo<UndepositedReceiptItem[]>(
+    () => extractUndepositedReceipts(undepositedQuery.data),
+    [undepositedQuery.data],
+  );
+
+  const lines = useMemo<BankFeedLine[]>(() => {
+    if (isLiveServerConnected) {
+      const live = extractLiveBankLines(statementsQuery.data, activeAccountCode);
+      return live ?? [];
+    }
+    if (selectedAccount === "ALL") {
+      return previewLines;
+    }
+    return previewLines.filter((l) => l.account.startsWith(selectedAccount));
+  }, [isLiveServerConnected, statementsQuery.data, activeAccountCode, selectedAccount, previewLines]);
+
+  const selectedAccountMeta = reconcilableAccounts.find((a) => a.code === activeAccountCode);
+
+  const invalidateBankingQueries = async () => {
+    await queryClient.invalidateQueries({ queryKey: ["books-statements", activeTenant] });
+    await queryClient.invalidateQueries({ queryKey: ["books-undeposited", activeTenant] });
+    await queryClient.invalidateQueries({ queryKey: ["books-payee-rules", activeTenant] });
+    await queryClient.invalidateQueries({ queryKey: ["books-statement-suggest", activeTenant] });
+    await queryClient.invalidateQueries({ queryKey: ["books-reconcile-status", activeTenant] });
+    await queryClient.invalidateQueries({ queryKey: ["books-accounts", activeTenant] });
+    await queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] });
+    await queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] });
+  };
+
+  const openCreateAndMatchDrawer = (line: BankFeedLine) => {
+    const suggestion = suggestedCategoryByLineId.get(line.id);
+    const defaultAcct =
+      suggestion?.account ??
+      allCoaAccounts.find((a) => a.code !== line.account && (a.code.startsWith("6") || a.code.startsWith("5")))
+        ?.code ??
+      "6320";
+    setCreateMatchLine(line);
+    setCreateMatchCategory(defaultAcct);
+    setCreateMatchMemo(suggestion?.memo || line.payee);
+    setSaveAsPayeeRule(false);
+  };
+
+  const handleConfirmCreateAndMatch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!createMatchLine) return;
+    const cat = createMatchCategory.trim();
+    if (!cat) {
+      pushToast({ tone: "warn", title: "Counterpart GL account code is required" });
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.statements.create_and_match", {
+        line_id: createMatchLine.id,
+        category_account: cat,
+        memo: createMatchMemo.trim() || createMatchLine.payee,
+      });
+      if (saveAsPayeeRule && createMatchLine.payee.trim()) {
+        await bomcadApi.booksOp(activeTenant, "books.statements.rules.upsert", {
+          rule_id: `RULE-${Date.now().toString().slice(-5)}`,
+          pattern: createMatchLine.payee.trim(),
+          match_kind: "contains",
+          target_account: cat,
+          account_code_filter: createMatchLine.account,
+          memo_template: createMatchMemo.trim() || undefined,
+          priority: 10,
+          active: true,
+        });
+      }
+      await invalidateBankingQueries();
+      pushToast({
+        tone: "ok",
+        title: `Categorized & Matched ${createMatchLine.id} -> GL ${cat}`,
+        detail: saveAsPayeeRule
+          ? "Posted journal, matched statement line, and saved payee auto-rule."
+          : "Posted journal and marked statement line matched.",
+      });
+      setCreateMatchLine(null);
+    } catch (err) {
+      reportApiError(`Create & match ${createMatchLine.id}`, err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAddPayeeRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rulePattern.trim() || !ruleTargetAcct.trim()) return;
+    setSubmitting(true);
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.statements.rules.upsert", {
+        rule_id: `RULE-${Date.now().toString().slice(-6)}`,
+        pattern: rulePattern.trim(),
+        match_kind: ruleMatchKind,
+        target_account: ruleTargetAcct.trim(),
+        account_code_filter: activeAccountCode !== "ALL" ? activeAccountCode : undefined,
+        memo_template: ruleMemoTemplate.trim() || undefined,
+        priority: 10,
+        active: true,
+      });
+      await invalidateBankingQueries();
+      setRulePattern("");
+      setRuleMemoTemplate("");
+      pushToast({
+        tone: "ok",
+        title: `Saved Payee Rule "${rulePattern.trim()}" -> GL ${ruleTargetAcct.trim()}`,
+      });
+    } catch (err) {
+      reportApiError("Save payee rule", err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleLockReconciliation = async () => {
+    if (!isLiveServerConnected || activeAccountCode === "ALL") return;
+    setSubmitting(true);
+    try {
+      const reconId = `RECON-${activeAccountCode}-${reconCutoffDate.replace(/-/g, "")}`;
+      await bomcadApi.booksOp(activeTenant, "books.reconcile.complete", {
+        reconciliation_id: reconId,
+        account_code: activeAccountCode,
+        cutoff_date: reconCutoffDate,
+        statement_opening: parseDecimal(reconOpeningBal).toFixed(2),
+        statement_closing: parseDecimal(reconEndingBal).toFixed(2),
+      });
+      await invalidateBankingQueries();
+      pushToast({
+        tone: "ok",
+        title: `Locked Statement Reconciliation ${reconId}`,
+        detail: `Account ${activeAccountCode} reconciled to ${formatMoney(reconEndingBal)} ($0.00 difference).`,
+      });
+      setReconcileDrawerOpen(false);
+    } catch (err) {
+      reportApiError("Close statement reconciliation", err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleReopenReconciliation = async (reconciliationId: string) => {
+    if (!isLiveServerConnected) return;
+    setSubmitting(true);
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.reconcile.reopen", {
+        reconciliation_id: reconciliationId,
+        reason: "Reopened for statement adjustment from Banking & Recon workbench",
+      });
+      await invalidateBankingQueries();
+      pushToast({
+        tone: "info",
+        title: `Reopened Reconciliation ${reconciliationId}`,
+      });
+    } catch (err) {
+      reportApiError("Reopen reconciliation", err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSyncPlaidFeed = async () => {
+    if (!isLiveServerConnected) return;
+    setSyncingPlaid(true);
+    try {
+      const res = await bomcadApi.triggerIntegrationSync(activeTenant, "plaid", {
+        account_code: activeAccountCode === "ALL" ? "1100" : activeAccountCode,
+      });
+      await invalidateBankingQueries();
+      pushToast({
+        tone: "ok",
+        title: `Synced Plaid Bank Feed for GL ${activeAccountCode}`,
+        detail: `${Number(res.imported_count ?? res.synced_count ?? 0)} transaction(s) fetched.`,
+      });
+    } catch (err) {
+      reportApiError("Plaid bank feed sync", err);
+    } finally {
+      setSyncingPlaid(false);
+    }
+  };
 
   const handleUploadStatement = async (file: File | null) => {
     if (!file) return;
-    const b64 = await fileToBase64(file);
+    const rawContent = await file.text();
+    const format = detectStatementFormat(file.name, rawContent);
+    const targetAccount = activeAccountCode === "ALL" ? "1100" : activeAccountCode;
 
     if (isLiveServerConnected) {
       try {
-        await bomcadApi.booksOp(activeTenant, "books.statements.import", {
-          filename: file.name,
-          content_base64: b64,
-          account_code: "1100",
-        });
-        await queryClient.invalidateQueries({ queryKey: ["books-statements", activeTenant] });
+        const payload: ImportStatementOptionsRequest = {
+          account_code: targetAccount,
+          format,
+          raw_content: rawContent,
+          source_label: file.name,
+        };
+        const res = await bomcadApi.booksOp<Record<string, unknown>>(
+          activeTenant,
+          "books.statements.import",
+          payload as unknown as Record<string, unknown>,
+        );
+        await invalidateBankingQueries();
+        const importedCount = Number(res.imported_count ?? 0);
         pushToast({
           tone: "ok",
-          title: `Imported bank statement ${file.name}`,
-          detail: `${(file.size / 1024).toFixed(1)} KB imported via books.statements.import.`,
+          title: `Imported ${file.name} into GL ${targetAccount}`,
+          detail: `${importedCount} transaction(s) imported as ${format.toUpperCase()} via books.statements.import.`,
         });
       } catch (err) {
         reportApiError(`Import ${file.name}`, err);
@@ -92,34 +685,162 @@ export function BankingReconView() {
 
     pushToast({
       tone: "ok",
-      title: `Imported bank statement ${file.name}`,
-      detail: `${(file.size / 1024).toFixed(1)} KB parsed cleanly via ArrayBuffer->base64.`,
+      title: `Imported bank statement ${file.name} (${format.toUpperCase()})`,
+      detail: `${(file.size / 1024).toFixed(1)} KB parsed for account ${targetAccount} in Local Studio Preview.`,
     });
   };
 
-  const handleMatchOrSplit = async (line: DemoBankLine, mode: "match" | "split" | "undeposited") => {
-    const op =
-      mode === "undeposited"
-        ? "books.statements.undeposited_batch"
-        : mode === "split"
-          ? "books.statements.split_and_match"
-          : "books.statements.match";
+  const openMatchModal = (line: BankFeedLine) => {
+    setMatchModalLine(line);
+    setMatchJournalId(line.suggestedMatches[0]?.journal_entry_id ?? "");
+  };
 
-    if (isLiveServerConnected) {
-      try {
-        await bomcadApi.booksOp(activeTenant, op, { statement_line_id: line.id });
-        await queryClient.invalidateQueries({ queryKey: ["books-statements", activeTenant] });
-        pushToast({
-          tone: "ok",
-          title: `${mode === "undeposited" ? "Cleared Undeposited Batch" : mode === "split" ? "Split & Matched" : "Matched"} ${line.id}`,
-          detail: line.payee,
-        });
-      } catch (err) {
-        reportApiError(`Reconcile ${line.id}`, err);
-      }
+  const openSplitModal = (line: BankFeedLine) => {
+    const absAmt = Math.abs(parseDecimal(line.amount));
+    const defaultAcct =
+      allCoaAccounts.find((a) => a.code !== line.account && (a.code.startsWith("6") || a.code.startsWith("5")))
+        ?.code ?? "6320";
+    setSplitModalLine(line);
+    setSplitMemo(line.payee);
+    setSplitRows([
+      {
+        id: "split-1",
+        account_code: defaultAcct,
+        amount: absAmt.toFixed(2),
+        memo: line.payee,
+      },
+    ]);
+  };
+
+  const openUndepositedModal = (line: BankFeedLine) => {
+    setBatchModalLine(line);
+    setManualReceiptIds("");
+    // Auto-select receipts if exact total matches, otherwise let user check receipts
+    const targetAmt = Math.abs(parseDecimal(line.amount));
+    const totalAll = undepositedReceipts.reduce((s, r) => s + parseDecimal(r.amount), 0);
+    if (undepositedReceipts.length > 0 && Math.abs(totalAll - targetAmt) < 0.01) {
+      setSelectedReceiptIds(undepositedReceipts.map((r) => r.journal_entry_id));
+    } else {
+      setSelectedReceiptIds([]);
+    }
+  };
+
+  const handleConfirmMatch = async () => {
+    if (!matchModalLine) return;
+    const jeId = matchJournalId.trim();
+    if (!jeId) {
+      pushToast({
+        tone: "warn",
+        title: "Journal Entry ID required",
+        detail: "Select a suggested candidate or enter the posted journal entry ID to match.",
+      });
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.statements.match", {
+        line_id: matchModalLine.id,
+        journal_entry_id: jeId,
+      });
+      await invalidateBankingQueries();
+      pushToast({
+        tone: "ok",
+        title: `Matched ${matchModalLine.id} to ${jeId}`,
+        detail: matchModalLine.payee,
+      });
+      setMatchModalLine(null);
+    } catch (err) {
+      reportApiError(`Match ${matchModalLine.id}`, err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleConfirmSplit = async () => {
+    if (!splitModalLine) return;
+    const cleanedSplits = splitRows
+      .map((r) => ({
+        account_code: r.account_code.trim(),
+        amount: r.amount.trim(),
+        memo: r.memo.trim(),
+      }))
+      .filter((r) => r.account_code.length > 0 && Math.abs(parseDecimal(r.amount)) > 0);
+
+    if (cleanedSplits.length === 0) {
+      pushToast({
+        tone: "warn",
+        title: "At least one split line required",
+        detail: "Provide a valid GL account code and non-zero amount.",
+      });
       return;
     }
 
+    setSubmitting(true);
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.statements.split_and_match", {
+        line_id: splitModalLine.id,
+        splits: cleanedSplits,
+        memo: splitMemo.trim(),
+      });
+      await invalidateBankingQueries();
+      pushToast({
+        tone: "ok",
+        title: `Split & Matched ${splitModalLine.id}`,
+        detail: `${cleanedSplits.length} split line(s) posted for ${splitModalLine.payee}.`,
+      });
+      setSplitModalLine(null);
+    } catch (err) {
+      reportApiError(`Split & match ${splitModalLine.id}`, err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleConfirmUndepositedBatch = async () => {
+    if (!batchModalLine) return;
+    const manualList = manualReceiptIds
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const receiptIds = Array.from(new Set([...selectedReceiptIds, ...manualList]));
+    if (receiptIds.length === 0) {
+      pushToast({
+        tone: "warn",
+        title: "Select at least one Undeposited Funds (1120) receipt",
+        detail: "Choose one or more receipts to clear against this bank deposit.",
+      });
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.statements.undeposited_batch", {
+        line_id: batchModalLine.id,
+        receipt_journal_ids: receiptIds,
+      });
+      await invalidateBankingQueries();
+      pushToast({
+        tone: "ok",
+        title: `Cleared Undeposited Batch for ${batchModalLine.id}`,
+        detail: `Matched ${receiptIds.length} receipt(s) from GL 1120.`,
+      });
+      setBatchModalLine(null);
+    } catch (err) {
+      reportApiError(`Undeposited batch clear ${batchModalLine.id}`, err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleActionClick = (line: BankFeedLine, mode: "match" | "split" | "undeposited") => {
+    if (isLiveServerConnected) {
+      if (mode === "match") openMatchModal(line);
+      else if (mode === "split") openSplitModal(line);
+      else openUndepositedModal(line);
+      return;
+    }
+
+    // Preserve 1-click offline Studio Preview reconciliation for existing E2E checks
     setPreviewLines((prev) =>
       prev.map((l) =>
         l.id === line.id ? { ...l, status: mode === "split" ? "Split" : "Matched" } : l,
@@ -132,13 +853,13 @@ export function BankingReconView() {
     });
   };
 
-  const handleUnmatch = async (line: DemoBankLine) => {
+  const handleUnmatch = async (line: BankFeedLine) => {
     if (isLiveServerConnected) {
       try {
         await bomcadApi.booksOp(activeTenant, "books.statements.unmatch", {
-          statement_line_id: line.id,
+          line_id: line.id,
         });
-        await queryClient.invalidateQueries({ queryKey: ["books-statements", activeTenant] });
+        await invalidateBankingQueries();
         pushToast({ tone: "info", title: `Unmatched ${line.id} back to Bank Feed review` });
       } catch (err) {
         reportApiError(`Unmatch ${line.id}`, err);
@@ -152,10 +873,10 @@ export function BankingReconView() {
     pushToast({ tone: "info", title: `Unmatched ${line.id} back to Bank Feed review` });
   };
 
-  const columns = useMemo<ColumnDef<DemoBankLine, unknown>[]>(
+  const columns = useMemo<ColumnDef<BankFeedLine, unknown>[]>(
     () => [
       { accessorKey: "date", header: "Date", cell: ({ row }) => <span className="mono">{row.original.date}</span> },
-      { accessorKey: "account", header: "Bank / Card", cell: ({ row }) => <span className="mono">{row.original.account}</span> },
+      { accessorKey: "account", header: "Bank / Card / LOC", cell: ({ row }) => <span className="mono">{row.original.account}</span> },
       {
         accessorKey: "payee",
         header: "Payee & Memo",
@@ -164,7 +885,7 @@ export function BankingReconView() {
             <div style={{ fontWeight: 600 }}>{row.original.payee}</div>
             <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
               {row.original.memo}
-              {row.original.suggestedRule ? ` · ${row.original.suggestedRule}` : ""}
+              {row.original.suggestedRule ? `${row.original.memo ? " · " : ""}${row.original.suggestedRule}` : ""}
             </div>
           </div>
         ),
@@ -174,7 +895,7 @@ export function BankingReconView() {
         header: "Amount",
         meta: { align: "right" },
         cell: ({ row }) => (
-          <span className={`money ${Number(row.original.amount) < 0 ? "money-neg" : "money-pos"}`}>
+          <span className={`money ${parseDecimal(row.original.amount) < 0 ? "money-neg" : "money-pos"}`}>
             {formatMoney(row.original.amount)}
           </span>
         ),
@@ -202,27 +923,60 @@ export function BankingReconView() {
         meta: { align: "right" },
         cell: ({ row }) => {
           const l = row.original;
+          const canBatch1120Live =
+            isLiveServerConnected &&
+            l.status === "Unmatched" &&
+            parseDecimal(l.amount) > 0 &&
+            undepositedReceipts.length > 0;
           return (
             <div style={{ display: "inline-flex", gap: 4 }} onClick={(e) => e.stopPropagation()}>
-              {l.status === "Undeposited Batch" && (
-                <button type="button" className="btn btn-primary" onClick={() => void handleMatchOrSplit(l, "undeposited")}>
+              {(l.status === "Undeposited Batch" || canBatch1120Live) && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => handleActionClick(l, "undeposited")}
+                >
                   <CheckCircle2 size={11} />
                   <span>Batch Clear 1120</span>
                 </button>
               )}
               {l.status === "Unmatched" && (
                 <>
-                  <button type="button" className="btn btn-primary" onClick={() => void handleMatchOrSplit(l, "match")}>
+                  {isLiveServerConnected && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => openCreateAndMatchDrawer(l)}
+                      data-testid={`categorize-line-btn-${l.id}`}
+                    >
+                      <Sparkles size={11} />
+                      <span>Categorize</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => handleActionClick(l, "match")}
+                  >
                     Match Rule
                   </button>
-                  <button type="button" className="btn" onClick={() => void handleMatchOrSplit(l, "split")}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => handleActionClick(l, "split")}
+                  >
                     <Split size={11} />
                     <span>Split</span>
                   </button>
                 </>
               )}
               {(l.status === "Matched" || l.status === "Split") && (
-                <button type="button" className="btn btn-ghost" onClick={() => void handleUnmatch(l)} title="Unmatch line">
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => void handleUnmatch(l)}
+                  title="Unmatch line"
+                >
                   <Undo2 size={12} />
                   <span>Unmatch</span>
                 </button>
@@ -232,8 +986,17 @@ export function BankingReconView() {
         },
       },
     ],
-    [isLiveServerConnected, activeTenant],
+    [isLiveServerConnected, activeTenant, allCoaAccounts, undepositedReceipts, suggestedCategoryByLineId],
   );
+
+  const splitTargetAmt = splitModalLine ? Math.abs(parseDecimal(splitModalLine.amount)) : 0;
+  const splitCurrentSum = splitRows.reduce((s, r) => s + parseDecimal(r.amount), 0);
+  const splitRemaining = Math.round((splitTargetAmt - splitCurrentSum) * 100) / 100;
+
+  const batchTargetAmt = batchModalLine ? Math.abs(parseDecimal(batchModalLine.amount)) : 0;
+  const batchSelectedSum = undepositedReceipts
+    .filter((r) => selectedReceiptIds.includes(r.journal_entry_id))
+    .reduce((s, r) => s + parseDecimal(r.amount), 0);
 
   return (
     <>
@@ -241,32 +1004,184 @@ export function BankingReconView() {
         <div>
           <h1 className="view-title">Banking, Undeposited Funds & Reconciliation</h1>
           <p className="view-subtitle">
-            OFX/CSV upload, Undeposited Funds (1120) deposit batching, payee auto-rules, split matching, and reversible unmatch.
+            OFX/QBO/CSV upload, Undeposited Funds (1120) deposit batching, payee auto-rules, split matching, and reversible unmatch.
           </p>
         </div>
-        <div className="view-actions">
+        <div className="view-actions" style={{ flexWrap: "wrap" }}>
+          <select
+            className="select mono"
+            style={{ minWidth: 230 }}
+            aria-label="Reconcile account selector"
+            data-testid="banking-account-select"
+            value={activeAccountCode}
+            onChange={(e) => setSelectedAccount(e.target.value)}
+          >
+            {!isLiveServerConnected && <option value="ALL">All Feed Accounts (Preview)</option>}
+            {reconcilableAccounts.map((acct) => (
+              <option key={acct.code} value={acct.code}>
+                {acct.code} — {acct.name}
+              </option>
+            ))}
+          </select>
+          {liveAuthed && (
+            <>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setRulesDrawerOpen(true)}
+                data-testid="banking-rules-btn"
+              >
+                <SlidersHorizontal size={13} />
+                <span>Payee Rules ({payeeRules.length})</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setReconcileDrawerOpen(true)}
+                data-testid="banking-reconcile-lock-btn"
+              >
+                <Lock size={13} />
+                <span>Reconcile / Lock</span>
+              </button>
+              {plaidConfigured && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={syncingPlaid}
+                  onClick={() => void handleSyncPlaidFeed()}
+                  data-testid="banking-plaid-sync-btn"
+                >
+                  <RefreshCw size={13} />
+                  <span>{syncingPlaid ? "Syncing Bank…" : "Bank Sync (Plaid)"}</span>
+                </button>
+              )}
+            </>
+          )}
           <label className="btn btn-primary" style={{ cursor: "pointer" }}>
             <Upload size={13} />
             <span>Upload OFX / QBO / CSV</span>
             <input
               type="file"
-              accept=".ofx,.qfx,.qbo,.csv"
+              accept=".ofx,.qfx,.qbo,.csv,.jsonl,.json"
               hidden
-              onChange={(e) => void handleUploadStatement(e.target.files?.[0] ?? null)}
+              onChange={(e) => {
+                const file = e.target.files?.[0] ?? null;
+                e.currentTarget.value = "";
+                void handleUploadStatement(file);
+              }}
             />
           </label>
         </div>
       </div>
 
+      {isLiveServerConnected && !authUser && (
+        <div
+          className="banner banner-warn"
+          data-testid="banking-auth-banner"
+          style={{ justifyContent: "space-between", alignItems: "center" }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <LogIn size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
+            <div>
+              <strong>Sign in required for live banking feeds</strong> — sign in to load statement lines and
+              reconciliation state for <span className="mono">{activeTenant}</span>.
+            </div>
+          </div>
+          <button type="button" className="btn btn-primary" onClick={() => setAuthModalOpen(true)}>
+            Sign In
+          </button>
+        </div>
+      )}
+
+      {liveAuthed && statementsQuery.error && (
+        <div
+          className="banner banner-error"
+          data-testid="banking-error-banner"
+          style={{ justifyContent: "space-between", alignItems: "center" }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
+            <div>
+              <strong>Failed to load bank statement feed ({formatApiError(statementsQuery.error).title})</strong> —{" "}
+              {formatApiError(statementsQuery.error).message}
+            </div>
+          </div>
+          <button type="button" className="btn" onClick={() => void statementsQuery.refetch()}>
+            <RefreshCw size={13} />
+            <span>Retry</span>
+          </button>
+        </div>
+      )}
+
+      {liveAuthed && reconReport && activeAccountCode !== "ALL" && (
+        <div
+          className={`banner ${
+            Math.abs(parseDecimal(reconReport.reconciliation_difference)) < 0.01
+              ? "banner-ok"
+              : "banner-info"
+          }`}
+          data-testid="banking-reconcile-summary-bar"
+          style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}
+        >
+          <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center" }}>
+            <span>
+              <strong>Statement Close ({activeAccountCode})</strong> · Cutoff{" "}
+              <span className="mono">{reconReport.cutoff_date || reconCutoffDate}</span>
+            </span>
+            <span>
+              Ending Bal: <strong className="money">{formatMoney(reconReport.statement_closing)}</strong>
+            </span>
+            <span>
+              Cleared Bal: <strong className="money">{formatMoney(reconReport.cleared_balance)}</strong>
+            </span>
+            <span>
+              Difference:{" "}
+              <strong className="money">{formatMoney(reconReport.reconciliation_difference)}</strong>
+            </span>
+            <span
+              className={`badge ${
+                Math.abs(parseDecimal(reconReport.reconciliation_difference)) < 0.01
+                  ? "badge-green"
+                  : "badge-amber"
+              }`}
+            >
+              {reconReport.closed_reconciliation_id
+                ? `Locked (${reconReport.closed_reconciliation_id})`
+                : Math.abs(parseDecimal(reconReport.reconciliation_difference)) < 0.01
+                  ? "Balanced ($0.00)"
+                  : "In Progress"}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setReconcileDrawerOpen(true)}
+          >
+            {reconReport.closed_reconciliation_id ? "View / Reopen Lock" : "Close & Lock Statement"}
+          </button>
+        </div>
+      )}
+
       <div className="card">
         <div className="card-header">
           <h2 className="card-title">
             <Landmark size={14} />
-            <span>Bank & Credit Card Feed (1100 Checking · 2050 Chase Ink)</span>
+            <span>
+              {activeAccountCode === "ALL"
+                ? "Bank, Credit Card & LOC Feed (1100 · 2050 · 2310 · 2510)"
+                : `Statement Feed — ${activeAccountCode}${selectedAccountMeta ? ` ${selectedAccountMeta.name}` : ""}`}
+            </span>
           </h2>
-          <span className="badge badge-neutral mono">
-            {lines.filter((l) => l.status === "Unmatched").length} unmatched
-          </span>
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            {liveAuthed && undepositedReceipts.length > 0 && (
+              <span className="badge badge-teal mono">
+                {undepositedReceipts.length} in GL 1120
+              </span>
+            )}
+            <span className="badge badge-neutral mono">
+              {lines.filter((l) => l.status === "Unmatched").length} unmatched
+            </span>
+          </div>
         </div>
         <DataTable
           data={lines}
@@ -292,8 +1207,11 @@ export function BankingReconView() {
                     { label: "Posted Date", value: line.date, mono: true },
                     { label: "Account", value: line.account, mono: true },
                     { label: "Amount", value: formatMoney(line.amount), mono: true },
-                    { label: "Memo", value: line.memo },
-                    ...(line.suggestedRule ? [{ label: "Rule Suggestion", value: line.suggestedRule }] : []),
+                    { label: "Memo", value: line.memo || "—" },
+                    ...(line.matchedJournalId
+                      ? [{ label: "Matched Journal", value: line.matchedJournalId, mono: true }]
+                      : []),
+                    ...(line.suggestedRule ? [{ label: "Suggestion", value: line.suggestedRule }] : []),
                   ],
                 },
               ],
@@ -302,6 +1220,640 @@ export function BankingReconView() {
           searchPlaceholder="Filter bank lines by payee, account, or memo…"
         />
       </div>
+
+      {/* Live Match Modal -> books.statements.match { line_id, journal_entry_id } */}
+      <DrawerModal
+        open={Boolean(matchModalLine)}
+        onClose={() => setMatchModalLine(null)}
+        title="Match Statement Line to Journal Entry"
+        subtitle={
+          matchModalLine
+            ? `${matchModalLine.date} · ${matchModalLine.payee} (${formatMoney(matchModalLine.amount)})`
+            : undefined
+        }
+        variant="modal"
+        width="md"
+        testId="banking-match-modal"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setMatchModalLine(null)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={submitting || !matchJournalId.trim()}
+              onClick={() => void handleConfirmMatch()}
+              data-testid="banking-match-confirm-btn"
+            >
+              {submitting ? "Matching…" : "Confirm Match"}
+            </button>
+          </>
+        }
+      >
+        {matchModalLine && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {matchModalLine.suggestedMatches.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ fontSize: "var(--text-xs)", fontWeight: 600, color: "var(--text-secondary)" }}>
+                  Suggested Posted Journal Entries ({matchModalLine.suggestedMatches.length})
+                </div>
+                {matchModalLine.suggestedMatches.map((cand) => {
+                  const selected = matchJournalId === cand.journal_entry_id;
+                  return (
+                    <button
+                      key={cand.journal_entry_id}
+                      type="button"
+                      className="btn"
+                      style={{
+                        justifyContent: "space-between",
+                        textAlign: "left",
+                        padding: "8px 10px",
+                        borderColor: selected ? "var(--accent)" : undefined,
+                        background: selected ? "var(--accent-subtle)" : undefined,
+                      }}
+                      onClick={() => setMatchJournalId(cand.journal_entry_id)}
+                    >
+                      <div>
+                        <div className="mono" style={{ fontWeight: 700 }}>
+                          {cand.journal_entry_id} · {cand.posting_date}
+                        </div>
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                          {cand.reference || cand.memo} · {cand.reason}
+                        </div>
+                      </div>
+                      <div style={{ textAlign: "right" }}>
+                        <div className="money" style={{ fontWeight: 700 }}>
+                          {formatMoney(cand.signed_account_impact)}
+                        </div>
+                        <span className="badge badge-teal">{cand.confidence}</span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="field">
+              <label htmlFor="banking-match-je-id">Posted Journal Entry ID</label>
+              <input
+                id="banking-match-je-id"
+                className="input mono"
+                placeholder="e.g. AR-REC-PAY-101 or AP-PAY-204"
+                value={matchJournalId}
+                onChange={(e) => setMatchJournalId(e.target.value)}
+              />
+            </div>
+          </div>
+        )}
+      </DrawerModal>
+
+      {/* Live Split & Match Modal -> books.statements.split_and_match { line_id, splits: [...] } */}
+      <DrawerModal
+        open={Boolean(splitModalLine)}
+        onClose={() => setSplitModalLine(null)}
+        title="Split & Match Statement Line"
+        subtitle={
+          splitModalLine
+            ? `${splitModalLine.date} · ${splitModalLine.payee} · Target ${formatMoney(splitTargetAmt)}`
+            : undefined
+        }
+        variant="modal"
+        width="lg"
+        testId="banking-split-modal"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setSplitModalLine(null)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={submitting || Math.abs(splitRemaining) >= 0.01}
+              onClick={() => void handleConfirmSplit()}
+              data-testid="banking-split-confirm-btn"
+            >
+              {submitting ? "Posting Split…" : "Post Split & Match"}
+            </button>
+          </>
+        }
+      >
+        {splitModalLine && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <datalist id="banking-split-coa-options">
+              {allCoaAccounts
+                .filter((a) => a.code !== splitModalLine.account)
+                .map((a) => (
+                  <option key={a.code} value={a.code}>
+                    {a.code} — {a.name}
+                  </option>
+                ))}
+            </datalist>
+
+            <div className="field">
+              <label htmlFor="banking-split-memo">Journal Memo</label>
+              <input
+                id="banking-split-memo"
+                className="input"
+                value={splitMemo}
+                onChange={(e) => setSplitMemo(e.target.value)}
+              />
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {splitRows.map((row, idx) => (
+                <div
+                  key={row.id}
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "150px 130px 1fr auto",
+                    gap: 8,
+                    alignItems: "end",
+                  }}
+                >
+                  <div className="field">
+                    <label htmlFor={`split-acct-${idx}`}>GL Account</label>
+                    <input
+                      id={`split-acct-${idx}`}
+                      list="banking-split-coa-options"
+                      className="input mono"
+                      placeholder="e.g. 6320"
+                      value={row.account_code}
+                      onChange={(e) =>
+                        setSplitRows((prev) =>
+                          prev.map((r) => (r.id === row.id ? { ...r, account_code: e.target.value } : r)),
+                        )
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor={`split-amt-${idx}`}>Amount ($)</label>
+                    <input
+                      id={`split-amt-${idx}`}
+                      className="input mono num"
+                      value={row.amount}
+                      onChange={(e) =>
+                        setSplitRows((prev) =>
+                          prev.map((r) => (r.id === row.id ? { ...r, amount: e.target.value } : r)),
+                        )
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor={`split-memo-${idx}`}>Line Memo</label>
+                    <input
+                      id={`split-memo-${idx}`}
+                      className="input"
+                      value={row.memo}
+                      onChange={(e) =>
+                        setSplitRows((prev) =>
+                          prev.map((r) => (r.id === row.id ? { ...r, memo: e.target.value } : r)),
+                        )
+                      }
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-icon btn-ghost"
+                    aria-label="Remove split line"
+                    disabled={splitRows.length <= 1}
+                    onClick={() => setSplitRows((prev) => prev.filter((r) => r.id !== row.id))}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  setSplitRows((prev) => [
+                    ...prev,
+                    {
+                      id: `split-${Date.now()}-${prev.length + 1}`,
+                      account_code: "",
+                      amount: Math.max(0, splitRemaining).toFixed(2),
+                      memo: "",
+                    },
+                  ])
+                }
+              >
+                <Plus size={13} />
+                <span>Add Split Line</span>
+              </button>
+              <span
+                className={`badge mono ${Math.abs(splitRemaining) < 0.01 ? "badge-green" : "badge-orange"}`}
+              >
+                Sum {formatMoney(splitCurrentSum)} / Target {formatMoney(splitTargetAmt)} (Δ{" "}
+                {formatMoney(splitRemaining)})
+              </span>
+            </div>
+          </div>
+        )}
+      </DrawerModal>
+
+      {/* Live Undeposited Funds (1120) Batch Modal -> books.statements.undeposited_batch */}
+      <DrawerModal
+        open={Boolean(batchModalLine)}
+        onClose={() => setBatchModalLine(null)}
+        title="Clear Undeposited Funds (1120) Batch"
+        subtitle={
+          batchModalLine
+            ? `${batchModalLine.date} · ${batchModalLine.payee} · Deposit ${formatMoney(batchTargetAmt)}`
+            : undefined
+        }
+        variant="modal"
+        width="md"
+        testId="banking-undeposited-modal"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setBatchModalLine(null)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={submitting || (selectedReceiptIds.length === 0 && !manualReceiptIds.trim())}
+              onClick={() => void handleConfirmUndepositedBatch()}
+              data-testid="banking-undeposited-confirm-btn"
+            >
+              {submitting ? "Clearing Batch…" : "Clear 1120 Batch"}
+            </button>
+          </>
+        }
+      >
+        {batchModalLine && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {undepositedReceipts.length > 0 ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ fontSize: "var(--text-xs)", fontWeight: 600, color: "var(--text-secondary)" }}>
+                  Open Receipts in GL 1120 ({undepositedReceipts.length})
+                </div>
+                {undepositedReceipts.map((rec) => {
+                  const checked = selectedReceiptIds.includes(rec.journal_entry_id);
+                  return (
+                    <label
+                      key={rec.journal_entry_id}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "7px 10px",
+                        border: "1px solid var(--border-hairline)",
+                        borderRadius: "var(--radius-sm)",
+                        background: checked ? "var(--accent-subtle)" : "var(--bg-card)",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setSelectedReceiptIds((prev) => [...prev, rec.journal_entry_id]);
+                            } else {
+                              setSelectedReceiptIds((prev) =>
+                                prev.filter((id) => id !== rec.journal_entry_id),
+                              );
+                            }
+                          }}
+                        />
+                        <span>
+                          <span className="mono" style={{ fontWeight: 700 }}>
+                            {rec.journal_entry_id}
+                          </span>
+                          <span style={{ display: "block", fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                            {rec.posting_date} · {rec.reference || rec.memo}
+                          </span>
+                        </span>
+                      </span>
+                      <span className="money" style={{ fontWeight: 700 }}>
+                        {formatMoney(rec.amount)}
+                      </span>
+                    </label>
+                  );
+                })}
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <span
+                    className={`badge mono ${
+                      Math.abs(batchSelectedSum - batchTargetAmt) < 0.01 ? "badge-green" : "badge-orange"
+                    }`}
+                  >
+                    Selected {formatMoney(batchSelectedSum)} / Deposit {formatMoney(batchTargetAmt)}
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div className="banner banner-info">
+                No unmatched receipts currently sitting in GL 1120 Undeposited Funds.
+              </div>
+            )}
+
+            <div className="field">
+              <label htmlFor="banking-manual-receipt-ids">Receipt Journal IDs (optional comma-separated)</label>
+              <input
+                id="banking-manual-receipt-ids"
+                className="input mono"
+                placeholder="e.g. AR-REC-PAY-1, AR-REC-PAY-2"
+                value={manualReceiptIds}
+                onChange={(e) => setManualReceiptIds(e.target.value)}
+              />
+            </div>
+          </div>
+        )}
+      </DrawerModal>
+
+      {/* Wave 2: Create & Match (Categorize) Drawer -> books.statements.create_and_match */}
+      <DrawerModal
+        open={Boolean(createMatchLine)}
+        onClose={() => setCreateMatchLine(null)}
+        title="Create & Match Bank Transaction"
+        subtitle={
+          createMatchLine
+            ? `${createMatchLine.date} · ${createMatchLine.payee} (${formatMoney(createMatchLine.amount)})`
+            : undefined
+        }
+        width="md"
+        testId="banking-create-match-drawer"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setCreateMatchLine(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="banking-create-match-form"
+              className="btn btn-primary"
+              disabled={submitting || !createMatchCategory.trim()}
+              data-testid="banking-create-match-confirm-btn"
+            >
+              {submitting ? "Posting…" : "Post & Match Transaction"}
+            </button>
+          </>
+        }
+      >
+        {createMatchLine && (
+          <form
+            id="banking-create-match-form"
+            onSubmit={(e) => void handleConfirmCreateAndMatch(e)}
+            style={{ display: "flex", flexDirection: "column", gap: 12 }}
+          >
+            <datalist id="banking-categorize-coa">
+              {allCoaAccounts
+                .filter((a) => a.code !== createMatchLine.account)
+                .map((a) => (
+                  <option key={a.code} value={a.code}>
+                    {a.code} — {a.name}
+                  </option>
+                ))}
+            </datalist>
+            <div className="field">
+              <label htmlFor="cat-gl-acct">Counterpart GL Category Account</label>
+              <input
+                id="cat-gl-acct"
+                list="banking-categorize-coa"
+                className="input mono"
+                placeholder="e.g. 6400 Fuel & Oil / 6320 Supplies / 4000 Revenue"
+                value={createMatchCategory}
+                onChange={(e) => setCreateMatchCategory(e.target.value)}
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="cat-memo">Journal Memo</label>
+              <input
+                id="cat-memo"
+                className="input"
+                value={createMatchMemo}
+                onChange={(e) => setCreateMatchMemo(e.target.value)}
+              />
+            </div>
+            <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <input
+                type="checkbox"
+                checked={saveAsPayeeRule}
+                onChange={(e) => setSaveAsPayeeRule(e.target.checked)}
+              />
+              <span>Save deterministic Payee Auto-Rule for &quot;{createMatchLine.payee}&quot;</span>
+            </label>
+          </form>
+        )}
+      </DrawerModal>
+
+      {/* Wave 2: Payee Auto-Rules Drawer */}
+      <DrawerModal
+        open={rulesDrawerOpen}
+        onClose={() => setRulesDrawerOpen(false)}
+        title="Deterministic Payee Auto-Categorization Rules"
+        subtitle="Maps recurring statement payees to GL accounts automatically (never hallucinates)"
+        width="lg"
+        testId="banking-rules-drawer"
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <form
+            onSubmit={(e) => void handleAddPayeeRule(e)}
+            style={{ display: "flex", flexDirection: "column", gap: 10 }}
+          >
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="rule-pattern">Payee Text Pattern</label>
+                <input
+                  id="rule-pattern"
+                  className="input"
+                  placeholder="e.g. QUIKTRIP / SITEONE / FRONTIER COOP"
+                  value={rulePattern}
+                  onChange={(e) => setRulePattern(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="rule-kind">Match Mode</label>
+                <select
+                  id="rule-kind"
+                  className="select"
+                  value={ruleMatchKind}
+                  onChange={(e) =>
+                    setRuleMatchKind(e.target.value === "regex" ? "regex" : "contains")
+                  }
+                >
+                  <option value="contains">Contains (Case-Insensitive)</option>
+                  <option value="regex">Regex</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="rule-acct">Target GL Account</label>
+                <input
+                  id="rule-acct"
+                  className="input mono"
+                  placeholder="e.g. 6400"
+                  value={ruleTargetAcct}
+                  onChange={(e) => setRuleTargetAcct(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="rule-memo">Memo Template (Optional)</label>
+                <input
+                  id="rule-memo"
+                  className="input"
+                  value={ruleMemoTemplate}
+                  onChange={(e) => setRuleMemoTemplate(e.target.value)}
+                />
+              </div>
+            </div>
+            <div>
+              <button type="submit" className="btn btn-primary" disabled={submitting}>
+                <Plus size={12} />
+                <span>{submitting ? "Saving…" : "Save Payee Rule"}</span>
+              </button>
+            </div>
+          </form>
+
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Pattern</th>
+                  <th>Mode</th>
+                  <th>Target GL</th>
+                  <th>Account Scope</th>
+                </tr>
+              </thead>
+              <tbody>
+                {payeeRules.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}>
+                      No payee rules configured yet.
+                    </td>
+                  </tr>
+                ) : (
+                  payeeRules.map((r) => (
+                    <tr key={r.rule_id}>
+                      <td style={{ fontWeight: 600 }}>{r.pattern}</td>
+                      <td className="mono">{r.match_kind}</td>
+                      <td className="mono">{r.target_account}</td>
+                      <td className="mono">{r.account_code_filter || "All"}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </DrawerModal>
+
+      {/* Wave 2: Statement Reconciliation Close & Lock Drawer */}
+      <DrawerModal
+        open={reconcileDrawerOpen}
+        onClose={() => setReconcileDrawerOpen(false)}
+        title={`Statement Reconciliation Close — GL ${activeAccountCode}`}
+        subtitle="Verify ending balance vs cleared balance ($0.00 difference required to lock statement)"
+        width="md"
+        testId="banking-reconcile-drawer"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setReconcileDrawerOpen(false)}>
+              Close
+            </button>
+            {reconReport?.closed_reconciliation_id ? (
+              <button
+                type="button"
+                className="btn"
+                disabled={submitting}
+                onClick={() =>
+                  void handleReopenReconciliation(reconReport.closed_reconciliation_id as string)
+                }
+              >
+                <Unlock size={13} />
+                <span>Reopen Reconciliation</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={
+                  submitting ||
+                  !reconReport ||
+                  Math.abs(parseDecimal(reconReport.reconciliation_difference)) >= 0.01
+                }
+                onClick={() => void handleLockReconciliation()}
+                data-testid="confirm-lock-reconciliation-btn"
+              >
+                <Lock size={13} />
+                <span>{submitting ? "Locking…" : "Lock Reconciliation ($0.00 Diff)"}</span>
+              </button>
+            )}
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="recon-cutoff">Statement Cutoff Date</label>
+              <input
+                id="recon-cutoff"
+                type="date"
+                className="input mono"
+                value={reconCutoffDate}
+                onChange={(e) => setReconCutoffDate(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="recon-open">Statement Opening Balance ($)</label>
+              <input
+                id="recon-open"
+                className="input mono num"
+                value={reconOpeningBal}
+                onChange={(e) => setReconOpeningBal(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="recon-close">Statement Ending Balance ($)</label>
+              <input
+                id="recon-close"
+                className="input mono num"
+                value={reconEndingBal}
+                onChange={(e) => setReconEndingBal(e.target.value)}
+              />
+            </div>
+          </div>
+
+          {reconReport && (
+            <div className="card" style={{ margin: 0 }}>
+              <div className="card-body">
+                <div className="inspector-kv">
+                  <span className="inspector-k">Statement Ending Balance</span>
+                  <span className="inspector-v money">{formatMoney(reconReport.statement_closing)}</span>
+                  <span className="inspector-k">Cleared Balance</span>
+                  <span className="inspector-v money">{formatMoney(reconReport.cleared_balance)}</span>
+                  <span className="inspector-k">Books GL Balance</span>
+                  <span className="inspector-v money">{formatMoney(reconReport.books_balance)}</span>
+                  <span className="inspector-k">Reconciliation Difference</span>
+                  <span
+                    className={`inspector-v money ${
+                      Math.abs(parseDecimal(reconReport.reconciliation_difference)) < 0.01
+                        ? "money-pos"
+                        : "money-neg"
+                    }`}
+                    style={{ fontWeight: 700 }}
+                  >
+                    {formatMoney(reconReport.reconciliation_difference)}
+                  </span>
+                  <span className="inspector-k">Unmatched Statement Lines</span>
+                  <span className="inspector-v mono">{reconReport.unmatched_count}</span>
+                  <span className="inspector-k">Outstanding Book Items</span>
+                  <span className="inspector-v mono">{reconReport.outstanding_count}</span>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </DrawerModal>
     </>
   );
 }

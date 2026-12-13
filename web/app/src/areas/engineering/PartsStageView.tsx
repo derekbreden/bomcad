@@ -1,19 +1,30 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
   AlertTriangle,
   Ban,
   Box,
   CheckCircle2,
+  Crosshair,
   Eye,
   FileText,
   FolderSync,
   Layers,
+  MousePointerClick,
   RotateCw,
   Ruler,
   ShieldAlert,
+  Upload,
 } from "lucide-react";
+import {
+  BomcadViewer3D,
+  isLocalDirectCadFormat,
+  requiresServerCadConversion,
+  supportsWebGL2,
+  type BomcadViewerLoadDetail,
+  type BomcadViewerPickDetail,
+} from "../../components/BomcadViewer3D";
 import { DataTable } from "../../components/DataTable";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
@@ -25,9 +36,9 @@ import {
   BKQ_PLANT_GOVERNANCE,
   isHanaSandboxTenant,
 } from "../../data/hanaSandboxData";
-import { formatDualLength, formatMoney } from "../../lib/format";
+import { arrayBufferToBase64, formatDualLength, formatMoney, parseDecimal } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
-import type { SapSourceLineage } from "../../types/domain";
+import type { SapSourceLineage, TenantFileMeta } from "../../types/domain";
 
 const SOLID_OFFSETS_MM: Array<[number, number, number]> = [
   [0, 0, 0],
@@ -43,10 +54,66 @@ const BKQ_SOLID_OFFSETS_MM: Array<[number, number, number]> = [
   [145, 10, 8],
 ];
 
+const LIVE_PALETTE = ["#3589AF", "#007A76", "#D17A49", "#30A46C", "#6E56CF", "#E5484D"];
+
 interface Point3D {
   x: number;
   y: number;
   z: number;
+}
+
+interface LiveDmsDocRow {
+  dokar: string;
+  doknr: string;
+  dokvr: string;
+  dokst: string;
+  label: string;
+  linkedObject: string;
+  linkedObjectKey: string;
+  supplierReleasable: boolean;
+}
+
+interface LiveClassificationProfile {
+  objectKey: string;
+  classType: string;
+  className: string;
+  attributes: Array<{ atnam: string; value: string }>;
+  zzExtensions: Record<string, string>;
+}
+
+interface LivePlantStatusRow {
+  matnr: string;
+  mstae: string;
+  werks: string;
+  mmsta: string;
+  mmstd: string;
+  revlv: string;
+  t141Text: string;
+  blocksProcurement: boolean;
+  blocksProduction: boolean;
+  orderAllowed: boolean;
+}
+
+interface LiveRevlvDriftFinding {
+  code: string;
+  objectId: string;
+  plant?: string;
+  message: string;
+}
+
+interface LiveQmelRow {
+  qmnum: string;
+  qmart: string;
+  matnr: string;
+  werks: string;
+  description: string;
+  status: string;
+  priority: string;
+  createdDate: string;
+}
+
+function isCadModelFilename(filename: string): boolean {
+  return isLocalDirectCadFormat(filename) || requiresServerCadConversion(filename);
 }
 
 function projectPoint(p: Point3D, yawDeg: number, pitchDeg: number, scale: number, cx: number, cy: number) {
@@ -107,7 +174,7 @@ function buildBoxFaces(
     .sort((a, b) => a.depth - b.depth);
 }
 
-function buildBkqSapLineage(part: EngineeringPart): SapSourceLineage | undefined {
+function buildOfflineBkqSapLineage(part: EngineeringPart): SapSourceLineage | undefined {
   if (part.id === "BK-HSG-400") {
     return {
       sourceTable: "MARA / MARC / DRAW / AUSP",
@@ -150,10 +217,149 @@ function buildBkqSapLineage(part: EngineeringPart): SapSourceLineage | undefined
   return undefined;
 }
 
+function mapCategoryFromItemKind(rawKind: unknown): EngineeringPart["category"] {
+  const k = String(rawKind ?? "").toLowerCase();
+  if (k === "purchased" || k === "raw_bar_stock" || k === "service" || k === "non_inventory") {
+    return "Purchased";
+  }
+  if (k === "phantom") return "Assembly";
+  return "Machined";
+}
+
+function parseLiveDmsDocs(raw: Record<string, unknown> | undefined): LiveDmsDocRow[] {
+  if (!raw || !Array.isArray(raw.dms_documents)) return [];
+  return (raw.dms_documents as Array<Record<string, unknown>>).map((d) => {
+    const dokst = String(d.dokst ?? "").trim().toUpperCase();
+    const isRel =
+      typeof d.is_released === "boolean" ? d.is_released : dokst === "RL";
+    const linkedType = String(d.linked_object_type ?? "MARA");
+    const linkedKey = String(d.linked_object_key ?? "");
+    return {
+      dokar: String(d.dokar ?? "DRW"),
+      doknr: String(d.doknr ?? "DOC"),
+      dokvr: String(d.dokvr ?? "00"),
+      dokst: dokst || "IA",
+      label: String(d.description ?? d.label ?? "SAP Document Info Record"),
+      linkedObject: linkedKey ? `${linkedType} / ${linkedKey}` : linkedType,
+      linkedObjectKey: linkedKey,
+      supplierReleasable: isRel,
+    };
+  });
+}
+
+function parseLiveClassifications(
+  raw: Record<string, unknown> | undefined,
+): LiveClassificationProfile[] {
+  if (!raw || !Array.isArray(raw.classifications)) return [];
+  return (raw.classifications as Array<Record<string, unknown>>).map((c) => {
+    const attrs: Array<{ atnam: string; value: string }> = [];
+    if (Array.isArray(c.attributes)) {
+      for (const a of c.attributes as Array<Record<string, unknown>>) {
+        const key = String(a.atnam ?? a.cabn ?? a.name ?? "").trim();
+        const val = String(a.value ?? "").trim();
+        const unit = typeof a.unit === "string" && a.unit.trim() ? ` ${a.unit.trim()}` : "";
+        if (key) attrs.push({ atnam: key, value: `${val}${unit}` });
+      }
+    } else if (c.attributes && typeof c.attributes === "object") {
+      for (const [k, v] of Object.entries(c.attributes as Record<string, unknown>)) {
+        attrs.push({ atnam: k, value: String(v ?? "") });
+      }
+    }
+    const zzExtensions: Record<string, string> = {};
+    if (c.zz_extensions && typeof c.zz_extensions === "object") {
+      for (const [k, v] of Object.entries(c.zz_extensions as Record<string, unknown>)) {
+        if (v !== undefined && v !== null && String(v).trim().length > 0) {
+          zzExtensions[k] = String(v);
+        }
+      }
+    }
+    return {
+      objectKey: String(c.object_key ?? c.material ?? ""),
+      classType: String(c.class_type ?? "001"),
+      className: String(c.class_name ?? "Classification"),
+      attributes: attrs,
+      zzExtensions,
+    };
+  });
+}
+
+function parseLivePlantStatuses(
+  raw: Record<string, unknown> | undefined,
+): LivePlantStatusRow[] {
+  if (!raw || !Array.isArray(raw.material_plant_statuses)) return [];
+  const rulesMap = new Map<string, { desc: string; blockPo: boolean; blockWo: boolean }>();
+  if (Array.isArray(raw.plant_status_rules)) {
+    for (const r of raw.plant_status_rules as Array<Record<string, unknown>>) {
+      const code = String(r.status_code ?? r.mmsta ?? "").trim();
+      if (!code) continue;
+      rulesMap.set(code, {
+        desc: String(r.description ?? ""),
+        blockPo: Boolean(r.block_purchasing ?? r.blocks_procurement),
+        blockWo: Boolean(r.block_production ?? r.blocks_production),
+      });
+    }
+  }
+  return (raw.material_plant_statuses as Array<Record<string, unknown>>).map((s) => {
+    const mmsta = String(s.mmsta ?? "").trim();
+    const rule = mmsta ? rulesMap.get(mmsta) : undefined;
+    const blocksPo = Boolean(s.blocks_procurement ?? rule?.blockPo);
+    const blocksWo = Boolean(s.blocks_production ?? rule?.blockWo);
+    const desc = String(s.status_description ?? rule?.desc ?? (mmsta ? `Status ${mmsta}` : "Active"));
+    return {
+      matnr: String(s.matnr ?? ""),
+      mstae: String(s.mstae ?? "").trim(),
+      werks: String(s.werks ?? ""),
+      mmsta,
+      mmstd: s.mmstd ? String(s.mmstd) : "—",
+      revlv: String(s.revlv ?? "—"),
+      t141Text: desc,
+      blocksProcurement: blocksPo,
+      blocksProduction: blocksWo,
+      orderAllowed: !blocksPo && !blocksWo,
+    };
+  });
+}
+
+function parseLiveDriftFindings(
+  raw: Record<string, unknown> | undefined,
+): LiveRevlvDriftFinding[] {
+  if (!raw || !Array.isArray(raw.revlv_drift_findings)) return [];
+  return (raw.revlv_drift_findings as Array<Record<string, unknown>>).map((f, idx) => ({
+    code: String(f.code ?? "PLM-CROSS-PLANT-REVLV-DRIFT"),
+    objectId: String(f.object_id ?? f.part_id ?? `DRIFT-${idx + 1}`),
+    plant: f.plant ? String(f.plant) : undefined,
+    message: String(f.message ?? f.summary ?? "Cross-plant revision mismatch detected."),
+  }));
+}
+
+function parseLiveQmelNotifications(
+  raw: Record<string, unknown> | undefined,
+): LiveQmelRow[] {
+  const source = Array.isArray(raw?.qmel_notifications)
+    ? (raw.qmel_notifications as Array<Record<string, unknown>>)
+    : Array.isArray(raw?.quality_notifications)
+      ? (raw.quality_notifications as Array<Record<string, unknown>>)
+      : [];
+  return source.map((q, idx) => ({
+    qmnum: String(q.qmnum ?? q.notification_id ?? q.id ?? `QMEL-${idx + 1}`),
+    qmart: String(q.qmart ?? q.notification_type ?? "Q1"),
+    matnr: String(q.matnr ?? q.material ?? "—"),
+    werks: String(q.werks ?? q.plant ?? "—"),
+    description: String(q.qmtxt ?? q.description ?? q.short_text ?? "Quality notification"),
+    status: String(q.status ?? q.phase ?? "Open"),
+    priority: String(q.priok ?? q.priority ?? "—"),
+    createdDate: String(q.erdat ?? q.created_date ?? q.qmdat ?? "—"),
+  }));
+}
+
 export function PartsStageView() {
+  const queryClient = useQueryClient();
   const {
     activeTenant,
+    activeTenantObj,
     isLiveServerConnected,
+    hanaMeta,
+    theme,
     unitDisplay,
     setUnitDisplay,
     inspected,
@@ -162,10 +368,136 @@ export function PartsStageView() {
     reportApiError,
   } = useAppState();
 
-  const isBkqTenant = isHanaSandboxTenant(activeTenant);
-  const activeParts = isBkqTenant ? BKQ_ENGINEERING_PARTS : DEMO_ENGINEERING_PARTS;
+  const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
+  const isOfflineBkq = !isLiveServerConnected && isHanaSandboxTenant(activeTenant);
+  const showHanaPlm = isLiveServerConnected ? hanaMeta.active : isOfflineBkq;
 
-  const [selectedPartId, setSelectedPartId] = useState<string>(activeParts[0].id);
+  // Live Master Data items, stock positions, and uploaded tenant files
+  const itemsQuery = useQuery({
+    queryKey: ["master", activeTenant, "items"],
+    queryFn: () => bomcadApi.listMaster(activeTenant, "items", { include_archived: false }),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+  useQueryErrorToast("Master items query", itemsQuery.error, isLiveServerConnected);
+
+  const stockQuery = useQuery({
+    queryKey: ["ledger-stock", activeTenant],
+    queryFn: () => bomcadApi.getStockLedger(activeTenant),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const filesQuery = useQuery({
+    queryKey: ["tenant-files", activeTenant],
+    queryFn: () => bomcadApi.listTenantFiles(activeTenant),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const hanaPlmQuery = useQuery({
+    queryKey: ["hana-engineering-plm-parts", activeTenant],
+    queryFn: () => bomcadApi.getHanaEngineeringPlm(activeTenant),
+    enabled: isLiveServerConnected && showHanaPlm,
+    retry: false,
+  });
+  useQueryErrorToast("HANA PLM query", hanaPlmQuery.error, isLiveServerConnected && showHanaPlm);
+
+  // Stock summary map keyed by part_id
+  const stockByPart = useMemo(() => {
+    const map = new Map<string, { onHand: number; reserved: number; lotId?: string }>();
+    const raw = stockQuery.data;
+    if (!raw || !Array.isArray(raw.positions)) return map;
+    for (const pos of raw.positions as Array<Record<string, unknown>>) {
+      const partId = String(pos.part_id ?? "").trim();
+      if (!partId) continue;
+      const cur = map.get(partId) ?? { onHand: 0, reserved: 0 };
+      cur.onHand += parseDecimal(String(pos.on_hand ?? "0"));
+      cur.reserved += parseDecimal(String(pos.reserved ?? "0"));
+      if (!cur.lotId && pos.lot_id) cur.lotId = String(pos.lot_id);
+      map.set(partId, cur);
+    }
+    return map;
+  }, [stockQuery.data]);
+
+  const livePlmDms = useMemo(() => parseLiveDmsDocs(hanaPlmQuery.data), [hanaPlmQuery.data]);
+  const livePlmClassifications = useMemo(
+    () => parseLiveClassifications(hanaPlmQuery.data),
+    [hanaPlmQuery.data],
+  );
+  const livePlmPlantStatuses = useMemo(
+    () => parseLivePlantStatuses(hanaPlmQuery.data),
+    [hanaPlmQuery.data],
+  );
+  const livePlmDriftFindings = useMemo(
+    () => parseLiveDriftFindings(hanaPlmQuery.data),
+    [hanaPlmQuery.data],
+  );
+  const livePlmQmel = useMemo(
+    () => parseLiveQmelNotifications(hanaPlmQuery.data),
+    [hanaPlmQuery.data],
+  );
+
+  // Hydrate parts list strictly from live Master Data when connected (NEVER fallback to DEMO_* or BKQ_*)
+  const activeParts = useMemo<EngineeringPart[]>(() => {
+    if (!isLiveServerConnected) {
+      return isOfflineBkq ? BKQ_ENGINEERING_PARTS : DEMO_ENGINEERING_PARTS;
+    }
+    const items = itemsQuery.data?.items ?? [];
+    const blockedSet = new Set(
+      livePlmPlantStatuses.filter((s) => !s.orderAllowed).map((s) => s.matnr),
+    );
+    const revMap = new Map<string, string>();
+    for (const s of livePlmPlantStatuses) {
+      if (s.matnr && s.revlv && s.revlv !== "—") revMap.set(s.matnr, s.revlv);
+    }
+    return items
+      .filter((it) => !it.archived)
+      .map((it, idx) => {
+        const d = it.data ?? {};
+        const id = String(d.id ?? it.id);
+        const stock = stockByPart.get(id);
+        const rev = String(d.revision ?? revMap.get(id) ?? "A");
+        const isBlocked = blockedSet.has(id);
+        return {
+          id,
+          name: String(d.name ?? d.sku ?? id),
+          revision: rev,
+          category: mapCategoryFromItemKind(d.kind),
+          material: String(d.description || d.kind || "Standard Material"),
+          alloyDensityGcm3: 2.7,
+          obbMm: [120.0, 80.0, 42.0],
+          billetMm: [127.0, 88.9, 50.8],
+          volumeCm3: 210.0,
+          mrrPct: 45.0,
+          holeCount: 4,
+          setupCount: 2,
+          cadSha256: String(d.cad_digest ?? ""),
+          stockOnHand: stock ? Math.round(stock.onHand * 100) / 100 : 0,
+          stockReserved: stock ? Math.round(stock.reserved * 100) / 100 : 0,
+          stockOnOrder: 0,
+          unitCost: String(d.standard_unit_cost_6dp ?? d.default_sell_price ?? "0.00"),
+          fitStatus: isBlocked ? "interference" : "in_range",
+          minGapMm: isBlocked ? -0.05 : 0.25,
+          targetGapRangeMm: [0.1, 0.4],
+          heatLot: stock?.lotId ?? (typeof d.cad_file === "string" && d.cad_file ? d.cad_file : "—"),
+          colorHex: LIVE_PALETTE[idx % LIVE_PALETTE.length],
+        };
+      });
+  }, [isLiveServerConnected, isOfflineBkq, itemsQuery.data, livePlmPlantStatuses, stockByPart]);
+
+  const tenantFiles = useMemo<TenantFileMeta[]>(
+    () => (isLiveServerConnected ? (filesQuery.data?.files ?? []) : []),
+    [filesQuery.data, isLiveServerConnected],
+  );
+  const cadFiles = useMemo(
+    () => tenantFiles.filter((f) => isCadModelFilename(f.filename)),
+    [tenantFiles],
+  );
+
+  const [selectedPartId, setSelectedPartId] = useState<string>(
+    () => activeParts[0]?.id ?? "",
+  );
   const [yaw, setYaw] = useState(34);
   const [pitch, setPitch] = useState(26);
   const [xray, setXray] = useState(false);
@@ -174,68 +506,179 @@ export function PartsStageView() {
   const [dragging, setDragging] = useState<{ x: number; y: number; yaw: number; pitch: number } | null>(null);
   const [syncRoot, setSyncRoot] = useState("./examples/pump-mount");
   const [syncing, setSyncing] = useState(false);
-  const [orderBlockMsg, setOrderBlockMsg] = useState<string | null>(null);
-  const [validatingOrder, setValidatingOrder] = useState(false);
 
+  // Real 3D WebGL viewer state (C15: local bytes for .mesh/.glb/.stl; server URL for .step/.stp/.3mf)
+  const [viewportMode, setViewportMode] = useState<"schematic" | "webgl">("schematic");
+  const [viewerPickMode, setViewerPickMode] = useState<"select" | "pick">("select");
+  const [localModelBytes, setLocalModelBytes] = useState<Uint8Array | null>(null);
+  const [localModelName, setLocalModelName] = useState<string>("");
+  const [remoteModelFileId, setRemoteModelFileId] = useState<string | null>(null);
+  const [remoteModelName, setRemoteModelName] = useState<string>("");
+  const [uploadingCad, setUploadingCad] = useState(false);
+  const [viewerMeta, setViewerMeta] = useState<BomcadViewerLoadDetail | null>(null);
+  const [viewerError, setViewerError] = useState<string | null>(null);
+  const [selectedWebglSolid, setSelectedWebglSolid] = useState<string | null>(null);
+
+  // Plant Material Status Validator state (T9: dynamically prefilled, always editable)
+  const [validatorMaterial, setValidatorMaterial] = useState<string>(
+    () => (isOfflineBkq ? BKQ_PLANT_GOVERNANCE.material : ""),
+  );
+  const [validatorPlant, setValidatorPlant] = useState<string>(
+    () => (isOfflineBkq ? "2010" : ""),
+  );
+  const [validatorOrderType, setValidatorOrderType] = useState<"PO" | "WO">("PO");
+  const [validatorQty, setValidatorQty] = useState<string>("10");
+  const [validatorTouched, setValidatorTouched] = useState(false);
+  const [orderBlockMsg, setOrderBlockMsg] = useState<string | null>(null);
+  const [orderAllowedMsg, setOrderAllowedMsg] = useState<string | null>(null);
+  const [validatingOrder, setValidatingOrder] = useState(false);
+  const [selectedClassIdx, setSelectedClassIdx] = useState(0);
+
+  const webglSupported = useMemo(() => supportsWebGL2(), []);
+
+  // Reset per-tenant transient state cleanly on tenant switch
   useEffect(() => {
-    setSelectedPartId(activeParts[0].id);
     setOrderBlockMsg(null);
+    setOrderAllowedMsg(null);
+    setValidatorTouched(false);
+    setSelectedClassIdx(0);
+    setLocalModelBytes(null);
+    setLocalModelName("");
+    setRemoteModelFileId(null);
+    setRemoteModelName("");
+    setViewerMeta(null);
+    setViewerError(null);
+    setSelectedWebglSolid(null);
+    setViewportMode("schematic");
   }, [activeTenant]);
 
-  const hanaPlmQuery = useQuery({
-    queryKey: ["hana-engineering-plm-parts", activeTenant],
-    queryFn: () => bomcadApi.getHanaEngineeringPlm(activeTenant),
-    enabled: isLiveServerConnected && isBkqTenant,
-    retry: false,
-  });
-  useQueryErrorToast("HANA PLM query", hanaPlmQuery.error, isLiveServerConnected && isBkqTenant);
-  void hanaPlmQuery.data;
+  // Keep selectedPartId synced when parts load
+  useEffect(() => {
+    if (activeParts.length > 0 && !activeParts.some((p) => p.id === selectedPartId)) {
+      setSelectedPartId(activeParts[0].id);
+    } else if (activeParts.length === 0 && selectedPartId !== "") {
+      setSelectedPartId("");
+    }
+  }, [activeParts, selectedPartId]);
 
-  const selectedPart =
-    activeParts.find((p) => p.id === selectedPartId) ?? activeParts[0];
+  // Auto-prefill Plant Material Status Validator from first blocked live row (T9)
+  useEffect(() => {
+    if (validatorTouched) return;
+    if (!isLiveServerConnected) {
+      if (isOfflineBkq) {
+        setValidatorMaterial(BKQ_PLANT_GOVERNANCE.material);
+        setValidatorPlant("2010");
+      }
+      return;
+    }
+    const firstBlocked =
+      livePlmPlantStatuses.find((s) => !s.orderAllowed) ?? livePlmPlantStatuses[0];
+    if (firstBlocked) {
+      setValidatorMaterial(firstBlocked.matnr);
+      setValidatorPlant(firstBlocked.werks);
+    } else {
+      setValidatorMaterial(activeParts[0]?.id || "MAT-001");
+      setValidatorPlant(hanaMeta.plants[0] || "1000");
+    }
+  }, [
+    activeParts,
+    hanaMeta.plants,
+    isLiveServerConnected,
+    isOfflineBkq,
+    livePlmPlantStatuses,
+    validatorTouched,
+  ]);
+
+  const selectedPart: EngineeringPart | null =
+    activeParts.find((p) => p.id === selectedPartId) ?? activeParts[0] ?? null;
 
   const inspectPart = useCallback(
     (part: EngineeringPart) => {
       const partIdx = activeParts.findIndex((p) => p.id === part.id);
-      const offsets = isBkqTenant ? BKQ_SOLID_OFFSETS_MM : SOLID_OFFSETS_MM;
-      const center = offsets[Math.max(0, partIdx)] ?? [0, 0, 0];
+      const offsets = isOfflineBkq ? BKQ_SOLID_OFFSETS_MM : SOLID_OFFSETS_MM;
+      const center = offsets[Math.max(0, partIdx) % offsets.length] ?? [0, 0, 0];
       const massKg = (part.volumeCm3 * part.alloyDensityGcm3) / 1000;
-      const sapLineage = isBkqTenant ? buildBkqSapLineage(part) : undefined;
+      const sapLineage = isOfflineBkq ? buildOfflineBkqSapLineage(part) : undefined;
+      const hanaLineageRef = showHanaPlm ? { entity: "material", id: part.id } : undefined;
 
-      const extraSections =
-        part.id === "BK-HSG-400"
-          ? [
-              {
-                title: "DMS Documents (DRAW / DRAD)",
-                items: [
-                  { label: "CAD-BK-HSG-400 v03", value: "RL · Released STEP", mono: true, tone: "green" as const },
-                  { label: "DRW-BK-HSG-400 v03", value: "RL · Released 2D PDF", mono: true, tone: "green" as const },
-                  { label: "DRW-BK-HSG-400 v04", value: "IA · Draft Blocked", mono: true, tone: "red" as const },
-                  { label: "MTR Trace", value: "MTR-HL-JP-88412 (B2026-099)", mono: true, tone: "green" as const },
-                ],
-              },
-              {
-                title: "Classification (CABN / AUSP)",
-                items: BKQ_AUSP_CLASSIFICATION.attributes.map((a) => ({
-                  label: a.cabn,
-                  value: a.value,
-                  mono: true,
-                })),
-              },
-            ]
-          : part.id === "BK-SEAL-VITON-70"
-            ? [
-                {
-                  title: "Plant Status (T141) & REVLV Drift",
-                  items: [
-                    { label: "Plant 2010 Stuttgart", value: "MARC.MMSTA=04 (Blocked) · REVLV 03", mono: true, tone: "red" as const },
-                    { label: "Plant 1010 Milwaukee", value: "Unblocked · REVLV 01 (DRIFT!)", mono: true, tone: "red" as const },
-                    { label: "Plant 3010 Nagoya", value: "MMSTA=02 (Spares Only) · REVLV 02", mono: true, tone: "orange" as const },
-                    { label: "Shadow Audit Rule", value: "PLM-CROSS-PLANT-REVLV-DRIFT", mono: true, tone: "red" as const },
-                  ],
-                },
-              ]
-            : [];
+      const extraSections: Array<{
+        title: string;
+        items: Array<{ label: string; value: string; mono?: boolean; tone?: "green" | "red" | "orange" }>;
+      }> = [];
+
+      if (isOfflineBkq) {
+        if (part.id === "BK-HSG-400") {
+          extraSections.push(
+            {
+              title: "DMS Documents (DRAW / DRAD)",
+              items: [
+                { label: "CAD-BK-HSG-400 v03", value: "RL · Released STEP", mono: true, tone: "green" },
+                { label: "DRW-BK-HSG-400 v03", value: "RL · Released 2D PDF", mono: true, tone: "green" },
+                { label: "DRW-BK-HSG-400 v04", value: "IA · Draft Blocked", mono: true, tone: "red" },
+                { label: "MTR Trace", value: "MTR-HL-JP-88412 (B2026-099)", mono: true, tone: "green" },
+              ],
+            },
+            {
+              title: "Classification (CABN / AUSP)",
+              items: BKQ_AUSP_CLASSIFICATION.attributes.map((a) => ({
+                label: a.cabn,
+                value: a.value,
+                mono: true,
+              })),
+            },
+          );
+        } else if (part.id === "BK-SEAL-VITON-70") {
+          extraSections.push({
+            title: "Plant Status (T141) & REVLV Drift",
+            items: [
+              { label: "Plant 2010 Stuttgart", value: "MARC.MMSTA=04 (Blocked) · REVLV 03", mono: true, tone: "red" },
+              { label: "Plant 1010 Milwaukee", value: "Unblocked · REVLV 01 (DRIFT!)", mono: true, tone: "red" },
+              { label: "Plant 3010 Nagoya", value: "MMSTA=02 (Spares Only) · REVLV 02", mono: true, tone: "orange" },
+              { label: "Shadow Audit Rule", value: "PLM-CROSS-PLANT-REVLV-DRIFT", mono: true, tone: "red" },
+            ],
+          });
+        }
+      } else if (isLiveServerConnected && showHanaPlm) {
+        const partDocs = livePlmDms.filter((d) => d.linkedObjectKey === part.id);
+        if (partDocs.length > 0) {
+          extraSections.push({
+            title: "Live SAP DMS Documents (DRAW / DRAD)",
+            items: partDocs.map((d) => ({
+              label: `${d.doknr} v${d.dokvr}`,
+              value: d.supplierReleasable ? `${d.dokst} · Released` : `${d.dokst} · Blocked`,
+              mono: true,
+              tone: d.supplierReleasable ? "green" : "red",
+            })),
+          });
+        }
+        const partClass = livePlmClassifications.find((c) => c.objectKey === part.id);
+        if (partClass && partClass.attributes.length > 0) {
+          extraSections.push({
+            title: `Live Classification (${partClass.className})`,
+            items: partClass.attributes.map((a) => ({
+              label: a.atnam,
+              value: a.value,
+              mono: true,
+            })),
+          });
+        }
+        const partPlants = livePlmPlantStatuses.filter((s) => s.matnr === part.id);
+        if (partPlants.length > 0) {
+          extraSections.push({
+            title: "Live Plant Governance (MARC / T141)",
+            items: partPlants.map((s) => ({
+              label: `Plant ${s.werks}`,
+              value: `MMSTA=${s.mmsta || "—"} · REVLV ${s.revlv} (${s.orderAllowed ? "Allowed" : "Blocked"})`,
+              mono: true,
+              tone: s.orderAllowed ? "green" : "red",
+            })),
+          });
+        }
+      }
+
+      const isBlockedPart = isOfflineBkq
+        ? part.id === "BK-SEAL-VITON-70"
+        : livePlmPlantStatuses.some((s) => s.matnr === part.id && !s.orderAllowed);
 
       inspect({
         id: part.id,
@@ -243,25 +686,24 @@ export function PartsStageView() {
         area: "engineering",
         title: `${part.name} (Rev ${part.revision})`,
         status: {
-          label:
-            part.id === "BK-SEAL-VITON-70"
-              ? "MARC.MMSTA=04 Blocked"
-              : part.fitStatus === "in_range"
-                ? "Fit In Range"
-                : part.fitStatus === "tight"
-                  ? "Tight Clearance"
-                  : "Interference",
-          tone:
-            part.id === "BK-SEAL-VITON-70"
-              ? "red"
-              : part.fitStatus === "in_range"
-                ? "green"
-                : part.fitStatus === "tight"
-                  ? "orange"
-                  : "red",
+          label: isBlockedPart
+            ? "Plant Status Blocked"
+            : part.fitStatus === "in_range"
+              ? "Fit In Range"
+              : part.fitStatus === "tight"
+                ? "Tight Clearance"
+                : "Interference",
+          tone: isBlockedPart
+            ? "red"
+            : part.fitStatus === "in_range"
+              ? "green"
+              : part.fitStatus === "tight"
+                ? "orange"
+                : "red",
         },
         deepLink: `bomcad://${activeTenant}/engineering/parts/${part.id}`,
         sapLineage,
+        hanaLineageRef,
         sections: [
           ...extraSections,
           {
@@ -275,9 +717,21 @@ export function PartsStageView() {
               { label: "OBB X", value: formatDualLength(part.obbMm[0], unitDisplay), mono: true },
               { label: "OBB Y", value: formatDualLength(part.obbMm[1], unitDisplay), mono: true },
               { label: "OBB Z", value: formatDualLength(part.obbMm[2], unitDisplay), mono: true },
-              { label: "Billet Stock", value: `${(part.billetMm[0] / 25.4).toFixed(2)} × ${(part.billetMm[1] / 25.4).toFixed(2)} × ${(part.billetMm[2] / 25.4).toFixed(2)} in`, mono: true },
-              { label: "Volume / Mass", value: `${part.volumeCm3.toFixed(1)} cm³ · ${massKg.toFixed(2)} kg`, mono: true },
-              { label: "MRR / Holes", value: `${part.mrrPct.toFixed(1)}% · ${part.holeCount} holes · ${part.setupCount} setups`, mono: true },
+              {
+                label: "Billet Stock",
+                value: `${(part.billetMm[0] / 25.4).toFixed(2)} × ${(part.billetMm[1] / 25.4).toFixed(2)} × ${(part.billetMm[2] / 25.4).toFixed(2)} in`,
+                mono: true,
+              },
+              {
+                label: "Volume / Mass",
+                value: `${part.volumeCm3.toFixed(1)} cm³ · ${massKg.toFixed(2)} kg`,
+                mono: true,
+              },
+              {
+                label: "MRR / Holes",
+                value: `${part.mrrPct.toFixed(1)}% · ${part.holeCount} holes · ${part.setupCount} setups`,
+                mono: true,
+              },
             ],
           },
           {
@@ -288,7 +742,11 @@ export function PartsStageView() {
               { label: "On Hand / Reserved", value: `${part.stockOnHand} / ${part.stockReserved} EA`, mono: true },
               { label: "On Order", value: `${part.stockOnOrder} EA`, mono: true },
               { label: "Standard Cost", value: formatMoney(part.unitCost), mono: true },
-              { label: "CAD SHA-256", value: `${part.cadSha256.slice(0, 16)}…`, mono: true },
+              {
+                label: "CAD SHA-256",
+                value: part.cadSha256 ? `${part.cadSha256.slice(0, 16)}…` : "Not uploaded",
+                mono: true,
+              },
             ],
           },
           {
@@ -298,7 +756,12 @@ export function PartsStageView() {
                 label: "Min Gap",
                 value: `${part.minGapMm.toFixed(2)} mm`,
                 mono: true,
-                tone: part.minGapMm < 0 ? "red" : part.minGapMm < part.targetGapRangeMm[0] ? "orange" : "green",
+                tone:
+                  part.minGapMm < 0
+                    ? "red"
+                    : part.minGapMm < part.targetGapRangeMm[0]
+                      ? "orange"
+                      : "green",
               },
               {
                 label: "Target Range",
@@ -310,7 +773,18 @@ export function PartsStageView() {
         ],
       });
     },
-    [activeParts, activeTenant, inspect, isBkqTenant, unitDisplay],
+    [
+      activeParts,
+      activeTenant,
+      inspect,
+      isLiveServerConnected,
+      isOfflineBkq,
+      livePlmClassifications,
+      livePlmDms,
+      livePlmPlantStatuses,
+      showHanaPlm,
+      unitDisplay,
+    ],
   );
 
   const selectPart = (part: EngineeringPart) => {
@@ -319,7 +793,7 @@ export function PartsStageView() {
   };
 
   useEffect(() => {
-    if (inspected?.id === selectedPart.id) {
+    if (selectedPart && inspected?.id === selectedPart.id) {
       inspectPart(selectedPart);
     }
   }, [inspected?.id, inspectPart, selectedPart]);
@@ -327,7 +801,15 @@ export function PartsStageView() {
   const handleCadSync = async () => {
     setSyncing(true);
     try {
-      const report = await bomcadApi.cadSync(activeTenant, { project_root: syncRoot });
+      const report = await bomcadApi.cadSync(activeTenant, {
+        project_root: syncRoot,
+        company: activeCompany,
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "items"] }),
+        queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "boms"] }),
+        queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
+      ]);
       pushToast({
         tone: "ok",
         title: "CAD-to-ERP bridge synced",
@@ -348,20 +830,180 @@ export function PartsStageView() {
     }
   };
 
-  const handleTestPlant2010Order = async () => {
+  /**
+   * C15 CAD Upload handler:
+   * - `.mesh` / `.glb` / `.stl`: immediately previews via local `loadBytes`, then persists via `POST /files` in background.
+   * - `.step` / `.stp` / `.3mf`: uploads via `POST /files` and renders `<BomcadViewer3D src={getCadModelUrl(tenant, fileId)} />`.
+   * - `.pdf`: uploads 2D engineering drawing to tenant SHA-256 vault.
+   */
+  const handleUploadCadFile = async (file: File | null) => {
+    if (!file) return;
+    setViewerError(null);
+    const filename = file.name;
+    const isDirect = isLocalDirectCadFormat(filename);
+    const needsServerConversion = requiresServerCadConversion(filename);
+
+    const buffer = await file.arrayBuffer();
+
+    if (isDirect) {
+      const bytes = new Uint8Array(buffer);
+      setLocalModelBytes(bytes);
+      setLocalModelName(filename);
+      setRemoteModelFileId(null);
+      setRemoteModelName("");
+      setViewportMode("webgl");
+      pushToast({
+        tone: "ok",
+        title: `Loaded ${filename} in 3D viewer`,
+        detail: isLiveServerConnected
+          ? "Rendering locally via WebGL while archiving SHA-256 copy to tenant file vault."
+          : "Rendering locally in WebGL preview mode.",
+      });
+    }
+
+    if (!isLiveServerConnected) {
+      if (needsServerConversion) {
+        pushToast({
+          tone: "info",
+          title: `${filename} requires live server STEP / 3MF conversion`,
+          detail: "Connect to bomcad serve to upload via POST /files and stream binary .mesh geometry.",
+        });
+      } else if (!isDirect) {
+        pushToast({
+          tone: "info",
+          title: `Selected ${filename} (offline preview)`,
+          detail: "Connect to bomcad serve to persist drawings in the tenant SHA-256 file vault.",
+        });
+      }
+      return;
+    }
+
+    setUploadingCad(true);
+    try {
+      const b64 = arrayBufferToBase64(buffer);
+      const uploaded = await bomcadApi.uploadTenantFile(activeTenant, {
+        filename,
+        mime_type: file.type || (filename.toLowerCase().endsWith(".pdf") ? "application/pdf" : "application/octet-stream"),
+        content_base64: b64,
+        linked_entity_kind: "item",
+        linked_entity_id: selectedPart?.id || undefined,
+      });
+
+      await queryClient.invalidateQueries({ queryKey: ["tenant-files", activeTenant] });
+
+      if (needsServerConversion) {
+        setLocalModelBytes(null);
+        setLocalModelName("");
+        setRemoteModelFileId(uploaded.file_id);
+        setRemoteModelName(uploaded.filename);
+        setViewportMode("webgl");
+        pushToast({
+          tone: "ok",
+          title: `Uploaded ${uploaded.filename} for 3D conversion`,
+          detail: `File ${uploaded.file_id} (SHA-256 ${uploaded.sha256.slice(0, 12)}…) streaming via /cad/models/${uploaded.file_id}.`,
+        });
+      } else if (isDirect) {
+        setRemoteModelFileId(uploaded.file_id);
+        setRemoteModelName(uploaded.filename);
+      } else {
+        pushToast({
+          tone: "ok",
+          title: `Archived ${uploaded.filename} in tenant vault`,
+          detail: `SHA-256 ${uploaded.sha256.slice(0, 16)}… (${uploaded.size_bytes.toLocaleString()} bytes).`,
+        });
+      }
+    } catch (err) {
+      reportApiError(`Upload ${filename}`, err);
+    } finally {
+      setUploadingCad(false);
+    }
+  };
+
+  const handleLoadVaultFile = (file: TenantFileMeta) => {
+    setViewerError(null);
+    setLocalModelBytes(null);
+    setLocalModelName("");
+    setRemoteModelFileId(file.file_id);
+    setRemoteModelName(file.filename);
+    setViewportMode("webgl");
+    pushToast({
+      tone: "info",
+      title: `Streaming ${file.filename}`,
+      detail: `Loading converted 3D geometry from /cad/models/${file.file_id}.`,
+    });
+  };
+
+  const handleViewerPick = useCallback(
+    (detail: BomcadViewerPickDetail) => {
+      const solidName = detail.solid || selectedPart?.id || remoteModelName || localModelName || "3D Solid";
+      const pt = detail.point;
+      const faceVal =
+        Array.isArray(detail.face)
+          ? `Edge (${detail.face[0]}, ${detail.face[1]})`
+          : detail.face !== undefined && detail.face !== null
+            ? `Face #${detail.face}`
+            : "Surface Pick";
+      const items = [
+        { label: "Solid", value: String(solidName), mono: true },
+        { label: "Entity", value: faceVal, mono: true },
+        ...(pt
+          ? [
+              {
+                label: "Coordinates (X, Y, Z)",
+                value: `${formatDualLength(pt[0], unitDisplay)}, ${formatDualLength(pt[1], unitDisplay)}, ${formatDualLength(pt[2], unitDisplay)}`,
+                mono: true,
+              },
+            ]
+          : []),
+        ...(detail.features && detail.features.length > 0
+          ? [{ label: "CAD Features", value: detail.features.join(", "), mono: true }]
+          : []),
+        ...(detail.digest
+          ? [{ label: "Model Digest", value: `${detail.digest.slice(0, 16)}…`, mono: true }]
+          : []),
+      ];
+
+      inspect({
+        id: String(solidName),
+        kind: "3D Face / Edge Inspection",
+        area: "engineering",
+        title: `${solidName} · ${faceVal}`,
+        status: { label: "3D Geometry Picked", tone: "teal" },
+        deepLink: `bomcad://${activeTenant}/engineering/parts/${encodeURIComponent(String(solidName))}`,
+        hanaLineageRef: showHanaPlm ? { entity: "material", id: String(solidName) } : undefined,
+        sections: [{ title: "Measured 3D Pick", items }],
+      });
+    },
+    [activeTenant, inspect, localModelName, remoteModelName, selectedPart?.id, showHanaPlm, unitDisplay],
+  );
+
+  const handleValidatePlantOrder = async () => {
+    const mat = validatorMaterial.trim() || (isOfflineBkq ? BKQ_PLANT_GOVERNANCE.material : "MAT-001");
+    const plt = validatorPlant.trim() || (isOfflineBkq ? "2010" : hanaMeta.plants[0] || "1000");
     setValidatingOrder(true);
+    setOrderBlockMsg(null);
+    setOrderAllowedMsg(null);
     try {
       if (isLiveServerConnected) {
-        await bomcadApi.validateHanaPlantOrder(activeTenant, {
-          material: "BK-SEAL-VITON-70",
-          plant: "2010",
-          order_type: "PO",
-          qty: "10",
+        const res = await bomcadApi.validateHanaPlantOrder(activeTenant, {
+          material: mat,
+          plant: plt,
+          order_type: validatorOrderType,
+          qty: validatorQty || "10",
         });
-        setOrderBlockMsg("Order allowed by live server.");
-      } else {
+        const warnings = Array.isArray(res.warnings) ? (res.warnings as string[]) : [];
         const msg =
-          "422 PLANT_MATERIAL_BLOCKED: Blocked by MARC.MMSTA = 04 (T141: Blocked for Procurement & Production, effective 2026-05-01) for BK-SEAL-VITON-70 in Plant 2010.";
+          warnings.length > 0
+            ? `Order allowed for ${mat} in Plant ${plt} with warnings: ${warnings.join("; ")}`
+            : `Order allowed by live server for ${mat} in Plant ${plt} (${validatorOrderType} qty ${validatorQty || "10"}).`;
+        setOrderAllowedMsg(msg);
+        pushToast({
+          tone: "ok",
+          title: `Plant ${plt} Validation Passed`,
+          detail: msg,
+        });
+      } else {
+        const msg = `422 PLANT_MATERIAL_BLOCKED: Blocked by MARC.MMSTA = 04 (T141: Blocked for Procurement & Production, effective 2026-05-01) for ${mat} in Plant ${plt}.`;
         setOrderBlockMsg(msg);
         pushToast({
           tone: "error",
@@ -373,16 +1015,16 @@ export function PartsStageView() {
       const formatted = formatApiError(err);
       const msg = `${formatted.title}: ${formatted.message}`;
       setOrderBlockMsg(msg);
-      reportApiError("Validate Plant 2010 Order (BK-SEAL-VITON-70)", err);
+      reportApiError(`Validate Plant ${plt} Order (${mat})`, err);
     } finally {
       setValidatingOrder(false);
     }
   };
 
   const stageSolids = useMemo(() => {
-    const boxScale = isBkqTenant ? 0.36 : 0.62;
-    const offsets = isBkqTenant ? BKQ_SOLID_OFFSETS_MM : SOLID_OFFSETS_MM;
-    return activeParts.map((part, idx) => ({
+    const boxScale = isOfflineBkq ? 0.36 : 0.62;
+    const offsets = isOfflineBkq ? BKQ_SOLID_OFFSETS_MM : SOLID_OFFSETS_MM;
+    return activeParts.slice(0, 8).map((part, idx) => ({
       part,
       faces: buildBoxFaces(
         [part.obbMm[0] * boxScale, part.obbMm[1] * boxScale, part.obbMm[2] * boxScale],
@@ -406,7 +1048,7 @@ export function PartsStageView() {
         {
           x: offsets[idx % offsets.length][0],
           y: offsets[idx % offsets.length][1],
-          z: offsets[idx % offsets.length][2] + part.obbMm[2] * (isBkqTenant ? 0.28 : 0.42),
+          z: offsets[idx % offsets.length][2] + part.obbMm[2] * (isOfflineBkq ? 0.28 : 0.42),
         },
         yaw,
         pitch,
@@ -415,7 +1057,7 @@ export function PartsStageView() {
         195,
       ),
     }));
-  }, [activeParts, isBkqTenant, yaw, pitch]);
+  }, [activeParts, isOfflineBkq, yaw, pitch]);
 
   const columns = useMemo<ColumnDef<EngineeringPart, unknown>[]>(
     () => [
@@ -466,28 +1108,292 @@ export function PartsStageView() {
       },
       {
         accessorKey: "fitStatus",
-        header: "Fit",
+        header: "Status",
         cell: ({ row }) => {
           const st = row.original.fitStatus;
+          const isBkqSeal = isOfflineBkq && row.original.id === "BK-SEAL-VITON-70";
+          const isLiveBlocked =
+            isLiveServerConnected &&
+            livePlmPlantStatuses.some((s) => s.matnr === row.original.id && !s.orderAllowed);
           return (
             <span
               className={`badge ${
-                st === "in_range" ? "badge-green" : st === "tight" ? "badge-orange" : "badge-red"
+                isBkqSeal || isLiveBlocked
+                  ? "badge-red"
+                  : st === "in_range"
+                    ? "badge-green"
+                    : st === "tight"
+                      ? "badge-orange"
+                      : "badge-red"
               }`}
             >
-              {row.original.id === "BK-SEAL-VITON-70"
+              {isBkqSeal
                 ? "MMSTA 04 Blocked"
-                : st === "in_range"
-                  ? "In Range"
-                  : st === "tight"
-                    ? "Tight"
-                    : "Interference"}
+                : isLiveBlocked
+                  ? "Plant Blocked"
+                  : st === "in_range"
+                    ? "In Range"
+                    : st === "tight"
+                      ? "Tight"
+                      : "Interference"}
             </span>
           );
         },
       },
     ],
-    [unitDisplay],
+    [isLiveServerConnected, isOfflineBkq, livePlmPlantStatuses, unitDisplay],
+  );
+
+  // HANA PLM derived display datasets (live API vs offline BKQ preview — ZERO BKQ leak in live mode!)
+  const displayedDmsDocs: LiveDmsDocRow[] = isLiveServerConnected
+    ? livePlmDms
+    : BKQ_DMS_DOCUMENTS.map((d) => ({
+        dokar: d.dokar,
+        doknr: d.doknr,
+        dokvr: d.dokvr,
+        dokst: d.dokst,
+        label: d.label,
+        linkedObject: d.linkedObject,
+        linkedObjectKey: d.linkedObject.split("/").pop()?.trim() ?? "",
+        supplierReleasable: d.supplierReleasable,
+      }));
+
+  const displayedClassifications: LiveClassificationProfile[] = isLiveServerConnected
+    ? livePlmClassifications
+    : [
+        {
+          objectKey: BKQ_AUSP_CLASSIFICATION.material,
+          classType: "001",
+          className: BKQ_AUSP_CLASSIFICATION.className,
+          attributes: BKQ_AUSP_CLASSIFICATION.attributes.map((a) => ({
+            atnam: a.cabn,
+            value: a.value,
+          })),
+          zzExtensions: {},
+        },
+      ];
+
+  const activeClassification =
+    displayedClassifications[selectedClassIdx] ?? displayedClassifications[0] ?? null;
+
+  const displayedPlantStatuses: LivePlantStatusRow[] = isLiveServerConnected
+    ? livePlmPlantStatuses
+    : BKQ_PLANT_GOVERNANCE.plants.map((pl) => ({
+        matnr: BKQ_PLANT_GOVERNANCE.material,
+        mstae: "",
+        werks: `${pl.werks} · ${pl.city}`,
+        mmsta: pl.mmsta,
+        mmstd: pl.mmstd,
+        revlv: pl.revlv,
+        t141Text: pl.t141Text,
+        blocksProcurement: !pl.orderAllowed,
+        blocksProduction: !pl.orderAllowed,
+        orderAllowed: pl.orderAllowed,
+      }));
+
+  const displayedDriftFindings: LiveRevlvDriftFinding[] = isLiveServerConnected
+    ? livePlmDriftFindings
+    : [
+        {
+          code: BKQ_PLANT_GOVERNANCE.driftAlertCode,
+          objectId: BKQ_PLANT_GOVERNANCE.material,
+          message: BKQ_PLANT_GOVERNANCE.driftSummary,
+        },
+      ];
+
+  const hasLoaded3dModel = Boolean(localModelBytes || remoteModelFileId);
+  const active3dLabel = localModelName || remoteModelName || selectedPart?.name || "3D Model";
+
+  const schematicSvgStage = (
+    <div
+      className="studio-stage"
+      onMouseDown={(e) => setDragging({ x: e.clientX, y: e.clientY, yaw, pitch })}
+      onMouseMove={(e) => {
+        if (!dragging) return;
+        const dx = e.clientX - dragging.x;
+        const dy = e.clientY - dragging.y;
+        setYaw(dragging.yaw + dx * 0.45);
+        setPitch(Math.max(-65, Math.min(75, dragging.pitch + dy * 0.35)));
+      }}
+      onMouseUp={() => setDragging(null)}
+      onMouseLeave={() => setDragging(null)}
+      style={{ cursor: dragging ? "grabbing" : "grab", userSelect: "none" }}
+    >
+      <div className="stage-hud">
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          <span className="stage-pill">
+            <Box size={12} style={{ color: "var(--accent)" }} />
+            <strong className="mono">{selectedPart ? selectedPart.id : "Empty Stage"}</strong>
+            <span>· {selectedPart ? selectedPart.name : "Upload a 3D model or create items"}</span>
+          </span>
+          {selectedPart && (
+            <span className="stage-pill mono num">
+              OBB {formatDualLength(selectedPart.obbMm[0], unitDisplay)} ×{" "}
+              {formatDualLength(selectedPart.obbMm[1], unitDisplay)}
+            </span>
+          )}
+        </div>
+
+        <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+          {hasLoaded3dModel && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setViewportMode("webgl")}
+            >
+              <Box size={12} />
+              <span>3D WebGL</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className={`btn ${xray ? "btn-primary" : ""}`}
+            onClick={() => setXray((v) => !v)}
+          >
+            <Eye size={12} />
+            <span>X-Ray</span>
+          </button>
+          <button
+            type="button"
+            className={`btn ${showBilletObb ? "btn-primary" : ""}`}
+            onClick={() => setShowBilletObb((v) => !v)}
+          >
+            <Layers size={12} />
+            <span>Billet OBB</span>
+          </button>
+          <button
+            type="button"
+            className={`btn ${showStockOverlay ? "btn-primary" : ""}`}
+            onClick={() => setShowStockOverlay((v) => !v)}
+          >
+            <span>Stock Overlay</span>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              setYaw(34);
+              setPitch(26);
+            }}
+            title="Reset ISO camera"
+          >
+            <RotateCw size={12} />
+          </button>
+        </div>
+      </div>
+
+      <svg
+        viewBox="0 0 660 360"
+        style={{ width: "100%", height: 360, display: "block" }}
+        aria-label="Interactive 3D solid viewport"
+      >
+        {/* Studio Ground Grid */}
+        <g stroke="var(--border-strong)" strokeOpacity="0.35" strokeWidth="1">
+          {[-140, -70, 0, 70, 140].map((g) => {
+            const a = projectPoint({ x: g, y: -140, z: -28 }, yaw, pitch, 1.18, 330, 195);
+            const b = projectPoint({ x: g, y: 140, z: -28 }, yaw, pitch, 1.18, 330, 195);
+            const c = projectPoint({ x: -140, y: g, z: -28 }, yaw, pitch, 1.18, 330, 195);
+            const d = projectPoint({ x: 140, y: g, z: -28 }, yaw, pitch, 1.18, 330, 195);
+            return (
+              <React.Fragment key={g}>
+                <line x1={a.sx} y1={a.sy} x2={b.sx} y2={b.sy} />
+                <line x1={c.sx} y1={c.sy} x2={d.sx} y2={d.sy} />
+              </React.Fragment>
+            );
+          })}
+        </g>
+
+        {/* Solids + Billet Envelopes */}
+        {stageSolids.map(({ part, faces, billetFaces, labelPos }) => {
+          const isSelected = selectedPart?.id === part.id;
+          return (
+            <g
+              key={part.id}
+              role="button"
+              aria-label={`Select solid ${part.id} ${part.name}`}
+              data-testid={`stage-solid-${part.id}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                selectPart(part);
+              }}
+              style={{ cursor: "pointer" }}
+            >
+              {showBilletObb &&
+                isSelected &&
+                billetFaces.map((f, idx) => (
+                  <polygon
+                    key={`billet-${idx}`}
+                    points={f.points}
+                    fill="none"
+                    stroke="#007A76"
+                    strokeDasharray="4 3"
+                    strokeWidth="1.2"
+                    strokeOpacity="0.7"
+                  />
+                ))}
+              {faces.map((f, idx) => (
+                <polygon
+                  key={idx}
+                  points={f.points}
+                  fill={part.colorHex}
+                  fillOpacity={xray ? 0.24 : 0.72 + f.shade * 0.2}
+                  stroke={isSelected ? "#FFB224" : "#141B21"}
+                  strokeWidth={isSelected ? 2.2 : 1}
+                  strokeOpacity={isSelected ? 1 : 0.45}
+                />
+              ))}
+              {showStockOverlay && (
+                <g transform={`translate(${labelPos.sx.toFixed(1)}, ${labelPos.sy.toFixed(1)})`}>
+                  <rect
+                    x="-62"
+                    y="-24"
+                    width="124"
+                    height="20"
+                    rx="5"
+                    fill="var(--bg-card)"
+                    stroke={isSelected ? "#FFB224" : "var(--border-strong)"}
+                    strokeWidth={isSelected ? 1.5 : 1}
+                  />
+                  <text
+                    x="0"
+                    y="-11"
+                    textAnchor="middle"
+                    fontSize="9.5"
+                    fontFamily="var(--font-mono)"
+                    fill="var(--text-primary)"
+                  >
+                    {part.id} · {part.stockOnHand} EA
+                  </text>
+                </g>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+
+      <div
+        style={{
+          position: "absolute",
+          bottom: 10,
+          left: 12,
+          right: 12,
+          display: "flex",
+          justifyContent: "space-between",
+          fontSize: "var(--text-xs)",
+          color: "var(--text-muted)",
+          pointerEvents: "none",
+        }}
+      >
+        <span>
+          {stageSolids.length > 0
+            ? "Drag stage to orbit · Click any solid to load into Properties Inspector"
+            : "Upload a .mesh, .glb, .stl, .step, or .3mf file to inspect live 3D geometry"}
+        </span>
+        <span className="mono">
+          Yaw {Math.round(yaw)}° · Pitch {Math.round(pitch)}°
+        </span>
+      </div>
+    </div>
   );
 
   return (
@@ -496,7 +1402,7 @@ export function PartsStageView() {
         <div>
           <h1 className="view-title">Parts & 3D Studio Stage</h1>
           <p className="view-subtitle">
-            Orbit interactive 3D solids, inspect OBB/billet envelopes, SAP DMS documents (DRAW/DRAD), AUSP metallurgy & plant governance.
+            Orbit real Three.js 3D solids (.mesh, .glb, .stl, .step, .3mf), inspect OBB/billet envelopes, and verify live stock & PLM governance.
           </p>
         </div>
         <div className="view-actions">
@@ -513,9 +1419,25 @@ export function PartsStageView() {
               </button>
             ))}
           </div>
+          <label className="btn" style={{ cursor: uploadingCad ? "wait" : "pointer" }}>
+            <Upload size={13} />
+            <span>{uploadingCad ? "Uploading…" : "Upload CAD"}</span>
+            <input
+              type="file"
+              data-testid="cad-file-upload-input"
+              accept=".mesh,.glb,.stl,.step,.stp,.3mf,.pdf"
+              hidden
+              disabled={uploadingCad}
+              onChange={(e) => {
+                const f = e.target.files?.[0] ?? null;
+                void handleUploadCadFile(f);
+                e.currentTarget.value = "";
+              }}
+            />
+          </label>
           <input
             className="input mono"
-            style={{ width: 190 }}
+            style={{ width: 175 }}
             value={syncRoot}
             onChange={(e) => setSyncRoot(e.target.value)}
             aria-label="CAD project root path"
@@ -527,199 +1449,215 @@ export function PartsStageView() {
         </div>
       </div>
 
-      {/* Interactive 3D Viewport Stage */}
-      <div
-        className="studio-stage"
-        onMouseDown={(e) => setDragging({ x: e.clientX, y: e.clientY, yaw, pitch })}
-        onMouseMove={(e) => {
-          if (!dragging) return;
-          const dx = e.clientX - dragging.x;
-          const dy = e.clientY - dragging.y;
-          setYaw(dragging.yaw + dx * 0.45);
-          setPitch(Math.max(-65, Math.min(75, dragging.pitch + dy * 0.35)));
-        }}
-        onMouseUp={() => setDragging(null)}
-        onMouseLeave={() => setDragging(null)}
-        style={{ cursor: dragging ? "grabbing" : "grab", userSelect: "none" }}
-      >
-        <div className="stage-hud">
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <span className="stage-pill">
-              <Box size={12} style={{ color: "var(--accent)" }} />
-              <strong className="mono">{selectedPart.id}</strong>
-              <span>· {selectedPart.name}</span>
-            </span>
-            <span className="stage-pill mono num">
-              OBB {formatDualLength(selectedPart.obbMm[0], unitDisplay)} ×{" "}
-              {formatDualLength(selectedPart.obbMm[1], unitDisplay)}
-            </span>
+      {/* Real WebGL <BomcadViewer3D> OR Schematic SVG Fallback */}
+      {viewportMode === "webgl" && hasLoaded3dModel ? (
+        <div className="card" data-testid="webgl-3d-stage-card">
+          <div className="card-header">
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <span className="stage-pill">
+                <Box size={12} style={{ color: "var(--accent)" }} />
+                <strong className="mono">{active3dLabel}</strong>
+                {viewerMeta?.solids && (
+                  <span>· {viewerMeta.solids.length} solids</span>
+                )}
+                {viewerMeta?.triangles && (
+                  <span className="mono">· {viewerMeta.triangles.toLocaleString()} tris</span>
+                )}
+              </span>
+              {!webglSupported && (
+                <span className="badge badge-amber">Software / No-WebGL Fallback</span>
+              )}
+            </div>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <div className="segmented" role="group" aria-label="3D interaction mode">
+                <button
+                  type="button"
+                  className={viewerPickMode === "select" ? "active" : ""}
+                  onClick={() => setViewerPickMode("select")}
+                >
+                  <MousePointerClick size={12} />
+                  <span>Select</span>
+                </button>
+                <button
+                  type="button"
+                  className={viewerPickMode === "pick" ? "active" : ""}
+                  onClick={() => setViewerPickMode("pick")}
+                >
+                  <Crosshair size={12} />
+                  <span>Pick Face / Edge</span>
+                </button>
+              </div>
+              <button
+                type="button"
+                className={`btn ${xray ? "btn-primary" : ""}`}
+                onClick={() => setXray((v) => !v)}
+              >
+                <Eye size={12} />
+                <span>X-Ray</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setViewportMode("schematic")}
+              >
+                <span>Schematic SVG</span>
+              </button>
+            </div>
           </div>
 
-          <div style={{ display: "flex", gap: 5 }}>
-            <button
-              type="button"
-              className={`btn ${xray ? "btn-primary" : ""}`}
-              onClick={() => setXray((v) => !v)}
-            >
-              <Eye size={12} />
-              <span>X-Ray</span>
-            </button>
-            <button
-              type="button"
-              className={`btn ${showBilletObb ? "btn-primary" : ""}`}
-              onClick={() => setShowBilletObb((v) => !v)}
-            >
-              <Layers size={12} />
-              <span>Billet OBB</span>
-            </button>
-            <button
-              type="button"
-              className={`btn ${showStockOverlay ? "btn-primary" : ""}`}
-              onClick={() => setShowStockOverlay((v) => !v)}
-            >
-              <span>Stock Overlay</span>
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                setYaw(34);
-                setPitch(26);
+          {viewerError && (
+            <div className="banner banner-error" style={{ margin: "10px 12px 0" }}>
+              <AlertTriangle size={14} style={{ color: "var(--status-red)", flexShrink: 0 }} />
+              <span>{viewerError}</span>
+            </div>
+          )}
+
+          <div style={{ padding: 0 }}>
+            <BomcadViewer3D
+              src={
+                !localModelBytes && remoteModelFileId
+                  ? bomcadApi.getCadModelUrl(activeTenant, remoteModelFileId)
+                  : undefined
+              }
+              bytes={localModelBytes}
+              fileName={localModelName || remoteModelName || undefined}
+              mode={viewerPickMode}
+              theme={theme}
+              selectedSolid={selectedWebglSolid}
+              xray={xray}
+              height={390}
+              fallback={schematicSvgStage}
+              onLoad={(detail) => {
+                setViewerMeta(detail);
+                setViewerError(null);
               }}
-              title="Reset ISO camera"
-            >
-              <RotateCw size={12} />
-            </button>
+              onSelectSolid={(detail) => {
+                setSelectedWebglSolid(detail.solid);
+                if (detail.solid) {
+                  const matched = activeParts.find(
+                    (p) => p.id === detail.solid || p.name === detail.solid,
+                  );
+                  if (matched) {
+                    selectPart(matched);
+                  } else {
+                    inspect({
+                      id: detail.solid,
+                      kind: "3D CAD Solid",
+                      area: "engineering",
+                      title: detail.solid,
+                      status: { label: "Selected in 3D", tone: "teal" },
+                      deepLink: `bomcad://${activeTenant}/engineering/parts/${encodeURIComponent(detail.solid)}`,
+                      sections: [
+                        {
+                          title: "Mesh Metadata",
+                          items: [
+                            { label: "Solid Name", value: detail.solid, mono: true },
+                            ...(detail.triangles !== undefined
+                              ? [{ label: "Triangles", value: detail.triangles.toLocaleString(), mono: true }]
+                              : []),
+                          ],
+                        },
+                      ],
+                    });
+                  }
+                }
+              }}
+              onPickFaceEdge={handleViewerPick}
+              onError={(message) => {
+                setViewerError(message);
+              }}
+            />
           </div>
         </div>
+      ) : (
+        schematicSvgStage
+      )}
 
-        <svg
-          viewBox="0 0 660 360"
-          style={{ width: "100%", height: 360, display: "block" }}
-          aria-label="Interactive 3D solid viewport"
-        >
-          {/* Studio Ground Grid */}
-          <g stroke="var(--border-strong)" strokeOpacity="0.35" strokeWidth="1">
-            {[-140, -70, 0, 70, 140].map((g) => {
-              const a = projectPoint({ x: g, y: -140, z: -28 }, yaw, pitch, 1.18, 330, 195);
-              const b = projectPoint({ x: g, y: 140, z: -28 }, yaw, pitch, 1.18, 330, 195);
-              const c = projectPoint({ x: -140, y: g, z: -28 }, yaw, pitch, 1.18, 330, 195);
-              const d = projectPoint({ x: 140, y: g, z: -28 }, yaw, pitch, 1.18, 330, 195);
+      {/* Uploaded CAD & Drawing Vault Files (Live Server) */}
+      {isLiveServerConnected && tenantFiles.length > 0 && (
+        <div className="card" data-testid="cad-vault-files-card">
+          <div className="card-header">
+            <h2 className="card-title">
+              <FileText size={14} />
+              <span>Uploaded CAD Models & Drawings (SHA-256 Vault)</span>
+            </h2>
+            <span className="badge badge-teal mono">{tenantFiles.length} files ({cadFiles.length} 3D)</span>
+          </div>
+          <div className="card-body" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {tenantFiles.map((f) => {
+              const is3d = isCadModelFilename(f.filename);
+              const isActive = remoteModelFileId === f.file_id;
               return (
-                <React.Fragment key={g}>
-                  <line x1={a.sx} y1={a.sy} x2={b.sx} y2={b.sy} />
-                  <line x1={c.sx} y1={c.sy} x2={d.sx} y2={d.sy} />
-                </React.Fragment>
+                <div
+                  key={f.file_id}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 8,
+                    padding: "6px 10px",
+                    borderRadius: "var(--radius-sm)",
+                    border: `1px solid ${isActive ? "var(--selection-amber)" : "var(--border-hairline)"}`,
+                    background: "var(--bg-elevated)",
+                    fontSize: "var(--text-xs)",
+                  }}
+                >
+                  <span className="mono" style={{ fontWeight: 650 }}>{f.filename}</span>
+                  <span className="mono" style={{ color: "var(--text-muted)" }}>
+                    {f.sha256.slice(0, 8)}
+                  </span>
+                  {is3d ? (
+                    <button
+                      type="button"
+                      className={`btn ${isActive ? "btn-primary" : ""}`}
+                      style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                      onClick={() => handleLoadVaultFile(f)}
+                    >
+                      Load 3D
+                    </button>
+                  ) : (
+                    <a
+                      href={bomcadApi.getTenantFileUrl(activeTenant, f.file_id)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="btn"
+                      style={{ padding: "2px 8px", fontSize: "var(--text-xs)", textDecoration: "none" }}
+                    >
+                      Open
+                    </a>
+                  )}
+                </div>
               );
             })}
-          </g>
-
-          {/* Solids + Billet Envelopes */}
-          {stageSolids.map(({ part, faces, billetFaces, labelPos }) => {
-            const isSelected = part.id === selectedPart.id;
-            return (
-              <g
-                key={part.id}
-                role="button"
-                aria-label={`Select solid ${part.id} ${part.name}`}
-                data-testid={`stage-solid-${part.id}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  selectPart(part);
-                }}
-                style={{ cursor: "pointer" }}
-              >
-                {showBilletObb &&
-                  isSelected &&
-                  billetFaces.map((f, idx) => (
-                    <polygon
-                      key={`billet-${idx}`}
-                      points={f.points}
-                      fill="none"
-                      stroke="#007A76"
-                      strokeDasharray="4 3"
-                      strokeWidth="1.2"
-                      strokeOpacity="0.7"
-                    />
-                  ))}
-                {faces.map((f, idx) => (
-                  <polygon
-                    key={idx}
-                    points={f.points}
-                    fill={part.colorHex}
-                    fillOpacity={xray ? 0.24 : 0.72 + f.shade * 0.2}
-                    stroke={isSelected ? "#FFB224" : "#141B21"}
-                    strokeWidth={isSelected ? 2.2 : 1}
-                    strokeOpacity={isSelected ? 1 : 0.45}
-                  />
-                ))}
-                {showStockOverlay && (
-                  <g transform={`translate(${labelPos.sx.toFixed(1)}, ${labelPos.sy.toFixed(1)})`}>
-                    <rect
-                      x="-62"
-                      y="-24"
-                      width="124"
-                      height="20"
-                      rx="5"
-                      fill="var(--bg-card)"
-                      stroke={isSelected ? "#FFB224" : "var(--border-strong)"}
-                      strokeWidth={isSelected ? 1.5 : 1}
-                    />
-                    <text
-                      x="0"
-                      y="-11"
-                      textAnchor="middle"
-                      fontSize="9.5"
-                      fontFamily="var(--font-mono)"
-                      fill="var(--text-primary)"
-                    >
-                      {part.id} · {part.stockOnHand} EA
-                    </text>
-                  </g>
-                )}
-              </g>
-            );
-          })}
-        </svg>
-
-        <div
-          style={{
-            position: "absolute",
-            bottom: 10,
-            left: 12,
-            right: 12,
-            display: "flex",
-            justifyContent: "space-between",
-            fontSize: "var(--text-xs)",
-            color: "var(--text-muted)",
-            pointerEvents: "none",
-          }}
-        >
-          <span>Drag stage to orbit · Click any solid to load into Properties Inspector</span>
-          <span className="mono">
-            Yaw {Math.round(yaw)}° · Pitch {Math.round(pitch)}°
-          </span>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Parts Catalog Table */}
       <div className="card">
         <div className="card-header">
           <h2 className="card-title">Assembly Catalog & Live Stock Coverage</h2>
-          <span className="badge badge-teal mono">{activeParts.length} solids</span>
+          <span className="badge badge-teal mono">
+            {isLiveServerConnected && itemsQuery.isLoading ? "Loading…" : `${activeParts.length} solids`}
+          </span>
         </div>
-        <DataTable
-          data={activeParts}
-          columns={columns}
-          getRowId={(r) => r.id}
-          selectedId={selectedPartId}
-          onSelectRow={selectPart}
-          searchPlaceholder="Filter parts by ID, alloy, or heat lot…"
-        />
+        {isLiveServerConnected && !itemsQuery.isLoading && activeParts.length === 0 ? (
+          <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+            No items in Master Data for <strong className="mono">{activeTenant}</strong> yet. Upload a CAD model above, run Sync CAD Bridge, or create items in Master Data.
+          </div>
+        ) : (
+          <DataTable
+            data={activeParts}
+            columns={columns}
+            getRowId={(r) => r.id}
+            selectedId={selectedPartId}
+            onSelectRow={selectPart}
+            searchPlaceholder="Filter parts by ID, alloy, or heat lot…"
+          />
+        )}
       </div>
 
-      {/* SAP HANA PLM: DMS (DRAW/DRAD), Classification (CABN/AUSP), MTR Trace & Plant Status Governance */}
-      {isBkqTenant && (
+      {/* SAP HANA PLM: DMS (DRAW/DRAD), Classification (CABN/AUSP), QMEL & Plant Status Governance */}
+      {showHanaPlm && (
         <div data-testid="hana-plm-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
           <div className="grid-2">
             {/* DRAW / DRAD Document Info Records */}
@@ -727,147 +1665,257 @@ export function PartsStageView() {
               <div className="card-header">
                 <h2 className="card-title">
                   <FileText size={14} />
-                  <span>SAP DMS Documents (DRAW / DRAD · BK-HSG-400)</span>
+                  <span>
+                    SAP DMS Documents (DRAW / DRAD{isOfflineBkq ? " · BK-HSG-400" : ""})
+                  </span>
                 </h2>
-                <span className="badge badge-teal mono">RL Released vs IA Blocked</span>
+                <span className="badge badge-teal mono">
+                  {isLiveServerConnected && hanaPlmQuery.isLoading
+                    ? "Loading…"
+                    : "RL Released vs IA Blocked"}
+                </span>
               </div>
-              <div className="table-wrap">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Document</th>
-                      <th>Ver</th>
-                      <th>Status</th>
-                      <th>Supplier Packet</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {BKQ_DMS_DOCUMENTS.map((doc) => (
-                      <tr
-                        key={`${doc.doknr}-${doc.dokvr}`}
-                        onClick={() =>
-                          inspect({
-                            id: `${doc.doknr}/v${doc.dokvr}`,
-                            kind: `SAP DMS · ${doc.dokar}`,
-                            area: "engineering",
-                            title: doc.label,
-                            status: {
-                              label: doc.supplierReleasable ? `${doc.dokst} Released` : `${doc.dokst} Draft Blocked`,
-                              tone: doc.supplierReleasable ? "green" : "red",
-                            },
-                            deepLink: `bomcad://${activeTenant}/engineering/parts/dms/${doc.doknr}/${doc.dokvr}`,
-                            sapLineage: {
-                              sourceTable: "DRAW / DRAD / DRAT",
-                              sapKey: `${doc.dokar} / ${doc.doknr} / v${doc.dokvr} (${doc.dokst})`,
-                              mandt: "100",
-                              zzExtensions: {
-                                LINKED_OBJECT: doc.linkedObject,
-                                SUPPLIER_PACKET: doc.supplierReleasable ? "ALLOWED (RL)" : "BLOCKED (IA)",
-                              },
-                            },
-                            sections: [
-                              {
-                                title: "Document Info Record",
-                                items: [
-                                  { label: "DOKAR / DOKNR", value: `${doc.dokar} · ${doc.doknr}`, mono: true },
-                                  { label: "Revision / Status", value: `v${doc.dokvr} [${doc.dokst}]`, mono: true },
-                                  { label: "Object Link", value: doc.linkedObject, mono: true },
-                                ],
-                              },
-                            ],
-                          })
-                        }
-                      >
-                        <td>
-                          <div className="mono" style={{ fontWeight: 700 }}>{doc.doknr}</div>
-                          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>{doc.label}</div>
-                        </td>
-                        <td className="mono">v{doc.dokvr}</td>
-                        <td>
-                          <span className={`badge ${doc.dokst === "RL" ? "badge-green" : "badge-red"} mono`}>
-                            {doc.dokst}
-                          </span>
-                        </td>
-                        <td>
-                          {doc.supplierReleasable ? (
-                            <span className="badge badge-green">
-                              <CheckCircle2 size={11} />
-                              <span>Releasable</span>
-                            </span>
-                          ) : (
-                            <span className="badge badge-red">
-                              <Ban size={11} />
-                              <span>IA Draft Blocked</span>
-                            </span>
-                          )}
-                        </td>
+              {displayedDmsDocs.length === 0 ? (
+                <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                  No SAP DMS documents (DRAW/DRAD) imported in this snapshot.
+                </div>
+              ) : (
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Document</th>
+                        <th>Ver</th>
+                        <th>Status</th>
+                        <th>Supplier Packet</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody>
+                      {displayedDmsDocs.map((doc) => (
+                        <tr
+                          key={`${doc.dokar}-${doc.doknr}-${doc.dokvr}`}
+                          onClick={() =>
+                            inspect({
+                              id: `${doc.doknr}/v${doc.dokvr}`,
+                              kind: `SAP DMS · ${doc.dokar}`,
+                              area: "engineering",
+                              title: doc.label,
+                              status: {
+                                label: doc.supplierReleasable
+                                  ? `${doc.dokst} Released`
+                                  : `${doc.dokst} Draft Blocked`,
+                                tone: doc.supplierReleasable ? "green" : "red",
+                              },
+                              deepLink: `bomcad://${activeTenant}/engineering/parts/dms/${doc.doknr}/${doc.dokvr}`,
+                              hanaLineageRef: {
+                                entity: "dms_document",
+                                id: doc.doknr,
+                              },
+                              sapLineage: isOfflineBkq
+                                ? {
+                                    sourceTable: "DRAW / DRAD / DRAT",
+                                    sapKey: `${doc.dokar} / ${doc.doknr} / v${doc.dokvr} (${doc.dokst})`,
+                                    mandt: "100",
+                                    zzExtensions: {
+                                      LINKED_OBJECT: doc.linkedObject,
+                                      SUPPLIER_PACKET: doc.supplierReleasable
+                                        ? "ALLOWED (RL)"
+                                        : "BLOCKED (IA)",
+                                    },
+                                  }
+                                : undefined,
+                              sections: [
+                                {
+                                  title: "Document Info Record",
+                                  items: [
+                                    { label: "DOKAR / DOKNR", value: `${doc.dokar} · ${doc.doknr}`, mono: true },
+                                    { label: "Revision / Status", value: `v${doc.dokvr} [${doc.dokst}]`, mono: true },
+                                    { label: "Object Link", value: doc.linkedObject, mono: true },
+                                  ],
+                                },
+                              ],
+                            })
+                          }
+                        >
+                          <td>
+                            <div className="mono" style={{ fontWeight: 700 }}>{doc.doknr}</div>
+                            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>{doc.label}</div>
+                          </td>
+                          <td className="mono">v{doc.dokvr}</td>
+                          <td>
+                            <span className={`badge ${doc.dokst === "RL" ? "badge-green" : "badge-red"} mono`}>
+                              {doc.dokst}
+                            </span>
+                          </td>
+                          <td>
+                            {doc.supplierReleasable ? (
+                              <span className="badge badge-green">
+                                <CheckCircle2 size={11} />
+                                <span>Releasable</span>
+                              </span>
+                            ) : (
+                              <span className="badge badge-red">
+                                <Ban size={11} />
+                                <span>IA Draft Blocked</span>
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
 
-            {/* CABN / AUSP Metallurgy & ATEX Classification */}
+            {/* CABN / CAWN / AUSP Classification Profiles */}
             <div className="card" data-testid="hana-ausp-card">
               <div className="card-header">
                 <h2 className="card-title">
                   <Layers size={14} />
-                  <span>Classification (CABN / AUSP · {BKQ_AUSP_CLASSIFICATION.className})</span>
+                  <span>
+                    Classification (CABN / AUSP
+                    {activeClassification ? ` · ${activeClassification.className}` : ""})
+                  </span>
                 </h2>
-                <span className="badge badge-teal mono">{BKQ_AUSP_CLASSIFICATION.material}</span>
+                {displayedClassifications.length > 1 ? (
+                  <select
+                    className="select mono"
+                    style={{ width: 170, fontSize: "var(--text-xs)" }}
+                    aria-label="Select classified material"
+                    value={selectedClassIdx}
+                    onChange={(e) => setSelectedClassIdx(Number(e.target.value))}
+                  >
+                    {displayedClassifications.map((c, idx) => (
+                      <option key={`${c.objectKey}-${c.className}-${idx}`} value={idx}>
+                        {c.objectKey} · {c.className}
+                      </option>
+                    ))}
+                  </select>
+                ) : activeClassification ? (
+                  <span className="badge badge-teal mono">{activeClassification.objectKey}</span>
+                ) : null}
               </div>
               <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                {BKQ_AUSP_CLASSIFICATION.attributes.map((attr) => (
-                  <div className="inspector-zz-row" key={attr.cabn}>
-                    <span className="inspector-zz-key">{attr.cabn}</span>
-                    <span className="inspector-zz-val">{attr.value}</span>
-                  </div>
-                ))}
-                <div className="banner banner-ok" style={{ marginTop: 6 }}>
-                  <span>
-                    Heat-Lot MTR Traceability: <strong className="mono">MCH1.ZZ_HEAT_LOT=HL-JP-88412</strong> →{" "}
-                    <strong className="mono">MTR-HL-JP-88412 [RL]</strong> (Batch B2026-099)
+                {!activeClassification ? (
+                  <span style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                    No CABN/AUSP classification profiles imported in this snapshot.
                   </span>
-                </div>
+                ) : (
+                  <>
+                    {activeClassification.attributes.map((attr) => (
+                      <div className="inspector-zz-row" key={attr.atnam}>
+                        <span className="inspector-zz-key">{attr.atnam}</span>
+                        <span className="inspector-zz-val">{attr.value}</span>
+                      </div>
+                    ))}
+                    {Object.entries(activeClassification.zzExtensions).map(([k, v]) => (
+                      <div className="inspector-zz-row" key={`zz-${k}`}>
+                        <span className="inspector-zz-key">MARA.{k}</span>
+                        <span className="inspector-zz-val">{v}</span>
+                      </div>
+                    ))}
+                    {isOfflineBkq && (
+                      <div className="banner banner-ok" style={{ marginTop: 6 }}>
+                        <span>
+                          Heat-Lot MTR Traceability: <strong className="mono">MCH1.ZZ_HEAT_LOT=HL-JP-88412</strong> →{" "}
+                          <strong className="mono">MTR-HL-JP-88412 [RL]</strong> (Batch B2026-099)
+                        </span>
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
             </div>
           </div>
 
-          {/* Plant Status Block (MARC.MMSTA=04) & Cross-Plant REVLV Drift */}
+          {/* Plant Status Validator (T9: ALWAYS rendered on HANA PLM tab) & Cross-Plant REVLV Drift */}
           <div className="card" data-testid="hana-plant-governance-card">
             <div className="card-header">
               <div>
                 <h2 className="card-title">
                   <ShieldAlert size={14} style={{ color: "var(--status-red)" }} />
                   <span>
-                    Cross-Plant Status (MARC.MMSTA) & REVLV Drift Governance — {BKQ_PLANT_GOVERNANCE.material}
+                    Cross-Plant Status (MARC.MMSTA) & REVLV Drift Governance
+                    {validatorMaterial ? ` — ${validatorMaterial}` : ""}
                   </span>
                 </h2>
                 <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
-                  MARA.MSTAE: {BKQ_PLANT_GOVERNANCE.maraMstae} · Plant-level T141 enforcement active
+                  {isOfflineBkq
+                    ? `MARA.MSTAE: ${BKQ_PLANT_GOVERNANCE.maraMstae} · Plant-level T141 enforcement active`
+                    : `${hanaMeta.sid || "HANA"} · Client ${hanaMeta.mandt || "—"} · Plant-level T141 fail-closed enforcement`}
                 </div>
               </div>
-              <button
-                type="button"
-                className="btn btn-danger"
-                data-testid="validate-plant-2010-order-btn"
-                disabled={validatingOrder}
-                onClick={() => void handleTestPlant2010Order()}
-              >
-                <Ban size={13} />
-                <span>{validatingOrder ? "Validating…" : "Test Create PO in Plant 2010"}</span>
-              </button>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <input
+                  className="input mono"
+                  style={{ width: 155 }}
+                  value={validatorMaterial}
+                  onChange={(e) => {
+                    setValidatorTouched(true);
+                    setValidatorMaterial(e.target.value);
+                  }}
+                  placeholder="Material (MATNR)"
+                  aria-label="Validator material"
+                />
+                <input
+                  className="input mono"
+                  style={{ width: 84 }}
+                  value={validatorPlant}
+                  onChange={(e) => {
+                    setValidatorTouched(true);
+                    setValidatorPlant(e.target.value);
+                  }}
+                  placeholder="Plant"
+                  aria-label="Validator plant"
+                />
+                <select
+                  className="select mono"
+                  style={{ width: 72 }}
+                  value={validatorOrderType}
+                  onChange={(e) => setValidatorOrderType(e.target.value as "PO" | "WO")}
+                  aria-label="Validator order type"
+                >
+                  <option value="PO">PO</option>
+                  <option value="WO">WO</option>
+                </select>
+                <input
+                  className="input mono num"
+                  style={{ width: 64 }}
+                  value={validatorQty}
+                  onChange={(e) => setValidatorQty(e.target.value)}
+                  aria-label="Validator quantity"
+                />
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  data-testid="validate-plant-2010-order-btn"
+                  disabled={validatingOrder}
+                  onClick={() => void handleValidatePlantOrder()}
+                >
+                  <Ban size={13} />
+                  <span>
+                    {validatingOrder
+                      ? "Validating…"
+                      : `Test Create ${validatorOrderType} in Plant ${validatorPlant || "—"}`}
+                  </span>
+                </button>
+              </div>
             </div>
 
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <div className="banner banner-error" data-testid="plm-revlv-drift-alert">
-                <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
-                <span>
-                  <strong className="mono">{BKQ_PLANT_GOVERNANCE.driftAlertCode}:</strong>{" "}
-                  {BKQ_PLANT_GOVERNANCE.driftSummary}
-                </span>
-              </div>
+              {displayedDriftFindings.map((finding, idx) => (
+                <div
+                  key={`${finding.code}-${finding.objectId}-${idx}`}
+                  className="banner banner-error"
+                  data-testid={idx === 0 ? "plm-revlv-drift-alert" : undefined}
+                >
+                  <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
+                  <span>
+                    <strong className="mono">{finding.code}:</strong> {finding.message}
+                  </span>
+                </div>
+              ))}
 
               {orderBlockMsg && (
                 <div className="banner banner-error" data-testid="mmsta-fail-closed-banner">
@@ -876,42 +1924,167 @@ export function PartsStageView() {
                 </div>
               )}
 
+              {orderAllowedMsg && (
+                <div className="banner banner-ok" data-testid="mmsta-allowed-banner">
+                  <CheckCircle2 size={15} style={{ color: "var(--status-green)", flexShrink: 0 }} />
+                  <span className="mono">{orderAllowedMsg}</span>
+                </div>
+              )}
+
+              {displayedPlantStatuses.length === 0 ? (
+                <div style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                  No MARC plant material status rows returned in this snapshot. Enter any Material and Plant above to test fail-closed T141 order validation.
+                </div>
+              ) : (
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        {isLiveServerConnected && <th>Material (MATNR)</th>}
+                        <th>Plant (WERKS)</th>
+                        <th>MARC.MMSTA</th>
+                        <th>T141 Rule Description</th>
+                        <th>Effective (MMSTD)</th>
+                        <th>MARC.REVLV</th>
+                        <th>PO / WO Creation</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {displayedPlantStatuses.map((pl, idx) => (
+                        <tr
+                          key={`${pl.matnr}-${pl.werks}-${idx}`}
+                          onClick={() => {
+                            const rawPlant = pl.werks.split("·")[0].trim();
+                            setValidatorTouched(true);
+                            setValidatorMaterial(pl.matnr);
+                            setValidatorPlant(rawPlant);
+                            const matchedPart = activeParts.find((p) => p.id === pl.matnr);
+                            if (matchedPart) {
+                              selectPart(matchedPart);
+                            } else {
+                              inspect({
+                                id: pl.matnr,
+                                kind: "SAP Plant Material Status",
+                                area: "engineering",
+                                title: `${pl.matnr} @ Plant ${pl.werks}`,
+                                status: {
+                                  label: pl.orderAllowed ? "Unblocked" : `MMSTA ${pl.mmsta} Blocked`,
+                                  tone: pl.orderAllowed ? "orange" : "red",
+                                },
+                                deepLink: `bomcad://${activeTenant}/engineering/parts/${pl.matnr}`,
+                                hanaLineageRef: { entity: "material", id: pl.matnr },
+                                sections: [
+                                  {
+                                    title: "MARC / T141 Status",
+                                    items: [
+                                      { label: "Material", value: pl.matnr, mono: true },
+                                      { label: "Plant", value: pl.werks, mono: true },
+                                      { label: "MMSTA", value: pl.mmsta || "—", mono: true },
+                                      { label: "REVLV", value: pl.revlv, mono: true },
+                                      { label: "Rule", value: pl.t141Text },
+                                    ],
+                                  },
+                                ],
+                              });
+                            }
+                          }}
+                        >
+                          {isLiveServerConnected && (
+                            <td className="mono" style={{ fontWeight: 700 }}>{pl.matnr}</td>
+                          )}
+                          <td className="mono" style={{ fontWeight: 700 }}>{pl.werks}</td>
+                          <td className="mono" style={{ fontWeight: 700 }}>{pl.mmsta || "—"}</td>
+                          <td>{pl.t141Text}</td>
+                          <td className="mono">{pl.mmstd}</td>
+                          <td>
+                            <span
+                              className={`badge ${
+                                pl.werks.startsWith("1010") && isOfflineBkq
+                                  ? "badge-red"
+                                  : "badge-teal"
+                              } mono`}
+                            >
+                              Rev {pl.revlv}
+                            </span>
+                          </td>
+                          <td>
+                            {pl.orderAllowed ? (
+                              <span className="badge badge-orange">
+                                {isOfflineBkq ? "Unblocked (Drift Risk)" : "Allowed"}
+                              </span>
+                            ) : (
+                              <span className="badge badge-red mono">Fail-Closed (422)</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Live SAP Quality Notifications (QMEL) when present */}
+          {isLiveServerConnected && livePlmQmel.length > 0 && (
+            <div className="card" data-testid="hana-qmel-card">
+              <div className="card-header">
+                <h2 className="card-title">
+                  <AlertTriangle size={14} style={{ color: "var(--status-orange)" }} />
+                  <span>SAP Quality Notifications (QMEL / QMFE)</span>
+                </h2>
+                <span className="badge badge-orange mono">{livePlmQmel.length} notifications</span>
+              </div>
               <div className="table-wrap">
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th>Plant (WERKS)</th>
-                      <th>MARC.MMSTA</th>
-                      <th>T141 Rule Description</th>
-                      <th>Effective (MMSTD)</th>
-                      <th>MARC.REVLV</th>
-                      <th>PO / WO Creation</th>
+                      <th>Notification (QMNUM)</th>
+                      <th>Type</th>
+                      <th>Material</th>
+                      <th>Plant</th>
+                      <th>Description</th>
+                      <th>Priority / Status</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {BKQ_PLANT_GOVERNANCE.plants.map((pl) => (
+                    {livePlmQmel.map((q) => (
                       <tr
-                        key={pl.werks}
-                        onClick={() => {
-                          const sealPart = activeParts.find((p) => p.id === "BK-SEAL-VITON-70");
-                          if (sealPart) selectPart(sealPart);
-                        }}
+                        key={q.qmnum}
+                        onClick={() =>
+                          inspect({
+                            id: q.qmnum,
+                            kind: `SAP QMEL · ${q.qmart}`,
+                            area: "engineering",
+                            title: q.description,
+                            status: { label: q.status, tone: "orange" },
+                            deepLink: `bomcad://${activeTenant}/engineering/parts/qmel/${q.qmnum}`,
+                            hanaLineageRef: q.matnr !== "—" ? { entity: "material", id: q.matnr } : undefined,
+                            sections: [
+                              {
+                                title: "Quality Notification",
+                                items: [
+                                  { label: "QMNUM", value: q.qmnum, mono: true },
+                                  { label: "Material", value: q.matnr, mono: true },
+                                  { label: "Plant", value: q.werks, mono: true },
+                                  { label: "Created", value: q.createdDate, mono: true },
+                                  { label: "Priority", value: q.priority, mono: true },
+                                ],
+                              },
+                            ],
+                          })
+                        }
                       >
-                        <td className="mono" style={{ fontWeight: 700 }}>{pl.werks} · {pl.city}</td>
-                        <td className="mono" style={{ fontWeight: 700 }}>{pl.mmsta}</td>
-                        <td>{pl.t141Text}</td>
-                        <td className="mono">{pl.mmstd}</td>
+                        <td className="mono" style={{ fontWeight: 700 }}>{q.qmnum}</td>
+                        <td className="mono">{q.qmart}</td>
+                        <td className="mono">{q.matnr}</td>
+                        <td className="mono">{q.werks}</td>
+                        <td>{q.description}</td>
                         <td>
-                          <span className={`badge ${pl.werks === "1010" ? "badge-red" : "badge-teal"} mono`}>
-                            Rev {pl.revlv}
+                          <span className="badge badge-orange mono">
+                            {q.priority !== "—" ? `P${q.priority} · ` : ""}
+                            {q.status}
                           </span>
-                        </td>
-                        <td>
-                          {pl.orderAllowed ? (
-                            <span className="badge badge-orange">Unblocked (Drift Risk)</span>
-                          ) : (
-                            <span className="badge badge-red mono">Fail-Closed (422)</span>
-                          )}
                         </td>
                       </tr>
                     ))}
@@ -919,7 +2092,7 @@ export function PartsStageView() {
                 </table>
               </div>
             </div>
-          </div>
+          )}
         </div>
       )}
     </>

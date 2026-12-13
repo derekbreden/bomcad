@@ -4,10 +4,12 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use bomcad_compliance::us_tax::TaxableCategory;
 use bomcad_erp_core::{
-    AccountCode, DimensionTags, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore,
-    FiscalPeriod, InvoiceKind, JournalEntry, JournalLine, LotId, PartId, PartyTaxInfo, PlantId,
-    Qty, SerialNo, StorageLocation, TaxInvoice, TaxInvoiceLine, Unit, UnitCost, accounts,
+    AccountCode, AccountType, DimensionTags, ErpError, ErpResult, EventEnvelope, EventFilter,
+    EventStore, FiscalPeriod, InvoiceKind, JournalEntry, JournalLine, LotId, PartId,
+    PartyTaxInfo, PlantId, Qty, SerialNo, StorageLocation, TaxInvoice, TaxInvoiceLine, Unit,
+    UnitCost, accounts,
 };
 use bomcad_finance::{
     AgingBucket, ArCreditRefundRequest, ArReceiptRequest, SubledgerDistributionLine, SubledgerKind,
@@ -19,10 +21,12 @@ use bomcad_ledger::{
 };
 
 use crate::accounts::{
-    build_finance_engine, find_existing_journal, load_accounts_catalog, require_active_account,
+    AccountRole, CreateAccountV2Request, build_finance_engine, create_account,
+    find_existing_journal, load_accounts_catalog, require_active_account, resolve_account_by_role,
     small_biz_accounts,
 };
 use crate::purchasing::company_party_info;
+use crate::tax_payroll::{BoundedUsTaxV2Request, calculate_bounded_us_tax_v2};
 use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, DEFAULT_PLANT, DEFAULT_STORAGE_LOCATION, date_to_utc,
     de_decimal_flex, de_opt_decimal_flex, de_opt_unit_flex, round_ccy,
@@ -447,6 +451,18 @@ pub struct BooksInvoice {
     pub gross_revenue: Decimal,
     #[serde(default, with = "rust_decimal::serde::str")]
     pub total_deductions: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_street: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_city: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_postal_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_country: Option<String>,
+    #[serde(default)]
+    pub marketplace_facilitator: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -530,6 +546,105 @@ impl From<CreateInvoiceRequest> for CreateInvoiceV2Request {
             tax_note: r.tax_note,
             sign_off: r.sign_off,
         }
+    }
+}
+
+/// Extended v3 customer invoice request persisting full customer ship-to address (`state`/`city`/
+/// `postal_code`), 50-state `bomcad-compliance` sales tax auto-calculation (incl. NE/KS/MO),
+/// marketplace-facilitator exemption tagging, and direct verified payment checkout link storage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateInvoiceV3Request {
+    pub invoice_id: String,
+    pub date: NaiveDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<NaiveDate>,
+    #[serde(default = "default_customer_id")]
+    pub customer_id: String,
+    #[serde(default = "default_customer_name")]
+    pub customer_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shipment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_option_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_po: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revenue_account: Option<String>,
+    #[serde(default)]
+    pub lines: Vec<InvoiceLineV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<DimensionTags>,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub tax_amount: Option<Decimal>,
+    #[serde(default)]
+    pub tax_note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_street: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_city: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_postal_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_country: Option<String>,
+    /// True when sold through a marketplace facilitator (Amazon/Etsy/eBay) that collects & remits tax.
+    #[serde(default)]
+    pub marketplace_facilitator: bool,
+    /// When true and `tax_amount` is omitted, calculates destination tax via `bomcad-compliance`.
+    #[serde(default)]
+    pub auto_calculate_tax: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_category: Option<TaxableCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exemption_certificate_id: Option<String>,
+    #[serde(default)]
+    pub nexus_states: Vec<String>,
+    /// Optional verified live HTTPS payment checkout URL to persist directly on the invoice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_link_url: Option<String>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+impl From<CreateInvoiceV2Request> for CreateInvoiceV3Request {
+    fn from(r: CreateInvoiceV2Request) -> Self {
+        Self {
+            invoice_id: r.invoice_id,
+            date: r.date,
+            due_date: r.due_date,
+            customer_id: r.customer_id,
+            customer_name: r.customer_name,
+            shipment_id: r.shipment_id,
+            estimate_id: r.estimate_id,
+            selected_option_index: r.selected_option_index,
+            customer_po: r.customer_po,
+            revenue_account: r.revenue_account,
+            lines: r.lines,
+            dimensions: r.dimensions,
+            tax_amount: r.tax_amount,
+            tax_note: r.tax_note,
+            ship_to_street: None,
+            ship_to_city: None,
+            ship_to_state: None,
+            ship_to_postal_code: None,
+            ship_to_country: None,
+            marketplace_facilitator: false,
+            auto_calculate_tax: false,
+            item_category: None,
+            exemption_certificate_id: None,
+            nexus_states: Vec::new(),
+            payment_link_url: None,
+            sign_off: r.sign_off,
+        }
+    }
+}
+
+impl From<CreateInvoiceRequest> for CreateInvoiceV3Request {
+    fn from(r: CreateInvoiceRequest) -> Self {
+        CreateInvoiceV2Request::from(r).into()
     }
 }
 
@@ -717,6 +832,203 @@ impl From<RecordCustomerCreditRequest> for RecordCustomerCreditV2Request {
             sign_off: r.sign_off,
         }
     }
+}
+
+/// Extended v3 customer credit / RMA request supporting `$0.00` warranty exchange RMAs
+/// (`is_warranty_exchange: true` with `amount == 0`): quarantines returned units in `1340`,
+/// optionally scraps defective stock or ships a `$0.00` FIFO replacement unit from `1320` FG
+/// directly to `5620 Warranty & RMA Expense`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordCustomerCreditV3Request {
+    pub credit_id: String,
+    pub date: NaiveDate,
+    pub customer_id: String,
+    pub customer_name: String,
+    #[serde(default, deserialize_with = "de_decimal_flex")]
+    pub amount: Decimal,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub tax_amount: Option<Decimal>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_to_invoice_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revenue_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rma_restock: Option<RmaRestockInput>,
+    #[serde(
+        default,
+        alias = "direct_refund_account",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub refund_from_account: Option<String>,
+    /// True for a `$0.00` warranty replacement exchange (skips AR credit note when `grand == 0`).
+    #[serde(default)]
+    pub is_warranty_exchange: bool,
+    /// When true on a warranty return into `1340`, immediately writes off defective quarantined unit to `5620`.
+    #[serde(default)]
+    pub scrap_returned_unit: bool,
+    /// Optional replacement finished part shipped out of `1320` FG (`Dr 5620 / Cr 1320`) on warranty exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_part_id: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub replacement_quantity: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_lot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_serial_no: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warranty_expense_account: Option<String>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+impl From<RecordCustomerCreditV2Request> for RecordCustomerCreditV3Request {
+    fn from(r: RecordCustomerCreditV2Request) -> Self {
+        Self {
+            credit_id: r.credit_id,
+            date: r.date,
+            customer_id: r.customer_id,
+            customer_name: r.customer_name,
+            amount: r.amount,
+            tax_amount: r.tax_amount,
+            description: r.description,
+            apply_to_invoice_id: r.apply_to_invoice_id,
+            revenue_account: r.revenue_account,
+            rma_restock: r.rma_restock,
+            refund_from_account: r.refund_from_account,
+            is_warranty_exchange: false,
+            scrap_returned_unit: false,
+            replacement_part_id: None,
+            replacement_quantity: None,
+            replacement_lot_id: None,
+            replacement_serial_no: None,
+            warranty_expense_account: None,
+            sign_off: r.sign_off,
+        }
+    }
+}
+
+impl From<RecordCustomerCreditRequest> for RecordCustomerCreditV3Request {
+    fn from(r: RecordCustomerCreditRequest) -> Self {
+        RecordCustomerCreditV2Request::from(r).into()
+    }
+}
+
+/// Request for a dedicated `$0.00` warranty exchange RMA (`books.rma.warranty_exchange`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WarrantyRmaExchangeRequest {
+    #[serde(alias = "credit_id")]
+    pub rma_id: String,
+    pub date: NaiveDate,
+    pub customer_id: String,
+    pub customer_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_invoice_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rma_restock: Option<RmaRestockInput>,
+    #[serde(default)]
+    pub scrap_returned_unit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_part_id: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub replacement_quantity: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_lot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_serial_no: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warranty_expense_account: Option<String>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+/// Persisted customer deposit / prepaid seasonal retainer (`2400 Deferred Revenue`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomerDepositRecognitionRecord {
+    pub recognition_id: String,
+    pub deposit_id: String,
+    pub date: NaiveDate,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount: Decimal,
+    pub offset_account: AccountCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_invoice_id: Option<String>,
+    pub memo: String,
+    pub journal_entry_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomerDepositRecord {
+    pub deposit_id: String,
+    pub date: NaiveDate,
+    pub customer_id: String,
+    pub customer_name: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub original_amount: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub recognized_amount: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub remaining_amount: Decimal,
+    pub status: String,
+    pub deposit_account: AccountCode,
+    pub deferred_revenue_account: AccountCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revenue_account: Option<AccountCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_order_id: Option<String>,
+    pub description: String,
+    pub journal_entry_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recognitions: Vec<CustomerDepositRecognitionRecord>,
+}
+
+/// Request to record an unearned customer deposit / pre-order / seasonal retainer (`Dr 1100|1150 / Cr 2400`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordCustomerDepositRequest {
+    pub deposit_id: String,
+    pub date: NaiveDate,
+    pub customer_id: String,
+    pub customer_name: String,
+    #[serde(deserialize_with = "de_decimal_flex")]
+    pub amount: Decimal,
+    #[serde(default = "default_checking", alias = "deposit_to_account")]
+    pub deposit_account: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_revenue_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revenue_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_order_id: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<DimensionTags>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+/// Request to recognize deferred revenue (`Dr 2400 / Cr 4000|4300`) OR apply a deposit against
+/// an open customer invoice (`Dr 2400 / Cr 1200 AR`). Enforces an over-application guard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecognizeCustomerDepositRequest {
+    pub recognition_id: String,
+    pub deposit_id: String,
+    pub date: NaiveDate,
+    #[serde(deserialize_with = "de_decimal_flex")]
+    pub amount: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revenue_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_to_invoice_id: Option<String>,
+    #[serde(default)]
+    pub memo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<DimensionTags>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
 }
 
 /// Individual charge or refund line inside a grouped processor settlement payout.
@@ -1639,17 +1951,38 @@ struct InvoiceMetaPayload {
     gross_revenue: Decimal,
     #[serde(default, with = "rust_decimal::serde::str")]
     total_deductions: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ship_to_street: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ship_to_city: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ship_to_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ship_to_postal_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ship_to_country: Option<String>,
+    #[serde(default)]
+    marketplace_facilitator: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    payment_link_url: Option<String>,
 }
 
 /// Posts a customer invoice into canonical `bomcad-finance` AR (`1200`), per-line Revenue
 /// (`4000`/`4300`/custom), negative deduction expense accounts (e.g. grain drying/storage/checkoff),
-/// and Sales Tax Payable (`2200`). Auto-copies lines from `estimate_id` when `lines` is empty,
-/// appends to `converted_invoice_ids`, and persists `customer_po`. Idempotent by `invoice_id`.
+/// and Sales Tax Payable (`2200`). Accepts v1, v2, or v3 requests (`ship_to_*`, 50-state tax
+/// auto-calculation, marketplace facilitator flag, and direct payment link persistence).
 pub fn create_customer_invoice(
     ws: &BooksWorkspace,
-    req: impl Into<CreateInvoiceV2Request>,
+    req: impl Into<CreateInvoiceV3Request>,
 ) -> ErpResult<BooksInvoice> {
-    let mut req = req.into();
+    create_customer_invoice_v3(ws, req.into())
+}
+
+/// Concrete v3 entry point for JSON/FFI dispatchers.
+pub fn create_customer_invoice_v3(
+    ws: &BooksWorkspace,
+    mut req: CreateInvoiceV3Request,
+) -> ErpResult<BooksInvoice> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.invoices.create")?;
@@ -1795,8 +2128,16 @@ pub fn create_customer_invoice(
                 Some(c) => require_active_account(&catalog, c)?.code,
                 None => match &header_rev_acct {
                     Some(h) => h.clone(),
-                    None if l.is_service => AccountCode::from(small_biz_accounts::SERVICE_REVENUE),
-                    None => AccountCode::from(accounts::PRODUCT_REVENUE),
+                    None if l.is_service => crate::accounts::resolve_account_in_catalog(
+                        &catalog,
+                        AccountRole::Revenue,
+                        small_biz_accounts::SERVICE_REVENUE,
+                    ),
+                    None => crate::accounts::resolve_account_in_catalog(
+                        &catalog,
+                        AccountRole::Revenue,
+                        accounts::PRODUCT_REVENUE,
+                    ),
                 },
             };
             if first_rev_acct.is_none() {
@@ -1841,13 +2182,111 @@ pub fn create_customer_invoice(
 
     let rev_acct = first_rev_acct.or(header_rev_acct).unwrap_or_else(|| {
         if req.lines.iter().all(|l| l.is_service) {
-            AccountCode::from(small_biz_accounts::SERVICE_REVENUE)
+            crate::accounts::resolve_account_in_catalog(
+                &catalog,
+                AccountRole::Revenue,
+                small_biz_accounts::SERVICE_REVENUE,
+            )
         } else {
-            AccountCode::from(accounts::PRODUCT_REVENUE)
+            crate::accounts::resolve_account_in_catalog(
+                &catalog,
+                AccountRole::Revenue,
+                accounts::PRODUCT_REVENUE,
+            )
         }
     });
 
-    let tax_amount = round_ccy(req.tax_amount.unwrap_or(Decimal::ZERO), ccy);
+    let ship_to_street = req
+        .ship_to_street
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let ship_to_city = req
+        .ship_to_city
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let ship_to_state = req
+        .ship_to_state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase());
+    let ship_to_postal_code = req
+        .ship_to_postal_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let ship_to_country = req
+        .ship_to_country
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase());
+    let direct_payment_link_url = match req
+        .payment_link_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) => {
+            if !crate::pdf::is_live_payment_url(url) {
+                return Err(ErpError::Validation(
+                    "invalid payment_link_url: must be a verified public HTTPS payment checkout URL".into(),
+                ));
+            }
+            Some(url.to_string())
+        }
+        None => None,
+    };
+
+    let (tax_amount, auto_tax_note) = if let Some(explicit_tax) = req.tax_amount {
+        (round_ccy(explicit_tax, ccy), None)
+    } else if req.marketplace_facilitator {
+        (
+            Decimal::ZERO,
+            Some("Marketplace facilitator collected and remitted sales tax".to_string()),
+        )
+    } else if req.auto_calculate_tax
+        && let Some(ref st) = ship_to_state
+        && subtotal > Decimal::ZERO
+    {
+        let quote = calculate_bounded_us_tax_v2(
+            ws,
+            BoundedUsTaxV2Request {
+                date: req.date,
+                ship_to_state: st.clone(),
+                ship_to_city: ship_to_city.clone().unwrap_or_default(),
+                ship_to_postal_code: ship_to_postal_code.clone().unwrap_or_default(),
+                ship_to_country: ship_to_country
+                    .clone()
+                    .unwrap_or_else(|| "US".to_string()),
+                subtotal,
+                is_credit_note: false,
+                nexus_states: req.nexus_states.clone(),
+                exemption_certificate_id: req.exemption_certificate_id.clone(),
+                buyer_tax_id: Some(req.customer_id.trim().to_string()),
+                custom_rate_table_csv: None,
+                item_category: req.item_category,
+            },
+        )?;
+        let note = if let Some(reason) = quote.exempt_or_unsupported_reason {
+            format!("{} — {}", quote.jurisdiction, reason)
+        } else if quote.tax_total > Decimal::ZERO {
+            format!(
+                "Destination sales tax ({}, {})",
+                quote.jurisdiction, quote.rate_source
+            )
+        } else {
+            format!("No sales tax due ({})", quote.jurisdiction)
+        };
+        (round_ccy(quote.tax_total, ccy), Some(note))
+    } else {
+        (Decimal::ZERO, None)
+    };
     if tax_amount < Decimal::ZERO {
         return Err(ErpError::Validation("tax_amount cannot be negative".into()));
     }
@@ -1862,7 +2301,9 @@ pub fn create_customer_invoice(
         .due_date
         .unwrap_or_else(|| req.date + chrono::Duration::days(30));
     let tax_note = if req.tax_note.trim().is_empty() {
-        if tax_amount > Decimal::ZERO {
+        if let Some(n) = auto_tax_note {
+            n
+        } else if tax_amount > Decimal::ZERO {
             "Illustrative invoice tax amount (verify jurisdiction filing separately)".to_string()
         } else {
             "No sales tax charged".to_string()
@@ -1941,16 +2382,18 @@ pub fn create_customer_invoice(
         buyer: PartyTaxInfo {
             legal_name: req.customer_name.trim().to_string(),
             tax_id: req.customer_id.trim().to_string(),
-            country_iso2: "US".to_string(),
-            postal_code: String::new(),
-            state: String::new(),
-            city: String::new(),
-            street: String::new(),
+            country_iso2: ship_to_country
+                .clone()
+                .unwrap_or_else(|| "US".to_string()),
+            postal_code: ship_to_postal_code.clone().unwrap_or_default(),
+            state: ship_to_state.clone().unwrap_or_default(),
+            city: ship_to_city.clone().unwrap_or_default(),
+            street: ship_to_street.clone().unwrap_or_default(),
             tax_regime: None,
             email: None,
             electronic_address: None,
             electronic_scheme: None,
-            exemption_certificate: None,
+            exemption_certificate: req.exemption_certificate_id.clone(),
         },
         payment_terms: "Net 30".to_string(),
         payment_method: "AR".to_string(),
@@ -1994,6 +2437,13 @@ pub fn create_customer_invoice(
         line_details: req.lines.clone(),
         gross_revenue,
         total_deductions,
+        ship_to_street: ship_to_street.clone(),
+        ship_to_city: ship_to_city.clone(),
+        ship_to_state: ship_to_state.clone(),
+        ship_to_postal_code: ship_to_postal_code.clone(),
+        ship_to_country: ship_to_country.clone(),
+        marketplace_facilitator: req.marketplace_facilitator,
+        payment_link_url: direct_payment_link_url.clone(),
     };
     batch.push(
         EventEnvelope::new(
@@ -2008,6 +2458,32 @@ pub fn create_customer_invoice(
         )
         .with_occurred_at(date_to_utc(req.date)),
     );
+    if let Some(ref checkout_url) = direct_payment_link_url {
+        let link_id = format!("plink_{inv_id}");
+        let link_rec = PaymentLinkRecord {
+            link_id: link_id.clone(),
+            invoice_id: inv_id.clone(),
+            mode: "live_provider".to_string(),
+            checkout_url: checkout_url.clone(),
+            amount: grand_total,
+            currency: ccy.to_string(),
+            notice: "Verified live payment processor checkout URL attached on invoice creation."
+                .to_string(),
+        };
+        batch.push(
+            EventEnvelope::new(
+                ws.company().clone(),
+                None,
+                &actor.id,
+                BOOKS_WRITER_ID,
+                "books_payment_link",
+                &link_id,
+                "books.payment_link_created",
+                serde_json::to_value(&link_rec)?,
+            )
+            .with_occurred_at(date_to_utc(req.date)),
+        );
+    }
     if let Some(ref est_id) = req.estimate_id {
         batch.push(
             EventEnvelope::new(
@@ -2050,11 +2526,17 @@ pub fn create_customer_invoice(
         days_past_due: 0,
         aging_bucket: AgingBucket::Current,
         journal_entry_id: posted.journal.entry.id,
-        payment_link_url: None,
+        payment_link_url: direct_payment_link_url,
         customer_po: req.customer_po,
         line_details: req.lines,
         gross_revenue,
         total_deductions,
+        ship_to_street,
+        ship_to_city,
+        ship_to_state,
+        ship_to_postal_code,
+        ship_to_country,
+        marketplace_facilitator: req.marketplace_facilitator,
     })
 }
 
@@ -2320,13 +2802,22 @@ pub fn record_customer_payment(
 
 /// Records a customer credit memo debiting the originating line's `revenue_account` (never
 /// hardcoded `4000`), optionally applying to an open invoice OR issuing a direct cash refund
-/// (`Dr 1200 / Cr cash_account`), and optionally restocking returned RMA units into `1320` FG or
-/// `1340` Quarantine with exact FIFO COGS reversal (`Cr 5000`).
+/// (`Dr 1200 / Cr cash_account`), optionally restocking returned RMA units into `1320` FG or
+/// `1340` Quarantine, and supporting `$0.00` warranty exchange RMAs (`is_warranty_exchange: true`
+/// with `grand == 0`, quarantining defective units in `1340` and/or shipping replacements from
+/// `1320` FG to `5620 Warranty & RMA Expense`).
 pub fn record_customer_credit(
     ws: &BooksWorkspace,
-    req: impl Into<RecordCustomerCreditV2Request>,
+    req: impl Into<RecordCustomerCreditV3Request>,
 ) -> ErpResult<BooksInvoice> {
-    let req = req.into();
+    record_customer_credit_v3(ws, req.into())
+}
+
+/// Concrete v3 entry point for JSON/FFI dispatchers.
+pub fn record_customer_credit_v3(
+    ws: &BooksWorkspace,
+    req: RecordCustomerCreditV3Request,
+) -> ErpResult<BooksInvoice> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.invoices.credit")?;
@@ -2335,13 +2826,20 @@ pub fn record_customer_credit(
     let sub = round_ccy(req.amount, ccy);
     let tax = round_ccy(req.tax_amount.unwrap_or(Decimal::ZERO), ccy);
     let grand = sub + tax;
-    if credit_id.is_empty() || grand <= Decimal::ZERO {
+    let is_zero_dollar_rma = grand == Decimal::ZERO
+        && (req.is_warranty_exchange || req.rma_restock.is_some() || req.replacement_part_id.is_some());
+    if credit_id.is_empty() || (grand <= Decimal::ZERO && !is_zero_dollar_rma) {
         return Err(ErpError::Validation(
-            "credit_id and positive amount are required".into(),
+            "credit_id and positive amount are required (or is_warranty_exchange / rma_restock for $0.00 warranty RMA)".into(),
+        ));
+    }
+    if is_zero_dollar_rma && req.rma_restock.is_none() && req.replacement_part_id.is_none() {
+        return Err(ErpError::Validation(
+            "$0.00 warranty RMA exchange requires rma_restock and/or replacement_part_id".into(),
         ));
     }
 
-    let catalog = load_accounts_catalog(ws)?;
+    let mut catalog = load_accounts_catalog(ws)?;
     let target_inv_record = if let Some(ref target_id) = req.apply_to_invoice_id {
         list_customer_invoices(ws, NaiveDate::MAX)?
             .invoices
@@ -2365,169 +2863,214 @@ pub fn record_customer_credit(
             .unwrap_or_else(|| AccountCode::from(accounts::PRODUCT_REVENUE)),
     };
 
+    // Ensure 5620 Warranty & RMA Expense exists when handling a warranty exchange.
+    let warranty_acct = if req.is_warranty_exchange || req.scrap_returned_unit || req.replacement_part_id.is_some() {
+        let code = match req
+            .warranty_expense_account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(c) => require_active_account(&catalog, c)?.code,
+            None => resolve_account_by_role(
+                ws,
+                AccountRole::WarrantyRma,
+                small_biz_accounts::WARRANTY_RMA_EXPENSE,
+            )?,
+        };
+        if !catalog.contains_key(&code) {
+            create_account(
+                ws,
+                CreateAccountV2Request {
+                    code: code.as_str().to_string(),
+                    name: "Warranty & RMA Expense".to_string(),
+                    account_type: AccountType::Expense,
+                    role: AccountRole::WarrantyRma,
+                    parent_code: None,
+                    tax_line_hint: Some("Schedule C / Form 1120 Warranty & RMA Expense".to_string()),
+                    sign_off: req.sign_off.clone(),
+                },
+            )?;
+            catalog = load_accounts_catalog(ws)?;
+        }
+        Some(code)
+    } else {
+        None
+    };
+
     let desc = if req.description.trim().is_empty() {
-        format!("Customer credit {credit_id}")
+        if is_zero_dollar_rma {
+            format!("Warranty RMA exchange {credit_id}")
+        } else {
+            format!("Customer credit {credit_id}")
+        }
     } else {
         req.description.trim().to_string()
     };
-    let credit_inv = TaxInvoice {
-        invoice_id: credit_id.to_string(),
-        company: ws.company().clone(),
-        series: "CRN".to_string(),
-        folio: credit_id.to_string(),
-        kind: InvoiceKind::CreditNote,
-        issue_datetime: date_to_utc(req.date),
-        due_date: req.date,
-        currency: ccy,
-        fx_rate_to_functional: Decimal::ONE,
-        seller: company_party_info(ws),
-        buyer: PartyTaxInfo {
-            legal_name: req.customer_name.trim().to_string(),
-            tax_id: req.customer_id.trim().to_string(),
-            country_iso2: "US".to_string(),
-            postal_code: String::new(),
-            state: String::new(),
-            city: String::new(),
-            street: String::new(),
-            tax_regime: None,
-            email: None,
-            electronic_address: None,
-            electronic_scheme: None,
-            exemption_certificate: None,
-        },
-        payment_terms: "Credit".to_string(),
-        payment_method: "AR".to_string(),
-        payment_form: "credit".to_string(),
-        buyer_reference: None,
-        export_code: None,
-        lines: vec![TaxInvoiceLine {
-            line_no: 1,
-            part_id: PartId::new(""),
-            description: desc.clone(),
-            quantity: Decimal::ONE,
-            unit: Unit::Ea,
-            unit_price: sub,
-            line_total: sub,
-            commodity_code: None,
-            tax_category: "TAXABLE".to_string(),
-            tax_rate: Decimal::ZERO,
-            tax_amount: tax,
-            withholding_rate: Decimal::ZERO,
-            withholding_amount: Decimal::ZERO,
-        }],
-        subtotal: sub,
-        tax_total: tax,
-        withholding_total: Decimal::ZERO,
-        grand_total: grand,
-        reference_po: None,
-        reference_so: None,
-        wbs_id: None,
-        partner_company: None,
-    };
 
     let engine = build_finance_engine(ws)?;
-    let multi_rev_dist: Option<Vec<SubledgerDistributionLine>> = if req.revenue_account.is_none()
-        && let Some(ref orig_inv) = target_inv_record
-        && !orig_inv.line_details.is_empty()
-    {
-        let mut by_acct: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
-        for l in &orig_inv.line_details {
-            let lt = round_ccy(l.quantity * l.unit_price, ccy);
-            if lt > Decimal::ZERO {
-                let code = match l.revenue_account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(c) => AccountCode::from(c),
-                    None if l.is_service => AccountCode::from(small_biz_accounts::SERVICE_REVENUE),
-                    None => orig_inv.revenue_account.clone(),
-                };
-                *by_acct.entry(code).or_insert(Decimal::ZERO) += lt;
-            }
-        }
-        if by_acct.len() > 1 {
-            let total_rev: Decimal = by_acct.values().copied().sum();
-            if total_rev > Decimal::ZERO {
-                let entries: Vec<(AccountCode, Decimal)> = by_acct.into_iter().collect();
-                let mut used = Decimal::ZERO;
-                let last = entries.len() - 1;
-                let mut dist = Vec::with_capacity(entries.len());
-                for (idx, (acct, orig_amt)) in entries.into_iter().enumerate() {
-                    let share = if idx == last {
-                        sub - used
-                    } else {
-                        round_ccy(sub * orig_amt / total_rev, ccy)
+    let mut primary_je_id = String::new();
+    let mut settled_via_refund_or_apply = is_zero_dollar_rma;
+
+    if grand > Decimal::ZERO {
+        let credit_inv = TaxInvoice {
+            invoice_id: credit_id.to_string(),
+            company: ws.company().clone(),
+            series: "CRN".to_string(),
+            folio: credit_id.to_string(),
+            kind: InvoiceKind::CreditNote,
+            issue_datetime: date_to_utc(req.date),
+            due_date: req.date,
+            currency: ccy,
+            fx_rate_to_functional: Decimal::ONE,
+            seller: company_party_info(ws),
+            buyer: PartyTaxInfo {
+                legal_name: req.customer_name.trim().to_string(),
+                tax_id: req.customer_id.trim().to_string(),
+                country_iso2: "US".to_string(),
+                postal_code: String::new(),
+                state: String::new(),
+                city: String::new(),
+                street: String::new(),
+                tax_regime: None,
+                email: None,
+                electronic_address: None,
+                electronic_scheme: None,
+                exemption_certificate: None,
+            },
+            payment_terms: "Credit".to_string(),
+            payment_method: "AR".to_string(),
+            payment_form: "credit".to_string(),
+            buyer_reference: None,
+            export_code: None,
+            lines: vec![TaxInvoiceLine {
+                line_no: 1,
+                part_id: PartId::new(""),
+                description: desc.clone(),
+                quantity: Decimal::ONE,
+                unit: Unit::Ea,
+                unit_price: sub,
+                line_total: sub,
+                commodity_code: None,
+                tax_category: "TAXABLE".to_string(),
+                tax_rate: Decimal::ZERO,
+                tax_amount: tax,
+                withholding_rate: Decimal::ZERO,
+                withholding_amount: Decimal::ZERO,
+            }],
+            subtotal: sub,
+            tax_total: tax,
+            withholding_total: Decimal::ZERO,
+            grand_total: grand,
+            reference_po: None,
+            reference_so: None,
+            wbs_id: None,
+            partner_company: None,
+        };
+
+        let multi_rev_dist: Option<Vec<SubledgerDistributionLine>> = if req.revenue_account.is_none()
+            && let Some(ref orig_inv) = target_inv_record
+            && !orig_inv.line_details.is_empty()
+        {
+            let mut by_acct: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+            for l in &orig_inv.line_details {
+                let lt = round_ccy(l.quantity * l.unit_price, ccy);
+                if lt > Decimal::ZERO {
+                    let code = match l.revenue_account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(c) => AccountCode::from(c),
+                        None if l.is_service => AccountCode::from(small_biz_accounts::SERVICE_REVENUE),
+                        None => orig_inv.revenue_account.clone(),
                     };
-                    used += share;
-                    if share > Decimal::ZERO {
-                        dist.push(SubledgerDistributionLine {
-                            account: acct,
-                            is_debit: false, // flipped automatically to debit by CreditNote kind
-                            amount: share,
-                            memo: desc.clone(),
-                            dimensions: None,
-                            part_id: None,
-                            lot_id: None,
-                        });
-                    }
+                    *by_acct.entry(code).or_insert(Decimal::ZERO) += lt;
                 }
-                if !dist.is_empty() { Some(dist) } else { None }
+            }
+            if by_acct.len() > 1 {
+                let total_rev: Decimal = by_acct.values().copied().sum();
+                if total_rev > Decimal::ZERO {
+                    let entries: Vec<(AccountCode, Decimal)> = by_acct.into_iter().collect();
+                    let mut used = Decimal::ZERO;
+                    let last = entries.len() - 1;
+                    let mut dist = Vec::with_capacity(entries.len());
+                    for (idx, (acct, orig_amt)) in entries.into_iter().enumerate() {
+                        let share = if idx == last {
+                            sub - used
+                        } else {
+                            round_ccy(sub * orig_amt / total_rev, ccy)
+                        };
+                        used += share;
+                        if share > Decimal::ZERO {
+                            dist.push(SubledgerDistributionLine {
+                                account: acct,
+                                is_debit: false, // flipped automatically to debit by CreditNote kind
+                                amount: share,
+                                memo: desc.clone(),
+                                dimensions: None,
+                                part_id: None,
+                                lot_id: None,
+                            });
+                        }
+                    }
+                    if !dist.is_empty() { Some(dist) } else { None }
+                } else {
+                    None
+                }
             } else {
                 None
             }
         } else {
             None
-        }
-    } else {
-        None
-    };
-    let posted = if let Some(dist) = multi_rev_dist {
-        engine.post_ar_invoice_with_lines(ws.store(), &actor, &credit_inv, ccy, dist)?
-    } else {
-        engine.post_ar_invoice(
-            ws.store(),
-            &actor,
-            &credit_inv,
-            ccy,
-            Some(resolved_rev_acct.clone()),
-        )?
-    };
+        };
+        let posted = if let Some(dist) = multi_rev_dist {
+            engine.post_ar_invoice_with_lines(ws.store(), &actor, &credit_inv, ccy, dist)?
+        } else {
+            engine.post_ar_invoice(
+                ws.store(),
+                &actor,
+                &credit_inv,
+                ccy,
+                Some(resolved_rev_acct.clone()),
+            )?
+        };
+        primary_je_id = posted.journal.entry.id;
 
-    let mut settled_via_refund_or_apply = false;
-    if let Some(ref target_inv) = req.apply_to_invoice_id {
-        engine.apply_credit_note(
-            ws.store(),
-            &actor,
-            SubledgerKind::Ar,
-            ws.company(),
-            credit_id,
-            target_inv.trim(),
-            grand,
-            req.date,
-        )?;
-        settled_via_refund_or_apply = true;
-    } else if let Some(ref refund_acct_str) = req
-        .refund_from_account
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let refund_acct = require_active_account(&catalog, refund_acct_str)?.code;
-        engine.post_ar_credit_refund(
-            ws.store(),
-            &actor,
-            &ArCreditRefundRequest {
-                refund_id: format!("REF-{credit_id}"),
-                company: ws.company().clone(),
-                credit_note_id: credit_id.to_string(),
-                refund_date: req.date,
-                amount: grand,
-                currency: ccy,
-                cash_account: Some(refund_acct),
-                reference: format!("Cash refund for {credit_id}"),
-            },
-        )?;
-        settled_via_refund_or_apply = true;
+        if let Some(ref target_inv) = req.apply_to_invoice_id {
+            engine.apply_credit_note(
+                ws.store(),
+                &actor,
+                SubledgerKind::Ar,
+                ws.company(),
+                credit_id,
+                target_inv.trim(),
+                grand,
+                req.date,
+            )?;
+            settled_via_refund_or_apply = true;
+        } else if let Some(ref refund_acct_str) = req
+            .refund_from_account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let refund_acct = require_active_account(&catalog, refund_acct_str)?.code;
+            engine.post_ar_credit_refund(
+                ws.store(),
+                &actor,
+                &ArCreditRefundRequest {
+                    refund_id: format!("REF-{credit_id}"),
+                    company: ws.company().clone(),
+                    credit_note_id: credit_id.to_string(),
+                    refund_date: req.date,
+                    amount: grand,
+                    currency: ccy,
+                    cash_account: Some(refund_acct),
+                    reference: format!("Cash refund for {credit_id}"),
+                },
+            )?;
+            settled_via_refund_or_apply = true;
+        }
     }
 
-    // Optional RMA inventory restock (`1320` FG or `1340` Quarantine) with exact FIFO COGS reversal.
+    // Optional RMA inventory restock (`1320` FG or `1340` Quarantine) with exact FIFO COGS / Warranty offset.
     if let Some(ref rma) = req.rma_restock {
         let part_str = rma.part_id.trim();
         if part_str.is_empty() || rma.quantity <= Decimal::ZERO {
@@ -2536,8 +3079,12 @@ pub fn record_customer_credit(
             ));
         }
         let part_id = PartId::new(part_str);
-        let bucket = match rma.destination.trim().to_ascii_lowercase().as_str() {
-            "quarantine" | "1340" | "qa" | "qa_hold" => StockBucket::Quarantine,
+        let dest_lower = rma.destination.trim().to_ascii_lowercase();
+        let bucket = match dest_lower.as_str() {
+            "quarantine" | "1340" | "qa" | "qa_hold" | "scrap" => StockBucket::Quarantine,
+            "fg" | "1320" | "unrestricted" if !req.is_warranty_exchange => StockBucket::Unrestricted,
+            "" if req.is_warranty_exchange => StockBucket::Quarantine,
+            _ if req.is_warranty_exchange && dest_lower == "fg" => StockBucket::Unrestricted,
             _ => StockBucket::Unrestricted,
         };
         let inv_acct = bucket.inventory_account(InventoryClass::FinishedGoods);
@@ -2588,113 +3135,313 @@ pub fn record_customer_credit(
 
         let restock_val = round_ccy(rma.quantity * unit_cost, ccy);
         if restock_val > Decimal::ZERO {
-            let dest_key = StockKey::new(
+            let rma_je_id = format!("RMA-{credit_id}");
+            if find_existing_journal(ws, &rma_je_id)?.is_none() {
+                let dest_key = StockKey::new(
+                    ws.company().clone(),
+                    PlantId::new(DEFAULT_PLANT),
+                    StorageLocation::new(DEFAULT_STORAGE_LOCATION),
+                    part_id.clone(),
+                    bucket.clone(),
+                    rma.lot_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(LotId::new),
+                    rma.serial_no
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(SerialNo::new),
+                );
+                let occurred = date_to_utc(req.date);
+                let stock_ev_id = bomcad_erp_core::EventId::now();
+                let layer_id = format!("RMA:{credit_id}:{stock_ev_id}");
+                let layer_delta = LayerDelta {
+                    stock_key: dest_key.clone(),
+                    layer_id: layer_id.clone(),
+                    received_at: occurred,
+                    source_event_id: stock_ev_id,
+                    unit_cost,
+                    qty_delta: rma.quantity,
+                    value_delta: restock_val,
+                    currency: ccy,
+                    base_unit: Unit::Ea,
+                    inventory_class: InventoryClass::FinishedGoods,
+                    valuation_method: ValuationMethod::Fifo,
+                };
+                let stock_payload = StockEventPayload {
+                    movement_type: MovementType::CycleCountAdjustment,
+                    sap_code: "651".to_string(),
+                    part_id: part_id.clone(),
+                    posting_date: req.date,
+                    reference: format!("RMA:{credit_id}"),
+                    base_unit: Unit::Ea,
+                    base_qty: rma.quantity,
+                    tx_qty: Qty::new(rma.quantity, Unit::Ea),
+                    currency: ccy,
+                    valuation_method: ValuationMethod::Fifo,
+                    inventory_class: InventoryClass::FinishedGoods,
+                    total_value: restock_val,
+                    variance_account: None,
+                    variance_amount: None,
+                    source_key: None,
+                    dest_key: Some(dest_key.clone()),
+                    lot_id: dest_key.lot_id.clone(),
+                    serial_no: dest_key.serial_no.clone(),
+                    order_id: None,
+                    wbs_id: None,
+                    partner_company: None,
+                    wip_delta: Decimal::ZERO,
+                    layer_deltas: vec![layer_delta],
+                    reservation_deltas: Vec::new(),
+                    reason: Some(format!("Customer RMA restock for {credit_id}")),
+                    journal_event_id: None,
+                    paired_event_id: None,
+                };
+                let mut stock_ev = EventEnvelope::new(
+                    ws.company().clone(),
+                    Some(PlantId::new(DEFAULT_PLANT)),
+                    &actor.id,
+                    BOOKS_WRITER_ID,
+                    "stock",
+                    format!("RMA-{credit_id}"),
+                    "stock.rma_restocked",
+                    serde_json::Value::Null,
+                )
+                .with_occurred_at(occurred);
+                stock_ev.id = stock_ev_id;
+
+                let credit_acct = if req.is_warranty_exchange {
+                    warranty_acct
+                        .clone()
+                        .unwrap_or_else(|| AccountCode::from(small_biz_accounts::WARRANTY_RMA_EXPENSE))
+                } else {
+                    AccountCode::from(accounts::COGS)
+                };
+                let rma_je = JournalEntry {
+                    id: rma_je_id.clone(),
+                    company: ws.company().clone(),
+                    posting_date: req.date,
+                    document_date: req.date,
+                    period: FiscalPeriod::from_date(req.date),
+                    reference: format!("RMA:{credit_id}"),
+                    source_event_id: Some(stock_ev_id),
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit(
+                            inv_acct.clone(),
+                            restock_val,
+                            ccy,
+                            format!("RMA 651 restock ({}) for {credit_id}", part_id.as_str()),
+                        )
+                        .with_part(Some(part_id.clone()), dest_key.lot_id.clone()),
+                        JournalLine::credit(
+                            credit_acct,
+                            restock_val,
+                            ccy,
+                            format!("RMA 651 FIFO offset for {credit_id}"),
+                        )
+                        .with_part(Some(part_id.clone()), dest_key.lot_id.clone()),
+                    ],
+                    posted_by: actor.id.clone(),
+                };
+                let (_posted_rma, rma_je_ev) = engine.prepare_journal(ws.store(), &actor, rma_je)?;
+                let mut stock_payload = stock_payload;
+                stock_payload.journal_event_id = Some(rma_je_ev.id);
+                stock_ev.payload = serde_json::to_value(&stock_payload)?;
+                let mut rma_events = vec![stock_ev, rma_je_ev];
+
+                if req.scrap_returned_unit || dest_lower == "scrap" {
+                    let scrap_ev_id = bomcad_erp_core::EventId::now();
+                    let scrap_layer = LayerDelta {
+                        stock_key: dest_key.clone(),
+                        layer_id,
+                        received_at: occurred,
+                        source_event_id: scrap_ev_id,
+                        unit_cost,
+                        qty_delta: -rma.quantity,
+                        value_delta: -restock_val,
+                        currency: ccy,
+                        base_unit: Unit::Ea,
+                        inventory_class: InventoryClass::FinishedGoods,
+                        valuation_method: ValuationMethod::Fifo,
+                    };
+                    let mut scrap_payload = StockEventPayload {
+                        movement_type: MovementType::Scrap,
+                        sap_code: "551".to_string(),
+                        part_id: part_id.clone(),
+                        posting_date: req.date,
+                        reference: format!("RMA-SCRAP:{credit_id}"),
+                        base_unit: Unit::Ea,
+                        base_qty: rma.quantity,
+                        tx_qty: Qty::new(rma.quantity, Unit::Ea),
+                        currency: ccy,
+                        valuation_method: ValuationMethod::Fifo,
+                        inventory_class: InventoryClass::FinishedGoods,
+                        total_value: restock_val,
+                        variance_account: None,
+                        variance_amount: None,
+                        source_key: Some(dest_key.clone()),
+                        dest_key: None,
+                        lot_id: dest_key.lot_id.clone(),
+                        serial_no: dest_key.serial_no.clone(),
+                        order_id: None,
+                        wbs_id: None,
+                        partner_company: None,
+                        wip_delta: Decimal::ZERO,
+                        layer_deltas: vec![scrap_layer],
+                        reservation_deltas: Vec::new(),
+                        reason: Some(format!("Warranty RMA defective unit write-off ({credit_id})")),
+                        journal_event_id: None,
+                        paired_event_id: None,
+                    };
+                    let mut scrap_ev = EventEnvelope::new(
+                        ws.company().clone(),
+                        Some(PlantId::new(DEFAULT_PLANT)),
+                        &actor.id,
+                        BOOKS_WRITER_ID,
+                        "stock",
+                        format!("RMA-SCRAP-{credit_id}"),
+                        "stock.rma_scrapped",
+                        serde_json::Value::Null,
+                    )
+                    .with_occurred_at(occurred);
+                    scrap_ev.id = scrap_ev_id;
+
+                    let w_acct = warranty_acct
+                        .clone()
+                        .unwrap_or_else(|| AccountCode::from(small_biz_accounts::WARRANTY_RMA_EXPENSE));
+                    let scrap_je = JournalEntry {
+                        id: format!("RMA-SCRAP-{credit_id}"),
+                        company: ws.company().clone(),
+                        posting_date: req.date,
+                        document_date: req.date,
+                        period: FiscalPeriod::from_date(req.date),
+                        reference: format!("RMA-SCRAP:{credit_id}"),
+                        source_event_id: Some(scrap_ev_id),
+                        reverses_entry_id: None,
+                        lines: vec![
+                            JournalLine::debit(
+                                w_acct,
+                                restock_val,
+                                ccy,
+                                format!("Warranty RMA scrap write-off ({}) for {credit_id}", part_id.as_str()),
+                            )
+                            .with_part(Some(part_id.clone()), dest_key.lot_id.clone()),
+                            JournalLine::credit(
+                                inv_acct,
+                                restock_val,
+                                ccy,
+                                format!("Relieve quarantined RMA unit for {credit_id}"),
+                            )
+                            .with_part(Some(part_id), dest_key.lot_id),
+                        ],
+                        posted_by: actor.id.clone(),
+                    };
+                    let (_posted_scrap, scrap_je_ev) =
+                        engine.prepare_journal(ws.store(), &actor, scrap_je)?;
+                    scrap_payload.journal_event_id = Some(scrap_je_ev.id);
+                    scrap_ev.payload = serde_json::to_value(&scrap_payload)?;
+                    rma_events.push(scrap_ev);
+                    rma_events.push(scrap_je_ev);
+                }
+
+                ws.store().append(&rma_events)?;
+            }
+            if primary_je_id.is_empty() {
+                primary_je_id = rma_je_id;
+            }
+        }
+    }
+
+    // Optional $0 warranty replacement shipment from 1320 FG -> 5620 Warranty & RMA Expense.
+    if let Some(ref repl_part_raw) = req
+        .replacement_part_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let repl_qty = req.replacement_quantity.unwrap_or(Decimal::ONE);
+        if repl_qty <= Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "replacement_quantity must be positive".into(),
+            ));
+        }
+        let repl_je_id = format!("RMA-REPL-{credit_id}");
+        if find_existing_journal(ws, &repl_je_id)?.is_none() {
+            let repl_part = PartId::new(*repl_part_raw);
+            let policy = LedgerPolicy::new(ccy)
+                .with_writer(BOOKS_WRITER_ID)
+                .with_part(PartValuationConfig::new(
+                    repl_part.clone(),
+                    Unit::Ea,
+                    ValuationMethod::Fifo,
+                    InventoryClass::FinishedGoods,
+                    ccy,
+                ));
+            let mut deliv = MovementRequest::sales_delivery(
                 ws.company().clone(),
                 PlantId::new(DEFAULT_PLANT),
                 StorageLocation::new(DEFAULT_STORAGE_LOCATION),
-                part_id.clone(),
-                bucket.clone(),
-                rma.lot_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(LotId::new),
-                rma.serial_no
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(SerialNo::new),
+                repl_part.clone(),
+                Qty::new(repl_qty, Unit::Ea),
+                req.date,
+                format!("RMA-REPL:{credit_id}"),
             );
-            let rma_je_id = format!("RMA-{credit_id}");
-            let occurred = date_to_utc(req.date);
-            let stock_ev_id = bomcad_erp_core::EventId::now();
-            let layer_delta = LayerDelta {
-                stock_key: dest_key.clone(),
-                layer_id: format!("RMA:{credit_id}:{stock_ev_id}"),
-                received_at: occurred,
-                source_event_id: stock_ev_id,
-                unit_cost,
-                qty_delta: rma.quantity,
-                value_delta: restock_val,
-                currency: ccy,
-                base_unit: Unit::Ea,
-                inventory_class: InventoryClass::FinishedGoods,
-                valuation_method: ValuationMethod::Fifo,
-            };
-            let stock_payload = StockEventPayload {
-                movement_type: MovementType::CycleCountAdjustment,
-                sap_code: "651".to_string(),
-                part_id: part_id.clone(),
-                posting_date: req.date,
-                reference: format!("RMA:{credit_id}"),
-                base_unit: Unit::Ea,
-                base_qty: rma.quantity,
-                tx_qty: Qty::new(rma.quantity, Unit::Ea),
-                currency: ccy,
-                valuation_method: ValuationMethod::Fifo,
-                inventory_class: InventoryClass::FinishedGoods,
-                total_value: restock_val,
-                variance_account: None,
-                variance_amount: None,
-                source_key: None,
-                dest_key: Some(dest_key.clone()),
-                lot_id: dest_key.lot_id.clone(),
-                serial_no: dest_key.serial_no.clone(),
-                order_id: None,
-                wbs_id: None,
-                partner_company: None,
-                wip_delta: Decimal::ZERO,
-                layer_deltas: vec![layer_delta],
-                reservation_deltas: Vec::new(),
-                reason: Some(format!("Customer RMA restock for credit {credit_id}")),
-                journal_event_id: None,
-                paired_event_id: None,
-            };
-            let mut stock_ev = EventEnvelope::new(
-                ws.company().clone(),
-                Some(PlantId::new(DEFAULT_PLANT)),
-                &actor.id,
-                BOOKS_WRITER_ID,
-                "stock",
-                format!("RMA-{credit_id}"),
-                "stock.rma_restocked",
-                serde_json::Value::Null,
-            )
-            .with_occurred_at(occurred);
-            stock_ev.id = stock_ev_id;
-
-            let rma_je = JournalEntry {
-                id: rma_je_id,
-                company: ws.company().clone(),
-                posting_date: req.date,
-                document_date: req.date,
-                period: FiscalPeriod::from_date(req.date),
-                reference: format!("RMA:{credit_id}"),
-                source_event_id: Some(stock_ev_id),
-                reverses_entry_id: None,
-                lines: vec![
-                    JournalLine::debit(
-                        inv_acct,
-                        restock_val,
-                        ccy,
-                        format!("RMA 651 restock ({}) for credit {credit_id}", part_id.as_str()),
-                    )
-                    .with_part(Some(part_id.clone()), dest_key.lot_id.clone()),
-                    JournalLine::credit(
-                        accounts::COGS,
-                        restock_val,
-                        ccy,
-                        format!("RMA 651 FIFO COGS reversal for credit {credit_id}"),
-                    )
-                    .with_part(Some(part_id), dest_key.lot_id),
-                ],
-                posted_by: actor.id.clone(),
-            };
-            let (_posted_rma, rma_je_ev) = engine.prepare_journal(ws.store(), &actor, rma_je)?;
-            let mut stock_payload = stock_payload;
-            stock_payload.journal_event_id = Some(rma_je_ev.id);
-            stock_ev.payload = serde_json::to_value(&stock_payload)?;
-            ws.store().append(&[stock_ev, rma_je_ev])?;
+            deliv.lot_id = req
+                .replacement_lot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(LotId::new);
+            deliv.serial_no = req
+                .replacement_serial_no
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(SerialNo::new);
+            let res = LedgerService::post_movement(ws.store(), &actor, &policy, deliv)?;
+            let repl_cost = round_ccy(res.total_value.amount, ccy);
+            if repl_cost > Decimal::ZERO {
+                let w_acct = warranty_acct
+                    .clone()
+                    .unwrap_or_else(|| AccountCode::from(small_biz_accounts::WARRANTY_RMA_EXPENSE));
+                let reclass = JournalEntry {
+                    id: repl_je_id.clone(),
+                    company: ws.company().clone(),
+                    posting_date: req.date,
+                    document_date: req.date,
+                    period: FiscalPeriod::from_date(req.date),
+                    reference: format!("RMA-REPL:{credit_id}"),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit(
+                            w_acct,
+                            repl_cost,
+                            ccy,
+                            format!(
+                                "Warranty replacement shipment ({}) for {credit_id}",
+                                repl_part.as_str()
+                            ),
+                        )
+                        .with_part(Some(repl_part.clone()), None),
+                        JournalLine::credit(
+                            accounts::COGS,
+                            repl_cost,
+                            ccy,
+                            format!("Reclassify warranty replacement COGS for {credit_id}"),
+                        )
+                        .with_part(Some(repl_part), None),
+                    ],
+                    posted_by: actor.id.clone(),
+                };
+                engine.post_journal(ws.store(), &actor, reclass)?;
+            }
+        }
+        if primary_je_id.is_empty() {
+            primary_je_id = repl_je_id;
         }
     }
 
@@ -2710,14 +3457,20 @@ pub fn record_customer_credit(
         lines: vec![],
         subtotal: -sub,
         tax_amount: -tax,
-        tax_note: "Customer credit memo".to_string(),
+        tax_note: if is_zero_dollar_rma {
+            "Warranty RMA exchange ($0.00)".to_string()
+        } else {
+            "Customer credit memo".to_string()
+        },
         grand_total: -grand,
         open_amount: if settled_via_refund_or_apply {
             Decimal::ZERO
         } else {
             -grand
         },
-        status: if req.apply_to_invoice_id.is_some() {
+        status: if is_zero_dollar_rma {
+            "warranty_exchange".to_string()
+        } else if req.apply_to_invoice_id.is_some() {
             "applied".to_string()
         } else if req.refund_from_account.is_some() {
             "refunded".to_string()
@@ -2726,13 +3479,441 @@ pub fn record_customer_credit(
         },
         days_past_due: 0,
         aging_bucket: AgingBucket::Current,
-        journal_entry_id: posted.journal.entry.id,
+        journal_entry_id: primary_je_id,
         payment_link_url: None,
         customer_po: None,
         line_details: Vec::new(),
         gross_revenue: -sub,
         total_deductions: Decimal::ZERO,
+        ship_to_street: None,
+        ship_to_city: None,
+        ship_to_state: None,
+        ship_to_postal_code: None,
+        ship_to_country: None,
+        marketplace_facilitator: false,
     })
+}
+
+/// Dedicated `$0.00` warranty RMA exchange entry point (`books.rma.warranty_exchange`).
+pub fn record_warranty_rma_exchange(
+    ws: &BooksWorkspace,
+    mut req: WarrantyRmaExchangeRequest,
+) -> ErpResult<BooksInvoice> {
+    if let Some(ref mut rma) = req.rma_restock
+        && rma.destination.trim().is_empty()
+    {
+        rma.destination = "quarantine".to_string();
+    }
+    record_customer_credit_v3(
+        ws,
+        RecordCustomerCreditV3Request {
+            credit_id: req.rma_id,
+            date: req.date,
+            customer_id: req.customer_id,
+            customer_name: req.customer_name,
+            amount: Decimal::ZERO,
+            tax_amount: Some(Decimal::ZERO),
+            description: req.description,
+            apply_to_invoice_id: req.original_invoice_id,
+            revenue_account: None,
+            rma_restock: req.rma_restock,
+            refund_from_account: None,
+            is_warranty_exchange: true,
+            scrap_returned_unit: req.scrap_returned_unit,
+            replacement_part_id: req.replacement_part_id,
+            replacement_quantity: req.replacement_quantity,
+            replacement_lot_id: req.replacement_lot_id,
+            replacement_serial_no: req.replacement_serial_no,
+            warranty_expense_account: req.warranty_expense_account,
+            sign_off: req.sign_off,
+        },
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CustomerDepositMetaPayload {
+    deposit_id: String,
+    date: NaiveDate,
+    customer_id: String,
+    customer_name: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    original_amount: Decimal,
+    deposit_account: AccountCode,
+    deferred_revenue_account: AccountCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_revenue_account: Option<AccountCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reference_order_id: Option<String>,
+    description: String,
+    journal_entry_id: String,
+}
+
+/// Records an unearned customer deposit / pre-order / seasonal retainer (`Dr 1100|1150 / Cr 2400`).
+/// Idempotent by `deposit_id`.
+pub fn record_customer_deposit(
+    ws: &BooksWorkspace,
+    req: RecordCustomerDepositRequest,
+) -> ErpResult<CustomerDepositRecord> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.deposits.record")?;
+    let dep_id = req.deposit_id.trim();
+    if dep_id.is_empty() {
+        return Err(ErpError::Validation("deposit_id must not be empty".into()));
+    }
+    let ccy = ws.currency();
+    let amt = round_ccy(req.amount, ccy);
+    if amt <= Decimal::ZERO {
+        return Err(ErpError::Validation("deposit amount must be positive".into()));
+    }
+
+    if let Some(existing) = list_customer_deposits(ws)?
+        .into_iter()
+        .find(|d| d.deposit_id == dep_id)
+    {
+        if existing.original_amount == amt
+            && existing.date == req.date
+            && existing.customer_id == req.customer_id.trim()
+        {
+            return Ok(existing);
+        }
+        return Err(ErpError::Validation(format!(
+            "deposit_id '{dep_id}' already exists with different details"
+        )));
+    }
+
+    let mut catalog = load_accounts_catalog(ws)?;
+    let cash_acct = require_active_account(&catalog, &req.deposit_account)?.code;
+    let deferred_acct = match req
+        .deferred_revenue_account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(c) => require_active_account(&catalog, c)?.code,
+        None => resolve_account_by_role(
+            ws,
+            AccountRole::DeferredRevenue,
+            small_biz_accounts::DEFERRED_REVENUE,
+        )?,
+    };
+    if !catalog.contains_key(&deferred_acct) {
+        create_account(
+            ws,
+            CreateAccountV2Request {
+                code: deferred_acct.as_str().to_string(),
+                name: "Customer Deposits / Deferred Revenue".to_string(),
+                account_type: AccountType::Liability,
+                role: AccountRole::DeferredRevenue,
+                parent_code: None,
+                tax_line_hint: Some("Balance Sheet Current Liability — Unearned Revenue".to_string()),
+                sign_off: req.sign_off.clone(),
+            },
+        )?;
+        catalog = load_accounts_catalog(ws)?;
+    }
+    let target_rev = match req
+        .target_revenue_account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(c) => Some(require_active_account(&catalog, c)?.code),
+        None => None,
+    };
+
+    let desc = if req.description.trim().is_empty() {
+        format!("Customer deposit {dep_id} — {}", req.customer_name.trim())
+    } else {
+        req.description.trim().to_string()
+    };
+    let je_id = format!("DEP-{dep_id}");
+    let mut dr = JournalLine::debit(cash_acct.clone(), amt, ccy, desc.clone());
+    let mut cr = JournalLine::credit(deferred_acct.clone(), amt, ccy, desc.clone());
+    if let Some(ref dims) = req.dimensions {
+        dr = dr.with_dimensions(dims.clone());
+        cr = cr.with_dimensions(dims.clone());
+    }
+    let entry = JournalEntry {
+        id: je_id.clone(),
+        company: ws.company().clone(),
+        posting_date: req.date,
+        document_date: req.date,
+        period: FiscalPeriod::from_date(req.date),
+        reference: format!("DEP:{dep_id}"),
+        source_event_id: None,
+        reverses_entry_id: None,
+        lines: vec![dr, cr],
+        posted_by: actor.id.clone(),
+    };
+    let engine = build_finance_engine(ws)?;
+    let (posted, je_ev) = engine.prepare_journal(ws.store(), &actor, entry)?;
+
+    let meta = CustomerDepositMetaPayload {
+        deposit_id: dep_id.to_string(),
+        date: req.date,
+        customer_id: req.customer_id.trim().to_string(),
+        customer_name: req.customer_name.trim().to_string(),
+        original_amount: amt,
+        deposit_account: cash_acct.clone(),
+        deferred_revenue_account: deferred_acct.clone(),
+        target_revenue_account: target_rev.clone(),
+        reference_order_id: req
+            .reference_order_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        description: desc.clone(),
+        journal_entry_id: posted.entry.id.clone(),
+    };
+    let meta_ev = EventEnvelope::new(
+        ws.company().clone(),
+        None,
+        &actor.id,
+        BOOKS_WRITER_ID,
+        "books_customer_deposit",
+        dep_id,
+        "books.customer_deposit_recorded",
+        serde_json::to_value(&meta)?,
+    )
+    .with_occurred_at(date_to_utc(req.date));
+    ws.store().append_expected_all(
+        &[("books_customer_deposit", dep_id, 0), ("journal", &je_id, 0)],
+        &[je_ev, meta_ev],
+    )?;
+
+    Ok(CustomerDepositRecord {
+        deposit_id: dep_id.to_string(),
+        date: req.date,
+        customer_id: meta.customer_id,
+        customer_name: meta.customer_name,
+        original_amount: amt,
+        recognized_amount: Decimal::ZERO,
+        remaining_amount: amt,
+        status: "open".to_string(),
+        deposit_account: cash_acct,
+        deferred_revenue_account: deferred_acct,
+        target_revenue_account: target_rev,
+        reference_order_id: meta.reference_order_id,
+        description: desc,
+        journal_entry_id: posted.entry.id,
+        recognitions: Vec::new(),
+    })
+}
+
+/// Recognizes earned revenue from a `2400 Deferred Revenue` deposit (`Dr 2400 / Cr 4000|4300`)
+/// OR applies the deposit against an open customer invoice (`Dr 2400 / Cr 1200 AR`). Enforces an
+/// over-application guard and strict idempotency by `recognition_id`.
+pub fn recognize_customer_deposit(
+    ws: &BooksWorkspace,
+    req: RecognizeCustomerDepositRequest,
+) -> ErpResult<CustomerDepositRecord> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.deposits.recognize")?;
+    let rec_id = req.recognition_id.trim();
+    let dep_id = req.deposit_id.trim();
+    if rec_id.is_empty() || dep_id.is_empty() {
+        return Err(ErpError::Validation(
+            "recognition_id and deposit_id must not be empty".into(),
+        ));
+    }
+    let ccy = ws.currency();
+    let amt = round_ccy(req.amount, ccy);
+    if amt <= Decimal::ZERO {
+        return Err(ErpError::Validation(
+            "recognition amount must be positive".into(),
+        ));
+    }
+
+    let mut dep = list_customer_deposits(ws)?
+        .into_iter()
+        .find(|d| d.deposit_id == dep_id)
+        .ok_or_else(|| ErpError::NotFound(format!("customer deposit '{dep_id}' not found")))?;
+
+    if let Some(prev) = dep
+        .recognitions
+        .iter()
+        .find(|r| r.recognition_id == rec_id)
+    {
+        if prev.amount == amt && prev.date == req.date {
+            return Ok(dep);
+        }
+        return Err(ErpError::Validation(format!(
+            "recognition_id '{rec_id}' already exists on deposit '{dep_id}' with different amount/date"
+        )));
+    }
+    if amt > dep.remaining_amount {
+        return Err(ErpError::Validation(format!(
+            "cannot recognize {amt} from deposit '{dep_id}': only {} remains unearned",
+            dep.remaining_amount
+        )));
+    }
+
+    let catalog = load_accounts_catalog(ws)?;
+    let engine = build_finance_engine(ws)?;
+    let memo = if req.memo.trim().is_empty() {
+        format!("Recognize customer deposit {dep_id} ({rec_id})")
+    } else {
+        req.memo.trim().to_string()
+    };
+
+    let (offset_account, applied_invoice_id, je_id) = if let Some(ref inv_id_raw) = req
+        .apply_to_invoice_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let settled = engine.post_ar_receipt(
+            ws.store(),
+            &actor,
+            &ArReceiptRequest {
+                receipt_id: format!("DEPAPL-{rec_id}"),
+                company: ws.company().clone(),
+                invoice_id: (*inv_id_raw).to_string(),
+                receipt_date: req.date,
+                amount: amt,
+                currency: ccy,
+                fx_rate_to_functional: Decimal::ONE,
+                cash_account: Some(dep.deferred_revenue_account.clone()),
+                reference: memo.clone(),
+            },
+        )?;
+        (
+            AccountCode::from(accounts::ACCOUNTS_RECEIVABLE),
+            Some((*inv_id_raw).to_string()),
+            settled.journal.entry.id,
+        )
+    } else {
+        let rev_acct = match req
+            .revenue_account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(c) => require_active_account(&catalog, c)?.code,
+            None => dep
+                .target_revenue_account
+                .clone()
+                .unwrap_or_else(|| AccountCode::from(accounts::PRODUCT_REVENUE)),
+        };
+        let mut dr = JournalLine::debit(
+            dep.deferred_revenue_account.clone(),
+            amt,
+            ccy,
+            memo.clone(),
+        );
+        let mut cr = JournalLine::credit(rev_acct.clone(), amt, ccy, memo.clone());
+        if let Some(ref dims) = req.dimensions {
+            dr = dr.with_dimensions(dims.clone());
+            cr = cr.with_dimensions(dims.clone());
+        }
+        let je_id = format!("DEPREC-{rec_id}");
+        let entry = JournalEntry {
+            id: je_id.clone(),
+            company: ws.company().clone(),
+            posting_date: req.date,
+            document_date: req.date,
+            period: FiscalPeriod::from_date(req.date),
+            reference: format!("DEPREC:{dep_id}:{rec_id}"),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines: vec![dr, cr],
+            posted_by: actor.id.clone(),
+        };
+        let posted = engine.post_journal(ws.store(), &actor, entry)?;
+        (rev_acct, None, posted.entry.id)
+    };
+
+    let rec = CustomerDepositRecognitionRecord {
+        recognition_id: rec_id.to_string(),
+        deposit_id: dep_id.to_string(),
+        date: req.date,
+        amount: amt,
+        offset_account,
+        applied_invoice_id,
+        memo,
+        journal_entry_id: je_id,
+    };
+    let ev = EventEnvelope::new(
+        ws.company().clone(),
+        None,
+        &actor.id,
+        BOOKS_WRITER_ID,
+        "books_customer_deposit",
+        dep_id,
+        "books.customer_deposit_recognized",
+        serde_json::to_value(&rec)?,
+    )
+    .with_occurred_at(date_to_utc(req.date));
+    ws.store().append(&[ev])?;
+
+    dep.recognized_amount += amt;
+    dep.remaining_amount -= amt;
+    dep.status = if dep.remaining_amount.is_zero() {
+        "recognized".to_string()
+    } else {
+        "partially_recognized".to_string()
+    };
+    dep.recognitions.push(rec);
+    Ok(dep)
+}
+
+/// Lists all customer deposits / prepaid seasonal retainers with remaining unearned balances.
+pub fn list_customer_deposits(ws: &BooksWorkspace) -> ErpResult<Vec<CustomerDepositRecord>> {
+    let mut events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_customer_deposit".to_string()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|e| e.seq);
+
+    let mut by_id: BTreeMap<String, CustomerDepositRecord> = BTreeMap::new();
+    for ev in events {
+        match ev.event_type.as_str() {
+            "books.customer_deposit_recorded" => {
+                if let Ok(m) = serde_json::from_value::<CustomerDepositMetaPayload>(ev.payload) {
+                    by_id.insert(
+                        m.deposit_id.clone(),
+                        CustomerDepositRecord {
+                            deposit_id: m.deposit_id,
+                            date: m.date,
+                            customer_id: m.customer_id,
+                            customer_name: m.customer_name,
+                            original_amount: m.original_amount,
+                            recognized_amount: Decimal::ZERO,
+                            remaining_amount: m.original_amount,
+                            status: "open".to_string(),
+                            deposit_account: m.deposit_account,
+                            deferred_revenue_account: m.deferred_revenue_account,
+                            target_revenue_account: m.target_revenue_account,
+                            reference_order_id: m.reference_order_id,
+                            description: m.description,
+                            journal_entry_id: m.journal_entry_id,
+                            recognitions: Vec::new(),
+                        },
+                    );
+                }
+            }
+            "books.customer_deposit_recognized" => {
+                if let Ok(rec) = serde_json::from_value::<CustomerDepositRecognitionRecord>(ev.payload)
+                    && let Some(dep) = by_id.get_mut(&rec.deposit_id)
+                {
+                    dep.recognized_amount += rec.amount;
+                    dep.remaining_amount = (dep.original_amount - dep.recognized_amount).max(Decimal::ZERO);
+                    dep.status = if dep.remaining_amount.is_zero() {
+                        "recognized".to_string()
+                    } else {
+                        "partially_recognized".to_string()
+                    };
+                    dep.recognitions.push(rec);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(by_id.into_values().collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3151,7 +4332,14 @@ pub fn list_customer_invoices(
             payment_link_url: links
                 .remove(&m.invoice_id)
                 .filter(|(amount, _)| open_amt > Decimal::ZERO && *amount == open_amt)
-                .map(|(_, url)| url),
+                .map(|(_, url)| url)
+                .or_else(|| {
+                    if open_amt > Decimal::ZERO {
+                        m.payment_link_url.clone()
+                    } else {
+                        None
+                    }
+                }),
             invoice_id: m.invoice_id,
             date: m.date,
             due_date: m.due_date,
@@ -3178,6 +4366,12 @@ pub fn list_customer_invoices(
                 m.gross_revenue
             },
             total_deductions: m.total_deductions,
+            ship_to_street: m.ship_to_street,
+            ship_to_city: m.ship_to_city,
+            ship_to_state: m.ship_to_state,
+            ship_to_postal_code: m.ship_to_postal_code,
+            ship_to_country: m.ship_to_country,
+            marketplace_facilitator: m.marketplace_facilitator,
         });
     }
 
@@ -3219,6 +4413,12 @@ pub fn list_customer_invoices(
             line_details: Vec::new(),
             gross_revenue: it.original_amount,
             total_deductions: Decimal::ZERO,
+            ship_to_street: None,
+            ship_to_city: None,
+            ship_to_state: None,
+            ship_to_postal_code: None,
+            ship_to_country: None,
+            marketplace_facilitator: false,
         });
     }
 
@@ -3233,4 +4433,370 @@ pub fn list_customer_invoices(
         gl_ar_balance: gl_ar,
         reconciles_to_gl: total_open == gl_ar,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts::{OpeningBalanceLine, OpeningBalanceRequest, record_opening_balances};
+    use crate::purchasing::{
+        CreatePoRequest, ReceivePoRequest, create_purchase_order, receive_purchase_order,
+    };
+    use crate::tax_payroll::{UpsertTaxProfileRequest, upsert_tax_profile};
+    use crate::vault::CreateCompanyRequest;
+    use bomcad_erp_core::Currency;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    fn dec(s: &str) -> Decimal {
+        s.parse::<Decimal>().unwrap()
+    }
+
+    fn owner() -> ActionSignOff {
+        ActionSignOff {
+            confirmed: true,
+            actor_id: Some("priya".into()),
+            display_name: Some("Priya Hardware".into()),
+            role: Some("Owner".into()),
+        }
+    }
+
+    #[test]
+    fn invoice_v3_shipto_50state_tax_zero_dollar_warranty_rma_and_deferred_deposits() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = BooksWorkspace::create_blank(
+            dir.path().join("d2c-v3"),
+            CreateCompanyRequest {
+                legal_name: "DriftSense Hardware Inc.".into(),
+                company_code: "DRIFT".into(),
+                currency: Currency::USD,
+                fiscal_year_start_month: 1,
+                linked_cad_project: None,
+                tax_id: None,
+                street: None,
+                city: Some("Overland Park".into()),
+                state: Some("KS".into()),
+                postal_code: Some("66210".into()),
+                country_iso2: "US".into(),
+            },
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-D2C".into(),
+                date: d(2026, 1, 1),
+                memo: "Opening".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("50000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("50000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        upsert_tax_profile(
+            &ws,
+            UpsertTaxProfileRequest {
+                nexus_states: vec!["KS".into(), "NE".into(), "MO".into()],
+                ..Default::default()
+            }
+            .with_sign_off(owner()),
+        )
+        .unwrap();
+
+        // 1. Invoice V3 with ship-to NE (auto 50-state tax) + persisted live HTTPS payment link!
+        let inv_ne = create_customer_invoice_v3(
+            &ws,
+            CreateInvoiceV3Request {
+                invoice_id: "INV-NE-001".into(),
+                date: d(2026, 6, 10),
+                due_date: None,
+                customer_id: "C-OMAHA".into(),
+                customer_name: "Omaha Drone Club".into(),
+                shipment_id: None,
+                estimate_id: None,
+                selected_option_index: None,
+                customer_po: Some("PO-44".into()),
+                revenue_account: None,
+                lines: vec![InvoiceLineV2 {
+                    part_id: "DS-PRO".into(),
+                    description: "DriftSense Pro Sensor".into(),
+                    quantity: dec("2"),
+                    unit_price: dec("250.00"),
+                    is_service: false,
+                    revenue_account: None,
+                    deduction_expense_account: None,
+                    dimensions: None,
+                    option_label: None,
+                }],
+                dimensions: None,
+                tax_amount: None,
+                tax_note: String::new(),
+                ship_to_street: Some("1200 Farnam St".into()),
+                ship_to_city: Some("Omaha".into()),
+                ship_to_state: Some("NE".into()),
+                ship_to_postal_code: Some("68102".into()),
+                ship_to_country: Some("US".into()),
+                marketplace_facilitator: false,
+                auto_calculate_tax: true,
+                item_category: Some(TaxableCategory::TangibleGoods),
+                exemption_certificate_id: None,
+                nexus_states: vec![],
+                payment_link_url: Some("https://checkout.stripe.com/c/pay/cs_live_123456".into()),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(inv_ne.ship_to_state.as_deref(), Some("NE"));
+        assert_eq!(inv_ne.ship_to_postal_code.as_deref(), Some("68102"));
+        assert!(inv_ne.tax_amount > Decimal::ZERO, "NE ship-to auto tax must be > 0");
+        assert_eq!(
+            inv_ne.payment_link_url.as_deref(),
+            Some("https://checkout.stripe.com/c/pay/cs_live_123456")
+        );
+
+        // Marketplace facilitator invoice -> $0.00 seller sales tax payable!
+        let inv_mkt = create_customer_invoice_v3(
+            &ws,
+            CreateInvoiceV3Request {
+                invoice_id: "INV-AMZ-001".into(),
+                date: d(2026, 6, 11),
+                due_date: None,
+                customer_id: "C-AMZ".into(),
+                customer_name: "Amazon Marketplace".into(),
+                shipment_id: None,
+                estimate_id: None,
+                selected_option_index: None,
+                customer_po: None,
+                revenue_account: None,
+                lines: vec![InvoiceLineV2 {
+                    part_id: "DS-PRO".into(),
+                    description: "DriftSense Pro Sensor".into(),
+                    quantity: dec("1"),
+                    unit_price: dec("250.00"),
+                    is_service: false,
+                    revenue_account: None,
+                    deduction_expense_account: None,
+                    dimensions: None,
+                    option_label: None,
+                }],
+                dimensions: None,
+                tax_amount: None,
+                tax_note: String::new(),
+                ship_to_street: None,
+                ship_to_city: Some("Overland Park".into()),
+                ship_to_state: Some("KS".into()),
+                ship_to_postal_code: Some("66210".into()),
+                ship_to_country: Some("US".into()),
+                marketplace_facilitator: true,
+                auto_calculate_tax: true,
+                item_category: None,
+                exemption_certificate_id: None,
+                nexus_states: vec![],
+                payment_link_url: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert!(inv_mkt.marketplace_facilitator);
+        assert_eq!(inv_mkt.tax_amount, Decimal::ZERO);
+
+        // 2. Build 2 FG units ($80 each), ship 1, then run a $0.00 Warranty RMA Exchange
+        //    (defective unit -> 1340 Quarantine, replacement unit -> 1320 FG relieved to 5620 Warranty)!
+        create_purchase_order(
+            &ws,
+            CreatePoRequest {
+                po_id: "PO-PCB-1".into(),
+                date: d(2026, 6, 1),
+                vendor_id: "V-PCB".into(),
+                vendor_name: "Circuit Fab".into(),
+                part_id: "PCB-1".into(),
+                description: "Main PCB".into(),
+                quantity: dec("2"),
+                unit_price: dec("80.00"),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        receive_purchase_order(
+            &ws,
+            ReceivePoRequest {
+                receipt_id: "GR-PCB-1".into(),
+                po_id: "PO-PCB-1".into(),
+                date: d(2026, 6, 2),
+                lot_id: "LOT-PCB-1".into(),
+                quantity: dec("2"),
+                unit_cost: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        record_build(
+            &ws,
+            RecordBuildRequest {
+                work_order_id: "WO-DS-1".into(),
+                date: d(2026, 6, 3),
+                component_part: "PCB-1".into(),
+                component_lot: "LOT-PCB-1".into(),
+                finished_part: "DS-PRO".into(),
+                revision: "A".into(),
+                units: dec("2"),
+                component_qty_per_unit: dec("1"),
+                serials: vec!["SN-001".into(), "SN-002".into()],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        ship_goods(
+            &ws,
+            ShipGoodsRequest {
+                shipment_id: "SHIP-1".into(),
+                work_order_id: "WO-DS-1".into(),
+                date: d(2026, 6, 4),
+                units: dec("1"),
+                serials: vec!["SN-001".into()],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let rma = record_warranty_rma_exchange(
+            &ws,
+            WarrantyRmaExchangeRequest {
+                rma_id: "RMA-WARR-001".into(),
+                date: d(2026, 6, 15),
+                customer_id: "C-OMAHA".into(),
+                customer_name: "Omaha Drone Club".into(),
+                description: "DOA sensor swap".into(),
+                original_invoice_id: None,
+                rma_restock: Some(RmaRestockInput {
+                    part_id: "DS-PRO".into(),
+                    quantity: dec("1"),
+                    destination: "quarantine".into(),
+                    lot_id: Some("LOT-PCB-1".into()),
+                    serial_no: Some("SN-001".into()),
+                    shipment_id: Some("SHIP-1".into()),
+                    unit_cost: None,
+                }),
+                scrap_returned_unit: true,
+                replacement_part_id: Some("DS-PRO".into()),
+                replacement_quantity: Some(dec("1")),
+                replacement_lot_id: Some("LOT-PCB-1".into()),
+                replacement_serial_no: Some("SN-002".into()),
+                warranty_expense_account: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(rma.status, "warranty_exchange");
+        assert_eq!(rma.grand_total, Decimal::ZERO);
+
+        // Verify 5620 Warranty & RMA Expense absorbed $80 replacement cost AND StockLedger reconciles 0.00!
+        let stock = list_stock(&ws, d(2026, 6, 30)).unwrap();
+        assert!(stock.reconciles_to_gl, "StockLedger must reconcile to GL 0.00 after warranty RMA exchange");
+        let engine = build_finance_engine(&ws).unwrap();
+        let tb = engine.trial_balance(ws.store(), ws.company(), d(2026, 6, 30)).unwrap();
+        assert_eq!(tb.account_debit_minus_credit("5620"), dec("80.00"));
+
+        // 3. 2400 Deferred Revenue: record $600 customer deposit -> recognize $200 to revenue -> apply $400 to invoice -> guard over-application!
+        let dep = record_customer_deposit(
+            &ws,
+            RecordCustomerDepositRequest {
+                deposit_id: "DEP-SEASON-1".into(),
+                date: d(2026, 6, 1),
+                customer_id: "C-OMAHA".into(),
+                customer_name: "Omaha Drone Club".into(),
+                amount: dec("600.00"),
+                deposit_account: "1100".into(),
+                deferred_revenue_account: None,
+                target_revenue_account: Some("4000".into()),
+                reference_order_id: Some("PREORDER-99".into()),
+                description: "Pre-order deposit".into(),
+                dimensions: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(dep.remaining_amount, dec("600.00"));
+
+        let dep2 = recognize_customer_deposit(
+            &ws,
+            RecognizeCustomerDepositRequest {
+                recognition_id: "REC-1".into(),
+                deposit_id: "DEP-SEASON-1".into(),
+                date: d(2026, 6, 12),
+                amount: dec("200.00"),
+                revenue_account: None,
+                apply_to_invoice_id: None,
+                memo: "Recognize partial milestone".into(),
+                dimensions: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(dep2.remaining_amount, dec("400.00"));
+        assert_eq!(dep2.status, "partially_recognized");
+
+        // Over-application guard MUST reject $450 when only $400 remains!
+        assert!(
+            recognize_customer_deposit(
+                &ws,
+                RecognizeCustomerDepositRequest {
+                    recognition_id: "REC-OVER".into(),
+                    deposit_id: "DEP-SEASON-1".into(),
+                    date: d(2026, 6, 13),
+                    amount: dec("450.00"),
+                    revenue_account: None,
+                    apply_to_invoice_id: None,
+                    memo: "Over-apply".into(),
+                    dimensions: None,
+                    sign_off: owner(),
+                },
+            )
+            .is_err()
+        );
+
+        let dep3 = recognize_customer_deposit(
+            &ws,
+            RecognizeCustomerDepositRequest {
+                recognition_id: "REC-2".into(),
+                deposit_id: "DEP-SEASON-1".into(),
+                date: d(2026, 6, 14),
+                amount: dec("400.00"),
+                revenue_account: None,
+                apply_to_invoice_id: Some("INV-NE-001".into()),
+                memo: "Apply remaining deposit to invoice".into(),
+                dimensions: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(dep3.remaining_amount, Decimal::ZERO);
+        assert_eq!(dep3.status, "recognized");
+        let tb2 = engine.trial_balance(ws.store(), ws.company(), d(2026, 6, 30)).unwrap();
+        assert_eq!(tb2.account_debit_minus_credit("2400"), Decimal::ZERO);
+    }
+
+    trait WithSignOff {
+        fn with_sign_off(self, so: ActionSignOff) -> Self;
+    }
+    impl WithSignOff for UpsertTaxProfileRequest {
+        fn with_sign_off(mut self, so: ActionSignOff) -> Self {
+            self.sign_off = so;
+            self
+        }
+    }
 }

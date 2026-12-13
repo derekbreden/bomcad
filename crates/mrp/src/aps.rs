@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{ErpError, ErpResult, PartId, PlantId};
-use bomcad_ops::{Routing, WorkCenter, WorkCenterId, WorkOrder};
+use bomcad_ops::{Routing, WorkCenter, WorkCenterExtensions, WorkCenterId, WorkOrder};
 use chrono::{Duration, NaiveDate};
 use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
@@ -13,6 +13,35 @@ use crate::model::{MrpOutput, MrpV2Input, PeggingLink, PlannedOrder, PlannedOrde
 
 fn default_capacity_share() -> Decimal {
     Decimal::ONE
+}
+
+mod serde_plant_part_routings_map {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<(PlantId, PartId), Vec<Routing>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut nested: BTreeMap<&PlantId, BTreeMap<&PartId, &Vec<Routing>>> = BTreeMap::new();
+        for ((plant, part), routings) in map {
+            nested.entry(plant).or_default().insert(part, routings);
+        }
+        nested.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(PlantId, PartId), Vec<Routing>>, D::Error> {
+        let nested = BTreeMap::<PlantId, BTreeMap<PartId, Vec<Routing>>>::deserialize(deserializer)?;
+        let mut flat = BTreeMap::new();
+        for (plant, by_part) in nested {
+            for (part, routings) in by_part {
+                flat.insert((plant.clone(), part), routings);
+            }
+        }
+        Ok(flat)
+    }
 }
 
 /// Persistent Plant Maintenance breakdown or scheduled outage applied to an [`ApsConfig`].
@@ -74,6 +103,14 @@ pub struct ApsConfig {
     /// Optional explicit component arrival constraints keyed by manufacturing order ID.
     #[serde(default)]
     pub order_material_arrivals: BTreeMap<String, Vec<(PartId, NaiveDate)>>,
+    /// Multi-plant per-`(PlantId, PartId)` routings (index 0 = primary, subsequent = alternates).
+    /// Falls back cleanly to [`Self::routings`] when no entry exists for `(order.plant, order.part_id)`.
+    #[serde(default, with = "serde_plant_part_routings_map")]
+    pub plant_routings: BTreeMap<(PlantId, PartId), Vec<Routing>>,
+    /// Side-map of R9-safe [`WorkCenterExtensions`] keyed by `WorkCenterId.0` (`alternate_wc_id`,
+    /// `machine_count`, `shifts_per_day`, `setup_rate_per_hr`) enabling capacity scaling & overflow leveling.
+    #[serde(default)]
+    pub wc_extensions: BTreeMap<String, WorkCenterExtensions>,
 }
 
 impl ApsConfig {
@@ -90,7 +127,43 @@ impl ApsConfig {
             pm_outages: Vec::new(),
             component_arrival_overrides: BTreeMap::new(),
             order_material_arrivals: BTreeMap::new(),
+            plant_routings: BTreeMap::new(),
+            wc_extensions: BTreeMap::new(),
         }
+    }
+
+    /// Appends a primary or alternate [`Routing`] for `(plant, part_id)`.
+    pub fn add_plant_routing(&mut self, plant: PlantId, part_id: PartId, routing: Routing) {
+        self.plant_routings
+            .entry((plant, part_id))
+            .or_default()
+            .push(routing);
+    }
+
+    /// Builder variant of [`Self::add_plant_routing`].
+    pub fn with_plant_routing(mut self, plant: PlantId, part_id: PartId, routing: Routing) -> Self {
+        self.add_plant_routing(plant, part_id, routing);
+        self
+    }
+
+    /// Registers [`WorkCenterExtensions`] (alternate WC, machine count, shifts/day, setup rate)
+    /// for a work center ID without altering [`WorkCenter`] struct fields (R9).
+    pub fn set_wc_extensions(
+        &mut self,
+        wc_id: impl Into<String>,
+        extensions: WorkCenterExtensions,
+    ) {
+        self.wc_extensions.insert(wc_id.into(), extensions);
+    }
+
+    /// Builder variant of [`Self::set_wc_extensions`].
+    pub fn with_wc_extensions(
+        mut self,
+        wc_id: impl Into<String>,
+        extensions: WorkCenterExtensions,
+    ) -> Self {
+        self.set_wc_extensions(wc_id, extensions);
+        self
     }
 
     pub fn set_outage(
@@ -291,6 +364,7 @@ impl ApsSchedule {
 struct SchedulableOrder {
     order_id: String,
     is_firm_work_order: bool,
+    plant: PlantId,
     part_id: PartId,
     qty: Decimal,
     llc: u32,
@@ -316,7 +390,12 @@ pub fn schedule_finite_capacity(
 
     // Combine explicit `capacity_overrides` with persistent `pm_outages` cleanly (combining
     // overlapping multi-machine breakdowns on the same work center without double subtraction).
-    let effective_overrides = build_effective_overrides(&wc_map, &config.capacity_overrides, &config.pm_outages);
+    let effective_overrides = build_effective_overrides(
+        &wc_map,
+        &config.capacity_overrides,
+        &config.pm_outages,
+        &config.wc_extensions,
+    );
 
     // Build parent_planned_order_id -> child planned_order_ids dependency graph across ALL
     // Make, Buy, and Transfer (`SOBSL=40`) planned orders so Buy/Transfer arrivals constrain Make starts!
@@ -358,6 +437,7 @@ pub fn schedule_finite_capacity(
             SchedulableOrder {
                 order_id: wo.id.0.clone(),
                 is_firm_work_order: true,
+                plant: wo.plant.clone(),
                 part_id: wo.part_id.clone(),
                 qty: wo.remaining_qty_to_produce(),
                 llc: u32::MAX,
@@ -379,6 +459,7 @@ pub fn schedule_finite_capacity(
         .map(|plo| SchedulableOrder {
             order_id: plo.id.clone(),
             is_firm_work_order: false,
+            plant: plo.plant.clone(),
             part_id: plo.part_id.clone(),
             qty: plo.qty,
             llc: plo.llc,
@@ -470,7 +551,36 @@ pub fn schedule_finite_capacity(
             });
         }
 
-        let Some(routing) = config.routings.get(&job.part_id) else {
+        // A single physical unit cannot execute faster than 24h (1,440 min) per calendar day;
+        // multi-unit batches can use parallel machines up to `1,440 * qty` per day.
+        let max_physical_order_day_min = Decimal::from(1_440)
+            .checked_mul(job.qty.max(Decimal::ONE))
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "order '{}' quantity ({}) overflows daily physical capacity minutes",
+                    job.order_id, job.qty
+                ))
+            })?;
+
+        // Multi-plant routing resolution: check `plant_routings[(plant, part_id)]` first
+        // (evaluating primary & alternate routings to select the earliest finite completion),
+        // falling back cleanly to legacy `config.routings[part_id]`.
+        let routing_opt: Option<&Routing> =
+            match config.plant_routings.get(&(job.plant.clone(), job.part_id.clone())) {
+                Some(candidates) if !candidates.is_empty() => select_best_routing(
+                    candidates,
+                    &job,
+                    earliest_start,
+                    max_physical_order_day_min,
+                    &wc_map,
+                    &effective_overrides,
+                    &config.wc_extensions,
+                    &finite_loaded,
+                )?,
+                _ => config.routings.get(&job.part_id),
+            };
+
+        let Some(routing) = routing_opt else {
             exceptions.push(CapacityException {
                 kind: CapacityExceptionKind::MissingRouting,
                 work_center_id: None,
@@ -529,22 +639,12 @@ pub fn schedule_finite_capacity(
         // Tuple: ((incremental_queue_delay_days, active_load_days, active_minutes), wc_id)
         let mut worst_delay_wc: Option<((i64, Decimal, Decimal), WorkCenterId)> = None;
         let mut outage_hit_wc: Option<(WorkCenterId, NaiveDate)> = None;
-        // A single physical unit cannot execute faster than 24h (1,440 min) per calendar day;
-        // multi-unit batches can use parallel machines up to `1,440 * qty` per day.
-        let max_physical_order_day_min = Decimal::from(1_440)
-            .checked_mul(job.qty.max(Decimal::ONE))
-            .ok_or_else(|| {
-                ErpError::Validation(format!(
-                    "order '{}' quantity ({}) overflows daily physical capacity minutes",
-                    job.order_id, job.qty
-                ))
-            })?;
 
         for op in &routing.operations {
             if job.confirmed_seqs.contains(&op.seq) {
                 continue;
             }
-            let wc = wc_map.get(&op.work_center_id).copied().ok_or_else(|| {
+            let primary_wc = wc_map.get(&op.work_center_id).copied().ok_or_else(|| {
                 ErpError::NotFound(format!(
                     "work center '{}' referenced by routing '{}' op {} not found in APS config",
                     op.work_center_id, routing.id, op.seq
@@ -552,7 +652,22 @@ pub fn schedule_finite_capacity(
             })?;
 
             let active_min = op.checked_active_minutes(job.qty)?;
-            let nominal_cap = Decimal::from(wc.daily_capacity_minutes);
+            // Alternate work-center overflow leveling via `WorkCenterExtensions::alternate_wc_id`
+            // when the primary work center hits a PM/capacity outage or congestion.
+            let wc = select_best_work_center_for_op(
+                primary_wc,
+                active_min,
+                cur_finite_date,
+                cur_finite_elapsed,
+                max_physical_order_day_min,
+                &job.order_id,
+                &wc_map,
+                &effective_overrides,
+                &config.wc_extensions,
+                &finite_loaded,
+            )?;
+            let wc_base_cap = base_daily_cap(wc, &config.wc_extensions);
+            let nominal_cap = Decimal::from(wc_base_cap);
             let nominal_order_cap = nominal_cap.min(max_physical_order_day_min);
 
             if active_min > Decimal::ZERO {
@@ -662,7 +777,12 @@ pub fn schedule_finite_capacity(
                         wc.id, job.order_id
                     )));
                 }
-                let day_cap_u32 = effective_capacity_minutes(wc, f_date, &effective_overrides);
+                let day_cap_u32 = effective_capacity_minutes(
+                    wc,
+                    f_date,
+                    &effective_overrides,
+                    &config.wc_extensions,
+                );
                 if day_cap_u32 == 0 {
                     // Check if this was a working day zeroed out by an outage override!
                     if wc.calendar.is_working_day(f_date)
@@ -817,8 +937,8 @@ pub fn schedule_finite_capacity(
             // Advance clock for subsequent operation consistently in both unconstrained
             // and finite timelines without flooring sub-day queue_minutes to zero, and
             // advance to the next working day whenever this operation finished at end-of-shift.
-            let queue_days = if op.queue_minutes > Decimal::ZERO && wc.daily_capacity_minutes > 0 {
-                let d_cap = Decimal::from(wc.daily_capacity_minutes);
+            let queue_days = if op.queue_minutes > Decimal::ZERO && wc_base_cap > 0 {
+                let d_cap = Decimal::from(wc_base_cap);
                 let ceil_days = (op.queue_minutes / d_cap).ceil();
                 ceil_days.to_string().parse::<i64>().unwrap_or(1).max(1)
             } else {
@@ -828,6 +948,7 @@ pub fn schedule_finite_capacity(
                 wc,
                 op_end,
                 &effective_overrides,
+                &config.wc_extensions,
             ))
             .min(max_physical_order_day_min);
 
@@ -951,7 +1072,8 @@ pub fn schedule_finite_capacity(
         let mut overloaded_days = 0usize;
 
         for dt in dates {
-            let cap_u32 = effective_capacity_minutes(wc, dt, &effective_overrides);
+            let cap_u32 =
+                effective_capacity_minutes(wc, dt, &effective_overrides, &config.wc_extensions);
             let cap_dec = Decimal::from(cap_u32);
             let fin = finite_loaded
                 .get(&(wc_id.clone(), dt))
@@ -1118,10 +1240,307 @@ pub fn run_closed_loop_mrp_aps(
     })
 }
 
+fn base_daily_cap(
+    wc: &WorkCenter,
+    wc_extensions: &BTreeMap<String, WorkCenterExtensions>,
+) -> u32 {
+    match wc_extensions.get(wc.id.0.as_str()) {
+        Some(ext) => ext.effective_daily_capacity_minutes(wc.daily_capacity_minutes),
+        None => wc.daily_capacity_minutes,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simulate_op_finite_finish(
+    wc: &WorkCenter,
+    active_min: Decimal,
+    cur_finite_date: NaiveDate,
+    cur_finite_elapsed: Decimal,
+    max_physical_order_day_min: Decimal,
+    order_id: &str,
+    effective_overrides: &BTreeMap<(WorkCenterId, NaiveDate), u32>,
+    wc_extensions: &BTreeMap<String, WorkCenterExtensions>,
+    finite_loaded: &BTreeMap<(WorkCenterId, NaiveDate), Decimal>,
+) -> ErpResult<(NaiveDate, Decimal, bool)> {
+    if active_min.is_zero() {
+        let d = next_working_or_override_day(wc, cur_finite_date, effective_overrides)?;
+        let elapsed = if d == cur_finite_date {
+            cur_finite_elapsed
+        } else {
+            Decimal::ZERO
+        };
+        return Ok((d, elapsed, false));
+    }
+
+    let mut f_date = cur_finite_date;
+    let mut f_rem = active_min;
+    let mut op_end = cur_finite_date;
+    let mut op_end_elapsed = cur_finite_elapsed;
+    let mut hit_outage = false;
+    let mut search_days = 0u32;
+
+    while f_rem > Decimal::ZERO {
+        search_days += 1;
+        if search_days > 3650 {
+            return Err(ErpError::Validation(format!(
+                "work center '{}' has no available finite capacity within 10 years for order '{}'",
+                wc.id, order_id
+            )));
+        }
+        let day_cap_u32 = effective_capacity_minutes(wc, f_date, effective_overrides, wc_extensions);
+        if day_cap_u32 == 0 {
+            if wc.calendar.is_working_day(f_date)
+                && effective_overrides
+                    .get(&(wc.id.clone(), f_date))
+                    .copied()
+                    == Some(0)
+            {
+                hit_outage = true;
+            }
+            f_date = checked_next_day(
+                f_date,
+                &format!("simulate finite load for order '{}' on '{}'", order_id, wc.id),
+            )?;
+            continue;
+        }
+
+        let day_cap = Decimal::from(day_cap_u32);
+        let already = finite_loaded
+            .get(&(wc.id.clone(), f_date))
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let avail = (day_cap - already).max(Decimal::ZERO);
+        let order_day_cap = day_cap.min(max_physical_order_day_min);
+        let elapsed_today = if f_date == cur_finite_date {
+            cur_finite_elapsed
+        } else {
+            Decimal::ZERO
+        };
+        let rem_order_shift = (order_day_cap - elapsed_today).max(Decimal::ZERO);
+        let usable = avail.min(rem_order_shift);
+        if usable > Decimal::ZERO {
+            let take = f_rem.min(usable);
+            op_end = f_date;
+            let start_in_day = if day_cap <= order_day_cap {
+                elapsed_today.max(already)
+            } else {
+                elapsed_today
+            };
+            op_end_elapsed = (start_in_day + take).min(order_day_cap);
+            f_rem -= take;
+        }
+        if f_rem > Decimal::ZERO {
+            f_date = checked_next_day(
+                f_date,
+                &format!("simulate finite load for order '{}' on '{}'", order_id, wc.id),
+            )?;
+        }
+    }
+
+    Ok((op_end, op_end_elapsed, hit_outage))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_best_work_center_for_op<'a>(
+    primary_wc: &'a WorkCenter,
+    active_min: Decimal,
+    cur_finite_date: NaiveDate,
+    cur_finite_elapsed: Decimal,
+    max_physical_order_day_min: Decimal,
+    order_id: &str,
+    wc_map: &BTreeMap<WorkCenterId, &'a WorkCenter>,
+    effective_overrides: &BTreeMap<(WorkCenterId, NaiveDate), u32>,
+    wc_extensions: &BTreeMap<String, WorkCenterExtensions>,
+    finite_loaded: &BTreeMap<(WorkCenterId, NaiveDate), Decimal>,
+) -> ErpResult<&'a WorkCenter> {
+    if active_min.is_zero() || wc_extensions.is_empty() {
+        return Ok(primary_wc);
+    }
+
+    let mut alt_candidates: Vec<&'a WorkCenter> = Vec::new();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    visited.insert(primary_wc.id.0.clone());
+    let mut cur_id = primary_wc.id.0.as_str();
+    for _ in 0..8 {
+        let Some(alt_id) = wc_extensions
+            .get(cur_id)
+            .and_then(|ext| ext.alternate_wc_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            break;
+        };
+        if !visited.insert(alt_id.to_string()) {
+            break;
+        }
+        if let Some(&alt_wc) = wc_map.get(&WorkCenterId::new(alt_id)) {
+            alt_candidates.push(alt_wc);
+            cur_id = alt_wc.id.0.as_str();
+        } else {
+            break;
+        }
+    }
+    if alt_candidates.is_empty() {
+        return Ok(primary_wc);
+    }
+
+    let (mut best_end, mut best_elapsed, mut best_outage) = simulate_op_finite_finish(
+        primary_wc,
+        active_min,
+        cur_finite_date,
+        cur_finite_elapsed,
+        max_physical_order_day_min,
+        order_id,
+        effective_overrides,
+        wc_extensions,
+        finite_loaded,
+    )?;
+    let mut best_wc = primary_wc;
+
+    for alt_wc in alt_candidates {
+        let Ok((a_end, a_elapsed, a_outage)) = simulate_op_finite_finish(
+            alt_wc,
+            active_min,
+            cur_finite_date,
+            cur_finite_elapsed,
+            max_physical_order_day_min,
+            order_id,
+            effective_overrides,
+            wc_extensions,
+            finite_loaded,
+        ) else {
+            continue;
+        };
+        let strictly_better = (best_outage && !a_outage)
+            || ((a_outage == best_outage) && (a_end, a_elapsed) < (best_end, best_elapsed));
+        if strictly_better {
+            best_wc = alt_wc;
+            best_end = a_end;
+            best_elapsed = a_elapsed;
+            best_outage = a_outage;
+        }
+    }
+
+    Ok(best_wc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_best_routing<'a>(
+    candidates: &'a [Routing],
+    job: &SchedulableOrder,
+    earliest_start: NaiveDate,
+    max_physical_order_day_min: Decimal,
+    wc_map: &BTreeMap<WorkCenterId, &'a WorkCenter>,
+    effective_overrides: &BTreeMap<(WorkCenterId, NaiveDate), u32>,
+    wc_extensions: &BTreeMap<String, WorkCenterExtensions>,
+    finite_loaded: &BTreeMap<(WorkCenterId, NaiveDate), Decimal>,
+) -> ErpResult<Option<&'a Routing>> {
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    if candidates.len() == 1 {
+        return Ok(Some(&candidates[0]));
+    }
+
+    let mut best_routing: Option<&'a Routing> = None;
+    let mut best_score: Option<(bool, NaiveDate, Decimal)> = None;
+
+    for candidate in candidates {
+        let mut sim_date = earliest_start;
+        let mut sim_elapsed = Decimal::ZERO;
+        let mut any_outage = false;
+        let mut valid = true;
+
+        for op in &candidate.operations {
+            if job.confirmed_seqs.contains(&op.seq) {
+                continue;
+            }
+            let Some(&primary_wc) = wc_map.get(&op.work_center_id) else {
+                valid = false;
+                break;
+            };
+            let Ok(active_min) = op.checked_active_minutes(job.qty) else {
+                valid = false;
+                break;
+            };
+            let Ok(wc) = select_best_work_center_for_op(
+                primary_wc,
+                active_min,
+                sim_date,
+                sim_elapsed,
+                max_physical_order_day_min,
+                &job.order_id,
+                wc_map,
+                effective_overrides,
+                wc_extensions,
+                finite_loaded,
+            ) else {
+                valid = false;
+                break;
+            };
+            let Ok((op_end, op_end_elapsed, hit_outage)) = simulate_op_finite_finish(
+                wc,
+                active_min,
+                sim_date,
+                sim_elapsed,
+                max_physical_order_day_min,
+                &job.order_id,
+                effective_overrides,
+                wc_extensions,
+                finite_loaded,
+            ) else {
+                valid = false;
+                break;
+            };
+            any_outage |= hit_outage;
+            let wc_base_cap = base_daily_cap(wc, wc_extensions);
+            let queue_days = if op.queue_minutes > Decimal::ZERO && wc_base_cap > 0 {
+                let ceil_days = (op.queue_minutes / Decimal::from(wc_base_cap)).ceil();
+                ceil_days.to_string().parse::<i64>().unwrap_or(1).max(1)
+            } else {
+                0
+            };
+            let end_day_cap = Decimal::from(effective_capacity_minutes(
+                wc,
+                op_end,
+                effective_overrides,
+                wc_extensions,
+            ))
+            .min(max_physical_order_day_min);
+
+            if queue_days > 0 {
+                sim_date = wc.calendar.add_working_days(op_end, queue_days);
+                sim_elapsed = Decimal::ZERO;
+            } else if !end_day_cap.is_zero() && op_end_elapsed >= end_day_cap {
+                sim_date = checked_next_day(
+                    op_end,
+                    &format!("simulate routing handoff for '{}'", job.order_id),
+                )?;
+                sim_elapsed = Decimal::ZERO;
+            } else {
+                sim_date = op_end;
+                sim_elapsed = op_end_elapsed;
+            }
+        }
+
+        if !valid {
+            continue;
+        }
+        let score = (any_outage, sim_date, sim_elapsed);
+        if best_score.is_none_or(|b| score < b) {
+            best_score = Some(score);
+            best_routing = Some(candidate);
+        }
+    }
+
+    Ok(best_routing.or_else(|| candidates.first()))
+}
+
 fn build_effective_overrides(
     wc_map: &BTreeMap<WorkCenterId, &WorkCenter>,
     manual_overrides: &BTreeMap<(WorkCenterId, NaiveDate), u32>,
     pm_outages: &[PmBreakdownOutage],
+    wc_extensions: &BTreeMap<String, WorkCenterExtensions>,
 ) -> BTreeMap<(WorkCenterId, NaiveDate), u32> {
     if pm_outages.is_empty() {
         return manual_overrides.clone();
@@ -1137,6 +1556,7 @@ fn build_effective_overrides(
         let Some(wc) = wc_map.get(&outage.work_center_id) else {
             continue;
         };
+        let wc_base = base_daily_cap(wc, wc_extensions);
         let mut d = outage.start_date;
         let mut guard = 0u32;
         while d <= outage.end_date && guard < 3650 {
@@ -1149,13 +1569,13 @@ fn build_effective_overrides(
                     *entry = (*entry).min(rem_cap);
                 } else {
                     let share = outage.capacity_share.max(Decimal::ZERO).min(Decimal::ONE);
-                    let lost_dec = (Decimal::from(wc.daily_capacity_minutes) * share)
+                    let lost_dec = (Decimal::from(wc_base) * share)
                         .round_dp_with_strategy(0, RoundingStrategy::MidpointNearestEven);
                     let lost = lost_dec
                         .to_string()
                         .parse::<u32>()
-                        .unwrap_or(wc.daily_capacity_minutes)
-                        .min(wc.daily_capacity_minutes);
+                        .unwrap_or(wc_base)
+                        .min(wc_base);
                     let entry = lost_by_wc_day
                         .entry((outage.work_center_id.clone(), d))
                         .or_insert(0);
@@ -1177,10 +1597,11 @@ fn build_effective_overrides(
         let Some(wc) = wc_map.get(&wc_id) else {
             continue;
         };
+        let wc_base = base_daily_cap(wc, wc_extensions);
         let base_cap = combined
             .get(&(wc_id.clone(), dt))
             .copied()
-            .unwrap_or(wc.daily_capacity_minutes);
+            .unwrap_or(wc_base);
         let after_lost = base_cap.saturating_sub(
             lost_by_wc_day
                 .get(&(wc_id.clone(), dt))
@@ -1261,12 +1682,13 @@ fn effective_capacity_minutes(
     wc: &WorkCenter,
     date: NaiveDate,
     overrides: &BTreeMap<(WorkCenterId, NaiveDate), u32>,
+    wc_extensions: &BTreeMap<String, WorkCenterExtensions>,
 ) -> u32 {
     if let Some(&cap) = overrides.get(&(wc.id.clone(), date)) {
         return cap;
     }
     if wc.calendar.is_working_day(date) {
-        wc.daily_capacity_minutes
+        base_daily_cap(wc, wc_extensions)
     } else {
         0
     }

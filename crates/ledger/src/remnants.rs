@@ -489,6 +489,8 @@ pub struct RemnantReceivedPayload {
     pub posting_date: NaiveDate,
     pub reference: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_event_id: Option<EventId>,
 }
 
@@ -545,6 +547,72 @@ pub struct RemnantScrappedPayload {
     pub wbs_id: Option<WbsId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_event_id: Option<EventId>,
+}
+
+/// Payload for `stock.remnant_returned` (returning an unused/drop bar-stock section from a
+/// work order back to rack inventory, crediting WIP `1310` and debiting Raw Inventory `1300`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemnantReturnedPayload {
+    pub remnant_id: String,
+    pub company: CompanyCode,
+    pub plant: PlantId,
+    pub part_id: PartId,
+    pub posting_date: NaiveDate,
+    pub order_id: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub returned_length_in: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub credit_value: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub new_remaining_length_in: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub new_remaining_value: Decimal,
+    pub currency: Currency,
+    pub new_status: RemnantStatus,
+    pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs_id: Option<WbsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_event_id: Option<EventId>,
+    /// Populated when returning a freshly tagged bar-drop remnant ID rather than restoring an
+    /// existing tracked bar remnant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_remnant: Option<BarRemnantRecord>,
+}
+
+/// Command to return an unused bar section or usable offcut from a work order back to rack
+/// inventory (`stock.remnant_returned`), crediting `1310` WIP and debiting `1300` Raw Inventory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReturnRemnantRequest {
+    pub company: CompanyCode,
+    pub remnant_id: String,
+    pub order_id: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub returned_length_in: Decimal,
+    /// Optional explicit unit cost per inch; defaults to the existing remnant's `unit_cost_per_in`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub unit_cost_per_in_override: Option<Decimal>,
+    pub posting_date: NaiveDate,
+    pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs_id: Option<WbsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rack_location_override: Option<String>,
+}
+
+/// Result returned by [`RemnantService::return_remnant`].
+#[derive(Debug, Clone)]
+pub struct ReturnRemnantResult {
+    pub remnant: BarRemnantRecord,
+    pub returned_length_in: Decimal,
+    pub credit_value: Money,
+    pub return_event: EventEnvelope,
+    pub journal_event: EventEnvelope,
+    pub journal_entry: JournalEntry,
 }
 
 /// Command to receive a discrete bar/plate remnant with attached MTR & heat number.
@@ -635,22 +703,26 @@ pub struct ScrapRemnantResult {
 }
 
 /// Deterministic event-sourced projection of all bar-stock remnants (`stock.remnant_received`,
-/// `stock.remnant_cut`, `stock.remnant_scrapped`).
+/// `stock.remnant_cut`, `stock.remnant_scrapped`, `stock.remnant_returned`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemnantLedger {
     remnants: BTreeMap<String, BarRemnantRecord>,
 }
 
 impl RemnantLedger {
-    /// Deterministically replays `stock.remnant_received`, `stock.remnant_cut`, and
-    /// `stock.remnant_scrapped` events into current [`BarRemnantRecord`] state.
+    /// Deterministically replays `stock.remnant_received`, `stock.remnant_cut`,
+    /// `stock.remnant_scrapped`, and `stock.remnant_returned` events into current
+    /// [`BarRemnantRecord`] state.
     pub fn project(events: &[EventEnvelope]) -> ErpResult<Self> {
         let mut ordered: Vec<&EventEnvelope> = events
             .iter()
             .filter(|e| {
                 matches!(
                     e.event_type.as_str(),
-                    "stock.remnant_received" | "stock.remnant_cut" | "stock.remnant_scrapped"
+                    "stock.remnant_received"
+                        | "stock.remnant_cut"
+                        | "stock.remnant_scrapped"
+                        | "stock.remnant_returned"
                 )
             })
             .collect();
@@ -711,6 +783,19 @@ impl RemnantLedger {
                 if let Some(rec) = self.remnants.get_mut(&p.remnant_id) {
                     rec.remaining_value = Decimal::ZERO;
                     rec.status = RemnantStatus::ScrappedStub;
+                }
+            }
+            "stock.remnant_returned" => {
+                let p: RemnantReturnedPayload = serde_json::from_value(ev.payload.clone())?;
+                if let Some(rec) = self.remnants.get_mut(&p.remnant_id) {
+                    rec.remaining_length_in = p.new_remaining_length_in;
+                    rec.remaining_value = p.new_remaining_value;
+                    rec.status = p.new_status;
+                    if let Some(created) = p.created_remnant {
+                        rec.rack_location = created.rack_location;
+                    }
+                } else if let Some(created) = p.created_remnant {
+                    self.remnants.insert(p.remnant_id, created);
                 }
             }
             _ => {}
@@ -928,6 +1013,7 @@ impl RemnantService {
             remnant: remnant.clone(),
             posting_date: req.posting_date,
             reference: req.reference,
+            order_id: None,
             journal_event_id: Some(je_id),
         };
 
@@ -1413,6 +1499,180 @@ impl RemnantService {
             scrapped_length_in: scrap_len,
             scrapped_value: Money::new(scrap_val, payload.currency),
             scrap_event: appended[0].clone(),
+            journal_entry: je,
+        })
+    }
+
+    /// Returns an unused/drop bar-stock section from `req.order_id` back to rack inventory
+    /// (`stock.remnant_returned`), posting a balanced `Dr 1300 Raw Inventory / Cr 1310 WIP`
+    /// journal entry with traceable `order_id` and credit cost.
+    pub fn return_remnant(
+        store: &dyn EventStore,
+        actor: &Actor,
+        writer_id: &str,
+        req: ReturnRemnantRequest,
+    ) -> ErpResult<ReturnRemnantResult> {
+        if req.order_id.trim().is_empty() {
+            return Err(ErpError::Validation("order_id cannot be empty".into()));
+        }
+        if req.returned_length_in <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "returned_length_in must be positive, got {}",
+                req.returned_length_in
+            )));
+        }
+
+        let ledger = RemnantLedger::project_from_store(store, &req.company)?;
+        let mut rec = ledger
+            .get(&req.remnant_id)
+            .ok_or_else(|| {
+                ErpError::NotFound(format!(
+                    "bar remnant '{}' not found in company '{}'",
+                    req.remnant_id, req.company
+                ))
+            })?
+            .clone();
+
+        Authorizer::check(actor, Permission::PostStock, &rec.company, Some(&rec.plant))?;
+
+        let unit_cost = req
+            .unit_cost_per_in_override
+            .unwrap_or(rec.unit_cost_per_in);
+        if unit_cost < Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "unit_cost_per_in cannot be negative, got {unit_cost}"
+            )));
+        }
+
+        let new_remaining_len = rec
+            .remaining_length_in
+            .checked_add(req.returned_length_in)
+            .ok_or_else(|| ErpError::Validation("returned remnant length overflow".into()))?;
+        if new_remaining_len > rec.original_length_in {
+            return Err(ErpError::Validation(format!(
+                "returning {} in to remnant '{}' would exceed original_length_in ({} in > {} in)",
+                req.returned_length_in,
+                rec.remnant_id,
+                new_remaining_len,
+                rec.original_length_in
+            )));
+        }
+
+        let dp = rec.currency.minor_units();
+        let raw_credit = req
+            .returned_length_in
+            .checked_mul(unit_cost)
+            .ok_or_else(|| ErpError::Validation("remnant return credit_value overflow".into()))?;
+        let credit_value =
+            raw_credit.round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
+        let new_remaining_val = rec.remaining_value + credit_value;
+        let new_status = if new_remaining_len >= rec.min_usable_length_in {
+            RemnantStatus::Available
+        } else {
+            rec.status
+        };
+
+        if let Some(rack) = req.rack_location_override {
+            rec.rack_location = rack;
+        }
+        rec.remaining_length_in = new_remaining_len;
+        rec.remaining_value = new_remaining_val;
+        rec.status = new_status;
+
+        let ret_ev_id = EventId::now();
+        let ret_je_id = EventId::now();
+        let occurred_at = next_remnant_timestamp(store, &rec.company, req.posting_date)?;
+
+        let je = JournalEntry {
+            id: format!("JE-REM-RET-{ret_ev_id}"),
+            company: rec.company.clone(),
+            posting_date: req.posting_date,
+            document_date: req.posting_date,
+            period: FiscalPeriod::from_date(req.posting_date),
+            reference: req.reference.clone(),
+            source_event_id: Some(ret_ev_id),
+            reverses_entry_id: None,
+            posted_by: actor.id.clone(),
+            lines: vec![
+                JournalLine::debit(
+                    accounts::INVENTORY_RAW,
+                    credit_value,
+                    rec.currency,
+                    format!(
+                        "Bar remnant return {} from {} ({} in, heat {})",
+                        rec.remnant_id, req.order_id, req.returned_length_in, rec.heat_number
+                    ),
+                )
+                .with_wbs(req.wbs_id.clone())
+                .with_part(Some(rec.part_id.clone()), rec.lot_id.clone()),
+                JournalLine::credit(
+                    accounts::INVENTORY_WIP,
+                    credit_value,
+                    rec.currency,
+                    format!(
+                        "WIP credit for bar remnant return {} from {}",
+                        rec.remnant_id, req.order_id
+                    ),
+                )
+                .with_wbs(req.wbs_id.clone())
+                .with_part(Some(rec.part_id.clone()), rec.lot_id.clone()),
+            ],
+        };
+        je.validate_balanced()?;
+
+        let payload = RemnantReturnedPayload {
+            remnant_id: rec.remnant_id.clone(),
+            company: rec.company.clone(),
+            plant: rec.plant.clone(),
+            part_id: rec.part_id.clone(),
+            posting_date: req.posting_date,
+            order_id: req.order_id,
+            returned_length_in: req.returned_length_in,
+            credit_value,
+            new_remaining_length_in: new_remaining_len,
+            new_remaining_value: new_remaining_val,
+            currency: rec.currency,
+            new_status,
+            reference: req.reference,
+            wbs_id: req.wbs_id,
+            journal_event_id: Some(ret_je_id),
+            created_remnant: Some(rec.clone()),
+        };
+
+        let mut ret_env = EventEnvelope::new(
+            rec.company.clone(),
+            Some(rec.plant.clone()),
+            &actor.id,
+            writer_id,
+            "remnant",
+            &rec.remnant_id,
+            "stock.remnant_returned",
+            serde_json::to_value(&payload)?,
+        )
+        .with_occurred_at(occurred_at);
+        ret_env.id = ret_ev_id;
+
+        let mut je_env = EventEnvelope::new(
+            rec.company.clone(),
+            Some(rec.plant.clone()),
+            &actor.id,
+            writer_id,
+            "journal",
+            &je.id,
+            "journal.posted",
+            serde_json::to_value(&je)?,
+        )
+        .with_occurred_at(occurred_at + chrono::Duration::microseconds(1));
+        je_env.id = ret_je_id;
+        je_env.causation_id = Some(ret_ev_id);
+
+        let appended = store.append(&[ret_env, je_env])?;
+        Ok(ReturnRemnantResult {
+            remnant: rec,
+            returned_length_in: req.returned_length_in,
+            credit_value: Money::new(credit_value, payload.currency),
+            return_event: appended[0].clone(),
+            journal_event: appended[1].clone(),
             journal_entry: je,
         })
     }

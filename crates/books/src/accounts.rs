@@ -9,6 +9,7 @@ use bomcad_erp_core::{
     FiscalPeriod, JournalEntry, JournalLine, accounts,
 };
 use bomcad_finance::{AccountDef, ChartOfAccounts, FinanceEngine, PostedJournal};
+use bomcad_master::{MasterStore, UpsertAccountInput};
 
 use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, fmt_money_2, round_ccy,
@@ -46,27 +47,60 @@ pub mod small_biz_accounts {
     pub const UTILITIES_INSURANCE: &str = "6350";
     pub const CONTRACTORS_EXPENSE: &str = "6360";
     pub const MEALS_TRAVEL: &str = "6370";
+    pub const COOP_RETAINED_EQUITY: &str = bomcad_erp_core::accounts::COOP_RETAINED_EQUITY; // 1820
+    pub const COOP_PATRONAGE_DIVIDENDS: &str = bomcad_erp_core::accounts::COOP_PATRONAGE_DIVIDENDS; // 4130
+    pub const CCC_COMMODITY_LOANS: &str = bomcad_erp_core::accounts::CCC_COMMODITY_LOANS; // 4150
+    pub const FORM_4797_SEC_1231_GAIN_LOSS: &str =
+        bomcad_erp_core::accounts::FORM_4797_SEC_1231_GAIN_LOSS; // 4910
+    pub const FORM_4797_SEC_1245_RECAPTURE: &str =
+        bomcad_erp_core::accounts::FORM_4797_SEC_1245_RECAPTURE; // 4920
+    pub const WARRANTY_RMA_EXPENSE: &str = bomcad_erp_core::accounts::WARRANTY_RMA_EXPENSE; // 5620
     pub const FUEL_OIL_EXPENSE: &str = bomcad_erp_core::accounts::FUEL_OIL_EXPENSE; // 6400
     pub const DEPRECIATION_EXPENSE: &str = bomcad_erp_core::accounts::DEPRECIATION_EXPENSE; // 6520
     pub const INTEREST_EXPENSE: &str = bomcad_erp_core::accounts::INTEREST_EXPENSE; // 6550
 }
 
-/// Functional role of an account in owner-facing small-business workflows.
+/// Functional & semantic role of an account in owner-facing small-business and industry workflows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountRole {
     Bank,
+    UndepositedFunds,
     CreditCard,
+    OperatingLoc,
     ProcessorClearing,
     Receivable,
     Inventory,
+    SubcontractorInventory,
+    FixedAsset,
+    ContraAsset,
     Payable,
     ReceiptClearing,
     TaxPayable,
+    PayrollLiability,
+    DeferredRevenue,
+    #[serde(alias = "loan", alias = "term_loan")]
+    LoanPayable,
     Equity,
     Revenue,
+    PatronageIncome,
+    Form4797Sec1231,
+    Form4797Sec1245,
     Cogs,
+    WarrantyRma,
+    Variance,
+    CostAbsorption,
+    Payroll,
     Expense,
+    Depreciation,
+    #[serde(alias = "interest_operating", alias = "interest")]
+    LoanInterest,
+    #[serde(alias = "interest_mortgage")]
+    MortgageInterest,
+    Fuel,
+    Contractors1099,
+    FxRealized,
+    FxUnrealized,
     Other,
 }
 
@@ -75,8 +109,208 @@ impl AccountRole {
         matches!(self, Self::Bank)
     }
 
+    /// Reconcilable accounts included in bank/card/LOC statements, month-end close, and CPA recon PDFs.
     pub fn is_reconcilable(self) -> bool {
-        matches!(self, Self::Bank | Self::CreditCard)
+        matches!(self, Self::Bank | Self::CreditCard | Self::OperatingLoc)
+    }
+
+    /// Constructive-receipt / constructive-payment settlement accounts for Cash-Basis P&L.
+    pub fn is_settlement_like(self) -> bool {
+        matches!(
+            self,
+            Self::Bank | Self::UndepositedFunds | Self::ProcessorClearing | Self::CreditCard
+        )
+    }
+
+    /// True for all expense / COGS / depreciation / interest / fuel / payroll / FX roles (T10).
+    pub fn is_expense_like(self) -> bool {
+        matches!(
+            self,
+            Self::Expense
+                | Self::Cogs
+                | Self::WarrantyRma
+                | Self::Variance
+                | Self::CostAbsorption
+                | Self::Payroll
+                | Self::Depreciation
+                | Self::LoanInterest
+                | Self::MortgageInterest
+                | Self::Fuel
+                | Self::Contractors1099
+                | Self::FxRealized
+                | Self::FxUnrealized
+        )
+    }
+
+    /// True for all revenue / gain roles (`Revenue`, `PatronageIncome`, Form 4797 §1231/§1245).
+    pub fn is_revenue_like(self) -> bool {
+        matches!(
+            self,
+            Self::Revenue | Self::PatronageIncome | Self::Form4797Sec1231 | Self::Form4797Sec1245
+        )
+    }
+
+    /// True for inventory asset roles including subcontractor O-stock (`1315`).
+    pub fn is_inventory_like(self) -> bool {
+        matches!(self, Self::Inventory | Self::SubcontractorInventory)
+    }
+
+    /// Maps a [`bomcad_master::MasterAccount::role`] string into a canonical [`AccountRole`].
+    pub fn from_master_role(role: Option<&str>, code: &str, account_type: AccountType) -> Self {
+        let Some(raw) = role.map(str::trim).filter(|s| !s.is_empty()) else {
+            return infer_standard_role(code, account_type);
+        };
+        match raw.to_ascii_lowercase().as_str() {
+            "bank" => Self::Bank,
+            "undeposited_funds" => Self::UndepositedFunds,
+            "credit_card" => Self::CreditCard,
+            "operating_loc" => Self::OperatingLoc,
+            "processor_clearing" => Self::ProcessorClearing,
+            "receivable" | "intercompany_receivable" => Self::Receivable,
+            "subcontractor_inventory" => Self::SubcontractorInventory,
+            "inventory" | "intercompany_inventory" => {
+                if code == accounts::INVENTORY_AT_SUBCONTRACTOR {
+                    Self::SubcontractorInventory
+                } else {
+                    Self::Inventory
+                }
+            }
+            "fixed_asset" => Self::FixedAsset,
+            "contra_asset" | "intercompany_elim" => Self::ContraAsset,
+            "payable" | "intercompany_payable" => Self::Payable,
+            "receipt_clearing" => Self::ReceiptClearing,
+            "clearing" => {
+                if code == accounts::UNDEPOSITED_FUNDS {
+                    Self::UndepositedFunds
+                } else {
+                    Self::ReceiptClearing
+                }
+            }
+            "tax_payable" => Self::TaxPayable,
+            "payroll_liability" => Self::PayrollLiability,
+            "deferred_revenue" => Self::DeferredRevenue,
+            "loan" | "term_loan" | "loan_payable" => Self::LoanPayable,
+            "equity" | "fx_equity" => Self::Equity,
+            "patronage_income" => Self::PatronageIncome,
+            "form_4797_sec_1231" => Self::Form4797Sec1231,
+            "form_4797_sec_1245" => Self::Form4797Sec1245,
+            "revenue" | "intercompany_revenue" => match code {
+                accounts::COOP_PATRONAGE_DIVIDENDS => Self::PatronageIncome,
+                accounts::FORM_4797_SEC_1231_GAIN_LOSS => Self::Form4797Sec1231,
+                accounts::FORM_4797_SEC_1245_RECAPTURE => Self::Form4797Sec1245,
+                _ => Self::Revenue,
+            },
+            "warranty_rma" => Self::WarrantyRma,
+            "cogs" | "intercompany_cogs" => {
+                if code == accounts::WARRANTY_RMA_EXPENSE {
+                    Self::WarrantyRma
+                } else {
+                    Self::Cogs
+                }
+            }
+            "variance" => Self::Variance,
+            "cost_absorption" => Self::CostAbsorption,
+            "payroll" => Self::Payroll,
+            "depreciation" => Self::Depreciation,
+            "interest_operating" | "loan_interest" | "interest" => Self::LoanInterest,
+            "interest_mortgage" | "mortgage_interest" => Self::MortgageInterest,
+            "fuel" => Self::Fuel,
+            "contractors_1099" => Self::Contractors1099,
+            "fx_realized" => Self::FxRealized,
+            "fx_unrealized" => Self::FxUnrealized,
+            "expense" => Self::Expense,
+            "other" => Self::Other,
+            _ => infer_standard_role(code, account_type),
+        }
+    }
+
+    /// Canonical snake_case role token persisted into `master_accounts.role`.
+    pub fn to_master_role_str(self) -> &'static str {
+        match self {
+            Self::Bank => "bank",
+            Self::UndepositedFunds => "undeposited_funds",
+            Self::CreditCard => "credit_card",
+            Self::OperatingLoc => "operating_loc",
+            Self::ProcessorClearing => "processor_clearing",
+            Self::Receivable => "receivable",
+            Self::Inventory => "inventory",
+            Self::SubcontractorInventory => "subcontractor_inventory",
+            Self::FixedAsset => "fixed_asset",
+            Self::ContraAsset => "contra_asset",
+            Self::Payable => "payable",
+            Self::ReceiptClearing => "receipt_clearing",
+            Self::TaxPayable => "tax_payable",
+            Self::PayrollLiability => "payroll_liability",
+            Self::DeferredRevenue => "deferred_revenue",
+            Self::LoanPayable => "term_loan",
+            Self::Equity => "equity",
+            Self::Revenue => "revenue",
+            Self::PatronageIncome => "patronage_income",
+            Self::Form4797Sec1231 => "form_4797_sec_1231",
+            Self::Form4797Sec1245 => "form_4797_sec_1245",
+            Self::Cogs => "cogs",
+            Self::WarrantyRma => "warranty_rma",
+            Self::Variance => "variance",
+            Self::CostAbsorption => "cost_absorption",
+            Self::Payroll => "payroll",
+            Self::Expense => "expense",
+            Self::Depreciation => "depreciation",
+            Self::LoanInterest => "interest_operating",
+            Self::MortgageInterest => "interest_mortgage",
+            Self::Fuel => "fuel",
+            Self::Contractors1099 => "contractors_1099",
+            Self::FxRealized => "fx_realized",
+            Self::FxUnrealized => "fx_unrealized",
+            Self::Other => "other",
+        }
+    }
+
+    /// Explicit Financial Statement Version tag passed to `bomcad_finance::AccountDef::with_fsv_section`
+    /// so `IncomeStatement.account_sections` matches UI P&L totals to `$0.00` without legacy code collisions.
+    pub fn to_fsv_section(self, account_type: AccountType, code: &str) -> &'static str {
+        match account_type {
+            AccountType::Revenue => match code {
+                accounts::PRODUCT_REVENUE => "product_revenue",
+                accounts::ETO_PROJECT_REVENUE => "eto_revenue",
+                accounts::SPARE_PARTS_REVENUE => "spare_parts_revenue",
+                accounts::INTERCOMPANY_REVENUE => "intercompany_revenue",
+                _ => "other_revenue",
+            },
+            AccountType::Expense => match self {
+                Self::Cogs | Self::WarrantyRma => {
+                    if matches!(
+                        code,
+                        accounts::INTERCOMPANY_COGS | accounts::INTERCOMPANY_SELLER_COGS
+                    ) {
+                        "intercompany_cogs"
+                    } else {
+                        "cogs"
+                    }
+                }
+                Self::Variance => match code {
+                    accounts::PURCHASE_PRICE_VARIANCE => "ppv",
+                    accounts::MFG_USAGE_VARIANCE => "mfg_usage_variance",
+                    _ => "scrap_variance",
+                },
+                Self::CostAbsorption => {
+                    if code == accounts::MACHINE_OVERHEAD_APPLIED {
+                        "machine_overhead"
+                    } else {
+                        "direct_labor"
+                    }
+                }
+                Self::Payroll => "payroll",
+                Self::Depreciation => "depreciation",
+                Self::MortgageInterest => "interest_mortgage",
+                Self::LoanInterest => "interest_operating",
+                Self::Fuel => "fuel",
+                Self::Contractors1099 => "contractors_1099",
+                Self::FxRealized => "fx_realized",
+                Self::FxUnrealized => "fx_unrealized",
+                _ => "opex",
+            },
+            _ => self.to_master_role_str(),
+        }
     }
 }
 
@@ -270,12 +504,21 @@ pub fn default_books_accounts() -> BTreeMap<AccountCode, BooksAccount> {
 
     let extras: &[(&str, &str, AccountType, AccountRole, Option<&str>)] = &[
         (small_biz_accounts::SAVINGS, "Business Savings", AccountType::Asset, AccountRole::Bank, None),
-        (small_biz_accounts::UNDEPOSITED_FUNDS, "Undeposited Funds", AccountType::Asset, AccountRole::Other, None),
+        (small_biz_accounts::UNDEPOSITED_FUNDS, "Undeposited Funds", AccountType::Asset, AccountRole::UndepositedFunds, None),
         (small_biz_accounts::PROCESSOR_CLEARING, "Payment Processor Clearing", AccountType::Asset, AccountRole::ProcessorClearing, None),
+        (small_biz_accounts::COOP_RETAINED_EQUITY, "Co-op Retained Equity Investment", AccountType::Asset, AccountRole::Other, Some("Form 1099-PATR Retained Equity")),
         (small_biz_accounts::CREDIT_CARD, "Business Credit Card", AccountType::Liability, AccountRole::CreditCard, None),
+        (small_biz_accounts::OPERATING_LOC, "Operating Line of Credit", AccountType::Liability, AccountRole::OperatingLoc, Some("Balance Sheet Revolving Operating LOC")),
+        (small_biz_accounts::DEFERRED_REVENUE, "Customer Deposits & Deferred Revenue", AccountType::Liability, AccountRole::DeferredRevenue, Some("Unearned Customer Deposits")),
+        (small_biz_accounts::LOANS_PAYABLE, "Notes & Loans Payable", AccountType::Liability, AccountRole::LoanPayable, Some("Balance Sheet Term Debt")),
         (small_biz_accounts::OWNERS_DRAW, "Owner's Draw", AccountType::Equity, AccountRole::Equity, None),
+        (small_biz_accounts::COOP_PATRONAGE_DIVIDENDS, "Cooperative Distributions", AccountType::Revenue, AccountRole::PatronageIncome, Some("Schedule F Line 3a")),
+        (small_biz_accounts::CCC_COMMODITY_LOANS, "CCC Commodity Loans (IRC Sec. 77)", AccountType::Revenue, AccountRole::Revenue, Some("Schedule F Line 5a")),
         (small_biz_accounts::SERVICE_REVENUE, "Service Revenue", AccountType::Revenue, AccountRole::Revenue, Some("Schedule C Line 1")),
         (small_biz_accounts::TIPS_REVENUE, "Tips Revenue", AccountType::Revenue, AccountRole::Revenue, Some("Schedule C Line 1")),
+        (small_biz_accounts::FORM_4797_SEC_1231_GAIN_LOSS, "Form 4797 Part I — Sec. 1231 Capital Gain / (Loss)", AccountType::Revenue, AccountRole::Form4797Sec1231, Some("Form 4797 Part I")),
+        (small_biz_accounts::FORM_4797_SEC_1245_RECAPTURE, "Form 4797 Part III — Sec. 1245 Ordinary Recapture", AccountType::Revenue, AccountRole::Form4797Sec1245, Some("Form 4797 Part III")),
+        (small_biz_accounts::WARRANTY_RMA_EXPENSE, "Warranty & RMA Replacement Expense", AccountType::Expense, AccountRole::WarrantyRma, Some("Warranty / RMA Replacements")),
         (small_biz_accounts::PROCESSOR_FEES, "Payment Processing Fees", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 10")),
         (small_biz_accounts::BANK_FEES, "Bank Service Fees", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 27a")),
         (small_biz_accounts::RENT_EXPENSE, "Rent & Facilities", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 20b")),
@@ -284,11 +527,11 @@ pub fn default_books_accounts() -> BTreeMap<AccountCode, BooksAccount> {
         (small_biz_accounts::SHIPPING_FREIGHT, "Shipping & Freight", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 27a")),
         (small_biz_accounts::MARKETING_EXPENSE, "Marketing & Advertising", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 8")),
         (small_biz_accounts::UTILITIES_INSURANCE, "Utilities & Insurance", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 15/25")),
-        (small_biz_accounts::CONTRACTORS_EXPENSE, "Contractors & Professional Services", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 11/17")),
+        (small_biz_accounts::CONTRACTORS_EXPENSE, "Contractors & Professional Services", AccountType::Expense, AccountRole::Contractors1099, Some("Schedule C Line 11/17")),
         (small_biz_accounts::MEALS_TRAVEL, "Meals & Travel", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 24")),
-        (small_biz_accounts::FUEL_OIL_EXPENSE, "Fuel & Oil", AccountType::Expense, AccountRole::Expense, Some("Schedule F Line 19")),
-        (small_biz_accounts::DEPRECIATION_EXPENSE, "Depreciation Expense", AccountType::Expense, AccountRole::Expense, Some("Form 4562 / Line 13")),
-        (small_biz_accounts::INTEREST_EXPENSE, "Interest Expense", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 16 / Schedule F Line 21")),
+        (small_biz_accounts::FUEL_OIL_EXPENSE, "Fuel & Oil", AccountType::Expense, AccountRole::Fuel, Some("Schedule F Line 19")),
+        (small_biz_accounts::DEPRECIATION_EXPENSE, "Depreciation Expense", AccountType::Expense, AccountRole::Depreciation, Some("Form 4562 / Line 13")),
+        (small_biz_accounts::INTEREST_EXPENSE, "Interest Expense", AccountType::Expense, AccountRole::LoanInterest, Some("Schedule C Line 16 / Schedule F Line 21")),
     ];
 
     for &(code, name, acct_type, role, hint) in extras {
@@ -314,12 +557,18 @@ pub fn default_books_accounts() -> BTreeMap<AccountCode, BooksAccount> {
 fn infer_standard_role(code: &str, account_type: AccountType) -> AccountRole {
     match code {
         accounts::CASH => AccountRole::Bank,
+        accounts::UNDEPOSITED_FUNDS => AccountRole::UndepositedFunds,
         accounts::PROCESSOR_CLEARING => AccountRole::ProcessorClearing,
         accounts::CREDIT_CARD => AccountRole::CreditCard,
+        accounts::OPERATING_LOC => AccountRole::OperatingLoc,
+        accounts::DEFERRED_REVENUE => AccountRole::DeferredRevenue,
+        accounts::LOANS_PAYABLE => AccountRole::LoanPayable,
+        accounts::FIXED_ASSETS => AccountRole::FixedAsset,
+        accounts::ACCUMULATED_DEPRECIATION => AccountRole::ContraAsset,
         accounts::ACCOUNTS_RECEIVABLE | accounts::INTERCOMPANY_RECEIVABLE => AccountRole::Receivable,
+        accounts::INVENTORY_AT_SUBCONTRACTOR => AccountRole::SubcontractorInventory,
         accounts::INVENTORY_RAW
         | accounts::INVENTORY_WIP
-        | accounts::INVENTORY_AT_SUBCONTRACTOR
         | accounts::INVENTORY_FG
         | accounts::INVENTORY_Q_STOCK
         | accounts::INVENTORY_QUARANTINE
@@ -329,22 +578,124 @@ fn infer_standard_role(code: &str, account_type: AccountType) -> AccountRole {
         accounts::TAX_PAYABLE
         | accounts::WITHHOLDING_TAX_PAYABLE
         | accounts::EMPLOYER_PAYROLL_TAX_PAYABLE => AccountRole::TaxPayable,
+        accounts::CREW_TIPS_PAYABLE => AccountRole::PayrollLiability,
+        accounts::COOP_PATRONAGE_DIVIDENDS => AccountRole::PatronageIncome,
+        accounts::FORM_4797_SEC_1231_GAIN_LOSS => AccountRole::Form4797Sec1231,
+        accounts::FORM_4797_SEC_1245_RECAPTURE => AccountRole::Form4797Sec1245,
+        accounts::WARRANTY_RMA_EXPENSE => AccountRole::WarrantyRma,
         accounts::COGS
         | accounts::SUBCONTRACT_COGS
         | accounts::INTERCOMPANY_COGS
         | accounts::INTERCOMPANY_SELLER_COGS => AccountRole::Cogs,
+        accounts::PURCHASE_PRICE_VARIANCE
+        | accounts::MFG_USAGE_VARIANCE
+        | accounts::SCRAP_CYCLE_VARIANCE => AccountRole::Variance,
+        accounts::DIRECT_LABOR_APPLIED | accounts::MACHINE_OVERHEAD_APPLIED => {
+            AccountRole::CostAbsorption
+        }
+        accounts::PAYROLL_EXPENSE => AccountRole::Payroll,
+        accounts::FX_REALIZED_GAIN_LOSS => AccountRole::FxRealized,
+        accounts::FX_UNREALIZED_GAIN_LOSS => AccountRole::FxUnrealized,
+        accounts::OUTSIDE_SERVICES_EXPENSE => AccountRole::Contractors1099,
+        accounts::FUEL_OIL_EXPENSE => AccountRole::Fuel,
+        accounts::DEPRECIATION_EXPENSE => AccountRole::Depreciation,
+        accounts::INTEREST_EXPENSE => AccountRole::LoanInterest,
         _ => match account_type {
             AccountType::Equity => AccountRole::Equity,
             AccountType::Revenue => AccountRole::Revenue,
             AccountType::Expense => AccountRole::Expense,
+            AccountType::ContraAsset => AccountRole::ContraAsset,
             _ => AccountRole::Other,
         },
     }
 }
 
+/// Resolves the canonical active account code for a semantic [`AccountRole`] inside `catalog`,
+/// preferring `fallback_code` when it already carries `role`, otherwise picking the profile's
+/// active role-tagged account (e.g. `6140` on `ag_farm` vs `6520` on `Standalone`).
+pub fn resolve_account_in_catalog(
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    role: AccountRole,
+    fallback_code: &str,
+) -> AccountCode {
+    let fb = AccountCode::from(fallback_code.trim());
+    if let Some(a) = catalog.get(&fb)
+        && a.active
+        && a.role == role
+    {
+        return a.code.clone();
+    }
+    if let Some(a) = catalog.values().find(|a| a.active && a.role == role) {
+        return a.code.clone();
+    }
+    if role == AccountRole::MortgageInterest
+        && let Some(a) = catalog
+            .values()
+            .find(|a| a.active && a.role == AccountRole::LoanInterest)
+    {
+        return a.code.clone();
+    }
+    if let Some(a) = catalog.get(&fb)
+        && a.active
+    {
+        return a.code.clone();
+    }
+    fb
+}
+
+/// Loads the workspace's Chart of Accounts and resolves the active account code for `role`
+/// (falling back to `fallback_code` when no account carries that role).
+pub fn resolve_account_by_role(
+    ws: &BooksWorkspace,
+    role: AccountRole,
+    fallback_code: &str,
+) -> ErpResult<AccountCode> {
+    let catalog = load_accounts_catalog(ws)?;
+    Ok(resolve_account_in_catalog(&catalog, role, fallback_code))
+}
+
 /// Replays custom account events (`books.account_*`) from the workspace's SQLite event store.
+///
+/// When mounted on a v2 [`bomcad_platform_db::TenantDb`] whose `master_accounts` table is
+/// populated (`ProfileOwned`), loads the tenant's canonical profile COA directly without
+/// silently overlaying `default_books_accounts()` (preventing cross-industry code collisions).
 pub fn load_accounts_catalog(ws: &BooksWorkspace) -> ErpResult<BTreeMap<AccountCode, BooksAccount>> {
-    let mut accounts_map = default_books_accounts();
+    let mut accounts_map: BTreeMap<AccountCode, BooksAccount> =
+        if let Some(db) = ws.tenant_db() {
+            let master_rows = db.with_reader(|conn| {
+                MasterStore::list_accounts(conn, ws.company().as_str(), true)
+            })?;
+            if !master_rows.is_empty() {
+                let mut m = BTreeMap::new();
+                for row in master_rows {
+                    let role = AccountRole::from_master_role(
+                        row.role.as_deref(),
+                        row.code.as_str(),
+                        row.account_type,
+                    );
+                    m.insert(
+                        row.code.clone(),
+                        BooksAccount {
+                            code: row.code,
+                            name: row.name,
+                            account_type: row.account_type,
+                            role,
+                            active: row.is_active,
+                            is_system: row.is_control,
+                            parent_code: row.parent_code,
+                            tax_line_hint: row.tax_line_hint,
+                            balance: Decimal::ZERO,
+                        },
+                    );
+                }
+                m
+            } else {
+                default_books_accounts()
+            }
+        } else {
+            default_books_accounts()
+        };
+
     let mut events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_account".to_string()),
@@ -388,16 +739,49 @@ pub fn load_accounts_catalog(ws: &BooksWorkspace) -> ErpResult<BTreeMap<AccountC
     Ok(accounts_map)
 }
 
-/// Builds a canonical `FinanceEngine` populated with the vault's persisted Chart of Accounts.
+fn sync_account_to_master_store(ws: &BooksWorkspace, acct: &BooksAccount) -> ErpResult<()> {
+    let Some(db) = ws.tenant_db() else {
+        return Ok(());
+    };
+    let input = UpsertAccountInput {
+        code: acct.code.clone(),
+        company: ws.company().clone(),
+        name: acct.name.clone(),
+        account_type: acct.account_type,
+        parent_code: acct.parent_code.clone(),
+        role: Some(acct.role.to_master_role_str().to_string()),
+        tax_line_hint: acct.tax_line_hint.clone(),
+        is_control: acct.is_system,
+        is_active: acct.active,
+    };
+    db.with_writer_tx(|tx| {
+        MasterStore::upsert_account(tx, &input)?;
+        Ok(())
+    })
+}
+
+/// Builds a canonical `FinanceEngine` populated with the vault's persisted Chart of Accounts
+/// and explicit `AccountDef.fsv_section` tags so `IncomeStatement.account_sections` matches
+/// UI P&L vertical sums to `$0.00`.
 pub fn build_finance_engine(ws: &BooksWorkspace) -> ErpResult<FinanceEngine> {
     let catalog = load_accounts_catalog(ws)?;
     let mut coa = ChartOfAccounts::standard();
     for acct in catalog.values() {
-        coa.register(AccountDef::new(
-            acct.code.clone(),
-            acct.name.clone(),
-            acct.account_type,
-        ));
+        let mut def = AccountDef::new(acct.code.clone(), acct.name.clone(), acct.account_type)
+            .with_fsv_section(acct.role.to_fsv_section(acct.account_type, acct.code.as_str()));
+        if matches!(
+            acct.code.as_str(),
+            accounts::INTERCOMPANY_RECEIVABLE
+                | accounts::INTERCOMPANY_PAYABLE
+                | accounts::INTERCOMPANY_IN_TRANSIT
+                | accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM
+                | accounts::INTERCOMPANY_REVENUE
+                | accounts::INTERCOMPANY_COGS
+                | accounts::INTERCOMPANY_SELLER_COGS
+        ) {
+            def = def.intercompany();
+        }
+        coa.register(def);
     }
     Ok(FinanceEngine::with_coa(BOOKS_WRITER_ID, coa))
 }
@@ -502,7 +886,7 @@ pub fn create_account(
         serde_json::to_value(&payload)?,
     );
     ws.store().append(&[ev])?;
-    Ok(BooksAccount {
+    let created = BooksAccount {
         code,
         name: name_str.to_string(),
         account_type: req.account_type,
@@ -512,7 +896,9 @@ pub fn create_account(
         parent_code,
         tax_line_hint: req.tax_line_hint,
         balance: Decimal::ZERO,
-    })
+    };
+    sync_account_to_master_store(ws, &created)?;
+    Ok(created)
 }
 
 /// Renames an existing account while preserving all historical journal entries.
@@ -546,6 +932,7 @@ pub fn rename_account(ws: &BooksWorkspace, req: RenameAccountRequest) -> ErpResu
     );
     ws.store().append(&[ev])?;
     acct.name = new_name.to_string();
+    sync_account_to_master_store(ws, acct)?;
     Ok(acct.clone())
 }
 
@@ -594,6 +981,7 @@ pub fn set_account_active(
     );
     ws.store().append(&[ev])?;
     acct.active = req.active;
+    sync_account_to_master_store(ws, acct)?;
     Ok(acct.clone())
 }
 

@@ -110,6 +110,98 @@ impl EkbeHistoryRow {
     }
 }
 
+/// Companion local-currency (`HWAER` / `DMBTR`) summary when SAP `EKBE` rows carry company-code
+/// local-currency amounts alongside PO document currency (`WAERS` / `WRBTR`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EkbeLocalCurrencySummary {
+    pub currency: Currency,
+    pub net_received_value: Money,
+    pub invoiced_value: Money,
+    pub gr_ir_imbalance_value: Money,
+    pub row_count: usize,
+}
+
+/// Extended SAP `EKBE` history row separating PO document currency (`WRBTR`/`WAERS`) from optional
+/// company-code local currency (`DMBTR`/`HWAER`), preserving [`EkbeHistoryRow`] fields unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EkbeHistoryRowV2 {
+    pub po_number: String,
+    pub po_line: String,
+    pub doc_number: String,
+    pub doc_year: u16,
+    pub doc_item: String,
+    pub vgabe: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bwart: Option<String>,
+    #[serde(default = "default_shkzg_s")]
+    pub shkzg: String,
+    pub posting_date: NaiveDate,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    /// Document currency amount (`EKBE.WRBTR`) in `doc_currency` (`EKKO.WAERS`).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rust_decimal::serde::str_option")]
+    pub doc_amount: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_currency: Option<Currency>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_tcurx_currdec: Option<u8>,
+    /// Local company-code currency amount (`EKBE.DMBTR`) in `local_currency` (`T001.WAERS` / `HWAER`).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rust_decimal::serde::str_option")]
+    pub local_amount: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_currency: Option<Currency>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_tcurx_currdec: Option<u8>,
+}
+
+impl From<EkbeHistoryRow> for EkbeHistoryRowV2 {
+    fn from(r: EkbeHistoryRow) -> Self {
+        Self {
+            po_number: r.po_number,
+            po_line: r.po_line,
+            doc_number: r.doc_number,
+            doc_year: r.doc_year,
+            doc_item: r.doc_item,
+            vgabe: r.vgabe,
+            bwart: r.bwart,
+            shkzg: r.shkzg,
+            posting_date: r.posting_date,
+            qty: r.qty,
+            doc_amount: Some(r.raw_amount),
+            doc_currency: Some(r.currency),
+            doc_tcurx_currdec: r.tcurx_currdec,
+            local_amount: None,
+            local_currency: None,
+            local_tcurx_currdec: None,
+        }
+    }
+}
+
+impl EkbeHistoryRowV2 {
+    pub fn classify(&self) -> EkbeEventKind {
+        match self.vgabe.trim() {
+            "1" => match self.bwart.as_deref().map(str::trim) {
+                Some("101") => EkbeEventKind::GoodsReceipt101,
+                Some("122") => EkbeEventKind::ReturnToVendor122,
+                Some("102") => EkbeEventKind::GoodsReceiptReversal102,
+                _ if self.shkzg.trim().eq_ignore_ascii_case("H") => {
+                    EkbeEventKind::GoodsReceiptReversal102
+                }
+                _ => EkbeEventKind::GoodsReceipt101,
+            },
+            "2" => {
+                if self.shkzg.trim().eq_ignore_ascii_case("H") {
+                    EkbeEventKind::VendorCreditMemo
+                } else {
+                    EkbeEventKind::InvoiceReceipt
+                }
+            }
+            "3" => EkbeEventKind::SubsequentAdjustment,
+            _ => EkbeEventKind::Other,
+        }
+    }
+}
+
 /// Normalized chronological entry in a PO's `EKBE` execution timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EkbeTimelineEntry {
@@ -122,8 +214,12 @@ pub struct EkbeTimelineEntry {
     /// Signed quantity impact (`+` for `101`/`IR`, `-` for `122`/`102`/credit memo).
     #[serde(with = "rust_decimal::serde::str")]
     pub signed_qty: Decimal,
-    /// Signed monetary impact in exact `TCURX`-scaled currency.
+    /// Signed monetary impact in exact `TCURX`-scaled PO document currency (`WAERS`).
     pub signed_amount: Money,
+    /// Optional companion signed monetary impact in company-code local currency (`HWAER` / `DMBTR`)
+    /// when a row carries a local currency distinct from PO document currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_signed_amount: Option<Money>,
 }
 
 /// Reconciled Purchase Order execution and GR/IR imbalance state derived from `EKBE`.
@@ -163,16 +259,44 @@ pub struct PoExecutionState {
     pub is_over_billed: bool,
     pub has_gr_ir_imbalance: bool,
     pub timeline: Vec<EkbeTimelineEntry>,
+    /// Optional companion local-currency (`DMBTR`/`HWAER`) reconciliation summary when EKBE rows
+    /// carry local-currency amounts alongside PO document currency (`WRBTR`/`WAERS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_currency_summary: Option<EkbeLocalCurrencySummary>,
+    /// Count of EKBE rows whose native currency differed from the PO document currency and were
+    /// normalized into PO document currency (`WAERS`) without failing with `CurrencyMismatch`.
+    #[serde(default)]
+    pub mixed_currency_rows: usize,
 }
 
 /// Reconciles SAP `EKBE` purchase order history rows into exact `net_received`, `open_gr`,
 /// `invoiced_qty`, `invoiced_value`, and `TCURX`-scaled `gr_ir_imbalance` state.
+///
+/// Mixed PO document currency (`WAERS`) vs company-code local currency (`HWAER` / `DMBTR`) rows
+/// are reconciled consistently in PO document currency without failing with `CurrencyMismatch`,
+/// preserving the original local-currency amounts in `local_currency_summary` and
+/// `EkbeTimelineEntry::local_signed_amount`.
 pub fn reconcile_ekbe_history(
     po_number: impl Into<String>,
     po_line: impl Into<String>,
     ordered_qty: Decimal,
     unit_price: Money,
     rows: &[EkbeHistoryRow],
+) -> ErpResult<PoExecutionState> {
+    let v2_rows: Vec<EkbeHistoryRowV2> = rows.iter().cloned().map(EkbeHistoryRowV2::from).collect();
+    reconcile_ekbe_history_v2(po_number, po_line, ordered_qty, unit_price, &v2_rows)
+}
+
+/// Multi-currency SAP `EKBE` reconciler separating PO document currency (`WRBTR`/`WAERS`) from
+/// company-code local currency (`DMBTR`/`HWAER`). Compares consistently in PO document currency
+/// when `doc_amount` matches `WAERS`, falling back to `qty * unit_price` if a row only supplies
+/// a different local currency, and reports the companion local-currency summary.
+pub fn reconcile_ekbe_history_v2(
+    po_number: impl Into<String>,
+    po_line: impl Into<String>,
+    ordered_qty: Decimal,
+    unit_price: Money,
+    rows: &[EkbeHistoryRowV2],
 ) -> ErpResult<PoExecutionState> {
     if ordered_qty < Decimal::ZERO {
         return Err(ErpError::Validation(format!(
@@ -191,7 +315,13 @@ pub fn reconcile_ekbe_history(
     let mut invoiced_val = Decimal::ZERO;
     let mut timeline = Vec::with_capacity(rows.len());
 
-    let mut sorted_rows: Vec<&EkbeHistoryRow> = rows.iter().collect();
+    let mut mixed_currency_rows: usize = 0;
+    let mut local_ccy_seen: Option<Currency> = None;
+    let mut local_net_received_val = Decimal::ZERO;
+    let mut local_invoiced_val = Decimal::ZERO;
+    let mut local_row_count: usize = 0;
+
+    let mut sorted_rows: Vec<&EkbeHistoryRowV2> = rows.iter().collect();
     sorted_rows.sort_by(|a, b| {
         a.posting_date
             .cmp(&b.posting_date)
@@ -201,36 +331,125 @@ pub fn reconcile_ekbe_history(
     });
 
     for row in sorted_rows {
-        if row.currency != currency {
-            return Err(ErpError::CurrencyMismatch {
-                expected: currency,
-                actual: row.currency,
-            });
-        }
         let qty_mag = row.qty.abs();
-        let scaled_mag = row.scaled_amount().amount.abs();
         let kind = row.classify();
 
-        let (signed_qty, signed_amt) = match kind {
+        // Resolve exact PO document currency (`WAERS`) magnitude + optional local currency (`HWAER`).
+        let (doc_mag, local_mag_opt): (Decimal, Option<(Decimal, Currency)>) =
+            match (row.doc_amount, row.doc_currency, row.local_amount, row.local_currency) {
+                (Some(da), Some(dc), la, lc) if dc == currency => {
+                    let scaled_doc =
+                        scale_sap_currency_amount(da, dc, row.doc_tcurx_currdec).amount.abs();
+                    let local_pair = match (la, lc) {
+                        (Some(a), Some(c)) => {
+                            let s = scale_sap_currency_amount(a, c, row.local_tcurx_currdec)
+                                .amount
+                                .abs();
+                            Some((s, c))
+                        }
+                        _ => None,
+                    };
+                    (scaled_doc, local_pair)
+                }
+                (Some(da), Some(dc), la, lc) => {
+                    // Row supplied a currency differing from PO WAERS (e.g. DMBTR/HWAER passed
+                    // via v1 EkbeHistoryRow): preserve it as local currency and value the PO
+                    // document currency leg consistently at `qty * unit_price` in WAERS!
+                    mixed_currency_rows += 1;
+                    let local_pair = match (la, lc) {
+                        (Some(a), Some(c)) => {
+                            let s = scale_sap_currency_amount(a, c, row.local_tcurx_currdec)
+                                .amount
+                                .abs();
+                            Some((s, c))
+                        }
+                        _ => {
+                            let s = scale_sap_currency_amount(da, dc, row.doc_tcurx_currdec)
+                                .amount
+                                .abs();
+                            Some((s, dc))
+                        }
+                    };
+                    let doc_est = unit_price.mul(qty_mag).rounded().amount.abs();
+                    (doc_est, local_pair)
+                }
+                (_, _, Some(la), Some(lc)) => {
+                    if lc != currency {
+                        mixed_currency_rows += 1;
+                    }
+                    let s = scale_sap_currency_amount(la, lc, row.local_tcurx_currdec)
+                        .amount
+                        .abs();
+                    let doc_est = if lc == currency {
+                        s
+                    } else {
+                        unit_price.mul(qty_mag).rounded().amount.abs()
+                    };
+                    (doc_est, Some((s, lc)))
+                }
+                _ => (unit_price.mul(qty_mag).rounded().amount.abs(), None),
+            };
+
+        let (signed_qty, signed_amt, local_signed_opt) = match kind {
             EkbeEventKind::GoodsReceipt101 => {
                 gross_received_qty += qty_mag;
-                net_received_val += scaled_mag;
-                (qty_mag, scaled_mag)
+                net_received_val += doc_mag;
+                let loc = local_mag_opt.map(|(lm, lc)| {
+                    if local_ccy_seen.is_none() {
+                        local_ccy_seen = Some(lc);
+                    }
+                    if local_ccy_seen == Some(lc) {
+                        local_net_received_val += lm;
+                        local_row_count += 1;
+                    }
+                    Money::new(lm, lc).rounded()
+                });
+                (qty_mag, doc_mag, loc)
             }
             EkbeEventKind::ReturnToVendor122 | EkbeEventKind::GoodsReceiptReversal102 => {
                 returned_qty += qty_mag;
-                net_received_val -= scaled_mag;
-                (-qty_mag, -scaled_mag)
+                net_received_val -= doc_mag;
+                let loc = local_mag_opt.map(|(lm, lc)| {
+                    if local_ccy_seen.is_none() {
+                        local_ccy_seen = Some(lc);
+                    }
+                    if local_ccy_seen == Some(lc) {
+                        local_net_received_val -= lm;
+                        local_row_count += 1;
+                    }
+                    Money::new(-lm, lc).rounded()
+                });
+                (-qty_mag, -doc_mag, loc)
             }
             EkbeEventKind::InvoiceReceipt => {
                 invoiced_qty += qty_mag;
-                invoiced_val += scaled_mag;
-                (qty_mag, scaled_mag)
+                invoiced_val += doc_mag;
+                let loc = local_mag_opt.map(|(lm, lc)| {
+                    if local_ccy_seen.is_none() {
+                        local_ccy_seen = Some(lc);
+                    }
+                    if local_ccy_seen == Some(lc) {
+                        local_invoiced_val += lm;
+                        local_row_count += 1;
+                    }
+                    Money::new(lm, lc).rounded()
+                });
+                (qty_mag, doc_mag, loc)
             }
             EkbeEventKind::VendorCreditMemo => {
                 invoiced_qty -= qty_mag;
-                invoiced_val -= scaled_mag;
-                (-qty_mag, -scaled_mag)
+                invoiced_val -= doc_mag;
+                let loc = local_mag_opt.map(|(lm, lc)| {
+                    if local_ccy_seen.is_none() {
+                        local_ccy_seen = Some(lc);
+                    }
+                    if local_ccy_seen == Some(lc) {
+                        local_invoiced_val -= lm;
+                        local_row_count += 1;
+                    }
+                    Money::new(-lm, lc).rounded()
+                });
+                (-qty_mag, -doc_mag, loc)
             }
             EkbeEventKind::SubsequentAdjustment => {
                 let sign = if row.shkzg.trim().eq_ignore_ascii_case("H") {
@@ -238,10 +457,20 @@ pub fn reconcile_ekbe_history(
                 } else {
                     Decimal::ONE
                 };
-                invoiced_val += sign * scaled_mag;
-                (Decimal::ZERO, sign * scaled_mag)
+                invoiced_val += sign * doc_mag;
+                let loc = local_mag_opt.map(|(lm, lc)| {
+                    if local_ccy_seen.is_none() {
+                        local_ccy_seen = Some(lc);
+                    }
+                    if local_ccy_seen == Some(lc) {
+                        local_invoiced_val += sign * lm;
+                        local_row_count += 1;
+                    }
+                    Money::new(sign * lm, lc).rounded()
+                });
+                (Decimal::ZERO, sign * doc_mag, loc)
             }
-            EkbeEventKind::Other => (Decimal::ZERO, Decimal::ZERO),
+            EkbeEventKind::Other => (Decimal::ZERO, Decimal::ZERO, None),
         };
 
         timeline.push(EkbeTimelineEntry {
@@ -252,6 +481,7 @@ pub fn reconcile_ekbe_history(
             bwart: row.bwart.clone(),
             signed_qty: signed_qty.normalize(),
             signed_amount: Money::new(signed_amt, currency).rounded(),
+            local_signed_amount: local_signed_opt,
         });
     }
 
@@ -265,6 +495,21 @@ pub fn reconcile_ekbe_history(
         gr_ir_imbalance_qty > Decimal::ZERO || gr_ir_imbalance_value.amount > Decimal::ZERO;
     let has_gr_ir_imbalance =
         !gr_ir_imbalance_qty.is_zero() || !gr_ir_imbalance_value.amount.is_zero();
+
+    let local_currency_summary = if let Some(l_ccy) = local_ccy_seen {
+        let l_recv = Money::new(local_net_received_val, l_ccy).rounded();
+        let l_inv = Money::new(local_invoiced_val, l_ccy).rounded();
+        let l_imb = l_inv.checked_sub(l_recv)?.rounded();
+        Some(EkbeLocalCurrencySummary {
+            currency: l_ccy,
+            net_received_value: l_recv,
+            invoiced_value: l_inv,
+            gr_ir_imbalance_value: l_imb,
+            row_count: local_row_count,
+        })
+    } else {
+        None
+    };
 
     Ok(PoExecutionState {
         po_number,
@@ -285,6 +530,8 @@ pub fn reconcile_ekbe_history(
         is_over_billed,
         has_gr_ir_imbalance,
         timeline,
+        local_currency_summary,
+        mixed_currency_rows,
     })
 }
 
@@ -690,4 +937,188 @@ pub fn select_eord_source(
         "all EORD source-list vendors for part '{}' in plant '{}' are blocked (NOTKZ='X')",
         part_id, plant
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::po::{PoLine, PoStatus, ProcurementEngine, PurchaseOrder};
+    use bomcad_erp_core::{Actor, CompanyCode, InMemoryEventStore, Unit};
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    fn dec(s: &str) -> Decimal {
+        s.parse::<Decimal>().unwrap()
+    }
+
+    #[test]
+    fn reconcile_ekbe_handles_mixed_waers_and_hwaer_without_currency_mismatch() {
+        // PO in USD @ $100/ea; GR row comes in USD (WRBTR), IR row arrives in EUR (DMBTR/HWAER).
+        let rows = vec![
+            EkbeHistoryRow {
+                po_number: "4500000101".into(),
+                po_line: "00010".into(),
+                doc_number: "5000000010".into(),
+                doc_year: 2026,
+                doc_item: "0001".into(),
+                vgabe: "1".into(),
+                bwart: Some("101".into()),
+                shkzg: "S".into(),
+                posting_date: d(2026, 3, 10),
+                qty: dec("10"),
+                raw_amount: dec("1000.00"),
+                currency: Currency::USD,
+                tcurx_currdec: None,
+            },
+            EkbeHistoryRow {
+                po_number: "4500000101".into(),
+                po_line: "00010".into(),
+                doc_number: "5105600022".into(),
+                doc_year: 2026,
+                doc_item: "0001".into(),
+                vgabe: "2".into(),
+                bwart: None,
+                shkzg: "S".into(),
+                posting_date: d(2026, 3, 12),
+                qty: dec("10"),
+                raw_amount: dec("920.00"),
+                currency: Currency::EUR,
+                tcurx_currdec: None,
+            },
+        ];
+
+        let state = reconcile_ekbe_history(
+            "4500000101",
+            "00010",
+            dec("10"),
+            Money::new(dec("100.00"), Currency::USD),
+            &rows,
+        )
+        .expect("mixed WAERS/HWAER rows must NOT fail with CurrencyMismatch");
+
+        assert_eq!(state.currency, Currency::USD);
+        assert_eq!(state.mixed_currency_rows, 1);
+        assert_eq!(state.net_received_value.amount, dec("1000.00"));
+        assert_eq!(state.invoiced_value.amount, dec("1000.00"));
+        assert!(!state.has_gr_ir_imbalance);
+        let local = state.local_currency_summary.as_ref().expect("local EUR summary");
+        assert_eq!(local.currency, Currency::EUR);
+        assert_eq!(local.invoiced_value.amount, dec("920.00"));
+        assert_eq!(state.timeline[1].local_signed_amount, Some(Money::new(dec("920.00"), Currency::EUR)));
+
+        // V2 with explicit WRBTR (USD) + DMBTR (EUR) on BOTH rows
+        let v2_rows = vec![
+            EkbeHistoryRowV2 {
+                po_number: "4500000101".into(),
+                po_line: "00010".into(),
+                doc_number: "5000000010".into(),
+                doc_year: 2026,
+                doc_item: "0001".into(),
+                vgabe: "1".into(),
+                bwart: Some("101".into()),
+                shkzg: "S".into(),
+                posting_date: d(2026, 3, 10),
+                qty: dec("10"),
+                doc_amount: Some(dec("1000.00")),
+                doc_currency: Some(Currency::USD),
+                doc_tcurx_currdec: None,
+                local_amount: Some(dec("920.00")),
+                local_currency: Some(Currency::EUR),
+                local_tcurx_currdec: None,
+            },
+            EkbeHistoryRowV2 {
+                po_number: "4500000101".into(),
+                po_line: "00010".into(),
+                doc_number: "5105600022".into(),
+                doc_year: 2026,
+                doc_item: "0001".into(),
+                vgabe: "2".into(),
+                bwart: None,
+                shkzg: "S".into(),
+                posting_date: d(2026, 3, 12),
+                qty: dec("10"),
+                doc_amount: Some(dec("1050.00")),
+                doc_currency: Some(Currency::USD),
+                doc_tcurx_currdec: None,
+                local_amount: Some(dec("966.00")),
+                local_currency: Some(Currency::EUR),
+                local_tcurx_currdec: None,
+            },
+        ];
+        let v2 = reconcile_ekbe_history_v2(
+            "4500000101",
+            "00010",
+            dec("10"),
+            Money::new(dec("100.00"), Currency::USD),
+            &v2_rows,
+        )
+        .unwrap();
+        assert_eq!(v2.gr_ir_imbalance_value.amount, dec("50.00"));
+        assert_eq!(
+            v2.local_currency_summary.unwrap().gr_ir_imbalance_value.amount,
+            dec("46.00")
+        );
+    }
+
+    #[test]
+    fn procurement_engine_reschedules_and_cancels_po_with_replay_parity() {
+        let store = InMemoryEventStore::new();
+        let actor = Actor::system_admin("buyer-1");
+        let co = CompanyCode::new("US01");
+        let pl = PlantId::new("P-US01");
+
+        let mut po = PurchaseOrder::draft(
+            "PO-RESCHED-1",
+            co.clone(),
+            pl,
+            VendorId::new("V-ALUM"),
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            None,
+            vec![PoLine {
+                line_no: 1,
+                part_id: PartId::new("BAR-7075"),
+                description: "7075-T6 Bar".into(),
+                ordered_qty: dec("20"),
+                received_qty: Decimal::ZERO,
+                invoiced_qty: Decimal::ZERO,
+                unit: Unit::Ea,
+                unit_price: dec("55.00"),
+                weight_kg_per_unit: None,
+                wbs_id: None,
+                expected_delivery: Some(d(2026, 4, 10)),
+            }],
+            &actor,
+            &store,
+            "test",
+        )
+        .unwrap();
+        po.approve(&actor, &store, "test").unwrap();
+
+        let engine = ProcurementEngine::new("test");
+        let (resched, ev) = engine
+            .reschedule_po_all_lines(
+                &store,
+                &co,
+                "PO-RESCHED-1",
+                d(2026, 4, 24),
+                "Mill heat delay +14d",
+                &actor,
+            )
+            .unwrap();
+        assert_eq!(ev.event_type, "po.rescheduled");
+        assert_eq!(resched.lines[0].expected_delivery, Some(d(2026, 4, 24)));
+
+        let replayed = PurchaseOrder::replay_from_store_for_company(&store, &co, "PO-RESCHED-1").unwrap();
+        assert_eq!(replayed.lines[0].expected_delivery, Some(d(2026, 4, 24)));
+
+        let (cancelled, cancel_ev) = engine
+            .cancel_po(&store, &co, "PO-RESCHED-1", "Switched to alternate vendor", &actor)
+            .unwrap();
+        assert_eq!(cancel_ev.event_type, "po.cancelled");
+        assert_eq!(cancelled.status, PoStatus::Cancelled);
+    }
 }

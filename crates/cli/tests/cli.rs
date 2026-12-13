@@ -409,7 +409,12 @@ fn mcp_speaks_json_rpc_on_stdio() {
             "books_bills", "books_bank_lines", "books_1099", "books_job_profitability",
             "master_search", "proposals_list",
             "propose_bank_categorizations", "propose_vendor_bill", "propose_quote", "propose_batch_invoices",
-            "propose_po", "propose_build", "propose_journal", "propose_eco"
+            "propose_po", "propose_build", "propose_journal", "propose_eco",
+            "cnc_analyze_part", "cnc_analyze_gcode", "remnants_list", "quote_matrix_evaluate",
+            "work_order_costing", "quality_coc_status", "eco_blast_radius",
+            "mrp_md04", "mrp_md07", "mrp_pegging",
+            "propose_mrp_reschedule", "propose_stock_transfer", "propose_bom_substitute",
+            "hana_coverage", "hana_lineage", "hana_search_extensions", "hana_compare_source"
         ]
     );
     let reply = &lines[2]["result"];

@@ -182,3 +182,81 @@ impl WorkCenter {
         self.calendar.is_working_day(date)
     }
 }
+
+fn default_machine_count() -> u32 {
+    1
+}
+
+fn default_shifts_per_day() -> u8 {
+    1
+}
+
+/// Optional capacity, overflow-routing, and setup-rate extensions for a [`WorkCenter`], stored in
+/// side-maps (`OpsEngine::wc_extensions` / `ApsConfig::wc_extensions`) per R9 so [`WorkCenter`]
+/// struct literals across the workspace remain unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkCenterExtensions {
+    /// Alternate overflow work center ID used by APS finite leveling when this work center hits
+    /// capacity or experiences a maintenance outage (e.g. `VF-2SS` -> `VF-3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_wc_id: Option<String>,
+    /// Number of parallel identical machines in this work center pool (default `1`).
+    #[serde(default = "default_machine_count")]
+    pub machine_count: u32,
+    /// Number of operating shifts per working day (default `1`).
+    #[serde(default = "default_shifts_per_day")]
+    pub shifts_per_day: u8,
+    /// Optional dedicated setup labor hourly rate (e.g. senior CNC programmer/setup tech rate
+    /// distinct from operator run rate `WorkCenter::labor_rate_per_hr`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub setup_rate_per_hr: Option<Decimal>,
+}
+
+impl Default for WorkCenterExtensions {
+    fn default() -> Self {
+        Self {
+            alternate_wc_id: None,
+            machine_count: 1,
+            shifts_per_day: 1,
+            setup_rate_per_hr: None,
+        }
+    }
+}
+
+impl WorkCenterExtensions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_alternate_wc(mut self, alternate_wc_id: impl Into<String>) -> Self {
+        self.alternate_wc_id = Some(alternate_wc_id.into());
+        self
+    }
+
+    pub fn with_machine_count(mut self, machine_count: u32) -> Self {
+        self.machine_count = machine_count.max(1);
+        self
+    }
+
+    pub fn with_shifts_per_day(mut self, shifts_per_day: u8) -> Self {
+        self.shifts_per_day = shifts_per_day.max(1);
+        self
+    }
+
+    pub fn with_setup_rate_per_hr(mut self, setup_rate_per_hr: Decimal) -> Self {
+        self.setup_rate_per_hr = Some(setup_rate_per_hr);
+        self
+    }
+
+    /// Scales a base single-machine single-shift `daily_capacity_minutes` by
+    /// `machine_count.max(1) * shifts_per_day.max(1)`.
+    pub fn effective_daily_capacity_minutes(&self, base_daily_capacity_minutes: u32) -> u32 {
+        base_daily_capacity_minutes
+            .saturating_mul(self.machine_count.max(1))
+            .saturating_mul(u32::from(self.shifts_per_day.max(1)))
+    }
+}

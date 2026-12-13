@@ -12,12 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::costing::{compute_job_costing_sheet, compute_job_costing_sheet_with_quote, JobCostingSheet};
 use crate::routing::{Routing, RoutingId, SubcontractOperation};
-use crate::work_center::{WorkCenter, WorkCenterId};
+use crate::work_center::{WorkCenter, WorkCenterExtensions, WorkCenterId};
 use crate::work_order::{
     ComponentReservation, KitIssueLine, OperationConfirmation, OperationConfirmationInput,
     OutsideProcessReceiptInput, OutsideProcessRecord, OutsideProcessSendInput, RemnantReturnInput,
     RemnantReturnRecord, ReplacementMaterialRequirement, ScrapAndRemakeInput, ScrapRemakeRecord,
-    WorkOrder, WorkOrderId, WorkOrderRemakeSummary, WorkOrderStatus,
+    WorkOrder, WorkOrderCancellation, WorkOrderEcoHold, WorkOrderId, WorkOrderRemakeSummary,
+    WorkOrderRescheduleRecord, WorkOrderStatus,
 };
 
 /// Input payload to create a new planned [`WorkOrder`].
@@ -107,6 +108,8 @@ struct WoOperationConfirmedPayload {
     #[serde(with = "rust_decimal::serde::str")]
     functional_wip_delta: Decimal,
     journal_entry_id: Option<String>,
+    #[serde(default)]
+    is_final_op: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +151,29 @@ pub struct ScrapRemakeOutcome {
 struct WoClosedPayload {
     work_order_id: WorkOrderId,
     close_date: NaiveDate,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WoRescheduledPayload {
+    record: WorkOrderRescheduleRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WoCancelledPayload {
+    cancellation: WorkOrderCancellation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WoEcoHoldPlacedPayload {
+    hold: WorkOrderEcoHold,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WoEcoHoldReleasedPayload {
+    work_order_id: WorkOrderId,
+    eco_id: String,
+    released_date: NaiveDate,
+    released_by: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,9 +223,15 @@ struct StagedKitIssue {
 pub struct OpsEngine {
     pub writer_id: String,
     work_centers: BTreeMap<WorkCenterId, WorkCenter>,
+    /// R9 side-map of per-work-center extensions (alternate overflow WC, machine count,
+    /// shifts/day, dedicated setup rate) keyed by `WorkCenterId::as_str()`.
+    pub wc_extensions: BTreeMap<String, WorkCenterExtensions>,
     routings: BTreeMap<RoutingId, Routing>,
     subcontract_ops: BTreeMap<(RoutingId, u32), SubcontractOperation>,
     orders: BTreeMap<WorkOrderId, WorkOrder>,
+    cancelled_orders: BTreeMap<WorkOrderId, WorkOrderCancellation>,
+    reschedule_history: BTreeMap<WorkOrderId, Vec<WorkOrderRescheduleRecord>>,
+    eco_holds: BTreeMap<WorkOrderId, WorkOrderEcoHold>,
     qty_remake: BTreeMap<WorkOrderId, Decimal>,
     scrap_remake_records: BTreeMap<WorkOrderId, Vec<ScrapRemakeRecord>>,
     remnant_returns: BTreeMap<WorkOrderId, Vec<RemnantReturnRecord>>,
@@ -214,9 +246,13 @@ impl OpsEngine {
         Self {
             writer_id: writer_id.into(),
             work_centers: BTreeMap::new(),
+            wc_extensions: BTreeMap::new(),
             routings: BTreeMap::new(),
             subcontract_ops: BTreeMap::new(),
             orders: BTreeMap::new(),
+            cancelled_orders: BTreeMap::new(),
+            reschedule_history: BTreeMap::new(),
+            eco_holds: BTreeMap::new(),
             qty_remake: BTreeMap::new(),
             scrap_remake_records: BTreeMap::new(),
             remnant_returns: BTreeMap::new(),
@@ -231,6 +267,49 @@ impl OpsEngine {
         wc.validate()?;
         self.work_centers.insert(wc.id.clone(), wc);
         Ok(())
+    }
+
+    /// Registers capacity/overflow/setup-rate extensions for `work_center_id`.
+    pub fn register_work_center_extensions(
+        &mut self,
+        work_center_id: impl Into<String>,
+        extensions: WorkCenterExtensions,
+    ) -> ErpResult<()> {
+        if let Some(setup_rate) = extensions.setup_rate_per_hr
+            && setup_rate < Decimal::ZERO
+        {
+            return Err(ErpError::Validation(
+                "setup_rate_per_hr cannot be negative".into(),
+            ));
+        }
+        self.wc_extensions.insert(work_center_id.into(), extensions);
+        Ok(())
+    }
+
+    pub fn work_center_extensions(&self, work_center_id: &str) -> Option<&WorkCenterExtensions> {
+        self.wc_extensions.get(work_center_id)
+    }
+
+    pub fn is_order_cancelled(&self, work_order_id: &WorkOrderId) -> bool {
+        self.cancelled_orders.contains_key(work_order_id)
+    }
+
+    pub fn cancellation_for(&self, work_order_id: &WorkOrderId) -> Option<&WorkOrderCancellation> {
+        self.cancelled_orders.get(work_order_id)
+    }
+
+    pub fn eco_hold_for(&self, work_order_id: &WorkOrderId) -> Option<&WorkOrderEcoHold> {
+        self.eco_holds.get(work_order_id)
+    }
+
+    pub fn reschedule_history_for(
+        &self,
+        work_order_id: &WorkOrderId,
+    ) -> &[WorkOrderRescheduleRecord] {
+        self.reschedule_history
+            .get(work_order_id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
     }
 
     pub fn register_routing(&mut self, routing: Routing) -> ErpResult<()> {
@@ -987,6 +1066,12 @@ impl OpsEngine {
                 order.status
             )));
         }
+        if let Some(hold) = self.eco_holds.get(work_order_id) {
+            return Err(ErpError::Validation(format!(
+                "work order '{work_order_id}' is on ECO stop-work hold '{}' ({})",
+                hold.eco_id, hold.reason
+            )));
+        }
         if input.actual_setup_minutes < Decimal::ZERO
             || input.actual_run_minutes < Decimal::ZERO
             || input.actual_labor_minutes < Decimal::ZERO
@@ -1002,6 +1087,10 @@ impl OpsEngine {
         let routing = self.routings.get(&order.routing_id).ok_or_else(|| {
             ErpError::NotFound(format!("routing '{}' not found", order.routing_id))
         })?;
+        let is_final_op = routing
+            .operations
+            .last()
+            .is_some_and(|last| last.seq == input.seq);
         let op = routing.operation(input.seq).ok_or_else(|| {
             ErpError::NotFound(format!(
                 "operation seq {} not found on routing '{}'",
@@ -1018,11 +1107,33 @@ impl OpsEngine {
             });
         }
 
-        let labor_cost = WorkCenter::checked_cost_for_minutes(
-            input.actual_labor_minutes,
-            wc.labor_rate_per_hr,
-            order.currency,
-        )?;
+        let labor_cost = if let Some(setup_rate) = self
+            .wc_extensions
+            .get(wc.id.as_str())
+            .and_then(|ext| ext.setup_rate_per_hr)
+        {
+            let setup_min = input.actual_setup_minutes.min(input.actual_labor_minutes);
+            let run_labor_min = input.actual_labor_minutes - setup_min;
+            let setup_cost =
+                WorkCenter::checked_cost_for_minutes(setup_min, setup_rate, order.currency)?;
+            let run_cost = WorkCenter::checked_cost_for_minutes(
+                run_labor_min,
+                wc.labor_rate_per_hr,
+                order.currency,
+            )?;
+            setup_cost.checked_add(run_cost).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' labor cost numeric overflow",
+                    order.id
+                ))
+            })?
+        } else {
+            WorkCenter::checked_cost_for_minutes(
+                input.actual_labor_minutes,
+                wc.labor_rate_per_hr,
+                order.currency,
+            )?
+        };
         let machine_cost = WorkCenter::checked_cost_for_minutes(
             input.actual_machine_minutes,
             wc.machine_rate_per_hr,
@@ -1102,6 +1213,9 @@ impl OpsEngine {
             operator_id: actor.id.clone(),
         };
         updated.confirmations.push(confirmation.clone());
+        if is_final_op {
+            updated.completed_qty = updated.confirmed_good_qty_for_op(input.seq);
+        }
 
         let mut je_lines = Vec::new();
         let mut fn_wip_delta = Decimal::ZERO;
@@ -1254,6 +1368,7 @@ impl OpsEngine {
                 confirmation,
                 functional_wip_delta: fn_wip_delta,
                 journal_entry_id: je_id,
+                is_final_op,
             })?,
         );
         if let Some(je) = journal_entries.first_mut() {
@@ -1314,6 +1429,12 @@ impl OpsEngine {
             return Err(ErpError::Validation(format!(
                 "work order '{work_order_id}' cannot be completed in status {:?}",
                 order.status
+            )));
+        }
+        if let Some(hold) = self.eco_holds.get(work_order_id) {
+            return Err(ErpError::Validation(format!(
+                "work order '{work_order_id}' cannot be completed while on ECO stop-work hold '{}' ({})",
+                hold.eco_id, hold.reason
             )));
         }
         if input.good_qty < Decimal::ZERO {
@@ -1463,15 +1584,7 @@ impl OpsEngine {
             &format!("Mfg usage/rate variance on {}", updated.id),
         );
 
-        updated.completed_qty = updated
-            .completed_qty
-            .checked_add(input.good_qty)
-            .ok_or_else(|| {
-                ErpError::Validation(format!(
-                    "work order '{}' completed_qty numeric overflow",
-                    updated.id
-                ))
-            })?;
+        updated.completed_qty = input.good_qty;
         updated.actual_finish = Some(input.completion_date);
         updated.status = WorkOrderStatus::Completed;
         updated.wip_completed_fg_cost = updated
@@ -2549,7 +2662,257 @@ impl OpsEngine {
         })
     }
 
-    /// Rebuilds all work order states deterministically by replaying `wo.*` events from `store`.
+    /// Reschedules an open work order's `planned_start` and `planned_due` dates and emits
+    /// `wo.rescheduled`.
+    pub fn reschedule_work_order(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        work_order_id: &WorkOrderId,
+        new_planned_start: NaiveDate,
+        new_planned_due: NaiveDate,
+        reason: impl Into<String>,
+    ) -> ErpResult<WorkOrderOutcome> {
+        let order = self.orders.get(work_order_id).ok_or_else(|| {
+            ErpError::NotFound(format!("work order '{work_order_id}' not found"))
+        })?;
+        Authorizer::check(
+            actor,
+            Permission::ReleaseProduction,
+            &order.company,
+            Some(&order.plant),
+        )?;
+        if !order.status.is_open_for_scheduling() {
+            return Err(ErpError::Validation(format!(
+                "work order '{work_order_id}' cannot be rescheduled in status {:?}",
+                order.status
+            )));
+        }
+        if new_planned_due < new_planned_start {
+            return Err(ErpError::Validation(format!(
+                "work order '{work_order_id}' new_planned_due ({new_planned_due}) precedes new_planned_start ({new_planned_start})"
+            )));
+        }
+
+        let record = WorkOrderRescheduleRecord {
+            work_order_id: order.id.clone(),
+            previous_planned_start: order.planned_start,
+            previous_planned_due: order.planned_due,
+            new_planned_start,
+            new_planned_due,
+            reason: reason.into(),
+            rescheduled_by: actor.id.clone(),
+        };
+
+        let mut updated = order.clone();
+        updated.planned_start = new_planned_start;
+        updated.planned_due = new_planned_due;
+
+        let ev = EventEnvelope::new(
+            updated.company.clone(),
+            Some(updated.plant.clone()),
+            actor.id.clone(),
+            self.writer_id.clone(),
+            "wo",
+            updated.id.as_str(),
+            "wo.rescheduled",
+            serde_json::to_value(WoRescheduledPayload {
+                record: record.clone(),
+            })?,
+        );
+        let appended = store.append(&[ev])?;
+        self.orders.insert(updated.id.clone(), updated.clone());
+        self.reschedule_history
+            .entry(updated.id.clone())
+            .or_default()
+            .push(record);
+
+        Ok(WorkOrderOutcome {
+            order: updated,
+            journal_entries: Vec::new(),
+            events: appended,
+        })
+    }
+
+    /// Cancels an open work order (`Planned`, `Released`, `Kitted`, or `InProgress` with zero
+    /// unsettled WIP and zero WIP at subcontractor), closes it (`WorkOrderStatus::Closed`),
+    /// records cancellation metadata in `cancelled_orders`, and emits `wo.cancelled`.
+    pub fn cancel_work_order(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        work_order_id: &WorkOrderId,
+        cancelled_date: NaiveDate,
+        reason: impl Into<String>,
+    ) -> ErpResult<WorkOrderOutcome> {
+        let order = self.orders.get(work_order_id).ok_or_else(|| {
+            ErpError::NotFound(format!("work order '{work_order_id}' not found"))
+        })?;
+        Authorizer::check(
+            actor,
+            Permission::ReleaseProduction,
+            &order.company,
+            Some(&order.plant),
+        )?;
+        if !order.status.is_open_for_scheduling() {
+            return Err(ErpError::Validation(format!(
+                "work order '{work_order_id}' cannot be cancelled in status {:?}",
+                order.status
+            )));
+        }
+        let wip_tx = order.checked_current_wip_balance()?;
+        if !wip_tx.is_zero() || !order.wip_functional_balance.is_zero() {
+            return Err(ErpError::Validation(format!(
+                "work order '{work_order_id}' has unsettled WIP balance ({wip_tx} tx / {} fn); return material or relieve WIP before cancelling",
+                order.wip_functional_balance
+            )));
+        }
+        let sub_wip = self.wip_at_subcontractor_balance(work_order_id);
+        if !sub_wip.is_zero() {
+            return Err(ErpError::Validation(format!(
+                "work order '{work_order_id}' has unsettled WIP at subcontractor ({sub_wip} on 1315); receive or clear before cancelling"
+            )));
+        }
+
+        let cancellation = WorkOrderCancellation {
+            work_order_id: order.id.clone(),
+            cancelled_date,
+            reason: reason.into(),
+            actor_id: actor.id.clone(),
+        };
+
+        let mut updated = order.clone();
+        updated.status = WorkOrderStatus::Closed;
+
+        let ev = EventEnvelope::new(
+            updated.company.clone(),
+            Some(updated.plant.clone()),
+            actor.id.clone(),
+            self.writer_id.clone(),
+            "wo",
+            updated.id.as_str(),
+            "wo.cancelled",
+            serde_json::to_value(WoCancelledPayload {
+                cancellation: cancellation.clone(),
+            })?,
+        );
+        let appended = store.append(&[ev])?;
+        self.orders.insert(updated.id.clone(), updated.clone());
+        self.cancelled_orders.insert(updated.id.clone(), cancellation);
+        self.eco_holds.remove(&updated.id);
+
+        Ok(WorkOrderOutcome {
+            order: updated,
+            journal_entries: Vec::new(),
+            events: appended,
+        })
+    }
+
+    /// Places an ECO Stop-Work Hold on an open work order (`wo.eco_hold_placed`), blocking
+    /// operation confirmations and order completion until released.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_eco_hold(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        work_order_id: &WorkOrderId,
+        eco_id: impl Into<String>,
+        reason: impl Into<String>,
+        placed_date: NaiveDate,
+        nc_stale: bool,
+    ) -> ErpResult<WorkOrderOutcome> {
+        let order = self.orders.get(work_order_id).ok_or_else(|| {
+            ErpError::NotFound(format!("work order '{work_order_id}' not found"))
+        })?;
+        Authorizer::check(
+            actor,
+            Permission::ReleaseProduction,
+            &order.company,
+            Some(&order.plant),
+        )?;
+        if !order.status.is_open_for_scheduling() {
+            return Err(ErpError::Validation(format!(
+                "work order '{work_order_id}' cannot be placed on ECO hold in status {:?}",
+                order.status
+            )));
+        }
+
+        let hold = WorkOrderEcoHold {
+            work_order_id: order.id.clone(),
+            eco_id: eco_id.into(),
+            reason: reason.into(),
+            placed_date,
+            placed_by: actor.id.clone(),
+            nc_stale,
+        };
+        let ev = EventEnvelope::new(
+            order.company.clone(),
+            Some(order.plant.clone()),
+            actor.id.clone(),
+            self.writer_id.clone(),
+            "wo",
+            order.id.as_str(),
+            "wo.eco_hold_placed",
+            serde_json::to_value(WoEcoHoldPlacedPayload { hold: hold.clone() })?,
+        );
+        let appended = store.append(&[ev])?;
+        let snapshot = order.clone();
+        self.eco_holds.insert(order.id.clone(), hold);
+
+        Ok(WorkOrderOutcome {
+            order: snapshot,
+            journal_entries: Vec::new(),
+            events: appended,
+        })
+    }
+
+    /// Releases an active ECO Stop-Work Hold on `work_order_id` (`wo.eco_hold_released`).
+    pub fn release_eco_hold(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        work_order_id: &WorkOrderId,
+        released_date: NaiveDate,
+    ) -> ErpResult<WorkOrderOutcome> {
+        let order = self.orders.get(work_order_id).ok_or_else(|| {
+            ErpError::NotFound(format!("work order '{work_order_id}' not found"))
+        })?;
+        Authorizer::check(
+            actor,
+            Permission::ReleaseProduction,
+            &order.company,
+            Some(&order.plant),
+        )?;
+        let hold = self.eco_holds.get(work_order_id).ok_or_else(|| {
+            ErpError::NotFound(format!(
+                "work order '{work_order_id}' does not have an active ECO hold"
+            ))
+        })?;
+        let ev = EventEnvelope::new(
+            order.company.clone(),
+            Some(order.plant.clone()),
+            actor.id.clone(),
+            self.writer_id.clone(),
+            "wo",
+            order.id.as_str(),
+            "wo.eco_hold_released",
+            serde_json::to_value(WoEcoHoldReleasedPayload {
+                work_order_id: order.id.clone(),
+                eco_id: hold.eco_id.clone(),
+                released_date,
+                released_by: actor.id.clone(),
+            })?,
+        );
+        let appended = store.append(&[ev])?;
+        let snapshot = order.clone();
+        self.eco_holds.remove(work_order_id);
+
+        Ok(WorkOrderOutcome {
+            order: snapshot,
+            journal_entries: Vec::new(),
+            events: appended,
+        })
+    }
     pub fn replay_orders_from_store(
         &mut self,
         store: &dyn EventStore,
@@ -2561,6 +2924,10 @@ impl OpsEngine {
             ..Default::default()
         })?;
         let mut replayed_orders: BTreeMap<WorkOrderId, WorkOrder> = BTreeMap::new();
+        let mut replayed_cancelled: BTreeMap<WorkOrderId, WorkOrderCancellation> = BTreeMap::new();
+        let mut replayed_reschedules: BTreeMap<WorkOrderId, Vec<WorkOrderRescheduleRecord>> =
+            BTreeMap::new();
+        let mut replayed_eco_holds: BTreeMap<WorkOrderId, WorkOrderEcoHold> = BTreeMap::new();
         let mut replayed_qty_remake: BTreeMap<WorkOrderId, Decimal> = BTreeMap::new();
         let mut replayed_scrap_remakes: BTreeMap<WorkOrderId, Vec<ScrapRemakeRecord>> =
             BTreeMap::new();
@@ -2734,7 +3101,11 @@ impl OpsEngine {
                                     o.id
                                 ))
                             })?;
+                        let conf_seq = p.confirmation.seq;
                         o.confirmations.push(p.confirmation);
+                        if p.is_final_op {
+                            o.completed_qty = o.confirmed_good_qty_for_op(conf_seq);
+                        }
                     }
                 }
                 "wo.scrapped" => {
@@ -2756,14 +3127,7 @@ impl OpsEngine {
                             &mut replayed_journal_seq,
                             p.journal_entry_id.as_deref(),
                         );
-                        o.completed_qty = o.completed_qty.checked_add(p.good_qty).ok_or_else(
-                            || {
-                                ErpError::Validation(format!(
-                                    "replay overflow on work order '{}' completed_qty",
-                                    o.id
-                                ))
-                            },
-                        )?;
+                        o.completed_qty = p.good_qty;
                         o.actual_finish = Some(p.completion_date);
                         o.status = WorkOrderStatus::Completed;
                         o.wip_completed_fg_cost = o
@@ -2985,10 +3349,82 @@ impl OpsEngine {
                         o.status = WorkOrderStatus::Closed;
                     }
                 }
+                "wo.rescheduled" => {
+                    let Ok(p) = serde_json::from_value::<WoRescheduledPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if p.record.work_order_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
+                    if let Some(o) = replayed_orders.get_mut(&p.record.work_order_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
+                        o.planned_start = p.record.new_planned_start;
+                        o.planned_due = p.record.new_planned_due;
+                        replayed_reschedules
+                            .entry(o.id.clone())
+                            .or_default()
+                            .push(p.record);
+                    }
+                }
+                "wo.cancelled" => {
+                    let Ok(p) = serde_json::from_value::<WoCancelledPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if p.cancellation.work_order_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
+                    if let Some(o) = replayed_orders.get_mut(&p.cancellation.work_order_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
+                        o.status = WorkOrderStatus::Closed;
+                        replayed_eco_holds.remove(&o.id);
+                        replayed_cancelled.insert(o.id.clone(), p.cancellation);
+                    }
+                }
+                "wo.eco_hold_placed" => {
+                    let Ok(p) =
+                        serde_json::from_value::<WoEcoHoldPlacedPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if p.hold.work_order_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
+                    if let Some(o) = replayed_orders.get(&p.hold.work_order_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
+                        replayed_eco_holds.insert(o.id.clone(), p.hold);
+                    }
+                }
+                "wo.eco_hold_released" => {
+                    let Ok(p) =
+                        serde_json::from_value::<WoEcoHoldReleasedPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if p.work_order_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
+                    if let Some(o) = replayed_orders.get(&p.work_order_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
+                        replayed_eco_holds.remove(&o.id);
+                    }
+                }
                 _ => {}
             }
         }
         self.orders = replayed_orders;
+        self.cancelled_orders = replayed_cancelled;
+        self.reschedule_history = replayed_reschedules;
+        self.eco_holds = replayed_eco_holds;
         self.qty_remake = replayed_qty_remake;
         self.scrap_remake_records = replayed_scrap_remakes;
         self.remnant_returns = replayed_remnants;

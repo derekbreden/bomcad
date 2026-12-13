@@ -1,14 +1,23 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { bomcadApi } from "../api/client";
 import {
+  OFFLINE_DB_NAME,
+  OFFLINE_DB_VERSION,
+  ROUTE_CACHE_DB_NAME,
   clearOfflineQueue,
+  clearOfflineRouteCache,
   enqueueOfflineServiceVisit,
   flushOfflineQueue,
   listQueuedMutations,
+  loadOfflineRouteCache,
+  saveOfflineRouteCache,
 } from "./queue";
 
 describe("Offline IndexedDB PWA Queue (bomcad_offline_v1)", () => {
   afterEach(async () => {
+    vi.restoreAllMocks();
     await clearOfflineQueue();
+    await clearOfflineRouteCache();
   });
 
   it("queues offline field service visits with photo receipts and prevents duplicates idempotently", async () => {
@@ -85,5 +94,122 @@ describe("Offline IndexedDB PWA Queue (bomcad_offline_v1)", () => {
     expect(remaining[0].status).toBe("failed");
     expect(remaining[0].attempts).toBe(1);
     expect(remaining[0].lastError).toContain("503");
+  });
+
+  it("isolates queued items per tenant, normalizes C7 VisitAddOnLine, and keeps bomcad_offline_v1 strictly at version 1", async () => {
+    expect(OFFLINE_DB_NAME).toBe("bomcad_offline_v1");
+    expect(OFFLINE_DB_VERSION).toBe(1);
+    expect(ROUTE_CACHE_DB_NAME).toBe("bomcad_route_cache_v1");
+
+    await enqueueOfflineServiceVisit({
+      tenant: "greenline-lawn",
+      visitId: "VIS-A1",
+      routeId: "RTE-001",
+      propertyName: "Overland Park HOA",
+      visitDate: "2026-06-12",
+      status: "skipped_rain",
+      addOnLines: [{ description: "Leaf haul-off", amount: "25.00" }],
+    });
+    await enqueueOfflineServiceVisit({
+      tenant: "callahan-farm",
+      visitId: "VIS-B1",
+      routeId: "RTE-900",
+      propertyName: "South Quarter",
+      visitDate: "2026-06-12",
+    });
+
+    const lawnItems = await listQueuedMutations("greenline-lawn");
+    const farmItems = await listQueuedMutations("callahan-farm");
+    expect(lawnItems).toHaveLength(1);
+    expect(farmItems).toHaveLength(1);
+    expect(lawnItems[0].tenantSlug).toBe("greenline-lawn");
+    expect(lawnItems[0].payload.status).toBe("skipped_rain");
+    expect(lawnItems[0].payload.add_on_lines).toEqual([
+      { description: "Leaf haul-off", quantity: "1", unit_price: "25.00", taxable: false },
+    ]);
+
+    const sentIds: string[] = [];
+    const flushA = await flushOfflineQueue(async (item) => {
+      sentIds.push(item.id);
+    }, "greenline-lawn");
+    expect(flushA.flushed).toBe(1);
+    expect(sentIds).toEqual(["VIS-A1"]);
+    // Tenant B's queued visit must NOT be flushed or leaked by Tenant A's flush.
+    expect(await listQueuedMutations("callahan-farm")).toHaveLength(1);
+  });
+
+  it("routes default receipt attachments to books.receipts.ingest and visit_proof attachments to books.service.visits.attach_photo (C7)", async () => {
+    const calls: Array<{ url: string; idempotencyKey: string | null; body: Record<string, unknown> }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const headers = init?.headers as Headers | undefined;
+      calls.push({
+        url: String(input),
+        idempotencyKey: headers?.get("Idempotency-Key") ?? null,
+        body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {},
+      });
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const defaultReceiptVisit = await enqueueOfflineServiceVisit({
+      tenant: "greenline-lawn",
+      visitId: "VIS-REC-1",
+      routeId: "RTE-1",
+      propertyName: "Lot 1",
+      visitDate: "2026-06-12",
+      attachment: {
+        filename: "fuel.jpg",
+        mimeType: "image/jpeg",
+        sizeBytes: 120,
+        contentBase64: "AAAA",
+      },
+    });
+    await bomcadApi.deliverOfflineMutation(defaultReceiptVisit);
+
+    const proofVisit = await enqueueOfflineServiceVisit({
+      tenant: "greenline-lawn",
+      visitId: "VIS-PRF-1",
+      routeId: "RTE-2",
+      propertyName: "Lot 2",
+      visitDate: "2026-06-12",
+      attachmentKind: "visit_proof",
+      attachment: {
+        filename: "gate-closed.jpg",
+        mimeType: "image/jpeg",
+        sizeBytes: 240,
+        contentBase64: "BBBB",
+      },
+    });
+    await bomcadApi.deliverOfflineMutation(proofVisit);
+
+    expect(calls.map((c) => new URL(c.url).pathname)).toEqual([
+      "/api/v2/tenants/greenline-lawn/books/op/books.service.visits.record",
+      "/api/v2/tenants/greenline-lawn/books/op/books.receipts.ingest",
+      "/api/v2/tenants/greenline-lawn/books/op/books.service.visits.record",
+      "/api/v2/tenants/greenline-lawn/books/op/books.service.visits.attach_photo",
+    ]);
+    expect(calls[1].idempotencyKey).toBe("VIS-REC-1-receipt");
+    expect(calls[3].body).toEqual({
+      visit_id: "VIS-PRF-1",
+      filename: "gate-closed.jpg",
+      mime_type: "image/jpeg",
+      content_base64: "BBBB",
+    });
+  });
+
+  it("persists and loads tenant-scoped offline routes in separate bomcad_route_cache_v1 IDB", async () => {
+    await saveOfflineRouteCache(
+      "greenline-lawn",
+      [{ route_id: "RTE-KS-01", name: "Overland Park Friday" }],
+      [{ customer_id: "CUST-1", gate_code: "4812#", dog_warning: true }],
+    );
+
+    const loaded = await loadOfflineRouteCache("greenline-lawn");
+    expect(loaded).not.toBeNull();
+    expect(loaded?.routes).toHaveLength(1);
+    expect(loaded?.customers[0]?.gate_code).toBe("4812#");
+    expect(await loadOfflineRouteCache("other-tenant")).toBeNull();
   });
 });

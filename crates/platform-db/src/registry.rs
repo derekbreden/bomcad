@@ -369,6 +369,7 @@ impl TenantRegistry {
     /// - `manifest.json` (metadata + SHA-256 checksums of all entries)
     /// - `workspace.sqlite` (atomic WAL-consolidated `VACUUM INTO` snapshot)
     /// - `events.jsonl` (Git-traceable canonical rebuild log)
+    /// - `attachments/**`, `books_vaults/**`, `files/**`, and `vault_credentials.json` (when present)
     pub fn backup_tenant(
         &self,
         slug: &str,
@@ -406,9 +407,35 @@ impl TenantRegistry {
         let _ = fs::remove_file(&jsonl_path);
         let (sqlite_bytes, jsonl_bytes) = snap_res?;
 
+        let mut extra_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for dir_name in ["attachments", "books_vaults", "files"] {
+            let sub_root = tenant_dir.join(dir_name);
+            if sub_root.exists() {
+                collect_backup_tree(&tenant_dir, &sub_root, dir_name, &mut extra_files)?;
+            }
+        }
+        let creds_path = tenant_dir.join("vault_credentials.json");
+        match fs::symlink_metadata(&creds_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(ErpError::Validation(format!(
+                        "symlink or non-regular file rejected during backup: '{}'",
+                        creds_path.display()
+                    )));
+                }
+                extra_files.insert("vault_credentials.json".to_string(), fs::read(&creds_path)?);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ErpError::Io(e)),
+        }
+
         let mut files_sha256 = BTreeMap::new();
         files_sha256.insert(TENANT_DB_FILENAME.to_string(), sha256_hex(&sqlite_bytes));
         files_sha256.insert("events.jsonl".to_string(), sha256_hex(&jsonl_bytes));
+        for (rel, bytes) in &extra_files {
+            validate_backup_entry_name(rel)?;
+            files_sha256.insert(rel.clone(), sha256_hex(bytes));
+        }
 
         let manifest = TenantBackupManifest {
             format_version: TENANT_BACKUP_FORMAT_VERSION,
@@ -423,11 +450,13 @@ impl TenantRegistry {
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
 
-        let entries: [(&str, &[u8]); 3] = [
-            ("manifest.json", &manifest_bytes),
-            (TENANT_DB_FILENAME, &sqlite_bytes),
-            ("events.jsonl", &jsonl_bytes),
-        ];
+        let mut entries: Vec<(&str, &[u8])> = Vec::with_capacity(3 + extra_files.len());
+        entries.push(("manifest.json", &manifest_bytes));
+        entries.push((TENANT_DB_FILENAME, &sqlite_bytes));
+        entries.push(("events.jsonl", &jsonl_bytes));
+        for (rel, bytes) in &extra_files {
+            entries.push((rel.as_str(), bytes.as_slice()));
+        }
         let archive_bytes = encode_tar_gz(&entries)?;
         let archive_sha256 = sha256_hex(&archive_bytes);
 
@@ -518,8 +547,57 @@ impl TenantRegistry {
             fs::create_dir(&dir)?;
         }
         set_private_dir_perms(&dir)?;
+        let canon_dir = fs::canonicalize(&dir)?;
+        if !canon_dir.starts_with(&self.canon_tenants_dir) {
+            return Err(ErpError::Validation(format!(
+                "restore target directory escapes registry boundary: '{}'",
+                dir.display()
+            )));
+        }
+
         fs::write(&db_path, sqlite_bytes)?;
         set_private_file_perms(&db_path)?;
+
+        // Restore verified extra tenant assets (attachments/**, books_vaults/**, files/**, vault_credentials.json).
+        for rel in manifest.files_sha256.keys() {
+            if rel == TENANT_DB_FILENAME || rel == "events.jsonl" {
+                continue;
+            }
+            if !is_allowed_restore_asset_path(rel) {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(ErpError::Validation(format!(
+                    "disallowed restore asset path '{rel}' in backup manifest"
+                )));
+            }
+            let Some(data) = extracted.get(rel) else {
+                continue;
+            };
+            let target_path = canon_dir.join(rel);
+            if let Some(parent) = target_path.parent() {
+                if !parent.exists() {
+                    fs::create_dir_all(parent)?;
+                }
+                let canon_parent = fs::canonicalize(parent)?;
+                if !canon_parent.starts_with(&canon_dir) {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(ErpError::Validation(format!(
+                        "restore path escapes tenant directory: '{rel}'"
+                    )));
+                }
+                // Harden all created subdirectories inside tenant dir.
+                let mut cur = canon_parent.as_path();
+                while cur != canon_dir && cur.starts_with(&canon_dir) {
+                    set_private_dir_perms(cur)?;
+                    match cur.parent() {
+                        Some(p) => cur = p,
+                        None => break,
+                    }
+                }
+            }
+            reject_symlink_path(&target_path, "restore asset file")?;
+            fs::write(&target_path, data)?;
+            set_private_file_perms(&target_path)?;
+        }
 
         let db = TenantDb::open_with_pool_size(&db_path, self.reader_pool_size)?;
         db.set_tenant_metadata(Some(target_slug), manifest.business_profile.as_deref())?;
@@ -655,13 +733,93 @@ fn sqlite_readonly_file_uri(path: &Path) -> String {
     }
 }
 
+fn is_allowed_restore_asset_path(rel: &str) -> bool {
+    rel == "vault_credentials.json"
+        || rel.starts_with("attachments/")
+        || rel.starts_with("books_vaults/")
+        || rel.starts_with("files/")
+}
+
+fn collect_backup_tree(
+    tenant_root: &Path,
+    cur_dir: &Path,
+    rel_prefix: &str,
+    out: &mut BTreeMap<String, Vec<u8>>,
+) -> ErpResult<()> {
+    let meta = fs::symlink_metadata(cur_dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(ErpError::Validation(format!(
+            "symlink or non-directory rejected during tenant backup: '{}'",
+            cur_dir.display()
+        )));
+    }
+    let canon_root = fs::canonicalize(tenant_root)?;
+    let canon_cur = fs::canonicalize(cur_dir)?;
+    if !canon_cur.starts_with(&canon_root) {
+        return Err(ErpError::Validation(format!(
+            "backup subtree escapes tenant directory: '{}'",
+            cur_dir.display()
+        )));
+    }
+    for entry in fs::read_dir(cur_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let entry_meta = fs::symlink_metadata(&path)?;
+        if entry_meta.file_type().is_symlink() {
+            return Err(ErpError::Validation(format!(
+                "symlink rejected during tenant backup: '{}'",
+                path.display()
+            )));
+        }
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if name.starts_with(".backup-")
+            || name.ends_with(".tmp")
+            || name.ends_with("-wal")
+            || name.ends_with("-shm")
+            || name.ends_with("-journal")
+        {
+            continue;
+        }
+        let rel = format!("{rel_prefix}/{name}");
+        if entry_meta.is_dir() {
+            collect_backup_tree(tenant_root, &path, &rel, out)?;
+        } else if entry_meta.is_file() {
+            validate_backup_entry_name(&rel)?;
+            out.insert(rel, fs::read(&path)?);
+        }
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Pure-Rust POSIX ustar TAR + RFC 1952/1951 GZIP Codec (Zero External Crates)
 // ============================================================================
 
+fn split_ustar_name(name: &str) -> ErpResult<(&str, &str)> {
+    if name.len() <= 100 {
+        return Ok(("", name));
+    }
+    // POSIX ustar splits long paths at '/' into prefix (<= 155 bytes) and name (<= 100 bytes).
+    for (idx, ch) in name.char_indices().rev() {
+        if ch == '/' {
+            let prefix = &name[..idx];
+            let suffix = &name[idx + 1..];
+            if !prefix.is_empty() && !suffix.is_empty() && prefix.len() <= 155 && suffix.len() <= 100
+            {
+                return Ok((prefix, suffix));
+            }
+        }
+    }
+    Err(ErpError::Validation(format!(
+        "archive entry path exceeds POSIX ustar limits: '{name}'"
+    )))
+}
+
 fn validate_backup_entry_name(name: &str) -> ErpResult<()> {
     if name.is_empty()
-        || name.len() > 100
+        || name.len() > 255
         || name.starts_with('/')
         || name.contains('\\')
         || name.contains('\0')
@@ -673,6 +831,7 @@ fn validate_backup_entry_name(name: &str) -> ErpResult<()> {
             "unsafe archive entry path '{name}'"
         )));
     }
+    let _ = split_ustar_name(name)?;
     Ok(())
 }
 
@@ -694,8 +853,9 @@ fn encode_ustar(files: &[(&str, &[u8])]) -> ErpResult<Vec<u8>> {
 
     for (name, data) in files {
         validate_backup_entry_name(name)?;
+        let (prefix, short_name) = split_ustar_name(name)?;
         let mut header = [0u8; 512];
-        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[..short_name.len()].copy_from_slice(short_name.as_bytes());
         write_octal(&mut header[100..108], 0o600);
         write_octal(&mut header[108..116], 0);
         write_octal(&mut header[116..124], 0);
@@ -705,6 +865,9 @@ fn encode_ustar(files: &[(&str, &[u8])]) -> ErpResult<Vec<u8>> {
         header[156] = b'0';
         header[257..263].copy_from_slice(b"ustar\0");
         header[263..265].copy_from_slice(b"00");
+        if !prefix.is_empty() {
+            header[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+        }
 
         let chksum: u32 = header.iter().map(|&b| b as u32).sum();
         let chk_str = format!("{chksum:06o}\0 ");
@@ -763,9 +926,19 @@ fn decode_ustar(tar: &[u8]) -> ErpResult<BTreeMap<String, Vec<u8>>> {
             .iter()
             .position(|&b| b == 0)
             .unwrap_or(100);
-        let name = std::str::from_utf8(&header[..name_end])
-            .map_err(|_| ErpError::Validation("invalid UTF-8 tar entry filename".into()))?
-            .to_string();
+        let short_name = std::str::from_utf8(&header[..name_end])
+            .map_err(|_| ErpError::Validation("invalid UTF-8 tar entry filename".into()))?;
+        let prefix_end = header[345..500]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(155);
+        let prefix = std::str::from_utf8(&header[345..345 + prefix_end])
+            .map_err(|_| ErpError::Validation("invalid UTF-8 tar entry prefix".into()))?;
+        let name = if prefix.is_empty() {
+            short_name.to_string()
+        } else {
+            format!("{prefix}/{short_name}")
+        };
         validate_backup_entry_name(&name)?;
 
         let size_raw = std::str::from_utf8(&header[124..136])

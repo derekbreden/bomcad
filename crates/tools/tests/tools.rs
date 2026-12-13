@@ -127,9 +127,15 @@ fn every_tool_is_described_read_only_and_closed() {
             "books_bills", "books_bank_lines", "books_1099", "books_job_profitability",
             "master_search", "proposals_list",
             "propose_bank_categorizations", "propose_vendor_bill", "propose_quote", "propose_batch_invoices",
-            "propose_po", "propose_build", "propose_journal", "propose_eco"
+            "propose_po", "propose_build", "propose_journal", "propose_eco",
+            "cnc_analyze_part", "cnc_analyze_gcode", "remnants_list", "quote_matrix_evaluate",
+            "work_order_costing", "quality_coc_status", "eco_blast_radius",
+            "mrp_md04", "mrp_md07", "mrp_pegging",
+            "propose_mrp_reschedule", "propose_stock_transfer", "propose_bom_substitute",
+            "hana_coverage", "hana_lineage", "hana_search_extensions", "hana_compare_source"
         ]
     );
+    assert_eq!(names.len(), 62);
     let documented = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("TOOLS.md")).unwrap();
     for tool in listed.as_array().unwrap() {
         let name = tool["name"].as_str().unwrap();
@@ -1699,8 +1705,10 @@ fn books_master_and_proposal_read_tools_work_end_to_end() {
             name: "Haas VF-2 3-Axis Mill".to_string(),
             daily_capacity_minutes: 480,
             shifts_per_day: 1,
+            machine_count: 1,
             labor_rate_per_hr: Decimal::from(45),
             machine_overhead_rate_per_hr: Decimal::from(65),
+            setup_rate_per_hr: None,
             alternate_wc_id: None,
             equipment_ids: vec![],
         };
@@ -2282,4 +2290,1195 @@ fn all_eight_propose_tools_validate_fail_closed_and_stage_into_tenant_db() {
     db.rebuild_projections().unwrap();
     let rebuilt_rows = db.query_proposals(&CompanyCode::new("US01"), Some("pending_approval")).unwrap();
     assert_eq!(rebuilt_rows, rows);
+}
+
+// ============================================================================
+// Wave 3A (BE-W3-B) Round 2 Unified v2 MCP End-to-End Tests
+// ============================================================================
+
+fn test_company_record(code: &str, name: &str) -> bomcad_master::CompanyRecord {
+    bomcad_master::CompanyRecord {
+        company_code: bomcad_erp_core::CompanyCode::new(code),
+        legal_name: name.into(),
+        business_profile: bomcad_master::BusinessProfile::CncJobShop,
+        base_currency: bomcad_erp_core::Currency::USD,
+        fiscal_year_start_month: 1,
+        tax_id: String::new(),
+        street: String::new(),
+        city: String::new(),
+        state: String::new(),
+        postal_code: String::new(),
+        country_iso2: "US".into(),
+        phone: None,
+        email: None,
+        website: None,
+        remit_to_note: None,
+        logo_base64: None,
+        show_barcode: false,
+        multi_entity_group_id: None,
+    }
+}
+
+fn test_plant_record(company: &str, plant_id: &str, name: &str, country: &str) -> bomcad_master::PlantRecord {
+    bomcad_master::PlantRecord {
+        plant_id: bomcad_erp_core::PlantId::new(plant_id),
+        company: bomcad_erp_core::CompanyCode::new(company),
+        name: name.into(),
+        address: bomcad_master::PostalAddress::default(),
+        country_iso2: country.into(),
+        timezone: "America/Chicago".into(),
+        calendar_code: "US".into(),
+    }
+}
+
+fn test_item_record(
+    company: &str,
+    id: &str,
+    name: &str,
+    kind: bomcad_master::ItemKind,
+    base_unit: bomcad_erp_core::Unit,
+    std_cost: rust_decimal::Decimal,
+) -> bomcad_master::ItemRecord {
+    bomcad_master::ItemRecord {
+        id: bomcad_erp_core::PartId::new(id),
+        company: bomcad_erp_core::CompanyCode::new(company),
+        sku: id.into(),
+        name: name.into(),
+        description: name.into(),
+        kind,
+        base_unit,
+        uom_conversions: vec![],
+        standard_unit_cost_6dp: std_cost,
+        default_sell_price: std_cost * rust_decimal::Decimal::from(2),
+        revenue_account: None,
+        cogs_account: None,
+        inventory_account: None,
+        service_tax_category: None,
+        cad_part_id: None,
+        cad_file: None,
+        cad_digest: None,
+        min_remaining_shelf_life_days: None,
+        total_shelf_life_days: None,
+        valuation_method: None,
+        plant_mrp: std::collections::BTreeMap::new(),
+    }
+}
+
+#[test]
+fn v2_mcp_propose_stage_and_execute_all_eight_on_single_tenant_db() {
+    use std::str::FromStr;
+    use std::sync::Arc;
+    use bomcad_books::{
+        AccountingBasis, ActionSignOff, BooksWorkspace, CreatePoV2Request, ImportStatementRequest,
+        OpeningBalanceLine, OpeningBalanceRequest, PoLineInput, ReceivePoRequest, StatementFormat,
+        create_purchase_order, financial_statements, import_statement, list_vendor_bills,
+        receive_purchase_order, record_opening_balances,
+    };
+    use bomcad_copilots::ProposalBus;
+    use bomcad_erp_core::contracts::ProposalStatus;
+    use bomcad_erp_core::{Actor, CompanyCode, PartId, PlantId, Revision, Role, Unit};
+    use bomcad_master::{BomLineRecord, BomRecord, BusinessProfile, ItemKind, MasterStore};
+    use bomcad_platform_db::TenantDb;
+    use chrono::NaiveDate;
+    use rust_decimal::Decimal;
+
+    let kit = kit();
+    let dir = tempfile::tempdir().unwrap();
+    let tenant_dir = dir.path().join("v2_single_db_tenant");
+    std::fs::create_dir_all(&tenant_dir).unwrap();
+    let tenant_str = tenant_dir.display().to_string();
+
+    let db = Arc::new(TenantDb::open(&tenant_dir.join("workspace.sqlite")).unwrap());
+    db.set_tenant_metadata(Some("v2_single_db_tenant"), Some("cnc_job_shop"))
+        .unwrap();
+
+    // Seed MasterStore company, plant, item, and BOM in single workspace.sqlite (ZERO books_vaults!).
+    db.with_writer_tx(|conn| {
+        MasterStore::init_schema(conn)?;
+        MasterStore::create(conn, &test_company_record("US01", "Apex CNC LLC"))?;
+        MasterStore::create(conn, &test_plant_record("US01", "US-01", "Main CNC Shop", "US"))?;
+        MasterStore::create(
+            conn,
+            &test_item_record(
+                "US01",
+                "PM-0001",
+                "Pump Mount Assembly",
+                ItemKind::Manufactured,
+                Unit::Ea,
+                Decimal::from(120),
+            ),
+        )?;
+        MasterStore::create(
+            conn,
+            &BomRecord {
+                id: "BOM-PM-0001".into(),
+                company: CompanyCode::new("US01"),
+                plant_id: PlantId::new("US-01"),
+                parent_item_id: PartId::new("PM-0001"),
+                revision: Revision::new("A"),
+                alt_bom: "01".into(),
+                valid_from: None,
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![BomLineRecord {
+                    component_item_id: PartId::new("6061-BAR-12FT"),
+                    qty_per: Decimal::from(12),
+                    unit: Unit::In,
+                    component_scrap_pct: Decimal::ZERO,
+                    is_phantom: false,
+                    operation_seq: Some(10),
+                    is_optional: false,
+                    effective_from: None,
+                    effective_to: None,
+                    alt_group: None,
+                    usage_probability_pct: None,
+                    is_co_product: false,
+                    is_by_product: false,
+                }],
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Mount BooksWorkspace directly on TenantDb (single workspace.sqlite, ZERO shadow vaults!).
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        CompanyCode::new("US01"),
+        tenant_dir.join("attachments"),
+        Some(BusinessProfile::CncJobShop),
+    )
+    .unwrap();
+    let so = ActionSignOff::owner_confirmed("derek");
+
+    // Seed balanced opening cash + bank statement lines (1100 Checking + 2050 Credit Card) + raw stock!
+    record_opening_balances(
+        &ws,
+        OpeningBalanceRequest {
+            entry_id: "OB-2026-01".into(),
+            date: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            lines: vec![
+                OpeningBalanceLine {
+                    account: "1100".into(),
+                    amount: Decimal::from(50_000),
+                    side: Some("debit".into()),
+                },
+                OpeningBalanceLine {
+                    account: "3000".into(),
+                    amount: Decimal::from(50_000),
+                    side: Some("credit".into()),
+                },
+            ],
+            memo: "Opening equity".into(),
+            sign_off: so.clone(),
+        },
+    )
+    .unwrap();
+
+    // Receive 144 in of 6061-BAR-12FT @ $1.333333/in via real Books PO + receipt in TenantDb!
+    create_purchase_order(
+        &ws,
+        CreatePoV2Request {
+            po_id: "PO-SEED-BAR".into(),
+            date: NaiveDate::from_ymd_opt(2026, 4, 1).unwrap(),
+            vendor_id: "V-METALS".into(),
+            vendor_name: "Midwest Metals".into(),
+            part_id: String::new(),
+            description: String::new(),
+            quantity: None,
+            unit_price: None,
+            unit: None,
+            lines: vec![PoLineInput {
+                part_id: "6061-BAR-12FT".into(),
+                description: "6061-T6 2x2 Bar 12ft".into(),
+                quantity: Decimal::from(144),
+                unit: Unit::In,
+                unit_cost: Decimal::from_str("1.333333").unwrap(),
+                line_no: Some(1),
+            }],
+            sign_off: so.clone(),
+        },
+    )
+    .unwrap();
+    receive_purchase_order(
+        &ws,
+        ReceivePoRequest {
+            receipt_id: "GR-SEED-BAR".into(),
+            po_id: "PO-SEED-BAR".into(),
+            date: NaiveDate::from_ymd_opt(2026, 4, 5).unwrap(),
+            lot_id: "LOT-6061-01".into(),
+            quantity: Decimal::from(144),
+            unit_cost: Some(Decimal::from_str("1.333333").unwrap()),
+            sign_off: so.clone(),
+        },
+    )
+    .unwrap();
+
+    // Import 1100 checking statement line AND 2050 Credit Card statement line into TenantDb.
+    import_statement(
+        &ws,
+        ImportStatementRequest {
+            account_code: "1100".into(),
+            format: StatementFormat::Csv,
+            source_label: "checking-april.csv".into(),
+            sign_convention: None,
+            statement_id: Some("STMT-1100-APR".into()),
+            period_start: None,
+            period_end: None,
+            opening_balance: None,
+            closing_balance: None,
+            raw_content: Some(
+                "date,description,amount\n2026-04-10,GRAINGER SHOP SUPPLIES,-145.50\n".into(),
+            ),
+            lines: vec![],
+            sign_off: so.clone(),
+        },
+    )
+    .unwrap();
+    import_statement(
+        &ws,
+        ImportStatementRequest {
+            account_code: "2050".into(),
+            format: StatementFormat::Csv,
+            source_label: "cc-april.csv".into(),
+            sign_convention: None,
+            statement_id: Some("STMT-2050-APR".into()),
+            period_start: None,
+            period_end: None,
+            opening_balance: None,
+            closing_balance: None,
+            raw_content: Some(
+                "date,description,amount\n2026-04-12,MSC CARBIDE ENDMILLS,320.00\n".into(),
+            ),
+            lines: vec![],
+            sign_off: so.clone(),
+        },
+    )
+    .unwrap();
+
+    // Discover statement line IDs via live MCP `books_bank_lines` (directly on TenantDb, source_mode = tenant_db!).
+    let checking_resp = kit.ok(
+        "books_bank_lines",
+        json!({ "tenant_dir": tenant_str, "account_code": "1100" }),
+    );
+    assert_eq!(checking_resp["source_mode"], "tenant_db");
+    let checking_line_id = checking_resp["lines"][0]["line_id"].as_str().unwrap().to_string();
+
+    let cc_resp = kit.ok(
+        "books_bank_lines",
+        json!({ "tenant_dir": tenant_str, "account_code": "2050" }),
+    );
+    assert_eq!(cc_resp["source_mode"], "tenant_db");
+    let cc_line_id = cc_resp["lines"][0]["line_id"].as_str().unwrap().to_string();
+
+    // ---- Stage ALL 8 propose_* tools (including 2050 Credit Card!) via MCP ----
+    let p_bank_chk = kit.ok(
+        "propose_bank_categorizations",
+        json!({
+            "tenant_dir": tenant_str,
+            "account_code": "1100",
+            "items": [{ "line_id": checking_line_id, "offset_account": "6420", "memo": "Shop supplies" }]
+        }),
+    );
+    let p_bank_cc = kit.ok(
+        "propose_bank_categorizations",
+        json!({
+            "tenant_dir": tenant_str,
+            "account_code": "2050",
+            "items": [{ "line_id": cc_line_id, "offset_account": "6410", "memo": "Carbide tooling on CC 2050" }]
+        }),
+    );
+    assert_eq!(
+        p_bank_cc["proposal"]["verification"]["evidence"]["is_liability_account"],
+        true
+    );
+
+    // Vendor bill with qty=100, unit_price=2.25, amount=225.00 -> MUST post exact $225.00 (ZERO 100x bug!)
+    let p_bill = kit.ok(
+        "propose_vendor_bill",
+        json!({
+            "tenant_dir": tenant_str,
+            "bill_id": "BILL-V2-100X-CHECK",
+            "vendor_id": "V-FASTENERS",
+            "vendor_name": "Fastener Supply",
+            "date": "2026-04-20",
+            "due_date": "2026-05-20",
+            "lines": [{
+                "account": "6420",
+                "description": "M6 Socket Head Cap Screws (100 pcs)",
+                "quantity": 100,
+                "unit_price": 2.25,
+                "amount": 225.00
+            }]
+        }),
+    );
+
+    // Qty-break quote (mutually exclusive tiers, NEVER summed)
+    let p_quote = kit.ok(
+        "propose_quote",
+        json!({
+            "tenant_dir": tenant_str,
+            "estimate_id": "QT-V2-MATRIX",
+            "customer_id": "CUST-AERO",
+            "customer_name": "Aero Systems",
+            "date": "2026-04-21",
+            "mode": "quantity_breaks",
+            "part_id": "PM-0001",
+            "lines": [
+                { "description": "Proto 10", "quantity": 10, "unit_price": 85.00, "setup_fee": 200.00 },
+                { "description": "Pilot 50", "quantity": 50, "unit_price": 62.00, "setup_fee": 200.00 },
+                { "description": "Prod 250", "quantity": 250, "unit_price": 44.50, "setup_fee": 200.00 }
+            ]
+        }),
+    );
+
+    // Batch route invoices
+    let p_batch = kit.ok(
+        "propose_batch_invoices",
+        json!({
+            "tenant_dir": tenant_str,
+            "billing_date": "2026-04-30",
+            "due_date": "2026-05-15",
+            "route_id": "RT-MAINT",
+            "invoices": [
+                { "customer_id": "CUST-1", "property_id": "Plant A", "service_description": "PM Service", "quantity": 2, "unit_price": 250.00, "visit_ids": ["V-101", "V-102"] }
+            ]
+        }),
+    );
+
+    // Purchase order at 6-dp unit cost + landed cost
+    let p_po = kit.ok(
+        "propose_po",
+        json!({
+            "tenant_dir": tenant_str,
+            "po_id": "PO-V2-2026-001",
+            "vendor_id": "V-METALS",
+            "vendor_name": "Midwest Metals",
+            "plant": "US-01",
+            "date": "2026-04-22",
+            "expected_delivery": "2026-04-29",
+            "landed_cost_estimate": { "freight": 36.00, "handling": 12.00, "allocation_method": "value" },
+            "lines": [{ "part_id": "6061-BAR-12FT", "quantity": 144, "unit": "in", "unit_cost_6dp": "1.333333" }]
+        }),
+    );
+
+    // BOM Build matching ProposalKind::Build -> executes real record_build!
+    let p_build = kit.ok(
+        "propose_build",
+        json!({
+            "tenant_dir": tenant_str,
+            "work_order_id": "WO-V2-001",
+            "finished_part": "PM-0001",
+            "revision": "A",
+            "plant": "US-01",
+            "date": "2026-04-22",
+            "units": 2,
+            "labor_cost": 180.00,
+            "overhead_cost": 90.00,
+            "serials": ["SN-V2-01", "SN-V2-02"],
+            "require_stock_available": true,
+            "components": [{ "part_id": "6061-BAR-12FT", "qty_per_unit": 12, "unit": "in", "lot_id": "LOT-6061-01" }]
+        }),
+    );
+
+    // Balanced manual journal
+    let p_jrn = kit.ok(
+        "propose_journal",
+        json!({
+            "tenant_dir": tenant_str,
+            "entry_id": "JE-V2-DEPR-04",
+            "date": "2026-04-30",
+            "memo": "April Haas VF-2 depreciation",
+            "lines": [
+                { "account": "6450", "debit": 650.00 },
+                { "account": "1590", "credit": 650.00 }
+            ]
+        }),
+    );
+
+    // ECO advancing PM-0001 rev A -> B
+    let p_eco = kit.ok(
+        "propose_eco",
+        json!({
+            "tenant_dir": tenant_str,
+            "eco_id": "ECO-V2-001",
+            "part_id": "PM-0001",
+            "from_revision": "A",
+            "to_revision": "B",
+            "plant": "US-01",
+            "reason": "Increase flange thickness 2mm for vibration damping",
+            "cad_project": pump_mount(),
+            "fit_id": "pump-on-bracket"
+        }),
+    );
+
+    let all_ids: Vec<String> = [
+        &p_bank_chk, &p_bank_cc, &p_bill, &p_quote, &p_batch, &p_po, &p_build, &p_jrn, &p_eco,
+    ]
+    .iter()
+    .map(|r| r["proposal_id"].as_str().unwrap().to_string())
+    .collect();
+
+    // Strict RBAC guard: Role::Agent CANNOT approve or execute!
+    let agent = Actor {
+        id: "mcp-agent".into(),
+        display_name: "Agent".into(),
+        roles: vec![Role::Agent],
+        allowed_companies: vec![],
+        allowed_plants: vec![],
+    };
+    let mut bus = ProposalBus::replay(db.as_ref()).unwrap();
+    assert!(bus.approve(db.as_ref(), &all_ids[0], &agent, None).is_err());
+
+    // Approve AND execute ALL 9 staged proposals as human Admin directly on TenantDb!
+    let admin = Actor::system_admin("derek");
+    for pid in &all_ids {
+        let approved = bus.approve(db.as_ref(), pid, &admin, Some("Verified".into())).unwrap();
+        assert_eq!(approved.status, ProposalStatus::Approved, "failed approving {pid}");
+        let executed = bus
+            .execute_on_tenant(&db, Some(&ws), pid, &admin, so.clone())
+            .unwrap_or_else(|e| panic!("execute_on_tenant failed for {pid}: {e}"));
+        assert_eq!(executed.status, ProposalStatus::Executed, "failed executing {pid}");
+    }
+
+    // Verify Vendor Bill posted EXACT $225.00 (NOT $22,500.00!).
+    let bills = list_vendor_bills(&ws, NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()).unwrap();
+    let posted_bill = bills
+        .bills
+        .iter()
+        .find(|b| b.bill_id == "BILL-V2-100X-CHECK")
+        .expect("vendor bill should be posted in TenantDb");
+    assert_eq!(posted_bill.amount, Decimal::from(225));
+
+    // Verify 2050 Credit Card liability balance reflects the $320.00 charge (Credit total = 320.00)!
+    let stmts = financial_statements(
+        &ws,
+        NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+        NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+        AccountingBasis::Accrual,
+    )
+    .unwrap();
+    assert!(stmts.trial_balance.is_balanced, "GL trial balance MUST be 100% balanced");
+    assert_eq!(stmts.trial_balance.total_debits, stmts.trial_balance.total_credits);
+    let cc_row = stmts
+        .trial_balance
+        .lines
+        .iter()
+        .find(|r| r.account.as_str() == "2050")
+        .expect("2050 Credit Card account must appear in Trial Balance");
+    assert_eq!(cc_row.total_credit, Decimal::from(320));
+
+    // Verify ECO persisted and advanced BOM-PM-0001 revision to "B" in MasterStore!
+    let updated_bom = db
+        .with_reader(|conn| MasterStore::get::<BomRecord>(conn, "BOM-PM-0001"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_bom.data.revision, Revision::new("B"));
+
+    // CRITICAL INVARIANT: ZERO shadow `books_vaults/` directory was ever created!
+    assert!(
+        !tenant_dir.join("books_vaults").exists(),
+        "Pure v2 single-DB execution MUST NOT create shadow books_vaults/ directory!"
+    );
+}
+
+#[test]
+fn v2_mcp_erp_and_books_stock_with_remnants_live_tenant_db() {
+    use std::str::FromStr;
+    use std::sync::Arc;
+    use bomcad_erp_core::{Actor, CompanyCode, Currency, PartId, PlantId, Unit};
+    use bomcad_ledger::{CrossSection, ReceiveBarRequest, RemnantService};
+    use bomcad_master::{
+        ItemKind, MasterStore, PlantMrpSettings, SalesOrderLineRecord, SalesOrderRecord,
+        SalesOrderStatus,
+    };
+    use bomcad_platform_db::TenantDb;
+    use chrono::NaiveDate;
+    use rust_decimal::Decimal;
+
+    let kit = kit();
+    let dir = tempfile::tempdir().unwrap();
+    let tenant_dir = dir.path().join("v2_live_erp");
+    std::fs::create_dir_all(&tenant_dir).unwrap();
+    let tenant_str = tenant_dir.display().to_string();
+
+    let db = Arc::new(TenantDb::open(&tenant_dir.join("workspace.sqlite")).unwrap());
+    db.set_tenant_metadata(Some("v2_live_erp"), Some("cnc_job_shop"))
+        .unwrap();
+
+    db.with_writer_tx(|conn| {
+        MasterStore::init_schema(conn)?;
+        MasterStore::create(conn, &test_company_record("US01", "Precision Aerospace LLC"))?;
+        MasterStore::create(conn, &test_plant_record("US01", "US-01", "Primary Plant", "US"))?;
+        let mut bar_item = test_item_record(
+            "US01",
+            "17-4PH-BAR-12FT",
+            "17-4PH Round Bar 2.0in x 12ft",
+            ItemKind::RawBarStock,
+            Unit::In,
+            Decimal::from_str("4.250000").unwrap(),
+        );
+        bar_item.plant_mrp.insert(
+            "US-01".into(),
+            PlantMrpSettings {
+                lead_time_days: 7,
+                safety_stock: Decimal::from(24),
+                ..Default::default()
+            },
+        );
+        MasterStore::create(conn, &bar_item)?;
+        MasterStore::create(
+            conn,
+            &SalesOrderRecord {
+                id: "SO-2026-501".into(),
+                company: CompanyCode::new("US01"),
+                plant_id: PlantId::new("US-01"),
+                customer_id: "CUST-AERO".into(),
+                customer_po: Some("PO-AERO-9".into()),
+                order_date: NaiveDate::from_ymd_opt(2026, 5, 1).unwrap(),
+                requested_date: Some(NaiveDate::from_ymd_opt(2026, 5, 20).unwrap()),
+                currency: Currency::USD,
+                payment_terms_days: 30,
+                bill_to: None,
+                ship_to: None,
+                status: SalesOrderStatus::Confirmed,
+                lines: vec![SalesOrderLineRecord {
+                    line_no: 1,
+                    item_id: PartId::new("17-4PH-BAR-12FT"),
+                    description: "17-4PH Bar Cut".into(),
+                    qty_ordered: Decimal::from(100),
+                    qty_shipped: Decimal::ZERO,
+                    unit: Unit::In,
+                    unit_price: Decimal::from(10),
+                    requested_date: Some(NaiveDate::from_ymd_opt(2026, 5, 20).unwrap()),
+                    wbs_id: None,
+                }],
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Receive a real DFARS-compliant 17-4PH bar remnant into RemnantLedger inside workspace.sqlite!
+    let admin = Actor::system_admin("derek");
+    RemnantService::receive_bar(
+        db.as_ref(),
+        &admin,
+        "test-seed",
+        ReceiveBarRequest {
+            remnant_id: "REM-174PH-001".into(),
+            company: CompanyCode::new("US01"),
+            plant: PlantId::new("US-01"),
+            part_id: PartId::new("17-4PH-BAR-12FT"),
+            alloy: "17-4PH".into(),
+            cross_section: CrossSection::Round {
+                diameter_in: Decimal::from(2),
+            },
+            original_length_in: Decimal::from(72),
+            min_usable_length_in: Decimal::from(6),
+            saw_kerf_in: Decimal::from_str("0.125").unwrap(),
+            unit_cost_per_in: Decimal::from_str("4.250000").unwrap(),
+            currency: Currency::USD,
+            heat_number: "HT-US-2026-881".into(),
+            dfars_melt_country: Some("US".into()),
+            mtr_attachment_id: Some("MTR-881.pdf".into()),
+            lot_id: None,
+            rack_location: "RACK-B2".into(),
+            posting_date: NaiveDate::from_ymd_opt(2026, 5, 1).unwrap(),
+            reference: "GR-BAR-881".into(),
+        },
+    )
+    .unwrap();
+
+    // 1. Live v2 `books_stock` reads real RemnantLedger + StockLedger::unified_stock_positions!
+    let stock = kit.ok("books_stock", json!({ "tenant_dir": tenant_str }));
+    assert_eq!(stock["source_mode"], "tenant_db");
+    assert_eq!(stock["remnant_count"], 1);
+    assert_eq!(stock["remnants"][0]["remnant_id"], "REM-174PH-001");
+    assert_eq!(stock["remnants"][0]["dfars_compliant"], true);
+
+    // 2. Live v2 `remnants_list` filters DFARS 17-4PH remnants cleanly!
+    let rems = kit.ok(
+        "remnants_list",
+        json!({ "tenant_dir": tenant_str, "alloy": "17-4PH", "dfars_only": true }),
+    );
+    assert_eq!(rems["total_matched"], 1);
+    assert_eq!(rems["dfars_compliant_count"], 1);
+    assert_eq!(rems["remnants"][0]["heat_number"], "HT-US-2026-881");
+
+    // 3. Live v2 `erp_overview`, `erp_what_if`, `erp_atp`, `erp_copilot_shortage`, `erp_approval_queue`!
+    let ov = kit.ok("erp_overview", json!({ "tenant_dir": tenant_str }));
+    assert_eq!(ov["source_mode"], "tenant_db_v2");
+    assert_eq!(ov["master_counts"]["items"], 1);
+    assert_eq!(ov["inventory"]["remnant_count"], 1);
+
+    let wi = kit.ok(
+        "erp_what_if",
+        json!({
+            "tenant_dir": tenant_str,
+            "planning_date": "2026-05-01",
+            "scenario_name": "Rush 200in 17-4PH",
+            "rush_part_id": "17-4PH-BAR-12FT",
+            "rush_qty": 200,
+            "rush_due_date": "2026-05-15"
+        }),
+    );
+    assert_eq!(wi["source_mode"], "tenant_db_v2");
+    assert!(wi["scenario_planned_orders"].as_u64().unwrap() >= 1);
+
+    let atp = kit.ok(
+        "erp_atp",
+        json!({
+            "tenant_dir": tenant_str,
+            "requesting_plant": "US-01",
+            "part_id": "17-4PH-BAR-12FT",
+            "quantity": 10,
+            "requested_date": "2026-05-25",
+            "request_date": "2026-05-01"
+        }),
+    );
+    assert_eq!(atp["source_mode"], "tenant_db_v2");
+
+    let sh = kit.ok(
+        "erp_copilot_shortage",
+        json!({
+            "tenant_dir": tenant_str,
+            "planning_date": "2026-05-01"
+        }),
+    );
+    assert_eq!(sh["source_mode"], "tenant_db_v2");
+
+    let aq = kit.ok("erp_approval_queue", json!({ "tenant_dir": tenant_str }));
+    assert_eq!(aq["source_mode"], "tenant_db_v2");
+    assert_eq!(aq["total"], 0);
+}
+
+#[test]
+fn v2_mcp_cnc_mrp_quality_and_hana_tools_end_to_end() {
+    use std::str::FromStr;
+    use std::sync::Arc;
+    use bomcad_books::ActionSignOff;
+    use bomcad_copilots::ProposalBus;
+    use bomcad_erp_core::contracts::ProposalStatus;
+    use bomcad_erp_core::{
+        Actor, CompanyCode, Currency, PartId, PlantId, Qty, Revision, StorageLocation, Unit,
+        WbsId,
+    };
+    use bomcad_ledger::{
+        InventoryClass, LedgerPolicy, LedgerService, MovementRequest, PartValuationConfig,
+        StockBucket, ValuationMethod,
+    };
+    use bomcad_master::{
+        BomLineRecord, BomRecord, ItemKind, MasterStore, PlantMrpSettings, SalesOrderLineRecord,
+        SalesOrderRecord, SalesOrderStatus, WorkOrderRecord, WorkOrderStatus,
+    };
+    use bomcad_platform_db::TenantDb;
+    use bomcad_quality::{
+        Characteristic, CharacteristicKind, InspectionPlan, InspectionPlanId, InspectionStage,
+        PhysicalMeasurement, QualityEngine, RecordInspectionInput,
+    };
+    use bomcad_sap_bridge::hana::{
+        HanaImportOptions, build_nhp_sqlite_source, ingest_hana_sandbox,
+    };
+    use chrono::NaiveDate;
+    use rust_decimal::Decimal;
+
+    let kit = kit();
+
+    // ---- 1. CNC 3D Part Analysis (`cnc_analyze_part` with 17-4PH and 7075-T6) ----
+    let bracket_stl = Path::new(&pump_mount()).join("cad").join("bracket.stl");
+    let cnc = kit.ok(
+        "cnc_analyze_part",
+        json!({
+            "scene": bracket_stl.display().to_string(),
+            "alloy": "17-4PH",
+            "display_units": "imperial"
+        }),
+    );
+    assert_eq!(cnc["analysis"]["solid_count"], 1);
+    assert!(cnc["selected_alloy"]["total_part_mass_lb"].as_f64().unwrap() > 0.0);
+
+    let cnc_7075 = kit.ok(
+        "cnc_analyze_part",
+        json!({
+            "scene": bracket_stl.display().to_string(),
+            "alloy": "7075-T6",
+            "display_units": "metric"
+        }),
+    );
+    assert!(
+        cnc_7075["selected_alloy"]["total_part_mass_kg"].as_f64().unwrap()
+            < cnc["selected_alloy"]["total_part_mass_kg"].as_f64().unwrap(),
+        "7075-T6 aluminum must be lighter than 17-4PH stainless steel"
+    );
+
+    // ---- 2. CNC G-code Analysis + CAD SHA-256 Staleness (`cnc_analyze_gcode`) ----
+    let sample_nc = "\
+%\n\
+O1042 (BRACKET REV B)\n\
+(BOMCAD-CAD-SHA256: abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789)\n\
+G90 G20 G17\n\
+T1 M06 (0.500 3FL CARBIDE ENDMILL)\n\
+S8000 M03\n\
+G00 X0.0 Y0.0 Z1.0\n\
+G01 Z-0.25 F20.0\n\
+G01 X4.0 Y0.0 F45.0\n\
+G01 X4.0 Y2.0 F45.0\n\
+G00 Z1.0\n\
+M30\n\
+%\n";
+    let gcode_fresh = kit.ok(
+        "cnc_analyze_gcode",
+        json!({
+            "gcode": sample_nc,
+            "expected_cad_sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        }),
+    );
+    assert_eq!(gcode_fresh["cad_staleness"]["status"], "fresh");
+    assert!(gcode_fresh["analysis"]["estimated_cycle_time_min"].as_f64().unwrap() > 0.0);
+
+    let gcode_stale = kit.ok(
+        "cnc_analyze_gcode",
+        json!({
+            "gcode": sample_nc,
+            "expected_cad_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        }),
+    );
+    assert_eq!(gcode_stale["cad_staleness"]["status"], "stale");
+
+    // ---- 3. Quote Matrix V2 Evaluation (`quote_matrix_evaluate`) ----
+    let qm_res = kit.ok(
+        "quote_matrix_evaluate",
+        json!({
+            "part_id": "PM-0003",
+            "material_per_pc_with_kerf": 14.50,
+            "setup_hours": 2.5,
+            "setup_rate_per_hr": 110,
+            "cam_nre_flat": 250,
+            "fai_nre_flat": 175,
+            "cycle_minutes_per_pc": 18,
+            "machine_rate_per_hr": 95,
+            "unattended_spindle_minutes_per_pc": 6,
+            "unattended_spindle_rate_per_hr": 45,
+            "tooling_cost_per_part": 2.50,
+            "outside_process_min_lot_charge": 150,
+            "outside_process_per_pc": 4.50,
+            "material_scrap_factor": 0.05,
+            "target_margin_pct": 35,
+            "qtys": [5, 25, 100, 500]
+        }),
+    );
+    assert_eq!(qm_res["mutually_exclusive_options"], true);
+    assert_eq!(qm_res["tiers"].as_array().unwrap().len(), 4);
+
+    // ---- 4. Live TenantDb: Quality CoC, Work Order Costing, ECO Blast Radius, MRP MD04/MD07/Pegging, & Propose MRP/STO/Sub ----
+    let dir = tempfile::tempdir().unwrap();
+    let tenant_dir = dir.path().join("v2_ops_tenant");
+    std::fs::create_dir_all(&tenant_dir).unwrap();
+    let tenant_str = tenant_dir.display().to_string();
+    let db = Arc::new(TenantDb::open(&tenant_dir.join("workspace.sqlite")).unwrap());
+    let admin = Actor::system_admin("derek");
+
+    db.with_writer_tx(|conn| {
+        MasterStore::init_schema(conn)?;
+        MasterStore::create(conn, &test_company_record("US01", "Ops Precision LLC"))?;
+        MasterStore::create(conn, &test_plant_record("US01", "US-01", "US-01", "US"))?;
+        MasterStore::create(conn, &test_plant_record("US01", "MX-01", "MX-01", "MX"))?;
+        let mut parent = test_item_record(
+            "US01",
+            "ASM-100",
+            "Pump Assembly",
+            ItemKind::Manufactured,
+            Unit::Ea,
+            Decimal::from(250),
+        );
+        parent.plant_mrp.insert(
+            "US-01".into(),
+            PlantMrpSettings {
+                lead_time_days: 5,
+                mrp_controller: "M01".into(),
+                ..Default::default()
+            },
+        );
+        let mut child = test_item_record(
+            "US01",
+            "CMP-200",
+            "Stainless Flange",
+            ItemKind::Purchased,
+            Unit::Ea,
+            Decimal::from(45),
+        );
+        child.plant_mrp.insert(
+            "US-01".into(),
+            PlantMrpSettings {
+                lead_time_days: 10,
+                mrp_controller: "M01".into(),
+                ..Default::default()
+            },
+        );
+        MasterStore::create(conn, &parent)?;
+        MasterStore::create(conn, &child)?;
+        MasterStore::create(
+            conn,
+            &BomRecord {
+                id: "BOM-ASM-100".into(),
+                company: CompanyCode::new("US01"),
+                plant_id: PlantId::new("US-01"),
+                parent_item_id: PartId::new("ASM-100"),
+                revision: Revision::new("A"),
+                alt_bom: "01".into(),
+                base_qty: Decimal::ONE,
+                valid_from: None,
+                valid_to: None,
+                lines: vec![BomLineRecord {
+                    component_item_id: PartId::new("CMP-200"),
+                    qty_per: Decimal::from(2),
+                    unit: Unit::Ea,
+                    component_scrap_pct: Decimal::ZERO,
+                    is_phantom: false,
+                    operation_seq: Some(10),
+                    is_optional: false,
+                    effective_from: None,
+                    effective_to: None,
+                    alt_group: None,
+                    usage_probability_pct: None,
+                    is_co_product: false,
+                    is_by_product: false,
+                }],
+            },
+        )?;
+        MasterStore::create(
+            conn,
+            &SalesOrderRecord {
+                id: "SO-MRP-1".into(),
+                company: CompanyCode::new("US01"),
+                plant_id: PlantId::new("US-01"),
+                customer_id: "CUST-1".into(),
+                customer_po: None,
+                order_date: NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+                requested_date: Some(NaiveDate::from_ymd_opt(2026, 6, 25).unwrap()),
+                currency: Currency::USD,
+                payment_terms_days: 30,
+                bill_to: None,
+                ship_to: None,
+                status: SalesOrderStatus::Confirmed,
+                lines: vec![SalesOrderLineRecord {
+                    line_no: 1,
+                    item_id: PartId::new("ASM-100"),
+                    description: "Pump Assembly".into(),
+                    qty_ordered: Decimal::from(10),
+                    qty_shipped: Decimal::ZERO,
+                    unit: Unit::Ea,
+                    unit_price: Decimal::from(500),
+                    requested_date: Some(NaiveDate::from_ymd_opt(2026, 6, 25).unwrap()),
+                    wbs_id: None,
+                }],
+            },
+        )?;
+        MasterStore::create(
+            conn,
+            &WorkOrderRecord {
+                id: "WO-COC-1".into(),
+                company: CompanyCode::new("US01"),
+                plant_id: PlantId::new("US-01"),
+                item_id: PartId::new("ASM-100"),
+                revision: Revision::new("A"),
+                qty_ordered: Decimal::from(5),
+                qty_completed: Decimal::from(5),
+                qty_scrapped: Decimal::ZERO,
+                qty_remake: Decimal::ZERO,
+                start_date: NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+                due_date: NaiveDate::from_ymd_opt(2026, 6, 10).unwrap(),
+                status: WorkOrderStatus::Released,
+                bom_id: Some("BOM-ASM-100".into()),
+                routing_id: None,
+                wbs_id: None,
+                sales_order_id: Some("SO-MRP-1".into()),
+                cad_commit: None,
+                quoted_total: Some(Decimal::from(2500)),
+                actual_material_cost: Decimal::from(450),
+                actual_labor_cost: Decimal::from(300),
+                actual_overhead_cost: Decimal::from(150),
+                actual_outside_cost: Decimal::ZERO,
+                actual_scrap_cost: Decimal::ZERO,
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Seed Project Q-stock ONLY at US-01 and Unrestricted stock at MX-01 for STO verification!
+    let policy = LedgerPolicy::new(Currency::USD)
+        .with_writer("seed")
+        .with_part(PartValuationConfig::new(
+            PartId::new("CMP-200"),
+            Unit::Ea,
+            ValuationMethod::Fifo,
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+    let mut q_rcpt = MovementRequest::goods_receipt_po(
+        CompanyCode::new("US01"),
+        PlantId::new("US-01"),
+        StorageLocation::new("MAIN"),
+        PartId::new("CMP-200"),
+        Qty::each(20),
+        Decimal::from(900),
+        NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+        "PO-Q-1",
+    );
+    q_rcpt.bucket = StockBucket::ProjectQStock(WbsId::new("WBS-LOCKED"));
+    q_rcpt.wbs_id = Some(WbsId::new("WBS-LOCKED"));
+    LedgerService::post_movement(db.as_ref(), &admin, &policy, q_rcpt).unwrap();
+
+    let unr_rcpt = MovementRequest::goods_receipt_po(
+        CompanyCode::new("US01"),
+        PlantId::new("MX-01"),
+        StorageLocation::new("MAIN"),
+        PartId::new("CMP-200"),
+        Qty::each(15),
+        Decimal::from(675),
+        NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+        "PO-MX-1",
+    );
+    LedgerService::post_movement(db.as_ref(), &admin, &policy, unr_rcpt).unwrap();
+
+    // 4a. `quality_coc_status` MUST fail-closed with `COC_EVIDENCE_MISSING` before inspection, then pass after!
+    let coc_before = kit.ok(
+        "quality_coc_status",
+        json!({ "tenant_dir": tenant_str, "work_order_id": "WO-COC-1" }),
+    );
+    assert_eq!(coc_before["ready"], false);
+    assert_eq!(coc_before["error_code"], "COC_EVIDENCE_MISSING");
+
+    let mut qm = QualityEngine::new("test-qm");
+    qm.register_plan(InspectionPlan {
+        id: InspectionPlanId::new("IP-ASM-100"),
+        part_id: PartId::new("ASM-100"),
+        revision: Revision::new("A"),
+        stage: InspectionStage::FinalFat,
+        title: "Final Bore Inspection".into(),
+        characteristics: vec![Characteristic {
+            id: "CH-1".into(),
+            name: "Bore Diameter".into(),
+            kind: CharacteristicKind::Diameter,
+            nominal: Decimal::from(25),
+            lower_tol: Decimal::from_str("-0.05").unwrap(),
+            upper_tol: Decimal::from_str("0.05").unwrap(),
+            unit: Unit::Mm,
+            critical: true,
+            measurement_method: Some("CMM".into()),
+            datum_refs: vec![],
+            drawing_zone: None,
+        }],
+        required_digital_checks: vec![],
+        atex_certificate_ref: None,
+    })
+    .unwrap();
+    qm.record_inspection(
+        db.as_ref(),
+        &admin,
+        RecordInspectionInput {
+            id: "INSP-WO-COC-1".into(),
+            company: CompanyCode::new("US01"),
+            plant: PlantId::new("US-01"),
+            plan_id: InspectionPlanId::new("IP-ASM-100"),
+            lot_id: None,
+            serial_no: None,
+            work_order_id: Some("WO-COC-1".into()),
+            purchase_order_id: None,
+            wbs_id: None,
+            inspected_at: NaiveDate::from_ymd_opt(2026, 6, 5).unwrap(),
+            git_commit: None,
+            digital_checks: vec![],
+            measurements: vec![PhysicalMeasurement {
+                characteristic_id: "CH-1".into(),
+                sample_no: 1,
+                measured: Qty::new(Decimal::from_str("25.01").unwrap(), Unit::Mm),
+                is_coupon: false,
+                gauge_id: None,
+                notes: None,
+            }],
+        },
+    )
+    .unwrap();
+
+    let coc_after = kit.ok(
+        "quality_coc_status",
+        json!({ "tenant_dir": tenant_str, "work_order_id": "WO-COC-1" }),
+    );
+    assert_eq!(coc_after["ready"], true);
+    assert_eq!(coc_after["status"], "ready");
+
+    // 4b. `work_order_costing` & `eco_blast_radius`
+    let costing = kit.ok(
+        "work_order_costing",
+        json!({
+            "tenant_dir": tenant_str,
+            "work_order_id": "WO-COC-1",
+            "quoted_revenue": 2500.00,
+            "quoted_cost_total": 1200.00
+        }),
+    );
+    assert_eq!(costing["costing_sheet"]["work_order_id"], "WO-COC-1");
+
+    let blast = kit.ok(
+        "eco_blast_radius",
+        json!({
+            "tenant_dir": tenant_str,
+            "eco_id": "ECO-BLAST-1",
+            "part_id": "ASM-100",
+            "from_revision": "A",
+            "to_revision": "B",
+            "process_kind": "subtractive_cnc"
+        }),
+    );
+    assert_eq!(blast["report"]["affected_work_orders"].as_array().unwrap().len(), 1);
+
+    // 4c. `mrp_md04`, `mrp_md07`, and `mrp_pegging`
+    let md04 = kit.ok(
+        "mrp_md04",
+        json!({ "tenant_dir": tenant_str, "planning_date": "2026-06-01" }),
+    );
+    let plos = md04["planned_orders"].as_array().unwrap();
+    assert!(!plos.is_empty(), "MRP II must explode planned orders for SO-MRP-1");
+    let first_plo_id = plos[0]["id"].as_str().unwrap().to_string();
+
+    let md07 = kit.ok(
+        "mrp_md07",
+        json!({ "tenant_dir": tenant_str, "mrp_controller": "M01", "planning_date": "2026-06-01" }),
+    );
+    assert!(!md07["cockpit"]["rows"].as_array().unwrap().is_empty());
+
+    let peg = kit.ok(
+        "mrp_pegging",
+        json!({ "tenant_dir": tenant_str, "doc_id": first_plo_id, "planning_date": "2026-06-01" }),
+    );
+    assert!(peg["chain_count"].as_u64().unwrap() >= 1);
+
+    // 4d. `propose_stock_transfer` MUST block Q-stock theft (US-01 -> MX-01 fails closed!) and allow unrestricted MX-01 -> US-01!
+    let q_theft = kit.refused(
+        "propose_stock_transfer",
+        json!({
+            "tenant_dir": tenant_str,
+            "from_plant": "US-01",
+            "to_plant": "MX-01",
+            "part_id": "CMP-200",
+            "quantity": 5
+        }),
+    );
+    assert!(q_theft.contains("STO-STK-001"), "{q_theft}");
+
+    let p_sto = kit.ok(
+        "propose_stock_transfer",
+        json!({
+            "tenant_dir": tenant_str,
+            "from_plant": "MX-01",
+            "to_plant": "US-01",
+            "part_id": "CMP-200",
+            "quantity": 10,
+            "due_date": "2026-06-12"
+        }),
+    );
+    assert_eq!(p_sto["staged"], true);
+
+    // 4e. `propose_mrp_reschedule` (OMDU)
+    let p_resch = kit.ok(
+        "propose_mrp_reschedule",
+        json!({
+            "tenant_dir": tenant_str,
+            "action": "reschedule_wo",
+            "work_order_id": "WO-COC-1",
+            "new_planned_start": "2026-06-02",
+            "new_planned_due": "2026-06-12",
+            "reason": "OMDU expedite alignment"
+        }),
+    );
+    assert_eq!(p_resch["staged"], true);
+
+    // 4f. `propose_bom_substitute` (fails closed on 3D clash in bracket, passes on pump-mount fit!)
+    let bad_sub = kit.refused(
+        "propose_bom_substitute",
+        json!({
+            "tenant_dir": tenant_str,
+            "parent_part_id": "ASM-100",
+            "original_part_id": "CMP-200",
+            "substitute_part_id": "CMP-200-CLASH",
+            "cad_project": bracket(),
+            "fit_a": "base_plate",
+            "fit_b": "limit_switch"
+        }),
+    );
+    assert!(bad_sub.contains("SUB-FIT-409"), "{bad_sub}");
+
+    let p_sub = kit.ok(
+        "propose_bom_substitute",
+        json!({
+            "tenant_dir": tenant_str,
+            "parent_part_id": "ASM-100",
+            "original_part_id": "CMP-200",
+            "substitute_part_id": "CMP-200-ALT",
+            "cad_project": pump_mount(),
+            "fit_id": "pump-on-bracket"
+        }),
+    );
+    assert_eq!(p_sub["staged"], true);
+
+    // Approve and execute the staged STO & BOM substitute via ProposalBus!
+    let mut bus = ProposalBus::replay(db.as_ref()).unwrap();
+    let so_human = ActionSignOff::owner_confirmed("derek");
+    for pid in [
+        p_sto["proposal_id"].as_str().unwrap(),
+        p_sub["proposal_id"].as_str().unwrap(),
+    ] {
+        bus.approve(db.as_ref(), pid, &admin, None).unwrap();
+        let ex = bus
+            .execute_on_tenant(&db, None, pid, &admin, so_human.clone())
+            .unwrap();
+        assert_eq!(ex.status, ProposalStatus::Executed);
+    }
+
+    // ---- 5. SAP HANA Sandbox Read-Only Tools (`hana_coverage`, `hana_lineage`, `hana_search_extensions`, `hana_compare_source`) ----
+    let hana_dir = dir.path().join("nhp_hana_sandbox");
+    std::fs::create_dir_all(&hana_dir).unwrap();
+    let hana_str = hana_dir.display().to_string();
+    let hana_db = TenantDb::open(&hana_dir.join("workspace.sqlite")).unwrap();
+    let nhp_src = build_nhp_sqlite_source().unwrap();
+    ingest_hana_sandbox(
+        &nhp_src,
+        &hana_db,
+        &HanaImportOptions {
+            mandt: "300".into(),
+            as_of_date: NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(),
+            mask_pii: true,
+            pii_secret_key: Some("mcp-test-key".into()),
+            sandbox_id: "nhp-300-mcp".into(),
+            target_kurst: "M".into(),
+            commit: true,
+        },
+    )
+    .unwrap();
+
+    let cov = kit.ok("hana_coverage", json!({ "tenant_dir": hana_str }));
+    assert_eq!(cov["has_hana_run"], true);
+    assert_eq!(cov["coverage"]["mandt"], "300");
+    assert_eq!(cov["coverage"]["columns_silently_dropped"], 0);
+
+    let lin = kit.ok(
+        "hana_lineage",
+        json!({ "tenant_dir": hana_str, "sap_table": "MARA", "limit": 10 }),
+    );
+    assert!(lin["count"].is_null()); // uses `total` and `returned`
+    assert!(lin["returned"].as_u64().unwrap() > 0);
+
+    let ext = kit.ok(
+        "hana_search_extensions",
+        json!({ "tenant_dir": hana_str, "query": "ZZ_", "limit": 10 }),
+    );
+    assert_eq!(ext["has_hana_run"], true);
+
+    let cmp = kit.ok("hana_compare_source", json!({ "tenant_dir": hana_str }));
+    assert_eq!(cmp["has_hana_run"], true);
+    assert_eq!(cmp["live_source_checked"], false);
+    assert!(cmp["report"].is_object());
 }

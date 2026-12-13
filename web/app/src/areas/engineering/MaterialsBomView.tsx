@@ -1,62 +1,567 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
-import { Layers } from "lucide-react";
+import { ArrowUpRight, Layers, ShoppingCart, Sparkles } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
+import { DrawerModal } from "../../components/DrawerModal";
+import { bomcadApi } from "../../api/client";
+import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DEMO_ENGINEERING_PARTS } from "../../data/demoWorkspace";
-import { formatMoney, parseDecimal } from "../../lib/format";
+import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
+import type { BomRecord, ItemRecord, PurchaseOrderRecord, VendorRecord } from "../../types/domain";
 
 interface BomExplosionLine {
   id: string;
   name: string;
+  level: number;
   makeOrBuy: "Make" | "Buy";
+  unit: string;
   qtyPerAssembly: number;
+  scrapPct: number;
   requiredQty: number;
   availableStock: number;
+  onOrderQty: number;
   shortageQty: number;
+  moqRoundedOrderQty: number;
   unitCost: number;
   extendedCost: number;
   material: string;
+  parentBomId?: string;
+}
+
+const VALID_RUST_UNITS = new Set([
+  "ea",
+  "pair",
+  "set",
+  "pack",
+  "roll",
+  "mm",
+  "cm",
+  "m",
+  "km",
+  "in",
+  "ft",
+  "mg",
+  "g",
+  "kg",
+  "lb",
+  "oz",
+  "mm3",
+  "cm3",
+  "ml",
+  "l",
+  "m3",
+  "gal",
+  "mm2",
+  "cm2",
+  "m2",
+  "ft2",
+  "sec",
+  "min",
+  "hr",
+  "day",
+  "amp",
+  "volt",
+  "watt",
+  "kw",
+]);
+
+function normalizeRustUnit(raw: string | undefined): string {
+  const lower = (raw ?? "ea").trim().toLowerCase();
+  return VALID_RUST_UNITS.has(lower) ? lower : "ea";
+}
+
+function addDaysIso(days: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() + days);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
 }
 
 export function MaterialsBomView() {
-  const { activeTenant, inspect } = useAppState();
+  const queryClient = useQueryClient();
+  const {
+    activeTenant,
+    activeTenantObj,
+    isLiveServerConnected,
+    inspect,
+    navigate,
+    pushToast,
+    reportApiError,
+  } = useAppState();
+
+  const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
   const [buildQty, setBuildQty] = useState(15);
+  const [selectedBomId, setSelectedBomId] = useState<string>("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [poModalOpen, setPoModalOpen] = useState(false);
+  const [poVendorId, setPoVendorId] = useState("");
+  const [poExpectedDate, setPoExpectedDate] = useState(() => addDaysIso(14));
+  const [creatingPo, setCreatingPo] = useState(false);
+  const [runningAnalyzer, setRunningAnalyzer] = useState(false);
+
+  const bomsQuery = useQuery({
+    queryKey: ["master", activeTenant, "boms"],
+    queryFn: () => bomcadApi.listMaster<BomRecord>(activeTenant, "boms", { include_archived: false }),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+  useQueryErrorToast("BOM master query", bomsQuery.error, isLiveServerConnected);
+
+  const itemsQuery = useQuery({
+    queryKey: ["master", activeTenant, "items"],
+    queryFn: () => bomcadApi.listMaster<ItemRecord>(activeTenant, "items", { include_archived: false }),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+  useQueryErrorToast("Items master query", itemsQuery.error, isLiveServerConnected);
+
+  const stockQuery = useQuery({
+    queryKey: ["ledger-stock", activeTenant],
+    queryFn: () => bomcadApi.getStockLedger(activeTenant),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const cadOverlayQuery = useQuery({
+    queryKey: ["cad-materials-overlay", activeTenant, activeCompany],
+    queryFn: () => bomcadApi.getCadMaterialsOverlay(activeTenant, { company: activeCompany }),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const posQuery = useQuery({
+    queryKey: ["master", activeTenant, "purchase-orders"],
+    queryFn: () =>
+      bomcadApi.listMaster<PurchaseOrderRecord>(activeTenant, "purchase-orders", {
+        include_archived: false,
+      }),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const vendorsQuery = useQuery({
+    queryKey: ["master", activeTenant, "vendors"],
+    queryFn: () =>
+      bomcadApi.listMaster<VendorRecord>(activeTenant, "vendors", { include_archived: false }),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const liveBoms = useMemo<BomRecord[]>(
+    () => (bomsQuery.data?.items ?? []).filter((b) => !b.archived).map((b) => b.data),
+    [bomsQuery.data],
+  );
+  const liveItems = useMemo<ItemRecord[]>(
+    () => (itemsQuery.data?.items ?? []).filter((i) => !i.archived).map((i) => i.data),
+    [itemsQuery.data],
+  );
+  const liveVendors = useMemo<VendorRecord[]>(
+    () => (vendorsQuery.data?.items ?? []).filter((v) => !v.archived).map((v) => v.data),
+    [vendorsQuery.data],
+  );
+
+  useEffect(() => {
+    if (liveBoms.length > 0 && !liveBoms.some((b) => b.id === selectedBomId)) {
+      setSelectedBomId(liveBoms[0].id);
+    } else if (liveBoms.length === 0 && selectedBomId !== "") {
+      setSelectedBomId("");
+    }
+  }, [liveBoms, selectedBomId]);
+
+  useEffect(() => {
+    if (liveVendors.length > 0 && !poVendorId) {
+      setPoVendorId(liveVendors[0].id);
+    }
+  }, [liveVendors, poVendorId]);
+
+  const itemById = useMemo(() => {
+    const map = new Map<string, ItemRecord>();
+    for (const it of liveItems) {
+      map.set(it.id, it);
+      if (it.sku && !map.has(it.sku)) map.set(it.sku, it);
+    }
+    return map;
+  }, [liveItems]);
+
+  const bomByParent = useMemo(() => {
+    const map = new Map<string, BomRecord>();
+    for (const b of liveBoms) {
+      if (!map.has(b.parent_item_id)) {
+        map.set(b.parent_item_id, b);
+      }
+    }
+    return map;
+  }, [liveBoms]);
+
+  // Combine GET /ledger/stock and GET /cad/materials-stock-overlay stock counts
+  const freeStockByPart = useMemo(() => {
+    const map = new Map<string, number>();
+    const raw = stockQuery.data;
+    if (raw && Array.isArray(raw.positions)) {
+      for (const pos of raw.positions as Array<Record<string, unknown>>) {
+        const partId = String(pos.part_id ?? "").trim();
+        if (!partId) continue;
+        // Only count unrestricted / nettable stock toward free build coverage
+        const bucketRaw = pos.bucket;
+        const bucketStr =
+          typeof bucketRaw === "string"
+            ? bucketRaw.toLowerCase()
+            : bucketRaw && typeof bucketRaw === "object"
+              ? String((bucketRaw as Record<string, unknown>).kind ?? "unrestricted").toLowerCase()
+              : "unrestricted";
+        if (bucketStr !== "unrestricted") continue;
+        const onHand = parseDecimal(String(pos.on_hand ?? "0"));
+        const reserved = parseDecimal(String(pos.reserved ?? "0"));
+        const avail =
+          pos.available !== undefined ? parseDecimal(String(pos.available)) : Math.max(0, onHand - reserved);
+        map.set(partId, (map.get(partId) ?? 0) + Math.max(0, avail));
+      }
+    }
+    const overlay = cadOverlayQuery.data;
+    if (overlay && Array.isArray(overlay.parts)) {
+      for (const p of overlay.parts as Array<Record<string, unknown>>) {
+        const partId = String(p.part_id ?? p.item_id ?? p.id ?? "").trim();
+        if (!partId || map.has(partId)) continue;
+        const avail = parseDecimal(
+          String(p.available ?? p.free_stock ?? p.on_hand ?? "0"),
+        );
+        map.set(partId, Math.max(0, avail));
+      }
+    }
+    return map;
+  }, [cadOverlayQuery.data, stockQuery.data]);
+
+  // Open PO incoming quantities per item
+  const onOrderByPart = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const entry of posQuery.data?.items ?? []) {
+      if (entry.archived) continue;
+      const po = entry.data;
+      if (po.status === "closed" || po.status === "cancelled" || po.status === "received") continue;
+      for (const line of po.lines ?? []) {
+        const ordered = parseDecimal(line.qty_ordered);
+        const received = parseDecimal(line.qty_received ?? "0");
+        const open = Math.max(0, ordered - received);
+        if (open > 0) {
+          map.set(line.item_id, (map.get(line.item_id) ?? 0) + open);
+        }
+      }
+    }
+    return map;
+  }, [posQuery.data]);
+
+  const activeBom = useMemo<BomRecord | null>(
+    () => liveBoms.find((b) => b.id === selectedBomId) ?? liveBoms[0] ?? null,
+    [liveBoms, selectedBomId],
+  );
 
   const lines = useMemo<BomExplosionLine[]>(() => {
-    const qtyPer = [1, 1, 1, 2];
-    return DEMO_ENGINEERING_PARTS.map((p, idx) => {
-      const per = qtyPer[idx] ?? 1;
+    if (!isLiveServerConnected) {
+      const qtyPer = [1, 1, 1, 2];
+      return DEMO_ENGINEERING_PARTS.map((p, idx) => {
+        const per = qtyPer[idx] ?? 1;
+        const req = per * buildQty;
+        const avail = Math.max(0, p.stockOnHand - p.stockReserved);
+        const shortage = Math.max(0, req - avail);
+        const unitCost = parseDecimal(p.unitCost);
+        return {
+          id: p.id,
+          name: `${p.name} (Rev ${p.revision})`,
+          level: 1,
+          makeOrBuy: p.category === "Purchased" ? "Buy" : "Make",
+          unit: "ea",
+          qtyPerAssembly: per,
+          scrapPct: 0,
+          requiredQty: req,
+          availableStock: avail,
+          onOrderQty: p.stockOnOrder,
+          shortageQty: shortage,
+          moqRoundedOrderQty: shortage,
+          unitCost,
+          extendedCost: unitCost * req,
+          material: p.material,
+        };
+      });
+    }
+
+    // Live Mode Path A: Multi-level explosion from active MasterStore BomRecord
+    if (activeBom && activeBom.lines.length > 0) {
+      const aggregated = new Map<string, BomExplosionLine>();
+      const baseQty = Math.max(0.0001, parseDecimal(activeBom.base_qty) || 1);
+
+      const explode = (
+        bom: BomRecord,
+        multiplier: number,
+        level: number,
+        visited: Set<string>,
+      ) => {
+        const bBase = Math.max(0.0001, parseDecimal(bom.base_qty) || 1);
+        for (const line of bom.lines) {
+          if (line.is_by_product) continue;
+          const rawQtyPer = parseDecimal(line.qty_per) / bBase;
+          if (rawQtyPer <= 0) continue;
+          const scrapPct = parseDecimal(line.component_scrap_pct ?? "0");
+          const effectivePer = line.fixed_qty
+            ? rawQtyPer
+            : rawQtyPer * (1 + scrapPct / 100) * multiplier;
+          const compId = line.component_item_id;
+          const subBom = bomByParent.get(compId);
+
+          if ((line.is_phantom || subBom) && subBom && !visited.has(compId) && level < 6) {
+            const nextVisited = new Set(visited);
+            nextVisited.add(compId);
+            explode(subBom, effectivePer, level + 1, nextVisited);
+            if (line.is_phantom) continue;
+          }
+
+          const item = itemById.get(compId);
+          const unitCost = parseDecimal(item?.standard_unit_cost_6dp ?? "0");
+          const reqExact = line.fixed_qty ? rawQtyPer : effectivePer * buildQty;
+          const reqRounded = Math.ceil(reqExact * 1000) / 1000;
+          const avail = freeStockByPart.get(compId) ?? 0;
+          const onOrder = onOrderByPart.get(compId) ?? 0;
+
+          const existing = aggregated.get(compId);
+          const totalReq = (existing?.requiredQty ?? 0) + reqRounded;
+          const totalPer = (existing?.qtyPerAssembly ?? 0) + (line.fixed_qty ? rawQtyPer : effectivePer);
+          const shortage = Math.max(0, Math.ceil((totalReq - avail) * 1000) / 1000);
+
+          // Apply MOQ / rounding_value if configured in plant_mrp
+          const firstPlantMrp = item?.plant_mrp ? Object.values(item.plant_mrp)[0] : undefined;
+          const minLot = parseDecimal(firstPlantMrp?.min_lot_size ?? "0");
+          const roundVal = parseDecimal(firstPlantMrp?.rounding_value ?? "0");
+          let orderQty = shortage;
+          if (orderQty > 0 && minLot > 0) orderQty = Math.max(orderQty, minLot);
+          if (orderQty > 0 && roundVal > 0) orderQty = Math.ceil(orderQty / roundVal) * roundVal;
+
+          const isBuy =
+            item?.kind === "purchased" || item?.kind === "raw_bar_stock" || item?.kind === "service";
+
+          aggregated.set(compId, {
+            id: compId,
+            name: item ? item.name : compId,
+            level: existing ? Math.min(existing.level, level) : level,
+            makeOrBuy: isBuy ? "Buy" : "Make",
+            unit: normalizeRustUnit(line.unit || item?.base_unit),
+            qtyPerAssembly: Math.round(totalPer * 1000) / 1000,
+            scrapPct,
+            requiredQty: Math.round(totalReq * 1000) / 1000,
+            availableStock: Math.round(avail * 1000) / 1000,
+            onOrderQty: Math.round(onOrder * 1000) / 1000,
+            shortageQty: Math.round(shortage * 1000) / 1000,
+            moqRoundedOrderQty: Math.round(orderQty * 1000) / 1000,
+            unitCost,
+            extendedCost: unitCost * totalReq,
+            material: item?.description || item?.kind || "Component",
+            parentBomId: bom.id,
+          });
+        }
+      };
+
+      const visited = new Set<string>([activeBom.parent_item_id]);
+      explode(activeBom, 1 / (baseQty / baseQty), 1, visited);
+      return Array.from(aggregated.values());
+    }
+
+    // Live Mode Path B: CAD Materials Stock Overlay parts if returned
+    const overlayParts = Array.isArray(cadOverlayQuery.data?.parts)
+      ? (cadOverlayQuery.data.parts as Array<Record<string, unknown>>)
+      : [];
+    if (overlayParts.length > 0) {
+      return overlayParts.map((p, idx) => {
+        const id = String(p.part_id ?? p.item_id ?? p.id ?? `PART-${idx + 1}`);
+        const item = itemById.get(id);
+        const per = Math.max(1, parseDecimal(String(p.qty_per ?? "1")));
+        const req = per * buildQty;
+        const avail =
+          freeStockByPart.get(id) ??
+          parseDecimal(String(p.available ?? p.free_stock ?? p.on_hand ?? "0"));
+        const onOrder = onOrderByPart.get(id) ?? 0;
+        const shortage = Math.max(0, req - avail);
+        const unitCost = parseDecimal(
+          String(p.unit_cost ?? item?.standard_unit_cost_6dp ?? "0"),
+        );
+        return {
+          id,
+          name: String(p.name ?? item?.name ?? id),
+          level: 1,
+          makeOrBuy: item?.kind === "purchased" || item?.kind === "raw_bar_stock" ? "Buy" : "Make",
+          unit: normalizeRustUnit(item?.base_unit),
+          qtyPerAssembly: per,
+          scrapPct: 0,
+          requiredQty: req,
+          availableStock: avail,
+          onOrderQty: onOrder,
+          shortageQty: shortage,
+          moqRoundedOrderQty: shortage,
+          unitCost,
+          extendedCost: unitCost * req,
+          material: String(p.material ?? item?.description ?? item?.kind ?? "CAD Part"),
+        };
+      });
+    }
+
+    // Live Mode Path C: Flat catalog preview from live Master Data items
+    return liveItems.map((it) => {
+      const per = 1;
       const req = per * buildQty;
-      const avail = Math.max(0, p.stockOnHand - p.stockReserved);
+      const avail = freeStockByPart.get(it.id) ?? 0;
+      const onOrder = onOrderByPart.get(it.id) ?? 0;
       const shortage = Math.max(0, req - avail);
-      const unitCost = parseDecimal(p.unitCost);
+      const unitCost = parseDecimal(it.standard_unit_cost_6dp);
+      const isBuy = it.kind === "purchased" || it.kind === "raw_bar_stock" || it.kind === "service";
       return {
-        id: p.id,
-        name: `${p.name} (Rev ${p.revision})`,
-        makeOrBuy: p.category === "Purchased" ? "Buy" : "Make",
+        id: it.id,
+        name: it.name,
+        level: 1,
+        makeOrBuy: isBuy ? "Buy" : "Make",
+        unit: normalizeRustUnit(it.base_unit),
         qtyPerAssembly: per,
+        scrapPct: 0,
         requiredQty: req,
         availableStock: avail,
+        onOrderQty: onOrder,
         shortageQty: shortage,
+        moqRoundedOrderQty: shortage,
         unitCost,
         extendedCost: unitCost * req,
-        material: p.material,
+        material: it.description || it.kind,
       };
     });
-  }, [buildQty]);
+  }, [
+    activeBom,
+    bomByParent,
+    buildQty,
+    cadOverlayQuery.data,
+    freeStockByPart,
+    isLiveServerConnected,
+    itemById,
+    liveItems,
+    onOrderByPart,
+  ]);
 
   const totalCost = lines.reduce((sum, l) => sum + l.extendedCost, 0);
   const shortageLines = lines.filter((l) => l.shortageQty > 0);
-  const limitingCoverage = Math.min(...lines.map((l) => Math.floor(l.availableStock / l.qtyPerAssembly)));
+  const { limitingCoverage, limitingPartId } = useMemo(() => {
+    if (lines.length === 0) return { limitingCoverage: 0, limitingPartId: null as string | null };
+    let minCov = Number.POSITIVE_INFINITY;
+    let limId: string | null = null;
+    for (const l of lines) {
+      if (l.qtyPerAssembly <= 0) continue;
+      const cov = Math.floor(l.availableStock / l.qtyPerAssembly);
+      if (cov < minCov) {
+        minCov = cov;
+        limId = l.id;
+      }
+    }
+    return {
+      limitingCoverage: Number.isFinite(minCov) ? minCov : 0,
+      limitingPartId: limId,
+    };
+  }, [lines]);
+
+  const handleRunShortageAnalyzer = async () => {
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: `Preview shortage scan: ${shortageLines.length} lines short`,
+        detail: "Connect to bomcad serve to stage deterministic PO proposals in ProposalBus.",
+      });
+      return;
+    }
+    setRunningAnalyzer(true);
+    try {
+      const res = await bomcadApi.runShortageAnalyzer(activeTenant, {
+        company: activeCompany,
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["proposals", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["proposals-badge", activeTenant] }),
+      ]);
+      const staged = Number(res.proposals_created ?? res.staged_count ?? res.count ?? 0);
+      pushToast({
+        tone: "ok",
+        title: "Shortage Analyzer completed",
+        detail:
+          staged > 0
+            ? `Staged ${staged} deterministic proposal(s) in Pending Review.`
+            : "Stock shortages evaluated against live MRP / inventory ledger.",
+      });
+    } catch (err) {
+      reportApiError("Shortage Analyzer", err);
+    } finally {
+      setRunningAnalyzer(false);
+    }
+  };
+
+  const handleCreateShortagePo = async () => {
+    if (shortageLines.length === 0) return;
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: `Preview Shortage PO (${shortageLines.length} lines)`,
+        detail: `Total shortage value ${formatMoney(
+          shortageLines.reduce((acc, l) => acc + l.shortageQty * l.unitCost, 0),
+        )}. Connect live server to persist draft PO.`,
+      });
+      setPoModalOpen(false);
+      return;
+    }
+
+    const vendorId = poVendorId.trim() || liveVendors[0]?.id || "VEND-SHORTAGE";
+    const poId = `PO-BOM-${Date.now().toString().slice(-6)}`;
+    const plantId = activeBom?.plant_id || `${activeCompany}-01`;
+    setCreatingPo(true);
+    try {
+      await bomcadApi.createMaster(activeTenant, "purchase-orders", {
+        id: poId,
+        company: activeCompany,
+        plant_id: plantId,
+        vendor_id: vendorId,
+        order_date: todayIsoDate(),
+        expected_date: poExpectedDate || addDaysIso(14),
+        currency: "USD",
+        status: "draft",
+        lines: shortageLines.map((l, idx) => ({
+          line_no: idx + 1,
+          item_id: l.id,
+          description: l.name,
+          unit_cost: l.unitCost.toFixed(6),
+          unit: normalizeRustUnit(l.unit),
+          qty_ordered: String(l.moqRoundedOrderQty || l.shortageQty),
+        })),
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "purchase-orders"] }),
+        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: `Created Shortage PO ${poId}`,
+        detail: `${shortageLines.length} shortage component line(s) for vendor ${vendorId}.`,
+      });
+      setPoModalOpen(false);
+    } catch (err) {
+      reportApiError("Create Shortage PO", err);
+    } finally {
+      setCreatingPo(false);
+    }
+  };
 
   const columns = useMemo<ColumnDef<BomExplosionLine, unknown>[]>(
     () => [
       {
         accessorKey: "id",
         header: "Component",
-        cell: ({ row }) => <span className="mono" style={{ fontWeight: 650 }}>{row.original.id}</span>,
+        cell: ({ row }) => (
+          <span className="mono" style={{ fontWeight: 650, paddingLeft: (row.original.level - 1) * 12 }}>
+            {row.original.level > 1 ? `↳ ${row.original.id}` : row.original.id}
+          </span>
+        ),
       },
       { accessorKey: "name", header: "Description" },
       {
@@ -68,9 +573,29 @@ export function MaterialsBomView() {
           </span>
         ),
       },
-      { accessorKey: "qtyPerAssembly", header: "Qty/Asm", meta: { align: "right" } },
+      {
+        accessorKey: "qtyPerAssembly",
+        header: "Qty/Asm",
+        meta: { align: "right" },
+        cell: ({ row }) => (
+          <span className="mono num">
+            {row.original.qtyPerAssembly}
+            {row.original.scrapPct > 0 ? ` (+${row.original.scrapPct}%)` : ""}
+          </span>
+        ),
+      },
       { accessorKey: "requiredQty", header: "Need", meta: { align: "right" } },
       { accessorKey: "availableStock", header: "Free Stock", meta: { align: "right" } },
+      {
+        accessorKey: "onOrderQty",
+        header: "On Order",
+        meta: { align: "right" },
+        cell: ({ row }) => (
+          <span className="mono num" style={{ color: row.original.onOrderQty > 0 ? "var(--accent)" : "var(--text-muted)" }}>
+            {row.original.onOrderQty > 0 ? `+${row.original.onOrderQty}` : "0"}
+          </span>
+        ),
+      },
       {
         accessorKey: "shortageQty",
         header: "Shortage",
@@ -83,6 +608,12 @@ export function MaterialsBomView() {
           ),
       },
       {
+        accessorKey: "unitCost",
+        header: "Unit Cost",
+        meta: { align: "right" },
+        cell: ({ row }) => <span className="money">{formatMoney(row.original.unitCost)}</span>,
+      },
+      {
         accessorKey: "extendedCost",
         header: "Ext Cost",
         meta: { align: "right" },
@@ -92,48 +623,134 @@ export function MaterialsBomView() {
     [],
   );
 
+  const activeAssemblySubtitle = !isLiveServerConnected
+    ? "ASM-PUMP-400 Rev C"
+    : activeBom
+      ? `${activeBom.parent_item_id} Rev ${activeBom.revision} (${activeBom.id})`
+      : `${activeTenant} live catalog`;
+
   return (
     <>
       <div className="view-header">
         <div>
           <h1 className="view-title">Materials & Bill of Materials</h1>
           <p className="view-subtitle">
-            Assembly BOM explosion for <span className="mono">ASM-PUMP-400 Rev C</span> with make/buy rollup and live stock coverage.
+            Assembly BOM explosion for <span className="mono">{activeAssemblySubtitle}</span> with make/buy rollup, MOQ rounding, and live stock coverage.
           </p>
         </div>
-        <div className="view-actions">
+        <div className="view-actions" style={{ flexWrap: "wrap" }}>
+          {isLiveServerConnected && liveBoms.length > 0 && (
+            <select
+              className="select mono"
+              style={{ width: 210 }}
+              value={selectedBomId}
+              onChange={(e) => setSelectedBomId(e.target.value)}
+              aria-label="Select assembly BOM"
+            >
+              {liveBoms.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.parent_item_id} · Rev {b.revision} ({b.lines.length} lines)
+                </option>
+              ))}
+            </select>
+          )}
+
+          <div className="segmented" role="group" aria-label="Build quantity presets">
+            {[50, 250, 1000].map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                data-testid={`bom-qty-preset-${preset}`}
+                className={buildQty === preset ? "active" : ""}
+                onClick={() => setBuildQty(preset)}
+              >
+                {preset.toLocaleString()}
+              </button>
+            ))}
+          </div>
+
           <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-sm)" }}>
             <span>Build Qty:</span>
             <input
               type="number"
               min={1}
-              max={500}
+              max={100000}
               className="input mono num"
-              style={{ width: 84 }}
+              style={{ width: 96 }}
               value={buildQty}
-              onChange={(e) => setBuildQty(Math.max(1, Number(e.target.value) || 1))}
+              onChange={(e) => {
+                const n = Number(e.target.value);
+                setBuildQty(Math.max(1, Math.min(100000, Number.isFinite(n) ? Math.floor(n) : 1)));
+              }}
             />
           </label>
+
+          <button
+            type="button"
+            className="btn btn-primary"
+            data-testid="create-shortage-po-btn"
+            disabled={shortageLines.length === 0}
+            onClick={() => setPoModalOpen(true)}
+          >
+            <ShoppingCart size={13} />
+            <span>Create Shortage PO</span>
+          </button>
+
+          {isLiveServerConnected && (
+            <button
+              type="button"
+              className="btn"
+              disabled={runningAnalyzer}
+              onClick={() => void handleRunShortageAnalyzer()}
+            >
+              <Sparkles size={13} />
+              <span>{runningAnalyzer ? "Scanning…" : "Run Shortage Analyzer"}</span>
+            </button>
+          )}
+
+          <button type="button" className="btn" onClick={() => navigate("ops.master")}>
+            <ArrowUpRight size={13} />
+            <span>Master Data</span>
+          </button>
         </div>
       </div>
+
+      {isLiveServerConnected && !bomsQuery.isLoading && liveBoms.length === 0 && lines.length > 0 && (
+        <div className="banner banner-info">
+          <span>
+            No multi-level BOM record found yet — displaying live Master Data items with stock overlay. Create a BOM in Master Data to model parent/child assembly quantities and scrap rates.
+          </span>
+        </div>
+      )}
 
       <div className="kpi-grid">
         <div className="kpi-card">
           <span className="kpi-label">Total Material Rollup</span>
           <span className="kpi-value">{formatMoney(totalCost)}</span>
-          <span className="kpi-sub">{formatMoney(totalCost / buildQty)} / unit</span>
+          <span className="kpi-sub">
+            {formatMoney(buildQty > 0 ? totalCost / buildQty : 0)} / unit
+          </span>
         </div>
         <div className="kpi-card">
           <span className="kpi-label">Stock Covers Builds</span>
-          <span className="kpi-value">{limitingCoverage} asm</span>
-          <span className="kpi-sub">Limited by PRT-CVR-402</span>
+          <span className="kpi-value">{limitingCoverage.toLocaleString()} asm</span>
+          <span className="kpi-sub">
+            {limitingPartId ? `Limited by ${limitingPartId}` : "No BOM components"}
+          </span>
         </div>
         <div className="kpi-card">
           <span className="kpi-label">Shortage Lines</span>
-          <span className="kpi-value" style={{ color: shortageLines.length > 0 ? "var(--status-red)" : "var(--status-green)" }}>
+          <span
+            className="kpi-value"
+            style={{ color: shortageLines.length > 0 ? "var(--status-red)" : "var(--status-green)" }}
+          >
             {shortageLines.length} / {lines.length}
           </span>
-          <span className="kpi-sub">Ready for MRP planned orders</span>
+          <span className="kpi-sub">
+            {shortageLines.length > 0
+              ? `${formatMoney(shortageLines.reduce((acc, l) => acc + l.shortageQty * l.unitCost, 0))} shortage buy value`
+              : "All components covered by free stock"}
+          </span>
         </div>
       </div>
 
@@ -143,41 +760,173 @@ export function MaterialsBomView() {
             <Layers size={14} />
             <span>Exploded BOM · Build {buildQty} Units</span>
           </h2>
+          {isLiveServerConnected && (
+            <span className="badge badge-teal mono">
+              {bomsQuery.isLoading || itemsQuery.isLoading
+                ? "Loading live BOM…"
+                : `${lines.length} component lines`}
+            </span>
+          )}
         </div>
-        <DataTable
-          data={lines}
-          columns={columns}
-          getRowId={(r) => r.id}
-          selectedId={selectedId}
-          onSelectRow={(line) => {
-            setSelectedId(line.id);
-            inspect({
-              id: line.id,
-              kind: `BOM ${line.makeOrBuy} Line`,
-              area: "engineering",
-              title: line.name,
-              status: {
-                label: line.shortageQty > 0 ? `Short ${line.shortageQty}` : "Stock Covered",
-                tone: line.shortageQty > 0 ? "red" : "green",
-              },
-              deepLink: `bomcad://${activeTenant}/engineering/materials/${line.id}`,
-              sections: [
-                {
-                  title: "Requirement & Cost",
-                  items: [
-                    { label: "Qty / Assembly", value: String(line.qtyPerAssembly), mono: true },
-                    { label: "Total Required", value: String(line.requiredQty), mono: true },
-                    { label: "Free Stock", value: String(line.availableStock), mono: true },
-                    { label: "Net Shortage", value: String(line.shortageQty), mono: true, tone: line.shortageQty > 0 ? "red" : "green" },
-                    { label: "Unit Cost", value: formatMoney(line.unitCost), mono: true },
-                    { label: "Extended Cost", value: formatMoney(line.extendedCost), mono: true },
-                  ],
+        {isLiveServerConnected && !bomsQuery.isLoading && !itemsQuery.isLoading && lines.length === 0 ? (
+          <div className="card-body" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+            <span style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+              No BOMs or items found in <strong className="mono">{activeTenant}</strong> yet. Add items and BOM structures in Master Data or sync a CAD project.
+            </span>
+            <button type="button" className="btn btn-primary" onClick={() => navigate("ops.master")}>
+              <ArrowUpRight size={13} />
+              <span>Open Master Data</span>
+            </button>
+          </div>
+        ) : (
+          <DataTable
+            data={lines}
+            columns={columns}
+            getRowId={(r) => r.id}
+            selectedId={selectedId}
+            onSelectRow={(line) => {
+              setSelectedId(line.id);
+              inspect({
+                id: line.id,
+                kind: `BOM ${line.makeOrBuy} Line`,
+                area: "engineering",
+                title: line.name,
+                status: {
+                  label: line.shortageQty > 0 ? `Short ${line.shortageQty}` : "Stock Covered",
+                  tone: line.shortageQty > 0 ? "red" : "green",
                 },
-              ],
-            });
-          }}
-        />
+                deepLink: `bomcad://${activeTenant}/engineering/materials/${line.id}`,
+                sections: [
+                  {
+                    title: "Requirement & Cost",
+                    items: [
+                      { label: "BOM Level", value: `Level ${line.level}`, mono: true },
+                      { label: "Qty / Assembly", value: `${line.qtyPerAssembly} ${line.unit}`, mono: true },
+                      ...(line.scrapPct > 0
+                        ? [{ label: "Component Scrap", value: `${line.scrapPct}%`, mono: true }]
+                        : []),
+                      { label: "Total Required", value: `${line.requiredQty} ${line.unit}`, mono: true },
+                      { label: "Free Stock", value: `${line.availableStock} ${line.unit}`, mono: true },
+                      { label: "On Order (Open PO)", value: `${line.onOrderQty} ${line.unit}`, mono: true },
+                      {
+                        label: "Net Shortage",
+                        value: `${line.shortageQty} ${line.unit}`,
+                        mono: true,
+                        tone: line.shortageQty > 0 ? "red" : "green",
+                      },
+                      ...(line.moqRoundedOrderQty > line.shortageQty
+                        ? [
+                            {
+                              label: "MOQ / Pack Order Qty",
+                              value: `${line.moqRoundedOrderQty} ${line.unit}`,
+                              mono: true,
+                            },
+                          ]
+                        : []),
+                      { label: "Unit Cost", value: formatMoney(line.unitCost), mono: true },
+                      { label: "Extended Cost", value: formatMoney(line.extendedCost), mono: true },
+                    ],
+                  },
+                ],
+              });
+            }}
+          />
+        )}
       </div>
+
+      {/* Create Shortage PO Drawer */}
+      <DrawerModal
+        open={poModalOpen}
+        onClose={() => setPoModalOpen(false)}
+        title="Create Shortage Purchase Order"
+        subtitle={`Convert ${shortageLines.length} BOM shortage line(s) for Build Qty ${buildQty.toLocaleString()} into a draft PO.`}
+        variant="drawer"
+        width="md"
+        testId="create-shortage-po-drawer"
+        footer={
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <button type="button" className="btn" onClick={() => setPoModalOpen(false)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={creatingPo || shortageLines.length === 0}
+              onClick={() => void handleCreateShortagePo()}
+            >
+              <ShoppingCart size={13} />
+              <span>{creatingPo ? "Creating PO…" : "Create Draft PO"}</span>
+            </button>
+          </div>
+        }
+      >
+        <div className="form-grid" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <label className="form-field">
+            <span>Supplier / Vendor</span>
+            {liveVendors.length > 0 ? (
+              <select
+                className="select"
+                value={poVendorId}
+                onChange={(e) => setPoVendorId(e.target.value)}
+              >
+                {liveVendors.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.code || v.id} — {v.name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                className="input mono"
+                value={poVendorId}
+                onChange={(e) => setPoVendorId(e.target.value)}
+                placeholder="VEND-SUPPLIER-01"
+              />
+            )}
+          </label>
+
+          <label className="form-field">
+            <span>Expected Delivery Date</span>
+            <input
+              type="date"
+              className="input mono"
+              value={poExpectedDate}
+              onChange={(e) => setPoExpectedDate(e.target.value)}
+            />
+          </label>
+
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Part</th>
+                  <th className="align-right">Order Qty</th>
+                  <th className="align-right">Unit Cost</th>
+                  <th className="align-right">Line Total</th>
+                </tr>
+              </thead>
+              <tbody>
+                {shortageLines.map((l) => {
+                  const qty = l.moqRoundedOrderQty || l.shortageQty;
+                  return (
+                    <tr key={l.id}>
+                      <td>
+                        <div className="mono" style={{ fontWeight: 650 }}>{l.id}</div>
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                          {l.name}
+                        </div>
+                      </td>
+                      <td className="align-right mono num">{qty} {l.unit}</td>
+                      <td className="align-right money">{formatMoney(l.unitCost)}</td>
+                      <td className="align-right money">{formatMoney(qty * l.unitCost)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </DrawerModal>
     </>
   );
 }

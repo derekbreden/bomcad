@@ -465,20 +465,32 @@ pub(crate) fn app_tools() -> Vec<Tool> {
     ]
 }
 
-/// Horizon 4 ERP Agent Operator tools offered over MCP alongside [`tools`] and [`app_tools`].
+/// Horizon 4 & v2 Unified ERP Agent Operator tools offered over MCP alongside [`tools`] and [`app_tools`].
 pub(crate) fn erp_tools() -> Vec<Tool> {
     let reads = Annotations::reads();
+    let tenant_dir = || {
+        text("Absolute path to a v2 Bomcad tenant directory containing workspace.sqlite. Pass either tenant_dir or workspace. Example: \"/path/to/tenants/acme\".")
+    };
     let workspace = || {
-        text("Absolute path to the BOMCAD Enterprise Workspace directory (containing server.sqlite or ledger/events/ and state/erp_state.json). Example: \"/path/to/volttrack-workspace\".")
+        text("Absolute path to a v2 tenant directory (workspace.sqlite) or legacy BOMCAD Enterprise Workspace directory (server.sqlite / state/erp_state.json). Example: \"/path/to/volttrack-workspace\".")
+    };
+    let company = || {
+        text("Optional company code (e.g. \"US01\") when querying a v2 TenantDb.")
     };
     vec![
         Tool::new(
             "erp_overview",
-            "Executive KPIs replayed LIVE from an Enterprise Workspace's EventStore and state/erp_state.json: companies, \
-             plants, event counts, StockLedger valuation and exact 0.00 GL reconciliation, multi-entity consolidated revenue, \
-             net income and intercompany eliminations, MRP exceptions, ETO Earned Value, ECOs, SAP anomalies, and statutory \
-             compliance validation pass rates. Example: {\"workspace\": \"/path/to/volttrack-workspace\"}.",
-            object(vec![("workspace", workspace())], &["workspace"]),
+            "Executive KPIs replayed LIVE from a v2 TenantDb (`workspace.sqlite`: MasterStore, BooksWorkspace, StockLedger, \
+             RemnantLedger, live MRP II MD07, QualityEngine, ProposalBus, and HANA Sandbox) or a legacy Enterprise Workspace's \
+             EventStore and state/erp_state.json. Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"company\": \"US01\"}.",
+            object(
+                vec![
+                    ("tenant_dir", tenant_dir()),
+                    ("workspace", workspace()),
+                    ("company", company()),
+                ],
+                &[],
+            ),
         )
         .title("ERP executive overview")
         .annotations(reads),
@@ -501,13 +513,16 @@ pub(crate) fn erp_tools() -> Vec<Tool> {
         .annotations(reads),
         Tool::new(
             "erp_what_if",
-            "Run a live, isolated branchable MRP + Finite-Capacity APS What-If simulation (`InMemoryEventStore::fork_from`) \
-             without mutating the workspace: inject a rush sales order, supplier lead-time spike, and/or work-center outage \
-             and receive the exact `MrpDiff` (new shortages, delayed root orders, spend delta, and work-center capacity \
-             bottlenecks). Example: {\"workspace\": \"/path/to/volttrack-workspace\", \"scenario_name\": \"Rush 8 Reels\", \"rush_part_id\": \"VT-MCR-600\", \"rush_qty\": 8, \"rush_due_date\": \"2026-06-12\", \"lead_time_delta_days\": 14, \"outage_work_center\": \"WC-CNC-01\"}.",
+            "Run a live, isolated branchable MRP II + Finite-Capacity APS What-If simulation against a v2 TenantDb or \
+             legacy workspace without mutating state: inject a rush sales order, supplier lead-time spike, and/or \
+             work-center outage and receive the exact `MrpDiff` (new shortages, delayed root orders, spend delta, and \
+             work-center capacity bottlenecks). Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"scenario_name\": \"Rush 8 Reels\", \"rush_part_id\": \"VT-MCR-600\", \"rush_qty\": 8, \"rush_due_date\": \"2026-06-12\", \"lead_time_delta_days\": 14, \"outage_work_center\": \"WC-CNC-01\"}.",
             object(
                 vec![
+                    ("tenant_dir", tenant_dir()),
                     ("workspace", workspace()),
+                    ("company", company()),
+                    ("planning_date", text("Optional planning date in ISO YYYY-MM-DD format (default today UTC).")),
                     ("scenario_name", text("Descriptive label for the what-if branch. Example: \"Rush Order + CNC Outage\".")),
                     ("rush_part_id", text("Optional part ID for an injected rush sales order. Example: \"VT-MCR-600\".")),
                     ("rush_qty", positive("Optional quantity for the injected rush order.")),
@@ -520,7 +535,7 @@ pub(crate) fn erp_tools() -> Vec<Tool> {
                     ("outage_end_date", text("Optional outage end date (YYYY-MM-DD).")),
                     ("outage_capacity_minutes", json!({ "type": "integer", "minimum": 0, "description": "Remaining daily capacity minutes during the outage (0 = full outage)." })),
                 ],
-                &["workspace"],
+                &[],
             ),
         )
         .title("Run MRP what-if simulation")
@@ -529,10 +544,12 @@ pub(crate) fn erp_tools() -> Vec<Tool> {
             "erp_atp",
             "Run live Multi-Plant Available-to-Promise and Finite-Capacity Capable-to-Promise (`evaluate_atp_ctp`) across \
              all plants, live StockLedger unrestricted balances, scheduled receipts, and intercompany STO transfer lanes \
-             (e.g. US-01 / DE-01 rescuing a stocked-out MX-01 order). Example: {\"workspace\": \"/path/to/volttrack-workspace\", \"requesting_plant\": \"MX-01\", \"part_id\": \"VT-MCR-600\", \"quantity\": 5, \"requested_date\": \"2026-06-15\"}.",
+             on a v2 TenantDb or legacy workspace. Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"requesting_plant\": \"US-01\", \"part_id\": \"VT-MCR-600\", \"quantity\": 5, \"requested_date\": \"2026-06-15\"}.",
             object(
                 vec![
+                    ("tenant_dir", tenant_dir()),
                     ("workspace", workspace()),
+                    ("company", company()),
                     ("requesting_plant", text("Plant code requesting fulfillment (e.g. \"MX-01\", \"US-01\", \"DE-01\").")),
                     ("requesting_company", text("Optional legal entity company code override (inferred from requesting_plant when omitted).")),
                     ("part_id", text("Part ID to promise. Example: \"VT-MCR-600\".")),
@@ -542,7 +559,7 @@ pub(crate) fn erp_tools() -> Vec<Tool> {
                     ("allow_split", json!({ "type": "boolean", "description": "Allow splitting fulfillment across multiple plants/legs (default true)." })),
                     ("allow_ctp", json!({ "type": "boolean", "description": "Allow finite-capacity manufacturing CTP when stock is insufficient (default true)." })),
                 ],
-                &["workspace", "requesting_plant", "part_id", "quantity", "requested_date"],
+                &["requesting_plant", "part_id", "quantity", "requested_date"],
             ),
         )
         .title("Check multi-plant ATP/CTP")
@@ -554,12 +571,13 @@ pub(crate) fn erp_tools() -> Vec<Tool> {
              Parts Revenue) without mutating the workspace. Example: {\"workspace\": \"/path/to/volttrack-workspace\", \"serial_no\": \"SN-VT-2016-0042\", \"picked_solid\": \"slip_ring_brush_01@face:3\"}.",
             object(
                 vec![
+                    ("tenant_dir", tenant_dir()),
                     ("workspace", workspace()),
                     ("serial_no", text("Shipped asset serial number (e.g. \"SN-VT-2016-0042\").")),
                     ("picked_solid", text("3D solid name or viewer pick selector (e.g. \"slip_ring_brush_01@face:3\").")),
                     ("as_of", text("Optional effective date (YYYY-MM-DD) for ECO supersession and warranty checks.")),
                 ],
-                &["workspace", "serial_no", "picked_solid"],
+                &["serial_no", "picked_solid"],
             ),
         )
         .title("Resolve 3D pick spare part")
@@ -582,23 +600,25 @@ pub(crate) fn erp_tools() -> Vec<Tool> {
         .annotations(reads),
         Tool::new(
             "erp_copilot_shortage",
-            "Run the live Shortage / Reschedule + 3D Substitute Fit Copilot (`bomcad-copilots`) in an isolated \
-             in-memory fork without mutating the workspace: evaluates MRP shortages via branchable What-If scenarios, \
-             checks cross-plant STO stock & vendor expedites, verifies candidate 3D substitutes via real `bomcad-fit` \
-             clearance/interference math, and returns draft proposals plus verified/rejected 3D fit evidence. \
-             Example: {\"workspace\": \"/path/to/volttrack-workspace\", \"rush_part_id\": \"VT-MCR-600\", \"rush_qty\": 6}.",
+            "Run the live Shortage / Reschedule + 3D Substitute Fit Copilot (`bomcad-copilots`) read-only against a v2 \
+             TenantDb or legacy workspace without mutating state: evaluates MRP shortages, checks cross-plant unrestricted \
+             excess (strictly excluding Project Q-Stock) and vendor sourcing, verifies candidate 3D substitutes via real \
+             `bomcad-fit`, and returns deterministic remediation recommendations. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"rush_part_id\": \"VT-MCR-600\", \"rush_qty\": 6}.",
             object(
                 vec![
+                    ("tenant_dir", tenant_dir()),
                     ("workspace", workspace()),
-                    ("company", text("Optional legal entity company code (defaults to workspace primary company).")),
+                    ("company", text("Optional legal entity company code (defaults to tenant primary company).")),
                     ("plant", text("Optional plant code (defaults to primary plant for the company).")),
+                    ("planning_date", text("Optional planning date in ISO YYYY-MM-DD format (default today UTC).")),
                     ("rush_part_id", text("Optional part ID for an injected rush demand to analyze shortages for.")),
                     ("rush_qty", positive("Optional rush demand quantity.")),
                     ("rush_due_date", text("Optional rush due date in ISO YYYY-MM-DD format.")),
                     ("lead_time_delta_days", json!({ "type": "integer", "minimum": 0, "description": "Optional extra supplier lead-time working days to simulate." })),
                     ("include_3d_substitutes", json!({ "type": "boolean", "description": "Evaluate real watertight 3D substitute candidates via bomcad-fit (default true)." })),
                 ],
-                &["workspace"],
+                &[],
             ),
         )
         .title("Run shortage and 3D substitute copilot")
@@ -606,12 +626,13 @@ pub(crate) fn erp_tools() -> Vec<Tool> {
         Tool::new(
             "erp_copilot_invoice_match",
             "Run the live XML / EDI Invoice 3-Way Match Copilot (`bomcad-copilots`) in an isolated in-memory fork \
-             without mutating the workspace: validates an incoming XRechnung UBL 2.1 XML, SAT CFDI 4.0 XML, ANSI X12 \
-             810, or SAP IDoc INVOIC02 supplier invoice, performs real PO <-> GR <-> Invoice 3-way matching, and \
-             returns either a balanced AP posting proposal or a blocked exception proposal with line discrepancies. \
+             without mutating the tenant or workspace: validates an incoming XRechnung UBL 2.1 XML, SAT CFDI 4.0 XML, \
+             ANSI X12 810, or SAP IDoc INVOIC02 supplier invoice, performs real PO <-> GR <-> Invoice 3-way matching, \
+             and returns either a balanced AP posting proposal or a blocked exception proposal with line discrepancies. \
              Example: {\"workspace\": \"/path/to/volttrack-workspace\", \"format\": \"x12_810\", \"sample_filename\": \"wire/x12-810-invoice-2026-001.edi\"}.",
             object(
                 vec![
+                    ("tenant_dir", tenant_dir()),
                     ("workspace", workspace()),
                     ("format", json!({ "enum": ["auto", "xrechnung", "cfdi", "x12_810", "idoc_invoic02"], "description": "Incoming electronic invoice format (default auto)." })),
                     ("payload", text("Raw incoming invoice string (XRechnung XML, CFDI 4.0 XML, ANSI X12 810, or SAP IDoc INVOIC02).")),
@@ -624,36 +645,45 @@ pub(crate) fn erp_tools() -> Vec<Tool> {
                     ("price_tolerance_pct", json!({ "type": "number", "minimum": 0, "description": "Maximum allowed fractional unit-price variance (e.g. 0.05 for 5%)." })),
                     ("qty_tolerance_pct", json!({ "type": "number", "minimum": 0, "description": "Maximum allowed fractional quantity over-billing tolerance (e.g. 0.02 for 2%)." })),
                 ],
-                &["workspace"],
+                &[],
             ),
         )
         .title("Match supplier XML/EDI invoice")
         .annotations(reads),
         Tool::new(
             "erp_copilot_sap_repair",
-            "Run the live SAP S/4HANA + Business One Dirty-Data Repair Copilot (`bomcad-copilots`) in an isolated \
-             in-memory fork without mutating the workspace: audits `<workspace>/sap/s4/*.csv` and `sap/b1/*.csv` (or \
-             state/erp_state.json sap_audit) and synthesizes human-approval-gated repair proposals for UoM defects, \
-             BOM cycles, intercompany price breaks, missing counterparty orders, and blind B1 stockouts. \
-             Example: {\"workspace\": \"/path/to/volttrack-workspace\"}.",
-            object(vec![("workspace", workspace())], &["workspace"]),
+            "Run the live SAP S/4HANA + Business One Dirty-Data Repair Copilot (or live HANA Sandbox audit summary on \
+             v2 tenants) in an isolated non-mutating view: audits `<workspace>/sap/s4/*.csv` and `sap/b1/*.csv` (or \
+             live HANA Sandbox coverage/deltas) and synthesizes human-approval-gated repair proposals. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\"}.",
+            object(
+                vec![
+                    ("tenant_dir", tenant_dir()),
+                    ("workspace", workspace()),
+                    ("company", company()),
+                ],
+                &[],
+            ),
         )
         .title("Synthesize SAP dirty-data repairs")
         .annotations(reads),
         Tool::new(
             "erp_approval_queue",
-            "Inspect all PendingApproval, Approved, Executed, and Rejected autonomous ERP copilot proposals replayed \
-             live from a workspace's EventStore (`ApprovalQueue::replay`), with RBAC metadata, structured evidence, \
+            "Inspect all PendingApproval, Approved, Executed, and Rejected proposals replayed live from a v2 TenantDb's \
+             `ProposalBus` or a legacy workspace's `ApprovalQueue`, with RBAC metadata, structured verification evidence, \
              and queue status summary counts. \
-             Example: {\"workspace\": \"/path/to/volttrack-workspace\", \"status\": \"pending_approval\"}.",
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"status\": \"pending_approval\"}.",
             object(
                 vec![
+                    ("tenant_dir", tenant_dir()),
                     ("workspace", workspace()),
-                    ("status", json!({ "enum": ["pending_approval", "approved", "executed", "rejected"], "description": "Optional proposal lifecycle status filter." })),
-                    ("copilot", json!({ "enum": ["shortage_reschedule", "invoice_three_way_match", "sap_dirty_data_repair"], "description": "Optional copilot kind filter." })),
+                    ("status", json!({ "enum": ["draft", "verified", "pending_approval", "approved", "rejected", "executed"], "description": "Optional proposal lifecycle status filter." })),
+                    ("area", json!({ "enum": ["books", "operations", "engineering"], "description": "Optional workspace area filter (v2 TenantDb)." })),
+                    ("copilot", text("Optional copilot kind or proposal kind filter (e.g. \"shortage_reschedule\", \"purchase_order\", \"journal\").")),
+                    ("kind", text("Optional canonical proposal kind filter (v2 TenantDb).")),
                     ("company", text("Optional legal entity company code filter (e.g. \"US01\").")),
                 ],
-                &["workspace"],
+                &[],
             ),
         )
         .title("Inspect ERP approval queue")
@@ -902,20 +932,25 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
 
     // 1. propose_bank_categorizations
     let mut bank_cat_props = proposal_common_properties();
-    bank_cat_props.push(("account_code", text("Bank or credit-card GL account code whose statement lines are being categorized (e.g. \"1100\" or \"2050\").")));
+    bank_cat_props.push(("account_code", text("Bank or credit-card GL account code whose statement lines are being categorized (e.g. \"1100\" checking or \"2050\" credit card).")));
+    bank_cat_props.push(("account_type", json!({ "enum": ["asset", "liability", "credit_card"], "description": "Optional explicit account classification override (auto-detected from live COA; \"liability\"/\"credit_card\" for 2050 CC)." })));
+    bank_cat_props.push(("currency", text("Optional 3-letter ISO currency code (default \"USD\").")));
     bank_cat_props.push((
         "items",
         json!({
             "type": "array",
             "minItems": 1,
-            "description": "Non-empty batch of bank-line categorizations (each with either `offset_account` OR multi-line `splits`).",
+            "description": "Non-empty batch of bank-line categorizations (each with either `offset_account`/`account_code` OR multi-line `splits`).",
             "items": {
                 "type": "object",
                 "required": ["line_id"],
                 "properties": {
                     "line_id": text("Imported bank statement line ID."),
-                    "expected_amount": decimal_input("Optional statement line amount for split-sum verification when no Books vault is attached."),
+                    "amount": decimal_input("Optional signed statement line amount (preferred; auto-loaded from live statement when present)."),
+                    "expected_amount": decimal_input("Optional statement line amount for split-sum verification when no statement line is imported."),
+                    "account_code": text("Canonical alias for offset_account: target expense/revenue/transfer GL account code."),
                     "offset_account": text("Target expense/revenue/transfer GL account code for a single-line categorization."),
+                    "date": text("Optional statement posting date (YYYY-MM-DD)."),
                     "memo": text("Optional line memo."),
                     "dimensions": dimensions_map("Optional analytical dimension tags (e.g. {\"enterprise\": \"Corn-2026\"})."),
                     "splits": {
@@ -946,23 +981,28 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
     bill_props.push(("date", text("Bill date in ISO YYYY-MM-DD format.")));
     bill_props.push(("due_date", text("Optional due date in ISO YYYY-MM-DD format (must be >= date).")));
     bill_props.push(("currency", text("Optional 3-letter ISO currency code (default \"USD\").")));
+    bill_props.push(("po_id", text("Optional Purchase Order ID linked to this bill.")));
     bill_props.push(("receipt_id", text("Optional PO goods receipt ID linked to this bill.")));
+    bill_props.push(("printed_reference", text("Optional supplier printed reference number.")));
     bill_props.push(("source_document", text("Optional receipt/invoice filename or reference inspected by the agent.")));
     bill_props.push(("notes", text("Optional bill notes.")));
+    bill_props.push(("dimensions", dimensions_map("Optional header-level analytical dimension tags.")));
     bill_props.push((
         "lines",
         json!({
             "type": "array",
             "minItems": 1,
-            "description": "Non-empty list of vendor bill expense/asset lines (each amount > 0 with an active GL account).",
+            "description": "Non-empty list of vendor bill expense/asset lines (each amount/line_total > 0 is the extended total, never multiplied by quantity).",
             "items": {
                 "type": "object",
-                "required": ["account", "amount"],
                 "properties": {
                     "account": text("Active GL expense/asset/clearing account code (cannot be 2100 AP control)."),
+                    "account_code": text("Canonical alias for account."),
                     "description": text("Optional line description."),
-                    "amount": decimal_input("Positive line total."),
-                    "quantity": decimal_input("Optional line quantity (verified against amount when unit_price is also given)."),
+                    "part_id": text("Optional item/part identifier."),
+                    "amount": decimal_input("Positive extended line total."),
+                    "line_total": decimal_input("Canonical alias for extended line total (never multiplied by quantity)."),
+                    "quantity": decimal_input("Optional line quantity (verified against line_total when unit_price is also given)."),
                     "unit_price": decimal_input("Optional unit price."),
                     "dimensions": dimensions_map("Optional analytical dimension tags (e.g. {\"job_id\": \"JOB-42\"}).")
                 }
@@ -973,30 +1013,36 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
     // 3. propose_quote
     let mut quote_props = proposal_common_properties();
     quote_props.push(("estimate_id", text("Quote / estimate identifier (e.g. \"QT-2026-042\").")));
+    quote_props.push(("quote_id", text("Canonical alias for estimate_id.")));
     quote_props.push(("customer_id", text("Customer identifier.")));
     quote_props.push(("customer_name", text("Optional customer display name.")));
     quote_props.push(("date", text("Quote date in ISO YYYY-MM-DD format.")));
     quote_props.push(("valid_until", text("Optional expiration date in ISO YYYY-MM-DD format (>= date).")));
-    quote_props.push(("mode", json!({ "enum": ["standard", "quantity_breaks", "qty_breaks"], "description": "Pricing mode: \"standard\" (sum lines) or \"quantity_breaks\" (mutually exclusive CNC quantity-break tiers, never summed)." })));
+    quote_props.push(("mode", json!({ "enum": ["standard", "quantity_breaks", "qty_breaks"], "description": "Pricing mode: \"standard\" (sum lines) or \"quantity_breaks\"/\"qty_breaks\" (mutually exclusive CNC quantity-break tiers, never summed)." })));
     quote_props.push(("part_id", text("Optional primary quoted part ID.")));
     quote_props.push(("currency", text("Optional 3-letter ISO currency code (default \"USD\").")));
+    quote_props.push(("setup_fee", decimal_input("Optional header-level one-time setup/NRE fee.")));
+    quote_props.push(("estimated_tax", decimal_input("Optional estimated sales tax amount.")));
     quote_props.push(("notes", text("Optional quote notes or lead-time assumptions.")));
     quote_props.push((
         "lines",
         json!({
             "type": "array",
             "minItems": 1,
-            "description": "Quote lines (or mutually exclusive tiers when mode is quantity_breaks; qty > 0, unit_price >= 0).",
+            "description": "Quote lines (or mutually exclusive tiers when mode is quantity_breaks; qty > 0, unit_price > 0).",
             "items": {
                 "type": "object",
                 "required": ["quantity", "unit_price"],
                 "properties": {
                     "description": text("Optional line or tier description."),
+                    "option_label": text("Optional quantity-break tier label (e.g. \"Qty 50\")."),
                     "part_id": text("Optional part ID."),
                     "quantity": decimal_input("Positive quantity (> 0)."),
                     "unit": text("Optional unit of measure (default \"ea\")."),
-                    "unit_price": decimal_input("Non-negative unit price (>= 0)."),
+                    "unit_price": decimal_input("Positive unit price (> 0)."),
                     "setup_fee": decimal_input("Optional non-negative one-time setup/NRE fee for this line or tier."),
+                    "lead_time": text("Optional lead time label for this tier."),
+                    "is_service": json!({ "type": "boolean", "description": "Whether this line represents a non-inventory service." }),
                     "revenue_account": text("Optional active revenue GL account code (e.g. \"4000\" or \"4300\").")
                 }
             }
@@ -1005,10 +1051,15 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
 
     // 4. propose_batch_invoices
     let mut batch_inv_props = proposal_common_properties();
+    batch_inv_props.push(("batch_id", text("Optional batch invoicing run identifier.")));
     batch_inv_props.push(("billing_date", text("Invoice billing date in ISO YYYY-MM-DD format.")));
+    batch_inv_props.push(("invoice_date", text("Canonical alias for billing_date.")));
     batch_inv_props.push(("due_date", text("Optional due date in ISO YYYY-MM-DD format (>= billing_date).")));
     batch_inv_props.push(("period_from", text("Optional service period start date (YYYY-MM-DD).")));
     batch_inv_props.push(("period_to", text("Optional service period end date (YYYY-MM-DD, >= period_from).")));
+    batch_inv_props.push(("through_date", text("Optional cutoff date for completed visits (YYYY-MM-DD).")));
+    batch_inv_props.push(("currency", text("Optional 3-letter ISO currency code (default \"USD\").")));
+    batch_inv_props.push(("mode", text("Optional batch mode (e.g. \"completed_visits\" or \"recurring_due\").")));
     batch_inv_props.push(("route_id", text("Optional recurring service route identifier.")));
     batch_inv_props.push((
         "invoices",
@@ -1018,8 +1069,9 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
             "description": "Non-empty list of customer/property service invoices to stage for batch billing.",
             "items": {
                 "type": "object",
-                "required": ["customer_id", "service_description", "unit_price"],
+                "required": ["customer_id", "service_description"],
                 "properties": {
+                    "invoice_id": text("Optional explicit invoice ID."),
                     "customer_id": text("Customer identifier."),
                     "customer_name": text("Optional customer display name."),
                     "property_id": text("Optional service property / site identifier (e.g. \"Oakridge HOA\")."),
@@ -1027,6 +1079,13 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
                     "service_description": text("Description of completed recurring service."),
                     "quantity": decimal_input("Optional visit/service quantity (default 1, must be > 0)."),
                     "unit_price": decimal_input("Positive unit service rate (> 0)."),
+                    "line_total": decimal_input("Optional pre-extended line total (> 0)."),
+                    "tax_amount": decimal_input("Optional explicit sales tax amount."),
+                    "tax_rate": decimal_input("Optional fractional tax rate (e.g. 0.0825)."),
+                    "tax_zone": text("Optional tax zone code."),
+                    "ship_to_state": text("Optional 2-letter US state code for destination sales tax."),
+                    "ship_to_city": text("Optional destination city."),
+                    "ship_to_postal_code": text("Optional destination postal code."),
                     "revenue_account": text("Optional active revenue GL account code (default \"4300\")."),
                     "visit_ids": {
                         "type": "array",
@@ -1053,12 +1112,15 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
         "landed_cost_estimate",
         json!({
             "type": "object",
-            "description": "Optional estimated freight/duty/handling landed costs allocated across PO lines.",
+            "description": "Optional estimated freight/duty/handling/brokerage/insurance landed costs allocated across PO lines.",
             "properties": {
                 "freight": decimal_input("Non-negative estimated freight cost."),
                 "duty": decimal_input("Non-negative estimated customs/duty cost."),
-                "handling": decimal_input("Non-negative estimated handling/brokerage cost."),
-                "allocation_method": { "enum": ["value", "quantity"], "description": "How landed cost allocates across lines (default \"value\")." }
+                "handling": decimal_input("Non-negative estimated handling cost."),
+                "brokerage": decimal_input("Non-negative estimated customs brokerage cost."),
+                "insurance": decimal_input("Non-negative estimated transit insurance cost."),
+                "allocation_method": { "enum": ["value", "quantity", "by_value", "by_quantity", "equal"], "description": "How landed cost allocates across lines (default \"value\")." },
+                "method": { "enum": ["value", "quantity", "by_value", "by_quantity", "equal"], "description": "Canonical alias for allocation_method." }
             }
         }),
     ));
@@ -1077,8 +1139,10 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
                     "quantity": decimal_input("Positive order quantity (> 0)."),
                     "unit": text("Optional unit of measure (default \"ea\")."),
                     "unit_cost_6dp": decimal_input("Positive exact unit cost rounded to 6 decimal places (e.g. \"1.333333\")."),
+                    "expected_delivery": text("Optional line-level expected delivery date (YYYY-MM-DD)."),
                     "target_storage_location": text("Optional receiving storage location (e.g. \"RAW\")."),
-                    "wbs": text("Optional ETO WBS / project Q-stock element.")
+                    "wbs": text("Optional ETO WBS / project Q-stock element."),
+                    "require_mtr_cert": json!({ "type": "boolean", "description": "Require Mill Test Report (MTR) certificate at goods receipt." })
                 }
             }
         }),
@@ -1134,6 +1198,10 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
     journal_props.push(("memo", text("Optional entry-level memo.")));
     journal_props.push(("currency", text("Optional 3-letter ISO currency code (default \"USD\").")));
     journal_props.push(("period_13_adjustment", json!({ "type": "boolean", "description": "Set true for a December Year-End Period 13 CPA adjustment (default false)." })));
+    journal_props.push(("period_13", json!({ "type": "boolean", "description": "Canonical alias for period_13_adjustment." })));
+    journal_props.push(("cost_center", text("Optional header-level cost center code.")));
+    journal_props.push(("wbs", text("Optional header-level WBS element.")));
+    journal_props.push(("dimensions", dimensions_map("Optional header-level analytical dimension tags.")));
     journal_props.push((
         "lines",
         json!({
@@ -1185,6 +1253,11 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
     ));
     eco_props.push(("cad_project", text("Optional absolute path to a Bomcad CAD project folder for live 3D bomcad-fit / bomcad-compare verification.")));
     eco_props.push(("cad_model", text("Optional part ID or model file in cad_project for 3D fit or compare.")));
+    eco_props.push(("cad_digest", text("Optional CAD content digest pinned to the ECO.")));
+    eco_props.push(("process_kind", json!({ "enum": ["subtractive_cnc", "additive_print", "assembly"], "description": "Optional manufacturing process kind for blast-radius cutover rules." })));
+    eco_props.push(("before_file_id", text("Optional tenant before-revision CAD file ID.")));
+    eco_props.push(("after_file_id", text("Optional tenant after-revision CAD file ID.")));
+    eco_props.push(("place_mes_hold", json!({ "type": "boolean", "description": "When true, place an MES stop-work hold on affected open work orders upon ECO release (default false)." })));
     eco_props.push(("fit_id", text("Optional [[fit]] ID in cad_project to verify via real bomcad-fit (fails closed on clash).")));
     eco_props.push(("fit_a", text("Optional moving solid name in cad_model (pair with fit_b) for real bomcad-fit check.")));
     eco_props.push(("fit_b", text("Optional fixed solid name in cad_model (pair with fit_a) for real bomcad-fit check.")));
@@ -1280,5 +1353,391 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
         )
         .title("Propose Engineering Change Order")
         .annotations(stages),
+    ]
+}
+
+/// Production LLM-Era MCP tools for CNC/Job Shop analysis, Live v2 MRP II & Supply Chain
+/// (read + OMDU/STO/Substitute write-staging), and Read-Only SAP HANA Sandbox introspection.
+pub(crate) fn cnc_mrp_hana_tools() -> Vec<Tool> {
+    let reads = Annotations::reads();
+    let stages = Annotations::stages();
+
+    let mut remnants_props = books_location_properties();
+    remnants_props.push(("part_id", text("Optional bar-stock part ID filter (e.g. \"6061-BAR-12FT\").")));
+    remnants_props.push(("alloy", text("Optional alloy substring filter (e.g. \"17-4PH\", \"7075\", \"6061\").")));
+    remnants_props.push(("status", text("Optional remnant status filter (e.g. \"available\", \"reserved\", \"consumed\", \"scrapped\").")));
+    remnants_props.push(("min_length_in", decimal_input("Optional minimum remaining usable length in inches.")));
+    remnants_props.push(("dfars_only", json!({ "type": "boolean", "description": "When true, return only DFARS-compliant melt-country remnants (default false)." })));
+    remnants_props.push(("limit", json!({ "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum remnants to return (default 100)." })));
+
+    let mut wo_cost_props = books_location_properties();
+    wo_cost_props.push(("work_order_id", text("Work order identifier (e.g. \"WO-2026-009\").")));
+    wo_cost_props.push(("quoted_revenue", decimal_input("Optional quoted selling revenue override for margin comparison.")));
+    wo_cost_props.push(("quoted_cost_total", decimal_input("Optional total quoted cost override.")));
+    wo_cost_props.push((
+        "quoted_breakdown",
+        json!({
+            "type": "object",
+            "description": "Optional per-element quoted cost baseline ({ material, labor, machine_overhead, outside_process, scrap, tooling }).",
+            "properties": {
+                "material": decimal_input("Quoted material cost."),
+                "labor": decimal_input("Quoted labor cost."),
+                "machine_overhead": decimal_input("Quoted machine overhead cost."),
+                "outside_process": decimal_input("Quoted outside processing cost."),
+                "scrap": decimal_input("Quoted scrap allowance cost."),
+                "tooling": decimal_input("Quoted consumable tooling cost.")
+            }
+        }),
+    ));
+
+    let mut coc_props = books_location_properties();
+    coc_props.push(("work_order_id", text("Work order identifier to validate Certificate of Conformance (CoC) inspection readiness for.")));
+
+    let mut blast_props = books_location_properties();
+    blast_props.push(("eco_id", text("Engineering Change Order identifier (e.g. \"ECO-2026-014\").")));
+    blast_props.push(("part_id", text("Primary part ID affected by the ECO.")));
+    blast_props.push(("from_revision", text("Current released revision (e.g. \"A\").")));
+    blast_props.push(("to_revision", text("Target new revision (e.g. \"B\").")));
+    blast_props.push(("plant", text("Optional plant code (defaults to tenant primary plant).")));
+    blast_props.push(("title", text("Optional ECO title.")));
+    blast_props.push(("description", text("Optional ECO description.")));
+    blast_props.push(("reason", json!({ "enum": ["safety", "quality_defect", "regulatory_compliance", "customer_request", "design_improvement", "cost_reduction", "supplier_obsolescence"], "description": "Engineering driver controlling mandatory vs optional cutover disposition." })));
+    blast_props.push(("interchangeability", json!({ "enum": ["interchangeable", "backward_compatible", "non_interchangeable"], "description": "Form-fit-function interchangeability between from_revision and to_revision." })));
+    blast_props.push(("process_kind", json!({ "enum": ["subtractive_cnc", "additive_print", "assembly"], "description": "Physical manufacturing process (subtractive_cnc forces scrap on added solid volume past affected op)." })));
+    blast_props.push(("wbs_id", text("Optional ETO WBS element ID for Q-stock scoping.")));
+    blast_props.push(("effective_date", text("Optional effective date in ISO YYYY-MM-DD format.")));
+    blast_props.push(("currency", text("Optional 3-letter ISO currency code (default \"USD\").")));
+    blast_props.push(("before_scene_path", text("Optional absolute path to the before-revision 3D CAD file (.step/.stl/.3mf/.glb/.mesh).")));
+    blast_props.push(("after_scene_path", text("Optional absolute path to the after-revision 3D CAD file (.step/.stl/.3mf/.glb/.mesh).")));
+    blast_props.push(("before_bom", json!({ "type": "array", "description": "Optional before-revision BOM lines.", "items": { "type": "object", "additionalProperties": true } })));
+    blast_props.push(("after_bom", json!({ "type": "array", "description": "Optional after-revision BOM lines.", "items": { "type": "object", "additionalProperties": true } })));
+    blast_props.push(("before_unit_cost", decimal_input("Optional before-revision unit cost.")));
+    blast_props.push(("after_unit_cost", decimal_input("Optional after-revision unit cost.")));
+    blast_props.push(("rework_cost_per_unit", decimal_input("Optional estimated rework cost per unit.")));
+    blast_props.push(("affected_op_seq", json!({ "type": "integer", "minimum": 1, "description": "Optional routing operation sequence where changed geometry is machined." })));
+    blast_props.push(("wip_op_splits", json!({ "type": "object", "additionalProperties": true, "description": "Optional map of work_order_id -> { affected_op_seq, qty_past_affected_op, qty_raw_unstarted }." })));
+    blast_props.push(("replacement_bar_stock_unit_cost", decimal_input("Optional replacement bar-stock unit cost for Customer Change Order Delta.")));
+    blast_props.push(("change_order_setup_reprogram_fee", decimal_input("Optional CAM reprogramming & fixture setup fee.")));
+    blast_props.push(("change_order_markup_pct", decimal_input("Optional quote markup percentage (e.g. 25 for 25%).")));
+    blast_props.push(("include_all_company_plants", json!({ "type": "boolean", "description": "Scan stock/POs/WOs across all plants in company (default true)." })));
+    blast_props.push(("cancel_open_pos_for_resourcing", json!({ "type": "boolean", "description": "Recommend PO cancellation instead of revision amendment when re-sourcing (default false)." })));
+
+    let mut md04_props = books_location_properties();
+    md04_props.push(("plant", text("Optional plant code filter (e.g. \"US-01\").")));
+    md04_props.push(("part_id", text("Optional exact part ID filter for a single material's MD04 Stock/Requirements list.")));
+    md04_props.push(("planning_date", text("Optional planning date in ISO YYYY-MM-DD format (default today UTC).")));
+    md04_props.push(("limit", json!({ "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum MD04 lists to return (default 50, max 200)." })));
+    md04_props.push(("offset", json!({ "type": "integer", "minimum": 0, "description": "Pagination offset (default 0)." })));
+
+    let mut md07_props = books_location_properties();
+    md07_props.push(("plant", text("Optional plant code filter.")));
+    md07_props.push(("mrp_controller", text("Optional SAP DISPO MRP controller code filter (e.g. \"M01\").")));
+    md07_props.push(("planning_date", text("Optional planning date in ISO YYYY-MM-DD format (default today UTC).")));
+
+    let mut pegging_props = books_location_properties();
+    pegging_props.push(("doc_id", text("Supply or planned-order document ID to trace upward to root Sales Orders / WBS / PIR demands (e.g. \"PO-100-L1\", \"WO-50\", \"PLO-1\").")));
+    pegging_props.push(("plant", text("Optional plant code filter.")));
+    pegging_props.push(("planning_date", text("Optional planning date in ISO YYYY-MM-DD format (default today UTC).")));
+
+    let mut resch_props = proposal_common_properties();
+    resch_props.push(("action", json!({ "enum": ["reschedule_po", "cancel_po", "reschedule_wo"], "description": "OMDU action kind: reschedule_po (OMDU 10/15), cancel_po (OMDU 20), or reschedule_wo." })));
+    resch_props.push(("plant", text("Optional plant code.")));
+    resch_props.push(("po_id", text("Purchase Order ID (required for reschedule_po and cancel_po).")));
+    resch_props.push(("line_no", json!({ "type": "integer", "minimum": 1, "description": "Optional specific PO line number to reschedule." })));
+    resch_props.push(("new_expected_delivery", text("Target delivery date in ISO YYYY-MM-DD format (required for reschedule_po).")));
+    resch_props.push(("previous_expected_delivery", text("Optional previous PO delivery date for audit diff.")));
+    resch_props.push(("work_order_id", text("Work Order ID (required for reschedule_wo).")));
+    resch_props.push(("new_planned_start", text("Target planned start date in ISO YYYY-MM-DD format (required for reschedule_wo).")));
+    resch_props.push(("new_planned_due", text("Target planned due date in ISO YYYY-MM-DD format (required for reschedule_wo).")));
+    resch_props.push(("previous_planned_due", text("Optional previous WO due date for audit diff.")));
+    resch_props.push(("reason", text("Optional MRP exception / planner rationale.")));
+
+    let mut sto_props = proposal_common_properties();
+    sto_props.push(("sto_id", text("Optional Stock Transfer Order ID.")));
+    sto_props.push(("from_company", text("Optional supplying company code (defaults to tenant company).")));
+    sto_props.push(("from_plant", text("Supplying source plant code with verified unrestricted stock (Project Q-Stock strictly excluded).")));
+    sto_props.push(("from_storage_location", text("Optional source storage location.")));
+    sto_props.push(("to_company", text("Optional receiving company code (defaults to tenant company).")));
+    sto_props.push(("to_plant", text("Receiving destination plant code.")));
+    sto_props.push(("to_storage_location", text("Optional destination storage location.")));
+    sto_props.push(("part_id", text("Part ID to transfer.")));
+    sto_props.push(("quantity", decimal_input("Positive transfer quantity (> 0).")));
+    sto_props.push(("due_date", text("Optional target arrival date in ISO YYYY-MM-DD format.")));
+    sto_props.push(("segment", text("Optional planning segment (e.g. \"plant_unrestricted\" or \"project_wbs:WBS-1\").")));
+
+    let mut sub_props = proposal_common_properties();
+    sub_props.push(("parent_part_id", text("Parent assembly part ID whose BOM is being updated.")));
+    sub_props.push(("original_part_id", text("Original BOM component part ID being replaced.")));
+    sub_props.push(("substitute_part_id", text("Candidate substitute part ID (must differ from original_part_id).")));
+    sub_props.push(("plant", text("Optional plant code.")));
+    sub_props.push(("qty_per", decimal_input("Optional positive quantity per parent unit.")));
+    sub_props.push(("measured_min_gap_mm", json!({ "type": "number", "description": "Pre-measured minimum clearance in mm (must be >= 0) when cad_project is not supplied." })));
+    sub_props.push(("measured_interference_mm3", json!({ "type": "number", "description": "Pre-measured interference volume in mm³ (must be <= contact residue) when cad_project is not supplied." })));
+    sub_props.push(("cad_project", text("Optional absolute path to a Bomcad CAD project folder for live 3D bomcad-fit clearance verification.")));
+    sub_props.push(("cad_model", text("Optional model filename/part ID inside cad_project.")));
+    sub_props.push(("fit_id", text("Optional [[fit]] ID in cad_project to measure via real bomcad-fit.")));
+    sub_props.push(("fit_a", text("Optional moving solid name in cad_model (pair with fit_b).")));
+    sub_props.push(("fit_b", text("Optional fixed solid name in cad_model (pair with fit_a).")));
+
+    let mut hana_cov_props = books_location_properties();
+    hana_cov_props.push(("custom_table", text("Optional specific Z* custom or raw preserved SAP table name to preview (e.g. \"ZBK_ECO_REDLINE\").")));
+    hana_cov_props.push(("max_preview_rows", json!({ "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum inline preview rows per custom table (default 25, max 100)." })));
+
+    let mut hana_lin_props = books_location_properties();
+    hana_lin_props.push(("entity_kind", text("Entity kind for lineage lookup (e.g. \"item\", \"sales_order\", \"purchase_order\", or \"*\" wildcard).")));
+    hana_lin_props.push(("entity_id", text("Bomcad entity ID or SAP key to retrieve raw SAP columns and ZZ_* append extensions for.")));
+    hana_lin_props.push(("sap_table", text("Alternative to entity_id: SAP table name to list all lineage records for (e.g. \"MARA\", \"VBAP\").")));
+    hana_lin_props.push(("limit", json!({ "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum lineage records to return (default 50, max 200)." })));
+
+    let mut hana_search_props = books_location_properties();
+    hana_search_props.push(("query", text("Case-insensitive search term across all preserved ZZ_* append columns and Z* custom tables (e.g. \"2B201\", \"REDLINE\", \"DIESEL\").")));
+    hana_search_props.push(("limit", json!({ "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum extension hits to return (default 50, max 200)." })));
+
+    let mut hana_cmp_props = books_location_properties();
+    hana_cmp_props.push(("source_sqlite_path", text("Optional absolute path to a read-only SQLite HANA mirror for live source-vs-sandbox reconciliation.")));
+    hana_cmp_props.push(("source_csv_dir", text("Optional absolute path to a HANA CSV export directory for live source-vs-sandbox reconciliation.")));
+
+    vec![
+        // 1. cnc_analyze_part
+        Tool::new(
+            "cnc_analyze_part",
+            "Run deterministic 3D CNC manufacturability, OBB billet sizing, standard bar-stock recommendation, \
+             hole/pocket/DFM feature extraction, alloy machinability (including 17-4PH, 7075-T6, 316L, 4140, \
+             Ti-6Al-4V, Inconel 718), and lathe turning cycle-time analysis (`bomcad-query::cnc_analysis`) on a CAD \
+             file (.step, .stp, .stl, .3mf, .glb, .obj, .mesh). \
+             Example: {\"scene\": \"/path/to/bracket.step\", \"alloy\": \"17-4PH\", \"display_units\": \"imperial\"}.",
+            object(
+                vec![
+                    ("scene", text("Absolute path to a 3D CAD file (.step, .stp, .stl, .3mf, .glb, .obj, .mesh).")),
+                    ("project", text("Alternative to `scene`: absolute path to a Bomcad CAD project folder (use with `model`).")),
+                    ("model", text("Model filename or part stem inside `project` when `scene` is omitted.")),
+                    ("alloy", text("Optional alloy preset (e.g. \"6061-T6\", \"7075-T6\", \"2024-T3\", \"304\", \"316L\", \"17-4PH\", \"1018\", \"4140\", \"Ti-6Al-4V\", \"C360\", \"Delrin\", \"Inconel 718\").")),
+                    ("display_units", json!({ "enum": ["imperial", "metric"], "description": "Display unit convention for billet sizing and dimensions (default \"imperial\")." })),
+                    ("facing_per_side_mm", json!({ "type": "number", "minimum": 0, "description": "Optional XY facing allowance per side in mm (default 1.5875 mm = 1/16 in)." })),
+                    ("saw_kerf_mm", json!({ "type": "number", "minimum": 0, "description": "Optional saw kerf allowance in mm (default 3.175 mm = 1/8 in)." })),
+                    ("workholding_grip_mm", json!({ "type": "number", "minimum": 0, "description": "Optional Z vise-jaw/hat grip allowance in mm (default 3.175 mm = 1/8 in)." })),
+                    ("round_to_standard_imperial_stock", json!({ "type": "boolean", "description": "Snap recommended billet up to standard US imperial bar stock sizes (default true)." })),
+                ],
+                &[],
+            ),
+        )
+        .title("Analyze 3D part for CNC machining")
+        .annotations(reads),
+        // 2. cnc_analyze_gcode
+        Tool::new(
+            "cnc_analyze_gcode",
+            "Parse and analyze Fanuc/Haas/Mazak/Siemens NC G-code programs (`bomcad-print::nc_gcode`) from a file \
+             (`path`) or inline text (`gcode`): extracts tool table, spindle RPMs, feed rates, Z-depths, rapid vs \
+             cutting distances, estimated cycle time, and verifies CAD SHA-256 staleness (`cad_path` or \
+             `expected_cad_sha256`). Example: {\"path\": \"/path/to/O1042.nc\", \"cad_path\": \"/path/to/bracket.step\"}.",
+            object(
+                vec![
+                    ("path", text("Absolute path to an NC G-code file (.nc, .tap, .gcode, .ngc).")),
+                    ("gcode", text("Alternative to `path`: inline G-code program text.")),
+                    ("cad_path", text("Optional absolute path to the linked 3D CAD file to verify embedded CAD SHA-256 staleness.")),
+                    ("expected_cad_sha256", text("Optional expected hex SHA-256 digest of the linked CAD revision.")),
+                    ("rapid_rate_mm_per_min", json!({ "type": "number", "exclusiveMinimum": 0, "description": "Optional rapid traverse rate in mm/min (default 25400 = 1000 IPM)." })),
+                    ("tool_change_seconds", json!({ "type": "number", "minimum": 0, "description": "Optional ATC tool swap duration in seconds (default 9.0)." })),
+                    ("default_units", json!({ "enum": ["inch", "mm"], "description": "Fallback units before G20/G21 (default \"inch\")." })),
+                    ("fallback_feed_mm_per_min", json!({ "type": "number", "exclusiveMinimum": 0, "description": "Optional fallback cutting feed rate in mm/min." })),
+                ],
+                &[],
+            ),
+        )
+        .title("Analyze CNC G-code and CAD staleness")
+        .annotations(reads),
+        // 3. remnants_list
+        Tool::new(
+            "remnants_list",
+            "List live bar-stock remnants projected from `RemnantLedger` and `StockLedger::unified_stock_positions` \
+             in a tenant's `TenantDb`, including remaining usable length, saw kerf, valuation, rack location, heat \
+             number, MTR attachment, and DFARS melt-country compliance. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/cnc-shop\", \"alloy\": \"17-4PH\", \"dfars_only\": true}.",
+            object(remnants_props, &[]),
+        )
+        .title("List live bar-stock remnants")
+        .annotations(reads),
+        // 4. quote_matrix_evaluate
+        Tool::new(
+            "quote_matrix_evaluate",
+            "Evaluate a multi-quantity CNC job-shop RFQ pricing matrix (`JobQuoteCostModelV2`) across mutually \
+             exclusive quantity tiers (never summed): amortizes setup + CAM/FAI NRE, prices attended vs lights-out \
+             spindle hours, carbide tooling wear, primary + multi-step outside-processing min-lot floors, material \
+             scrap factor, and target gross margin. \
+             Example: {\"part_id\": \"PM-0003\", \"material_per_pc_with_kerf\": 14.50, \"setup_hours\": 2.5, \"setup_rate_per_hr\": 110, \"cam_nre_flat\": 250, \"cycle_minutes_per_pc\": 18, \"machine_rate_per_hr\": 95, \"outside_process_min_lot_charge\": 150, \"outside_process_per_pc\": 4.50, \"material_scrap_factor\": 0.05, \"target_margin_pct\": 35, \"qtys\": [5, 25, 100, 500]}.",
+            object(
+                vec![
+                    ("part_id", text("Quoted part identifier.")),
+                    ("revision", text("Optional part revision (default \"A\").")),
+                    ("currency", text("Optional 3-letter ISO currency code (default \"USD\").")),
+                    ("material_per_pc_with_kerf", decimal_input("Raw material cost per piece including saw kerf / bar drop.")),
+                    ("setup_hours", decimal_input("Optional fixed machine setup hours per lot.")),
+                    ("setup_rate_per_hr", decimal_input("Optional dedicated setup programmer/technician hourly rate.")),
+                    ("cam_nre_flat", decimal_input("Optional flat one-time CAM programming / soft-jaw fixturing NRE cost.")),
+                    ("fai_nre_flat", decimal_input("Optional AS9102 FAI / CMM programming flat NRE cost.")),
+                    ("cycle_minutes_per_pc", decimal_input("Optional attended machining cycle minutes per piece.")),
+                    ("machine_rate_per_hr", decimal_input("Optional attended machine + operator hourly rate.")),
+                    ("unattended_spindle_minutes_per_pc", decimal_input("Optional lights-out / unattended spindle minutes per piece.")),
+                    ("unattended_spindle_rate_per_hr", decimal_input("Optional lights-out / unattended spindle hourly rate.")),
+                    ("tooling_cost_per_part", decimal_input("Optional consumable carbide insert / tooling wear cost per part.")),
+                    ("outside_process_min_lot_charge", decimal_input("Optional primary outside process minimum lot floor (e.g. anodize min lot).")),
+                    ("outside_process_per_pc", decimal_input("Optional primary outside process per-piece rate.")),
+                    ("extra_outside_processes", json!({ "type": "array", "description": "Optional additional outside-process steps ({ name, min_lot_charge, per_pc_rate, lead_days? }).", "items": { "type": "object", "additionalProperties": true } })),
+                    ("material_scrap_factor", decimal_input("Optional fractional scrap factor in [0, 1) (e.g. 0.05 = 5%).")),
+                    ("target_margin_pct", decimal_input("Target gross margin percentage points in [0, 100) (e.g. 35 for 35%).")),
+                    ("lead_days_base", json!({ "type": "integer", "minimum": 0, "description": "Optional base lead time in days (default 10)." })),
+                    ("qtys", json!({ "type": "array", "minItems": 1, "items": { "type": "integer", "minimum": 1 }, "description": "Positive integer quantity-break tiers to evaluate independently (e.g. [5, 25, 100, 500])." })),
+                ],
+                &["part_id", "material_per_pc_with_kerf", "target_margin_pct", "qtys"],
+            ),
+        )
+        .title("Evaluate CNC Qty-Break quote matrix")
+        .annotations(reads),
+        // 5. work_order_costing
+        Tool::new(
+            "work_order_costing",
+            "Compute the live Quoted-vs-Actual `JobCostingSheet` for a manufacturing Work Order directly from \
+             `TenantDb` (`OpsEngine` + `EventStore`), aggregating net material (less bar remnant credits), setup vs \
+             run labor, machine overhead, lights-out spindle hours, outside processing (5020/1315), scrap (5120), \
+             tooling (6410), effective shop rate per hour, and per-element variances. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/cnc-shop\", \"work_order_id\": \"WO-2026-009\"}.",
+            object(wo_cost_props, &["work_order_id"]),
+        )
+        .title("Compute live work-order job costing")
+        .annotations(reads),
+        // 6. quality_coc_status
+        Tool::new(
+            "quality_coc_status",
+            "Evaluate fail-closed Certificate of Conformance (CoC) inspection readiness (`QualityEngine::validate_coc_readiness`) \
+             for a Work Order directly from `TenantDb`: verifies physical inspection evidence exists (blocking with \
+             `COC_EVIDENCE_MISSING` if uninspected or `COC_INSPECTION_FAILED` if rejected), lists recorded \
+             inspections, calibrated gauges, and open NCRs. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/cnc-shop\", \"work_order_id\": \"WO-2026-009\"}.",
+            object(coc_props, &["work_order_id"]),
+        )
+        .title("Check work-order CoC quality readiness")
+        .annotations(reads),
+        // 7. eco_blast_radius
+        Tool::new(
+            "eco_blast_radius",
+            "Run the live 3D CAD + ERP ECO Blast-Radius Analyzer (`bomcad-ecm::compute_blast_radius`) against a \
+             tenant's live `StockLedger`, open Purchase Orders, open Work Orders, and optional before/after 3D CAD \
+             models: quantifies subtractive-CNC rework impossibility, per-op WIP splits, scrap write-offs, Customer \
+             Change Order quote delta, and concrete disposition actions. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/cnc-shop\", \"eco_id\": \"ECO-2026-014\", \"part_id\": \"PM-0003\", \"from_revision\": \"A\", \"to_revision\": \"B\", \"process_kind\": \"subtractive_cnc\"}.",
+            object(blast_props, &["eco_id", "part_id", "from_revision", "to_revision"]),
+        )
+        .title("Compute live ECO blast radius")
+        .annotations(reads),
+        // 8. mrp_md04
+        Tool::new(
+            "mrp_md04",
+            "Run live SAP-grade multi-plant MRP II (`run_mrp_v2`) directly over `TenantDb` (`MasterStore`, \
+             `StockLedger` with Q/E/O/InTransit isolation, batch FEFO `vfdat`, open POs/PRs/STOs/WOs/RESB/SOs/PIRs, \
+             EORD source lists, EQUK quota arrangements, and firmed PLOs) and return paginated `MD04` \
+             Stock/Requirements lists, planned orders, and OMDU exceptions. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"part_id\": \"PM-0001\"}.",
+            object(md04_props, &[]),
+        )
+        .title("Query live MRP II MD04 list")
+        .annotations(reads),
+        // 9. mrp_md07
+        Tool::new(
+            "mrp_md07",
+            "Run live multi-plant MRP II and build the SAP `MD07` Collective MRP Controller Exception Cockpit \
+             (`build_md07_cockpit`) together with persisted exception triage records from `TenantDb`, filterable by \
+             plant and `mrp_controller` (`DISPO`). \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"mrp_controller\": \"M01\"}.",
+            object(md07_props, &[]),
+        )
+        .title("Query live MRP II MD07 cockpit")
+        .annotations(reads),
+        // 10. mrp_pegging
+        Tool::new(
+            "mrp_pegging",
+            "Trace any supply or planned-order document (`PO-*-L*`, `WO-*`, `PLO-*`, `STO-*`) upward through \
+             multi-level BOM explosion to its exact root Sales Order, ETO WBS, or PIR forecast demands \
+             (`trace_supply_to_root_demands`). \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"doc_id\": \"PLO-1\"}.",
+            object(pegging_props, &["doc_id"]),
+        )
+        .title("Trace MRP multi-level upward pegging")
+        .annotations(reads),
+        // 11. propose_mrp_reschedule (write-staging)
+        Tool::new(
+            "propose_mrp_reschedule",
+            "Stage a deterministically verified MRP II OMDU reschedule or cancellation proposal (`reschedule_po`, \
+             `cancel_po`, or `reschedule_wo`) into the tenant's Pending Review inbox (`ProposalBus::propose`) for \
+             1-click human approval — NEVER mutates POs or WOs directly. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"action\": \"reschedule_po\", \"po_id\": \"PO-100\", \"new_expected_delivery\": \"2026-06-10\", \"reason\": \"OMDU 10 expedite for SO-501\"}.",
+            object(resch_props, &["action"]),
+        )
+        .title("Propose MRP OMDU reschedule/cancel")
+        .annotations(stages),
+        // 12. propose_stock_transfer (write-staging)
+        Tool::new(
+            "propose_stock_transfer",
+            "Stage a deterministically verified `SOBSL=40` cross-plant Stock Transfer Order (`StockTransferPayload`) \
+             into the tenant's Pending Review inbox (`ProposalBus::propose`). Verifies live source plant unrestricted \
+             stock (STRICTLY excluding Project Q-Stock) and fails closed with 0 events if stock is insufficient. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"from_plant\": \"US-01\", \"to_plant\": \"MX-01\", \"part_id\": \"PM-0003\", \"quantity\": 10}.",
+            object(sto_props, &["from_plant", "to_plant", "part_id", "quantity"]),
+        )
+        .title("Propose cross-plant stock transfer (STO)")
+        .annotations(stages),
+        // 13. propose_bom_substitute (write-staging)
+        Tool::new(
+            "propose_bom_substitute",
+            "Stage a deterministically verified BOM substitute swap (`BomSubstitutePayload`) into the tenant's \
+             Pending Review inbox (`ProposalBus::propose`), gated by either live 3D `bomcad-fit` clearance checking \
+             (`cad_project` + `fit_id`/`fit_a`+`fit_b`) or verified `measured_min_gap_mm`/`measured_interference_mm3`. \
+             Fails closed on any 3D clash or missing clearance evidence. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"parent_part_id\": \"PM-0001\", \"original_part_id\": \"PM-0005\", \"substitute_part_id\": \"PM-0005-SS\", \"measured_min_gap_mm\": 0.45, \"measured_interference_mm3\": 0.0}.",
+            object(sub_props, &["parent_part_id", "original_part_id", "substitute_part_id"]),
+        )
+        .title("Propose 3D-verified BOM substitute")
+        .annotations(stages),
+        // 14. hana_coverage
+        Tool::new(
+            "hana_coverage",
+            "Read the SAP HANA Sandbox import coverage scorecard (`HanaSandboxStore::latest_coverage`), GDPR/policy \
+             exclusions, 0L/2L/MBEW/TCURX/MANDT tie-out checks, and bounded inline previews (<= 100 rows) of \
+             preserved `Z*` custom tables from `TenantDb` (strictly read-only). \
+             Example: {\"tenant_dir\": \"/path/to/tenants/nhp-sandbox\", \"max_preview_rows\": 25}.",
+            object(hana_cov_props, &[]),
+        )
+        .title("Read SAP HANA sandbox coverage")
+        .annotations(reads),
+        // 15. hana_lineage
+        Tool::new(
+            "hana_lineage",
+            "Read lossless SAP source column lineage and `ZZ_*` append extension fields (`HanaSandboxStore::get_lineage` \
+             / `list_lineage_for_table`) for a Bomcad entity or SAP table in a tenant's HANA Sandbox (strictly read-only). \
+             Example: {\"tenant_dir\": \"/path/to/tenants/nhp-sandbox\", \"sap_table\": \"MARA\", \"limit\": 20}.",
+            object(hana_lin_props, &[]),
+        )
+        .title("Read SAP HANA column lineage")
+        .annotations(reads),
+        // 16. hana_search_extensions
+        Tool::new(
+            "hana_search_extensions",
+            "Search across every preserved SAP `ZZ_*` append column and every `Z*` custom table row \
+             (`HanaSandboxStore::search_extensions`) in a tenant's HANA Sandbox (strictly read-only). \
+             Example: {\"tenant_dir\": \"/path/to/tenants/nhp-sandbox\", \"query\": \"2B201\", \"limit\": 25}.",
+            object(hana_search_props, &["query"]),
+        )
+        .title("Search SAP HANA ZZ_* extensions")
+        .annotations(reads),
+        // 17. hana_compare_source
+        Tool::new(
+            "hana_compare_source",
+            "Reconcile live `TenantDb` HANA Sandbox balances (GL ACDOCA, open POs, open SOs, stock buckets) against \
+             the baseline SAP HANA snapshot — or directly against a live read-only SQLite/CSV HANA mirror \
+             (`compare_vs_source_live`) — proving exact source parity or surfacing real sandbox deltas (strictly read-only). \
+             Example: {\"tenant_dir\": \"/path/to/tenants/nhp-sandbox\"}.",
+            object(hana_cmp_props, &[]),
+        )
+        .title("Compare HANA sandbox vs source")
+        .annotations(reads),
     ]
 }

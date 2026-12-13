@@ -314,6 +314,23 @@ impl WorkOrder {
             .fold(Decimal::ZERO, |acc, c| acc.saturating_add(c.actual_machine_minutes))
     }
 
+    /// Cumulative confirmed good quantity recorded for a single operation sequence `seq`.
+    pub fn confirmed_good_qty_for_op(&self, seq: u32) -> Decimal {
+        self.confirmations
+            .iter()
+            .filter(|c| c.seq == seq)
+            .fold(Decimal::ZERO, |acc, c| acc.saturating_add(c.good_qty))
+    }
+
+    /// Cumulative confirmed good quantity at the highest confirmed routing operation without
+    /// double-counting across sequential operations.
+    pub fn cumulative_confirmed_good_qty(&self) -> Decimal {
+        match self.confirmations.iter().map(|c| c.seq).max() {
+            Some(max_seq) => self.confirmed_good_qty_for_op(max_seq),
+            None => Decimal::ZERO,
+        }
+    }
+
     pub fn time_summary(&self, routing: &Routing) -> OrderTimeSummary {
         let planned_setup: Decimal = routing
             .operations
@@ -547,4 +564,38 @@ pub struct OutsideProcessRecord {
     pub vendor_invoice_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_entry_id: Option<String>,
+}
+
+/// Recorded cancellation metadata for a work order closed via `wo.cancelled`.
+/// Stored in `OpsEngine::cancelled_orders` so `WorkOrderStatus` keeps its exact enum variants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkOrderCancellation {
+    pub work_order_id: WorkOrderId,
+    pub cancelled_date: NaiveDate,
+    pub reason: String,
+    pub actor_id: String,
+}
+
+/// Recorded reschedule event metadata (`wo.rescheduled`) shifting planned start/due dates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkOrderRescheduleRecord {
+    pub work_order_id: WorkOrderId,
+    pub previous_planned_start: NaiveDate,
+    pub previous_planned_due: NaiveDate,
+    pub new_planned_start: NaiveDate,
+    pub new_planned_due: NaiveDate,
+    pub reason: String,
+    pub rescheduled_by: String,
+}
+
+/// Active ECO stop-work hold placed on an open work order (`wo.eco_hold_placed` / `wo.eco_hold_released`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkOrderEcoHold {
+    pub work_order_id: WorkOrderId,
+    pub eco_id: String,
+    pub reason: String,
+    pub placed_date: NaiveDate,
+    pub placed_by: String,
+    #[serde(default)]
+    pub nc_stale: bool,
 }

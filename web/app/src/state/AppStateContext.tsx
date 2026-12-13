@@ -1,18 +1,32 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
-import { formatApiError, listenTauriEvent } from "../api/client";
+import { formatApiError, listenTauriEvent, type HanaCoverageResponse } from "../api/client";
 import {
   DESTINATIONS,
   type BomcadArea,
+  type BusinessProfile,
   type DensityMode,
   type DestinationId,
   type HanaSandboxDelta,
+  type HanaTenantMeta,
   type InspectedRecord,
   type TenantSummary,
   type ThemeMode,
   type UnitDisplayMode,
 } from "../types/domain";
 import { DEMO_TENANTS } from "../data/demoWorkspace";
+import { BKQ_COVERAGE_SUMMARY, isHanaSandboxTenant } from "../data/hanaSandboxData";
+import {
+  isHanaActiveFromCoverage,
+  normalizeBusinessProfile,
+  readShowAllWorkspacesPreference,
+  writeShowAllWorkspacesPreference,
+} from "../lib/profiles";
 import { parseBomcadDeepLink, resolveRouteTarget } from "../lib/routing";
+
+export interface ActiveHanaMeta extends HanaTenantMeta {
+  /** Human-readable SAP source SID / label shown in badges (mirrors `sid`). */
+  sourceSystem: string;
+}
 
 export interface ToastItem {
   id: string;
@@ -28,6 +42,101 @@ export interface ExternalRouteDetail {
   theme?: string;
   density?: string;
   deepLink?: string;
+}
+
+function asNonEmptyString(val: unknown): string | null {
+  if (typeof val !== "string") return null;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function asStringArray(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  return val
+    .map((item) => (typeof item === "string" ? item.trim() : String(item ?? "").trim()))
+    .filter((item) => item.length > 0);
+}
+
+function deriveHanaSourceSystem(
+  coverage: Record<string, unknown>,
+  tenantSlug: string,
+): string {
+  const direct =
+    asNonEmptyString(coverage.sid) ??
+    asNonEmptyString(coverage.source_system) ??
+    asNonEmptyString(coverage.sourceSystem);
+  if (direct) return direct;
+
+  const sourceLabel = asNonEmptyString(coverage.source_label);
+  if (sourceLabel) {
+    const sidMatch = /\b([A-Z]{2,3}[A-Z0-9]?)\b/.exec(sourceLabel);
+    if (sidMatch && sidMatch[1] !== "SAP" && sidMatch[1] !== "SQL" && sidMatch[1] !== "CSV") {
+      return sidMatch[1];
+    }
+    if (sourceLabel.length <= 16) return sourceLabel;
+  }
+
+  const sandboxId = asNonEmptyString(coverage.sandbox_id);
+  if (sandboxId) {
+    if (/^[A-Za-z][A-Za-z0-9]{1,5}$/.test(sandboxId)) return sandboxId.toUpperCase();
+    if (sandboxId.toLowerCase().includes("bkq")) return "BKQ";
+    if (sandboxId.length <= 16) return sandboxId.toUpperCase();
+  }
+
+  if (tenantSlug.toLowerCase().includes("bkq")) return "BKQ";
+  return "HANA";
+}
+
+export function buildInactiveHanaMeta(companies: string[] = []): ActiveHanaMeta {
+  return {
+    active: false,
+    sid: "",
+    sourceSystem: "",
+    mandt: "",
+    schema: "",
+    piiMasked: false,
+    asOfDate: "",
+    companies,
+    plants: [],
+  };
+}
+
+/**
+ * Enforces T8: activates `hanaMeta.active = true` ONLY when live `/hana/coverage`
+ * reports `tables_discovered > 0` or a non-empty `mandt` string. Never activates
+ * on empty `{}` 200 OK mocks.
+ */
+export function buildHanaMetaFromCoverage(
+  coverage: HanaCoverageResponse | Record<string, unknown> | null | undefined,
+  tenantSlug: string,
+  fallbackCompanies: string[] = [],
+): ActiveHanaMeta {
+  if (!coverage || typeof coverage !== "object" || !isHanaActiveFromCoverage(coverage)) {
+    return buildInactiveHanaMeta(fallbackCompanies);
+  }
+  const rec = coverage as Record<string, unknown>;
+  const sourceSystem = deriveHanaSourceSystem(rec, tenantSlug);
+  const mandt = asNonEmptyString(rec.mandt) ?? "—";
+  const schema = asNonEmptyString(rec.schema) ?? "SAPHANADB";
+  const asOfDate = asNonEmptyString(rec.as_of_date) ?? asNonEmptyString(rec.asOfDate) ?? "";
+  const companies = asStringArray(rec.companies);
+  const plants = asStringArray(rec.plants);
+  const tablesDiscovered = Number(rec.tables_discovered ?? 0);
+  const tablesImported = Number(rec.tables_imported ?? 0);
+
+  return {
+    active: true,
+    sid: sourceSystem,
+    sourceSystem,
+    mandt,
+    schema,
+    piiMasked: Boolean(rec.pii_masked),
+    asOfDate,
+    companies: companies.length > 0 ? companies : fallbackCompanies,
+    plants,
+    tablesDiscovered: Number.isFinite(tablesDiscovered) ? tablesDiscovered : undefined,
+    tablesImported: Number.isFinite(tablesImported) ? tablesImported : undefined,
+  };
 }
 
 interface AppStateContextValue {
@@ -56,7 +165,13 @@ interface AppStateContextValue {
   tenants: TenantSummary[];
   setTenants: React.Dispatch<React.SetStateAction<TenantSummary[]>>;
   activeTenant: string;
+  activeTenantObj: TenantSummary | undefined;
+  activeTenantProfile: BusinessProfile;
   setActiveTenant: (slug: string) => void;
+  hanaMeta: ActiveHanaMeta;
+  setLiveHanaMetaForTenant: (tenant: string, meta: ActiveHanaMeta | null) => void;
+  showAllWorkspaces: boolean;
+  setShowAllWorkspaces: (showAll: boolean) => void;
   isLiveServerConnected: boolean;
   setIsLiveServerConnected: (live: boolean) => void;
   /** Alias for `isLiveServerConnected`. */
@@ -182,6 +297,77 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [hanaSandboxDeltas, setHanaSandboxDeltas] = useState<HanaSandboxDelta[]>([]);
   const [hanaCreditReleasedOrders, setHanaCreditReleasedOrders] = useState<string[]>([]);
+  const [liveHanaMetaState, setLiveHanaMetaState] = useState<{
+    tenant: string;
+    meta: ActiveHanaMeta;
+  } | null>(null);
+  const [showAllWorkspaces, setShowAllWorkspacesState] = useState<boolean>(
+    readShowAllWorkspacesPreference,
+  );
+
+  const activeTenantObj = useMemo(
+    () => tenants.find((t) => t.slug === activeTenant) ?? tenants[0],
+    [tenants, activeTenant],
+  );
+
+  const activeTenantProfile = useMemo<BusinessProfile>(
+    () => normalizeBusinessProfile(activeTenantObj?.business_profile),
+    [activeTenantObj],
+  );
+
+  const setLiveHanaMetaForTenant = useCallback((tenant: string, meta: ActiveHanaMeta | null) => {
+    setLiveHanaMetaState((prev) => {
+      if (!meta || !meta.active) {
+        if (!prev || prev.tenant !== tenant) return prev;
+        return null;
+      }
+      if (
+        prev &&
+        prev.tenant === tenant &&
+        prev.meta.active === meta.active &&
+        prev.meta.sid === meta.sid &&
+        prev.meta.mandt === meta.mandt &&
+        prev.meta.piiMasked === meta.piiMasked &&
+        prev.meta.asOfDate === meta.asOfDate &&
+        prev.meta.tablesDiscovered === meta.tablesDiscovered &&
+        prev.meta.tablesImported === meta.tablesImported
+      ) {
+        return prev;
+      }
+      return { tenant, meta };
+    });
+  }, []);
+
+  const hanaMeta = useMemo<ActiveHanaMeta>(() => {
+    const companies = activeTenantObj?.companies ?? [];
+    if (isLiveServerConnected) {
+      if (liveHanaMetaState && liveHanaMetaState.tenant === activeTenant && liveHanaMetaState.meta.active) {
+        return liveHanaMetaState.meta;
+      }
+      return buildInactiveHanaMeta(companies);
+    }
+    if (isHanaSandboxTenant(activeTenant)) {
+      return {
+        active: true,
+        sid: BKQ_COVERAGE_SUMMARY.sid,
+        sourceSystem: BKQ_COVERAGE_SUMMARY.sid,
+        mandt: BKQ_COVERAGE_SUMMARY.mandt,
+        schema: BKQ_COVERAGE_SUMMARY.schema,
+        piiMasked: BKQ_COVERAGE_SUMMARY.piiMasked,
+        asOfDate: BKQ_COVERAGE_SUMMARY.asOfDate,
+        companies: companies.length > 0 ? companies : ["1000", "2000", "3000"],
+        plants: ["1010", "2010", "3010"],
+        tablesDiscovered: BKQ_COVERAGE_SUMMARY.tablesDiscovered,
+        tablesImported: BKQ_COVERAGE_SUMMARY.tablesMapped,
+      };
+    }
+    return buildInactiveHanaMeta(companies);
+  }, [activeTenant, activeTenantObj, isLiveServerConnected, liveHanaMetaState]);
+
+  const setShowAllWorkspaces = useCallback((showAll: boolean) => {
+    setShowAllWorkspacesState(showAll);
+    writeShowAllWorkspacesPreference(showAll);
+  }, []);
 
   const area = useMemo<BomcadArea>(() => {
     const found = DESTINATIONS.find((d) => d.id === destination);
@@ -523,7 +709,13 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       tenants,
       setTenants,
       activeTenant,
+      activeTenantObj,
+      activeTenantProfile,
       setActiveTenant,
+      hanaMeta,
+      setLiveHanaMetaForTenant,
+      showAllWorkspaces,
+      setShowAllWorkspaces,
       isLiveServerConnected,
       setIsLiveServerConnected,
       backendLive: isLiveServerConnected,
@@ -561,7 +753,13 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       authModalOpen,
       tenants,
       activeTenant,
+      activeTenantObj,
+      activeTenantProfile,
       setActiveTenant,
+      hanaMeta,
+      setLiveHanaMetaForTenant,
+      showAllWorkspaces,
+      setShowAllWorkspaces,
       isLiveServerConnected,
       authUser,
       inspected,

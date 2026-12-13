@@ -8,6 +8,7 @@
 
 mod answers;
 mod books_tools;
+mod cnc_mrp_hana_tools;
 mod compare;
 mod erp;
 mod pick;
@@ -33,8 +34,8 @@ bomcad connects external agent harnesses (Claude Code, Antigravity, Codex, OpenC
 - When the person shares a pick (`face: plane · n x=0.000 y=0.000 z=1.000 · thru x=… y=… z=…` or `click: x=… y=… z=…`, often after `file:` and `solid:` lines), pass the whole text to `pick`: it names the solid, the face, where it lies and, when the file records it, what made that face.
 - A CAD project is described by `bomcad.toml` (name, id, the default `scene`, `[scenes]`, `[[fit]]`s, and `[costs]`: the currency and what an hour of work costs), the catalog `parts.json` (parts with id, name, kind, models, bom, prints, documents, and for costs: the `unit` a part is counted in, where it is bought and at what price under `buy`, and `labor_minutes`), `stock.json` (each part's balance on hand, on order and reserved) and `bomcad.rules.toml` (gap, overlap and move rules). Nothing has to exist for bomcad to read a folder. `reference` returns each format in full, so you can write these files.
 - `bom` with `plan: true` answers what a build costs, what stock covers and what to buy.
-- Books, Master & Operations reads: use strictly read-only `books_*` (`books_summary`, `books_statements`, `books_dimension_pnl`, `books_stock`, `books_invoices`, `books_bills`, `books_bank_lines`, `books_1099`, `books_job_profitability`), `master_search` (all 21 MasterStore entities), `proposals_list`, and `erp_*` tools against a tenant directory (`tenant_dir` with `workspace.sqlite` / `books_vaults/`) or standalone Books vault (`vault_path`).
-- Human-gated write staging (`propose_*`): use `propose_bank_categorizations`, `propose_vendor_bill`, `propose_quote`, `propose_batch_invoices`, `propose_po`, `propose_build`, `propose_journal`, and `propose_eco` to stage deterministically verified drafts. Every `propose_*` tool runs Rust pre-flight verification (failing closed on unbalanced journals, invalid accounts, or 3D clashes) and appends ONLY a `proposal.created` record into the tenant's Pending Review inbox (`proj_proposals`) — it NEVER posts directly to ledgers, invoices, bills, POs, or inventory. Always return the clickable `deep_link` (`web_route` / `bomcad_uri`) so the person approves with one click in Bomcad's Pending Review inbox.";
+- Books, Master & Operations reads: use strictly read-only `books_*` (`books_summary`, `books_statements`, `books_dimension_pnl`, `books_stock`, `books_invoices`, `books_bills`, `books_bank_lines`, `books_1099`, `books_job_profitability`), `master_search` (all 21 MasterStore entities), `proposals_list`, `erp_*` (live v2 `TenantDb` + legacy v1 fallback), CNC/Job-Shop (`cnc_analyze_part`, `cnc_analyze_gcode`, `remnants_list`, `quote_matrix_evaluate`, `work_order_costing`, `quality_coc_status`, `eco_blast_radius`), MRP II (`mrp_md04`, `mrp_md07`, `mrp_pegging`), and SAP HANA Sandbox read-only tools (`hana_coverage`, `hana_lineage`, `hana_search_extensions`, `hana_compare_source`) against a tenant directory (`tenant_dir` with `workspace.sqlite`) or standalone Books vault (`vault_path`).
+- Human-gated write staging (`propose_*`): use `propose_bank_categorizations`, `propose_vendor_bill`, `propose_quote`, `propose_batch_invoices`, `propose_po`, `propose_build`, `propose_journal`, `propose_eco`, `propose_mrp_reschedule`, `propose_stock_transfer`, and `propose_bom_substitute` to stage deterministically verified drafts via `ProposalBus::propose`. Every `propose_*` tool constructs a canonical `ProposalPayload`, runs Rust pre-flight verification (failing closed on unbalanced journals, invalid accounts, missing stock, or 3D clashes), and appends ONLY a `proposal.created` record into the tenant's Pending Review inbox (`proj_proposals`) — it NEVER posts directly to ledgers, invoices, bills, POs, or inventory. Always return the clickable `deep_link` (`web_route` / `bomcad_uri`) so the person approves with one click in Bomcad's Pending Review inbox.";
 
 /// Every tool as an agent is offered it, in the order an agent should meet them: what the
 /// command line makes a command of each.
@@ -87,6 +88,7 @@ impl ToolSet for Tools {
         all.extend(schema::erp_tools());
         all.extend(schema::books_tools());
         all.extend(schema::propose_tools());
+        all.extend(schema::cnc_mrp_hana_tools());
         all
     }
 
@@ -145,6 +147,23 @@ impl ToolSet for Tools {
             "propose_build" => propose_tools::propose_build(self, arguments),
             "propose_journal" => propose_tools::propose_journal(self, arguments),
             "propose_eco" => propose_tools::propose_eco(self, arguments),
+            "cnc_analyze_part" => cnc_mrp_hana_tools::cnc_analyze_part(self, arguments),
+            "cnc_analyze_gcode" => cnc_mrp_hana_tools::cnc_analyze_gcode(self, arguments),
+            "remnants_list" => cnc_mrp_hana_tools::remnants_list(self, arguments),
+            "quote_matrix_evaluate" => cnc_mrp_hana_tools::quote_matrix_evaluate(self, arguments),
+            "work_order_costing" => cnc_mrp_hana_tools::work_order_costing(self, arguments),
+            "quality_coc_status" => cnc_mrp_hana_tools::quality_coc_status(self, arguments),
+            "eco_blast_radius" => cnc_mrp_hana_tools::eco_blast_radius(self, arguments),
+            "mrp_md04" => cnc_mrp_hana_tools::mrp_md04(self, arguments),
+            "mrp_md07" => cnc_mrp_hana_tools::mrp_md07(self, arguments),
+            "mrp_pegging" => cnc_mrp_hana_tools::mrp_pegging(self, arguments),
+            "propose_mrp_reschedule" => cnc_mrp_hana_tools::propose_mrp_reschedule(self, arguments),
+            "propose_stock_transfer" => cnc_mrp_hana_tools::propose_stock_transfer(self, arguments),
+            "propose_bom_substitute" => cnc_mrp_hana_tools::propose_bom_substitute(self, arguments),
+            "hana_coverage" => cnc_mrp_hana_tools::hana_coverage(self, arguments),
+            "hana_lineage" => cnc_mrp_hana_tools::hana_lineage(self, arguments),
+            "hana_search_extensions" => cnc_mrp_hana_tools::hana_search_extensions(self, arguments),
+            "hana_compare_source" => cnc_mrp_hana_tools::hana_compare_source(self, arguments),
             other => Err(ToolResult::error(format!("no tool named {other}"), "Call tools/list for the tools.")),
         };
         answer.unwrap_or_else(|refused| refused)

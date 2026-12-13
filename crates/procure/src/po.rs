@@ -945,6 +945,23 @@ struct PoCancelledPayload {
     reason: String,
 }
 
+/// One line delivery date shift recorded in a `po.rescheduled` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoLineReschedule {
+    pub line_no: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_expected_delivery: Option<NaiveDate>,
+    pub new_expected_delivery: NaiveDate,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PoRescheduledPayload {
+    rescheduled_by: String,
+    rescheduled_at: DateTime<Utc>,
+    reason: String,
+    line_reschedules: Vec<PoLineReschedule>,
+}
+
 impl PurchaseOrder {
     /// Creates a new Purchase Order in `Draft` status and persists `po.drafted`.
     #[allow(clippy::too_many_arguments)]
@@ -1398,6 +1415,109 @@ impl PurchaseOrder {
             .into_iter()
             .next()
             .ok_or_else(|| ErpError::Storage("po.cancelled event was not appended".into()))?)
+    }
+
+    /// Reschedules expected delivery dates for one or more open PO lines and appends
+    /// `po.rescheduled` to the event store.
+    pub fn reschedule(
+        &mut self,
+        line_dates: &[(u32, NaiveDate)],
+        reason: impl Into<String>,
+        actor: &Actor,
+        store: &dyn EventStore,
+        writer_id: &str,
+    ) -> ErpResult<EventEnvelope> {
+        Authorizer::check(actor, Permission::WriteDraft, &self.company, Some(&self.plant))?;
+        if !matches!(
+            self.status,
+            PoStatus::Draft | PoStatus::Approved | PoStatus::PartiallyReceived
+        ) {
+            return Err(ErpError::Validation(format!(
+                "PO '{}' cannot be rescheduled from status {:?}",
+                self.id, self.status
+            )));
+        }
+        if line_dates.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "PO '{}' reschedule requires at least one line schedule update",
+                self.id
+            )));
+        }
+
+        let store_po = Self::replay_from_store_for_company(store, &self.company, &self.id)?;
+        if !matches!(
+            store_po.status,
+            PoStatus::Draft | PoStatus::Approved | PoStatus::PartiallyReceived
+        ) {
+            return Err(ErpError::Validation(format!(
+                "PO '{}' cannot be rescheduled: store shows status {:?}",
+                self.id, store_po.status
+            )));
+        }
+
+        let mut next_lines = self.lines.clone();
+        let mut reschedules = Vec::with_capacity(line_dates.len());
+        for &(line_no, new_date) in line_dates {
+            let line = next_lines
+                .iter_mut()
+                .find(|l| l.line_no == line_no)
+                .ok_or_else(|| {
+                    ErpError::NotFound(format!("PO '{}' line {line_no} not found", self.id))
+                })?;
+            reschedules.push(PoLineReschedule {
+                line_no,
+                previous_expected_delivery: line.expected_delivery,
+                new_expected_delivery: new_date,
+            });
+            line.expected_delivery = Some(new_date);
+        }
+
+        let payload = PoRescheduledPayload {
+            rescheduled_by: actor.id.clone(),
+            rescheduled_at: Utc::now(),
+            reason: reason.into(),
+            line_reschedules: reschedules,
+        };
+        let env = EventEnvelope::new(
+            self.company.clone(),
+            Some(self.plant.clone()),
+            &actor.id,
+            writer_id,
+            "po",
+            &self.id,
+            "po.rescheduled",
+            serde_json::to_value(&payload)?,
+        );
+        let appended = store.append(&[env])?;
+        self.lines = next_lines;
+        Ok(appended
+            .into_iter()
+            .next()
+            .ok_or_else(|| ErpError::Storage("po.rescheduled event was not appended".into()))?)
+    }
+
+    /// Convenience helper rescheduling every open line on this PO to `new_expected_delivery`.
+    pub fn reschedule_all_lines(
+        &mut self,
+        new_expected_delivery: NaiveDate,
+        reason: impl Into<String>,
+        actor: &Actor,
+        store: &dyn EventStore,
+        writer_id: &str,
+    ) -> ErpResult<EventEnvelope> {
+        let targets: Vec<(u32, NaiveDate)> = self
+            .lines
+            .iter()
+            .filter(|l| l.open_qty() > Decimal::ZERO)
+            .map(|l| (l.line_no, new_expected_delivery))
+            .collect();
+        if targets.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "PO '{}' has no open lines to reschedule",
+                self.id
+            )));
+        }
+        self.reschedule(&targets, reason, actor, store, writer_id)
     }
 
     /// Allocates and capitalizes landed cost charges (freight, customs brokerage, Section 301
@@ -2512,6 +2632,20 @@ impl PurchaseOrder {
                     }
                     po.status = po.derive_status(is_closed, is_cancelled);
                 }
+                "po.rescheduled" => {
+                    if !matches!(
+                        po.status,
+                        PoStatus::Draft | PoStatus::Approved | PoStatus::PartiallyReceived
+                    ) {
+                        continue;
+                    }
+                    let p: PoRescheduledPayload = serde_json::from_value(ev.payload)?;
+                    for lr in &p.line_reschedules {
+                        if let Some(line) = po.lines.iter_mut().find(|l| l.line_no == lr.line_no) {
+                            line.expected_delivery = Some(lr.new_expected_delivery);
+                        }
+                    }
+                }
                 "po.landed_cost_capitalized" => {
                     let p: PoLandedCostCapitalizedPayload = serde_json::from_value(ev.payload)?;
                     apply_landed_cost_capitalized_to_meta(&mut replayed_meta, &p);
@@ -2545,6 +2679,71 @@ impl PurchaseOrder {
         }
         replace_po_gr_ir_meta(&po, replayed_meta);
         Ok(po)
+    }
+}
+
+/// High-level event-sourced procurement lifecycle facade for PO rescheduling and cancellation.
+#[derive(Debug, Clone)]
+pub struct ProcurementEngine {
+    writer_id: String,
+}
+
+impl ProcurementEngine {
+    pub fn new(writer_id: impl Into<String>) -> Self {
+        Self {
+            writer_id: writer_id.into(),
+        }
+    }
+
+    /// Replays `po_id`, applies per-line expected delivery reschedules (`po.rescheduled`), and
+    /// returns the updated [`PurchaseOrder`] and appended [`EventEnvelope`].
+    pub fn reschedule_po(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        po_id: &str,
+        line_dates: &[(u32, NaiveDate)],
+        reason: impl Into<String>,
+        actor: &Actor,
+    ) -> ErpResult<(PurchaseOrder, EventEnvelope)> {
+        let mut po = PurchaseOrder::replay_from_store_for_company(store, company, po_id)?;
+        let ev = po.reschedule(line_dates, reason, actor, store, &self.writer_id)?;
+        Ok((po, ev))
+    }
+
+    /// Replays `po_id` and reschedules all open lines to `new_expected_delivery` (`po.rescheduled`).
+    pub fn reschedule_po_all_lines(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        po_id: &str,
+        new_expected_delivery: NaiveDate,
+        reason: impl Into<String>,
+        actor: &Actor,
+    ) -> ErpResult<(PurchaseOrder, EventEnvelope)> {
+        let mut po = PurchaseOrder::replay_from_store_for_company(store, company, po_id)?;
+        let ev = po.reschedule_all_lines(
+            new_expected_delivery,
+            reason,
+            actor,
+            store,
+            &self.writer_id,
+        )?;
+        Ok((po, ev))
+    }
+
+    /// Replays `po_id` and cancels it (`po.cancelled`) if no goods have been received.
+    pub fn cancel_po(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        po_id: &str,
+        reason: impl Into<String>,
+        actor: &Actor,
+    ) -> ErpResult<(PurchaseOrder, EventEnvelope)> {
+        let mut po = PurchaseOrder::replay_from_store_for_company(store, company, po_id)?;
+        let ev = po.cancel(reason, actor, store, &self.writer_id)?;
+        Ok((po, ev))
     }
 }
 

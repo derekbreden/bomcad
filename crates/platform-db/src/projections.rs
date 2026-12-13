@@ -93,6 +93,10 @@ pub struct StockPositionRow {
     pub qty_str: String,
     pub value_str: String,
     pub currency: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vfdat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hsdat: Option<String>,
     pub updated_seq: u64,
 }
 
@@ -173,6 +177,213 @@ pub struct ProposalRow {
     pub verification_passed: bool,
     pub payload_json: String,
     pub updated_seq: u64,
+}
+
+/// Materialized row from `proj_purchase_orders`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurchaseOrderProjRow {
+    pub po_id: String,
+    pub company: CompanyCode,
+    pub plant: String,
+    pub vendor_id: String,
+    pub status: String,
+    pub order_date: Option<String>,
+    pub expected_date: Option<String>,
+    pub currency: String,
+    pub total_ordered_qty_str: String,
+    pub total_received_qty_str: String,
+    pub is_subcontract: bool,
+    pub parent_wo_id: Option<String>,
+    pub payload_json: String,
+    pub updated_seq: u64,
+}
+
+/// Materialized row from `proj_work_orders`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkOrderProjRow {
+    pub wo_id: String,
+    pub company: CompanyCode,
+    pub plant: String,
+    pub item_id: String,
+    pub revision: String,
+    pub status: String,
+    pub qty_ordered_str: String,
+    pub qty_completed_str: String,
+    pub qty_scrapped_str: String,
+    pub start_date: Option<String>,
+    pub due_date: Option<String>,
+    pub sales_order_id: Option<String>,
+    pub wbs_id: Option<String>,
+    pub payload_json: String,
+    pub updated_seq: u64,
+}
+
+/// Materialized row from `proj_sales_orders`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SalesOrderProjRow {
+    pub so_id: String,
+    pub company: CompanyCode,
+    pub plant: String,
+    pub customer_id: String,
+    pub status: String,
+    pub order_date: Option<String>,
+    pub requested_date: Option<String>,
+    pub currency: String,
+    pub total_ordered_qty_str: String,
+    pub total_shipped_qty_str: String,
+    pub payload_json: String,
+    pub updated_seq: u64,
+}
+
+/// Materialized row from `proj_requisitions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequisitionProjRow {
+    pub pr_id: String,
+    pub company: CompanyCode,
+    pub plant: String,
+    pub item_id: String,
+    pub qty_str: String,
+    pub needed_date: Option<String>,
+    pub status: String,
+    pub preferred_vendor_id: Option<String>,
+    pub converted_po_id: Option<String>,
+    pub payload_json: String,
+    pub updated_seq: u64,
+}
+
+/// Persisted Stock Transfer Order companion row (`proj_stos`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoRow {
+    pub sto_id: String,
+    pub company: CompanyCode,
+    pub supplying_plant: String,
+    pub receiving_plant: String,
+    pub part_id: String,
+    pub qty_ordered_str: String,
+    pub qty_in_transit_str: String,
+    pub qty_received_str: String,
+    pub due_date: Option<String>,
+    pub status: String,
+    pub segment: Option<String>,
+    pub payload_json: String,
+    pub updated_seq: u64,
+    pub updated_at: String,
+}
+
+/// Persisted Engineering Change Order companion row (`proj_ecos`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcoRow {
+    pub eco_id: String,
+    pub company: CompanyCode,
+    pub part_id: String,
+    pub from_rev: String,
+    pub to_rev: String,
+    pub title: String,
+    pub status: String,
+    pub process_kind: Option<String>,
+    pub before_file_id: Option<String>,
+    pub after_file_id: Option<String>,
+    pub payload_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Persisted Planned Independent Requirement row (`mrp_pirs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MrpPirRow {
+    pub pir_id: String,
+    pub company: CompanyCode,
+    pub plant: String,
+    pub part_id: String,
+    pub period_date: String,
+    pub qty_str: String,
+    pub consumed_qty_str: String,
+    pub consumption_mode: String,
+    pub bwd_days: u32,
+    pub fwd_days: u32,
+    pub version: String,
+    pub active: bool,
+    pub payload_json: String,
+    pub updated_at: String,
+}
+
+/// Persisted MRP Source List row (`mrp_source_lists` / SAP `EORD`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MrpSourceListRow {
+    pub id: String,
+    pub company: CompanyCode,
+    pub plant: String,
+    pub part_id: String,
+    pub vendor_id: String,
+    pub valid_from: String,
+    pub valid_to: String,
+    pub fixed_vendor: bool,
+    pub blocked: bool,
+    pub supply_plant: Option<String>,
+    pub payload_json: String,
+    pub updated_at: String,
+}
+
+/// Persisted MRP Quota Arrangement row (`mrp_quota_arrangements` / SAP `EQUK`/`EQUP`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MrpQuotaArrangementRow {
+    pub id: String,
+    pub company: CompanyCode,
+    pub plant: String,
+    pub part_id: String,
+    pub valid_from: String,
+    pub valid_to: String,
+    pub payload_json: String,
+    pub updated_at: String,
+}
+
+/// Persisted MRP exception triage row (`mrp_exception_triage`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MrpExceptionTriageRow {
+    pub company: CompanyCode,
+    pub exception_key: String,
+    pub status: String,
+    pub note: Option<String>,
+    pub updated_by: String,
+    pub updated_at: String,
+}
+
+/// Persisted webhook idempotency ledger row (`webhook_idempotency`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookIdempotencyRow {
+    pub provider: String,
+    pub external_event_id: String,
+    pub company: Option<String>,
+    pub payload_sha256: String,
+    pub status: String,
+    pub processed_at: String,
+    pub response_json: Option<String>,
+}
+
+/// Persisted SAP HANA baseline master-data snapshot row (`hana_baseline_master_snapshot`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HanaBaselineSnapshotRow {
+    pub sandbox_id: String,
+    pub table_name: String,
+    pub row_key: String,
+    pub row_json: String,
+    pub captured_at: String,
+}
+
+/// Persisted tenant file vault metadata row (`tenant_files`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantFileRow {
+    pub file_id: String,
+    pub company: CompanyCode,
+    pub filename: String,
+    pub mime_type: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub storage_rel_path: String,
+    pub linked_entity_kind: Option<String>,
+    pub linked_entity_id: Option<String>,
+    pub uploaded_by: String,
+    pub created_at: String,
 }
 
 // ============================================================================
@@ -345,6 +556,8 @@ pub(crate) struct StockPositionDelta {
     pub qty_delta: Decimal,
     pub value_delta: Decimal,
     pub currency: String,
+    pub vfdat: Option<String>,
+    pub hsdat: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -685,6 +898,14 @@ pub(crate) fn extract_stock_deltas(ev: &EventEnvelope) -> Vec<StockPositionDelta
                 .or_else(|| get_str(p, &["currency"]))
                 .unwrap_or("USD")
                 .to_string();
+            let vfdat = get_str(delta, &["vfdat", "shelf_life_expiration_date", "expiry_date"])
+                .or_else(|| get_str(sk, &["vfdat", "shelf_life_expiration_date", "expiry_date"]))
+                .or_else(|| get_str(p, &["vfdat", "shelf_life_expiration_date", "expiry_date"]))
+                .map(ToOwned::to_owned);
+            let hsdat = get_str(delta, &["hsdat", "manufacture_date", "mfg_date"])
+                .or_else(|| get_str(sk, &["hsdat", "manufacture_date", "mfg_date"]))
+                .or_else(|| get_str(p, &["hsdat", "manufacture_date", "mfg_date"]))
+                .map(ToOwned::to_owned);
 
             let key_hash = stock_position_key_hash(
                 &company, &plant, &sloc, &part_id, &revision, &lot_id, &serial_no, &bucket, &wbs,
@@ -703,6 +924,8 @@ pub(crate) fn extract_stock_deltas(ev: &EventEnvelope) -> Vec<StockPositionDelta
                 qty_delta,
                 value_delta,
                 currency,
+                vfdat,
+                hsdat,
             });
         }
         return out;
@@ -724,6 +947,10 @@ pub(crate) fn extract_stock_deltas(ev: &EventEnvelope) -> Vec<StockPositionDelta
         let value_delta = get_decimal(p, &["value_delta", "total_value", "value"])
             .unwrap_or(Decimal::ZERO);
         let currency = get_str(p, &["currency"]).unwrap_or("USD").to_string();
+        let vfdat = get_str(p, &["vfdat", "shelf_life_expiration_date", "expiry_date"])
+            .map(ToOwned::to_owned);
+        let hsdat = get_str(p, &["hsdat", "manufacture_date", "mfg_date"])
+            .map(ToOwned::to_owned);
 
         if !qty_delta.is_zero() || !value_delta.is_zero() {
             let key_hash = stock_position_key_hash(
@@ -743,6 +970,8 @@ pub(crate) fn extract_stock_deltas(ev: &EventEnvelope) -> Vec<StockPositionDelta
                 qty_delta,
                 value_delta,
                 currency,
+                vfdat,
+                hsdat,
             });
         }
     }
@@ -1689,6 +1918,9 @@ pub(crate) fn project_event_in_tx(
         apply_proposal_in_tx(tx, prop, seq)?;
     }
 
+    // 9. V2 Indexed Execution Order Projections (PO, WO, SO, PR)
+    apply_execution_order_projections_in_tx(tx, ev, seq)?;
+
     Ok(())
 }
 
@@ -1840,12 +2072,14 @@ fn apply_stock_delta_in_tx(
 
     tx.execute(
         "INSERT INTO proj_stock_positions \
-         (key_hash, company, plant, sloc, part_id, revision, lot_id, serial_no, bucket, wbs, qty_str, value_str, currency, updated_seq) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+         (key_hash, company, plant, sloc, part_id, revision, lot_id, serial_no, bucket, wbs, qty_str, value_str, currency, vfdat, hsdat, updated_seq) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
          ON CONFLICT(key_hash) DO UPDATE SET \
             qty_str = excluded.qty_str, \
             value_str = excluded.value_str, \
             currency = excluded.currency, \
+            vfdat = COALESCE(excluded.vfdat, proj_stock_positions.vfdat), \
+            hsdat = COALESCE(excluded.hsdat, proj_stock_positions.hsdat), \
             updated_seq = excluded.updated_seq",
         params![
             delta.key_hash,
@@ -1861,6 +2095,8 @@ fn apply_stock_delta_in_tx(
             qty_str,
             value_str,
             delta.currency,
+            delta.vfdat,
+            delta.hsdat,
             seq as i64,
         ],
     )?;
@@ -2339,7 +2575,11 @@ pub(crate) fn rebuild_all_projections_in_tx(
          DELETE FROM proj_planned_orders;
          DELETE FROM proj_bank_lines;
          DELETE FROM proj_pm_outages;
-         DELETE FROM proj_proposals;",
+         DELETE FROM proj_proposals;
+         DELETE FROM proj_purchase_orders;
+         DELETE FROM proj_work_orders;
+         DELETE FROM proj_sales_orders;
+         DELETE FROM proj_requisitions;",
     )?;
 
     tx.execute(
@@ -2639,7 +2879,7 @@ pub(crate) fn read_stock_positions(
 ) -> ErpResult<Vec<StockPositionRow>> {
     let mut sql = String::from(
         "SELECT key_hash, company, plant, sloc, part_id, revision, lot_id, serial_no, bucket, wbs, \
-         qty_str, value_str, currency, updated_seq FROM proj_stock_positions WHERE company = ?",
+         qty_str, value_str, currency, vfdat, hsdat, updated_seq FROM proj_stock_positions WHERE company = ?",
     );
     let mut vals: Vec<rusqlite::types::Value> = vec![company.to_string().into()];
     if let Some(pl) = plant {
@@ -2668,7 +2908,9 @@ pub(crate) fn read_stock_positions(
             qty_str: r.get(10)?,
             value_str: r.get(11)?,
             currency: r.get(12)?,
-            updated_seq: r.get::<_, i64>(13)? as u64,
+            vfdat: r.get(13)?,
+            hsdat: r.get(14)?,
+            updated_seq: r.get::<_, i64>(15)? as u64,
         })
     })?;
     let mut out = Vec::new();
@@ -2894,6 +3136,1538 @@ pub(crate) fn read_proposals(
         out.push(r?);
     }
     Ok(out)
+}
+
+// ============================================================================
+// V2 Indexed Order Projections & Companion Tables (PO, WO, SO, PR, STO, ECO, MRP, Files, HANA)
+// ============================================================================
+
+fn sum_lines_decimal(payload: &Value, qty_keys: &[&str]) -> Option<Decimal> {
+    let lines = payload.get("lines")?.as_array()?;
+    if lines.is_empty() {
+        return None;
+    }
+    let mut total = Decimal::ZERO;
+    let mut found = false;
+    for line in lines {
+        if let Some(q) = get_decimal(line, qty_keys) {
+            total += q;
+            found = true;
+        }
+    }
+    found.then_some(total)
+}
+
+fn apply_execution_order_projections_in_tx(
+    tx: &Connection,
+    ev: &EventEnvelope,
+    seq: u64,
+) -> ErpResult<()> {
+    let et = ev.event_type.as_str();
+    let p = &ev.payload;
+    let company = ev.company.as_str();
+    let default_plant = ev.plant.as_ref().map(|pl| pl.as_str()).unwrap_or("");
+
+    match et {
+        // ---- Purchase Orders ----
+        "po.drafted" | "po.created" | "books.po_created" => {
+            let po_id = get_str(p, &["id", "po_id"])
+                .unwrap_or(&ev.aggregate_id)
+                .to_string();
+            let plant = get_str(p, &["plant", "plant_id"])
+                .unwrap_or(default_plant)
+                .to_string();
+            let vendor_id = get_str(p, &["vendor_id", "supplier_id"])
+                .unwrap_or("")
+                .to_string();
+            let status = get_str(p, &["status"])
+                .unwrap_or(if et == "po.drafted" { "draft" } else { "issued" })
+                .to_string();
+            let order_date =
+                get_str(p, &["order_date", "date", "doc_date"]).map(ToOwned::to_owned);
+            let expected_date =
+                get_str(p, &["expected_date", "needed_by", "due_date"]).map(ToOwned::to_owned);
+            let currency = get_str(p, &["currency"]).unwrap_or("USD").to_string();
+            let ordered_qty = sum_lines_decimal(p, &["qty_ordered", "quantity", "qty"])
+                .or_else(|| get_decimal(p, &["qty_ordered", "total_qty", "qty"]))
+                .unwrap_or(Decimal::ZERO);
+            let received_qty = sum_lines_decimal(p, &["qty_received", "received_qty"])
+                .or_else(|| get_decimal(p, &["qty_received", "received_qty"]))
+                .unwrap_or(Decimal::ZERO);
+            let is_subcontract = p
+                .get("is_subcontract")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let parent_wo_id = get_str(p, &["parent_wo_id"]).map(ToOwned::to_owned);
+            let payload_json = serde_json::to_string(p).unwrap_or_else(|_| "{}".to_string());
+
+            tx.execute(
+                "INSERT INTO proj_purchase_orders \
+                 (po_id, company, plant, vendor_id, status, order_date, expected_date, currency, \
+                  total_ordered_qty_str, total_received_qty_str, is_subcontract, parent_wo_id, payload_json, updated_seq) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                 ON CONFLICT(po_id) DO UPDATE SET \
+                    plant = excluded.plant, \
+                    vendor_id = excluded.vendor_id, \
+                    status = excluded.status, \
+                    order_date = COALESCE(excluded.order_date, proj_purchase_orders.order_date), \
+                    expected_date = COALESCE(excluded.expected_date, proj_purchase_orders.expected_date), \
+                    currency = excluded.currency, \
+                    total_ordered_qty_str = excluded.total_ordered_qty_str, \
+                    total_received_qty_str = excluded.total_received_qty_str, \
+                    is_subcontract = excluded.is_subcontract, \
+                    parent_wo_id = COALESCE(excluded.parent_wo_id, proj_purchase_orders.parent_wo_id), \
+                    payload_json = excluded.payload_json, \
+                    updated_seq = excluded.updated_seq",
+                params![
+                    po_id,
+                    company,
+                    plant,
+                    vendor_id,
+                    status,
+                    order_date,
+                    expected_date,
+                    currency,
+                    format_decimal(ordered_qty),
+                    format_decimal(received_qty),
+                    i64::from(is_subcontract),
+                    parent_wo_id,
+                    payload_json,
+                    seq as i64,
+                ],
+            )?;
+        }
+        "po.approved" | "po.sent" | "po.updated" | "po.rescheduled" | "po.received"
+        | "po.partially_received" | "po.closed" | "po.cancelled" | "books.po_received" => {
+            let po_id = get_str(p, &["po_id", "id"])
+                .unwrap_or(&ev.aggregate_id)
+                .to_string();
+            let existing: Option<(String, Option<String>, String, String)> = tx
+                .query_row(
+                    "SELECT status, expected_date, total_received_qty_str, payload_json \
+                     FROM proj_purchase_orders WHERE po_id = ?1",
+                    params![po_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((old_status, old_exp, old_rec, old_payload)) = existing {
+                let next_status = get_str(p, &["po_status", "status"])
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| match et {
+                        "po.approved" => "approved".to_string(),
+                        "po.sent" => "sent".to_string(),
+                        "po.received" | "books.po_received" => "received".to_string(),
+                        "po.partially_received" => "partially_received".to_string(),
+                        "po.closed" => "closed".to_string(),
+                        "po.cancelled" => "cancelled".to_string(),
+                        _ => old_status,
+                    });
+                let next_exp = get_str(p, &["expected_date", "new_delivery_date", "due_date"])
+                    .map(ToOwned::to_owned)
+                    .or(old_exp);
+                let delta_rec = sum_lines_decimal(p, &["quantity_received", "qty_received"])
+                    .or_else(|| get_decimal(p, &["quantity_received", "qty_received"]));
+                let next_rec = match delta_rec {
+                    Some(d) if matches!(et, "po.received" | "po.partially_received" | "books.po_received") => {
+                        add_decimal_str(&old_rec, d)
+                    }
+                    _ => old_rec,
+                };
+                let merged = merge_json_payload(&old_payload, p);
+                tx.execute(
+                    "UPDATE proj_purchase_orders \
+                     SET status = ?1, expected_date = ?2, total_received_qty_str = ?3, payload_json = ?4, updated_seq = ?5 \
+                     WHERE po_id = ?6",
+                    params![next_status, next_exp, next_rec, merged, seq as i64, po_id],
+                )?;
+            }
+        }
+
+        // ---- Work Orders ----
+        "wo.created" | "books.build_recorded" => {
+            let inner = p.get("order").unwrap_or(p);
+            let wo_id = get_str(inner, &["id", "work_order_id", "build_id"])
+                .unwrap_or(&ev.aggregate_id)
+                .to_string();
+            let plant = get_str(inner, &["plant", "plant_id"])
+                .unwrap_or(default_plant)
+                .to_string();
+            let item_id = get_str(inner, &["item_id", "part_id", "assembly_part_id"])
+                .unwrap_or("")
+                .to_string();
+            let revision = get_str(inner, &["revision", "rev"]).unwrap_or("A").to_string();
+            let status = get_str(inner, &["status"])
+                .unwrap_or(if et == "books.build_recorded" { "completed" } else { "planned" })
+                .to_string();
+            let qty_ord = get_decimal(inner, &["qty_ordered", "qty", "quantity"])
+                .unwrap_or(Decimal::ZERO);
+            let qty_comp = get_decimal(inner, &["qty_completed", "good_qty"])
+                .unwrap_or(if et == "books.build_recorded" { qty_ord } else { Decimal::ZERO });
+            let qty_scrap = get_decimal(inner, &["qty_scrapped", "scrap_qty"])
+                .unwrap_or(Decimal::ZERO);
+            let start_date =
+                get_str(inner, &["start_date", "date"]).map(ToOwned::to_owned);
+            let due_date = get_str(inner, &["due_date"]).map(ToOwned::to_owned);
+            let so_id = get_str(inner, &["sales_order_id"]).map(ToOwned::to_owned);
+            let wbs_id = get_str(inner, &["wbs_id", "wbs"]).map(ToOwned::to_owned);
+            let payload_json = serde_json::to_string(p).unwrap_or_else(|_| "{}".to_string());
+
+            tx.execute(
+                "INSERT INTO proj_work_orders \
+                 (wo_id, company, plant, item_id, revision, status, qty_ordered_str, qty_completed_str, \
+                  qty_scrapped_str, start_date, due_date, sales_order_id, wbs_id, payload_json, updated_seq) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
+                 ON CONFLICT(wo_id) DO UPDATE SET \
+                    status = excluded.status, \
+                    qty_ordered_str = excluded.qty_ordered_str, \
+                    qty_completed_str = excluded.qty_completed_str, \
+                    qty_scrapped_str = excluded.qty_scrapped_str, \
+                    start_date = COALESCE(excluded.start_date, proj_work_orders.start_date), \
+                    due_date = COALESCE(excluded.due_date, proj_work_orders.due_date), \
+                    payload_json = excluded.payload_json, \
+                    updated_seq = excluded.updated_seq",
+                params![
+                    wo_id,
+                    company,
+                    plant,
+                    item_id,
+                    revision,
+                    status,
+                    format_decimal(qty_ord),
+                    format_decimal(qty_comp),
+                    format_decimal(qty_scrap),
+                    start_date,
+                    due_date,
+                    so_id,
+                    wbs_id,
+                    payload_json,
+                    seq as i64,
+                ],
+            )?;
+        }
+        "wo.released" | "wo.kitted" | "wo.operation_confirmed" | "wo.completed" | "wo.closed"
+        | "wo.rescheduled" | "wo.cancelled" | "wo.eco_hold" => {
+            let wo_id = get_str(p, &["work_order_id", "wo_id", "id"])
+                .unwrap_or(&ev.aggregate_id)
+                .to_string();
+            let existing: Option<(String, String, String, Option<String>, Option<String>, String)> = tx
+                .query_row(
+                    "SELECT status, qty_completed_str, qty_scrapped_str, start_date, due_date, payload_json \
+                     FROM proj_work_orders WHERE wo_id = ?1",
+                    params![wo_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()?;
+            if let Some((old_status, old_comp, old_scrap, old_start, old_due, old_payload)) = existing {
+                let next_status = get_str(p, &["status"])
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| match et {
+                        "wo.released" => "released".to_string(),
+                        "wo.kitted" => "kitted".to_string(),
+                        "wo.operation_confirmed" => "in_progress".to_string(),
+                        "wo.completed" => "completed".to_string(),
+                        "wo.closed" => "closed".to_string(),
+                        "wo.cancelled" => "cancelled".to_string(),
+                        "wo.eco_hold" => "on_hold".to_string(),
+                        _ => old_status,
+                    });
+                let next_comp = if let Some(g) = get_decimal(p, &["good_qty", "qty_completed"]) {
+                    add_decimal_str(&old_comp, g)
+                } else {
+                    old_comp
+                };
+                let next_scrap = if let Some(s) = get_decimal(p, &["scrap_qty", "qty_scrapped"]) {
+                    add_decimal_str(&old_scrap, s)
+                } else {
+                    old_scrap
+                };
+                let next_start = get_str(p, &["start_date", "new_start_date"])
+                    .map(ToOwned::to_owned)
+                    .or(old_start);
+                let next_due = get_str(p, &["due_date", "new_due_date"])
+                    .map(ToOwned::to_owned)
+                    .or(old_due);
+                let merged = merge_json_payload(&old_payload, p);
+                tx.execute(
+                    "UPDATE proj_work_orders \
+                     SET status = ?1, qty_completed_str = ?2, qty_scrapped_str = ?3, \
+                         start_date = ?4, due_date = ?5, payload_json = ?6, updated_seq = ?7 \
+                     WHERE wo_id = ?8",
+                    params![
+                        next_status,
+                        next_comp,
+                        next_scrap,
+                        next_start,
+                        next_due,
+                        merged,
+                        seq as i64,
+                        wo_id,
+                    ],
+                )?;
+            }
+        }
+
+        // ---- Sales Orders ----
+        "so.created" => {
+            let so_id = get_str(p, &["id", "so_id"])
+                .unwrap_or(&ev.aggregate_id)
+                .to_string();
+            let plant = get_str(p, &["plant", "plant_id"])
+                .unwrap_or(default_plant)
+                .to_string();
+            let customer_id = get_str(p, &["customer_id"]).unwrap_or("").to_string();
+            let status = get_str(p, &["status"]).unwrap_or("confirmed").to_string();
+            let order_date = get_str(p, &["order_date", "date"]).map(ToOwned::to_owned);
+            let requested_date = get_str(p, &["requested_date", "requested_delivery_date", "due_date"])
+                .map(ToOwned::to_owned);
+            let currency = get_str(p, &["currency"]).unwrap_or("USD").to_string();
+            let ordered_qty = sum_lines_decimal(p, &["qty_ordered", "quantity", "qty"])
+                .or_else(|| get_decimal(p, &["qty_ordered", "total_qty"]))
+                .unwrap_or(Decimal::ZERO);
+            let shipped_qty = sum_lines_decimal(p, &["qty_shipped", "quantity_shipped"])
+                .or_else(|| get_decimal(p, &["qty_shipped"]))
+                .unwrap_or(Decimal::ZERO);
+            let payload_json = serde_json::to_string(p).unwrap_or_else(|_| "{}".to_string());
+
+            tx.execute(
+                "INSERT INTO proj_sales_orders \
+                 (so_id, company, plant, customer_id, status, order_date, requested_date, currency, \
+                  total_ordered_qty_str, total_shipped_qty_str, payload_json, updated_seq) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+                 ON CONFLICT(so_id) DO UPDATE SET \
+                    status = excluded.status, \
+                    requested_date = COALESCE(excluded.requested_date, proj_sales_orders.requested_date), \
+                    total_ordered_qty_str = excluded.total_ordered_qty_str, \
+                    total_shipped_qty_str = excluded.total_shipped_qty_str, \
+                    payload_json = excluded.payload_json, \
+                    updated_seq = excluded.updated_seq",
+                params![
+                    so_id,
+                    company,
+                    plant,
+                    customer_id,
+                    status,
+                    order_date,
+                    requested_date,
+                    currency,
+                    format_decimal(ordered_qty),
+                    format_decimal(shipped_qty),
+                    payload_json,
+                    seq as i64,
+                ],
+            )?;
+        }
+        "so.confirmed" | "so.allocated" | "so.shipped" | "so.partially_shipped"
+        | "so.invoiced" | "so.closed" | "so.rescheduled" | "so.cancelled" => {
+            let so_id = get_str(p, &["sales_order_id", "so_id", "id"])
+                .unwrap_or(&ev.aggregate_id)
+                .to_string();
+            let existing: Option<(String, Option<String>, String, String)> = tx
+                .query_row(
+                    "SELECT status, requested_date, total_shipped_qty_str, payload_json \
+                     FROM proj_sales_orders WHERE so_id = ?1",
+                    params![so_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((old_status, old_req, old_ship, old_payload)) = existing {
+                let next_status = get_str(p, &["status"])
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        if et == "so.rescheduled" {
+                            old_status
+                        } else {
+                            et.strip_prefix("so.").unwrap_or("confirmed").to_string()
+                        }
+                    });
+                let next_req = get_str(p, &["requested_date", "new_requested_date", "due_date"])
+                    .map(ToOwned::to_owned)
+                    .or(old_req);
+                let ship_delta = sum_lines_decimal(p, &["quantity_shipped", "qty_shipped"])
+                    .or_else(|| get_decimal(p, &["quantity_shipped", "qty_shipped"]));
+                let next_ship = match ship_delta {
+                    Some(d) if matches!(et, "so.shipped" | "so.partially_shipped") => {
+                        add_decimal_str(&old_ship, d)
+                    }
+                    _ => old_ship,
+                };
+                let merged = merge_json_payload(&old_payload, p);
+                tx.execute(
+                    "UPDATE proj_sales_orders \
+                     SET status = ?1, requested_date = ?2, total_shipped_qty_str = ?3, payload_json = ?4, updated_seq = ?5 \
+                     WHERE so_id = ?6",
+                    params![next_status, next_req, next_ship, merged, seq as i64, so_id],
+                )?;
+            }
+        }
+
+        // ---- Purchase Requisitions ----
+        "pr.created" | "requisition.created" => {
+            let pr_id = get_str(p, &["pr_id", "id"])
+                .unwrap_or(&ev.aggregate_id)
+                .to_string();
+            let plant = get_str(p, &["plant", "plant_id"])
+                .unwrap_or(default_plant)
+                .to_string();
+            let item_id = get_str(p, &["item_id", "part_id"]).unwrap_or("").to_string();
+            let qty_str = get_decimal(p, &["qty", "quantity"])
+                .map(format_decimal)
+                .unwrap_or_else(|| "0".to_string());
+            let needed_date = get_str(p, &["needed_date", "due_date"]).map(ToOwned::to_owned);
+            let status = get_str(p, &["status"]).unwrap_or("open").to_string();
+            let preferred_vendor_id =
+                get_str(p, &["preferred_vendor_id", "vendor_id"]).map(ToOwned::to_owned);
+            let converted_po_id = get_str(p, &["converted_po_id"]).map(ToOwned::to_owned);
+            let payload_json = serde_json::to_string(p).unwrap_or_else(|_| "{}".to_string());
+
+            tx.execute(
+                "INSERT INTO proj_requisitions \
+                 (pr_id, company, plant, item_id, qty_str, needed_date, status, preferred_vendor_id, converted_po_id, payload_json, updated_seq) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                 ON CONFLICT(pr_id) DO UPDATE SET \
+                    qty_str = excluded.qty_str, \
+                    needed_date = COALESCE(excluded.needed_date, proj_requisitions.needed_date), \
+                    status = excluded.status, \
+                    preferred_vendor_id = COALESCE(excluded.preferred_vendor_id, proj_requisitions.preferred_vendor_id), \
+                    converted_po_id = COALESCE(excluded.converted_po_id, proj_requisitions.converted_po_id), \
+                    payload_json = excluded.payload_json, \
+                    updated_seq = excluded.updated_seq",
+                params![
+                    pr_id,
+                    company,
+                    plant,
+                    item_id,
+                    qty_str,
+                    needed_date,
+                    status,
+                    preferred_vendor_id,
+                    converted_po_id,
+                    payload_json,
+                    seq as i64,
+                ],
+            )?;
+        }
+        "pr.approved" | "pr.converted" | "pr.rejected" | "pr.cancelled"
+        | "requisition.approved" | "requisition.converted" | "requisition.cancelled" => {
+            let pr_id = get_str(p, &["pr_id", "id"])
+                .unwrap_or(&ev.aggregate_id)
+                .to_string();
+            let existing: Option<(Option<String>, String)> = tx
+                .query_row(
+                    "SELECT converted_po_id, payload_json FROM proj_requisitions WHERE pr_id = ?1",
+                    params![pr_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((old_po, old_payload)) = existing {
+                let status = et.rsplit('.').next().unwrap_or("open").to_string();
+                let next_po = get_str(p, &["converted_po_id", "po_id"])
+                    .map(ToOwned::to_owned)
+                    .or(old_po);
+                let merged = merge_json_payload(&old_payload, p);
+                tx.execute(
+                    "UPDATE proj_requisitions \
+                     SET status = ?1, converted_po_id = ?2, payload_json = ?3, updated_seq = ?4 \
+                     WHERE pr_id = ?5",
+                    params![status, next_po, merged, seq as i64, pr_id],
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn read_purchase_orders(
+    conn: &Connection,
+    company: &str,
+    status: Option<&str>,
+) -> ErpResult<Vec<PurchaseOrderProjRow>> {
+    let mut sql = String::from(
+        "SELECT po_id, company, plant, vendor_id, status, order_date, expected_date, currency, \
+         total_ordered_qty_str, total_received_qty_str, is_subcontract, parent_wo_id, payload_json, updated_seq \
+         FROM proj_purchase_orders WHERE company = ?",
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![company.to_string().into()];
+    if let Some(st) = status {
+        sql.push_str(" AND status = ?");
+        vals.push(st.to_string().into());
+    }
+    sql.push_str(" ORDER BY updated_seq ASC, po_id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+        Ok(PurchaseOrderProjRow {
+            po_id: r.get(0)?,
+            company: CompanyCode(r.get(1)?),
+            plant: r.get(2)?,
+            vendor_id: r.get(3)?,
+            status: r.get(4)?,
+            order_date: r.get(5)?,
+            expected_date: r.get(6)?,
+            currency: r.get(7)?,
+            total_ordered_qty_str: r.get(8)?,
+            total_received_qty_str: r.get(9)?,
+            is_subcontract: r.get::<_, i64>(10)? != 0,
+            parent_wo_id: r.get(11)?,
+            payload_json: r.get(12)?,
+            updated_seq: r.get::<_, i64>(13)? as u64,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_work_orders(
+    conn: &Connection,
+    company: &str,
+    status: Option<&str>,
+) -> ErpResult<Vec<WorkOrderProjRow>> {
+    let mut sql = String::from(
+        "SELECT wo_id, company, plant, item_id, revision, status, qty_ordered_str, qty_completed_str, \
+         qty_scrapped_str, start_date, due_date, sales_order_id, wbs_id, payload_json, updated_seq \
+         FROM proj_work_orders WHERE company = ?",
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![company.to_string().into()];
+    if let Some(st) = status {
+        sql.push_str(" AND status = ?");
+        vals.push(st.to_string().into());
+    }
+    sql.push_str(" ORDER BY updated_seq ASC, wo_id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+        Ok(WorkOrderProjRow {
+            wo_id: r.get(0)?,
+            company: CompanyCode(r.get(1)?),
+            plant: r.get(2)?,
+            item_id: r.get(3)?,
+            revision: r.get(4)?,
+            status: r.get(5)?,
+            qty_ordered_str: r.get(6)?,
+            qty_completed_str: r.get(7)?,
+            qty_scrapped_str: r.get(8)?,
+            start_date: r.get(9)?,
+            due_date: r.get(10)?,
+            sales_order_id: r.get(11)?,
+            wbs_id: r.get(12)?,
+            payload_json: r.get(13)?,
+            updated_seq: r.get::<_, i64>(14)? as u64,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_sales_orders(
+    conn: &Connection,
+    company: &str,
+    status: Option<&str>,
+) -> ErpResult<Vec<SalesOrderProjRow>> {
+    let mut sql = String::from(
+        "SELECT so_id, company, plant, customer_id, status, order_date, requested_date, currency, \
+         total_ordered_qty_str, total_shipped_qty_str, payload_json, updated_seq \
+         FROM proj_sales_orders WHERE company = ?",
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![company.to_string().into()];
+    if let Some(st) = status {
+        sql.push_str(" AND status = ?");
+        vals.push(st.to_string().into());
+    }
+    sql.push_str(" ORDER BY updated_seq ASC, so_id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+        Ok(SalesOrderProjRow {
+            so_id: r.get(0)?,
+            company: CompanyCode(r.get(1)?),
+            plant: r.get(2)?,
+            customer_id: r.get(3)?,
+            status: r.get(4)?,
+            order_date: r.get(5)?,
+            requested_date: r.get(6)?,
+            currency: r.get(7)?,
+            total_ordered_qty_str: r.get(8)?,
+            total_shipped_qty_str: r.get(9)?,
+            payload_json: r.get(10)?,
+            updated_seq: r.get::<_, i64>(11)? as u64,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_requisitions(
+    conn: &Connection,
+    company: &str,
+    status: Option<&str>,
+) -> ErpResult<Vec<RequisitionProjRow>> {
+    let mut sql = String::from(
+        "SELECT pr_id, company, plant, item_id, qty_str, needed_date, status, \
+         preferred_vendor_id, converted_po_id, payload_json, updated_seq \
+         FROM proj_requisitions WHERE company = ?",
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![company.to_string().into()];
+    if let Some(st) = status {
+        sql.push_str(" AND status = ?");
+        vals.push(st.to_string().into());
+    }
+    sql.push_str(" ORDER BY updated_seq ASC, pr_id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+        Ok(RequisitionProjRow {
+            pr_id: r.get(0)?,
+            company: CompanyCode(r.get(1)?),
+            plant: r.get(2)?,
+            item_id: r.get(3)?,
+            qty_str: r.get(4)?,
+            needed_date: r.get(5)?,
+            status: r.get(6)?,
+            preferred_vendor_id: r.get(7)?,
+            converted_po_id: r.get(8)?,
+            payload_json: r.get(9)?,
+            updated_seq: r.get::<_, i64>(10)? as u64,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn upsert_sto_row(conn: &Connection, row: &StoRow) -> ErpResult<()> {
+    conn.execute(
+        "INSERT INTO proj_stos \
+         (sto_id, company, supplying_plant, receiving_plant, part_id, qty_ordered_str, \
+          qty_in_transit_str, qty_received_str, due_date, status, segment, payload_json, updated_seq, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+         ON CONFLICT(sto_id) DO UPDATE SET \
+            supplying_plant = excluded.supplying_plant, \
+            receiving_plant = excluded.receiving_plant, \
+            part_id = excluded.part_id, \
+            qty_ordered_str = excluded.qty_ordered_str, \
+            qty_in_transit_str = excluded.qty_in_transit_str, \
+            qty_received_str = excluded.qty_received_str, \
+            due_date = excluded.due_date, \
+            status = excluded.status, \
+            segment = excluded.segment, \
+            payload_json = excluded.payload_json, \
+            updated_seq = excluded.updated_seq, \
+            updated_at = excluded.updated_at",
+        params![
+            row.sto_id,
+            row.company.as_str(),
+            row.supplying_plant,
+            row.receiving_plant,
+            row.part_id,
+            row.qty_ordered_str,
+            row.qty_in_transit_str,
+            row.qty_received_str,
+            row.due_date,
+            row.status,
+            row.segment,
+            row.payload_json,
+            row.updated_seq as i64,
+            row.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_sto_by_id(conn: &Connection, sto_id: &str) -> ErpResult<Option<StoRow>> {
+    let row = conn
+        .query_row(
+            "SELECT sto_id, company, supplying_plant, receiving_plant, part_id, qty_ordered_str, \
+             qty_in_transit_str, qty_received_str, due_date, status, segment, payload_json, updated_seq, updated_at \
+             FROM proj_stos WHERE sto_id = ?1",
+            params![sto_id],
+            |r| {
+                Ok(StoRow {
+                    sto_id: r.get(0)?,
+                    company: CompanyCode(r.get(1)?),
+                    supplying_plant: r.get(2)?,
+                    receiving_plant: r.get(3)?,
+                    part_id: r.get(4)?,
+                    qty_ordered_str: r.get(5)?,
+                    qty_in_transit_str: r.get(6)?,
+                    qty_received_str: r.get(7)?,
+                    due_date: r.get(8)?,
+                    status: r.get(9)?,
+                    segment: r.get(10)?,
+                    payload_json: r.get(11)?,
+                    updated_seq: r.get::<_, i64>(12)? as u64,
+                    updated_at: r.get(13)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+pub(crate) fn read_stos(
+    conn: &Connection,
+    company: &str,
+    receiving_plant: Option<&str>,
+    status: Option<&str>,
+) -> ErpResult<Vec<StoRow>> {
+    let mut sql = String::from(
+        "SELECT sto_id, company, supplying_plant, receiving_plant, part_id, qty_ordered_str, \
+         qty_in_transit_str, qty_received_str, due_date, status, segment, payload_json, updated_seq, updated_at \
+         FROM proj_stos WHERE company = ?",
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![company.to_string().into()];
+    if let Some(rp) = receiving_plant {
+        sql.push_str(" AND receiving_plant = ?");
+        vals.push(rp.to_string().into());
+    }
+    if let Some(st) = status {
+        sql.push_str(" AND status = ?");
+        vals.push(st.to_string().into());
+    }
+    sql.push_str(" ORDER BY due_date ASC, sto_id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+        Ok(StoRow {
+            sto_id: r.get(0)?,
+            company: CompanyCode(r.get(1)?),
+            supplying_plant: r.get(2)?,
+            receiving_plant: r.get(3)?,
+            part_id: r.get(4)?,
+            qty_ordered_str: r.get(5)?,
+            qty_in_transit_str: r.get(6)?,
+            qty_received_str: r.get(7)?,
+            due_date: r.get(8)?,
+            status: r.get(9)?,
+            segment: r.get(10)?,
+            payload_json: r.get(11)?,
+            updated_seq: r.get::<_, i64>(12)? as u64,
+            updated_at: r.get(13)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn upsert_eco_row(conn: &Connection, row: &EcoRow) -> ErpResult<()> {
+    conn.execute(
+        "INSERT INTO proj_ecos \
+         (eco_id, company, part_id, from_rev, to_rev, title, status, process_kind, \
+          before_file_id, after_file_id, payload_json, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+         ON CONFLICT(eco_id) DO UPDATE SET \
+            part_id = excluded.part_id, \
+            from_rev = excluded.from_rev, \
+            to_rev = excluded.to_rev, \
+            title = excluded.title, \
+            status = excluded.status, \
+            process_kind = excluded.process_kind, \
+            before_file_id = excluded.before_file_id, \
+            after_file_id = excluded.after_file_id, \
+            payload_json = excluded.payload_json, \
+            updated_at = excluded.updated_at",
+        params![
+            row.eco_id,
+            row.company.as_str(),
+            row.part_id,
+            row.from_rev,
+            row.to_rev,
+            row.title,
+            row.status,
+            row.process_kind,
+            row.before_file_id,
+            row.after_file_id,
+            row.payload_json,
+            row.created_at,
+            row.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_eco_by_id(conn: &Connection, eco_id: &str) -> ErpResult<Option<EcoRow>> {
+    let row = conn
+        .query_row(
+            "SELECT eco_id, company, part_id, from_rev, to_rev, title, status, process_kind, \
+             before_file_id, after_file_id, payload_json, created_at, updated_at \
+             FROM proj_ecos WHERE eco_id = ?1",
+            params![eco_id],
+            |r| {
+                Ok(EcoRow {
+                    eco_id: r.get(0)?,
+                    company: CompanyCode(r.get(1)?),
+                    part_id: r.get(2)?,
+                    from_rev: r.get(3)?,
+                    to_rev: r.get(4)?,
+                    title: r.get(5)?,
+                    status: r.get(6)?,
+                    process_kind: r.get(7)?,
+                    before_file_id: r.get(8)?,
+                    after_file_id: r.get(9)?,
+                    payload_json: r.get(10)?,
+                    created_at: r.get(11)?,
+                    updated_at: r.get(12)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+pub(crate) fn read_ecos(
+    conn: &Connection,
+    company: &str,
+    part_id: Option<&str>,
+    status: Option<&str>,
+) -> ErpResult<Vec<EcoRow>> {
+    let mut sql = String::from(
+        "SELECT eco_id, company, part_id, from_rev, to_rev, title, status, process_kind, \
+         before_file_id, after_file_id, payload_json, created_at, updated_at \
+         FROM proj_ecos WHERE company = ?",
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![company.to_string().into()];
+    if let Some(pid) = part_id {
+        sql.push_str(" AND part_id = ?");
+        vals.push(pid.to_string().into());
+    }
+    if let Some(st) = status {
+        sql.push_str(" AND status = ?");
+        vals.push(st.to_string().into());
+    }
+    sql.push_str(" ORDER BY updated_at DESC, eco_id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+        Ok(EcoRow {
+            eco_id: r.get(0)?,
+            company: CompanyCode(r.get(1)?),
+            part_id: r.get(2)?,
+            from_rev: r.get(3)?,
+            to_rev: r.get(4)?,
+            title: r.get(5)?,
+            status: r.get(6)?,
+            process_kind: r.get(7)?,
+            before_file_id: r.get(8)?,
+            after_file_id: r.get(9)?,
+            payload_json: r.get(10)?,
+            created_at: r.get(11)?,
+            updated_at: r.get(12)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn upsert_mrp_pir_row(conn: &Connection, row: &MrpPirRow) -> ErpResult<()> {
+    conn.execute(
+        "INSERT INTO mrp_pirs \
+         (pir_id, company, plant, part_id, period_date, qty_str, consumed_qty_str, \
+          consumption_mode, bwd_days, fwd_days, version, active, payload_json, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+         ON CONFLICT(pir_id) DO UPDATE SET \
+            plant = excluded.plant, \
+            part_id = excluded.part_id, \
+            period_date = excluded.period_date, \
+            qty_str = excluded.qty_str, \
+            consumed_qty_str = excluded.consumed_qty_str, \
+            consumption_mode = excluded.consumption_mode, \
+            bwd_days = excluded.bwd_days, \
+            fwd_days = excluded.fwd_days, \
+            version = excluded.version, \
+            active = excluded.active, \
+            payload_json = excluded.payload_json, \
+            updated_at = excluded.updated_at",
+        params![
+            row.pir_id,
+            row.company.as_str(),
+            row.plant,
+            row.part_id,
+            row.period_date,
+            row.qty_str,
+            row.consumed_qty_str,
+            row.consumption_mode,
+            i64::from(row.bwd_days),
+            i64::from(row.fwd_days),
+            row.version,
+            i64::from(row.active),
+            row.payload_json,
+            row.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_mrp_pirs(
+    conn: &Connection,
+    company: &str,
+    plant: Option<&str>,
+    part_id: Option<&str>,
+) -> ErpResult<Vec<MrpPirRow>> {
+    let mut sql = String::from(
+        "SELECT pir_id, company, plant, part_id, period_date, qty_str, consumed_qty_str, \
+         consumption_mode, bwd_days, fwd_days, version, active, payload_json, updated_at \
+         FROM mrp_pirs WHERE company = ?",
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![company.to_string().into()];
+    if let Some(pl) = plant {
+        sql.push_str(" AND plant = ?");
+        vals.push(pl.to_string().into());
+    }
+    if let Some(pid) = part_id {
+        sql.push_str(" AND part_id = ?");
+        vals.push(pid.to_string().into());
+    }
+    sql.push_str(" ORDER BY period_date ASC, pir_id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+        Ok(MrpPirRow {
+            pir_id: r.get(0)?,
+            company: CompanyCode(r.get(1)?),
+            plant: r.get(2)?,
+            part_id: r.get(3)?,
+            period_date: r.get(4)?,
+            qty_str: r.get(5)?,
+            consumed_qty_str: r.get(6)?,
+            consumption_mode: r.get(7)?,
+            bwd_days: r.get::<_, i64>(8)?.max(0) as u32,
+            fwd_days: r.get::<_, i64>(9)?.max(0) as u32,
+            version: r.get(10)?,
+            active: r.get::<_, i64>(11)? != 0,
+            payload_json: r.get(12)?,
+            updated_at: r.get(13)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn upsert_mrp_source_list_row(
+    conn: &Connection,
+    row: &MrpSourceListRow,
+) -> ErpResult<()> {
+    conn.execute(
+        "INSERT INTO mrp_source_lists \
+         (id, company, plant, part_id, vendor_id, valid_from, valid_to, fixed_vendor, blocked, supply_plant, payload_json, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+         ON CONFLICT(id) DO UPDATE SET \
+            plant = excluded.plant, \
+            part_id = excluded.part_id, \
+            vendor_id = excluded.vendor_id, \
+            valid_from = excluded.valid_from, \
+            valid_to = excluded.valid_to, \
+            fixed_vendor = excluded.fixed_vendor, \
+            blocked = excluded.blocked, \
+            supply_plant = excluded.supply_plant, \
+            payload_json = excluded.payload_json, \
+            updated_at = excluded.updated_at",
+        params![
+            row.id,
+            row.company.as_str(),
+            row.plant,
+            row.part_id,
+            row.vendor_id,
+            row.valid_from,
+            row.valid_to,
+            i64::from(row.fixed_vendor),
+            i64::from(row.blocked),
+            row.supply_plant,
+            row.payload_json,
+            row.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_mrp_source_lists(
+    conn: &Connection,
+    company: &str,
+    plant: Option<&str>,
+    part_id: Option<&str>,
+) -> ErpResult<Vec<MrpSourceListRow>> {
+    let mut sql = String::from(
+        "SELECT id, company, plant, part_id, vendor_id, valid_from, valid_to, \
+         fixed_vendor, blocked, supply_plant, payload_json, updated_at \
+         FROM mrp_source_lists WHERE company = ?",
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![company.to_string().into()];
+    if let Some(pl) = plant {
+        sql.push_str(" AND plant = ?");
+        vals.push(pl.to_string().into());
+    }
+    if let Some(pid) = part_id {
+        sql.push_str(" AND part_id = ?");
+        vals.push(pid.to_string().into());
+    }
+    sql.push_str(" ORDER BY plant ASC, part_id ASC, valid_from ASC, id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+        Ok(MrpSourceListRow {
+            id: r.get(0)?,
+            company: CompanyCode(r.get(1)?),
+            plant: r.get(2)?,
+            part_id: r.get(3)?,
+            vendor_id: r.get(4)?,
+            valid_from: r.get(5)?,
+            valid_to: r.get(6)?,
+            fixed_vendor: r.get::<_, i64>(7)? != 0,
+            blocked: r.get::<_, i64>(8)? != 0,
+            supply_plant: r.get(9)?,
+            payload_json: r.get(10)?,
+            updated_at: r.get(11)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn upsert_mrp_quota_row(
+    conn: &Connection,
+    row: &MrpQuotaArrangementRow,
+) -> ErpResult<()> {
+    conn.execute(
+        "INSERT INTO mrp_quota_arrangements \
+         (id, company, plant, part_id, valid_from, valid_to, payload_json, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT(id) DO UPDATE SET \
+            plant = excluded.plant, \
+            part_id = excluded.part_id, \
+            valid_from = excluded.valid_from, \
+            valid_to = excluded.valid_to, \
+            payload_json = excluded.payload_json, \
+            updated_at = excluded.updated_at",
+        params![
+            row.id,
+            row.company.as_str(),
+            row.plant,
+            row.part_id,
+            row.valid_from,
+            row.valid_to,
+            row.payload_json,
+            row.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_mrp_quotas(
+    conn: &Connection,
+    company: &str,
+    plant: Option<&str>,
+    part_id: Option<&str>,
+) -> ErpResult<Vec<MrpQuotaArrangementRow>> {
+    let mut sql = String::from(
+        "SELECT id, company, plant, part_id, valid_from, valid_to, payload_json, updated_at \
+         FROM mrp_quota_arrangements WHERE company = ?",
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![company.to_string().into()];
+    if let Some(pl) = plant {
+        sql.push_str(" AND plant = ?");
+        vals.push(pl.to_string().into());
+    }
+    if let Some(pid) = part_id {
+        sql.push_str(" AND part_id = ?");
+        vals.push(pid.to_string().into());
+    }
+    sql.push_str(" ORDER BY plant ASC, part_id ASC, valid_from ASC, id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+        Ok(MrpQuotaArrangementRow {
+            id: r.get(0)?,
+            company: CompanyCode(r.get(1)?),
+            plant: r.get(2)?,
+            part_id: r.get(3)?,
+            valid_from: r.get(4)?,
+            valid_to: r.get(5)?,
+            payload_json: r.get(6)?,
+            updated_at: r.get(7)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn upsert_mrp_exception_triage_row(
+    conn: &Connection,
+    row: &MrpExceptionTriageRow,
+) -> ErpResult<()> {
+    conn.execute(
+        "INSERT INTO mrp_exception_triage \
+         (company, exception_key, status, note, updated_by, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(company, exception_key) DO UPDATE SET \
+            status = excluded.status, \
+            note = excluded.note, \
+            updated_by = excluded.updated_by, \
+            updated_at = excluded.updated_at",
+        params![
+            row.company.as_str(),
+            row.exception_key,
+            row.status,
+            row.note,
+            row.updated_by,
+            row.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_mrp_exception_triage(
+    conn: &Connection,
+    company: &str,
+) -> ErpResult<Vec<MrpExceptionTriageRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT company, exception_key, status, note, updated_by, updated_at \
+         FROM mrp_exception_triage WHERE company = ?1 ORDER BY exception_key ASC",
+    )?;
+    let rows = stmt.query_map(params![company], |r| {
+        Ok(MrpExceptionTriageRow {
+            company: CompanyCode(r.get(0)?),
+            exception_key: r.get(1)?,
+            status: r.get(2)?,
+            note: r.get(3)?,
+            updated_by: r.get(4)?,
+            updated_at: r.get(5)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_webhook_idempotency(
+    conn: &Connection,
+    provider: &str,
+    external_event_id: &str,
+) -> ErpResult<Option<WebhookIdempotencyRow>> {
+    let row = conn
+        .query_row(
+            "SELECT provider, external_event_id, company, payload_sha256, status, processed_at, response_json \
+             FROM webhook_idempotency WHERE provider = ?1 AND external_event_id = ?2",
+            params![provider, external_event_id],
+            |r| {
+                Ok(WebhookIdempotencyRow {
+                    provider: r.get(0)?,
+                    external_event_id: r.get(1)?,
+                    company: r.get(2)?,
+                    payload_sha256: r.get(3)?,
+                    status: r.get(4)?,
+                    processed_at: r.get(5)?,
+                    response_json: r.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+pub(crate) fn insert_webhook_idempotency(
+    conn: &Connection,
+    row: &WebhookIdempotencyRow,
+) -> ErpResult<bool> {
+    let changed = conn.execute(
+        "INSERT OR IGNORE INTO webhook_idempotency \
+         (provider, external_event_id, company, payload_sha256, status, processed_at, response_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            row.provider,
+            row.external_event_id,
+            row.company,
+            row.payload_sha256,
+            row.status,
+            row.processed_at,
+            row.response_json,
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn update_webhook_idempotency(
+    conn: &Connection,
+    provider: &str,
+    external_event_id: &str,
+    status: &str,
+    response_json: Option<&str>,
+) -> ErpResult<()> {
+    conn.execute(
+        "UPDATE webhook_idempotency SET status = ?1, response_json = ?2 \
+         WHERE provider = ?3 AND external_event_id = ?4",
+        params![status, response_json, provider, external_event_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn insert_tenant_file_row(conn: &Connection, row: &TenantFileRow) -> ErpResult<()> {
+    conn.execute(
+        "INSERT INTO tenant_files \
+         (file_id, company, filename, mime_type, sha256, size_bytes, storage_rel_path, \
+          linked_entity_kind, linked_entity_id, uploaded_by, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+         ON CONFLICT(file_id) DO UPDATE SET \
+            filename = excluded.filename, \
+            mime_type = excluded.mime_type, \
+            linked_entity_kind = COALESCE(excluded.linked_entity_kind, tenant_files.linked_entity_kind), \
+            linked_entity_id = COALESCE(excluded.linked_entity_id, tenant_files.linked_entity_id)",
+        params![
+            row.file_id,
+            row.company.as_str(),
+            row.filename,
+            row.mime_type,
+            row.sha256,
+            row.size_bytes as i64,
+            row.storage_rel_path,
+            row.linked_entity_kind,
+            row.linked_entity_id,
+            row.uploaded_by,
+            row.created_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_tenant_file_by_id(
+    conn: &Connection,
+    file_id: &str,
+) -> ErpResult<Option<TenantFileRow>> {
+    let row = conn
+        .query_row(
+            "SELECT file_id, company, filename, mime_type, sha256, size_bytes, storage_rel_path, \
+             linked_entity_kind, linked_entity_id, uploaded_by, created_at \
+             FROM tenant_files WHERE file_id = ?1",
+            params![file_id],
+            |r| {
+                Ok(TenantFileRow {
+                    file_id: r.get(0)?,
+                    company: CompanyCode(r.get(1)?),
+                    filename: r.get(2)?,
+                    mime_type: r.get(3)?,
+                    sha256: r.get(4)?,
+                    size_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+                    storage_rel_path: r.get(6)?,
+                    linked_entity_kind: r.get(7)?,
+                    linked_entity_id: r.get(8)?,
+                    uploaded_by: r.get(9)?,
+                    created_at: r.get(10)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+pub(crate) fn read_tenant_file_by_sha256(
+    conn: &Connection,
+    company: &str,
+    sha256: &str,
+) -> ErpResult<Option<TenantFileRow>> {
+    let row = conn
+        .query_row(
+            "SELECT file_id, company, filename, mime_type, sha256, size_bytes, storage_rel_path, \
+             linked_entity_kind, linked_entity_id, uploaded_by, created_at \
+             FROM tenant_files WHERE company = ?1 AND sha256 = ?2 LIMIT 1",
+            params![company, sha256],
+            |r| {
+                Ok(TenantFileRow {
+                    file_id: r.get(0)?,
+                    company: CompanyCode(r.get(1)?),
+                    filename: r.get(2)?,
+                    mime_type: r.get(3)?,
+                    sha256: r.get(4)?,
+                    size_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+                    storage_rel_path: r.get(6)?,
+                    linked_entity_kind: r.get(7)?,
+                    linked_entity_id: r.get(8)?,
+                    uploaded_by: r.get(9)?,
+                    created_at: r.get(10)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+pub(crate) fn read_tenant_files(
+    conn: &Connection,
+    company: &str,
+    linked_entity_id: Option<&str>,
+) -> ErpResult<Vec<TenantFileRow>> {
+    let mut sql = String::from(
+        "SELECT file_id, company, filename, mime_type, sha256, size_bytes, storage_rel_path, \
+         linked_entity_kind, linked_entity_id, uploaded_by, created_at \
+         FROM tenant_files WHERE company = ?",
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![company.to_string().into()];
+    if let Some(lid) = linked_entity_id {
+        sql.push_str(" AND linked_entity_id = ?");
+        vals.push(lid.to_string().into());
+    }
+    sql.push_str(" ORDER BY created_at DESC, file_id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+        Ok(TenantFileRow {
+            file_id: r.get(0)?,
+            company: CompanyCode(r.get(1)?),
+            filename: r.get(2)?,
+            mime_type: r.get(3)?,
+            sha256: r.get(4)?,
+            size_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+            storage_rel_path: r.get(6)?,
+            linked_entity_kind: r.get(7)?,
+            linked_entity_id: r.get(8)?,
+            uploaded_by: r.get(9)?,
+            created_at: r.get(10)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn sqlite_table_exists(conn: &Connection, table: &str) -> ErpResult<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+pub(crate) fn save_hana_baseline_snapshot_rows(
+    conn: &Connection,
+    sandbox_id: &str,
+    rows: &[(&str, &str, &str)],
+) -> ErpResult<usize> {
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "DELETE FROM hana_baseline_master_snapshot WHERE sandbox_id = ?1",
+        params![sandbox_id],
+    )?;
+    let mut stmt = conn.prepare(
+        "INSERT INTO hana_baseline_master_snapshot \
+         (sandbox_id, table_name, row_key, row_json, captured_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut count = 0usize;
+    for &(table_name, row_key, row_json) in rows {
+        stmt.execute(params![sandbox_id, table_name, row_key, row_json, now])?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+pub(crate) fn capture_hana_baseline_master_snapshot(
+    conn: &Connection,
+    sandbox_id: &str,
+) -> ErpResult<usize> {
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "DELETE FROM hana_baseline_master_snapshot WHERE sandbox_id = ?1",
+        params![sandbox_id],
+    )?;
+    let mut count = 0usize;
+
+    if sqlite_table_exists(conn, "master_entities")? {
+        let mut captured = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT entity_kind, id, company, code, name, status, parent_id, payload_json, \
+                 search_text, version, created_at, updated_at FROM master_entities",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let kind: String = r.get(0)?;
+                let id: String = r.get(1)?;
+                let row_val = serde_json::json!({
+                    "entity_kind": kind,
+                    "id": id,
+                    "company": r.get::<_, String>(2)?,
+                    "code": r.get::<_, Option<String>>(3)?,
+                    "name": r.get::<_, String>(4)?,
+                    "status": r.get::<_, String>(5)?,
+                    "parent_id": r.get::<_, Option<String>>(6)?,
+                    "payload_json": r.get::<_, String>(7)?,
+                    "search_text": r.get::<_, String>(8)?,
+                    "version": r.get::<_, i64>(9)?,
+                    "created_at": r.get::<_, String>(10)?,
+                    "updated_at": r.get::<_, String>(11)?,
+                });
+                Ok((format!("{kind}:{id}"), row_val.to_string()))
+            })?;
+            for r in rows {
+                captured.push(r?);
+            }
+        }
+        let mut ins = conn.prepare(
+            "INSERT INTO hana_baseline_master_snapshot \
+             (sandbox_id, table_name, row_key, row_json, captured_at) \
+             VALUES (?1, 'master_entities', ?2, ?3, ?4)",
+        )?;
+        for (key, json) in captured {
+            ins.execute(params![sandbox_id, key, json, now])?;
+            count += 1;
+        }
+    }
+
+    if sqlite_table_exists(conn, "master_accounts")? {
+        let mut captured = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT code, company, name, account_type, parent_code, role, tax_line_hint, \
+                 is_control, is_active, updated_at FROM master_accounts",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let code: String = r.get(0)?;
+                let company: String = r.get(1)?;
+                let row_val = serde_json::json!({
+                    "code": code,
+                    "company": company,
+                    "name": r.get::<_, String>(2)?,
+                    "account_type": r.get::<_, String>(3)?,
+                    "parent_code": r.get::<_, Option<String>>(4)?,
+                    "role": r.get::<_, Option<String>>(5)?,
+                    "tax_line_hint": r.get::<_, Option<String>>(6)?,
+                    "is_control": r.get::<_, i64>(7)?,
+                    "is_active": r.get::<_, i64>(8)?,
+                    "updated_at": r.get::<_, String>(9)?,
+                });
+                Ok((format!("{company}:{code}"), row_val.to_string()))
+            })?;
+            for r in rows {
+                captured.push(r?);
+            }
+        }
+        let mut ins = conn.prepare(
+            "INSERT INTO hana_baseline_master_snapshot \
+             (sandbox_id, table_name, row_key, row_json, captured_at) \
+             VALUES (?1, 'master_accounts', ?2, ?3, ?4)",
+        )?;
+        for (key, json) in captured {
+            ins.execute(params![sandbox_id, key, json, now])?;
+            count += 1;
+        }
+    }
+
+    Ok(count)
+}
+
+pub(crate) fn read_hana_baseline_snapshot(
+    conn: &Connection,
+    sandbox_id: &str,
+    table_name: Option<&str>,
+) -> ErpResult<Vec<HanaBaselineSnapshotRow>> {
+    let mut sql = String::from(
+        "SELECT sandbox_id, table_name, row_key, row_json, captured_at \
+         FROM hana_baseline_master_snapshot WHERE sandbox_id = ?",
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![sandbox_id.to_string().into()];
+    if let Some(tbl) = table_name {
+        sql.push_str(" AND table_name = ?");
+        vals.push(tbl.to_string().into());
+    }
+    sql.push_str(" ORDER BY table_name ASC, row_key ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+        Ok(HanaBaselineSnapshotRow {
+            sandbox_id: r.get(0)?,
+            table_name: r.get(1)?,
+            row_key: r.get(2)?,
+            row_json: r.get(3)?,
+            captured_at: r.get(4)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn restore_hana_baseline_master_snapshot(
+    conn: &Connection,
+    sandbox_id: &str,
+) -> ErpResult<usize> {
+    let rows = read_hana_baseline_snapshot(conn, sandbox_id, None)?;
+    let mut restored = 0usize;
+
+    if sqlite_table_exists(conn, "master_entities")? {
+        conn.execute("DELETE FROM master_entities", [])?;
+        let mut ins = conn.prepare(
+            "INSERT INTO master_entities \
+             (entity_kind, id, company, code, name, status, parent_id, payload_json, \
+              search_text, version, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?;
+        for row in rows.iter().filter(|r| r.table_name == "master_entities") {
+            let v: Value = serde_json::from_str(&row.row_json)?;
+            ins.execute(params![
+                v.get("entity_kind").and_then(Value::as_str).unwrap_or(""),
+                v.get("id").and_then(Value::as_str).unwrap_or(""),
+                v.get("company").and_then(Value::as_str).unwrap_or(""),
+                v.get("code").and_then(Value::as_str),
+                v.get("name").and_then(Value::as_str).unwrap_or(""),
+                v.get("status").and_then(Value::as_str).unwrap_or("active"),
+                v.get("parent_id").and_then(Value::as_str),
+                v.get("payload_json").and_then(Value::as_str).unwrap_or("{}"),
+                v.get("search_text").and_then(Value::as_str).unwrap_or(""),
+                v.get("version").and_then(Value::as_i64).unwrap_or(1),
+                v.get("created_at").and_then(Value::as_str).unwrap_or(""),
+                v.get("updated_at").and_then(Value::as_str).unwrap_or(""),
+            ])?;
+            restored += 1;
+        }
+    }
+
+    if sqlite_table_exists(conn, "master_accounts")? {
+        conn.execute("DELETE FROM master_accounts", [])?;
+        let mut ins = conn.prepare(
+            "INSERT INTO master_accounts \
+             (code, company, name, account_type, parent_code, role, tax_line_hint, \
+              is_control, is_active, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        for row in rows.iter().filter(|r| r.table_name == "master_accounts") {
+            let v: Value = serde_json::from_str(&row.row_json)?;
+            ins.execute(params![
+                v.get("code").and_then(Value::as_str).unwrap_or(""),
+                v.get("company").and_then(Value::as_str).unwrap_or(""),
+                v.get("name").and_then(Value::as_str).unwrap_or(""),
+                v.get("account_type").and_then(Value::as_str).unwrap_or("asset"),
+                v.get("parent_code").and_then(Value::as_str),
+                v.get("role").and_then(Value::as_str),
+                v.get("tax_line_hint").and_then(Value::as_str),
+                v.get("is_control").and_then(Value::as_i64).unwrap_or(0),
+                v.get("is_active").and_then(Value::as_i64).unwrap_or(1),
+                v.get("updated_at").and_then(Value::as_str).unwrap_or(""),
+            ])?;
+            restored += 1;
+        }
+    }
+
+    Ok(restored)
 }
 
 #[cfg(test)]

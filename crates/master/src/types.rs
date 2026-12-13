@@ -19,6 +19,10 @@ fn default_fiscal_year_start_month() -> u8 {
     1
 }
 
+fn default_one_u32() -> u32 {
+    1
+}
+
 /// Discriminator for all 21 core business master and transactional records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -792,12 +796,29 @@ pub struct PlantMrpSettings {
         with = "rust_decimal::serde::str_option"
     )]
     pub max_lot_size: Option<Decimal>,
+    /// SAP `MABST` maximum stock level for `HB` (replenish-to-maximum) lot sizing.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub max_stock_level: Option<Decimal>,
+    /// SAP `MINBE` manual reorder point for `VB` reorder-point planning.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub reorder_point: Option<Decimal>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "rust_decimal::serde::str_option"
     )]
     pub rounding_value: Option<Decimal>,
+    /// Optional plant/part-specific factory calendar override (e.g. `"STD"`, `"6DAY"`, `"7DAY"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planning_calendar: Option<String>,
     #[serde(default, with = "rust_decimal::serde::str")]
     pub safety_stock: Decimal,
     /// SAP `SHZET` safety time in workdays.
@@ -860,6 +881,15 @@ pub struct ItemRecord {
     pub cad_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cad_digest: Option<String>,
+    /// SAP `MHDRZ` minimum remaining shelf life in days for batch FEFO/MRP filtering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_remaining_shelf_life_days: Option<u32>,
+    /// SAP `MHDHB` total shelf life in days from manufacture date (`HSDAT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_shelf_life_days: Option<u32>,
+    /// Inventory valuation method (`"fifo"`, `"moving_average"`, `"standard"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valuation_method: Option<String>,
     #[serde(default)]
     pub plant_mrp: BTreeMap<String, PlantMrpSettings>,
 }
@@ -973,6 +1003,26 @@ pub struct BomLineRecord {
     pub operation_seq: Option<u32>,
     #[serde(default)]
     pub is_optional: bool,
+    /// SAP `DATUV` component effectivity start date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_from: Option<NaiveDate>,
+    /// SAP `VALID_TO` component effectivity end date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_to: Option<NaiveDate>,
+    /// SAP `ALPGR` alternative item group code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_group: Option<String>,
+    /// SAP `EWAHR` alternative item usage probability percentage (`0..=100`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub usage_probability_pct: Option<Decimal>,
+    #[serde(default)]
+    pub is_co_product: bool,
+    #[serde(default)]
+    pub is_by_product: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1123,8 +1173,17 @@ pub struct WorkCenterRecord {
     pub name: String,
     pub daily_capacity_minutes: u32,
     pub shifts_per_day: u8,
+    /// Number of parallel machines/stations (`CRHD`/`KAKO.ANZHL`, default `1`).
+    #[serde(default = "default_one_u32")]
+    pub machine_count: u32,
     #[serde(with = "rust_decimal::serde::str")]
     pub labor_rate_per_hr: Decimal,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub setup_rate_per_hr: Option<Decimal>,
     #[serde(with = "rust_decimal::serde::str")]
     pub machine_overhead_rate_per_hr: Decimal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2358,4 +2417,150 @@ impl MasterEntity for BankConnectionRecord {
         }
         t
     }
+}
+
+// ============================================================================
+// Companion Transactional & MRP II Records (Persisted in Migration v2 Tables —
+// NOT added to EntityKind, preserving the frozen 21-variant EntityKind catalog)
+// ============================================================================
+
+/// Inter-plant Stock Transfer Order (`SOBSL = 40`), persisted in `proj_stos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StockTransferOrderRecord {
+    pub sto_id: String,
+    pub company: CompanyCode,
+    pub supplying_plant: PlantId,
+    pub receiving_plant: PlantId,
+    pub part_id: PartId,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty_ordered: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub qty_in_transit: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub qty_received: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<NaiveDate>,
+    #[serde(default = "default_sto_status")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<String>,
+}
+
+fn default_sto_status() -> String {
+    "open".to_string()
+}
+
+/// Planned Independent Requirement / Demand Forecast (`MD61`/`PBIM`/`PBED`), persisted in `mrp_pirs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForecastPirRecord {
+    pub pir_id: String,
+    pub company: CompanyCode,
+    pub plant_id: PlantId,
+    pub part_id: PartId,
+    pub period_date: NaiveDate,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub consumed_qty: Decimal,
+    /// SAP `VRMOD` consumption mode (`"backward"`, `"backward_forward"`, `"forward"`).
+    #[serde(default = "default_consumption_mode")]
+    pub consumption_mode: String,
+    /// SAP `VINT1` backward consumption interval in days.
+    #[serde(default = "default_consumption_days")]
+    pub bwd_days: u32,
+    /// SAP `VINT2` forward consumption interval in days.
+    #[serde(default = "default_consumption_days")]
+    pub fwd_days: u32,
+    #[serde(default = "default_pir_version")]
+    pub version: String,
+    #[serde(default = "default_true")]
+    pub active: bool,
+}
+
+fn default_consumption_mode() -> String {
+    "backward_forward".to_string()
+}
+
+fn default_consumption_days() -> u32 {
+    30
+}
+
+fn default_pir_version() -> String {
+    "00".to_string()
+}
+
+/// Purchasing Source List record (`EORD`), persisted in `mrp_source_lists`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceListRecord {
+    pub id: String,
+    pub company: CompanyCode,
+    pub plant_id: PlantId,
+    pub part_id: PartId,
+    pub vendor_id: VendorId,
+    pub valid_from: NaiveDate,
+    pub valid_to: NaiveDate,
+    #[serde(default)]
+    pub fixed_vendor: bool,
+    #[serde(default)]
+    pub blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supply_plant: Option<PlantId>,
+}
+
+/// Single vendor/plant allocation entry within a Quota Arrangement (`EQUP`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaAllocationItem {
+    pub vendor_id: VendorId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supply_plant: Option<PlantId>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub quota_pct: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub allocated_qty: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub base_qty: Decimal,
+}
+
+/// Purchasing Quota Arrangement (`EQUK`/`EQUP`), persisted in `mrp_quota_arrangements`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaArrangementRecord {
+    pub id: String,
+    pub company: CompanyCode,
+    pub plant_id: PlantId,
+    pub part_id: PartId,
+    pub valid_from: NaiveDate,
+    pub valid_to: NaiveDate,
+    #[serde(default)]
+    pub items: Vec<QuotaAllocationItem>,
+}
+
+/// Persisted Engineering Change Order (`ECM`), stored in `proj_ecos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcoRecord {
+    pub eco_id: String,
+    pub company: CompanyCode,
+    pub part_id: PartId,
+    pub from_rev: Revision,
+    pub to_rev: Revision,
+    pub title: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default = "default_eco_status")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affected_op_seq: Option<u32>,
+    #[serde(default)]
+    pub held_work_orders: Vec<String>,
+    #[serde(default)]
+    pub stale_nc_programs: Vec<String>,
+}
+
+fn default_eco_status() -> String {
+    "draft".to_string()
 }

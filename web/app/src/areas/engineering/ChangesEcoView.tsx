@@ -1,34 +1,485 @@
 import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, Database, GitCompare, Layers, Play } from "lucide-react";
-import { bomcadApi } from "../../api/client";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Database,
+  GitCompare,
+  Layers,
+  Play,
+  Plus,
+  ShieldAlert,
+} from "lucide-react";
+import { BomcadApiError, bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
+import { isLocalDirectCadFormat, requiresServerCadConversion } from "../../components/BomcadViewer3D";
+import { DrawerModal } from "../../components/DrawerModal";
 import { BKQ_ECM_5000000412, isHanaSandboxTenant } from "../../data/hanaSandboxData";
-import { formatMoney } from "../../lib/format";
+import { formatMoney, parseDecimal } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
+import type {
+  EcoRecordDto,
+  ImplementEcoResponse,
+  ItemRecord,
+  TenantFileMeta,
+} from "../../types/domain";
+
+interface NormalizedHanaEcmOrder {
+  aufnr: string;
+  plant: string;
+  material: string;
+  revlv: string;
+  qty: number;
+  dates: string;
+  scrapWipQty: number;
+  scrapCost: string;
+  cutoverQty: number;
+  cutoverCost: string;
+  replacementCastingsQty: number;
+  reworkInPlaceQty: number;
+  alertCode: string | null;
+  disposition: string;
+}
+
+interface NormalizedHanaEcm {
+  aennr: string;
+  datuv: string;
+  aenst: string;
+  rlkey: string;
+  material: string;
+  plant: string;
+  fromRev: string;
+  toRev: string;
+  addedMm3: number;
+  removedMm3: number;
+  isAdditive: boolean;
+  reworkImpossible: boolean;
+  totalScrapQty: number;
+  totalScrapCost: string;
+  totalCutoverQty: number;
+  totalReplacementQty: number;
+  totalReplacementCost: string;
+  aeoiLinks: string[];
+  findings: Array<{ code: string; objectId: string; message: string }>;
+  affectedOrders: NormalizedHanaEcmOrder[];
+}
+
+interface LiveCompareEcoResult {
+  ecoId: string;
+  partId: string;
+  fromRev: string;
+  toRev: string;
+  processKind: string;
+  currency: string;
+  addedMm3: number;
+  removedMm3: number;
+  movedMm: number;
+  compareSummaryWords: string;
+  compareMs: number;
+  scrapWriteoff: string;
+  reworkCost: string;
+  poExposure: string;
+  totalTransitionCost: string;
+  totalFinancialExposure: string;
+  affectedWorkOrders: Array<{
+    workOrderId: string;
+    plant: string;
+    status: string;
+    disposition: string;
+    scrapWriteoff: string;
+    reworkCost: string;
+    rationale: string;
+    affectedOpSeq?: number;
+    qtyPastOp?: string;
+    qtyUnstarted?: string;
+    replacementQty?: string;
+  }>;
+  affectedPoCount: number;
+  affectedStockCount: number;
+  changeOrderDelta?: {
+    scrappedWipQty: string;
+    replacementQty: string;
+    reprogrammingFee: string;
+    cutoverQty: string;
+    totalQuoteDelta: string;
+    summary: string;
+  };
+}
+
+interface LiveQmelRow {
+  qmnum: string;
+  qmart: string;
+  matnr: string;
+  werks: string;
+  description: string;
+  status: string;
+  createdDate: string;
+}
+
+function buildWatertightBoxScene(
+  name: string,
+  dimsMm: [number, number, number],
+  digest: string,
+): Record<string, unknown> {
+  const [lx, ly, lz] = dimsMm;
+  const positions: Array<[number, number, number]> = [
+    [0, 0, 0],
+    [lx, 0, 0],
+    [lx, ly, 0],
+    [0, ly, 0],
+    [0, 0, lz],
+    [lx, 0, lz],
+    [lx, ly, lz],
+    [0, ly, lz],
+  ];
+  const indices = [
+    0, 2, 1, 0, 3, 2,
+    4, 5, 6, 4, 6, 7,
+    0, 1, 5, 0, 5, 4,
+    2, 3, 7, 2, 7, 6,
+    0, 4, 7, 0, 7, 3,
+    1, 2, 6, 1, 6, 5,
+  ];
+  return {
+    digest,
+    solids: [{ name, positions, indices }],
+  };
+}
+
+function formatMoneyObj(raw: unknown, fallbackCcy = "USD"): string {
+  if (raw && typeof raw === "object") {
+    const m = raw as Record<string, unknown>;
+    const ccy = typeof m.currency === "string" && m.currency.trim() ? m.currency.trim() : fallbackCcy;
+    return formatMoney(String(m.amount ?? "0"), ccy);
+  }
+  if (typeof raw === "string" || typeof raw === "number") {
+    return formatMoney(raw, fallbackCcy);
+  }
+  return formatMoney("0", fallbackCcy);
+}
+
+function parseLiveHanaEcms(raw: Record<string, unknown> | undefined): NormalizedHanaEcm[] {
+  if (!raw || typeof raw !== "object") return [];
+  const reportsRaw: Array<Record<string, unknown>> = [];
+  if (Array.isArray(raw.blast_radius_reports)) {
+    for (const item of raw.blast_radius_reports) {
+      if (item && typeof item === "object") reportsRaw.push(item as Record<string, unknown>);
+    }
+  } else if (raw.primary_blast_radius && typeof raw.primary_blast_radius === "object") {
+    reportsRaw.push(raw.primary_blast_radius as Record<string, unknown>);
+  }
+
+  return reportsRaw.map((rep) => {
+    const aennr = String(rep.aennr ?? "ECM-LIVE");
+    const datuv = String(rep.datuv ?? "—");
+    const material = String(rep.primary_part_id ?? rep.material ?? "—");
+    const plant = String(rep.plant ?? "—");
+    const fromRev = String(rep.from_rev ?? "01");
+    const toRev = String(rep.to_rev ?? "02");
+    const addedMm3 = Number(rep.added_mm3 ?? 0);
+    const removedMm3 = Number(rep.removed_mm3 ?? 0);
+    const isAdditive = Boolean(rep.is_additive_geometry ?? addedMm3 > 0.1);
+    const reworkImpossible = Boolean(rep.rework_physically_impossible);
+
+    const totalScrapCostObj = rep.total_scrap_wip_cost as Record<string, unknown> | undefined;
+    const ccy =
+      totalScrapCostObj && typeof totalScrapCostObj.currency === "string"
+        ? totalScrapCostObj.currency
+        : "USD";
+
+    const aeoiLinks: string[] = Array.isArray(rep.object_links)
+      ? (rep.object_links as Array<Record<string, unknown>>).map((lnk) => {
+          const objType = String(lnk.object_type ?? "OBJ");
+          const objId = String(lnk.object_id ?? "");
+          if (lnk.old_component && lnk.new_component) {
+            return `${objType}: ${String(lnk.old_component)} → ${String(lnk.new_component)}`;
+          }
+          if (lnk.from_rev && lnk.to_rev) {
+            return `${objType}: ${objId} (Rev ${String(lnk.from_rev)} → ${String(lnk.to_rev)})`;
+          }
+          return `${objType}: ${objId}`;
+        })
+      : [];
+
+    const findings: Array<{ code: string; objectId: string; message: string }> = Array.isArray(
+      rep.findings,
+    )
+      ? (rep.findings as Array<Record<string, unknown>>).map((f) => ({
+          code: String(f.code ?? "ECM-FINDING"),
+          objectId: String(f.object_id ?? ""),
+          message: String(f.message ?? ""),
+        }))
+      : [];
+
+    const affectedOrders: NormalizedHanaEcmOrder[] = Array.isArray(rep.work_order_impacts)
+      ? (rep.work_order_impacts as Array<Record<string, unknown>>).map((wo) => {
+          const errCodes = Array.isArray(wo.error_codes)
+            ? (wo.error_codes as unknown[]).map(String)
+            : [];
+          const gstrp = String(wo.gstrp ?? "");
+          const gltrp = String(wo.gltrp ?? "");
+          return {
+            aufnr: String(wo.aufnr ?? "WO"),
+            plant: String(wo.plant ?? plant),
+            material: String(wo.part_id ?? material),
+            revlv: String(wo.revlv ?? fromRev),
+            qty: parseDecimal(String(wo.planned_qty ?? "0")),
+            dates: gstrp && gltrp ? `${gstrp} → ${gltrp}` : gstrp || "—",
+            scrapWipQty: parseDecimal(String(wo.scrap_wip_qty ?? "0")),
+            scrapCost: formatMoneyObj(wo.scrap_wip_cost, ccy),
+            cutoverQty: parseDecimal(String(wo.zero_cost_cutover_qty ?? "0")),
+            cutoverCost: formatMoney("0", ccy),
+            replacementCastingsQty: parseDecimal(String(wo.replacement_casting_qty ?? "0")),
+            reworkInPlaceQty: parseDecimal(String(wo.rework_in_place_qty ?? "0")),
+            alertCode: errCodes[0] ?? (wo.stale_order_rev_flag ? "ECM-STALE-ORDER-REV" : null),
+            disposition: String(wo.rationale ?? "Evaluated against live AFKO / RESB cutover."),
+          };
+        })
+      : [];
+
+    return {
+      aennr,
+      datuv,
+      aenst: String(rep.aenst ?? "01"),
+      rlkey: rep.rlkey === false ? "Draft" : "Released",
+      material,
+      plant,
+      fromRev,
+      toRev,
+      addedMm3: Number.isFinite(addedMm3) ? addedMm3 : 0,
+      removedMm3: Number.isFinite(removedMm3) ? removedMm3 : 0,
+      isAdditive,
+      reworkImpossible,
+      totalScrapQty: parseDecimal(String(rep.total_scrap_wip_qty ?? "0")),
+      totalScrapCost: formatMoneyObj(rep.total_scrap_wip_cost, ccy),
+      totalCutoverQty: parseDecimal(String(rep.total_zero_cost_cutover_qty ?? "0")),
+      totalReplacementQty: parseDecimal(String(rep.total_replacement_casting_qty ?? "0")),
+      totalReplacementCost: formatMoneyObj(rep.total_replacement_casting_cost, ccy),
+      aeoiLinks,
+      findings,
+      affectedOrders,
+    };
+  });
+}
+
+function parseLiveQmel(raw: Record<string, unknown> | undefined): LiveQmelRow[] {
+  const arr = Array.isArray(raw?.qmel_notifications)
+    ? (raw.qmel_notifications as Array<Record<string, unknown>>)
+    : Array.isArray(raw?.quality_notifications)
+      ? (raw.quality_notifications as Array<Record<string, unknown>>)
+      : [];
+  return arr.map((q, idx) => ({
+    qmnum: String(q.qmnum ?? q.notification_id ?? q.id ?? `QMEL-${idx + 1}`),
+    qmart: String(q.qmart ?? q.notification_type ?? "Q1"),
+    matnr: String(q.matnr ?? q.material ?? "—"),
+    werks: String(q.werks ?? q.plant ?? "—"),
+    description: String(q.qmtxt ?? q.description ?? q.short_text ?? "Quality notification"),
+    status: String(q.status ?? "Open"),
+    createdDate: String(q.erdat ?? q.created_date ?? "—"),
+  }));
+}
+
+function parseCompareEcoResponse(
+  res: Record<string, unknown>,
+  defaults: { ecoId: string; partId: string; fromRev: string; toRev: string; processKind: string },
+): LiveCompareEcoResult {
+  const summary = (res.compare_summary && typeof res.compare_summary === "object"
+    ? res.compare_summary
+    : {}) as Record<string, unknown>;
+  const br = (res.blast_radius && typeof res.blast_radius === "object"
+    ? res.blast_radius
+    : {}) as Record<string, unknown>;
+  const geom = (br.geometry && typeof br.geometry === "object"
+    ? br.geometry
+    : {}) as Record<string, unknown>;
+  const fin = (br.financial_impact && typeof br.financial_impact === "object"
+    ? br.financial_impact
+    : {}) as Record<string, unknown>;
+  const currency = typeof fin.currency === "string" && fin.currency.trim() ? fin.currency : "USD";
+
+  const addedRaw = geom.added_mm3 ?? summary.added_mm3 ?? 0;
+  const removedRaw = geom.removed_mm3 ?? summary.removed_mm3 ?? 0;
+  const movedRaw = geom.moved_mm ?? summary.moved_mm ?? 0;
+
+  const affectedWorkOrders = Array.isArray(br.affected_work_orders)
+    ? (br.affected_work_orders as Array<Record<string, unknown>>).map((w) => {
+        const split =
+          w.wip_split && typeof w.wip_split === "object"
+            ? (w.wip_split as Record<string, unknown>)
+            : null;
+        return {
+          workOrderId: String(w.work_order_id ?? "WO"),
+          plant: String(w.plant ?? "—"),
+          status: String(w.status ?? "open"),
+          disposition: String(w.recommended_disposition ?? "continue_old_rev"),
+          scrapWriteoff: formatMoney(String(w.scrap_writeoff ?? "0"), currency),
+          reworkCost: formatMoney(String(w.rework_cost ?? "0"), currency),
+          rationale: String(w.rationale ?? ""),
+          affectedOpSeq:
+            split && split.affected_op_seq !== undefined ? Number(split.affected_op_seq) : undefined,
+          qtyPastOp: split?.qty_past_affected_op !== undefined ? String(split.qty_past_affected_op) : undefined,
+          qtyUnstarted: split?.qty_raw_unstarted !== undefined ? String(split.qty_raw_unstarted) : undefined,
+          replacementQty:
+            split?.replacement_bar_stock_qty !== undefined
+              ? String(split.replacement_bar_stock_qty)
+              : undefined,
+        };
+      })
+    : [];
+
+  const coRaw =
+    br.customer_change_order_delta && typeof br.customer_change_order_delta === "object"
+      ? (br.customer_change_order_delta as Record<string, unknown>)
+      : null;
+
+  return {
+    ecoId: String(coRaw?.eco_id ?? defaults.ecoId),
+    partId: String(br.part_id ?? defaults.partId),
+    fromRev: String(br.from_rev ?? defaults.fromRev),
+    toRev: String(br.to_rev ?? defaults.toRev),
+    processKind: String(br.process_kind ?? defaults.processKind),
+    currency,
+    addedMm3: Number(addedRaw ?? 0),
+    removedMm3: Number(removedRaw ?? 0),
+    movedMm: Number(movedRaw ?? 0),
+    compareSummaryWords: String(
+      summary.words ?? geom.summary_text ?? "3D revision comparison complete.",
+    ),
+    compareMs: Number(res.compare_ms ?? geom.compare_ms ?? 0),
+    scrapWriteoff: formatMoney(String(fin.scrap_writeoff ?? "0"), currency),
+    reworkCost: formatMoney(String(fin.rework_cost ?? "0"), currency),
+    poExposure: formatMoney(String(fin.po_exposure ?? "0"), currency),
+    totalTransitionCost: formatMoney(String(fin.total_transition_cost ?? "0"), currency),
+    totalFinancialExposure: formatMoney(String(fin.total_financial_exposure ?? "0"), currency),
+    affectedWorkOrders,
+    affectedPoCount: Array.isArray(br.affected_po_lines) ? br.affected_po_lines.length : 0,
+    affectedStockCount: Array.isArray(br.affected_stock) ? br.affected_stock.length : 0,
+    changeOrderDelta: coRaw
+      ? {
+          scrappedWipQty: String(coRaw.scrapped_wip_qty ?? "0"),
+          replacementQty: String(coRaw.replacement_material_qty ?? "0"),
+          reprogrammingFee: formatMoney(String(coRaw.reprogramming_and_setup_fee ?? "0"), currency),
+          cutoverQty: String(coRaw.cutover_unstarted_qty ?? "0"),
+          totalQuoteDelta: formatMoney(String(coRaw.total_quote_delta ?? "0"), currency),
+          summary: String(coRaw.summary ?? ""),
+        }
+      : undefined,
+  };
+}
 
 export function ChangesEcoView() {
-  const { activeTenant, isLiveServerConnected, inspect, pushToast, reportApiError } = useAppState();
-  const isBkqTenant = isHanaSandboxTenant(activeTenant);
-  const [subtab, setSubtab] = useState<"cnc-eco" | "hana-ecm">(isBkqTenant ? "hana-ecm" : "cnc-eco");
+  const queryClient = useQueryClient();
+  const {
+    activeTenant,
+    activeTenantObj,
+    isLiveServerConnected,
+    hanaMeta,
+    inspect,
+    pushToast,
+    reportApiError,
+  } = useAppState();
+
+  const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
+  const isOfflineBkq = !isLiveServerConnected && isHanaSandboxTenant(activeTenant);
+  const showHanaEcm = isLiveServerConnected ? hanaMeta.active : isOfflineBkq;
+
+  const [subtab, setSubtab] = useState<"cnc-eco" | "hana-ecm">(
+    showHanaEcm ? "hana-ecm" : "cnc-eco",
+  );
   const [wipePct, setWipePct] = useState(52);
   const [hanaWipePct, setHanaWipePct] = useState(50);
   const [running, setRunning] = useState(false);
 
+  // Live Compare-ECO parameters
+  const [ecoId, setEcoId] = useState("ECO-2026-09");
+  const [partId, setPartId] = useState("PRT-SHF-405");
+  const [fromRev, setFromRev] = useState("D");
+  const [toRev, setToRev] = useState("E");
+  const [processKind, setProcessKind] = useState<"subtractive_cnc" | "additive_fff">("subtractive_cnc");
+  const [deltaMode, setDeltaMode] = useState<"subtractive_relief" | "additive_boss">("subtractive_relief");
+  const [affectedOpSeq, setAffectedOpSeq] = useState("20");
+  const [reprogramFee, setReprogramFee] = useState("250.00");
+  const [markupPct, setMarkupPct] = useState("15");
+  const [beforeFileId, setBeforeFileId] = useState("");
+  const [afterFileId, setAfterFileId] = useState("");
+  const [compareResult, setCompareResult] = useState<LiveCompareEcoResult | null>(null);
+
+  // Persisted ECO lifecycle state
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newEcoTitle, setNewEcoTitle] = useState("");
+  const [newEcoReason, setNewEcoReason] = useState("Customer engineering revision");
+  const [savingEco, setSavingEco] = useState(false);
+  const [busyEcoId, setBusyEcoId] = useState<string | null>(null);
+  const [implementResult, setImplementResult] = useState<ImplementEcoResponse | null>(null);
+
+  // Multi-ECO HANA selector
+  const [selectedHanaIdx, setSelectedHanaIdx] = useState(0);
+
   useEffect(() => {
-    setSubtab(isHanaSandboxTenant(activeTenant) ? "hana-ecm" : "cnc-eco");
-  }, [activeTenant]);
+    setSubtab(showHanaEcm ? "hana-ecm" : "cnc-eco");
+    setCompareResult(null);
+    setImplementResult(null);
+    setSelectedHanaIdx(0);
+  }, [activeTenant, showHanaEcm]);
+
+  const itemsQuery = useQuery({
+    queryKey: ["master", activeTenant, "items"],
+    queryFn: () => bomcadApi.listMaster<ItemRecord>(activeTenant, "items", { include_archived: false }),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const filesQuery = useQuery({
+    queryKey: ["tenant-files", activeTenant],
+    queryFn: () => bomcadApi.listTenantFiles(activeTenant),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
+
+  const ecosQuery = useQuery({
+    queryKey: ["ecm-ecos", activeTenant],
+    queryFn: () => bomcadApi.listEcos(activeTenant, { company: activeCompany }),
+    enabled: isLiveServerConnected,
+    retry: false,
+  });
 
   const hanaPlmQuery = useQuery({
     queryKey: ["hana-engineering-plm", activeTenant],
     queryFn: () => bomcadApi.getHanaEngineeringPlm(activeTenant),
-    enabled: isLiveServerConnected && subtab === "hana-ecm",
+    enabled: isLiveServerConnected && showHanaEcm && subtab === "hana-ecm",
     retry: false,
   });
+  useQueryErrorToast(
+    "HANA PLM query",
+    hanaPlmQuery.error,
+    isLiveServerConnected && showHanaEcm && subtab === "hana-ecm",
+  );
 
-  useQueryErrorToast("HANA PLM query", hanaPlmQuery.error, isLiveServerConnected && subtab === "hana-ecm");
+  const liveItems = useMemo<ItemRecord[]>(
+    () => (itemsQuery.data?.items ?? []).filter((i) => !i.archived).map((i) => i.data),
+    [itemsQuery.data],
+  );
+  const liveCadFiles = useMemo<TenantFileMeta[]>(
+    () =>
+      (filesQuery.data?.files ?? []).filter(
+        (f) => isLocalDirectCadFormat(f.filename) || requiresServerCadConversion(f.filename),
+      ),
+    [filesQuery.data],
+  );
+  const persistedEcos = useMemo<EcoRecordDto[]>(
+    () => (isLiveServerConnected ? (ecosQuery.data?.ecos ?? []) : []),
+    [ecosQuery.data, isLiveServerConnected],
+  );
 
-  const blastRadius = {
+  useEffect(() => {
+    if (isLiveServerConnected && liveItems.length > 0 && partId === "PRT-SHF-405") {
+      setPartId(liveItems[0].id);
+      setFromRev("A");
+      setToRev("B");
+    }
+  }, [isLiveServerConnected, liveItems, partId]);
+
+  const offlineBlastRadius = {
     ecoId: "ECO-2026-09",
     partId: "PRT-SHF-405",
     fromRev: "D",
@@ -40,69 +491,287 @@ export function ChangesEcoView() {
     openPoExposed: 1,
     materialAddedMm3: 0,
     materialRemovedMm3: 184.2,
-    disposition: "REWORK IN PLACE — Material removed only (+0.08 mm shoulder relief); existing WIP salvable.",
+    disposition:
+      "REWORK IN PLACE — Material removed only (+0.08 mm shoulder relief); existing WIP salvable.",
   };
 
-  const ecm = useMemo(() => {
-    const live = hanaPlmQuery.data;
-    if (isLiveServerConnected && live && typeof live.aennr === "string") {
-      return {
-        ...BKQ_ECM_5000000412,
-        aennr: live.aennr,
-        datuv: typeof live.datuv === "string" ? live.datuv : BKQ_ECM_5000000412.datuv,
-      };
-    }
-    return BKQ_ECM_5000000412;
-  }, [hanaPlmQuery.data, isLiveServerConnected]);
+  // HANA ECM multi-ECO normalization (ZERO BKQ spread in live mode!)
+  const liveHanaEcms = useMemo(
+    () => (isLiveServerConnected ? parseLiveHanaEcms(hanaPlmQuery.data) : []),
+    [hanaPlmQuery.data, isLiveServerConnected],
+  );
+  const liveQmelRows = useMemo(
+    () => (isLiveServerConnected ? parseLiveQmel(hanaPlmQuery.data) : []),
+    [hanaPlmQuery.data, isLiveServerConnected],
+  );
+
+  const offlineBkqEcm: NormalizedHanaEcm = useMemo(
+    () => ({
+      aennr: BKQ_ECM_5000000412.aennr,
+      datuv: BKQ_ECM_5000000412.datuv,
+      aenst: BKQ_ECM_5000000412.aenst,
+      rlkey: BKQ_ECM_5000000412.rlkey,
+      material: BKQ_ECM_5000000412.material,
+      plant: "2010",
+      fromRev: BKQ_ECM_5000000412.fromRev,
+      toRev: BKQ_ECM_5000000412.toRev,
+      addedMm3: BKQ_ECM_5000000412.addedMm3,
+      removedMm3: BKQ_ECM_5000000412.removedMm3,
+      isAdditive: true,
+      reworkImpossible: true,
+      totalScrapQty: 3,
+      totalScrapCost: "€2,850.00",
+      totalCutoverQty: 7,
+      totalReplacementQty: 3,
+      totalReplacementCost: "€1,230.00",
+      aeoiLinks: BKQ_ECM_5000000412.aeoiLinks,
+      findings: [
+        {
+          code: "ECM-STALE-ORDER-REV",
+          objectId: "0001004498",
+          message:
+            "Production Order AFKO 0001004498 (15 EA BK-HSG-400 · 2026-07-06 → 2026-07-18) is scheduled after DATUV 2026-07-01 yet still holds stale Rev 02 RESB reservations for BK-BEARING-OLD instead of BK-BEARING-CERAMIC.",
+        },
+      ],
+      affectedOrders: BKQ_ECM_5000000412.affectedOrders.map((o) => ({
+        ...o,
+        reworkInPlaceQty: 0,
+      })),
+    }),
+    [],
+  );
+
+  const activeEcm: NormalizedHanaEcm | null = isLiveServerConnected
+    ? (liveHanaEcms[selectedHanaIdx] ?? liveHanaEcms[0] ?? null)
+    : offlineBkqEcm;
 
   const handleComputeEco = async () => {
     setRunning(true);
-    try {
-      await bomcadApi.cadCompareEco(activeTenant, {
-        eco_id: blastRadius.ecoId,
-        part_id: blastRadius.partId,
-        from_rev: blastRadius.fromRev,
-        to_rev: blastRadius.toRev,
-        process: "subtractive",
-      });
-      pushToast({ tone: "ok", title: "Live ECO blast-radius computed from /cad/compare-eco" });
-    } catch (err) {
-      if (isLiveServerConnected) {
-        reportApiError("ECO blast-radius analysis", err);
-        return;
-      }
+    const activePartName = partId.trim() || "PRT-SHF-405";
+    const activeEco = ecoId.trim() || "ECO-2026-09";
+    const beforeDims: [number, number, number] = [100, 60, 25];
+    const afterDims: [number, number, number] =
+      deltaMode === "additive_boss" ? [100, 60, 29.5] : [100, 58, 25];
+
+    if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
         title: "Subtractive ECO blast-radius preview loaded",
         detail: "4 WIP shafts reworkable ($475.00), 0 scrapped.",
       });
+      inspect({
+        id: offlineBlastRadius.ecoId,
+        kind: "Engineering Change Order",
+        area: "engineering",
+        title: `${offlineBlastRadius.partId} Rev ${offlineBlastRadius.fromRev} → ${offlineBlastRadius.toRev}`,
+        status: { label: "Reworkable WIP", tone: "green" },
+        deepLink: `bomcad://${activeTenant}/engineering/eco/${offlineBlastRadius.ecoId}`,
+        sections: [
+          {
+            title: "3D Compare & Subtractive Delta",
+            items: [
+              { label: "Process Kind", value: offlineBlastRadius.processKind },
+              {
+                label: "Added Volume",
+                value: `${offlineBlastRadius.materialAddedMm3.toFixed(1)} mm³`,
+                mono: true,
+              },
+              {
+                label: "Removed Volume",
+                value: `${offlineBlastRadius.materialRemovedMm3.toFixed(1)} mm³`,
+                mono: true,
+              },
+              {
+                label: "WIP Reworkable",
+                value: `${offlineBlastRadius.reworkableWipQty} EA`,
+                mono: true,
+                tone: "green",
+              },
+              {
+                label: "WIP Scrapped",
+                value: `${offlineBlastRadius.scrappedWipQty} EA`,
+                mono: true,
+              },
+              {
+                label: "Est. Rework Cost",
+                value: formatMoney(offlineBlastRadius.reworkCostEst),
+                mono: true,
+              },
+            ],
+          },
+        ],
+      });
+      setRunning(false);
+      return;
+    }
+
+    const basePayload: Record<string, unknown> = {
+      company: activeCompany,
+      eco_id: activeEco,
+      part_id: activePartName,
+      from_rev: fromRev.trim() || "A",
+      to_rev: toRev.trim() || "B",
+      process_kind: processKind,
+      ...(affectedOpSeq.trim() ? { affected_op_seq: Number(affectedOpSeq) || 20 } : {}),
+      ...(reprogramFee.trim() ? { change_order_setup_reprogram_fee: reprogramFee.trim() } : {}),
+      ...(markupPct.trim() ? { change_order_markup_pct: markupPct.trim() } : {}),
+      ...(beforeFileId ? { before_file_id: beforeFileId } : {}),
+      ...(afterFileId ? { after_file_id: afterFileId } : {}),
+      ...(!beforeFileId
+        ? { before_scene: buildWatertightBoxScene(activePartName, beforeDims, `${activePartName}-${fromRev}`) }
+        : {}),
+      ...(!afterFileId
+        ? { after_scene: buildWatertightBoxScene(activePartName, afterDims, `${activePartName}-${toRev}`) }
+        : {}),
+    };
+
+    try {
+      let res: Record<string, unknown>;
+      try {
+        res = await bomcadApi.cadCompareEco(activeTenant, basePayload);
+      } catch (err) {
+        // Fallback compat if backend ManufacturingProcessKind expects `"additive_print"` for `"additive_fff"`
+        if (
+          processKind === "additive_fff" &&
+          err instanceof BomcadApiError &&
+          (err.status === 422 || err.status === 400) &&
+          /additive_print|unknown variant/i.test(err.message)
+        ) {
+          res = await bomcadApi.cadCompareEco(activeTenant, {
+            ...basePayload,
+            process_kind: "additive_print",
+          });
+        } else {
+          throw err;
+        }
+      }
+
+      const parsed = parseCompareEcoResponse(res, {
+        ecoId: activeEco,
+        partId: activePartName,
+        fromRev: fromRev.trim() || "A",
+        toRev: toRev.trim() || "B",
+        processKind,
+      });
+      setCompareResult(parsed);
+
+      pushToast({
+        tone: "ok",
+        title: `ECO blast-radius computed (${parsed.ecoId})`,
+        detail: `Added ${parsed.addedMm3.toFixed(1)} mm³ · Removed ${parsed.removedMm3.toFixed(1)} mm³ · Transition cost ${parsed.totalTransitionCost}.`,
+      });
+
+      inspect({
+        id: parsed.ecoId,
+        kind: "Engineering Change Order",
+        area: "engineering",
+        title: `${parsed.partId} Rev ${parsed.fromRev} → ${parsed.toRev}`,
+        status: {
+          label: parsed.addedMm3 > 0.1 && parsed.processKind.includes("subtractive")
+            ? "Scrap / Re-Cut Required"
+            : "Blast Radius Computed",
+          tone: parsed.addedMm3 > 0.1 && parsed.processKind.includes("subtractive") ? "red" : "green",
+        },
+        deepLink: `bomcad://${activeTenant}/engineering/eco/${parsed.ecoId}`,
+        sections: [
+          {
+            title: "3D Compare & Financial Blast Radius",
+            items: [
+              { label: "Process Kind", value: parsed.processKind, mono: true },
+              { label: "Added Volume", value: `${parsed.addedMm3.toFixed(1)} mm³`, mono: true },
+              { label: "Removed Volume", value: `${parsed.removedMm3.toFixed(1)} mm³`, mono: true },
+              { label: "Scrap Write-Off", value: parsed.scrapWriteoff, mono: true },
+              { label: "Rework Cost", value: parsed.reworkCost, mono: true },
+              { label: "Transition Cost", value: parsed.totalTransitionCost, mono: true },
+              { label: "Affected WOs / POs", value: `${parsed.affectedWorkOrders.length} WO / ${parsed.affectedPoCount} PO`, mono: true },
+            ],
+          },
+        ],
+      });
+    } catch (err) {
+      reportApiError("ECO blast-radius analysis", err);
     } finally {
       setRunning(false);
     }
-    inspect({
-      id: blastRadius.ecoId,
-      kind: "Engineering Change Order",
-      area: "engineering",
-      title: `${blastRadius.partId} Rev ${blastRadius.fromRev} → ${blastRadius.toRev}`,
-      status: { label: "Reworkable WIP", tone: "green" },
-      deepLink: `bomcad://${activeTenant}/engineering/eco/${blastRadius.ecoId}`,
-      sections: [
-        {
-          title: "3D Compare & Subtractive Delta",
-          items: [
-            { label: "Process Kind", value: blastRadius.processKind },
-            { label: "Added Volume", value: `${blastRadius.materialAddedMm3.toFixed(1)} mm³`, mono: true },
-            { label: "Removed Volume", value: `${blastRadius.materialRemovedMm3.toFixed(1)} mm³`, mono: true },
-            { label: "WIP Reworkable", value: `${blastRadius.reworkableWipQty} EA`, mono: true, tone: "green" },
-            { label: "WIP Scrapped", value: `${blastRadius.scrappedWipQty} EA`, mono: true },
-            { label: "Est. Rework Cost", value: formatMoney(blastRadius.reworkCostEst), mono: true },
-          ],
-        },
-      ],
-    });
   };
 
-  const inspectHanaEcmOrder = (order: (typeof ecm.affectedOrders)[number]) => {
+  const handleCreateEco = async () => {
+    const pId = partId.trim();
+    const title = newEcoTitle.trim() || `${pId} Rev ${fromRev} → ${toRev} Engineering Change`;
+    if (!pId) {
+      pushToast({ tone: "warn", title: "Part ID is required to create an ECO" });
+      return;
+    }
+    setSavingEco(true);
+    try {
+      const created = await bomcadApi.createEco(activeTenant, {
+        eco_id: ecoId.trim() || undefined,
+        part_id: pId,
+        from_rev: fromRev.trim() || "A",
+        to_rev: toRev.trim() || "B",
+        title,
+        reason: newEcoReason.trim() || undefined,
+        process_kind: processKind,
+        before_file_id: beforeFileId || undefined,
+        after_file_id: afterFileId || undefined,
+        affected_op_seq: Number(affectedOpSeq) || undefined,
+      });
+      await queryClient.invalidateQueries({ queryKey: ["ecm-ecos", activeTenant] });
+      pushToast({
+        tone: "ok",
+        title: `Created ECO ${created.eco.eco_id}`,
+        detail: `${created.eco.part_id} Rev ${created.eco.from_rev} → ${created.eco.to_rev} (${created.eco.status}).`,
+      });
+      setCreateOpen(false);
+      setNewEcoTitle("");
+    } catch (err) {
+      reportApiError("Create ECO", err);
+    } finally {
+      setSavingEco(false);
+    }
+  };
+
+  const handleApproveEco = async (id: string) => {
+    setBusyEcoId(id);
+    try {
+      await bomcadApi.approveEco(activeTenant, id, { note: "Approved in Engineering Changes & ECO" });
+      await queryClient.invalidateQueries({ queryKey: ["ecm-ecos", activeTenant] });
+      pushToast({ tone: "ok", title: `Approved ECO ${id}` });
+    } catch (err) {
+      reportApiError(`Approve ECO ${id}`, err);
+    } finally {
+      setBusyEcoId(null);
+    }
+  };
+
+  const handleImplementEco = async (id: string) => {
+    setBusyEcoId(id);
+    try {
+      const res = await bomcadApi.implementEco(activeTenant, id, {
+        place_mes_hold: true,
+        bump_item_rev: true,
+      });
+      setImplementResult(res);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["ecm-ecos", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "items"] }),
+        queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: `Implemented ECO ${id}`,
+        detail: `${res.held_work_orders.length} WO held · ${res.stale_nc_programs.length} stale NC flagged${
+          res.updated_item_rev ? ` · Rev bumped to ${res.updated_item_rev}` : ""
+        }.`,
+      });
+    } catch (err) {
+      reportApiError(`Implement ECO ${id}`, err);
+    } finally {
+      setBusyEcoId(null);
+    }
+  };
+
+  const inspectHanaEcmOrder = (ecm: NormalizedHanaEcm, order: NormalizedHanaEcmOrder) => {
     inspect({
       id: `AENR-${ecm.aennr}:${order.aufnr}`,
       kind: order.alertCode ? `ECM Alert · ${order.alertCode}` : "SAP ECM WIP Cutover",
@@ -113,28 +782,46 @@ export function ChangesEcoView() {
         tone: order.alertCode ? "red" : "orange",
       },
       deepLink: `bomcad://${activeTenant}/engineering/eco/aenr/${ecm.aennr}/${order.aufnr}`,
-      sapLineage: {
-        sourceTable: "AENR / AEOI / AFKO / RESB",
-        sapKey: `AENR ${ecm.aennr} · DATUV ${ecm.datuv} · AFKO ${order.aufnr}`,
-        mandt: "100",
-        scalingNote: `Additive +18,450 mm³ (${order.scrapWipQty} past Op 0020 / ${order.cutoverQty} unstarted)`,
-        zzExtensions: {
-          AENNR: ecm.aennr,
-          DATUV: ecm.datuv,
-          ZZ_EXPORT_ECCN: "2B201",
-          ...(order.alertCode ? { AUDIT_RULE: order.alertCode } : {}),
-        },
-      },
+      hanaLineageRef: { entity: "work_order", id: order.aufnr },
+      sapLineage: isOfflineBkq
+        ? {
+            sourceTable: "AENR / AEOI / AFKO / RESB",
+            sapKey: `AENR ${ecm.aennr} · DATUV ${ecm.datuv} · AFKO ${order.aufnr}`,
+            mandt: "100",
+            scalingNote: `Additive +${ecm.addedMm3.toLocaleString()} mm³ (${order.scrapWipQty} past Op 0020 / ${order.cutoverQty} unstarted)`,
+            zzExtensions: {
+              AENNR: ecm.aennr,
+              DATUV: ecm.datuv,
+              ZZ_EXPORT_ECCN: "2B201",
+              ...(order.alertCode ? { AUDIT_RULE: order.alertCode } : {}),
+            },
+          }
+        : undefined,
       sections: [
         {
-          title: "3D Additive Diff & WIP Disposition",
+          title: "3D Geometry Diff & WIP Disposition",
           items: [
             { label: "Change Master", value: `${ecm.aennr} (${ecm.aenst})`, mono: true },
             { label: "Effective Date (DATUV)", value: ecm.datuv, mono: true },
-            { label: "3D Geometry Delta", value: "+18,450 mm³ added · 0 mm³ removed", mono: true, tone: "orange" },
+            {
+              label: "3D Geometry Delta",
+              value: `+${ecm.addedMm3.toLocaleString()} mm³ added · ${ecm.removedMm3.toLocaleString()} mm³ removed`,
+              mono: true,
+              tone: ecm.isAdditive ? "orange" : "green",
+            },
             { label: "AFKO Order / Rev", value: `${order.aufnr} · REVLV ${order.revlv}`, mono: true },
-            { label: "Scrap WIP / Cost", value: `${order.scrapWipQty} EA (${order.scrapCost})`, mono: true, tone: order.scrapWipQty > 0 ? "red" : "green" },
-            { label: "Zero-Cost Cutover", value: `${order.cutoverQty} EA (${order.cutoverCost})`, mono: true, tone: "green" },
+            {
+              label: "Scrap WIP / Cost",
+              value: `${order.scrapWipQty} EA (${order.scrapCost})`,
+              mono: true,
+              tone: order.scrapWipQty > 0 ? "red" : "green",
+            },
+            {
+              label: "Zero-Cost Cutover",
+              value: `${order.cutoverQty} EA (${order.cutoverCost})`,
+              mono: true,
+              tone: "green",
+            },
             { label: "Disposition", value: order.disposition },
           ],
         },
@@ -142,71 +829,268 @@ export function ChangesEcoView() {
     });
   };
 
+  const displayedAddedMm3 = compareResult ? compareResult.addedMm3 : offlineBlastRadius.materialAddedMm3;
+  const displayedRemovedMm3 = compareResult
+    ? compareResult.removedMm3
+    : offlineBlastRadius.materialRemovedMm3;
+
   return (
     <>
       <div className="view-header">
         <div>
           <h1 className="view-title">Changes & Subtractive ECO Blast-Radius</h1>
           <p className="view-subtitle">
-            Compare CAD revisions with visual wipe (added blue, removed orange), calculate live WIP rework vs scrap, and analyze SAP AENR/AFKO cutovers.
+            Compare CAD revisions with visual wipe (added blue, removed orange), calculate live WIP rework vs scrap, and execute persisted ECO holds.
           </p>
         </div>
         <div className="view-actions">
           {subtab === "cnc-eco" ? (
-            <button type="button" className="btn btn-primary" onClick={handleComputeEco} disabled={running}>
-              <Play size={13} />
-              <span>{running ? "Computing…" : "Compute ECO Blast-Radius"}</span>
-            </button>
+            <>
+              {isLiveServerConnected && (
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="new-eco-btn"
+                  onClick={() => setCreateOpen(true)}
+                >
+                  <Plus size={13} />
+                  <span>Create ECO</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void handleComputeEco()}
+                disabled={running}
+              >
+                <Play size={13} />
+                <span>{running ? "Computing…" : "Compute ECO Blast-Radius"}</span>
+              </button>
+            </>
           ) : (
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="inspect-ecm-5000000412-btn"
-              onClick={() => inspectHanaEcmOrder(ecm.affectedOrders[0])}
-            >
-              <Play size={13} />
-              <span>Inspect ECM 5000000412 Cutover</span>
-            </button>
+            activeEcm &&
+            activeEcm.affectedOrders.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="inspect-ecm-5000000412-btn"
+                onClick={() => inspectHanaEcmOrder(activeEcm, activeEcm.affectedOrders[0])}
+              >
+                <Play size={13} />
+                <span>Inspect ECM {activeEcm.aennr} Cutover</span>
+              </button>
+            )
           )}
         </div>
       </div>
 
-      <div className="subtabs" role="tablist" aria-label="Changes and ECO views">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subtab === "cnc-eco"}
-          className={`subtab${subtab === "cnc-eco" ? " active" : ""}`}
-          onClick={() => setSubtab("cnc-eco")}
-        >
-          <GitCompare size={13} />
-          <span>Subtractive ECO (ECO-2026-09)</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subtab === "hana-ecm"}
-          className={`subtab${subtab === "hana-ecm" ? " active" : ""}`}
-          onClick={() => setSubtab("hana-ecm")}
-          data-testid="hana-ecm-tab"
-        >
-          <Database size={13} />
-          <span>SAP HANA ECM & WIP Cutover (5000000412)</span>
-        </button>
-      </div>
+      {showHanaEcm && (
+        <div className="subtabs" role="tablist" aria-label="Changes and ECO views">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subtab === "cnc-eco"}
+            className={`subtab${subtab === "cnc-eco" ? " active" : ""}`}
+            onClick={() => setSubtab("cnc-eco")}
+          >
+            <GitCompare size={13} />
+            <span>
+              {isLiveServerConnected
+                ? "CAD Compare & Persisted ECOs"
+                : "Subtractive ECO (ECO-2026-09)"}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subtab === "hana-ecm"}
+            className={`subtab${subtab === "hana-ecm" ? " active" : ""}`}
+            onClick={() => setSubtab("hana-ecm")}
+            data-testid="hana-ecm-tab"
+          >
+            <Database size={13} />
+            <span>
+              {isOfflineBkq
+                ? "SAP HANA ECM & WIP Cutover (5000000412)"
+                : `SAP HANA ECM & WIP Cutover${activeEcm ? ` (${activeEcm.aennr})` : ""}`}
+            </span>
+          </button>
+        </div>
+      )}
 
       {subtab === "cnc-eco" && (
         <>
+          {/* Live Compare-ECO Controls */}
+          {isLiveServerConnected && (
+            <div className="card" data-testid="live-compare-eco-controls">
+              <div className="card-header">
+                <h2 className="card-title">
+                  <GitCompare size={14} />
+                  <span>3D Revision Compare & Blast-Radius Inputs</span>
+                </h2>
+                <span className="badge badge-teal mono">POST /cad/compare-eco</span>
+              </div>
+              <div
+                className="card-body"
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
+                  gap: 10,
+                }}
+              >
+                <label className="form-field">
+                  <span>ECO ID</span>
+                  <input
+                    className="input mono"
+                    value={ecoId}
+                    onChange={(e) => setEcoId(e.target.value)}
+                    aria-label="ECO identifier"
+                  />
+                </label>
+                <label className="form-field">
+                  <span>Part ID</span>
+                  <input
+                    className="input mono"
+                    list="eco-part-options"
+                    value={partId}
+                    onChange={(e) => setPartId(e.target.value)}
+                    aria-label="ECO part ID"
+                  />
+                </label>
+                <label className="form-field">
+                  <span>From Rev → To Rev</span>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      className="input mono"
+                      style={{ width: "50%" }}
+                      value={fromRev}
+                      onChange={(e) => setFromRev(e.target.value)}
+                      aria-label="From revision"
+                    />
+                    <input
+                      className="input mono"
+                      style={{ width: "50%" }}
+                      value={toRev}
+                      onChange={(e) => setToRev(e.target.value)}
+                      aria-label="To revision"
+                    />
+                  </div>
+                </label>
+                <label className="form-field">
+                  <span>Process Kind</span>
+                  <select
+                    className="select"
+                    value={processKind}
+                    onChange={(e) =>
+                      setProcessKind(e.target.value as "subtractive_cnc" | "additive_fff")
+                    }
+                    aria-label="Manufacturing process kind"
+                  >
+                    <option value="subtractive_cnc">Subtractive CNC (subtractive_cnc)</option>
+                    <option value="additive_fff">Additive / 3D Print (additive_fff)</option>
+                  </select>
+                </label>
+                <label className="form-field">
+                  <span>Geometry Change</span>
+                  <select
+                    className="select"
+                    value={deltaMode}
+                    onChange={(e) =>
+                      setDeltaMode(e.target.value as "subtractive_relief" | "additive_boss")
+                    }
+                    aria-label="Geometry change type"
+                  >
+                    <option value="subtractive_relief">Subtractive Relief (Material Removed)</option>
+                    <option value="additive_boss">Additive Boss (Material Added)</option>
+                  </select>
+                </label>
+                <label className="form-field">
+                  <span>Affected Op Seq</span>
+                  <input
+                    type="number"
+                    className="input mono num"
+                    value={affectedOpSeq}
+                    onChange={(e) => setAffectedOpSeq(e.target.value)}
+                    aria-label="Affected routing operation sequence"
+                  />
+                </label>
+                <label className="form-field">
+                  <span>Reprogram / Setup Fee</span>
+                  <input
+                    className="input mono num"
+                    value={reprogramFee}
+                    onChange={(e) => setReprogramFee(e.target.value)}
+                    aria-label="Reprogramming fee"
+                  />
+                </label>
+                <label className="form-field">
+                  <span>Change Order Markup %</span>
+                  <input
+                    className="input mono num"
+                    value={markupPct}
+                    onChange={(e) => setMarkupPct(e.target.value)}
+                    aria-label="Markup percent"
+                  />
+                </label>
+                {liveCadFiles.length > 0 && (
+                  <>
+                    <label className="form-field">
+                      <span>Before 3D File (opt)</span>
+                      <select
+                        className="select mono"
+                        value={beforeFileId}
+                        onChange={(e) => setBeforeFileId(e.target.value)}
+                      >
+                        <option value="">Inline Part Geometry</option>
+                        {liveCadFiles.map((f) => (
+                          <option key={f.file_id} value={f.file_id}>
+                            {f.filename}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="form-field">
+                      <span>After 3D File (opt)</span>
+                      <select
+                        className="select mono"
+                        value={afterFileId}
+                        onChange={(e) => setAfterFileId(e.target.value)}
+                      >
+                        <option value="">Inline Revised Geometry</option>
+                        {liveCadFiles.map((f) => (
+                          <option key={f.file_id} value={f.file_id}>
+                            {f.filename}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </>
+                )}
+              </div>
+              <datalist id="eco-part-options">
+                {liveItems.map((it) => (
+                  <option key={it.id} value={it.id}>
+                    {it.name}
+                  </option>
+                ))}
+              </datalist>
+            </div>
+          )}
+
           {/* Visual Revision Wipe Stage */}
           <div className="card">
             <div className="card-header">
               <h2 className="card-title">
                 <GitCompare size={14} />
-                <span>3D Revision Compare · PRT-SHF-405 Rev D vs Rev E</span>
+                <span>
+                  3D Revision Compare · {compareResult ? compareResult.partId : isLiveServerConnected ? partId : offlineBlastRadius.partId}{" "}
+                  Rev {compareResult ? compareResult.fromRev : isLiveServerConnected ? fromRev : offlineBlastRadius.fromRev} vs{" "}
+                  Rev {compareResult ? compareResult.toRev : isLiveServerConnected ? toRev : offlineBlastRadius.toRev}
+                </span>
               </h2>
               <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                <span className="badge badge-blue">Added: 0.0 mm³</span>
-                <span className="badge badge-orange">Removed: 184.2 mm³</span>
+                <span className="badge badge-blue">Added: {displayedAddedMm3.toFixed(1)} mm³</span>
+                <span className="badge badge-orange">Removed: {displayedRemovedMm3.toFixed(1)} mm³</span>
               </div>
             </div>
             <div className="card-body">
@@ -225,7 +1109,7 @@ export function ChangesEcoView() {
                     <rect x="110" y="65" width="420" height="70" rx="6" fill="#3589AF" fillOpacity="0.82" stroke="#141B21" />
                     <rect x="260" y="48" width="120" height="104" rx="4" fill="#FB7C45" fillOpacity="0.85" stroke="#141B21" />
                     <text x="126" y="42" fontSize="11" fontFamily="var(--font-mono)" fill="var(--text-secondary)">
-                      REV D (EARLIER — -0.04 mm INTERFERENCE)
+                      REV {compareResult ? compareResult.fromRev : isLiveServerConnected ? fromRev : "D"} (BASELINE)
                     </text>
                   </g>
 
@@ -233,7 +1117,7 @@ export function ChangesEcoView() {
                     <rect x="110" y="65" width="420" height="70" rx="6" fill="#007A76" fillOpacity="0.82" stroke="#141B21" />
                     <rect x="264" y="54" width="112" height="92" rx="4" fill="#38BDF8" fillOpacity="0.35" stroke="#007A76" strokeDasharray="4 3" />
                     <text x="396" y="42" fontSize="11" fontFamily="var(--font-mono)" fill="var(--accent)">
-                      REV E (+0.08 mm RELIEF · CLEAR)
+                      REV {compareResult ? compareResult.toRev : isLiveServerConnected ? toRev : "E"} (PROPOSED)
                     </text>
                   </g>
 
@@ -241,7 +1125,9 @@ export function ChangesEcoView() {
                 </svg>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 10 }}>
-                <span className="mono" style={{ fontSize: "var(--text-xs)" }}>Rev D</span>
+                <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                  Rev {compareResult ? compareResult.fromRev : isLiveServerConnected ? fromRev : "D"}
+                </span>
                 <input
                   type="range"
                   min={10}
@@ -251,190 +1137,698 @@ export function ChangesEcoView() {
                   style={{ flex: 1, accentColor: "var(--accent)" }}
                   aria-label="Revision compare wipe position"
                 />
-                <span className="mono" style={{ fontSize: "var(--text-xs)" }}>Rev E</span>
+                <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                  Rev {compareResult ? compareResult.toRev : isLiveServerConnected ? toRev : "E"}
+                </span>
               </div>
             </div>
           </div>
 
-          <div className="kpi-grid">
-            <div className="kpi-card">
-              <span className="kpi-label">Disposition</span>
-              <span className="kpi-value" style={{ color: "var(--status-green)" }}>Reworkable</span>
-              <span className="kpi-sub">Subtractive cut only</span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-label">WIP Units Salvaged</span>
-              <span className="kpi-value">{blastRadius.reworkableWipQty} EA</span>
-              <span className="kpi-sub">0 units scrapped</span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-label">Rework Estimate</span>
-              <span className="kpi-value">{formatMoney(blastRadius.reworkCostEst)}</span>
-              <span className="kpi-sub">1 open PO flagged</span>
-            </div>
-          </div>
+          {/* Live Rendered Compare-ECO Blast Radius Result */}
+          {isLiveServerConnected && compareResult ? (
+            <div data-testid="live-eco-blast-radius-result" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-sm)" }}>
+              <div className="kpi-grid">
+                <div className="kpi-card">
+                  <span className="kpi-label">Transition Cost</span>
+                  <span className="kpi-value">{compareResult.totalTransitionCost}</span>
+                  <span className="kpi-sub">
+                    Scrap {compareResult.scrapWriteoff} · Rework {compareResult.reworkCost}
+                  </span>
+                </div>
+                <div className="kpi-card">
+                  <span className="kpi-label">Financial Exposure</span>
+                  <span className="kpi-value">{compareResult.totalFinancialExposure}</span>
+                  <span className="kpi-sub">
+                    Open PO exposure {compareResult.poExposure} ({compareResult.affectedPoCount} POs)
+                  </span>
+                </div>
+                <div className="kpi-card">
+                  <span className="kpi-label">Affected ERP Records</span>
+                  <span className="kpi-value">
+                    {compareResult.affectedWorkOrders.length} WOs · {compareResult.affectedStockCount} Stock
+                  </span>
+                  <span className="kpi-sub">
+                    Process: {compareResult.processKind} · {compareResult.compareMs.toFixed(1)} ms
+                  </span>
+                </div>
+                {compareResult.changeOrderDelta && (
+                  <div className="kpi-card">
+                    <span className="kpi-label">Customer Change Order Delta</span>
+                    <span className="kpi-value" style={{ color: "var(--accent)" }}>
+                      {compareResult.changeOrderDelta.totalQuoteDelta}
+                    </span>
+                    <span className="kpi-sub">
+                      Scrap {compareResult.changeOrderDelta.scrappedWipQty} · Cutover{" "}
+                      {compareResult.changeOrderDelta.cutoverQty} · Setup{" "}
+                      {compareResult.changeOrderDelta.reprogrammingFee}
+                    </span>
+                  </div>
+                )}
+              </div>
 
-          <div className="banner banner-ok">{blastRadius.disposition}</div>
+              <div className="banner banner-ok">
+                <span>
+                  <strong className="mono">{compareResult.ecoId}:</strong> {compareResult.compareSummaryWords}
+                  {compareResult.changeOrderDelta?.summary ? ` — ${compareResult.changeOrderDelta.summary}` : ""}
+                </span>
+              </div>
+
+              {compareResult.affectedWorkOrders.length > 0 && (
+                <div className="card">
+                  <div className="card-header">
+                    <h2 className="card-title">
+                      <Layers size={14} />
+                      <span>Affected Work Orders & Op Rework / Scrap Splits</span>
+                    </h2>
+                    <span className="badge badge-teal mono">{compareResult.affectedWorkOrders.length} orders</span>
+                  </div>
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Work Order</th>
+                          <th>Plant</th>
+                          <th>Disposition</th>
+                          <th>WIP Op Split</th>
+                          <th className="align-right">Scrap / Rework</th>
+                          <th>Rationale</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {compareResult.affectedWorkOrders.map((wo) => (
+                          <tr key={wo.workOrderId}>
+                            <td className="mono" style={{ fontWeight: 700 }}>{wo.workOrderId}</td>
+                            <td className="mono">{wo.plant}</td>
+                            <td>
+                              <span
+                                className={`badge ${
+                                  wo.disposition.includes("scrap")
+                                    ? "badge-red"
+                                    : wo.disposition.includes("rework")
+                                      ? "badge-orange"
+                                      : "badge-green"
+                                } mono`}
+                              >
+                                {wo.disposition}
+                              </span>
+                            </td>
+                            <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                              {wo.qtyPastOp !== undefined
+                                ? `Op ${wo.affectedOpSeq ?? "—"}: ${wo.qtyPastOp} past / ${wo.qtyUnstarted ?? "0"} unstarted`
+                                : "Full order"}
+                            </td>
+                            <td className="align-right mono num">
+                              {wo.scrapWriteoff} / {wo.reworkCost}
+                            </td>
+                            <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                              {wo.rationale}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : !isLiveServerConnected ? (
+            <>
+              <div className="kpi-grid">
+                <div className="kpi-card">
+                  <span className="kpi-label">Disposition</span>
+                  <span className="kpi-value" style={{ color: "var(--status-green)" }}>Reworkable</span>
+                  <span className="kpi-sub">Subtractive cut only</span>
+                </div>
+                <div className="kpi-card">
+                  <span className="kpi-label">WIP Units Salvaged</span>
+                  <span className="kpi-value">{offlineBlastRadius.reworkableWipQty} EA</span>
+                  <span className="kpi-sub">0 units scrapped</span>
+                </div>
+                <div className="kpi-card">
+                  <span className="kpi-label">Rework Estimate</span>
+                  <span className="kpi-value">{formatMoney(offlineBlastRadius.reworkCostEst)}</span>
+                  <span className="kpi-sub">1 open PO flagged</span>
+                </div>
+              </div>
+
+              <div className="banner banner-ok">{offlineBlastRadius.disposition}</div>
+            </>
+          ) : (
+            <div className="banner banner-info">
+              <span>
+                Click <strong>Compute ECO Blast-Radius</strong> above to run live Rust 3D compare and ERP WIP/stock/PO impact analysis via POST /cad/compare-eco.
+              </span>
+            </div>
+          )}
+
+          {/* ECO Implementation Result Banner (Live) */}
+          {isLiveServerConnected && implementResult && (
+            <div className="card" data-testid="eco-implement-result-card">
+              <div className="card-header">
+                <h2 className="card-title">
+                  <ShieldAlert size={14} style={{ color: "var(--status-orange)" }} />
+                  <span>ECO Implemented · {implementResult.eco.eco_id}</span>
+                </h2>
+                {implementResult.updated_item_rev && (
+                  <span className="badge badge-green mono">
+                    Item Rev Bumped → {implementResult.updated_item_rev}
+                  </span>
+                )}
+              </div>
+              <div className="card-body" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
+                <div>
+                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", fontWeight: 650 }}>
+                    HELD WORK ORDERS ({implementResult.held_work_orders.length})
+                  </div>
+                  <div className="mono" style={{ fontSize: "var(--text-sm)", marginTop: 4 }}>
+                    {implementResult.held_work_orders.length > 0
+                      ? implementResult.held_work_orders.join(", ")
+                      : "None placed on hold"}
+                  </div>
+                </div>
+                <div>
+                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", fontWeight: 650 }}>
+                    STALE NC PROGRAMS FLAGGED ({implementResult.stale_nc_programs.length})
+                  </div>
+                  <div className="mono" style={{ fontSize: "var(--text-sm)", marginTop: 4 }}>
+                    {implementResult.stale_nc_programs.length > 0
+                      ? implementResult.stale_nc_programs.join(", ")
+                      : "None flagged"}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Persisted ECO Lifecycle Register (Live Mode) */}
+          {isLiveServerConnected && (
+            <div className="card" data-testid="persisted-ecos-card">
+              <div className="card-header">
+                <h2 className="card-title">
+                  <Layers size={14} />
+                  <span>Persisted Engineering Change Orders (/ecm/ecos)</span>
+                </h2>
+                <span className="badge badge-teal mono">
+                  {ecosQuery.isLoading ? "Loading…" : `${persistedEcos.length} ECOs`}
+                </span>
+              </div>
+              {persistedEcos.length === 0 ? (
+                <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                  No persisted ECO records in <strong className="mono">{activeTenant}</strong> yet. Click <strong>Create ECO</strong> to stage, approve, and implement a revision cutover with automatic MES stop-work holds.
+                </div>
+              ) : (
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>ECO ID</th>
+                        <th>Part & Revision</th>
+                        <th>Title & Process</th>
+                        <th>Status</th>
+                        <th className="align-right">Lifecycle Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {persistedEcos.map((eco) => {
+                        const statusLower = String(eco.status ?? "draft").toLowerCase();
+                        const isBusy = busyEcoId === eco.eco_id;
+                        return (
+                          <tr
+                            key={eco.eco_id}
+                            data-testid={`eco-row-${eco.eco_id}`}
+                            onClick={() =>
+                              inspect({
+                                id: eco.eco_id,
+                                kind: "Persisted ECO",
+                                area: "engineering",
+                                title: eco.title,
+                                status: {
+                                  label: eco.status,
+                                  tone:
+                                    statusLower === "implemented"
+                                      ? "green"
+                                      : statusLower === "approved"
+                                        ? "teal"
+                                        : "amber",
+                                },
+                                deepLink: `bomcad://${activeTenant}/engineering/eco/${eco.eco_id}`,
+                                sections: [
+                                  {
+                                    title: "Change Record",
+                                    items: [
+                                      { label: "Part ID", value: eco.part_id, mono: true },
+                                      { label: "Revision", value: `${eco.from_rev} → ${eco.to_rev}`, mono: true },
+                                      { label: "Process", value: String(eco.process_kind ?? "subtractive_cnc"), mono: true },
+                                      ...(eco.reason ? [{ label: "Reason", value: eco.reason }] : []),
+                                    ],
+                                  },
+                                ],
+                              })
+                            }
+                          >
+                            <td className="mono" style={{ fontWeight: 700 }}>{eco.eco_id}</td>
+                            <td className="mono">
+                              {eco.part_id} · Rev {eco.from_rev} → {eco.to_rev}
+                            </td>
+                            <td>
+                              <div style={{ fontWeight: 600 }}>{eco.title}</div>
+                              <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                                {eco.process_kind ?? "subtractive_cnc"}
+                                {eco.affected_op_seq ? ` · Op ${eco.affected_op_seq}` : ""}
+                              </div>
+                            </td>
+                            <td>
+                              <span
+                                className={`badge ${
+                                  statusLower === "implemented"
+                                    ? "badge-green"
+                                    : statusLower === "approved"
+                                      ? "badge-teal"
+                                      : "badge-amber"
+                                } mono`}
+                              >
+                                {eco.status}
+                              </span>
+                            </td>
+                            <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                              <div style={{ display: "inline-flex", gap: 6 }}>
+                                {statusLower === "draft" && (
+                                  <button
+                                    type="button"
+                                    className="btn"
+                                    disabled={isBusy}
+                                    onClick={() => void handleApproveEco(eco.eco_id)}
+                                  >
+                                    <CheckCircle2 size={12} />
+                                    <span>Approve</span>
+                                  </button>
+                                )}
+                                {statusLower !== "implemented" && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-primary"
+                                    disabled={isBusy}
+                                    onClick={() => void handleImplementEco(eco.eco_id)}
+                                  >
+                                    <Play size={12} />
+                                    <span>{isBusy ? "Running…" : "Implement"}</span>
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
         </>
       )}
 
-      {subtab === "hana-ecm" && (
+      {/* SAP HANA ECM Tab (100% Live Multi-ECO in Live Mode; Offline BKQ Preview Preserved) */}
+      {subtab === "hana-ecm" && showHanaEcm && (
         <div data-testid="hana-ecm-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-          {/* Additive 3D Compare Wipe Stage for ECM 5000000412 */}
-          <div className="card">
-            <div className="card-header">
-              <h2 className="card-title">
-                <GitCompare size={14} />
-                <span>
-                  ECM {ecm.aennr} · {ecm.material} (REVLV {ecm.fromRev} → {ecm.toRev}) · DATUV {ecm.datuv}
+          {isLiveServerConnected && liveHanaEcms.length > 1 && (
+            <div className="card">
+              <div className="card-body" style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <span style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)" }}>
+                  SAP CHANGE MASTER (AENR):
                 </span>
-              </h2>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                <span className="badge badge-blue mono">Added: +18,450 mm³</span>
-                <span className="badge badge-neutral mono">Removed: 0 mm³</span>
-                <span className="badge badge-teal mono">AENST 01 · RLKEY X</span>
+                {liveHanaEcms.map((item, idx) => (
+                  <button
+                    key={`${item.aennr}-${idx}`}
+                    type="button"
+                    className={`btn ${selectedHanaIdx === idx ? "btn-primary" : ""}`}
+                    onClick={() => setSelectedHanaIdx(idx)}
+                  >
+                    <span className="mono">
+                      {item.aennr} · {item.material} ({item.fromRev}→{item.toRev})
+                    </span>
+                  </button>
+                ))}
               </div>
             </div>
-            <div className="card-body">
-              <div className="studio-stage" style={{ minHeight: 215, justifyContent: "center", alignItems: "center" }}>
-                <svg viewBox="0 0 640 200" style={{ width: "100%", height: 200 }}>
-                  <defs>
-                    <clipPath id="bkq-rev02-clip">
-                      <rect x="0" y="0" width={6.4 * hanaWipePct} height="200" />
-                    </clipPath>
-                    <clipPath id="bkq-rev03-clip">
-                      <rect x={6.4 * hanaWipePct} y="0" width={640 - 6.4 * hanaWipePct} height="200" />
-                    </clipPath>
-                  </defs>
+          )}
 
-                  <g clipPath="url(#bkq-rev02-clip)">
-                    <rect x="130" y="64" width="380" height="84" rx="8" fill="#3589AF" fillOpacity="0.82" stroke="#141B21" />
-                    <rect x="240" y="48" width="160" height="16" rx="3" fill="#4B5A66" fillOpacity="0.8" />
-                    <text x="136" y="34" fontSize="11" fontFamily="var(--font-mono)" fill="var(--text-secondary)">
-                      REV 02 (CURRENT — PRE-ATEX BOSS)
-                    </text>
-                  </g>
-
-                  <g clipPath="url(#bkq-rev03-clip)">
-                    <rect x="130" y="64" width="380" height="84" rx="8" fill="#007A76" fillOpacity="0.85" stroke="#141B21" />
-                    <rect x="222" y="36" width="196" height="28" rx="4" fill="#38BDF8" fillOpacity="0.85" stroke="#0C6A94" strokeWidth="1.6" />
-                    <text x="355" y="28" fontSize="11" fontFamily="var(--font-mono)" fill="var(--accent)">
-                      REV 03 (+4.5 mm BOSS · +18,450 mm³ ADDITIVE)
-                    </text>
-                  </g>
-
-                  <line x1={6.4 * hanaWipePct} y1="10" x2={6.4 * hanaWipePct} y2="190" stroke="#FFB224" strokeWidth="2.5" />
-                </svg>
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 10 }}>
-                <span className="mono" style={{ fontSize: "var(--text-xs)" }}>Rev 02</span>
-                <input
-                  type="range"
-                  min={10}
-                  max={90}
-                  value={hanaWipePct}
-                  onChange={(e) => setHanaWipePct(Number(e.target.value))}
-                  style={{ flex: 1, accentColor: "var(--accent)" }}
-                  aria-label="HANA ECM revision wipe position"
-                />
-                <span className="mono" style={{ fontSize: "var(--text-xs)" }}>Rev 03 (DATUV 2026-07-01)</span>
+          {!activeEcm ? (
+            <div className="card">
+              <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                {hanaPlmQuery.isLoading
+                  ? "Loading live SAP HANA ECM change masters (AENR / AEOI / AFKO)…"
+                  : `No SAP AENR Engineering Change Masters returned for ${activeTenant}.`}
               </div>
             </div>
-          </div>
+          ) : (
+            <>
+              {/* 3D Compare Wipe Stage */}
+              <div className="card">
+                <div className="card-header">
+                  <h2 className="card-title">
+                    <GitCompare size={14} />
+                    <span>
+                      ECM {activeEcm.aennr} · {activeEcm.material} (REVLV {activeEcm.fromRev} → {activeEcm.toRev}) · DATUV {activeEcm.datuv}
+                    </span>
+                  </h2>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <span className="badge badge-blue mono">
+                      Added: +{activeEcm.addedMm3.toLocaleString()} mm³
+                    </span>
+                    <span className="badge badge-neutral mono">
+                      Removed: {activeEcm.removedMm3.toLocaleString()} mm³
+                    </span>
+                    <span className="badge badge-teal mono">
+                      AENST {activeEcm.aenst} · {activeEcm.rlkey}
+                    </span>
+                  </div>
+                </div>
+                <div className="card-body">
+                  <div className="studio-stage" style={{ minHeight: 215, justifyContent: "center", alignItems: "center" }}>
+                    <svg viewBox="0 0 640 200" style={{ width: "100%", height: 200 }}>
+                      <defs>
+                        <clipPath id="hana-rev-from-clip">
+                          <rect x="0" y="0" width={6.4 * hanaWipePct} height="200" />
+                        </clipPath>
+                        <clipPath id="hana-rev-to-clip">
+                          <rect x={6.4 * hanaWipePct} y="0" width={640 - 6.4 * hanaWipePct} height="200" />
+                        </clipPath>
+                      </defs>
 
-          {/* WIP Split KPIs */}
-          <div className="kpi-grid">
-            <div className="kpi-card" onClick={() => inspectHanaEcmOrder(ecm.affectedOrders[0])}>
-              <span className="kpi-label">AFKO 0001004421 Split</span>
-              <span className="kpi-value mono num" style={{ color: "var(--status-red)" }}>
-                3 Scrap WIP / 7 Zero-Cost Cutover
-              </span>
-              <span className="kpi-sub">3 past CNC Op 0020 (€2,850) · 7 unstarted castings (€0)</span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-label">Replacement Procurement</span>
-              <span className="kpi-value mono num">3 Replacement Castings</span>
-              <span className="kpi-sub">Additive +18,450 mm³ cannot be reworked on machined Rev 02</span>
-            </div>
-            <div className="kpi-card" onClick={() => inspectHanaEcmOrder(ecm.affectedOrders[1])}>
-              <span className="kpi-label">Post-DATUV Audit Alert</span>
-              <span className="kpi-value mono" style={{ color: "var(--status-red)", fontSize: "var(--text-md)" }}>
-                ECM-STALE-ORDER-REV
-              </span>
-              <span className="kpi-sub">AFKO 0001004498 (2026-07-06) holds stale Rev 02 RESB!</span>
-            </div>
-          </div>
+                      <g clipPath="url(#hana-rev-from-clip)">
+                        <rect x="130" y="64" width="380" height="84" rx="8" fill="#3589AF" fillOpacity="0.82" stroke="#141B21" />
+                        <rect x="240" y="48" width="160" height="16" rx="3" fill="#4B5A66" fillOpacity="0.8" />
+                        <text x="136" y="34" fontSize="11" fontFamily="var(--font-mono)" fill="var(--text-secondary)">
+                          REV {activeEcm.fromRev} (CURRENT BASELINE)
+                        </text>
+                      </g>
 
-          <div className="banner banner-error" data-testid="ecm-stale-order-rev-alert">
-            <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
-            <span>
-              <strong className="mono">ECM-STALE-ORDER-REV:</strong> Production Order{" "}
-              <strong className="mono">AFKO 0001004498</strong> (15 EA BK-HSG-400 · 2026-07-06 → 2026-07-18) is
-              scheduled after <strong className="mono">DATUV 2026-07-01</strong> yet still holds stale Rev 02 RESB
-              reservations for <strong className="mono">BK-BEARING-OLD</strong> instead of{" "}
-              <strong className="mono">BK-BEARING-CERAMIC</strong>.
-            </span>
-          </div>
+                      <g clipPath="url(#hana-rev-to-clip)">
+                        <rect x="130" y="64" width="380" height="84" rx="8" fill="#007A76" fillOpacity="0.85" stroke="#141B21" />
+                        <rect x="222" y="36" width="196" height="28" rx="4" fill="#38BDF8" fillOpacity="0.85" stroke="#0C6A94" strokeWidth="1.6" />
+                        <text x="355" y="28" fontSize="11" fontFamily="var(--font-mono)" fill="var(--accent)">
+                          REV {activeEcm.toRev} (+{activeEcm.addedMm3.toLocaleString()} mm³)
+                        </text>
+                      </g>
 
-          {/* Open Production Orders (AFKO/RESB) Blast Radius Table */}
-          <div className="card">
-            <div className="card-header">
-              <h2 className="card-title">
-                <Layers size={14} />
-                <span>Live SAP AFKO / RESB Production Order Cutover Impact</span>
-              </h2>
-              <span className="badge badge-teal mono">AEOI: Material + BOM + DMS Linked</span>
-            </div>
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>AFKO Order</th>
-                    <th>Schedule</th>
-                    <th>Rev</th>
-                    <th className="align-right">Order Qty</th>
-                    <th>WIP Split / Audit Alert</th>
-                    <th>Actionable Disposition</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {ecm.affectedOrders.map((order) => (
-                    <tr
-                      key={order.aufnr}
-                      data-testid={`ecm-order-${order.aufnr}`}
-                      onClick={() => inspectHanaEcmOrder(order)}
-                    >
-                      <td className="mono" style={{ fontWeight: 700 }}>{order.aufnr}</td>
-                      <td className="mono">{order.dates}</td>
-                      <td className="mono">{order.revlv}</td>
-                      <td className="align-right mono num">{order.qty} EA</td>
-                      <td>
-                        {order.alertCode ? (
-                          <span className="badge badge-red mono">{order.alertCode}</span>
-                        ) : (
-                          <span className="badge badge-orange mono">
-                            {order.scrapWipQty} Scrap WIP / {order.cutoverQty} Zero-Cost Cutover
-                          </span>
-                        )}
-                      </td>
-                      <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                        {order.disposition}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <div className="card-body" style={{ borderTop: "1px solid var(--border-hairline)", display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {ecm.aeoiLinks.map((link) => (
-                <span key={link} className="badge badge-neutral mono">
-                  AEOI · {link}
-                </span>
+                      <line x1={6.4 * hanaWipePct} y1="10" x2={6.4 * hanaWipePct} y2="190" stroke="#FFB224" strokeWidth="2.5" />
+                    </svg>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 10 }}>
+                    <span className="mono" style={{ fontSize: "var(--text-xs)" }}>Rev {activeEcm.fromRev}</span>
+                    <input
+                      type="range"
+                      min={10}
+                      max={90}
+                      value={hanaWipePct}
+                      onChange={(e) => setHanaWipePct(Number(e.target.value))}
+                      style={{ flex: 1, accentColor: "var(--accent)" }}
+                      aria-label="HANA ECM revision wipe position"
+                    />
+                    <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                      Rev {activeEcm.toRev} (DATUV {activeEcm.datuv})
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Dynamic WIP Split KPIs */}
+              <div className="kpi-grid">
+                <div
+                  className="kpi-card"
+                  onClick={() =>
+                    activeEcm.affectedOrders[0] &&
+                    inspectHanaEcmOrder(activeEcm, activeEcm.affectedOrders[0])
+                  }
+                >
+                  <span className="kpi-label">
+                    {activeEcm.affectedOrders[0]
+                      ? `AFKO ${activeEcm.affectedOrders[0].aufnr} Split`
+                      : "WIP Cutover Split"}
+                  </span>
+                  <span className="kpi-value mono num" style={{ color: "var(--status-red)" }}>
+                    {activeEcm.totalScrapQty} Scrap WIP / {activeEcm.totalCutoverQty} Zero-Cost Cutover
+                  </span>
+                  <span className="kpi-sub">
+                    Scrap WIP cost {activeEcm.totalScrapCost} · {activeEcm.affectedOrders.length} open AFKO orders
+                  </span>
+                </div>
+                <div className="kpi-card">
+                  <span className="kpi-label">Replacement Procurement</span>
+                  <span className="kpi-value mono num">
+                    {activeEcm.totalReplacementQty} Replacement Castings
+                  </span>
+                  <span className="kpi-sub">
+                    {activeEcm.reworkImpossible
+                      ? `Additive +${activeEcm.addedMm3.toLocaleString()} mm³ cannot be reworked on machined Rev ${activeEcm.fromRev}`
+                      : `Replacement blank cost ${activeEcm.totalReplacementCost}`}
+                  </span>
+                </div>
+                <div
+                  className="kpi-card"
+                  onClick={() =>
+                    activeEcm.affectedOrders[1] &&
+                    inspectHanaEcmOrder(activeEcm, activeEcm.affectedOrders[1])
+                  }
+                >
+                  <span className="kpi-label">Post-DATUV Audit Alert</span>
+                  <span
+                    className="kpi-value mono"
+                    style={{
+                      color: activeEcm.findings.length > 0 ? "var(--status-red)" : "var(--status-green)",
+                      fontSize: "var(--text-md)",
+                    }}
+                  >
+                    {activeEcm.findings[0]?.code ?? "No Stale Orders"}
+                  </span>
+                  <span className="kpi-sub">
+                    {activeEcm.findings.length > 0
+                      ? `${activeEcm.findings.length} finding(s) on orders scheduled >= ${activeEcm.datuv}`
+                      : `All post-DATUV orders aligned to Rev ${activeEcm.toRev}`}
+                  </span>
+                </div>
+              </div>
+
+              {activeEcm.findings.map((finding, idx) => (
+                <div
+                  key={`${finding.code}-${finding.objectId}-${idx}`}
+                  className="banner banner-error"
+                  data-testid={idx === 0 ? "ecm-stale-order-rev-alert" : undefined}
+                >
+                  <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
+                  <span>
+                    <strong className="mono">{finding.code}:</strong> {finding.message}
+                  </span>
+                </div>
               ))}
-            </div>
-          </div>
+
+              {/* Open Production Orders (AFKO/RESB) Blast Radius Table */}
+              <div className="card">
+                <div className="card-header">
+                  <h2 className="card-title">
+                    <Layers size={14} />
+                    <span>Live SAP AFKO / RESB Production Order Cutover Impact</span>
+                  </h2>
+                  <span className="badge badge-teal mono">
+                    AEOI: {activeEcm.aeoiLinks.length} Linked Objects
+                  </span>
+                </div>
+                {activeEcm.affectedOrders.length === 0 ? (
+                  <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                    No open AFKO production orders impacted by ECM {activeEcm.aennr}.
+                  </div>
+                ) : (
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>AFKO Order</th>
+                          <th>Schedule</th>
+                          <th>Rev</th>
+                          <th className="align-right">Order Qty</th>
+                          <th>WIP Split / Audit Alert</th>
+                          <th>Actionable Disposition</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {activeEcm.affectedOrders.map((order) => (
+                          <tr
+                            key={order.aufnr}
+                            data-testid={`ecm-order-${order.aufnr}`}
+                            onClick={() => inspectHanaEcmOrder(activeEcm, order)}
+                          >
+                            <td className="mono" style={{ fontWeight: 700 }}>{order.aufnr}</td>
+                            <td className="mono">{order.dates}</td>
+                            <td className="mono">{order.revlv}</td>
+                            <td className="align-right mono num">{order.qty} EA</td>
+                            <td>
+                              {order.alertCode ? (
+                                <span className="badge badge-red mono">{order.alertCode}</span>
+                              ) : (
+                                <span className="badge badge-orange mono">
+                                  {order.scrapWipQty} Scrap WIP / {order.cutoverQty} Zero-Cost Cutover
+                                </span>
+                              )}
+                            </td>
+                            <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                              {order.disposition}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+                {activeEcm.aeoiLinks.length > 0 && (
+                  <div
+                    className="card-body"
+                    style={{
+                      borderTop: "1px solid var(--border-hairline)",
+                      display: "flex",
+                      gap: 6,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    {activeEcm.aeoiLinks.map((link, idx) => (
+                      <span key={`${link}-${idx}`} className="badge badge-neutral mono">
+                        AEOI · {link}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Live SAP Quality Notifications (QMEL) linked to ECM when present */}
+              {isLiveServerConnected && liveQmelRows.length > 0 && (
+                <div className="card" data-testid="hana-ecm-qmel-card">
+                  <div className="card-header">
+                    <h2 className="card-title">
+                      <AlertTriangle size={14} style={{ color: "var(--status-orange)" }} />
+                      <span>Linked Quality Notifications (QMEL)</span>
+                    </h2>
+                    <span className="badge badge-orange mono">{liveQmelRows.length} notifications</span>
+                  </div>
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>QMNUM</th>
+                          <th>Type</th>
+                          <th>Material</th>
+                          <th>Plant</th>
+                          <th>Description</th>
+                          <th>Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {liveQmelRows.map((q) => (
+                          <tr key={q.qmnum}>
+                            <td className="mono" style={{ fontWeight: 700 }}>{q.qmnum}</td>
+                            <td className="mono">{q.qmart}</td>
+                            <td className="mono">{q.matnr}</td>
+                            <td className="mono">{q.werks}</td>
+                            <td>{q.description}</td>
+                            <td><span className="badge badge-orange mono">{q.status}</span></td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
+
+      {/* Create Persisted ECO Drawer */}
+      <DrawerModal
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        title="Create Engineering Change Order"
+        subtitle="Persist a new ECO in /ecm/ecos with approval and stop-work hold execution."
+        variant="drawer"
+        width="md"
+        testId="create-eco-drawer"
+        footer={
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <button type="button" className="btn" onClick={() => setCreateOpen(false)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={savingEco}
+              onClick={() => void handleCreateEco()}
+            >
+              <Plus size={13} />
+              <span>{savingEco ? "Creating…" : "Create ECO"}</span>
+            </button>
+          </div>
+        }
+      >
+        <div className="form-grid" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <label className="form-field">
+            <span>ECO ID</span>
+            <input
+              className="input mono"
+              value={ecoId}
+              onChange={(e) => setEcoId(e.target.value)}
+              placeholder="ECO-2026-10"
+            />
+          </label>
+          <label className="form-field">
+            <span>Part ID</span>
+            <input
+              className="input mono"
+              list="eco-part-options"
+              value={partId}
+              onChange={(e) => setPartId(e.target.value)}
+            />
+          </label>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <label className="form-field">
+              <span>From Revision</span>
+              <input className="input mono" value={fromRev} onChange={(e) => setFromRev(e.target.value)} />
+            </label>
+            <label className="form-field">
+              <span>To Revision</span>
+              <input className="input mono" value={toRev} onChange={(e) => setToRev(e.target.value)} />
+            </label>
+          </div>
+          <label className="form-field">
+            <span>Title</span>
+            <input
+              className="input"
+              value={newEcoTitle}
+              onChange={(e) => setNewEcoTitle(e.target.value)}
+              placeholder="Increase mounting boss wall thickness"
+            />
+          </label>
+          <label className="form-field">
+            <span>Reason</span>
+            <input
+              className="input"
+              value={newEcoReason}
+              onChange={(e) => setNewEcoReason(e.target.value)}
+            />
+          </label>
+          <label className="form-field">
+            <span>Process Kind</span>
+            <select
+              className="select"
+              value={processKind}
+              onChange={(e) =>
+                setProcessKind(e.target.value as "subtractive_cnc" | "additive_fff")
+              }
+            >
+              <option value="subtractive_cnc">Subtractive CNC (subtractive_cnc)</option>
+              <option value="additive_fff">Additive / 3D Print (additive_fff)</option>
+            </select>
+          </label>
+        </div>
+      </DrawerModal>
     </>
   );
 }

@@ -18,7 +18,7 @@ use bomcad_erp_core::{
 
 use crate::accounts::{
     AccountRole, CreateAccountRequest, build_finance_engine, create_account, load_accounts_catalog,
-    require_active_account, small_biz_accounts,
+    require_active_account, resolve_account_by_role, small_biz_accounts,
 };
 use crate::purchasing::company_party_info;
 use crate::types::{ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, round_ccy};
@@ -848,6 +848,18 @@ pub fn import_payroll_register_v2(
 
     let catalog = load_accounts_catalog(ws)?;
     let bank_acct = require_active_account(&catalog, &req.bank_account)?;
+    let payroll_exp_acct = resolve_account_by_role(ws, AccountRole::Payroll, accounts::PAYROLL_EXPENSE)?;
+    if !catalog.contains_key(&payroll_exp_acct) {
+        ensure_system_books_account(
+            ws,
+            &req.sign_off,
+            payroll_exp_acct.as_str(),
+            "Payroll Expense",
+            AccountType::Expense,
+            AccountRole::Payroll,
+            Some("Schedule C Line 26 / Schedule F Line 22"),
+        )?;
+    }
     let ccy = ws.currency();
 
     let mut total_gross_wages = Decimal::ZERO;
@@ -970,7 +982,7 @@ pub fn import_payroll_register_v2(
                 dims = dims.with_enterprise(ent.clone());
             }
             let mut l = JournalLine::debit(
-                accounts::PAYROLL_EXPENSE,
+                payroll_exp_acct.clone(),
                 nl.fica_wages,
                 ccy,
                 format!(
@@ -991,7 +1003,7 @@ pub fn import_payroll_register_v2(
                 dims = dims.with_enterprise(ent.clone());
             }
             let mut l = JournalLine::debit(
-                accounts::PAYROLL_EXPENSE,
+                payroll_exp_acct.clone(),
                 nl.h2a_wages,
                 ccy,
                 format!(
@@ -1016,7 +1028,7 @@ pub fn import_payroll_register_v2(
                 dims = dims.with_enterprise(ent.clone());
             }
             let mut l = JournalLine::debit(
-                accounts::PAYROLL_EXPENSE,
+                payroll_exp_acct.clone(),
                 nl.employer_taxes,
                 ccy,
                 format!(
@@ -1499,15 +1511,19 @@ pub fn record_fuel_purchase(
         .map(ToOwned::to_owned);
 
     if req.post_to_ledger && linked_je_id.is_none() && total_cost > Decimal::ZERO {
-        ensure_system_books_account(
-            ws,
-            &req.sign_off,
-            accounts::FUEL_OIL_EXPENSE,
-            "Gasoline, Fuel & Oil",
-            AccountType::Expense,
-            AccountRole::Expense,
-            Some("Schedule F Line 19 / Form 4136 Fuel"),
-        )?;
+        let fuel_acct = resolve_account_by_role(ws, AccountRole::Fuel, accounts::FUEL_OIL_EXPENSE)?;
+        let pre_catalog = load_accounts_catalog(ws)?;
+        if !pre_catalog.contains_key(&fuel_acct) {
+            ensure_system_books_account(
+                ws,
+                &req.sign_off,
+                fuel_acct.as_str(),
+                "Gasoline, Fuel & Oil",
+                AccountType::Expense,
+                AccountRole::Fuel,
+                Some("Schedule F Line 19 / Form 4136 Fuel"),
+            )?;
+        }
         let catalog = load_accounts_catalog(ws)?;
         let pay_acct = require_active_account(&catalog, &req.paid_from_account)?;
         let je_id = format!("FUEL-{pid}");
@@ -1545,7 +1561,7 @@ pub fn record_fuel_purchase(
             source_event_id: None,
             reverses_entry_id: None,
             lines: vec![
-                JournalLine::debit(accounts::FUEL_OIL_EXPENSE, total_cost, ccy, memo.clone())
+                JournalLine::debit(fuel_acct, total_cost, ccy, memo.clone())
                     .with_dimensions(dims),
                 JournalLine::credit(pay_acct.code, total_cost, ccy, memo),
             ],

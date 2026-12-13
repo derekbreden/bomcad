@@ -56,6 +56,7 @@ pub struct VoucherCheckDoc {
     pub bank_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bank_account_label: Option<String>,
+    #[serde(alias = "payee")]
     pub payee_name: String,
     #[serde(default)]
     pub payee_address_lines: Vec<String>,
@@ -809,4 +810,32 @@ fn format_city_state_zip(b: &CompanyBranding) -> String {
         s.push_str(b.postal_code.trim());
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voucher_check_doc_accepts_payee_alias() {
+        let json = serde_json::json!({
+            "check_number": "1042",
+            "date": "2026-05-15",
+            "branding": {
+                "legal_name": "Callahan Creek Farms LLC",
+                "street": "100 Farm Rd",
+                "city": "Wahoo",
+                "state": "NE",
+                "postal_code": "68066",
+                "country_iso2": "US"
+            },
+            "payee": "Frontier Cooperative",
+            "amount": "2450.00",
+            "memo": "Seed & Fertilizer"
+        });
+        let doc: VoucherCheckDoc = serde_json::from_value(json).expect("deserialize payee alias");
+        assert_eq!(doc.payee_name, "Frontier Cooperative");
+        let pdf = render_voucher_check_pdf(&doc).expect("render check pdf");
+        assert!(pdf.starts_with(b"%PDF-"));
+    }
 }

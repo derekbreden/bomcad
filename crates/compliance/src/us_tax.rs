@@ -43,6 +43,15 @@ state,county,city,zip_prefix,state_rate,county_rate,city_rate,special_rate,shipp
 NE,Douglas,Omaha,681,0.0550,0.0000,0.0150,0.0000,true
 NE,Saunders,Wahoo,68066,0.0550,0.0000,0.0000,0.0000,true
 NE,Lancaster,Lincoln,685,0.0550,0.0000,0.0175,0.0000,true
+KS,Johnson,Overland Park,662,0.0650,0.01475,0.01125,0.0000,true
+KS,Johnson,Leawood,66209,0.0650,0.01475,0.01625,0.0000,true
+KS,Johnson,Leawood,66206,0.0650,0.01475,0.01625,0.0000,true
+KS,Johnson,Leawood,66211,0.0650,0.01475,0.01625,0.0000,true
+KS,Johnson,Olathe,6606,0.0650,0.01475,0.0150,0.0000,true
+KS,Johnson,Shawnee,66203,0.0650,0.01475,0.01625,0.0000,true
+MO,Jackson,Kansas City,641,0.04225,0.01375,0.0325,0.0000,false
+MO,St. Louis,St. Louis,631,0.04225,0.0000,0.05454,0.0000,false
+IA,Polk,Des Moines,503,0.0600,0.0100,0.0000,0.0000,false
 OH,Franklin,Columbus,432,0.0575,0.0125,0.0000,0.0050,true
 OH,Franklin,Franklin County,430,0.0575,0.0125,0.0000,0.0050,true
 CA,Santa Clara,San Jose,951,0.0600,0.0025,0.0100,0.02125,false
@@ -52,6 +61,16 @@ TX,Travis,Austin,787,0.0625,0.0000,0.0100,0.0100,true
 TX,Harris,Houston,770,0.0625,0.0000,0.0100,0.0100,true
 TX,Dallas,Dallas,752,0.0625,0.0000,0.0100,0.0100,true
 WI,Milwaukee,Milwaukee,532,0.0500,0.0090,0.0200,0.0000,true
+WI,Dane,Madison,537,0.0500,0.0050,0.0000,0.0000,true
+WI,Waukesha,Waukesha,531,0.0500,0.0000,0.0000,0.0000,true
+MN,Hennepin,Minneapolis,554,0.06875,0.0015,0.0050,0.0150,true
+IN,Marion,Indianapolis,462,0.0700,0.0000,0.0000,0.0000,true
+NC,Mecklenburg,Charlotte,282,0.0475,0.0200,0.0000,0.0050,true
+PA,Philadelphia,Philadelphia,191,0.0600,0.0000,0.0200,0.0000,true
+NJ,Essex,Newark,071,0.06625,0.0000,0.0000,0.0000,true
+TN,Davidson,Nashville,372,0.0700,0.0225,0.0000,0.0000,true
+UT,Salt Lake,Salt Lake City,841,0.0485,0.0125,0.0165,0.0000,false
+VA,Richmond City,Richmond,232,0.0530,0.0000,0.0070,0.0000,false
 IL,Cook,Chicago,606,0.0625,0.0175,0.0125,0.0100,false
 MI,Wayne,Detroit,482,0.0600,0.0000,0.0000,0.0000,false
 NY,New York,New York,100,0.0400,0.0000,0.0450,0.00375,true
@@ -475,6 +494,89 @@ pub struct UsRateLookup {
     pub state_baseline_rate: Option<Decimal>,
 }
 
+/// Honest metadata describing the bounded coverage of a [`UsRateTable`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsRateTableMetadata {
+    pub table_version: String,
+    pub states_with_baselines: usize,
+    pub verified_local_districts: usize,
+    pub is_complete_zip_database: bool,
+    pub advisory: String,
+}
+
+/// Economic nexus (*South Dakota v. Wayfair*) statutory threshold for one US state or DC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateEconomicNexusThreshold {
+    pub state: &'static str,
+    pub has_state_sales_tax: bool,
+    pub sales_threshold_usd: u64,
+    pub transaction_threshold: Option<u64>,
+    pub notes: &'static str,
+}
+
+/// Complete 50-state + DC economic nexus threshold baseline table (used by `/integrations/nexus/summary`).
+pub const ALL_STATE_ECONOMIC_NEXUS_THRESHOLDS: &[StateEconomicNexusThreshold] = &[
+    StateEconomicNexusThreshold { state: "AL", has_state_sales_tax: true, sales_threshold_usd: 250_000, transaction_threshold: None, notes: "Simplified Sellers Use Tax $250k" },
+    StateEconomicNexusThreshold { state: "AK", has_state_sales_tax: false, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "No statewide sales tax; ARSSTC local municipalities $100k" },
+    StateEconomicNexusThreshold { state: "AZ", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "TPT economic nexus $100k" },
+    StateEconomicNexusThreshold { state: "AR", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "$100k or 200 transactions" },
+    StateEconomicNexusThreshold { state: "CA", has_state_sales_tax: true, sales_threshold_usd: 500_000, transaction_threshold: None, notes: "CDTFA $500k combined California sales" },
+    StateEconomicNexusThreshold { state: "CO", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k retail sales" },
+    StateEconomicNexusThreshold { state: "CT", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "$100k AND 200 transactions" },
+    StateEconomicNexusThreshold { state: "DC", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "$100k or 200 transactions" },
+    StateEconomicNexusThreshold { state: "DE", has_state_sales_tax: false, sales_threshold_usd: 0, transaction_threshold: None, notes: "No state sales tax" },
+    StateEconomicNexusThreshold { state: "FL", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k taxable remote sales" },
+    StateEconomicNexusThreshold { state: "GA", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "$100k or 200 transactions" },
+    StateEconomicNexusThreshold { state: "HI", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "GET $100k or 200 transactions" },
+    StateEconomicNexusThreshold { state: "ID", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k cumulative sales" },
+    StateEconomicNexusThreshold { state: "IL", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k remote sales (200-tx threshold repealed 2026)" },
+    StateEconomicNexusThreshold { state: "IN", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k gross revenue" },
+    StateEconomicNexusThreshold { state: "IA", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k gross revenue" },
+    StateEconomicNexusThreshold { state: "KS", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k gross receipts" },
+    StateEconomicNexusThreshold { state: "KY", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "$100k or 200 transactions" },
+    StateEconomicNexusThreshold { state: "LA", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k gross sales" },
+    StateEconomicNexusThreshold { state: "ME", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k gross sales" },
+    StateEconomicNexusThreshold { state: "MD", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "$100k or 200 transactions" },
+    StateEconomicNexusThreshold { state: "MA", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k Massachusetts sales" },
+    StateEconomicNexusThreshold { state: "MI", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "$100k or 200 transactions" },
+    StateEconomicNexusThreshold { state: "MN", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "$100k or 200 retail sales" },
+    StateEconomicNexusThreshold { state: "MS", has_state_sales_tax: true, sales_threshold_usd: 250_000, transaction_threshold: None, notes: "$250k consecutive 12-month sales" },
+    StateEconomicNexusThreshold { state: "MO", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k gross receipts" },
+    StateEconomicNexusThreshold { state: "MT", has_state_sales_tax: false, sales_threshold_usd: 0, transaction_threshold: None, notes: "No state sales tax" },
+    StateEconomicNexusThreshold { state: "NE", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "$100k or 200 transactions" },
+    StateEconomicNexusThreshold { state: "NV", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "$100k or 200 transactions" },
+    StateEconomicNexusThreshold { state: "NH", has_state_sales_tax: false, sales_threshold_usd: 0, transaction_threshold: None, notes: "No state sales tax" },
+    StateEconomicNexusThreshold { state: "NJ", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "$100k or 200 transactions" },
+    StateEconomicNexusThreshold { state: "NM", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "GRT $100k taxable gross receipts" },
+    StateEconomicNexusThreshold { state: "NY", has_state_sales_tax: true, sales_threshold_usd: 500_000, transaction_threshold: Some(100), notes: "$500k AND 100 transactions" },
+    StateEconomicNexusThreshold { state: "NC", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k gross sales" },
+    StateEconomicNexusThreshold { state: "ND", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k taxable sales" },
+    StateEconomicNexusThreshold { state: "OH", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "$100k or 200 transactions" },
+    StateEconomicNexusThreshold { state: "OK", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k taxable sales" },
+    StateEconomicNexusThreshold { state: "OR", has_state_sales_tax: false, sales_threshold_usd: 0, transaction_threshold: None, notes: "No state sales tax" },
+    StateEconomicNexusThreshold { state: "PA", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k gross sales" },
+    StateEconomicNexusThreshold { state: "RI", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "$100k or 200 transactions" },
+    StateEconomicNexusThreshold { state: "SC", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k gross revenue" },
+    StateEconomicNexusThreshold { state: "SD", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k gross revenue" },
+    StateEconomicNexusThreshold { state: "TN", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k sales" },
+    StateEconomicNexusThreshold { state: "TX", has_state_sales_tax: true, sales_threshold_usd: 500_000, transaction_threshold: None, notes: "$500k total Texas revenue" },
+    StateEconomicNexusThreshold { state: "UT", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k gross revenue" },
+    StateEconomicNexusThreshold { state: "VT", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "$100k or 200 transactions" },
+    StateEconomicNexusThreshold { state: "VA", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "$100k or 200 transactions" },
+    StateEconomicNexusThreshold { state: "WA", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k cumulative gross receipts" },
+    StateEconomicNexusThreshold { state: "WV", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: Some(200), notes: "$100k or 200 transactions" },
+    StateEconomicNexusThreshold { state: "WI", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k gross sales" },
+    StateEconomicNexusThreshold { state: "WY", has_state_sales_tax: true, sales_threshold_usd: 100_000, transaction_threshold: None, notes: "$100k gross revenue" },
+];
+
+/// Looks up the statutory Wayfair economic nexus threshold for a 2-letter US state or DC.
+pub fn economic_nexus_threshold(state: &str) -> Option<&'static StateEconomicNexusThreshold> {
+    let norm = state.trim().to_ascii_uppercase();
+    ALL_STATE_ECONOMIC_NEXUS_THRESHOLDS
+        .iter()
+        .find(|t| t.state == norm)
+}
+
 /// Destination-based US sales tax rate table loaded from CSV.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsRateTable {
@@ -556,6 +658,26 @@ impl UsRateTable {
 
     pub fn entries(&self) -> &[UsTaxRateEntry] {
         &self.entries
+    }
+
+    /// Returns honest bounded-table coverage metadata for UI disclosures and compliance audits.
+    pub fn metadata(&self) -> UsRateTableMetadata {
+        let mut baseline_states = std::collections::BTreeSet::new();
+        let mut verified_local = 0usize;
+        for e in &self.entries {
+            if e.is_state_baseline() {
+                baseline_states.insert(e.state.as_str());
+            } else {
+                verified_local += 1;
+            }
+        }
+        UsRateTableMetadata {
+            table_version: "us-sales-tax-2026-q1".to_string(),
+            states_with_baselines: baseline_states.len(),
+            verified_local_districts: verified_local,
+            is_complete_zip_database: false,
+            advisory: "Bounded built-in 50-state+DC state baseline and verified metro/ZIP table; configure custom TaxRateOverride rows or a live tax API for unlisted local-option districts.".to_string(),
+        }
     }
 
     /// Returns the explicit state-level baseline row (`is_state_baseline() == true`) for `state`, if any.
@@ -1893,5 +2015,23 @@ mod tests {
         assert!(or_val.valid);
         assert!(or_val.warnings.is_empty());
         let _ = pack.calculate_tax(&mut or_sale).unwrap();
+
+        // 9. KS Overland Park lawn care = TAXABLE (9.10%) vs MO Kansas City mowing = EXEMPT (0%)
+        let ks_mo_pack = UsSalesTaxPack::with_default_rates(all_nexus(&["KS", "MO"]));
+        let mut ks_lawn = sample_invoice("KS", "Overland Park", "66212", "LAWN_CARE_MAINTENANCE", "1000.00");
+        let ks_res = ks_mo_pack.calculate_tax(&mut ks_lawn).unwrap();
+        assert_eq!(ks_res.jurisdiction, "US-KS-Overland Park");
+        assert_eq!(ks_res.total_tax, dec("91.00"));
+        let mut mo_lawn = sample_invoice("MO", "Kansas City", "64113", "LAWN_CARE_MAINTENANCE", "1000.00");
+        let mo_res = ks_mo_pack.calculate_tax(&mut mo_lawn).unwrap();
+        assert_eq!(mo_res.total_tax, Decimal::ZERO);
+
+        // 10. Economic nexus thresholds cover all 50 states + DC and table metadata is honest
+        assert_eq!(ALL_STATE_ECONOMIC_NEXUS_THRESHOLDS.len(), 51);
+        assert_eq!(economic_nexus_threshold("CA").unwrap().sales_threshold_usd, 500_000);
+        assert!(!economic_nexus_threshold("OR").unwrap().has_state_sales_tax);
+        let meta = ks_mo_pack.rates.metadata();
+        assert_eq!(meta.states_with_baselines, 51);
+        assert!(!meta.is_complete_zip_database);
     }
 }

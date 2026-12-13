@@ -1,4 +1,5 @@
 import {
+  Building2,
   ChevronRight,
   CloudOff,
   Columns2,
@@ -13,6 +14,7 @@ import {
   Wifi,
 } from "lucide-react";
 import { useAppState } from "../state/AppStateContext";
+import { getDestinationDisplayLabel, getProfileConfig } from "../lib/profiles";
 import { DESTINATIONS } from "../types/domain";
 import type { OfflineSyncState } from "../offline/useOfflineSync";
 import type { StreamStatus } from "../api/sse";
@@ -35,13 +37,26 @@ export function Topbar({ offlineSync, streamStatus }: TopbarProps) {
     inspectorOpen,
     setInspectorOpen,
     setCommandPaletteOpen,
+    setCreateTenantOpen,
     setAuthModalOpen,
     authUser,
     activeTenant,
+    activeTenantObj,
+    activeTenantProfile,
+    isLiveServerConnected,
+    hanaMeta,
     pushToast,
   } = useAppState();
 
   const destMeta = DESTINATIONS.find((d) => d.id === destination);
+  const destLabel = destMeta
+    ? getDestinationDisplayLabel(destMeta.id, destMeta.shortLabel, activeTenantProfile, isLiveServerConnected)
+    : destination;
+  const profileConfig = getProfileConfig(activeTenantProfile, {
+    isLive: isLiveServerConnected,
+    hasHanaSandbox: hanaMeta.active,
+  });
+  const tenantDisplayName = activeTenantObj?.legal_name || activeTenant;
   const queuedCount = offlineSync.queued.length;
 
   const handleManualSync = async () => {
@@ -82,13 +97,45 @@ export function Topbar({ offlineSync, streamStatus }: TopbarProps) {
           <span>Bomcad</span>
         </div>
 
+        <button
+          type="button"
+          className="btn btn-ghost"
+          data-testid="topbar-tenant-pill"
+          aria-label={`Active workspace ${tenantDisplayName} (${profileConfig.shortLabel}) — create new company vault`}
+          title={`${tenantDisplayName} · ${profileConfig.label} — click to create a new company vault`}
+          onClick={() => setCreateTenantOpen(true)}
+          style={{
+            padding: "3px 7px",
+            gap: 6,
+            border: "1px solid var(--border-hairline)",
+            background: "var(--bg-card)",
+            maxWidth: 260,
+            minWidth: 0,
+          }}
+        >
+          <Building2 size={12} style={{ color: "var(--accent)", flexShrink: 0 }} />
+          <span
+            style={{
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              fontSize: "var(--text-xs)",
+              fontWeight: 600,
+              color: "var(--text-primary)",
+            }}
+          >
+            {tenantDisplayName}
+          </span>
+          <span className="badge badge-teal" data-testid="topbar-profile-pill">
+            {profileConfig.shortLabel}
+          </span>
+        </button>
+
         <span className="breadcrumb-pill" aria-label="Current location">
           <ChevronRight size={13} />
           <span style={{ textTransform: "capitalize" }}>{area}</span>
           <ChevronRight size={13} />
-          <strong style={{ color: "var(--text-primary)", fontWeight: 600 }}>
-            {destMeta?.shortLabel ?? destination}
-          </strong>
+          <strong style={{ color: "var(--text-primary)", fontWeight: 600 }}>{destLabel}</strong>
         </span>
       </div>
 

@@ -156,8 +156,10 @@ fn to_master_work_center(wc: &LtmcWorkCenterRecord) -> WorkCenterRecord {
         name: wc.name.clone(),
         daily_capacity_minutes: wc.daily_capacity_minutes,
         shifts_per_day: wc.shifts_per_day,
+        machine_count: 1,
         labor_rate_per_hr: wc.labor_rate_per_hr,
         machine_overhead_rate_per_hr: wc.machine_overhead_rate_per_hr,
+        setup_rate_per_hr: None,
         alternate_wc_id: wc.alternate_wc_id.clone(),
         equipment_ids: Vec::new(),
     }
@@ -189,7 +191,10 @@ fn to_master_plant_mrp(m: &LtmcPlantMrpSettings) -> PlantMrpSettings {
         fixed_lot_size: m.fixed_lot_size,
         min_lot_size: m.min_lot_size,
         max_lot_size: m.max_lot_size,
+        max_stock_level: None,
+        reorder_point: None,
         rounding_value: m.rounding_value,
+        planning_calendar: None,
         safety_stock: m.safety_stock,
         safety_time_days: m.safety_time_days,
         gr_processing_days: m.gr_processing_days,
@@ -251,6 +256,9 @@ fn to_master_item(i: &LtmcItemRecord) -> ItemRecord {
         cad_part_id: None,
         cad_file: None,
         cad_digest: None,
+        min_remaining_shelf_life_days: None,
+        total_shelf_life_days: None,
+        valuation_method: None,
         plant_mrp,
     }
 }
@@ -277,6 +285,12 @@ fn to_master_bom(b: &LtmcBomRecord) -> BomRecord {
                 is_phantom: l.is_phantom,
                 operation_seq: l.operation_seq,
                 is_optional: false,
+                effective_from: None,
+                effective_to: None,
+                alt_group: None,
+                usage_probability_pct: None,
+                is_co_product: false,
+                is_by_product: false,
             })
             .collect(),
     }

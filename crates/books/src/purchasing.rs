@@ -434,6 +434,50 @@ pub struct PayBillRequest {
     pub sign_off: ActionSignOff,
 }
 
+/// Extended v2 bill payment request optionally linking a check-register entry (`books.check_written`)
+/// when `issue_check == true` or `payment_method == Some("check")`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PayBillV2Request {
+    pub payment_id: String,
+    pub bill_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_id: Option<String>,
+    pub date: NaiveDate,
+    #[serde(deserialize_with = "de_decimal_flex")]
+    pub amount: Decimal,
+    pub pay_from_account: String,
+    #[serde(default)]
+    pub reference: String,
+    /// Optional payment method (`"check"`, `"ach"`, `"wire"`, `"card"`). When `"check"`, also records
+    /// a linked entry in the Check Register ready for voucher check PDF printing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_method: Option<String>,
+    #[serde(default)]
+    pub issue_check: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_number: Option<String>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+impl From<PayBillRequest> for PayBillV2Request {
+    fn from(r: PayBillRequest) -> Self {
+        Self {
+            payment_id: r.payment_id,
+            bill_id: r.bill_id,
+            vendor_id: r.vendor_id,
+            date: r.date,
+            amount: r.amount,
+            pay_from_account: r.pay_from_account,
+            reference: r.reference,
+            payment_method: None,
+            issue_check: false,
+            check_number: None,
+            sign_off: r.sign_off,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordVendorCreditRequest {
     pub credit_id: String,
@@ -1407,10 +1451,18 @@ pub fn record_vendor_bill(
 }
 
 /// Pays all or part of an open vendor bill from any Bank or Business Credit Card account.
-/// Idempotent by `payment_id`.
+/// Idempotent by `payment_id`. Accepts either [`PayBillRequest`] or [`PayBillV2Request`].
 pub fn pay_vendor_bill(
     ws: &BooksWorkspace,
-    req: PayBillRequest,
+    req: impl Into<PayBillV2Request>,
+) -> ErpResult<SubledgerSettlementPosting> {
+    pay_vendor_bill_v2(ws, req.into())
+}
+
+/// Concrete-typed v2 bill payment entry point supporting optional linked Check Register recording.
+pub fn pay_vendor_bill_v2(
+    ws: &BooksWorkspace,
+    req: PayBillV2Request,
 ) -> ErpResult<SubledgerSettlementPosting> {
     let actor = req
         .sign_off
@@ -1527,10 +1579,11 @@ pub fn pay_vendor_bill(
     }
 
     let engine = build_finance_engine(ws)?;
+    let pay_acct_code = pay_acct.code.clone();
     let ap_req = ApPaymentRequest {
         payment_id: pay_id.to_string(),
         company: ws.company().clone(),
-        invoice_id: internal_id,
+        invoice_id: internal_id.clone(),
         payment_date: req.date,
         amount: round_ccy(req.amount, ws.currency()),
         currency: ws.currency(),
@@ -1542,7 +1595,47 @@ pub fn pay_vendor_bill(
             req.reference.trim().to_string()
         },
     };
-    engine.post_ap_payment(ws.store(), &actor, &ap_req)
+    let posted = engine.post_ap_payment(ws.store(), &actor, &ap_req)?;
+
+    let should_issue_check = req.issue_check
+        || req
+            .payment_method
+            .as_deref()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("check"));
+    if should_issue_check {
+        let bill_meta = list_vendor_bills(ws, NaiveDate::MAX)?
+            .bills
+            .into_iter()
+            .find(|b| b.internal_bill_id == internal_id);
+        let payee_vendor_id = bill_meta
+            .as_ref()
+            .map(|b| b.vendor_id.clone())
+            .or_else(|| req.vendor_id.clone());
+        let payee_name = bill_meta
+            .as_ref()
+            .map(|b| b.vendor_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| payee_vendor_id.clone().unwrap_or_else(|| "Vendor".to_string()));
+        let bill_label = bill_meta
+            .as_ref()
+            .map(|b| b.printed_reference.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| req.bill_id.clone());
+        crate::checks::record_linked_bill_payment_check(
+            ws,
+            &actor.id,
+            pay_acct_code,
+            req.date,
+            req.check_number.as_deref(),
+            payee_vendor_id,
+            payee_name,
+            format!("Bill payment {} ({})", bill_label, pay_id),
+            internal_id,
+            posted.settled_amount,
+            posted.journal.entry.id.clone(),
+        )?;
+    }
+    Ok(posted)
 }
 
 /// Records a vendor credit note and optionally applies it to an open bill.
@@ -1809,7 +1902,7 @@ pub fn list_vendor_bills(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Ven
     })
 }
 
-fn resolve_bill_internal_id(
+pub(crate) fn resolve_bill_internal_id(
     ws: &BooksWorkspace,
     bill_id: &str,
     vendor_id: Option<&str>,

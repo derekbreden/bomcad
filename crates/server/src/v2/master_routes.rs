@@ -211,26 +211,36 @@ fn extract_put_version_and_payload(
     Ok((expected_version, payload))
 }
 
+fn extract_optional_version(
+    headers: &HeaderMap,
+    query: &VersionQuery,
+    body: &[u8],
+) -> Result<Option<u64>, ApiV2Err> {
+    if let Some(v) = query.expected_version {
+        return Ok(Some(v));
+    }
+    if !body.is_empty() {
+        let parsed: VersionBody = parse_json_body(body)?;
+        if let Some(v) = parsed.expected_version {
+            return Ok(Some(v));
+        }
+    }
+    if let Some(v) = parse_if_match_version(headers) {
+        return Ok(Some(v));
+    }
+    Ok(None)
+}
+
 fn extract_delete_version(
     headers: &HeaderMap,
     query: &VersionQuery,
     body: &[u8],
 ) -> Result<u64, ApiV2Err> {
-    if let Some(v) = query.expected_version {
-        return Ok(v);
-    }
-    if !body.is_empty() {
-        let parsed: VersionBody = parse_json_body(body)?;
-        if let Some(v) = parsed.expected_version {
-            return Ok(v);
-        }
-    }
-    if let Some(v) = parse_if_match_version(headers) {
-        return Ok(v);
-    }
-    Err(ApiV2Err::validation(
-        "missing required expected_version for optimistic concurrency archive/restore",
-    ))
+    extract_optional_version(headers, query, body)?.ok_or_else(|| {
+        ApiV2Err::validation(
+            "missing required expected_version for optimistic concurrency archive/restore",
+        )
+    })
 }
 
 fn create_typed<T: MasterEntity>(
@@ -408,6 +418,7 @@ fn publish_master_write(
     state.publish_tenant_event(
         tenant,
         json!({
+            "kind": "master.changed",
             "event": "master.changed",
             "tenant": tenant,
             "action": action,
@@ -579,11 +590,13 @@ pub async fn archive_master_entity(
         "entity_kind": kind,
         "id": id,
         "status": "archived",
+        "archived": true,
         "version": new_version,
     }))
 }
 
-/// `POST /api/v2/tenants/{tenant}/master/{kind}/{id}/restore` — restores an archived entity with CAS `expected_version`.
+/// `POST /api/v2/tenants/{tenant}/master/{kind}/{id}/restore` — restores a soft-deleted (archived)
+/// entity cleanly, enforcing CAS `expected_version` (`409 CONFLICT` on mismatch) whenever supplied.
 pub async fn restore_master_entity(
     State(state): State<Arc<V2State>>,
     headers: HeaderMap,
@@ -595,20 +608,34 @@ pub async fn restore_master_entity(
     require_master_write_role(&principal)?;
     let kind = parse_entity_slug(&kind_slug)
         .ok_or_else(|| ApiV2Err::not_found(format!("unknown master entity kind '{kind_slug}'")))?;
-    let expected_version = extract_delete_version(&headers, &version_query, &body)?;
+    let supplied_version = extract_optional_version(&headers, &version_query, &body)?;
     let db = state
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
 
-    let (new_version, company_str) = db
+    let (new_version, company_str, restored_status) = db
         .with_writer_tx(|tx| {
-            let mut company_str = String::new();
-            if let Some(existing) = MasterStore::get_raw(tx, kind, &id)? {
-                principal.authorize(&existing.company, Permission::ManageMasterData)?;
-                company_str = existing.company.as_str().to_string();
-            }
-            let ver = MasterStore::restore(tx, kind, &id, expected_version)?;
-            Ok((ver, company_str))
+            let existing = MasterStore::get_raw(tx, kind, &id)?
+                .ok_or_else(|| bomcad_erp_core::ErpError::NotFound(format!("{kind}:{id}")))?;
+            principal.authorize(&existing.company, Permission::ManageMasterData)?;
+            let company_str = existing.company.as_str().to_string();
+            let target_version = match supplied_version {
+                Some(v) => v,
+                None => {
+                    if existing.status != "archived" {
+                        return Err(bomcad_erp_core::ErpError::Validation(format!(
+                            "{kind}:{id} is not archived (current status: '{}')",
+                            existing.status
+                        )));
+                    }
+                    existing.version
+                }
+            };
+            let ver = MasterStore::restore(tx, kind, &id, target_version)?;
+            let status = MasterStore::get_raw(tx, kind, &id)?
+                .map(|r| r.status)
+                .unwrap_or_else(|| "active".to_string());
+            Ok((ver, company_str, status))
         })
         .map_err(map_erp_err_v2)?;
 
@@ -627,6 +654,8 @@ pub async fn restore_master_entity(
         "entity_kind": kind,
         "id": id,
         "restored": true,
+        "archived": false,
+        "status": restored_status,
         "version": new_version,
     }))
 }
@@ -979,4 +1008,134 @@ pub async fn next_sequence_number(
         "prefix": prefix,
         "number": number,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, Request, StatusCode, header};
+    use tower::ServiceExt;
+
+    use crate::v2::v2_router;
+
+    async fn call_json(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        bearer: &str,
+        body: Option<&Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        let req_body = match body {
+            Some(v) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(serde_json::to_vec(v).unwrap())
+            }
+            None => Body::empty(),
+        };
+        let resp = app
+            .clone()
+            .oneshot(builder.body(req_body).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn master_restore_soft_deleted_entity_enforces_occ_and_restores_to_active_list() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "restore-co",
+                "company_code": "RST1",
+                "legal_name": "Restore Test Co"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let (st_c, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/restore-co/master/customers",
+            &owner_tok,
+            Some(&json!({
+                "id": "CUST-RST-1",
+                "company": "RST1",
+                "code": "C-RST-1",
+                "name": "Restoreable Customer"
+            })),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::CREATED);
+
+        // Archive at v1 -> v2
+        let (st_a, arch) = call_json(
+            &app,
+            Method::DELETE,
+            "/api/v2/tenants/restore-co/master/customers/CUST-RST-1?expected_version=1",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_a, StatusCode::OK, "{arch}");
+        assert_eq!(arch["data"]["archived"], true);
+        assert_eq!(arch["data"]["version"], 2);
+
+        // Stale restore at v1 -> 409 CONFLICT
+        let (st_stale, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/restore-co/master/customers/CUST-RST-1/restore",
+            &owner_tok,
+            Some(&json!({ "expected_version": 1 })),
+        )
+        .await;
+        assert_eq!(st_stale, StatusCode::CONFLICT);
+
+        // Valid restore at v2 -> 200 OK, v3, back in active list
+        let (st_r, restored) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/restore-co/master/customers/CUST-RST-1/restore",
+            &owner_tok,
+            Some(&json!({ "expected_version": 2 })),
+        )
+        .await;
+        assert_eq!(st_r, StatusCode::OK, "{restored}");
+        assert_eq!(restored["data"]["restored"], true);
+        assert_eq!(restored["data"]["archived"], false);
+        assert_eq!(restored["data"]["version"], 3);
+
+        let (st_l, list_val) = call_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/restore-co/master/customers?company=RST1",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_l, StatusCode::OK);
+        assert!(
+            list_val["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == "CUST-RST-1" && item["version"] == 3)
+        );
+    }
 }

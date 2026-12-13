@@ -14,7 +14,8 @@ use bomcad_erp_core::{
 };
 
 use crate::accounts::{
-    build_finance_engine, load_accounts_catalog, require_active_account, small_biz_accounts,
+    AccountRole, build_finance_engine, load_accounts_catalog, require_active_account,
+    small_biz_accounts,
 };
 use crate::builds_sales::InvoiceLineInput;
 use crate::purchasing::company_party_info;
@@ -23,6 +24,10 @@ use crate::types::{
     round_ccy,
 };
 use crate::vault::BooksWorkspace;
+use bomcad_erp_core::CustomerId;
+use bomcad_master::{
+    CustomerProperty as MasterCustomerProperty, CustomerRecord as MasterCustomerRecord, MasterStore,
+};
 
 /// Default IRS standard mileage cost rate ($0.70/mile) for service job profitability.
 pub const DEFAULT_SERVICE_MILEAGE_RATE: &str = "0.70";
@@ -254,8 +259,11 @@ pub struct UpsertRecurringRouteRequest {
 #[serde(rename_all = "snake_case")]
 pub enum VisitStatus {
     Completed,
+    #[serde(alias = "rainout")]
     SkippedRain,
     SkippedLockedGate,
+    Skipped,
+    Rescheduled,
 }
 
 /// Optional add-on charge performed during a route visit (e.g. `$25.00 leaf haul-off`).
@@ -268,6 +276,63 @@ pub struct VisitAddOnLine {
     pub unit_price: Decimal,
     #[serde(default)]
     pub taxable: bool,
+}
+
+/// EPA / state commercial pesticide & turf chemical application record attached to a route visit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisitChemicalApplication {
+    pub product_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epa_reg_no: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_ingredient: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_per_1000_sqft: Option<String>,
+    #[serde(default, deserialize_with = "de_decimal_flex")]
+    pub total_applied_amount: Decimal,
+    #[serde(default = "default_chem_unit")]
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applicator_license_no: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_decimal_flex"
+    )]
+    pub wind_mph: Option<Decimal>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_decimal_flex"
+    )]
+    pub temp_f: Option<Decimal>,
+    #[serde(default)]
+    pub notes: String,
+}
+
+fn default_chem_unit() -> String {
+    "oz".to_string()
+}
+
+fn default_one_u32() -> u32 {
+    1
+}
+
+/// Proof-of-service photo attached to a route visit (`books.service.visits.attach_photo`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisitProofPhoto {
+    pub photo_id: String,
+    pub attachment_id: String,
+    #[serde(default)]
+    pub caption: String,
+    #[serde(default = "default_photo_kind")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_at: Option<String>,
+}
+
+fn default_photo_kind() -> String {
+    "after".to_string()
 }
 
 /// Recorded crew visit against a recurring route & property.
@@ -283,10 +348,16 @@ pub struct RouteVisit {
     pub add_on_lines: Vec<VisitAddOnLine>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crew_id: Option<String>,
+    #[serde(default = "default_one_u32")]
+    pub crew_headcount: u32,
     #[serde(default)]
     pub duration_minutes: u32,
     #[serde(default, with = "rust_decimal::serde::str")]
     pub mileage: Decimal,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chemical_applications: Vec<VisitChemicalApplication>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub photos: Vec<VisitProofPhoto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,6 +384,94 @@ pub struct RecordRouteVisitRequest {
     pub notes: Option<String>,
     #[serde(default)]
     pub sign_off: ActionSignOff,
+}
+
+/// Extended v2 route visit request supporting crew headcount, EPA chemical application logs,
+/// and proof-of-service photos (backward-compatible superset of [`RecordRouteVisitRequest`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordRouteVisitV2Request {
+    pub visit_id: String,
+    pub route_id: String,
+    pub visit_date: NaiveDate,
+    pub status: VisitStatus,
+    #[serde(default)]
+    pub add_on_lines: Vec<VisitAddOnLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crew_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crew_headcount: Option<u32>,
+    #[serde(default)]
+    pub duration_minutes: u32,
+    #[serde(default, deserialize_with = "de_decimal_flex")]
+    pub mileage: Decimal,
+    #[serde(default)]
+    pub chemical_applications: Vec<VisitChemicalApplication>,
+    #[serde(default)]
+    pub photos: Vec<VisitProofPhoto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+impl From<RecordRouteVisitRequest> for RecordRouteVisitV2Request {
+    fn from(r: RecordRouteVisitRequest) -> Self {
+        Self {
+            visit_id: r.visit_id,
+            route_id: r.route_id,
+            visit_date: r.visit_date,
+            status: r.status,
+            add_on_lines: r.add_on_lines,
+            crew_id: r.crew_id,
+            crew_headcount: None,
+            duration_minutes: r.duration_minutes,
+            mileage: r.mileage,
+            chemical_applications: Vec::new(),
+            photos: Vec::new(),
+            notes: r.notes,
+            sign_off: r.sign_off,
+        }
+    }
+}
+
+/// Request to attach a proof-of-service photo to an existing route visit (`books.service.visits.attach_photo`).
+/// Supports both C7 direct base64 upload (`filename`, `mime_type`, `content_base64`) and linking an existing `attachment_id`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachVisitPhotoRequest {
+    pub visit_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_base64: Option<String>,
+    #[serde(default)]
+    pub caption: String,
+    #[serde(default = "default_photo_kind")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_at: Option<String>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+/// Flattened EPA / state commercial chemical applicator log row across route visits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChemicalLogEntry {
+    pub visit_id: String,
+    pub visit_date: NaiveDate,
+    pub customer_id: String,
+    pub customer_name: String,
+    pub property_id: String,
+    pub property_label: String,
+    pub property_address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crew_id: Option<String>,
+    pub application: VisitChemicalApplication,
 }
 
 /// Batch invoicing selector mode.
@@ -421,8 +580,26 @@ pub struct JobProfitabilityRow {
     pub gross_margin_pct: Option<String>,
 }
 
+/// Neighborhood / ZIP code profitability rollup for route density optimization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeighborhoodProfitabilityRow {
+    pub area_key: String,
+    pub property_count: usize,
+    pub completed_visits: usize,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_mileage: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub revenue: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_cost: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub gross_profit: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gross_margin_pct: Option<String>,
+}
+
 /// Service job / customer / property profitability report comparing revenue vs direct expenses,
-/// crew labor cost, and mileage cost.
+/// crew labor cost (GL payroll pool when posted, else standard hourly rate), and fuel/mileage cost.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobProfitabilityReport {
     pub from: NaiveDate,
@@ -431,7 +608,15 @@ pub struct JobProfitabilityReport {
     pub crew_hourly_rate_used: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub mileage_rate_used: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub gl_direct_labor_pool: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub gl_fuel_pool: Decimal,
+    #[serde(default = "default_cost_source")]
+    pub cost_source: String,
     pub rows: Vec<JobProfitabilityRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub neighborhood_rollups: Vec<NeighborhoodProfitabilityRow>,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_revenue: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
@@ -449,6 +634,16 @@ pub struct JobProfitabilityReport {
     pub total_gross_profit: Decimal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overall_margin_pct: Option<String>,
+}
+
+fn default_cost_source() -> String {
+    "standard_rates".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RouteVisitPhotoAttachedPayload {
+    visit_id: String,
+    photo: VisitProofPhoto,
 }
 
 /// Exact payload schema expected by `builds_sales::list_customer_invoices` (`books.invoice_recorded`).
@@ -505,7 +700,21 @@ pub fn upsert_service_customer(
         ));
     }
     let catalog = load_accounts_catalog(ws)?;
-    let rev_acct = require_active_account(&catalog, &req.default_revenue_account)?;
+    let requested_rev = req.default_revenue_account.trim();
+    let resolved_rev_code = if catalog.contains_key(&AccountCode::from(requested_rev)) {
+        requested_rev.to_string()
+    } else if requested_rev.is_empty() || requested_rev == small_biz_accounts::SERVICE_REVENUE {
+        crate::accounts::resolve_account_in_catalog(
+            &catalog,
+            AccountRole::Revenue,
+            small_biz_accounts::SERVICE_REVENUE,
+        )
+        .as_str()
+        .to_string()
+    } else {
+        requested_rev.to_string()
+    };
+    let rev_acct = require_active_account(&catalog, &resolved_rev_code)?;
 
     let mut seen_props = BTreeSet::new();
     let mut norm_props = Vec::with_capacity(req.properties.len());
@@ -594,7 +803,60 @@ pub fn upsert_service_customer(
         serde_json::to_value(&customer)?,
     );
     ws.store().append(&[ev])?;
+    sync_service_customer_to_master(ws, &customer);
     Ok(customer)
+}
+
+fn sync_service_customer_to_master(ws: &BooksWorkspace, cust: &ServiceCustomer) {
+    let Some(tenant_db) = ws.tenant_db() else {
+        return;
+    };
+    let props: Vec<MasterCustomerProperty> = cust
+        .properties
+        .iter()
+        .map(|p| MasterCustomerProperty {
+            property_id: p.property_id.clone(),
+            label: p.label.clone(),
+            street: p.street.clone(),
+            city: p.city.clone(),
+            state: p.state.clone(),
+            postal_code: p.postal_code.clone(),
+            lot_sqft: p.lot_sqft,
+            gate_code: p.gate_code.clone(),
+            dog_warning: p.dog_warning,
+            mowing_height_in: p.mowing_height_in,
+            tax_zone: p.tax_zone.clone(),
+            notes: p.notes.clone(),
+        })
+        .collect();
+    let rec = MasterCustomerRecord {
+        id: CustomerId::new(cust.customer_id.clone()),
+        company: ws.company().clone(),
+        code: cust.customer_id.clone(),
+        name: cust.name.clone(),
+        email: cust.email.clone(),
+        phone: cust.phone.clone(),
+        sms_opt_in: cust.sms_opt_in,
+        billing_address: None,
+        shipping_address: None,
+        payment_terms_days: cust.payment_terms_days,
+        credit_limit: None,
+        tax_exempt: cust.tax_exempt,
+        exemption_cert_no: cust.exemption_cert_no.clone(),
+        saved_payment_ref: None,
+        properties: props,
+    };
+    let _ = tenant_db.with_writer_tx(|tx| {
+        match MasterStore::get::<MasterCustomerRecord>(tx, &cust.customer_id)? {
+            Some(existing) => {
+                let _ = MasterStore::update(tx, &rec, existing.version)?;
+            }
+            None => {
+                let _ = MasterStore::create(tx, &rec)?;
+            }
+        }
+        Ok(())
+    });
 }
 
 /// Lists all persisted local service customers ordered by `customer_id`.
@@ -779,11 +1041,20 @@ pub fn list_recurring_routes(ws: &BooksWorkspace) -> ErpResult<Vec<RecurringRout
     Ok(latest.into_values().collect())
 }
 
-/// Records a crew route visit (`Completed`, `SkippedRain`, or `SkippedLockedGate`), optional
-/// add-on line items (e.g. `$25.00 leaf haul-off`), crew ID, duration minutes, and mileage.
+/// Records a crew route visit (`Completed`, `SkippedRain`/`rainout`, `SkippedLockedGate`,
+/// `Skipped`, or `Rescheduled`), optional add-ons, crew headcount, EPA chemical applications,
+/// duration, mileage, and proof photos. Accepts [`RecordRouteVisitRequest`] or [`RecordRouteVisitV2Request`].
 pub fn record_route_visit(
     ws: &BooksWorkspace,
-    req: RecordRouteVisitRequest,
+    req: impl Into<RecordRouteVisitV2Request>,
+) -> ErpResult<RouteVisit> {
+    record_route_visit_v2(ws, req.into())
+}
+
+/// Concrete-typed v2 entry point supporting crew headcount, EPA chemical applications, and photos.
+pub fn record_route_visit_v2(
+    ws: &BooksWorkspace,
+    req: RecordRouteVisitV2Request,
 ) -> ErpResult<RouteVisit> {
     let actor = req
         .sign_off
@@ -826,6 +1097,24 @@ pub fn record_route_visit(
         });
     }
 
+    let mut norm_chems = Vec::with_capacity(req.chemical_applications.len());
+    for mut ch in req.chemical_applications {
+        ch.product_name = ch.product_name.trim().to_string();
+        if ch.product_name.is_empty() {
+            return Err(ErpError::Validation(
+                "chemical application product_name must not be empty".into(),
+            ));
+        }
+        if ch.total_applied_amount < Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "chemical total_applied_amount cannot be negative".into(),
+            ));
+        }
+        ch.unit = ch.unit.trim().to_string();
+        ch.notes = ch.notes.trim().to_string();
+        norm_chems.push(ch);
+    }
+
     let visit = RouteVisit {
         visit_id: visit_id.to_string(),
         route_id: route.route_id,
@@ -841,8 +1130,11 @@ pub fn record_route_visit(
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or(route.assigned_crew_id),
+        crew_headcount: req.crew_headcount.unwrap_or(1).max(1),
         duration_minutes: req.duration_minutes,
         mileage: req.mileage.round_dp(2),
+        chemical_applications: norm_chems,
+        photos: req.photos,
         notes: req
             .notes
             .as_deref()
@@ -887,7 +1179,172 @@ pub fn record_route_visit(
     Ok(visit)
 }
 
-/// Lists all recorded route visits with live billing status (`billed_invoice_id` / `batch_id`).
+/// Attaches a proof-of-service photo (direct base64 upload per C7 or existing attachment ID)
+/// to an existing route visit.
+pub fn attach_visit_photo(
+    ws: &BooksWorkspace,
+    req: AttachVisitPhotoRequest,
+) -> ErpResult<RouteVisit> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.service.visits.attach_photo")?;
+    let visit_id = req.visit_id.trim();
+    if visit_id.is_empty() {
+        return Err(ErpError::Validation("visit_id must not be empty".into()));
+    }
+    let mut visit = list_route_visits(ws)?
+        .into_iter()
+        .find(|v| v.visit_id == visit_id)
+        .ok_or_else(|| ErpError::NotFound(format!("route visit '{visit_id}' not found")))?;
+
+    let attachment_id = if let Some(raw_b64) = req
+        .content_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(raw_b64)
+            .map_err(|e| ErpError::Validation(format!("invalid photo content_base64: {e}")))?;
+        if bytes.is_empty() {
+            return Err(ErpError::Validation(
+                "photo content_base64 decoded to empty bytes".into(),
+            ));
+        }
+        let filename = req
+            .filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("visit-proof.jpg");
+        let mime_type = req
+            .mime_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("image/jpeg");
+        ws.store_attachment(filename, mime_type, &bytes)?
+            .attachment_id
+    } else if let Some(att) = req
+        .attachment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        att.to_string()
+    } else {
+        return Err(ErpError::Validation(
+            "attach_visit_photo requires content_base64 (with filename/mime_type) or attachment_id"
+                .into(),
+        ));
+    };
+
+    let photo_id = req
+        .photo_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("PHOTO-{}-{}", visit_id, visit.photos.len() + 1));
+
+    if visit
+        .photos
+        .iter()
+        .any(|p| p.photo_id == photo_id || p.attachment_id == attachment_id)
+    {
+        return Ok(visit);
+    }
+
+    let photo = VisitProofPhoto {
+        photo_id,
+        attachment_id,
+        caption: req.caption.trim().to_string(),
+        kind: if req.kind.trim().is_empty() {
+            "after".to_string()
+        } else {
+            req.kind.trim().to_ascii_lowercase()
+        },
+        taken_at: req
+            .taken_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+    };
+    let payload = RouteVisitPhotoAttachedPayload {
+        visit_id: visit_id.to_string(),
+        photo: photo.clone(),
+    };
+    let ev = EventEnvelope::new(
+        ws.company().clone(),
+        None,
+        &actor.id,
+        BOOKS_WRITER_ID,
+        "books_route_visit",
+        visit_id,
+        "books.route_visit_photo_attached",
+        serde_json::to_value(&payload)?,
+    )
+    .with_occurred_at(date_to_utc(visit.visit_date));
+    ws.store().append(&[ev])?;
+    visit.photos.push(photo);
+    Ok(visit)
+}
+
+/// Lists all recorded EPA / commercial turf chemical applications across route visits.
+pub fn list_chemical_applications(
+    ws: &BooksWorkspace,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+) -> ErpResult<Vec<ChemicalLogEntry>> {
+    let customers: BTreeMap<String, ServiceCustomer> = list_service_customers(ws)?
+        .into_iter()
+        .map(|c| (c.customer_id.clone(), c))
+        .collect();
+    let visits = list_route_visits(ws)?;
+    let mut out = Vec::new();
+    for v in visits {
+        if from.is_some_and(|f| v.visit_date < f) || to.is_some_and(|t| v.visit_date > t) {
+            continue;
+        }
+        if v.chemical_applications.is_empty() {
+            continue;
+        }
+        let cust = customers.get(&v.customer_id);
+        let prop = cust.and_then(|c| c.properties.iter().find(|p| p.property_id == v.property_id));
+        let cname = cust
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| v.customer_id.clone());
+        let plabel = prop
+            .map(|p| p.label.clone())
+            .unwrap_or_else(|| v.property_id.clone());
+        let paddr = prop
+            .map(|p| {
+                format!("{}, {}, {} {}", p.street, p.city, p.state, p.postal_code)
+                    .trim_matches(|c| c == ',' || c == ' ')
+                    .to_string()
+            })
+            .unwrap_or_default();
+        for app in v.chemical_applications {
+            out.push(ChemicalLogEntry {
+                visit_id: v.visit_id.clone(),
+                visit_date: v.visit_date,
+                customer_id: v.customer_id.clone(),
+                customer_name: cname.clone(),
+                property_id: v.property_id.clone(),
+                property_label: plabel.clone(),
+                property_address: paddr.clone(),
+                crew_id: v.crew_id.clone(),
+                application: app,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Lists all recorded route visits with live billing status (`billed_invoice_id` / `batch_id`)
+/// and attached proof-of-service photos.
 pub fn list_route_visits(ws: &BooksWorkspace) -> ErpResult<Vec<RouteVisit>> {
     let mut events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
@@ -909,6 +1366,15 @@ pub fn list_route_visits(ws: &BooksWorkspace) -> ErpResult<Vec<RouteVisit>> {
                 {
                     v.billed_invoice_id = Some(b.invoice_id);
                     v.batch_id = Some(b.batch_id);
+                }
+            }
+            "books.route_visit_photo_attached" => {
+                if let Ok(p) = serde_json::from_value::<RouteVisitPhotoAttachedPayload>(ev.payload)
+                    && let Some(v) = map.get_mut(&p.visit_id)
+                {
+                    if !v.photos.iter().any(|x| x.photo_id == p.photo.photo_id) {
+                        v.photos.push(p.photo);
+                    }
                 }
             }
             _ => {}
@@ -1420,9 +1886,7 @@ pub fn job_profitability_report(
     from: NaiveDate,
     to: NaiveDate,
 ) -> ErpResult<JobProfitabilityReport> {
-    let crew_rate = DEFAULT_CREW_HOURLY_RATE.parse::<Decimal>().unwrap();
-    let mile_rate = DEFAULT_SERVICE_MILEAGE_RATE.parse::<Decimal>().unwrap();
-    job_profitability_report_with_rates(ws, from, to, crew_rate, mile_rate)
+    job_profitability_report_inner(ws, from, to, None, None)
 }
 
 /// Computes job/customer/property profitability with explicit crew hourly and per-mile cost rates.
@@ -1433,6 +1897,20 @@ pub fn job_profitability_report_with_rates(
     crew_hourly_rate: Decimal,
     mileage_rate: Decimal,
 ) -> ErpResult<JobProfitabilityReport> {
+    job_profitability_report_inner(ws, from, to, Some(crew_hourly_rate), Some(mileage_rate))
+}
+
+fn job_profitability_report_inner(
+    ws: &BooksWorkspace,
+    from: NaiveDate,
+    to: NaiveDate,
+    crew_hourly_rate_override: Option<Decimal>,
+    mileage_rate_override: Option<Decimal>,
+) -> ErpResult<JobProfitabilityReport> {
+    let crew_hourly_rate = crew_hourly_rate_override
+        .unwrap_or_else(|| DEFAULT_CREW_HOURLY_RATE.parse::<Decimal>().unwrap());
+    let mileage_rate = mileage_rate_override
+        .unwrap_or_else(|| DEFAULT_SERVICE_MILEAGE_RATE.parse::<Decimal>().unwrap());
     if from > to {
         return Err(ErpError::Validation(format!(
             "job_profitability_report 'from' date ({from}) cannot exceed 'to' date ({to})"
@@ -1449,12 +1927,23 @@ pub fn job_profitability_report_with_rates(
         .into_iter()
         .map(|c| (c.customer_id.clone(), c))
         .collect();
-    let mut prop_to_customer: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+    let mut prop_to_customer: BTreeMap<String, (String, String, String, String)> = BTreeMap::new();
     for c in customers.values() {
         for p in &c.properties {
+            let area = if !p.postal_code.trim().is_empty() {
+                if !p.city.trim().is_empty() {
+                    format!("{} ({})", p.city.trim(), p.postal_code.trim())
+                } else {
+                    p.postal_code.trim().to_string()
+                }
+            } else if !p.city.trim().is_empty() {
+                p.city.trim().to_string()
+            } else {
+                "Unassigned Area".to_string()
+            };
             prop_to_customer.insert(
                 p.property_id.clone(),
-                (c.customer_id.clone(), c.name.clone(), p.label.clone()),
+                (c.customer_id.clone(), c.name.clone(), p.label.clone(), area),
             );
         }
     }
@@ -1483,9 +1972,11 @@ pub fn job_profitability_report_with_rates(
         property_id: Option<String>,
         property_or_job_label: String,
         job_id: Option<String>,
+        area_key: String,
         completed_visits: usize,
         skipped_visits: usize,
         duration_minutes: u32,
+        crew_weighted_minutes: u64,
         mileage: Decimal,
         revenue: Decimal,
         direct_expenses: Decimal,
@@ -1498,13 +1989,14 @@ pub fn job_profitability_report_with_rates(
      -> String {
         let key = format!("PROP:{prop_id}");
         map.entry(key.clone()).or_insert_with(|| {
-            if let Some((cid, cname, plabel)) = prop_to_customer.get(prop_id) {
+            if let Some((cid, cname, plabel, area)) = prop_to_customer.get(prop_id) {
                 Acc {
                     customer_id: Some(cid.clone()),
                     customer_name: cname.clone(),
                     property_id: Some(prop_id.to_string()),
                     property_or_job_label: plabel.clone(),
                     job_id: None,
+                    area_key: area.clone(),
                     ..Default::default()
                 }
             } else {
@@ -1518,6 +2010,7 @@ pub fn job_profitability_report_with_rates(
                     property_id: Some(prop_id.to_string()),
                     property_or_job_label: prop_id.to_string(),
                     job_id: None,
+                    area_key: "Unassigned Area".to_string(),
                     ..Default::default()
                 }
             }
@@ -1525,7 +2018,7 @@ pub fn job_profitability_report_with_rates(
         key
     };
 
-    // 1. Visits in window -> completed/skipped counts, crew duration, mileage.
+    // 1. Visits in window -> completed/skipped counts, crew duration, headcount-weighted minutes, mileage.
     for v in &visits {
         if v.visit_date < from || v.visit_date > to {
             continue;
@@ -1534,9 +2027,13 @@ pub fn job_profitability_report_with_rates(
         let acc = rows_map.get_mut(&key).unwrap();
         match v.status {
             VisitStatus::Completed => acc.completed_visits += 1,
-            VisitStatus::SkippedRain | VisitStatus::SkippedLockedGate => acc.skipped_visits += 1,
+            VisitStatus::SkippedRain
+            | VisitStatus::SkippedLockedGate
+            | VisitStatus::Skipped
+            | VisitStatus::Rescheduled => acc.skipped_visits += 1,
         }
         acc.duration_minutes += v.duration_minutes;
+        acc.crew_weighted_minutes += (v.duration_minutes as u64) * (v.crew_headcount.max(1) as u64);
         acc.mileage += v.mileage;
     }
 
@@ -1564,7 +2061,11 @@ pub fn job_profitability_report_with_rates(
         }
     }
 
-    // 3. Direct GL expenses & additional dimension-tagged revenue in window (from checks, bank splits, receipts, JEs).
+    // 3. Direct GL expenses & additional dimension-tagged revenue in window, PLUS untagged GL
+    //    direct labor (Payroll / 5300) and fuel (Fuel / 6400) pools for GL-backed cost allocation.
+    let mut gl_direct_labor_pool = Decimal::ZERO;
+    let mut gl_fuel_pool = Decimal::ZERO;
+
     for je in &all_journals {
         if je.posting_date < from || je.posting_date > to {
             continue;
@@ -1573,8 +2074,8 @@ pub fn job_profitability_report_with_rates(
             continue;
         }
         for line in &je.lines {
-            let acct_type = catalog
-                .get(&line.account)
+            let acct_info = catalog.get(&line.account);
+            let acct_type = acct_info
                 .map(|a| a.account_type)
                 .unwrap_or_else(|| engine.coa().classify(&line.account));
             if !matches!(acct_type, AccountType::Expense | AccountType::Revenue) {
@@ -1617,6 +2118,7 @@ pub fn job_profitability_report_with_rates(
                         property_id: None,
                         property_or_job_label: jid.to_string(),
                         job_id: Some(jid.to_string()),
+                        area_key: "Direct Jobs".to_string(),
                         ..Default::default()
                     });
                     Some(key)
@@ -1636,9 +2138,53 @@ pub fn job_profitability_report_with_rates(
                     }
                     _ => {}
                 }
+            } else if acct_type == AccountType::Expense {
+                let net_exp = line.functional_debit - line.functional_credit;
+                if net_exp > Decimal::ZERO {
+                    let role = acct_info.map(|a| a.role);
+                    if role == Some(AccountRole::Payroll)
+                        || line.account.as_str() == bomcad_erp_core::accounts::PAYROLL_EXPENSE
+                    {
+                        gl_direct_labor_pool += net_exp;
+                    } else if role == Some(AccountRole::Fuel)
+                        || line.account.as_str() == bomcad_erp_core::accounts::FUEL_OIL_EXPENSE
+                    {
+                        gl_fuel_pool += net_exp;
+                    }
+                }
             }
         }
     }
+
+    gl_direct_labor_pool = round_ccy(gl_direct_labor_pool, ccy);
+    gl_fuel_pool = round_ccy(gl_fuel_pool, ccy);
+
+    let total_weighted_minutes: u64 = rows_map.values().map(|a| a.crew_weighted_minutes).sum();
+    let total_route_mileage: Decimal = rows_map.values().map(|a| a.mileage).sum();
+
+    let use_gl_labor = crew_hourly_rate_override.is_none()
+        && gl_direct_labor_pool > Decimal::ZERO
+        && total_weighted_minutes > 0;
+    let use_gl_fuel = mileage_rate_override.is_none()
+        && gl_fuel_pool > Decimal::ZERO
+        && total_route_mileage > Decimal::ZERO;
+
+    let effective_crew_rate = if use_gl_labor {
+        let total_hrs = Decimal::from(total_weighted_minutes) / Decimal::from(60);
+        round_ccy(gl_direct_labor_pool / total_hrs, ccy)
+    } else {
+        crew_hourly_rate
+    };
+    let effective_mileage_rate = if use_gl_fuel {
+        (gl_fuel_pool / total_route_mileage).round_dp(4)
+    } else {
+        mileage_rate
+    };
+    let cost_source = if use_gl_labor || use_gl_fuel {
+        "gl_actual_pools".to_string()
+    } else {
+        "standard_rates".to_string()
+    };
 
     let mut rows = Vec::with_capacity(rows_map.len());
     let mut total_revenue = Decimal::ZERO;
@@ -1649,12 +2195,34 @@ pub fn job_profitability_report_with_rates(
     let mut total_crew_cost = Decimal::ZERO;
     let mut total_cost = Decimal::ZERO;
 
+    #[derive(Default)]
+    struct AreaAcc {
+        property_count: usize,
+        completed_visits: usize,
+        mileage: Decimal,
+        revenue: Decimal,
+        total_cost: Decimal,
+    }
+    let mut area_map: BTreeMap<String, AreaAcc> = BTreeMap::new();
+
     for acc in rows_map.into_values() {
         let revenue = round_ccy(acc.revenue, ccy);
         let direct_expenses = round_ccy(acc.direct_expenses, ccy);
-        let mileage_cost = round_ccy(acc.mileage * mileage_rate, ccy);
-        let crew_hours = Decimal::from(acc.duration_minutes) / Decimal::from(60);
-        let crew_cost = round_ccy(crew_hours * crew_hourly_rate, ccy);
+        let mileage_cost = if use_gl_fuel {
+            round_ccy(gl_fuel_pool * acc.mileage / total_route_mileage, ccy)
+        } else {
+            round_ccy(acc.mileage * mileage_rate, ccy)
+        };
+        let crew_cost = if use_gl_labor {
+            round_ccy(
+                gl_direct_labor_pool * Decimal::from(acc.crew_weighted_minutes)
+                    / Decimal::from(total_weighted_minutes),
+                ccy,
+            )
+        } else {
+            let crew_hours = Decimal::from(acc.crew_weighted_minutes) / Decimal::from(60);
+            round_ccy(crew_hours * crew_hourly_rate, ccy)
+        };
         let row_total_cost = direct_expenses + mileage_cost + crew_cost;
         let gross_profit = revenue - row_total_cost;
         let gross_margin_pct = if revenue > Decimal::ZERO {
@@ -1664,6 +2232,13 @@ pub fn job_profitability_report_with_rates(
         } else {
             None
         };
+
+        let a_entry = area_map.entry(acc.area_key).or_default();
+        a_entry.property_count += 1;
+        a_entry.completed_visits += acc.completed_visits;
+        a_entry.mileage += acc.mileage;
+        a_entry.revenue += revenue;
+        a_entry.total_cost += row_total_cost;
 
         total_revenue += revenue;
         total_direct_expenses += direct_expenses;
@@ -1700,6 +2275,30 @@ pub fn job_profitability_report_with_rates(
             .then(a.job_id.cmp(&b.job_id))
     });
 
+    let neighborhood_rollups: Vec<NeighborhoodProfitabilityRow> = area_map
+        .into_iter()
+        .map(|(area_key, a)| {
+            let gp = a.revenue - a.total_cost;
+            let margin = if a.revenue > Decimal::ZERO {
+                let pct = (gp / a.revenue * Decimal::from(100))
+                    .round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven);
+                Some(format!("{pct:.2}%"))
+            } else {
+                None
+            };
+            NeighborhoodProfitabilityRow {
+                area_key,
+                property_count: a.property_count,
+                completed_visits: a.completed_visits,
+                total_mileage: a.mileage,
+                revenue: a.revenue,
+                total_cost: a.total_cost,
+                gross_profit: gp,
+                gross_margin_pct: margin,
+            }
+        })
+        .collect();
+
     let total_gross_profit = total_revenue - total_cost;
     let overall_margin_pct = if total_revenue > Decimal::ZERO {
         let pct = (total_gross_profit / total_revenue * Decimal::from(100))
@@ -1712,9 +2311,13 @@ pub fn job_profitability_report_with_rates(
     Ok(JobProfitabilityReport {
         from,
         to,
-        crew_hourly_rate_used: crew_hourly_rate,
-        mileage_rate_used: mileage_rate,
+        crew_hourly_rate_used: effective_crew_rate,
+        mileage_rate_used: effective_mileage_rate,
+        gl_direct_labor_pool,
+        gl_fuel_pool,
+        cost_source,
         rows,
+        neighborhood_rollups,
         total_revenue,
         total_direct_expenses,
         total_mileage,
@@ -1776,11 +2379,27 @@ fn resolve_tax_zone_rate(
         }
     }
 
-    // Fallback to built-in US 6-hub ZIP/state lookup if property has state + postal_code.
+    // Fallback to built-in 50-state+DC ZIP/state lookup + lawn-care service taxability evaluation.
     if let Some(p) = prop
         && !p.state.is_empty()
-        && !p.postal_code.is_empty()
     {
+        let taxability = bomcad_compliance::us_tax::evaluate_category_taxability(
+            &p.state,
+            bomcad_compliance::us_tax::TaxableCategory::LawnCareMaintenance,
+            false,
+        );
+        if !taxability.taxable {
+            return (
+                zone.or_else(|| Some(format!("{}-EXEMPT", p.state.to_ascii_uppercase()))),
+                Decimal::ZERO,
+                taxability.reason.unwrap_or_else(|| {
+                    format!(
+                        "Lawn care maintenance exempt in {}",
+                        p.state.to_ascii_uppercase()
+                    )
+                }),
+            );
+        }
         let table = bomcad_compliance::UsRateTable::with_default_hubs();
         if let Some(rule) = table.lookup(&p.state, &p.city, &p.postal_code) {
             let rate = rule.state_rate + rule.county_rate + rule.city_rate + rule.special_rate;
@@ -1801,11 +2420,18 @@ fn resolve_tax_zone_rate(
 
 fn builtin_tax_zone_rate(zone_upper: &str) -> Option<Decimal> {
     let s = match zone_upper {
-        "EXEMPT" | "NONTAXABLE" | "NONE" | "ZERO" => "0.00",
+        "EXEMPT" | "NONTAXABLE" | "NONE" | "ZERO" | "MO-EXEMPT" | "MO-KANSAS-CITY" | "MO-KC" => {
+            "0.00"
+        }
         "NE-OMAHA" | "NE-DOUGLAS" => "0.07",
         "NE-LINCOLN" => "0.0725",
+        "NE-WAHOO" => "0.075",
         "NE-SARPY" | "NE-BELLEVUE" | "NE-PAPILLION" => "0.055",
         "NE-STATE" => "0.055",
+        "KS-OVERLAND-PARK" => "0.091",
+        "KS-LEAWOOD" | "KS-SHAWNEE" => "0.096",
+        "KS-OLATHE" | "KS-LENEXA" => "0.09475",
+        "KS-STATE" => "0.065",
         "IA-COUNCIL-BLUFFS" => "0.07",
         "TX-AUSTIN" => "0.0825",
         "CA-LA" => "0.095",
@@ -2138,5 +2764,68 @@ mod tests {
         let updated_routes = list_recurring_routes(&ws).unwrap();
         let r1 = updated_routes.iter().find(|r| r.route_id == "ROUTE-001").unwrap();
         assert_eq!(r1.next_due_date, d(2026, 6, 19), "Weekly route must advance +7 days");
+
+        // Wave 1: Verify rainout alias, chemical applicator log, separate proof photo attachment (C7),
+        // and neighborhood/ZIP rollup on profitability!
+        let rainout_req: RecordRouteVisitV2Request = serde_json::from_value(serde_json::json!({
+            "visit_id": "VIS-RAIN-001",
+            "route_id": "ROUTE-001",
+            "customer_id": "SC-001",
+            "property_id": "PROP-001",
+            "visit_date": "2026-06-15",
+            "status": "rainout",
+            "crew_id": "CREW-1",
+            "crew_headcount": 2,
+            "duration_minutes": 10,
+            "mileage": "2.0",
+            "chemical_applications": [{
+                "product_name": "Barricade 4FL Pre-Emergent",
+                "epa_reg_no": "100-1139",
+                "rate_applied": "0.5 oz/1000 sqft",
+                "total_quantity": "4.0",
+                "unit": "fl_oz",
+                "target_pest": "Crabgrass",
+                "wind_mph": "6",
+                "temp_f": "74",
+                "applicator_license": "KS-3A-9941"
+            }],
+            "sign_off": { "confirmed": true, "actor_id": "owner" }
+        }))
+        .unwrap();
+        let rain_visit = record_route_visit_v2(&ws, rainout_req).unwrap();
+        assert_eq!(rain_visit.status, VisitStatus::SkippedRain);
+        assert_eq!(rain_visit.chemical_applications.len(), 1);
+
+        let chem_log = list_chemical_applications(&ws, Some(d(2026, 6, 1)), Some(d(2026, 6, 30))).unwrap();
+        assert_eq!(chem_log.len(), 1);
+        assert_eq!(chem_log[0].application.epa_reg_no.as_deref(), Some("100-1139"));
+
+        use base64::Engine as _;
+        let photo_visit = attach_visit_photo(
+            &ws,
+            AttachVisitPhotoRequest {
+                visit_id: "VIS-RAIN-001".into(),
+                photo_id: None,
+                attachment_id: None,
+                filename: Some("front-lawn-after.jpg".into()),
+                mime_type: Some("image/jpeg".into()),
+                content_base64: Some(
+                    base64::engine::general_purpose::STANDARD.encode(b"\xff\xd8\xff\xe0DEMO"),
+                ),
+                caption: "Wet turf rainout photo".into(),
+                kind: "after".into(),
+                taken_at: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(photo_visit.photos.len(), 1);
+        assert!(!photo_visit.photos[0].attachment_id.is_empty());
+
+        let prof2 = job_profitability_report(&ws, d(2026, 6, 1), d(2026, 6, 30)).unwrap();
+        assert!(
+            !prof2.neighborhood_rollups.is_empty(),
+            "Job profitability must include neighborhood/ZIP rollups"
+        );
     }
 }

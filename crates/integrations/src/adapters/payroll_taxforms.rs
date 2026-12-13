@@ -28,6 +28,59 @@ pub const ADP_PRODUCTION_BASE_URL: &str = "https://api.adp.com";
 /// IRS 1099-NEC / 1099-MISC statutory reporting threshold (`$600.00`).
 pub const IRS_1099_THRESHOLD_USD: i64 = 600;
 
+/// Normalizes an IRS payroll filing form label (`"941"` or `"943"`).
+fn normalize_payroll_form_label(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper == "943" || upper == "FORM 943" || upper == "FORM_943" || upper.contains("943") {
+        Some("943".to_string())
+    } else if upper == "941" || upper == "FORM 941" || upper == "FORM_941" || upper.contains("941") {
+        Some("941".to_string())
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn is_form_943_label(raw: &str) -> bool {
+    normalize_payroll_form_label(raw)
+        .as_deref()
+        .is_some_and(|s| s == "943")
+}
+
+/// Resolves canonical `(payroll_form, is_agricultural_form_943)` across raw provider payload,
+/// sync query override, adapter config defaults, and H-2A line flags.
+fn resolve_payroll_form_flags(
+    raw_form: Option<&str>,
+    raw_is_ag: bool,
+    query_form: Option<&str>,
+    query_is_ag: bool,
+    cfg_form: Option<&str>,
+    cfg_is_ag: bool,
+    lines: &[NormalizedPayrollLine],
+) -> (Option<String>, bool) {
+    let explicit_form = raw_form
+        .and_then(normalize_payroll_form_label)
+        .or_else(|| query_form.and_then(normalize_payroll_form_label))
+        .or_else(|| cfg_form.and_then(normalize_payroll_form_label));
+    let has_h2a = lines
+        .iter()
+        .any(|l| l.is_h2a_exempt || l.h2a_exempt_wages.is_some_and(|w| w > Decimal::ZERO));
+    let is_ag = raw_is_ag
+        || query_is_ag
+        || cfg_is_ag
+        || has_h2a
+        || explicit_form.as_deref().is_some_and(is_form_943_label);
+    let form = if is_ag {
+        Some("943".to_string())
+    } else {
+        Some(explicit_form.unwrap_or_else(|| "941".to_string()))
+    };
+    (form, is_ag)
+}
+
 /// Query parameters for fetching payroll runs from an external provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PayrollSyncQuery {
@@ -38,6 +91,51 @@ pub struct PayrollSyncQuery {
     pub end_date: Option<NaiveDate>,
     #[serde(default = "default_true")]
     pub processed_only: bool,
+    /// Optional IRS payroll filing form override (`"941"` quarterly or `"943"` annual agricultural).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payroll_form: Option<String>,
+    /// Marks synced payroll runs as IRS Form 943 agricultural payroll.
+    #[serde(default)]
+    pub is_agricultural_form_943: bool,
+}
+
+impl Default for PayrollSyncQuery {
+    fn default() -> Self {
+        Self {
+            company_id: String::new(),
+            start_date: None,
+            end_date: None,
+            processed_only: true,
+            payroll_form: None,
+            is_agricultural_form_943: false,
+        }
+    }
+}
+
+impl PayrollSyncQuery {
+    pub fn new(company_id: impl Into<String>) -> Self {
+        Self {
+            company_id: company_id.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_payroll_form(mut self, form: impl Into<String>) -> Self {
+        let f = form.into();
+        if is_form_943_label(&f) {
+            self.is_agricultural_form_943 = true;
+        }
+        self.payroll_form = Some(f);
+        self
+    }
+
+    pub fn with_agricultural_form_943(mut self, enabled: bool) -> Self {
+        self.is_agricultural_form_943 = enabled;
+        if enabled && self.payroll_form.is_none() {
+            self.payroll_form = Some("943".to_string());
+        }
+        self
+    }
 }
 
 fn default_true() -> bool {
@@ -62,6 +160,19 @@ pub struct NormalizedPayrollLine {
     pub employer_tax_account: String,
     /// ALWAYS `"2220"` (`WITHHOLDING_TAX_PAYABLE`).
     pub withholding_tax_account: String,
+    /// True when wages are FICA/FUTA-exempt H-2A agricultural wages (IRC § 3121(b)(1)).
+    #[serde(default)]
+    pub is_h2a_exempt: bool,
+    /// Optional partial FICA-exempt H-2A wage amount within `gross_wages`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub h2a_exempt_wages: Option<Decimal>,
+    /// Optional enterprise / crop / farm / job tag forwarded into Books payroll import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enterprise_tag: Option<String>,
 }
 
 /// Normalized payroll run ready for balanced GL posting or `bomcad-books` import.
@@ -86,6 +197,12 @@ pub struct NormalizedPayrollRun {
     pub employer_tax_liability_account: String,
     /// ALWAYS `"2220"` (`WITHHOLDING_TAX_PAYABLE`).
     pub employee_withholding_liability_account: String,
+    /// Optional IRS payroll filing form (`"941"` quarterly or `"943"` annual agricultural).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payroll_form: Option<String>,
+    /// Explicit Form 943 agricultural payroll flag (propagated cleanly into Books).
+    #[serde(default)]
+    pub is_agricultural_form_943: bool,
     pub lines: Vec<NormalizedPayrollLine>,
 }
 
@@ -157,13 +274,26 @@ impl NormalizedPayrollRun {
         Ok(lines)
     }
 
-    /// Converts into a [`PayrollRegisterImportV2Request`] ready for `bomcad_books::import_payroll_register_v2`.
+    /// Converts into a [`PayrollRegisterImportV2Request`] ready for `bomcad_books::import_payroll_register_v2`,
+    /// preserving agricultural Form 943 flags, filing form selection, and H-2A line metadata.
     pub fn to_books_import_request(
         &self,
         bank_account: &str,
         sign_off: ActionSignOff,
     ) -> PayrollRegisterImportV2Request {
-        let lines = self
+        self.to_books_import_request_with_form(bank_account, None, false, sign_off)
+    }
+
+    /// Converts into a [`PayrollRegisterImportV2Request`] with optional caller-level Form 943
+    /// override (e.g., when importing into an `ag_farm` tenant).
+    pub fn to_books_import_request_with_form(
+        &self,
+        bank_account: &str,
+        payroll_form_override: Option<&str>,
+        force_agricultural_form_943: bool,
+        sign_off: ActionSignOff,
+    ) -> PayrollRegisterImportV2Request {
+        let lines: Vec<PayrollLineV2Input> = self
             .lines
             .iter()
             .map(|l| PayrollLineV2Input {
@@ -172,11 +302,20 @@ impl NormalizedPayrollRun {
                 employer_taxes: l.employer_taxes,
                 employee_withholdings: l.employee_withholdings,
                 net_pay: l.net_pay,
-                is_h2a_exempt: false,
-                h2a_exempt_wages: None,
-                enterprise_tag: None,
+                is_h2a_exempt: l.is_h2a_exempt,
+                h2a_exempt_wages: l.h2a_exempt_wages,
+                enterprise_tag: l.enterprise_tag.clone(),
             })
             .collect();
+        let (resolved_form, is_ag) = resolve_payroll_form_flags(
+            payroll_form_override,
+            force_agricultural_form_943,
+            self.payroll_form.as_deref(),
+            self.is_agricultural_form_943,
+            None,
+            false,
+            &self.lines,
+        );
         PayrollRegisterImportV2Request {
             batch_id: self.payroll_id.clone(),
             provider_name: self.provider.clone(),
@@ -186,10 +325,35 @@ impl NormalizedPayrollRun {
             bank_account: bank_account.to_string(),
             lines,
             tax_remittance_date: None,
-            payroll_form: "941".to_string(),
-            is_agricultural_form_943: false,
+            payroll_form: resolved_form.unwrap_or_else(|| {
+                if is_ag {
+                    "943".to_string()
+                } else {
+                    "941".to_string()
+                }
+            }),
+            is_agricultural_form_943: is_ag,
             sign_off,
         }
+    }
+
+    /// Marks this normalized run as Form 943 agricultural payroll (builder helper).
+    pub fn with_agricultural_form_943(mut self, enabled: bool) -> Self {
+        self.is_agricultural_form_943 = enabled;
+        if enabled {
+            self.payroll_form = Some("943".to_string());
+        }
+        self
+    }
+
+    /// Sets an explicit IRS payroll filing form (`"941"` or `"943"`) on this run.
+    pub fn with_payroll_form(mut self, form: impl Into<String>) -> Self {
+        let normalized = normalize_payroll_form_label(&form.into());
+        if normalized.as_deref().is_some_and(is_form_943_label) {
+            self.is_agricultural_form_943 = true;
+        }
+        self.payroll_form = normalized;
+        self
     }
 }
 
@@ -208,11 +372,17 @@ pub trait PayrollProviderAdapter: Send + Sync {
 // ============================================================================
 
 /// Configuration for [`GustoAdapter`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GustoConfig {
     pub base_url: String,
     pub access_token: String,
     pub timeout_secs: u64,
+    /// Optional default IRS payroll form (`"941"` or `"943"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payroll_form: Option<String>,
+    /// Default Form 943 agricultural payroll flag for companies filing IRS Form 943.
+    #[serde(default)]
+    pub is_agricultural_form_943: bool,
 }
 
 impl GustoConfig {
@@ -221,7 +391,26 @@ impl GustoConfig {
             base_url: base_url.into(),
             access_token: access_token.into(),
             timeout_secs: DEFAULT_HTTP_TIMEOUT_SECS,
+            payroll_form: None,
+            is_agricultural_form_943: false,
         }
+    }
+
+    pub fn with_payroll_form(mut self, form: impl Into<String>) -> Self {
+        let f = form.into();
+        if is_form_943_label(&f) {
+            self.is_agricultural_form_943 = true;
+        }
+        self.payroll_form = Some(f);
+        self
+    }
+
+    pub fn with_agricultural_form_943(mut self, enabled: bool) -> Self {
+        self.is_agricultural_form_943 = enabled;
+        if enabled && self.payroll_form.is_none() {
+            self.payroll_form = Some("943".to_string());
+        }
+        self
     }
 }
 
@@ -231,6 +420,8 @@ pub struct GustoAdapter {
     client: reqwest::Client,
     base_url: String,
     access_token: String,
+    payroll_form: Option<String>,
+    is_agricultural_form_943: bool,
 }
 
 impl GustoAdapter {
@@ -243,6 +434,8 @@ impl GustoAdapter {
             client,
             base_url,
             access_token,
+            payroll_form: config.payroll_form,
+            is_agricultural_form_943: config.is_agricultural_form_943,
         })
     }
 }
@@ -254,6 +447,10 @@ struct GustoPayrollRaw {
     processed: bool,
     pay_period: GustoPayPeriodRaw,
     totals: GustoTotalsRaw,
+    #[serde(default, alias = "tax_form", alias = "filing_form", alias = "form_type")]
+    payroll_form: Option<String>,
+    #[serde(default, alias = "is_agricultural", alias = "agricultural")]
+    is_agricultural_form_943: bool,
     #[serde(default)]
     employee_compensations: Vec<GustoEmployeeCompRaw>,
 }
@@ -283,6 +480,12 @@ struct GustoEmployeeCompRaw {
     employer_taxes: Value,
     employee_taxes: Value,
     net_pay: Value,
+    #[serde(default, alias = "h2a_exempt")]
+    is_h2a_exempt: bool,
+    #[serde(default)]
+    h2a_exempt_wages: Option<Value>,
+    #[serde(default)]
+    enterprise_tag: Option<String>,
 }
 
 fn parse_ymd(raw: &str, provider: &str, field: &str) -> AdapterResult<NaiveDate> {
@@ -357,9 +560,18 @@ impl PayrollProviderAdapter for GustoAdapter {
                         net_pay: total_net,
                         employer_tax_account: accounts::EMPLOYER_PAYROLL_TAX_PAYABLE.to_string(),
                         withholding_tax_account: accounts::WITHHOLDING_TAX_PAYABLE.to_string(),
+                        is_h2a_exempt: false,
+                        h2a_exempt_wages: None,
+                        enterprise_tag: None,
                     });
                 } else {
                     for comp in run.employee_compensations {
+                        let h2a_exempt_wages = match comp.h2a_exempt_wages {
+                            Some(ref v) if !v.is_null() => {
+                                Some(parse_json_decimal(v, "h2a_exempt_wages")?)
+                            }
+                            _ => None,
+                        };
                         lines.push(NormalizedPayrollLine {
                             employee_id: comp.employee_uuid.clone(),
                             employee_name: comp.employee_name.unwrap_or(comp.employee_uuid),
@@ -377,9 +589,22 @@ impl PayrollProviderAdapter for GustoAdapter {
                             employer_tax_account: accounts::EMPLOYER_PAYROLL_TAX_PAYABLE
                                 .to_string(),
                             withholding_tax_account: accounts::WITHHOLDING_TAX_PAYABLE.to_string(),
+                            is_h2a_exempt: comp.is_h2a_exempt,
+                            h2a_exempt_wages,
+                            enterprise_tag: comp.enterprise_tag,
                         });
                     }
                 }
+
+                let (payroll_form, is_agricultural_form_943) = resolve_payroll_form_flags(
+                    run.payroll_form.as_deref(),
+                    run.is_agricultural_form_943,
+                    query.payroll_form.as_deref(),
+                    query.is_agricultural_form_943,
+                    self.payroll_form.as_deref(),
+                    self.is_agricultural_form_943,
+                    &lines,
+                );
 
                 out.push(NormalizedPayrollRun {
                     provider: "gusto".to_string(),
@@ -397,6 +622,8 @@ impl PayrollProviderAdapter for GustoAdapter {
                         .to_string(),
                     employee_withholding_liability_account: accounts::WITHHOLDING_TAX_PAYABLE
                         .to_string(),
+                    payroll_form,
+                    is_agricultural_form_943,
                     lines,
                 });
             }
@@ -410,11 +637,17 @@ impl PayrollProviderAdapter for GustoAdapter {
 // ============================================================================
 
 /// Configuration for [`AdpAdapter`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdpConfig {
     pub base_url: String,
     pub access_token: String,
     pub timeout_secs: u64,
+    /// Optional default IRS payroll form (`"941"` or `"943"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payroll_form: Option<String>,
+    /// Default Form 943 agricultural payroll flag for companies filing IRS Form 943.
+    #[serde(default)]
+    pub is_agricultural_form_943: bool,
 }
 
 impl AdpConfig {
@@ -423,7 +656,26 @@ impl AdpConfig {
             base_url: base_url.into(),
             access_token: access_token.into(),
             timeout_secs: DEFAULT_HTTP_TIMEOUT_SECS,
+            payroll_form: None,
+            is_agricultural_form_943: false,
         }
+    }
+
+    pub fn with_payroll_form(mut self, form: impl Into<String>) -> Self {
+        let f = form.into();
+        if is_form_943_label(&f) {
+            self.is_agricultural_form_943 = true;
+        }
+        self.payroll_form = Some(f);
+        self
+    }
+
+    pub fn with_agricultural_form_943(mut self, enabled: bool) -> Self {
+        self.is_agricultural_form_943 = enabled;
+        if enabled && self.payroll_form.is_none() {
+            self.payroll_form = Some("943".to_string());
+        }
+        self
     }
 }
 
@@ -433,6 +685,8 @@ pub struct AdpAdapter {
     client: reqwest::Client,
     base_url: String,
     access_token: String,
+    payroll_form: Option<String>,
+    is_agricultural_form_943: bool,
 }
 
 impl AdpAdapter {
@@ -444,6 +698,8 @@ impl AdpAdapter {
             client,
             base_url,
             access_token,
+            payroll_form: config.payroll_form,
+            is_agricultural_form_943: config.is_agricultural_form_943,
         })
     }
 }
@@ -474,6 +730,21 @@ struct AdpPayrollRunRaw {
     employee_withholdings: Value,
     #[serde(rename = "netPay")]
     net_pay: Value,
+    #[serde(
+        rename = "payrollForm",
+        default,
+        alias = "payroll_form",
+        alias = "taxForm",
+        alias = "filingForm"
+    )]
+    payroll_form: Option<String>,
+    #[serde(
+        rename = "isAgriculturalForm943",
+        default,
+        alias = "is_agricultural_form_943",
+        alias = "isAgricultural"
+    )]
+    is_agricultural_form_943: bool,
     #[serde(default)]
     workers: Vec<AdpWorkerLineRaw>,
 }
@@ -494,6 +765,12 @@ struct AdpWorkerLineRaw {
     employee_withholdings: Value,
     #[serde(rename = "netPay")]
     net_pay: Value,
+    #[serde(rename = "isH2aExempt", default, alias = "is_h2a_exempt")]
+    is_h2a_exempt: bool,
+    #[serde(rename = "h2aExemptWages", default, alias = "h2a_exempt_wages")]
+    h2a_exempt_wages: Option<Value>,
+    #[serde(rename = "enterpriseTag", default, alias = "enterprise_tag")]
+    enterprise_tag: Option<String>,
 }
 
 impl PayrollProviderAdapter for AdpAdapter {
@@ -547,9 +824,18 @@ impl PayrollProviderAdapter for AdpAdapter {
                         net_pay: total_net,
                         employer_tax_account: accounts::EMPLOYER_PAYROLL_TAX_PAYABLE.to_string(),
                         withholding_tax_account: accounts::WITHHOLDING_TAX_PAYABLE.to_string(),
+                        is_h2a_exempt: false,
+                        h2a_exempt_wages: None,
+                        enterprise_tag: None,
                     });
                 } else {
                     for w in run.workers {
+                        let h2a_exempt_wages = match w.h2a_exempt_wages {
+                            Some(ref v) if !v.is_null() => {
+                                Some(parse_json_decimal(v, "h2aExemptWages")?)
+                            }
+                            _ => None,
+                        };
                         lines.push(NormalizedPayrollLine {
                             employee_id: w.associate_oid.clone(),
                             employee_name: w.worker_name.unwrap_or(w.associate_oid),
@@ -564,9 +850,22 @@ impl PayrollProviderAdapter for AdpAdapter {
                             employer_tax_account: accounts::EMPLOYER_PAYROLL_TAX_PAYABLE
                                 .to_string(),
                             withholding_tax_account: accounts::WITHHOLDING_TAX_PAYABLE.to_string(),
+                            is_h2a_exempt: w.is_h2a_exempt,
+                            h2a_exempt_wages,
+                            enterprise_tag: w.enterprise_tag,
                         });
                     }
                 }
+
+                let (payroll_form, is_agricultural_form_943) = resolve_payroll_form_flags(
+                    run.payroll_form.as_deref(),
+                    run.is_agricultural_form_943,
+                    query.payroll_form.as_deref(),
+                    query.is_agricultural_form_943,
+                    self.payroll_form.as_deref(),
+                    self.is_agricultural_form_943,
+                    &lines,
+                );
 
                 out.push(NormalizedPayrollRun {
                     provider: "adp".to_string(),
@@ -584,6 +883,8 @@ impl PayrollProviderAdapter for AdpAdapter {
                         .to_string(),
                     employee_withholding_liability_account: accounts::WITHHOLDING_TAX_PAYABLE
                         .to_string(),
+                    payroll_form,
+                    is_agricultural_form_943,
                     lines,
                 });
             }
@@ -1221,12 +1522,16 @@ mod tests {
                 start_date: None,
                 end_date: None,
                 processed_only: true,
+                payroll_form: None,
+                is_agricultural_form_943: false,
             })
             .await
             .expect("gusto runs");
         assert_eq!(g_runs.len(), 1);
         assert_eq!(g_runs[0].employer_tax_liability_account, "2230");
         assert_ne!(g_runs[0].employer_tax_liability_account, "2200");
+        assert_eq!(g_runs[0].payroll_form.as_deref(), Some("941"));
+        assert!(!g_runs[0].is_agricultural_form_943);
 
         let je_lines = g_runs[0]
             .to_balanced_journal_lines("1100", Currency::USD)
@@ -1249,15 +1554,127 @@ mod tests {
                 start_date: None,
                 end_date: None,
                 processed_only: true,
+                payroll_form: None,
+                is_agricultural_form_943: false,
             })
             .await
             .expect("adp runs");
         assert_eq!(a_runs[0].employer_tax_liability_account, "2230");
+        assert_eq!(a_runs[0].payroll_form.as_deref(), Some("941"));
+        assert!(!a_runs[0].is_agricultural_form_943);
         let a_je = a_runs[0]
             .to_balanced_journal_lines("1100", Currency::USD)
             .expect("adp JE");
         assert!(a_je.iter().any(|l| l.account.as_str() == "2230" && l.credit == dec("306.00")));
         assert!(!a_je.iter().any(|l| l.account.as_str() == "2200"));
+    }
+
+    #[tokio::test]
+    async fn gusto_and_adp_propagate_agricultural_form_943_and_h2a_into_books_request() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/companies/co_farm_01/payrolls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "payroll_uuid": "pr_gusto_harvest_2026",
+                    "check_date": "2026-10-31",
+                    "processed": true,
+                    "payroll_form": "943",
+                    "is_agricultural_form_943": true,
+                    "pay_period": {
+                        "start_date": "2026-10-16",
+                        "end_date": "2026-10-31"
+                    },
+                    "totals": {
+                        "gross_pay": "4200.00",
+                        "employer_taxes": "153.00",
+                        "employee_taxes": "420.00",
+                        "net_pay": "3780.00"
+                    },
+                    "employee_compensations": [
+                        {
+                            "employee_uuid": "emp_h2a_1",
+                            "employee_name": "Mateo Harvest",
+                            "department": "HARVEST-CORN",
+                            "gross_pay": "2200.00",
+                            "employer_taxes": "0.00",
+                            "employee_taxes": "120.00",
+                            "net_pay": "2080.00",
+                            "is_h2a_exempt": true,
+                            "h2a_exempt_wages": "2200.00",
+                            "enterprise_tag": "corn-2026"
+                        },
+                        {
+                            "employee_uuid": "emp_local_2",
+                            "employee_name": "Caleb Combine",
+                            "department": "HARVEST-CORN",
+                            "gross_pay": "2000.00",
+                            "employer_taxes": "153.00",
+                            "employee_taxes": "300.00",
+                            "net_pay": "1700.00",
+                            "enterprise_tag": "corn-2026"
+                        }
+                    ]
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/payroll/v1/companies/co_farm_adp/payrolls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "payrollRuns": [
+                    {
+                        "payrollRunId": "adp_farm_oct",
+                        "payPeriodStartDate": "2026-10-01",
+                        "payPeriodEndDate": "2026-10-15",
+                        "checkDate": "2026-10-16",
+                        "processed": true,
+                        "grossPay": "3000.00",
+                        "employerTaxes": "229.50",
+                        "employeeWithholdings": "450.00",
+                        "netPay": "2550.00",
+                        "workers": []
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let gusto =
+            GustoAdapter::new(GustoConfig::new(server.uri(), "gusto_farm_tok")).expect("gusto");
+        let g_runs = gusto
+            .fetch_payrolls(&PayrollSyncQuery::new("co_farm_01"))
+            .await
+            .expect("gusto farm runs");
+        assert_eq!(g_runs.len(), 1);
+        assert!(g_runs[0].is_agricultural_form_943);
+        assert_eq!(g_runs[0].payroll_form.as_deref(), Some("943"));
+        let books_req = g_runs[0]
+            .to_books_import_request("1100", ActionSignOff::owner_confirmed("ruthie"));
+        assert!(books_req.is_agricultural_form_943);
+        assert_eq!(books_req.payroll_form, "943");
+        assert_eq!(books_req.lines.len(), 2);
+        assert!(books_req.lines[0].is_h2a_exempt);
+        assert_eq!(books_req.lines[0].h2a_exempt_wages, Some(dec("2200.00")));
+        assert_eq!(books_req.lines[0].enterprise_tag.as_deref(), Some("corn-2026"));
+
+        // ADP run marked as Form 943 via query flag flows cleanly into Books import request.
+        let adp = AdpAdapter::new(
+            AdpConfig::new(server.uri(), "adp_farm_tok").with_agricultural_form_943(true),
+        )
+        .expect("adp");
+        let a_runs = adp
+            .fetch_payrolls(&PayrollSyncQuery::new("co_farm_adp").with_payroll_form("943"))
+            .await
+            .expect("adp farm runs");
+        assert!(a_runs[0].is_agricultural_form_943);
+        assert_eq!(a_runs[0].payroll_form.as_deref(), Some("943"));
+        let adp_books_req = a_runs[0]
+            .to_books_import_request("1100", ActionSignOff::owner_confirmed("ruthie"));
+        assert!(adp_books_req.is_agricultural_form_943);
+        assert_eq!(adp_books_req.payroll_form, "943");
     }
 
     #[test]

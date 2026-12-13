@@ -23,6 +23,7 @@ use bomcad_erp_core::{
 };
 use bomcad_finance::{FinanceEngine, MatchedPurchase};
 use bomcad_fit::CONTACT_RESIDUE_MM3;
+use bomcad_ops::{OpsEngine, WorkOrderId};
 use bomcad_procure::{
     MatchTolerance, PoLine, PurchaseOrder, ThreeWayMatchResult, VendorInvoice,
     match_and_post_vendor_invoice,
@@ -295,6 +296,30 @@ pub enum ProposalAction {
         rescued_qty: Decimal,
         unit: Unit,
         legs: Vec<RescueTransferLeg>,
+    },
+    /// Human-gated MRP OMDU action rescheduling an open Purchase Order (expedite / defer).
+    ReschedulePo {
+        po_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_no: Option<u32>,
+        new_expected_delivery: NaiveDate,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_expected_delivery: Option<NaiveDate>,
+        reason: String,
+    },
+    /// Human-gated MRP OMDU action cancelling an unreceived Purchase Order.
+    CancelPo {
+        po_id: String,
+        reason: String,
+    },
+    /// Human-gated MRP OMDU action rescheduling an open Work Order (expedite / defer).
+    RescheduleWo {
+        work_order_id: WorkOrderId,
+        new_planned_start: NaiveDate,
+        new_planned_due: NaiveDate,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_planned_due: Option<NaiveDate>,
+        reason: String,
     },
 }
 
@@ -1024,7 +1049,11 @@ pub fn action_payload_accessible_to_actor(
         return false;
     }
     match action {
-        ProposalAction::DraftPo { .. } | ProposalAction::BlockInvoiceException { .. } => true,
+        ProposalAction::DraftPo { .. }
+        | ProposalAction::BlockInvoiceException { .. }
+        | ProposalAction::ReschedulePo { .. }
+        | ProposalAction::CancelPo { .. }
+        | ProposalAction::RescheduleWo { .. } => true,
         ProposalAction::IntercompanySto {
             from_company,
             from_plant,
@@ -1109,7 +1138,11 @@ fn verify_action_write_scopes(
     action: &ProposalAction,
 ) -> ErpResult<()> {
     match action {
-        ProposalAction::DraftPo { .. } | ProposalAction::BlockInvoiceException { .. } => {
+        ProposalAction::DraftPo { .. }
+        | ProposalAction::BlockInvoiceException { .. }
+        | ProposalAction::ReschedulePo { .. }
+        | ProposalAction::CancelPo { .. }
+        | ProposalAction::RescheduleWo { .. } => {
             Authorizer::check(actor, Permission::WriteDraft, company, plant)?;
         }
         ProposalAction::IntercompanySto {
@@ -1518,6 +1551,43 @@ fn validate_action_payload_bounds(
                 }
             }
         }
+        ProposalAction::ReschedulePo { po_id, reason, .. } => {
+            if po_id.trim().is_empty() {
+                return Err(ErpError::Validation("ReschedulePo po_id must not be empty".into()));
+            }
+            if reason.trim().is_empty() {
+                return Err(ErpError::Validation("ReschedulePo reason must not be empty".into()));
+            }
+        }
+        ProposalAction::CancelPo { po_id, reason } => {
+            if po_id.trim().is_empty() {
+                return Err(ErpError::Validation("CancelPo po_id must not be empty".into()));
+            }
+            if reason.trim().is_empty() {
+                return Err(ErpError::Validation("CancelPo reason must not be empty".into()));
+            }
+        }
+        ProposalAction::RescheduleWo {
+            work_order_id,
+            new_planned_start,
+            new_planned_due,
+            reason,
+            ..
+        } => {
+            if work_order_id.as_str().trim().is_empty() {
+                return Err(ErpError::Validation(
+                    "RescheduleWo work_order_id must not be empty".into(),
+                ));
+            }
+            if new_planned_due < new_planned_start {
+                return Err(ErpError::Validation(format!(
+                    "RescheduleWo new_planned_due ({new_planned_due}) precedes new_planned_start ({new_planned_start})"
+                )));
+            }
+            if reason.trim().is_empty() {
+                return Err(ErpError::Validation("RescheduleWo reason must not be empty".into()));
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -1678,6 +1748,30 @@ fn verify_action_permissions(actor: &Actor, proposal: &ApprovalProposal) -> ErpR
                     Some(&leg.to_plant),
                 )?;
             }
+        }
+        ProposalAction::ReschedulePo { .. } => {
+            Authorizer::check(
+                actor,
+                Permission::WriteDraft,
+                &proposal.company,
+                proposal.plant.as_ref(),
+            )?;
+        }
+        ProposalAction::CancelPo { .. } => {
+            Authorizer::check(
+                actor,
+                Permission::ApprovePo,
+                &proposal.company,
+                proposal.plant.as_ref(),
+            )?;
+        }
+        ProposalAction::RescheduleWo { .. } => {
+            Authorizer::check(
+                actor,
+                Permission::ReleaseProduction,
+                &proposal.company,
+                proposal.plant.as_ref(),
+            )?;
         }
     }
     Ok(())
@@ -2467,6 +2561,82 @@ fn execute_default_action(
                 result["domain_event_id"] = serde_json::json!(ev.id);
             }
             Ok(result)
+        }
+        ProposalAction::ReschedulePo {
+            po_id,
+            line_no,
+            new_expected_delivery,
+            previous_expected_delivery,
+            reason,
+        } => {
+            let mut po =
+                PurchaseOrder::replay_from_store_for_company(store, &proposal.company, po_id)?;
+            let ev = match line_no {
+                Some(ln) => po.reschedule(
+                    &[(*ln, *new_expected_delivery)],
+                    reason.clone(),
+                    actor,
+                    store,
+                    writer_id,
+                )?,
+                None => po.reschedule_all_lines(
+                    *new_expected_delivery,
+                    reason.clone(),
+                    actor,
+                    store,
+                    writer_id,
+                )?,
+            };
+            Ok(serde_json::json!({
+                "action": "reschedule_po",
+                "status": "rescheduled",
+                "po_id": po.id,
+                "line_no": line_no,
+                "previous_expected_delivery": previous_expected_delivery,
+                "new_expected_delivery": new_expected_delivery,
+                "reason": reason,
+                "domain_event_id": ev.id,
+            }))
+        }
+        ProposalAction::CancelPo { po_id, reason } => {
+            let mut po =
+                PurchaseOrder::replay_from_store_for_company(store, &proposal.company, po_id)?;
+            let ev = po.cancel(reason.clone(), actor, store, writer_id)?;
+            Ok(serde_json::json!({
+                "action": "cancel_po",
+                "status": "cancelled",
+                "po_id": po.id,
+                "reason": reason,
+                "domain_event_id": ev.id,
+            }))
+        }
+        ProposalAction::RescheduleWo {
+            work_order_id,
+            new_planned_start,
+            new_planned_due,
+            previous_planned_due,
+            reason,
+        } => {
+            let mut ops = OpsEngine::new(writer_id);
+            ops.replay_orders_from_store(store, Some(&proposal.company))?;
+            let outcome = ops.reschedule_work_order(
+                store,
+                actor,
+                work_order_id,
+                *new_planned_start,
+                *new_planned_due,
+                reason.clone(),
+            )?;
+            Ok(serde_json::json!({
+                "action": "reschedule_wo",
+                "status": "rescheduled",
+                "work_order_id": outcome.order.id,
+                "new_planned_start": new_planned_start,
+                "new_planned_due": new_planned_due,
+                "previous_planned_due": previous_planned_due,
+                "reason": reason,
+                "domain_event_id": outcome.events.first().map(|e| e.id),
+            }))
         }
     }
 }

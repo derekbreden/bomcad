@@ -2,12 +2,13 @@
 //!
 //! Pure, honest deterministic Rust analysis engines (zero in-app LLM/chat, zero fabricated
 //! substitutes/vendors/expedites):
-//! - `POST /tenants/{tenant}/analyzers/shortage`: Live `TenantDb` + `MasterStore` MRP shortage +
-//!   real `items.approved_substitutes` / caller 3D `bomcad-fit` analyzer, with optional idempotent
+//! - `POST /tenants/{tenant}/analyzers/shortage`: Live multi-plant `TenantDb` + `MasterStore`
+//!   MRP II (`MrpV2Input`) + Finite-Capacity APS (`ApsConfig`) shortage & real
+//!   `items.approved_substitutes` / caller 3D `bomcad-fit` analyzer, with optional idempotent
 //!   `ProposalBus` staging (`stage_proposals: true`).
 //! - `POST /tenants/{tenant}/analyzers/invoice-match`: Real XRechnung UBL 2.1 / SAT CFDI 4.0 /
-//!   ANSI X12 `810` / SAP IDoc `INVOIC02` validator + live 3-way match against `TenantDb` +
-//!   `MasterStore` Purchase Orders and Goods Receipts.
+//!   ANSI X12 `810` / SAP IDoc `INVOIC02` + PDF / plain-text / JSON invoice extractor + live
+//!   3-way match against `EventStore`, `MasterStore`, and `Books` Purchase Orders & Goods Receipts.
 //! - `POST /tenants/{tenant}/analyzers/sap-audit`: Dual-SAP (`S/4HANA` + `Business One`) shadow
 //!   auditor running against live tenant master/stock data and/or supplied SAP extracts.
 
@@ -19,32 +20,33 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::HeaderMap;
 use axum::routing::post;
+use bomcad_books::purchasing::{BooksGoodsReceipt, BooksPurchaseOrder};
+use bomcad_books::receipts::{extract_receipt_fields_locally, extract_text_from_pdf_bytes};
+use bomcad_copilots::shortage::{
+    DeterministicShortageV2Request, analyze_shortages_deterministic_v2,
+};
 use bomcad_copilots::{
-    ApprovalQueue, DeterministicShortageRequest, ExpediteOption, IncomingInvoicePayload,
-    InvoiceMatchRequest, ProposalAction, ProposalBus, RealPirBreak, RealVendorSourcing,
-    StageProposalRequest, SubstituteCandidate, SubstituteFitSpec, VerifiedCrossPlantExcess,
-    analyze_shortages_deterministic, run_invoice_match_copilot_x12_batch,
+    ApprovalQueue, CopilotKind, ExpediteOption, IncomingInvoicePayload, InvoiceLineDiscrepancy,
+    InvoiceMatchCopilotReport, InvoiceMatchRequest, ProposalAction, ProposalBus, ProposalRequest,
+    ProposalSeverity, RealPirBreak, RealVendorSourcing, StageProposalRequest, SubstituteCandidate,
+    SubstituteFitSpec, VerifiedCrossPlantExcess, run_invoice_match_copilot_x12_batch,
     run_sap_repair_from_anomalies, stage_shortage_proposals,
 };
 use bomcad_erp_core::contracts::{ProposalRecord, ProposalSource, WorkspaceArea};
 use bomcad_erp_core::{
-    BusinessCalendar, CompanyCode, Currency, ErpOrigin, EventFilter, EventStore,
-    InMemoryEventStore, Money, PartId, Permission, PlantId, Role, StorageLocation, Unit, VendorId,
+    CompanyCode, Currency, ErpOrigin, EventFilter, EventStore, InMemoryEventStore, Money, PartId,
+    Permission, PlantId, Role, StorageLocation, Unit, ValidationReport, VendorId,
 };
 use bomcad_ledger::{StockBucket, StockLedger};
 use bomcad_master::{
     BomRecord, CompanyRecord, ItemKind, ItemRecord, ListQuery, MasterEntity, MasterStore,
-    MrpLotSizing, PlantMrpSettings, PlantRecord, PurchaseOrderRecord, PurchaseOrderStatus,
-    SalesOrderRecord, SalesOrderStatus, SpecialProcurement, VendorRecord, WorkOrderRecord,
-    WorkOrderStatus as MasterWorkOrderStatus,
+    PlantRecord, PurchaseOrderRecord, PurchaseOrderStatus, SpecialProcurement, VendorRecord,
 };
-use bomcad_mrp::{
-    BomEdge, DemandSource, IndependentDemand, LotSizingRule, MakeOrBuy, MrpInput, MrpPart,
-    ScheduledReceipt, SupplySource,
-};
+use bomcad_mrp::{DemandSource, IndependentDemand, MakeOrBuyV2};
 use bomcad_platform_db::TenantDb;
 use bomcad_procure::{
     GoodsReceipt, GoodsReceiptLine, MatchTolerance, PoLine, PoStatus, PurchaseOrder,
+    ThreeWayMatchResult, VendorInvoice, VendorInvoiceLine, three_way_match,
 };
 use bomcad_sap_bridge::{
     B1Extract, MaraRow, MarcRow, MardRow, S4Extract, SapLandscapeSnapshot, ShadowAnomaly, StkoRow,
@@ -59,6 +61,7 @@ use crate::v2::finance_routes::{enforce_tenant_read, resolve_company_code};
 use crate::v2::middleware::{
     ApiV2Err, ApiV2Result, authenticate_for_tenant, map_erp_err_v2, ok_v2, parse_json_body,
 };
+use crate::v2::mrp_routes::hydrate_live_tenant_mrp;
 use crate::v2::proposals_routes::{build_live_verification_context, parse_scene_value_or_path};
 use crate::v2::state::V2State;
 
@@ -158,40 +161,6 @@ fn parse_currency_str(raw: Option<&str>, default: Currency) -> Currency {
     }
 }
 
-fn map_lot_sizing(settings: &PlantMrpSettings) -> LotSizingRule {
-    match settings.lot_sizing {
-        MrpLotSizing::EX => LotSizingRule::LotForLot,
-        MrpLotSizing::FX => {
-            let q = settings.fixed_lot_size.unwrap_or(Decimal::ONE);
-            if q > Decimal::ZERO {
-                LotSizingRule::FixedOrderQty(q)
-            } else {
-                LotSizingRule::LotForLot
-            }
-        }
-        MrpLotSizing::PK => {
-            let m = settings
-                .rounding_value
-                .or(settings.fixed_lot_size)
-                .unwrap_or(Decimal::ONE);
-            if m > Decimal::ZERO {
-                LotSizingRule::PackMultiple(m)
-            } else {
-                LotSizingRule::LotForLot
-            }
-        }
-        MrpLotSizing::WB => LotSizingRule::PeriodOfSupply(5),
-        MrpLotSizing::MB => LotSizingRule::PeriodOfSupply(20),
-        MrpLotSizing::HB => {
-            if let Some(m) = settings.max_lot_size.filter(|v| *v > Decimal::ZERO) {
-                LotSizingRule::FixedOrderQty(m)
-            } else {
-                LotSizingRule::LotForLot
-            }
-        }
-    }
-}
-
 fn sanitize_token(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -278,9 +247,10 @@ pub struct ShortageAnalyzerBody {
 
 /// `POST /api/v2/tenants/{tenant}/analyzers/shortage`
 ///
-/// Honest deterministic MRP shortage + approved-substitute 3D `bomcad-fit` analyzer over live
-/// `TenantDb` + `MasterStore` (ZERO synthetic `-ALT-FIT`, ZERO `volttrack_family()`, ZERO fake
-/// expedite quotes, ZERO `vendors.first()`, ZERO `ProjectQStock` leakage).
+/// Honest deterministic multi-plant MRP II + Finite-Capacity APS shortage + approved-substitute
+/// 3D `bomcad-fit` analyzer over live `TenantDb` + `MasterStore` (ZERO synthetic `-ALT-FIT`,
+/// ZERO `volttrack_family()`, ZERO fake expedite quotes, ZERO `vendors.first()`, ZERO
+/// `ProjectQStock` leakage).
 pub async fn post_analyze_shortage(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
@@ -298,20 +268,27 @@ pub async fn post_analyze_shortage(
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req_body.company.as_deref())?;
-    let plants = list_all_master::<PlantRecord>(&db, &company)?;
-    let target_plant = req_body
+    let planning_date = parse_opt_date(req_body.planning_date.as_deref(), "planning_date")?
+        .unwrap_or_else(|| Utc::now().date_naive());
+
+    let explicit_plant = req_body
         .plant
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let scope_all_plants = explicit_plant.is_none();
+
+    let mut hydrated = hydrate_live_tenant_mrp(&db, &company, explicit_plant, planning_date, None)?;
+    let target_plant = explicit_plant
         .map(PlantId::new)
         .or_else(|| {
-            plants
+            hydrated
+                .plants
                 .iter()
                 .find(|p| principal.actor.can_access_scope(&company, Some(&p.plant_id)))
                 .map(|p| p.plant_id.clone())
         })
-        .unwrap_or_else(|| PlantId::new(format!("{}-01", company.as_str())));
+        .unwrap_or_else(|| hydrated.default_plant.clone());
 
     principal
         .authorize_plant(&company, Some(&target_plant), Permission::RunSimulation)
@@ -322,125 +299,84 @@ pub async fn post_analyze_shortage(
             .map_err(map_erp_err_v2)?;
     }
 
-    let planning_date = parse_opt_date(req_body.planning_date.as_deref(), "planning_date")?
-        .unwrap_or_else(|| Utc::now().date_naive());
-    let company_rec = db
-        .with_reader(|conn| {
-            Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?.map(|s| s.data))
-        })
-        .map_err(map_erp_err_v2)?;
-    let functional_currency = company_rec
-        .as_ref()
-        .map(|c| c.base_currency)
-        .unwrap_or(Currency::USD);
-
-    let items = list_all_master::<ItemRecord>(&db, &company)?;
-    let boms = list_all_master::<BomRecord>(&db, &company)?;
-    let master_pos = list_all_master::<PurchaseOrderRecord>(&db, &company)?;
-    let master_sos = list_all_master::<SalesOrderRecord>(&db, &company)?;
-    let master_wos = list_all_master::<WorkOrderRecord>(&db, &company)?;
-
-    let items_by_id: BTreeMap<PartId, ItemRecord> =
-        items.into_iter().map(|it| (it.id.clone(), it)).collect();
-
-    // Build BOM edges for target_plant.
-    let mut bom_edges = Vec::new();
-    let mut bom_parents = BTreeSet::new();
-    for bom in &boms {
-        if bom.plant_id != target_plant {
-            continue;
-        }
-        if let Some(vf) = bom.valid_from
-            && planning_date < vf
-        {
-            continue;
-        }
-        if let Some(vt) = bom.valid_to
-            && planning_date > vt
-        {
-            continue;
-        }
-        let base_qty = if bom.base_qty > Decimal::ZERO {
-            bom.base_qty
-        } else {
-            Decimal::ONE
-        };
-        bom_parents.insert(bom.parent_item_id.clone());
-        for line in &bom.lines {
-            if line.qty_per <= Decimal::ZERO {
-                continue;
+    let functional_currency = hydrated.currency;
+    let lead_delta = req_body.lead_time_delta_days.unwrap_or(0);
+    if lead_delta > 0 {
+        for part in &mut hydrated.mrp_v2.parts {
+            if (scope_all_plants || part.plant == target_plant)
+                && (matches!(part.make_or_buy, MakeOrBuyV2::Buy)
+                    || part.subcontract_vendor.is_some())
+            {
+                part.lead_days = part.lead_days.saturating_add(lead_delta);
             }
-            let effective_qty = (line.qty_per / base_qty).normalize();
-            let scrap_rate = if line.component_scrap_pct > Decimal::ONE {
-                line.component_scrap_pct / Decimal::from(100)
-            } else {
-                line.component_scrap_pct.max(Decimal::ZERO)
-            };
-            bom_edges.push(BomEdge {
-                parent: bom.parent_item_id.clone(),
-                child: line.component_item_id.clone(),
-                qty_per: effective_qty,
-                scrap_rate,
-            });
         }
     }
 
-    // Build MrpPart list for target_plant + authoritative per-part vendor/PIR sourcing.
-    let mut mrp_parts = Vec::new();
-    let mut registered_parts = BTreeSet::new();
-    let mut part_vendors: BTreeMap<PartId, RealVendorSourcing> = BTreeMap::new();
-    let lead_delta = req_body.lead_time_delta_days.unwrap_or(0);
+    // Apply optional caller rush demand onto live multi-plant `MrpV2Input`.
+    if let (Some(rush_part), Some(rush_qty)) = (
+        req_body
+            .rush_part_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        parse_opt_decimal(req_body.rush_qty.as_ref(), "rush_qty")?,
+    ) && rush_qty > Decimal::ZERO
+    {
+        let due = parse_opt_date(req_body.rush_due_date.as_deref(), "rush_due_date")?
+            .unwrap_or_else(|| planning_date + Duration::days(3));
+        let rush_pid = PartId::new(rush_part);
+        if !hydrated
+            .mrp_v2
+            .parts
+            .iter()
+            .any(|p| p.part_id == rush_pid && p.plant == target_plant)
+        {
+            hydrated.mrp_v2.parts.push(bomcad_mrp::MrpPartV2::new(
+                rush_pid.clone(),
+                target_plant.clone(),
+                MakeOrBuyV2::Buy,
+                5u32.saturating_add(lead_delta),
+                hydrated
+                    .items_by_id
+                    .get(&rush_pid)
+                    .map(|i| i.standard_unit_cost_6dp)
+                    .unwrap_or(Decimal::ZERO),
+            ));
+        }
+        hydrated.mrp_v2.independent_demands.push(IndependentDemand {
+            id: format!("ANALYZER-RUSH-{rush_part}"),
+            part_id: rush_pid,
+            plant: target_plant.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: due,
+            qty: rush_qty,
+        });
+    }
 
-    for item in items_by_id.values() {
+    // Build authoritative per-part vendor/PIR sourcing ONLY from configured `preferred_vendor_id`
+    // or real live non-cancelled POs accessible to the actor (ZERO fabricated vendors).
+    let mut part_vendors: BTreeMap<PartId, RealVendorSourcing> = BTreeMap::new();
+    for item in hydrated.items_by_id.values() {
         let settings = item
             .plant_mrp
             .get(target_plant.as_str())
             .cloned()
+            .or_else(|| {
+                item.plant_mrp
+                    .values()
+                    .find(|s| s.preferred_vendor_id.is_some())
+                    .cloned()
+            })
             .unwrap_or_default();
-        let has_bom = bom_parents.contains(&item.id);
-        let make_or_buy = match settings.special_procurement {
-            SpecialProcurement::StoTransfer40 => match &settings.source_plant {
-                Some(src) if src != &target_plant => MakeOrBuy::Transfer {
-                    source_plant: src.clone(),
-                },
-                _ => MakeOrBuy::Buy,
-            },
-            SpecialProcurement::Subcontract30 => MakeOrBuy::Buy,
-            SpecialProcurement::Phantom50 => MakeOrBuy::Make,
-            SpecialProcurement::None => match item.kind {
-                ItemKind::Manufactured | ItemKind::Phantom => MakeOrBuy::Make,
-                _ => {
-                    if has_bom {
-                        MakeOrBuy::Make
-                    } else {
-                        MakeOrBuy::Buy
-                    }
-                }
-            },
-        };
-        let effective_lead = if matches!(make_or_buy, MakeOrBuy::Buy) {
-            settings.lead_time_days.saturating_add(lead_delta)
-        } else {
-            settings.lead_time_days
-        };
-        mrp_parts.push(MrpPart {
-            part_id: item.id.clone(),
-            plant: target_plant.clone(),
-            lead_days: effective_lead,
-            safety_stock: settings.safety_stock.max(Decimal::ZERO),
-            lot_sizing: map_lot_sizing(&settings),
-            make_or_buy,
-            unit_cost: item.standard_unit_cost_6dp,
-        });
-        registered_parts.insert(item.id.clone());
+        let effective_lead = settings.lead_time_days.saturating_add(lead_delta);
 
-        // Real vendor + PIR sourcing ONLY from configured `preferred_vendor_id` or real part POs!
         let vendor_from_settings = settings.preferred_vendor_id.clone().or_else(|| {
             item.plant_mrp
                 .values()
                 .find_map(|s| s.preferred_vendor_id.clone())
         });
-        let vendor_from_po = master_pos
+        let vendor_from_po = hydrated
+            .master_pos
             .iter()
             .filter(|po| {
                 !matches!(po.status, PurchaseOrderStatus::Cancelled)
@@ -501,62 +437,31 @@ pub async fn post_analyze_shortage(
         }
     }
 
-    for edge in &bom_edges {
-        for (pid, is_parent) in [(&edge.parent, true), (&edge.child, false)] {
-            if registered_parts.insert(pid.clone()) {
-                mrp_parts.push(MrpPart {
-                    part_id: pid.clone(),
-                    plant: target_plant.clone(),
-                    lead_days: 5,
-                    safety_stock: Decimal::ZERO,
-                    lot_sizing: LotSizingRule::LotForLot,
-                    make_or_buy: if is_parent {
-                        MakeOrBuy::Make
-                    } else {
-                        MakeOrBuy::Buy
-                    },
-                    unit_cost: Decimal::ZERO,
-                });
-            }
-        }
-    }
-
-    // Live StockLedger balances: STRICTLY exclude ProjectQStock, Quarantine, Blocked, InTransit,
-    // AtSubcontractor from unrestricted stock, and compute VERIFIED cross-plant excess stock!
+    // Build VERIFIED cross-plant excess unrestricted stock across ALL accessible plants in this
+    // company (strictly excluding `ProjectQStock`, `Quarantine`, `Blocked`, `InTransit`,
+    // `AtSubcontractor`, `SalesOrderEStock`, donor safety stock, and live donor open demands!).
     let ledger = StockLedger::project(db.as_ref(), &company).map_err(map_erp_err_v2)?;
-    let mut initial_stock: BTreeMap<PartId, Decimal> = BTreeMap::new();
-    let mut excluded_q_positions = 0usize;
-
-    // Aggregate per (plant, part_id) unrestricted vs ProjectQStock across this company.
     let mut plant_unrestricted: BTreeMap<(PlantId, PartId), (Decimal, StorageLocation, Unit)> =
         BTreeMap::new();
     let mut plant_q_stock: BTreeMap<(PlantId, PartId), Decimal> = BTreeMap::new();
-
     for pos in ledger.positions() {
         if pos.on_hand <= Decimal::ZERO {
             continue;
         }
         match &pos.key.bucket {
             StockBucket::Unrestricted => {
-                if pos.key.plant == target_plant {
-                    *initial_stock
-                        .entry(pos.key.part_id.clone())
-                        .or_insert(Decimal::ZERO) += pos.on_hand;
-                } else {
-                    let entry = plant_unrestricted
-                        .entry((pos.key.plant.clone(), pos.key.part_id.clone()))
-                        .or_insert_with(|| {
-                            (
-                                Decimal::ZERO,
-                                pos.key.storage_location.clone(),
-                                pos.base_unit,
-                            )
-                        });
-                    entry.0 += pos.on_hand;
-                }
+                let entry = plant_unrestricted
+                    .entry((pos.key.plant.clone(), pos.key.part_id.clone()))
+                    .or_insert_with(|| {
+                        (
+                            Decimal::ZERO,
+                            pos.key.storage_location.clone(),
+                            pos.base_unit,
+                        )
+                    });
+                entry.0 += pos.on_hand;
             }
             StockBucket::ProjectQStock(_) => {
-                excluded_q_positions += 1;
                 *plant_q_stock
                     .entry((pos.key.plant.clone(), pos.key.part_id.clone()))
                     .or_insert(Decimal::ZERO) += pos.on_hand;
@@ -571,157 +476,41 @@ pub async fn post_analyze_shortage(
         }
     }
 
-    // Open demands per (plant, part_id) for BOTH target plant MRP and donor plant reservation check.
-    let mut independent_demands = Vec::new();
-    let mut other_plant_demands: BTreeMap<(PlantId, PartId), Decimal> = BTreeMap::new();
-    for so in &master_sos {
-        if matches!(so.status, SalesOrderStatus::Cancelled | SalesOrderStatus::Closed) {
-            continue;
-        }
-        let due = so.requested_date.unwrap_or(so.order_date);
-        for (idx, line) in so.lines.iter().enumerate() {
-            let open_qty = (line.qty_ordered - line.qty_shipped).max(Decimal::ZERO);
-            if open_qty <= Decimal::ZERO {
-                continue;
-            }
-            if so.plant_id == target_plant {
-                independent_demands.push(IndependentDemand {
-                    id: format!("{}-L{}", so.id, idx + 1),
-                    part_id: line.item_id.clone(),
-                    plant: target_plant.clone(),
-                    source: DemandSource::SalesOrder,
-                    due_date: due,
-                    qty: open_qty,
-                });
-            } else {
-                *other_plant_demands
-                    .entry((so.plant_id.clone(), line.item_id.clone()))
-                    .or_insert(Decimal::ZERO) += open_qty;
-            }
-        }
+    // Aggregate live donor-plant open requirements (open SOs excluding Shipped/Invoiced/Cancelled/
+    // Closed, open PIRs, and open WO RESB reservations) from hydrated `MrpV2Input`.
+    let mut plant_open_demands: BTreeMap<(PlantId, PartId), Decimal> = BTreeMap::new();
+    for dem in &hydrated.mrp_v2.independent_demands {
+        *plant_open_demands
+            .entry((dem.plant.clone(), dem.part_id.clone()))
+            .or_insert(Decimal::ZERO) += dem.qty;
+    }
+    for res in &hydrated.mrp_v2.wo_reservations {
+        *plant_open_demands
+            .entry((res.plant.clone(), res.part_id.clone()))
+            .or_insert(Decimal::ZERO) += res.open_qty;
     }
 
-    if let (Some(rush_part), Some(rush_qty)) = (
-        req_body.rush_part_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        parse_opt_decimal(req_body.rush_qty.as_ref(), "rush_qty")?,
-    ) && rush_qty > Decimal::ZERO
-    {
-        let due = parse_opt_date(req_body.rush_due_date.as_deref(), "rush_due_date")?
-            .unwrap_or_else(|| planning_date + Duration::days(3));
-        independent_demands.push(IndependentDemand {
-            id: format!("ANALYZER-RUSH-{rush_part}"),
-            part_id: PartId::new(rush_part),
-            plant: target_plant.clone(),
-            source: DemandSource::SalesOrder,
-            due_date: due,
-            qty: rush_qty,
-        });
-    }
-
-    // Scheduled receipts (live open POs + WOs at target_plant).
-    let mut scheduled_receipts = Vec::new();
-    let mut seen_po_ids = BTreeSet::new();
-    let po_events = db
-        .query(&EventFilter {
-            company: Some(company.clone()),
-            aggregate_type: Some("po".to_string()),
-            ..Default::default()
-        })
-        .map_err(map_erp_err_v2)?;
-    let po_agg_ids: BTreeSet<String> = po_events.into_iter().map(|e| e.aggregate_id).collect();
-    for po_id in po_agg_ids {
-        if let Ok(po) = PurchaseOrder::replay_from_store_for_company(db.as_ref(), &company, &po_id)
-        {
-            seen_po_ids.insert(po.id.clone());
-            if po.plant == target_plant
-                && matches!(po.status, PoStatus::Approved | PoStatus::PartiallyReceived)
-            {
-                for line in &po.lines {
-                    let open = line.open_qty();
-                    if open > Decimal::ZERO {
-                        scheduled_receipts.push(ScheduledReceipt {
-                            id: format!("{}-L{}", po.id, line.line_no),
-                            part_id: line.part_id.clone(),
-                            plant: target_plant.clone(),
-                            source: SupplySource::PurchaseOrder,
-                            due_date: line.expected_delivery.unwrap_or(planning_date),
-                            qty: open,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    for po in &master_pos {
-        if seen_po_ids.contains(&po.id)
-            || po.plant_id != target_plant
-            || matches!(
-                po.status,
-                PurchaseOrderStatus::Cancelled | PurchaseOrderStatus::Closed | PurchaseOrderStatus::Received
-            )
-        {
-            continue;
-        }
-        let due = po.expected_date.unwrap_or(po.order_date);
-        for (idx, line) in po.lines.iter().enumerate() {
-            let open = (line.qty_ordered - line.qty_received).max(Decimal::ZERO);
-            if open > Decimal::ZERO {
-                scheduled_receipts.push(ScheduledReceipt {
-                    id: format!("{}-L{}", po.id, idx + 1),
-                    part_id: line.item_id.clone(),
-                    plant: target_plant.clone(),
-                    source: SupplySource::PurchaseOrder,
-                    due_date: due,
-                    qty: open,
-                });
-            }
-        }
-    }
-    for wo in &master_wos {
-        if wo.plant_id != target_plant
-            || matches!(
-                wo.status,
-                MasterWorkOrderStatus::Completed
-                    | MasterWorkOrderStatus::Closed
-                    | MasterWorkOrderStatus::Cancelled
-            )
-        {
-            continue;
-        }
-        let open = (wo.qty_ordered - wo.qty_completed).max(Decimal::ZERO);
-        if open > Decimal::ZERO {
-            scheduled_receipts.push(ScheduledReceipt {
-                id: wo.id.clone(),
-                part_id: wo.item_id.clone(),
-                plant: target_plant.clone(),
-                source: SupplySource::WorkOrder,
-                due_date: wo.due_date,
-                qty: open,
-            });
-        }
-    }
-
-    // Build VERIFIED cross-plant excess unrestricted stock options (zero backwards drain!).
     let mut cross_plant_excess = Vec::new();
-    for ((donor_plant, part_id), (unrestricted_qty, from_sloc, unit)) in plant_unrestricted {
-        if donor_plant == target_plant
+    for ((donor_plant, part_id), (unrestricted_qty, from_sloc, unit)) in &plant_unrestricted {
+        if (!scope_all_plants && donor_plant == &target_plant)
             || !principal
                 .actor
-                .can_access_scope(&company, Some(&donor_plant))
+                .can_access_scope(&company, Some(donor_plant))
         {
             continue;
         }
-        let donor_safety = items_by_id
-            .get(&part_id)
+        let donor_safety = hydrated
+            .items_by_id
+            .get(part_id)
             .and_then(|it| it.plant_mrp.get(donor_plant.as_str()))
             .map(|s| s.safety_stock.max(Decimal::ZERO))
             .unwrap_or(Decimal::ZERO);
-        let donor_demand = other_plant_demands
+        let donor_demand = plant_open_demands
             .get(&(donor_plant.clone(), part_id.clone()))
             .copied()
             .unwrap_or(Decimal::ZERO);
         let reserved = donor_safety + donor_demand;
-        let excess = (unrestricted_qty - reserved).max(Decimal::ZERO);
+        let excess = (*unrestricted_qty - reserved).max(Decimal::ZERO);
         let excluded_q = plant_q_stock
             .get(&(donor_plant.clone(), part_id.clone()))
             .copied()
@@ -729,15 +518,15 @@ pub async fn post_analyze_shortage(
         if excess > Decimal::ZERO {
             cross_plant_excess.push(VerifiedCrossPlantExcess {
                 from_company: company.clone(),
-                from_plant: donor_plant,
-                from_storage_location: from_sloc,
+                from_plant: donor_plant.clone(),
+                from_storage_location: from_sloc.clone(),
                 to_storage_location: StorageLocation::new("RAW1"),
-                part_id,
-                source_unrestricted_qty: unrestricted_qty,
+                part_id: part_id.clone(),
+                source_unrestricted_qty: *unrestricted_qty,
                 source_reserved_qty: reserved,
                 excess_available_qty: excess,
                 excluded_project_q_qty: excluded_q,
-                unit,
+                unit: *unit,
                 transit_working_days: 3,
                 transfer_cost_per_unit: Decimal::ZERO,
                 currency: functional_currency,
@@ -831,7 +620,7 @@ pub async fn post_analyze_shortage(
     }
 
     // Wire real `items.approved_substitutes` from `MasterStore` when substitute items carry real CAD files.
-    for item in items_by_id.values() {
+    for item in hydrated.items_by_id.values() {
         let approved_subs: Vec<&String> = item
             .plant_mrp
             .get(target_plant.as_str())
@@ -850,7 +639,7 @@ pub async fn post_analyze_shortage(
             {
                 continue;
             }
-            let Some(sub_item) = items_by_id.get(&sub_id) else {
+            let Some(sub_item) = hydrated.items_by_id.get(&sub_id) else {
                 continue;
             };
             let Some(cad_file) = sub_item
@@ -880,17 +669,18 @@ pub async fn post_analyze_shortage(
                 .unwrap_or_default();
             let Some(vendor_id) = sub_settings
                 .preferred_vendor_id
-                .or_else(|| {
-                    part_vendors
-                        .get(&sub_id)
-                        .map(|s| s.vendor_id.clone())
-                })
+                .or_else(|| part_vendors.get(&sub_id).map(|s| s.vendor_id.clone()))
             else {
                 continue;
             };
             let a = scene.solids[0].name.clone();
             let b = scene.solids[1].name.clone();
-            let sub_stock = initial_stock.get(&sub_id).copied().unwrap_or(Decimal::ZERO);
+            let sub_stock = hydrated
+                .mrp_v2
+                .plant_initial_stock
+                .get(&(sub_id.clone(), target_plant.clone()))
+                .copied()
+                .unwrap_or(Decimal::ZERO);
             substitute_candidates.push(SubstituteCandidate {
                 substitute_part_id: sub_id.clone(),
                 replaces_part_id: item.id.clone(),
@@ -915,23 +705,16 @@ pub async fn post_analyze_shortage(
         }
     }
 
-    let mrp_input = MrpInput {
-        planning_date,
-        calendar: BusinessCalendar::standard_mon_fri("STD"),
-        parts: mrp_parts,
-        bom_edges,
-        initial_stock,
-        scheduled_receipts,
-        independent_demands,
-    };
-
-    let req = DeterministicShortageRequest {
+    let aps_enabled = hydrated.aps_config.is_some();
+    let excluded_q_positions = hydrated.excluded_q_stock_count;
+    let req = DeterministicShortageV2Request {
         company: company.clone(),
         plant: target_plant.clone(),
+        scope_all_plants,
         functional_currency,
-        mrp_input,
+        mrp_v2: hydrated.mrp_v2,
         baseline_mrp: None,
-        aps_config: None,
+        aps_config: hydrated.aps_config,
         part_vendors,
         cross_plant_excess,
         explicit_expedite_quotes,
@@ -941,7 +724,7 @@ pub async fn post_analyze_shortage(
     };
 
     let mut report =
-        analyze_shortages_deterministic(&req, &principal.actor).map_err(map_erp_err_v2)?;
+        analyze_shortages_deterministic_v2(&req, &principal.actor).map_err(map_erp_err_v2)?;
 
     if req_body.stage_proposals && !report.recommendations.is_empty() {
         let ctx = build_live_verification_context(&db, &company)?;
@@ -972,6 +755,8 @@ pub async fn post_analyze_shortage(
 
     ok_v2(json!({
         "analyzer": "shortage_and_3d_fit",
+        "scope_all_plants": scope_all_plants,
+        "aps_enabled": aps_enabled,
         "excluded_project_q_stock_positions": excluded_q_positions,
         "report": report,
     }))
@@ -981,17 +766,28 @@ pub async fn post_analyze_shortage(
 // 2. POST /api/v2/tenants/{tenant}/analyzers/invoice-match
 // ============================================================================
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct InvoiceMatchAnalyzerBody {
-    /// `"xrechnung"`, `"cfdi"`, `"x12_810"`, `"idoc_invoic02"`, or `"auto"`.
+    /// `"xrechnung"`, `"cfdi"`, `"x12_810"`, `"idoc_invoic02"`, `"pdf"`, `"text"`, `"json"`, or `"auto"`.
     #[serde(default)]
     pub format: Option<String>,
-    pub payload: String,
+    #[serde(default)]
+    pub payload: Option<String>,
+    #[serde(default)]
+    pub invoice_text: Option<String>,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub invoice_json: Option<Value>,
     #[serde(default)]
     pub company: Option<String>,
     #[serde(default)]
     pub plant: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "po_id")]
     pub po_id_hint: Option<String>,
     #[serde(default)]
     pub vendor_id: Option<String>,
@@ -1005,60 +801,316 @@ pub struct InvoiceMatchAnalyzerBody {
     pub stage_proposals: bool,
 }
 
-fn detect_invoice_payload(
-    format: Option<&str>,
-    raw: &str,
-) -> Result<IncomingInvoicePayload, ApiV2Err> {
+fn decode_base64_bytes(raw: &str) -> Result<Vec<u8>, ApiV2Err> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ApiV2Err::validation("invoice payload must not be empty"));
+    let b64 = match trimmed.find(";base64,") {
+        Some(idx) => &trimmed[idx + 8..],
+        None => trimmed,
+    };
+    let mut vals: Vec<u8> = Vec::with_capacity(b64.len());
+    let mut padding = 0usize;
+    for byte in b64.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            padding += 1;
+            continue;
+        }
+        if padding > 0 {
+            return Err(ApiV2Err::validation("invalid base64 padding in invoice content"));
+        }
+        let v = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => {
+                return Err(ApiV2Err::validation(
+                    "invalid base64 character in invoice content",
+                ));
+            }
+        };
+        vals.push(v);
     }
-    let fmt = format
+    if vals.len() % 4 == 1 {
+        return Err(ApiV2Err::validation("truncated base64 invoice content"));
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0usize;
+    while i + 4 <= vals.len() {
+        let n = ((vals[i] as u32) << 18)
+            | ((vals[i + 1] as u32) << 12)
+            | ((vals[i + 2] as u32) << 6)
+            | (vals[i + 3] as u32);
+        out.push(((n >> 16) & 0xFF) as u8);
+        out.push(((n >> 8) & 0xFF) as u8);
+        out.push((n & 0xFF) as u8);
+        i += 4;
+    }
+    match vals.len() - i {
+        2 => {
+            let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12);
+            out.push(((n >> 16) & 0xFF) as u8);
+        }
+        3 => {
+            let n = ((vals[i] as u32) << 18)
+                | ((vals[i + 1] as u32) << 12)
+                | ((vals[i + 2] as u32) << 6);
+            out.push(((n >> 16) & 0xFF) as u8);
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+enum ResolvedInvoiceInput {
+    StructuredWire {
+        payload: IncomingInvoicePayload,
+        detected_format: String,
+    },
+    Json {
+        value: Value,
+        detected_format: String,
+    },
+    PlainText {
+        text: String,
+        detected_format: String,
+        validator: String,
+    },
+}
+
+fn try_detect_structured_wire(trimmed: &str, raw: &str) -> Option<IncomingInvoicePayload> {
+    if trimmed.starts_with("ISA") {
+        Some(IncomingInvoicePayload::EdiX12_810(raw.to_string()))
+    } else if trimmed.starts_with("EDI_DC40") || trimmed.contains("<INVOIC02") {
+        Some(IncomingInvoicePayload::SapIdocInvoic02(raw.to_string()))
+    } else if trimmed.contains("Comprobante") || trimmed.contains("sat.gob.mx/cfd") {
+        Some(IncomingInvoicePayload::Cfdi40Xml(raw.as_bytes().to_vec()))
+    } else if trimmed.contains("<Invoice") || trimmed.contains("ubl:schema") {
+        Some(IncomingInvoicePayload::XRechnungUblXml(
+            raw.as_bytes().to_vec(),
+        ))
+    } else {
+        None
+    }
+}
+
+fn resolve_incoming_invoice(req: &InvoiceMatchAnalyzerBody) -> Result<ResolvedInvoiceInput, ApiV2Err> {
+    let fmt = req
+        .format
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("auto")
         .to_ascii_lowercase();
-    match fmt.as_str() {
+
+    if let Some(json_val) = &req.invoice_json {
+        return Ok(ResolvedInvoiceInput::Json {
+            value: json_val.clone(),
+            detected_format: "json-invoice".to_string(),
+        });
+    }
+
+    let is_pdf_hint = fmt == "pdf"
+        || req
+            .mime_type
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("application/pdf"))
+        || req
+            .filename
+            .as_deref()
+            .is_some_and(|f| f.to_ascii_lowercase().ends_with(".pdf"));
+
+    // Base64 binary upload (`content_base64` or explicit `format: "pdf"` in `payload`).
+    let b64_source = req
+        .content_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if is_pdf_hint {
+                req.payload
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.starts_with("%PDF"))
+            } else {
+                None
+            }
+        });
+
+    if let Some(b64) = b64_source {
+        let bytes = decode_base64_bytes(b64)?;
+        if bytes.is_empty() {
+            return Err(ApiV2Err::validation("decoded invoice content is empty"));
+        }
+        if is_pdf_hint || bytes.starts_with(b"%PDF") {
+            let extracted = extract_text_from_pdf_bytes(&bytes);
+            let trimmed = extracted.trim();
+            if trimmed.is_empty() {
+                return Err(ApiV2Err::validation(
+                    "could not extract selectable text from PDF invoice; supply searchable PDF, invoice_text, or structured XML/EDI/JSON",
+                ));
+            }
+            if let Some(wire) = try_detect_structured_wire(trimmed, &extracted) {
+                let detected_format = wire.format_label().to_string();
+                return Ok(ResolvedInvoiceInput::StructuredWire {
+                    payload: wire,
+                    detected_format,
+                });
+            }
+            if trimmed.starts_with('{')
+                && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                && val.is_object()
+            {
+                return Ok(ResolvedInvoiceInput::Json {
+                    value: val,
+                    detected_format: "pdf-json-invoice".to_string(),
+                });
+            }
+            return Ok(ResolvedInvoiceInput::PlainText {
+                text: extracted,
+                detected_format: "pdf-invoice".to_string(),
+                validator: "local_pdf_text".to_string(),
+            });
+        }
+        let decoded_str = String::from_utf8(bytes).map_err(|_| {
+            ApiV2Err::validation(
+                "binary invoice content is neither a PDF (%PDF) nor valid UTF-8 text/XML/JSON",
+            )
+        })?;
+        return resolve_text_invoice(&fmt, &decoded_str);
+    }
+
+    // Raw `%PDF` supplied directly in `payload`.
+    if let Some(raw_payload) = req.payload.as_deref()
+        && raw_payload.trim_start().starts_with("%PDF")
+    {
+        let extracted = extract_text_from_pdf_bytes(raw_payload.as_bytes());
+        if extracted.trim().is_empty() {
+            return Err(ApiV2Err::validation(
+                "could not extract selectable text from PDF invoice",
+            ));
+        }
+        return Ok(ResolvedInvoiceInput::PlainText {
+            text: extracted,
+            detected_format: "pdf-invoice".to_string(),
+            validator: "local_pdf_text".to_string(),
+        });
+    }
+
+    let raw = req
+        .payload
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| req.invoice_text.as_deref().filter(|s| !s.trim().is_empty()))
+        .ok_or_else(|| {
+            ApiV2Err::validation(
+                "invoice-match requires one of 'payload', 'invoice_text', 'content_base64', or 'invoice_json'",
+            )
+        })?;
+
+    resolve_text_invoice(&fmt, raw)
+}
+
+fn resolve_text_invoice(fmt: &str, raw: &str) -> Result<ResolvedInvoiceInput, ApiV2Err> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiV2Err::validation("invoice payload must not be empty"));
+    }
+    match fmt {
         "xrechnung" | "ubl" | "xrechnung_ubl_xml" | "xrechnung-ubl-2.1" => {
-            Ok(IncomingInvoicePayload::XRechnungUblXml(raw.as_bytes().to_vec()))
+            let p = IncomingInvoicePayload::XRechnungUblXml(raw.as_bytes().to_vec());
+            let lbl = p.format_label().to_string();
+            Ok(ResolvedInvoiceInput::StructuredWire {
+                payload: p,
+                detected_format: lbl,
+            })
         }
         "cfdi" | "cfdi40" | "cfdi_40_xml" | "mx-cfdi-4.0" => {
-            Ok(IncomingInvoicePayload::Cfdi40Xml(raw.as_bytes().to_vec()))
+            let p = IncomingInvoicePayload::Cfdi40Xml(raw.as_bytes().to_vec());
+            let lbl = p.format_label().to_string();
+            Ok(ResolvedInvoiceInput::StructuredWire {
+                payload: p,
+                detected_format: lbl,
+            })
         }
         "x12" | "x12_810" | "edi_x12_810" | "edi-x12-810" => {
-            Ok(IncomingInvoicePayload::EdiX12_810(raw.to_string()))
+            let p = IncomingInvoicePayload::EdiX12_810(raw.to_string());
+            let lbl = p.format_label().to_string();
+            Ok(ResolvedInvoiceInput::StructuredWire {
+                payload: p,
+                detected_format: lbl,
+            })
         }
         "idoc" | "invoic02" | "idoc_invoic02" | "sap_idoc_invoic02" | "sap-idoc-invoic02" => {
-            Ok(IncomingInvoicePayload::SapIdocInvoic02(raw.to_string()))
+            let p = IncomingInvoicePayload::SapIdocInvoic02(raw.to_string());
+            let lbl = p.format_label().to_string();
+            Ok(ResolvedInvoiceInput::StructuredWire {
+                payload: p,
+                detected_format: lbl,
+            })
+        }
+        "json" | "json-invoice" => {
+            let value: Value = serde_json::from_str(trimmed)
+                .map_err(|e| ApiV2Err::validation(format!("invalid JSON invoice payload: {e}")))?;
+            Ok(ResolvedInvoiceInput::Json {
+                value,
+                detected_format: "json-invoice".to_string(),
+            })
+        }
+        "text" | "plain" | "plain_text" | "plain-text" | "plain-text-invoice" => {
+            Ok(ResolvedInvoiceInput::PlainText {
+                text: raw.to_string(),
+                detected_format: "plain-text-invoice".to_string(),
+                validator: "local_text_extractor".to_string(),
+            })
         }
         "auto" => {
-            if trimmed.starts_with("ISA") {
-                Ok(IncomingInvoicePayload::EdiX12_810(raw.to_string()))
-            } else if trimmed.starts_with("EDI_DC40") || trimmed.contains("<INVOIC02") {
-                Ok(IncomingInvoicePayload::SapIdocInvoic02(raw.to_string()))
-            } else if trimmed.contains("Comprobante") || trimmed.contains("sat.gob.mx/cfd") {
-                Ok(IncomingInvoicePayload::Cfdi40Xml(raw.as_bytes().to_vec()))
-            } else if trimmed.contains("<Invoice") || trimmed.contains("ubl:schema") {
-                Ok(IncomingInvoicePayload::XRechnungUblXml(raw.as_bytes().to_vec()))
+            if let Some(wire) = try_detect_structured_wire(trimmed, raw) {
+                let lbl = wire.format_label().to_string();
+                Ok(ResolvedInvoiceInput::StructuredWire {
+                    payload: wire,
+                    detected_format: lbl,
+                })
+            } else if trimmed.starts_with('{')
+                && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                && val.is_object()
+            {
+                Ok(ResolvedInvoiceInput::Json {
+                    value: val,
+                    detected_format: "json-invoice".to_string(),
+                })
             } else {
-                Err(ApiV2Err::validation(
-                    "could not auto-detect invoice format; specify 'xrechnung', 'cfdi', 'x12_810', or 'idoc_invoic02'",
-                ))
+                Ok(ResolvedInvoiceInput::PlainText {
+                    text: raw.to_string(),
+                    detected_format: "plain-text-invoice".to_string(),
+                    validator: "local_text_extractor".to_string(),
+                })
             }
         }
         other => Err(ApiV2Err::validation(format!(
-            "unsupported invoice format '{other}'; expected xrechnung, cfdi, x12_810, idoc_invoic02, or auto"
+            "unsupported invoice format '{other}'; expected xrechnung, cfdi, x12_810, idoc_invoic02, pdf, text, json, or auto"
         ))),
     }
+}
+
+struct HydratedPurchaseOrders {
+    orders: Vec<PurchaseOrder>,
+    vendor_name_map: BTreeMap<String, VendorId>,
 }
 
 fn hydrate_live_purchase_orders(
     db: &TenantDb,
     company: &CompanyCode,
+    default_plant: &PlantId,
     functional_currency: Currency,
     actor: &bomcad_erp_core::Actor,
-) -> Result<Vec<PurchaseOrder>, ApiV2Err> {
+) -> Result<HydratedPurchaseOrders, ApiV2Err> {
     let mut by_id: BTreeMap<String, PurchaseOrder> = BTreeMap::new();
+    let mut vendor_name_map: BTreeMap<String, VendorId> = BTreeMap::new();
 
     // 1. Live event-sourced PO aggregates (`po.*`) with real GoodsReceipts.
     let po_events = db
@@ -1167,13 +1219,1064 @@ fn hydrate_live_purchase_orders(
         );
     }
 
-    Ok(by_id.into_values().collect())
+    // 3. Live Books Purchase Orders (`books_po` / `books.po_created`) + Goods Receipts
+    //    (`books_receipt` / `books.po_received`) so small-business & hybrid tenants can
+    //    3-way match PDF/text/JSON/XML/EDI invoices directly against Books POs!
+    let books_po_events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("books_po".to_string()),
+            event_type: Some("books.po_created".to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    let books_receipt_events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("books_receipt".to_string()),
+            event_type: Some("books.po_received".to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+
+    let mut books_receipts_by_po: BTreeMap<String, Vec<BooksGoodsReceipt>> = BTreeMap::new();
+    for ev in books_receipt_events {
+        if let Ok(rec) = serde_json::from_value::<BooksGoodsReceipt>(ev.payload) {
+            books_receipts_by_po
+                .entry(rec.po_id.clone())
+                .or_default()
+                .push(rec);
+        }
+    }
+
+    for ev in books_po_events {
+        let Ok(bpo) = serde_json::from_value::<BooksPurchaseOrder>(ev.payload) else {
+            continue;
+        };
+        if !bpo.vendor_name.trim().is_empty() && !bpo.vendor_id.trim().is_empty() {
+            vendor_name_map.insert(
+                bpo.vendor_name.trim().to_ascii_uppercase(),
+                VendorId::new(bpo.vendor_id.trim()),
+            );
+        }
+        if by_id.contains_key(&bpo.po_id) {
+            continue;
+        }
+        let po_plant = ev.plant.clone().unwrap_or_else(|| default_plant.clone());
+        let allowed = actor.can_access_scope(company, Some(&po_plant))
+            || (po_plant.as_str() == "MAIN" && actor.can_access_scope(company, Some(default_plant)));
+        if !allowed {
+            continue;
+        }
+
+        let mut lines: Vec<PoLine> = if !bpo.lines.is_empty() {
+            bpo.lines
+                .iter()
+                .enumerate()
+                .map(|(idx, l)| PoLine {
+                    line_no: if l.line_no > 0 {
+                        l.line_no
+                    } else {
+                        (idx + 1) as u32
+                    },
+                    part_id: l.part_id.clone(),
+                    description: l.description.clone(),
+                    ordered_qty: l.quantity,
+                    received_qty: Decimal::ZERO,
+                    invoiced_qty: Decimal::ZERO,
+                    unit: l.unit,
+                    unit_price: l.unit_cost,
+                    weight_kg_per_unit: None,
+                    wbs_id: None,
+                    expected_delivery: Some(bpo.date),
+                })
+                .collect()
+        } else {
+            vec![PoLine {
+                line_no: 1,
+                part_id: bpo.part_id.clone(),
+                description: bpo.description.clone(),
+                ordered_qty: bpo.quantity,
+                received_qty: Decimal::ZERO,
+                invoiced_qty: Decimal::ZERO,
+                unit: Unit::Ea,
+                unit_price: bpo.unit_price,
+                weight_kg_per_unit: None,
+                wbs_id: None,
+                expected_delivery: Some(bpo.date),
+            }]
+        };
+
+        let mut receipts: Vec<GoodsReceipt> = Vec::new();
+        let bpo_vendor = VendorId::new(if bpo.vendor_id.trim().is_empty() {
+            "V-SUPPLIER"
+        } else {
+            bpo.vendor_id.trim()
+        });
+
+        if let Some(brecs) = books_receipts_by_po.get(&bpo.po_id) {
+            for rec in brecs {
+                let mut gr_lines = Vec::new();
+                if !rec.lines.is_empty() {
+                    for rl in &rec.lines {
+                        let line_idx = lines
+                            .iter()
+                            .position(|l| l.part_id == rl.part_id)
+                            .or_else(|| (!lines.is_empty()).then_some(0));
+                        if let Some(idx) = line_idx {
+                            let pl = &mut lines[idx];
+                            pl.received_qty += rl.quantity;
+                            let goods_price = if rl.goods_unit_cost > Decimal::ZERO {
+                                rl.goods_unit_cost
+                            } else {
+                                pl.unit_price
+                            };
+                            gr_lines.push(GoodsReceiptLine {
+                                po_line_no: pl.line_no,
+                                part_id: rl.part_id.clone(),
+                                quantity_received: rl.quantity,
+                                unit: rl.unit,
+                                unit_price: goods_price,
+                                extended_value: Money::new(
+                                    rl.quantity * goods_price,
+                                    functional_currency,
+                                )
+                                .rounded(),
+                                lot_id: Some(rl.lot_id.clone()),
+                                wbs_id: None,
+                                storage_location: Some("MAIN".to_string()),
+                            });
+                        }
+                    }
+                } else {
+                    let line_idx = lines
+                        .iter()
+                        .position(|l| l.part_id == rec.part_id)
+                        .or_else(|| (!lines.is_empty()).then_some(0));
+                    if let Some(idx) = line_idx {
+                        let pl = &mut lines[idx];
+                        pl.received_qty += rec.quantity;
+                        let goods_price = if rec.unit_cost > Decimal::ZERO {
+                            rec.unit_cost
+                        } else {
+                            pl.unit_price
+                        };
+                        gr_lines.push(GoodsReceiptLine {
+                            po_line_no: pl.line_no,
+                            part_id: rec.part_id.clone(),
+                            quantity_received: rec.quantity,
+                            unit: pl.unit,
+                            unit_price: goods_price,
+                            extended_value: Money::new(
+                                rec.quantity * goods_price,
+                                functional_currency,
+                            )
+                            .rounded(),
+                            lot_id: Some(rec.lot_id.clone()),
+                            wbs_id: None,
+                            storage_location: Some("MAIN".to_string()),
+                        });
+                    }
+                }
+                if !gr_lines.is_empty() {
+                    receipts.push(GoodsReceipt {
+                        gr_id: rec.receipt_id.clone(),
+                        po_id: bpo.po_id.clone(),
+                        company: company.clone(),
+                        plant: po_plant.clone(),
+                        vendor_id: bpo_vendor.clone(),
+                        receipt_date: rec.date,
+                        currency: functional_currency,
+                        delivery_note: None,
+                        journal_entry_id: rec.journal_entry_id.clone(),
+                        received_by: "books".to_string(),
+                        lines: gr_lines,
+                    });
+                }
+            }
+        }
+
+        let total_ordered: Decimal = lines.iter().map(|l| l.ordered_qty).sum();
+        let total_received: Decimal = lines.iter().map(|l| l.received_qty).sum();
+        let status = if bpo.status.eq_ignore_ascii_case("cancelled") {
+            PoStatus::Cancelled
+        } else if total_ordered > Decimal::ZERO && total_received >= total_ordered {
+            PoStatus::Received
+        } else if total_received > Decimal::ZERO {
+            PoStatus::PartiallyReceived
+        } else {
+            PoStatus::Approved
+        };
+
+        by_id.insert(
+            bpo.po_id.clone(),
+            PurchaseOrder {
+                id: bpo.po_id,
+                company: company.clone(),
+                plant: po_plant,
+                vendor_id: bpo_vendor,
+                currency: functional_currency,
+                functional_currency,
+                fx_rate_to_functional: Decimal::ONE,
+                status,
+                rfq_id: None,
+                created_by: "books".to_string(),
+                approved_by: Some("books".to_string()),
+                created_at: now,
+                approved_at: Some(now),
+                lines,
+                receipts,
+                cancel_reason: None,
+            },
+        );
+    }
+
+    Ok(HydratedPurchaseOrders {
+        orders: by_id.into_values().collect(),
+        vendor_name_map,
+    })
+}
+
+struct ExtractedUnstructuredLine {
+    line_no: u32,
+    po_line_no: Option<u32>,
+    part_id: Option<PartId>,
+    qty: Decimal,
+    unit_price: Decimal,
+    amount: Option<Decimal>,
+}
+
+struct ExtractedUnstructuredInvoice {
+    invoice_id: String,
+    po_id: Option<String>,
+    vendor_id: Option<VendorId>,
+    vendor_name: Option<String>,
+    vendor_tax_id: Option<String>,
+    invoice_date: NaiveDate,
+    currency: Option<Currency>,
+    fx_rate: Option<Decimal>,
+    lines: Vec<ExtractedUnstructuredLine>,
+    subtotal: Option<Decimal>,
+    total: Option<Decimal>,
+    explicit_qty_hint: Option<Decimal>,
+    warnings: Vec<String>,
+}
+
+fn json_str_field<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    for k in keys {
+        if let Some(s) = obj.get(*k).and_then(Value::as_str) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+fn json_dec_field(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<Decimal> {
+    for k in keys {
+        match obj.get(*k) {
+            Some(Value::String(s)) => {
+                let cleaned = s.trim().replace([',', '$', '€', '£'], "");
+                if let Ok(d) = cleaned.parse::<Decimal>() {
+                    return Some(d);
+                }
+            }
+            Some(Value::Number(n)) => {
+                if let Ok(d) = n.to_string().parse::<Decimal>() {
+                    return Some(d);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_json_invoice(
+    val: &Value,
+    posting_date: NaiveDate,
+) -> Result<ExtractedUnstructuredInvoice, ApiV2Err> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| ApiV2Err::validation("JSON invoice payload must be a JSON object"))?;
+
+    let invoice_id = json_str_field(obj, &["invoice_id", "invoice_number", "bill_id", "id"])
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("JSON-INV-{}", posting_date.format("%Y%m%d")));
+    let po_id = json_str_field(
+        obj,
+        &["po_id", "po_number", "purchase_order_id", "order_reference"],
+    )
+    .map(ToOwned::to_owned);
+    let vendor_id = json_str_field(obj, &["vendor_id", "supplier_id"]).map(VendorId::new);
+    let vendor_name =
+        json_str_field(obj, &["vendor_name", "vendor", "supplier_name", "supplier"])
+            .map(ToOwned::to_owned);
+    let vendor_tax_id = json_str_field(obj, &["vendor_tax_id", "tax_id", "tin", "vat_id"])
+        .map(ToOwned::to_owned);
+    let invoice_date = json_str_field(obj, &["invoice_date", "date", "issue_date"])
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        .unwrap_or(posting_date);
+    let currency = json_str_field(obj, &["currency", "ccy"]).and_then(|c| Currency::new(c).ok());
+    let fx_rate = json_dec_field(obj, &["fx_rate_to_functional", "fx_rate"]);
+    let subtotal = json_dec_field(obj, &["subtotal", "net_amount"]);
+    let total = json_dec_field(obj, &["total", "total_amount", "amount", "grand_total"]);
+
+    let mut lines = Vec::new();
+    if let Some(arr) = obj.get("lines").and_then(Value::as_array) {
+        for (idx, item) in arr.iter().enumerate() {
+            let Some(lo) = item.as_object() else {
+                continue;
+            };
+            let line_no = lo
+                .get("line_no")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32)
+                .unwrap_or((idx + 1) as u32);
+            let po_line_no = lo
+                .get("po_line_no")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let part_id = json_str_field(lo, &["part_id", "item_id", "sku"]).map(PartId::new);
+            let qty = json_dec_field(lo, &["invoiced_qty", "quantity", "qty"])
+                .unwrap_or(Decimal::ZERO);
+            let amount = json_dec_field(lo, &["invoiced_amount", "line_total", "amount", "total"]);
+            let unit_price =
+                json_dec_field(lo, &["invoiced_unit_price", "unit_price", "unit_cost"]).or_else(
+                    || {
+                        if qty > Decimal::ZERO {
+                            amount.map(|a| (a / qty).round_dp(6))
+                        } else {
+                            None
+                        }
+                    },
+                );
+            if qty > Decimal::ZERO
+                && let Some(up) = unit_price
+            {
+                lines.push(ExtractedUnstructuredLine {
+                    line_no,
+                    po_line_no,
+                    part_id,
+                    qty,
+                    unit_price: up,
+                    amount,
+                });
+            }
+        }
+    }
+
+    Ok(ExtractedUnstructuredInvoice {
+        invoice_id,
+        po_id,
+        vendor_id,
+        vendor_name,
+        vendor_tax_id,
+        invoice_date,
+        currency,
+        fx_rate,
+        lines,
+        subtotal,
+        total,
+        explicit_qty_hint: json_dec_field(obj, &["quantity", "qty"]),
+        warnings: Vec::new(),
+    })
+}
+
+fn extract_labeled_token(text: &str, prefixes: &[&str]) -> Option<String> {
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        for pfx in prefixes {
+            if let Some(pos) = lower.find(pfx) {
+                let after = line[pos + pfx.len()..].trim_start_matches([' ', ':', '#', '-', '\t']);
+                let tok: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
+                    .collect();
+                let cleaned = tok.trim_matches(['.', '-', '_']).to_string();
+                if cleaned.len() >= 2 && cleaned.chars().any(|c| c.is_ascii_alphanumeric()) {
+                    return Some(cleaned);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_money_tokens_in_line(line: &str) -> Vec<(bool, Decimal)> {
+    let mut out = Vec::new();
+    for raw_tok in line.split_whitespace() {
+        let cleaned = raw_tok.trim_matches(|c: char| {
+            matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '|')
+        });
+        if cleaned.is_empty() {
+            continue;
+        }
+        let has_currency_sym =
+            cleaned.starts_with('$') || cleaned.starts_with('€') || cleaned.starts_with('£');
+        let num_str = cleaned
+            .trim_start_matches(['$', '€', '£', '@'])
+            .replace(',', "");
+        if num_str.is_empty() || !num_str.chars().any(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let has_decimal_pt = num_str.contains('.');
+        if let Ok(d) = num_str.parse::<Decimal>()
+            && d > Decimal::ZERO
+        {
+            out.push((has_currency_sym || has_decimal_pt, d));
+        }
+    }
+    out
+}
+
+fn parse_plain_text_invoice(
+    text: &str,
+    filename: Option<&str>,
+    posting_date: NaiveDate,
+    purchase_orders: &[PurchaseOrder],
+    po_id_hint: Option<&str>,
+) -> ExtractedUnstructuredInvoice {
+    let extracted = extract_receipt_fields_locally(text);
+    let mut warnings = Vec::new();
+
+    let invoice_id = extract_labeled_token(
+        text,
+        &[
+            "invoice number",
+            "invoice no.",
+            "invoice no",
+            "invoice #",
+            "invoice id",
+            "invoice:",
+            "inv #",
+            "inv no",
+            "bill #",
+            "bill no",
+        ],
+    )
+    .or_else(|| {
+        // Fallback: scan for explicit INV-... or BILL-... token anywhere in text.
+        text.split_whitespace().find_map(|w| {
+            let c = w.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_');
+            let u = c.to_ascii_uppercase();
+            if (u.starts_with("INV-") || u.starts_with("BILL-")) && c.len() >= 5 {
+                Some(c.to_string())
+            } else {
+                None
+            }
+        })
+    })
+    .or_else(|| {
+        filename
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(|f| {
+                let stem = f
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(f)
+                    .split('.')
+                    .next()
+                    .unwrap_or(f);
+                sanitize_token(stem)
+            })
+            .filter(|s| !s.is_empty())
+    })
+    .unwrap_or_else(|| format!("DOC-INV-{}", posting_date.format("%Y%m%d")));
+
+    let mut po_id = po_id_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            extract_labeled_token(
+                text,
+                &[
+                    "purchase order #",
+                    "purchase order:",
+                    "purchase order",
+                    "po number",
+                    "po no.",
+                    "po no",
+                    "po #",
+                    "po:",
+                    "order ref",
+                ],
+            )
+        });
+
+    // Cross-reference live PO IDs directly against text if no labeled PO reference matched.
+    if po_id.is_none() {
+        let upper_text = text.to_ascii_uppercase();
+        if let Some(found) = purchase_orders
+            .iter()
+            .filter(|po| !po.id.trim().is_empty())
+            .find(|po| upper_text.contains(&po.id.to_ascii_uppercase()))
+        {
+            po_id = Some(found.id.clone());
+        }
+    }
+
+    let matched_po = po_id.as_deref().and_then(|pid| {
+        purchase_orders
+            .iter()
+            .find(|po| po.id.eq_ignore_ascii_case(pid))
+    });
+
+    let upper_text = text.to_ascii_uppercase();
+    let currency = if upper_text.contains(" EUR") || text.contains('€') {
+        Some(Currency::EUR)
+    } else if upper_text.contains(" MXN") {
+        Some(Currency::MXN)
+    } else if upper_text.contains(" GBP") || text.contains('£') {
+        Some(Currency::GBP)
+    } else if upper_text.contains(" CAD") {
+        Some(Currency::CAD)
+    } else if upper_text.contains(" CHF") {
+        Some(Currency::CHF)
+    } else if upper_text.contains(" JPY") {
+        Some(Currency::JPY)
+    } else if upper_text.contains(" USD") || text.contains('$') {
+        Some(Currency::USD)
+    } else {
+        None
+    };
+
+    let explicit_qty_hint = extract_labeled_token(text, &["qty:", "qty ", "quantity:", "quantity "])
+        .and_then(|t| t.replace(',', "").parse::<Decimal>().ok())
+        .filter(|d| *d > Decimal::ZERO);
+
+    // Attempt deterministic itemized line extraction against the matched PO's part IDs.
+    let mut lines = Vec::new();
+    if let Some(po) = matched_po {
+        let mut next_line_no = 1u32;
+        for raw_line in text.lines() {
+            let line_upper = raw_line.to_ascii_uppercase();
+            let Some(po_line) = po
+                .lines
+                .iter()
+                .find(|pl| line_upper.contains(&pl.part_id.as_str().to_ascii_uppercase()))
+            else {
+                continue;
+            };
+            // Prefer numbers strictly AFTER the part ID so leading line numbers (`Line 1: PART ...`)
+            // are never mistaken for quantities; fall back to before+after for `<qty> x PART @ <price>`.
+            let part_upper = po_line.part_id.as_str().to_ascii_uppercase();
+            let nums = if let Some(idx) = line_upper.find(&part_upper) {
+                let after = &raw_line[idx + part_upper.len()..];
+                let after_nums = parse_money_tokens_in_line(after);
+                if after_nums.len() >= 2 {
+                    after_nums
+                } else {
+                    let mut combined = parse_money_tokens_in_line(&raw_line[..idx]);
+                    combined.extend(after_nums);
+                    combined
+                }
+            } else {
+                parse_money_tokens_in_line(raw_line)
+            };
+            if nums.len() >= 2 {
+                // Common invoice row layouts:
+                //   PART  <qty>  <unit_price>  <line_total>
+                //   PART  <qty> @ <unit_price>
+                //   <qty> x PART @ <unit_price>
+                let qty = nums[0].1;
+                let unit_price = nums[1].1;
+                let amount = nums
+                    .get(2)
+                    .map(|(_, d)| *d)
+                    .filter(|d| (*d - (qty * unit_price)).abs() <= Decimal::new(5, 2));
+                if qty > Decimal::ZERO && unit_price > Decimal::ZERO {
+                    lines.push(ExtractedUnstructuredLine {
+                        line_no: next_line_no,
+                        po_line_no: Some(po_line.line_no),
+                        part_id: Some(po_line.part_id.clone()),
+                        qty,
+                        unit_price,
+                        amount,
+                    });
+                    next_line_no += 1;
+                }
+            }
+        }
+    }
+
+    if extracted.total.is_none() && extracted.subtotal.is_none() && lines.is_empty() {
+        warnings.push(
+            "could not extract monetary total or itemized lines from document text".to_string(),
+        );
+    }
+
+    ExtractedUnstructuredInvoice {
+        invoice_id,
+        po_id,
+        vendor_id: extract_labeled_token(text, &["vendor id", "vendor_id", "supplier id"])
+            .map(VendorId::new),
+        vendor_name: extracted.vendor,
+        vendor_tax_id: extract_labeled_token(text, &["tax id", "tin:", "vat id", "rfc:"]),
+        invoice_date: extracted.date.unwrap_or(posting_date),
+        currency,
+        fx_rate: None,
+        lines,
+        subtotal: extracted.subtotal,
+        total: extracted.total,
+        explicit_qty_hint,
+        warnings,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_unstructured_invoice_match(
+    company: &CompanyCode,
+    plant: Option<&PlantId>,
+    functional_currency: Currency,
+    posting_date: NaiveDate,
+    tolerance: &MatchTolerance,
+    format_label: &str,
+    validator: &str,
+    parsed: ExtractedUnstructuredInvoice,
+    purchase_orders: &[PurchaseOrder],
+    po_id_hint: Option<&str>,
+    vendor_id_override: Option<&VendorId>,
+    vendor_tax_id_map: &BTreeMap<String, VendorId>,
+    vendor_name_map: &BTreeMap<String, VendorId>,
+    queue: &mut ApprovalQueue,
+    store: &dyn EventStore,
+    actor: &bomcad_erp_core::Actor,
+) -> Result<InvoiceMatchCopilotReport, ApiV2Err> {
+    let effective_po_id = po_id_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| parsed.po_id.clone())
+        .or_else(|| {
+            if purchase_orders.len() == 1 {
+                Some(purchase_orders[0].id.clone())
+            } else {
+                None
+            }
+        });
+
+    let matched_po = effective_po_id.as_deref().and_then(|pid| {
+        purchase_orders
+            .iter()
+            .find(|po| po.id.eq_ignore_ascii_case(pid))
+    });
+
+    let resolved_vendor = vendor_id_override
+        .cloned()
+        .or_else(|| parsed.vendor_id.clone())
+        .or_else(|| {
+            parsed
+                .vendor_tax_id
+                .as_deref()
+                .and_then(|t| vendor_tax_id_map.get(&t.trim().to_ascii_uppercase()).cloned())
+        })
+        .or_else(|| {
+            parsed.vendor_name.as_deref().and_then(|vn| {
+                let u = vn.trim().to_ascii_uppercase();
+                vendor_name_map.get(&u).cloned().or_else(|| {
+                    vendor_name_map
+                        .iter()
+                        .find(|(k, _)| u.contains(k.as_str()) || k.contains(u.as_str()))
+                        .map(|(_, vid)| vid.clone())
+                })
+            })
+        })
+        .or_else(|| matched_po.map(|po| po.vendor_id.clone()));
+
+    let mut block_reasons = Vec::new();
+    let mut guidance = Vec::new();
+
+    if matched_po.is_none() {
+        block_reasons.push(match &effective_po_id {
+            Some(pid) => format!("Purchase Order '{pid}' was not found in live MasterStore, EventStore, or Books POs"),
+            None => "no Purchase Order reference found on invoice and no po_id hint supplied".to_string(),
+        });
+        guidance.push(
+            "Verify the PO number or supply `po_id` so the invoice can be 3-way matched against a live PO and goods receipt."
+                .to_string(),
+        );
+    }
+
+    let invoice_currency = parsed
+        .currency
+        .or_else(|| matched_po.map(|po| po.currency))
+        .unwrap_or(functional_currency);
+
+    // Resolve `VendorInvoiceLine`s from explicit itemized lines OR extracted header subtotal/total.
+    let mut vi_lines: Vec<VendorInvoiceLine> = Vec::new();
+    if let Some(po) = matched_po {
+        if !parsed.lines.is_empty() {
+            for (idx, l) in parsed.lines.iter().enumerate() {
+                let po_line = l
+                    .po_line_no
+                    .and_then(|n| po.lines.iter().find(|pl| pl.line_no == n))
+                    .or_else(|| {
+                        l.part_id
+                            .as_ref()
+                            .and_then(|pid| po.lines.iter().find(|pl| &pl.part_id == pid))
+                    })
+                    .or_else(|| po.lines.get(idx))
+                    .or_else(|| po.lines.first());
+                let (po_line_no, part_id) = match po_line {
+                    Some(pl) => (
+                        l.po_line_no.unwrap_or(pl.line_no),
+                        l.part_id.clone().unwrap_or_else(|| pl.part_id.clone()),
+                    ),
+                    None => (
+                        l.po_line_no.unwrap_or(l.line_no),
+                        l.part_id
+                            .clone()
+                            .unwrap_or_else(|| PartId::new(format!("LINE-{}", l.line_no))),
+                    ),
+                };
+                vi_lines.push(VendorInvoiceLine {
+                    line_no: l.line_no,
+                    po_line_no,
+                    part_id,
+                    invoiced_qty: l.qty,
+                    invoiced_unit_price: l.unit_price,
+                    invoiced_amount: l.amount,
+                });
+            }
+        } else if let Some(doc_amount) = parsed.subtotal.or(parsed.total).filter(|a| *a > Decimal::ZERO) {
+            if po.lines.len() == 1 {
+                let pl = &po.lines[0];
+                let qty = parsed
+                    .explicit_qty_hint
+                    .unwrap_or_else(|| {
+                        if pl.received_qty > Decimal::ZERO {
+                            pl.received_qty
+                        } else {
+                            pl.ordered_qty
+                        }
+                    })
+                    .max(Decimal::ONE);
+                let unit_price = (doc_amount / qty).round_dp(6);
+                vi_lines.push(VendorInvoiceLine {
+                    line_no: 1,
+                    po_line_no: pl.line_no,
+                    part_id: pl.part_id.clone(),
+                    invoiced_qty: qty,
+                    invoiced_unit_price: unit_price,
+                    invoiced_amount: Some(doc_amount),
+                });
+            } else if !po.lines.is_empty() {
+                let active_lines: Vec<(&PoLine, Decimal)> = po
+                    .lines
+                    .iter()
+                    .filter_map(|pl| {
+                        let q = if pl.received_qty > Decimal::ZERO {
+                            pl.received_qty
+                        } else {
+                            pl.ordered_qty
+                        };
+                        (q > Decimal::ZERO).then_some((pl, q))
+                    })
+                    .collect();
+                let expected_sum: Decimal = active_lines
+                    .iter()
+                    .map(|(pl, q)| Money::new(*q * pl.unit_price, invoice_currency).rounded().amount)
+                    .sum();
+                let ratio = if expected_sum > Decimal::ZERO {
+                    doc_amount / expected_sum
+                } else {
+                    Decimal::ONE
+                };
+                for (idx, (pl, q)) in active_lines.iter().enumerate() {
+                    let up = if (doc_amount - expected_sum).abs() <= Decimal::new(1, 2) {
+                        pl.unit_price
+                    } else {
+                        (pl.unit_price * ratio).round_dp(6)
+                    };
+                    let amt = if idx + 1 == active_lines.len() && (doc_amount - expected_sum).abs() > Decimal::new(1, 2) {
+                        let prev: Decimal = vi_lines
+                            .iter()
+                            .map(|vl| {
+                                vl.invoiced_amount.unwrap_or_else(|| {
+                                    Money::new(
+                                        vl.invoiced_qty * vl.invoiced_unit_price,
+                                        invoice_currency,
+                                    )
+                                    .rounded()
+                                    .amount
+                                })
+                            })
+                            .sum();
+                        Some((doc_amount - prev).max(Decimal::ZERO))
+                    } else {
+                        Some(Money::new(*q * up, invoice_currency).rounded().amount)
+                    };
+                    vi_lines.push(VendorInvoiceLine {
+                        line_no: (idx + 1) as u32,
+                        po_line_no: pl.line_no,
+                        part_id: pl.part_id.clone(),
+                        invoiced_qty: *q,
+                        invoiced_unit_price: up,
+                        invoiced_amount: amt,
+                    });
+                }
+            }
+        } else {
+            block_reasons.push(
+                "invoice did not contain extractable line items or a positive monetary total"
+                    .to_string(),
+            );
+            guidance.push(
+                "Upload a searchable PDF, supply structured line items, or review manually in Books AP."
+                    .to_string(),
+            );
+        }
+    }
+
+    let validation = ValidationReport {
+        valid: block_reasons.is_empty(),
+        validator: validator.to_string(),
+        errors: Vec::new(),
+        warnings: parsed.warnings,
+    };
+
+    let mut match_result_opt: Option<ThreeWayMatchResult> = None;
+    if let (Some(po), Some(vid)) = (matched_po, resolved_vendor.clone())
+        && !vi_lines.is_empty()
+    {
+        let vi = VendorInvoice {
+            invoice_id: parsed.invoice_id.clone(),
+            company: company.clone(),
+            vendor_id: vid,
+            po_id: po.id.clone(),
+            invoice_date: parsed.invoice_date,
+            posting_date,
+            currency: invoice_currency,
+            functional_currency,
+            fx_rate_to_functional: parsed.fx_rate.unwrap_or(po.fx_rate_to_functional),
+            lines: vi_lines,
+        };
+        let mres =
+            three_way_match(po, &vi, tolerance, &actor.id).map_err(map_erp_err_v2)?;
+        match &mres {
+            ThreeWayMatchResult::Matched {
+                lines,
+                journal_entry,
+            }
+            | ThreeWayMatchResult::MatchedWithVariance {
+                lines,
+                journal_entry,
+                ..
+            } => {
+                let total_ppv = match &mres {
+                    ThreeWayMatchResult::MatchedWithVariance { total_ppv, .. } => *total_ppv,
+                    _ => Money::zero(vi.currency),
+                };
+                let has_variance =
+                    matches!(&mres, ThreeWayMatchResult::MatchedWithVariance { .. });
+                journal_entry.validate_balanced().map_err(map_erp_err_v2)?;
+                let mut total_invoice = Money::zero(vi.currency);
+                let mut total_gr_ir = Money::zero(vi.currency);
+                for l in lines {
+                    total_invoice = total_invoice
+                        .checked_add(l.invoice_amount)
+                        .map_err(map_erp_err_v2)?;
+                    total_gr_ir = total_gr_ir
+                        .checked_add(l.gr_ir_clearing_amount)
+                        .map_err(map_erp_err_v2)?;
+                }
+                total_invoice = total_invoice.rounded();
+                total_gr_ir = total_gr_ir.rounded();
+                let outcome_label = if has_variance {
+                    "matched_with_variance"
+                } else {
+                    "matched"
+                };
+                let mut scoped_je = journal_entry.clone();
+                if scoped_je.id == format!("JE-INV-{}", vi.invoice_id) {
+                    scoped_je.id = format!("JE-INV-{}-{}", vi.vendor_id, vi.invoice_id);
+                }
+                let evidence = json!({
+                    "format": format_label,
+                    "invoice_id": &vi.invoice_id,
+                    "po_id": &vi.po_id,
+                    "vendor_id": &vi.vendor_id,
+                    "seller_name": &parsed.vendor_name,
+                    "validation": &validation,
+                    "tolerance": tolerance,
+                    "match_outcome": outcome_label,
+                    "lines": lines,
+                    "total_invoice_amount": total_invoice,
+                    "total_gr_ir_amount": total_gr_ir,
+                    "total_ppv": total_ppv,
+                    "journal_entry_preview": &scoped_je,
+                });
+                let prop = queue
+                    .propose(
+                        store,
+                        actor,
+                        ProposalRequest {
+                            id: None,
+                            copilot_kind: CopilotKind::InvoiceThreeWayMatch,
+                            company: company.clone(),
+                            plant: plant.cloned(),
+                            title: format!(
+                                "Post AP Invoice {} (PO {}, {})",
+                                vi.invoice_id, vi.po_id, total_invoice
+                            ),
+                            summary: format!(
+                                "Extracted {} invoice '{}' via {} and 3-way matched against PO '{}' ({}): DR GR/IR {} + PPV {} / CR AP {} (balanced journal '{}').",
+                                format_label,
+                                vi.invoice_id,
+                                validator,
+                                vi.po_id,
+                                outcome_label,
+                                total_gr_ir,
+                                total_ppv,
+                                total_invoice,
+                                scoped_je.id,
+                            ),
+                            severity: if has_variance {
+                                ProposalSeverity::Warning
+                            } else {
+                                ProposalSeverity::Info
+                            },
+                            required_human_roles: vec![Role::Accountant],
+                            evidence,
+                            action_payload: ProposalAction::PostApInvoice {
+                                invoice_id: vi.invoice_id.clone(),
+                                po_id: vi.po_id.clone(),
+                                vendor_id: vi.vendor_id.clone(),
+                                format: format_label.to_string(),
+                                total_invoice_amount: total_invoice,
+                                total_gr_ir_amount: total_gr_ir,
+                                total_ppv,
+                                fiscal_uuid: None,
+                                journal_entry_preview: Box::new(scoped_je),
+                                vendor_invoice: Box::new(vi.clone()),
+                            },
+                        },
+                    )
+                    .map_err(map_erp_err_v2)?;
+                return Ok(InvoiceMatchCopilotReport {
+                    format: format_label.to_string(),
+                    invoice_id: vi.invoice_id,
+                    po_id: Some(vi.po_id),
+                    fiscal_uuid: None,
+                    validation,
+                    match_result: Some(mres),
+                    approved_for_posting_proposal: true,
+                    proposal: prop,
+                });
+            }
+            ThreeWayMatchResult::Blocked { .. } => {
+                match_result_opt = Some(mres);
+            }
+        }
+    }
+
+    // Blocked or unmatchable invoice: build structured `BlockInvoiceException` report.
+    let mut line_discrepancies = Vec::new();
+    if let Some(ThreeWayMatchResult::Blocked { reasons, lines }) = &match_result_opt {
+        for r in reasons {
+            block_reasons.push(r.to_string());
+        }
+        for d in lines {
+            if !d.price_variance.is_zero() || d.invoiced_qty > d.cumulative_received_qty {
+                line_discrepancies.push(InvoiceLineDiscrepancy {
+                    invoice_line_no: d.invoice_line_no,
+                    po_line_no: d.po_line_no,
+                    part_id: d.part_id.clone(),
+                    received_qty: d.cumulative_received_qty,
+                    invoiced_qty: d.invoiced_qty,
+                    po_unit_price: d.po_unit_price,
+                    invoiced_unit_price: d.invoiced_unit_price,
+                    price_variance: d.price_variance,
+                    issue: format!(
+                        "line variance {} (PO price {} vs invoiced {}; received {} vs invoiced {})",
+                        d.price_variance,
+                        d.po_unit_price,
+                        d.invoiced_unit_price,
+                        d.cumulative_received_qty,
+                        d.invoiced_qty,
+                    ),
+                });
+            }
+        }
+    }
+    if guidance.is_empty() {
+        guidance.push(
+            "Review price/quantity variance against PO and Goods Receipts before releasing AP payment hold."
+                .to_string(),
+        );
+    }
+    let summary = format!(
+        "BLOCKED {} invoice '{}' against PO '{}': 3-way match failed with {} exception(s).",
+        format_label,
+        parsed.invoice_id,
+        effective_po_id.as_deref().unwrap_or("UNLINKED"),
+        block_reasons.len()
+    );
+    let evidence = json!({
+        "format": format_label,
+        "invoice_id": &parsed.invoice_id,
+        "po_id": &effective_po_id,
+        "seller_name": &parsed.vendor_name,
+        "validation": &validation,
+        "match_result": &match_result_opt,
+        "match_block_reasons": &block_reasons,
+        "line_discrepancies": &line_discrepancies,
+        "remediation_guidance": &guidance,
+    });
+    let prop = queue
+        .propose(
+            store,
+            actor,
+            ProposalRequest {
+                id: None,
+                copilot_kind: CopilotKind::InvoiceThreeWayMatch,
+                company: company.clone(),
+                plant: plant.cloned(),
+                title: format!(
+                    "Block Invoice Exception: {} ({})",
+                    parsed.invoice_id, format_label
+                ),
+                summary,
+                severity: ProposalSeverity::High,
+                required_human_roles: vec![Role::Accountant, Role::Buyer],
+                evidence,
+                action_payload: ProposalAction::BlockInvoiceException {
+                    invoice_id: parsed.invoice_id.clone(),
+                    po_id: effective_po_id.clone(),
+                    vendor_id: resolved_vendor,
+                    format: format_label.to_string(),
+                    schema_valid: validation.valid,
+                    schema_errors: validation.errors.clone(),
+                    match_block_reasons: block_reasons,
+                    line_discrepancies,
+                    remediation_guidance: guidance,
+                },
+            },
+        )
+        .map_err(map_erp_err_v2)?;
+
+    Ok(InvoiceMatchCopilotReport {
+        format: format_label.to_string(),
+        invoice_id: parsed.invoice_id,
+        po_id: effective_po_id,
+        fiscal_uuid: None,
+        validation,
+        match_result: match_result_opt,
+        approved_for_posting_proposal: false,
+        proposal: prop,
+    })
 }
 
 /// `POST /api/v2/tenants/{tenant}/analyzers/invoice-match`
 ///
-/// Validates XRechnung UBL 2.1 XML / SAT CFDI 4.0 XML / ANSI X12 `810` / SAP IDoc `INVOIC02` and
-/// runs deterministic PO <-> GR <-> Invoice 3-way matching against live tenant Purchase Orders.
+/// Validates XRechnung UBL 2.1 XML / SAT CFDI 4.0 XML / ANSI X12 `810` / SAP IDoc `INVOIC02` OR
+/// extracts PDF / plain-text / JSON supplier invoices and runs deterministic PO <-> GR <-> Invoice
+/// 3-way matching against live `EventStore`, `MasterStore`, and `Books` Purchase Orders.
 pub async fn post_analyze_invoice_match(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
@@ -1210,15 +2313,29 @@ pub async fn post_analyze_invoice_match(
         .as_ref()
         .map(|c| c.base_currency)
         .unwrap_or(Currency::USD);
+    let plants = list_all_master::<PlantRecord>(&db, &company)?;
+    let default_plant = plant
+        .clone()
+        .or_else(|| plants.first().map(|p| p.plant_id.clone()))
+        .unwrap_or_else(|| PlantId::new(format!("{}-01", company.as_str())));
 
-    let payload = detect_invoice_payload(req_body.format.as_deref(), &req_body.payload)?;
-    let purchase_orders =
-        hydrate_live_purchase_orders(&db, &company, functional_currency, &principal.actor)?;
+    let resolved_input = resolve_incoming_invoice(&req_body)?;
+    let hydrated_pos = hydrate_live_purchase_orders(
+        &db,
+        &company,
+        &default_plant,
+        functional_currency,
+        &principal.actor,
+    )?;
 
     let mut vendor_tax_id_map = BTreeMap::new();
+    let mut vendor_name_map = hydrated_pos.vendor_name_map;
     for v in list_all_master::<VendorRecord>(&db, &company)? {
         if let Some(tin) = v.tax_id_tin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            vendor_tax_id_map.insert(tin.to_ascii_uppercase(), v.id);
+            vendor_tax_id_map.insert(tin.to_ascii_uppercase(), v.id.clone());
+        }
+        if !v.name.trim().is_empty() {
+            vendor_name_map.insert(v.name.trim().to_ascii_uppercase(), v.id);
         }
     }
 
@@ -1237,20 +2354,6 @@ pub async fn post_analyze_invoice_match(
         .filter(|s| !s.is_empty())
         .map(VendorId::new);
 
-    let match_req = InvoiceMatchRequest {
-        company: company.clone(),
-        plant: plant.clone(),
-        functional_currency,
-        posting_date,
-        tolerance,
-        payload,
-        purchase_orders,
-        po_id_hint: req_body.po_id_hint,
-        vendor_id_override,
-        vendor_tax_id_map,
-        fx_rate_override: None,
-    };
-
     // Run deterministic analysis in an isolated memory store so pure analysis never mutates state.
     let isolated_store = InMemoryEventStore::new();
     let mut isolated_queue = ApprovalQueue::new();
@@ -1259,13 +2362,93 @@ pub async fn post_analyze_invoice_match(
     if !analysis_actor.has_permission(Permission::WriteDraft) {
         analysis_actor.roles.push(Role::Agent);
     }
-    let reports = run_invoice_match_copilot_x12_batch(
-        &match_req,
-        &mut isolated_queue,
-        &isolated_store,
-        &analysis_actor,
-    )
-    .map_err(map_erp_err_v2)?;
+
+    let (reports, detected_format, extracted_text_preview) = match resolved_input {
+        ResolvedInvoiceInput::StructuredWire {
+            payload,
+            detected_format,
+        } => {
+            let match_req = InvoiceMatchRequest {
+                company: company.clone(),
+                plant: plant.clone(),
+                functional_currency,
+                posting_date,
+                tolerance,
+                payload,
+                purchase_orders: hydrated_pos.orders,
+                po_id_hint: req_body.po_id_hint,
+                vendor_id_override,
+                vendor_tax_id_map,
+                fx_rate_override: None,
+            };
+            let reps = run_invoice_match_copilot_x12_batch(
+                &match_req,
+                &mut isolated_queue,
+                &isolated_store,
+                &analysis_actor,
+            )
+            .map_err(map_erp_err_v2)?;
+            (reps, detected_format, None)
+        }
+        ResolvedInvoiceInput::Json {
+            value,
+            detected_format,
+        } => {
+            let parsed = parse_json_invoice(&value, posting_date)?;
+            let rep = evaluate_unstructured_invoice_match(
+                &company,
+                plant.as_ref(),
+                functional_currency,
+                posting_date,
+                &tolerance,
+                &detected_format,
+                "json_invoice_parser",
+                parsed,
+                &hydrated_pos.orders,
+                req_body.po_id_hint.as_deref(),
+                vendor_id_override.as_ref(),
+                &vendor_tax_id_map,
+                &vendor_name_map,
+                &mut isolated_queue,
+                &isolated_store,
+                &analysis_actor,
+            )?;
+            (vec![rep], detected_format, None)
+        }
+        ResolvedInvoiceInput::PlainText {
+            text,
+            detected_format,
+            validator,
+        } => {
+            let preview: String = text.chars().take(500).collect();
+            let parsed = parse_plain_text_invoice(
+                &text,
+                req_body.filename.as_deref(),
+                posting_date,
+                &hydrated_pos.orders,
+                req_body.po_id_hint.as_deref(),
+            );
+            let rep = evaluate_unstructured_invoice_match(
+                &company,
+                plant.as_ref(),
+                functional_currency,
+                posting_date,
+                &tolerance,
+                &detected_format,
+                &validator,
+                parsed,
+                &hydrated_pos.orders,
+                req_body.po_id_hint.as_deref(),
+                vendor_id_override.as_ref(),
+                &vendor_tax_id_map,
+                &vendor_name_map,
+                &mut isolated_queue,
+                &isolated_store,
+                &analysis_actor,
+            )?;
+            (vec![rep], detected_format, Some(preview))
+        }
+    };
 
     let mut staged_proposals: Vec<ProposalRecord> = Vec::new();
     if req_body.stage_proposals && !reports.is_empty() {
@@ -1396,6 +2579,8 @@ pub async fn post_analyze_invoice_match(
     ok_v2(json!({
         "analyzer": "invoice_three_way_match",
         "company": company.as_str(),
+        "detected_format": detected_format,
+        "extracted_text_preview": extracted_text_preview,
         "invoices_analyzed": reports.len(),
         "matched_count": matched_count,
         "blocked_count": blocked_count,
@@ -1414,7 +2599,7 @@ pub struct SapAuditAnalyzerBody {
     pub company: Option<String>,
     #[serde(default)]
     pub snapshot_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "as_of_date")]
     pub as_of: Option<String>,
     #[serde(default)]
     pub s4_extract: Option<S4Extract>,
@@ -1764,7 +2949,10 @@ mod tests {
     use axum::http::{Method, Request, StatusCode, header};
     use bomcad_erp_core::{Actor, Qty, Revision, WbsId};
     use bomcad_ledger::{LedgerPolicy, LedgerService, MovementRequest};
-    use bomcad_master::{BomLineRecord, PoLineRecord, SalesOrderLineRecord};
+    use bomcad_master::{
+        BomLineRecord, PlantMrpSettings, PoLineRecord, SalesOrderLineRecord, SalesOrderRecord,
+        SalesOrderStatus,
+    };
     use tower::ServiceExt;
 
     use crate::v2::v2_router;
@@ -1855,6 +3043,9 @@ mod tests {
                     cad_part_id: None,
                     cad_file: None,
                     cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: None,
                     plant_mrp: assy_mrp,
                 },
             )?;
@@ -1887,6 +3078,9 @@ mod tests {
                     cad_part_id: None,
                     cad_file: None,
                     cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: None,
                     plant_mrp: seal_mrp,
                 },
             )?;
@@ -1910,6 +3104,12 @@ mod tests {
                         is_phantom: false,
                         operation_seq: None,
                         is_optional: false,
+                        effective_from: None,
+                        effective_to: None,
+                        alt_group: None,
+                        usage_probability_pct: None,
+                        is_co_product: false,
+                        is_by_product: false,
                     }],
                 },
             )?;
@@ -2064,5 +3264,409 @@ mod tests {
         .await;
         assert_eq!(st_sap, StatusCode::OK, "{sap_res}");
         assert_eq!(sap_res["data"]["analyzer"], "sap_shadow_audit");
+    }
+
+    fn encode_base64_for_test(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(n & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn build_minimal_pdf_bytes(lines: &[&str]) -> Vec<u8> {
+        let mut stream = String::from("BT\n/F1 12 Tf\n");
+        for l in lines {
+            let escaped = l.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)");
+            stream.push_str(&format!("({escaped}) Tj\nT*\n"));
+        }
+        stream.push_str("ET\n");
+        let pdf = format!(
+            "%PDF-1.4\n1 0 obj << /Length {} >>\nstream\n{}endstream\nendobj\n%%EOF\n",
+            stream.len(),
+            stream
+        );
+        pdf.into_bytes()
+    }
+
+    #[tokio::test]
+    async fn v2_analyzers_pdf_books_po_json_invoice_and_multiplant_aps_shortage() {
+        let state = Arc::new(V2State::open_in_temp(3481).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st_t, created_t) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Authorization", &auth)],
+            Some(&json!({
+                "slug": "hybrid-books-mfg",
+                "legal_name": "Hybrid Books Mfg LLC",
+                "company_code": "US01",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{created_t}");
+
+        let db = state
+            .open_tenant_for_master("hybrid-books-mfg")
+            .expect("open db");
+        let d_plan = NaiveDate::from_ymd_opt(2026, 7, 1).unwrap();
+        let d_due = NaiveDate::from_ymd_opt(2026, 7, 3).unwrap();
+
+        // Seed a Books PO (`books.po_created`) + Books Goods Receipt (`books.po_received`) directly
+        // into `TenantDb`, PLUS a MasterStore PO (`PO-MSTR-1`) and multi-plant items/WC/routing!
+        let books_po = BooksPurchaseOrder {
+            po_id: "PO-BOOKS-101".into(),
+            date: d_plan,
+            vendor_id: "V-ACME".into(),
+            vendor_name: "Acme Precision Supply".into(),
+            part_id: PartId::new("BRKT-100"),
+            description: "CNC Mounting Bracket".into(),
+            quantity: Decimal::from(5),
+            unit_price: Decimal::new(2450, 2),
+            total_amount: Decimal::new(12250, 2),
+            received_qty: Decimal::ZERO,
+            status: "open".into(),
+            lines: vec![bomcad_books::purchasing::BooksPoLine {
+                line_no: 1,
+                part_id: PartId::new("BRKT-100"),
+                description: "CNC Mounting Bracket".into(),
+                quantity: Decimal::from(5),
+                unit: Unit::Ea,
+                unit_cost: Decimal::new(2450, 2),
+                line_total: Decimal::new(12250, 2),
+                received_qty: Decimal::ZERO,
+            }],
+        };
+        let books_gr = BooksGoodsReceipt {
+            receipt_id: "GR-BOOKS-101".into(),
+            po_id: "PO-BOOKS-101".into(),
+            date: d_plan,
+            part_id: PartId::new("BRKT-100"),
+            lot_id: bomcad_erp_core::LotId::new("LOT-B1"),
+            quantity: Decimal::from(5),
+            unit_cost: Decimal::new(2450, 2),
+            total_cost: Decimal::new(12250, 2),
+            stock_event_id: "EVT-STK-1".into(),
+            journal_entry_id: "JE-GR-B1".into(),
+            goods_cost: Decimal::new(12250, 2),
+            landed_cost_total: Decimal::ZERO,
+            lines: vec![bomcad_books::purchasing::BooksGoodsReceiptLine {
+                part_id: PartId::new("BRKT-100"),
+                lot_id: bomcad_erp_core::LotId::new("LOT-B1"),
+                unit: Unit::Ea,
+                quantity: Decimal::from(5),
+                goods_unit_cost: Decimal::new(2450, 2),
+                allocated_landed_cost: Decimal::ZERO,
+                effective_unit_cost: Decimal::new(2450, 2),
+                total_cost: Decimal::new(12250, 2),
+                stock_event_id: "EVT-STK-1".into(),
+                journal_entry_id: "JE-GR-B1".into(),
+            }],
+            all_journal_entry_ids: vec!["JE-GR-B1".into()],
+        };
+        db.append(&[
+            bomcad_erp_core::EventEnvelope::new(
+                CompanyCode::new("US01"),
+                Some(PlantId::new("MAIN")),
+                "local-owner",
+                "bomcad-books",
+                "books_po",
+                "PO-BOOKS-101",
+                "books.po_created",
+                serde_json::to_value(&books_po).unwrap(),
+            ),
+            bomcad_erp_core::EventEnvelope::new(
+                CompanyCode::new("US01"),
+                Some(PlantId::new("MAIN")),
+                "local-owner",
+                "bomcad-books",
+                "books_receipt",
+                "GR-BOOKS-101",
+                "books.po_received",
+                serde_json::to_value(&books_gr).unwrap(),
+            ),
+        ])
+        .expect("append books PO + GR");
+
+        db.with_writer_tx(|tx| {
+            MasterStore::create(
+                tx,
+                &PlantRecord {
+                    plant_id: PlantId::new("US-02"),
+                    company: CompanyCode::new("US01"),
+                    name: "Austin Overflow Plant".into(),
+                    country_iso2: "US".into(),
+                    calendar_code: "US".into(),
+                    timezone: "America/Chicago".into(),
+                    address: bomcad_master::PostalAddress::default(),
+                },
+            )?;
+            let mut brkt_mrp = BTreeMap::new();
+            brkt_mrp.insert(
+                "US-01".to_string(),
+                bomcad_master::PlantMrpSettings {
+                    lead_time_days: 15,
+                    preferred_vendor_id: Some(VendorId::new("V-ACME")),
+                    ..Default::default()
+                },
+            );
+            brkt_mrp.insert(
+                "US-02".to_string(),
+                bomcad_master::PlantMrpSettings {
+                    lead_time_days: 10,
+                    safety_stock: Decimal::from(2),
+                    preferred_vendor_id: Some(VendorId::new("V-ACME")),
+                    ..Default::default()
+                },
+            );
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: PartId::new("BRKT-100"),
+                    company: CompanyCode::new("US01"),
+                    sku: "BRKT-100".into(),
+                    name: "CNC Mounting Bracket".into(),
+                    description: String::new(),
+                    kind: ItemKind::Purchased,
+                    base_unit: Unit::Ea,
+                    uom_conversions: vec![],
+                    standard_unit_cost_6dp: Decimal::new(2450, 2),
+                    default_sell_price: Decimal::ZERO,
+                    revenue_account: None,
+                    cogs_account: None,
+                    inventory_account: None,
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: None,
+                    plant_mrp: brkt_mrp,
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &bomcad_master::WorkCenterRecord {
+                    id: "WC-CNC-01".into(),
+                    company: CompanyCode::new("US01"),
+                    plant_id: PlantId::new("US-01"),
+                    code: "WC-CNC-01".into(),
+                    name: "5-Axis CNC Mill".into(),
+                    daily_capacity_minutes: 480,
+                    labor_rate_per_hr: Decimal::from(75),
+                    machine_overhead_rate_per_hr: Decimal::from(50),
+                    setup_rate_per_hr: Some(Decimal::from(60)),
+                    machine_count: 1,
+                    shifts_per_day: 1,
+                    alternate_wc_id: None,
+                    equipment_ids: vec![],
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &bomcad_master::SalesOrderRecord {
+                    id: "SO-MULTI-1".into(),
+                    company: CompanyCode::new("US01"),
+                    plant_id: PlantId::new("US-01"),
+                    customer_id: bomcad_erp_core::CustomerId::new("CUST-1"),
+                    customer_po: None,
+                    order_date: d_plan,
+                    requested_date: Some(d_due),
+                    currency: Currency::USD,
+                    payment_terms_days: 30,
+                    bill_to: None,
+                    ship_to: None,
+                    status: bomcad_master::SalesOrderStatus::Confirmed,
+                    lines: vec![SalesOrderLineRecord {
+                        line_no: 1,
+                        item_id: PartId::new("BRKT-100"),
+                        description: "CNC Bracket".into(),
+                        qty_ordered: Decimal::from(10),
+                        qty_shipped: Decimal::ZERO,
+                        unit: Unit::Ea,
+                        unit_price: Decimal::from(40),
+                        requested_date: Some(d_due),
+                        wbs_id: None,
+                    }],
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &PurchaseOrderRecord {
+                    id: "PO-MSTR-1".into(),
+                    company: CompanyCode::new("US01"),
+                    plant_id: PlantId::new("US-01"),
+                    vendor_id: VendorId::new("V-ACME"),
+                    order_date: d_plan,
+                    expected_date: Some(d_due),
+                    currency: Currency::USD,
+                    is_subcontract: false,
+                    parent_wo_id: None,
+                    status: PurchaseOrderStatus::Received,
+                    lines: vec![PoLineRecord {
+                        line_no: 1,
+                        item_id: PartId::new("BRKT-100"),
+                        description: "CNC Mounting Bracket".into(),
+                        unit_cost: Decimal::new(2450, 2),
+                        unit: Unit::Ea,
+                        qty_ordered: Decimal::from(2),
+                        qty_received: Decimal::from(2),
+                        require_mtr_cert: false,
+                    }],
+                    landed_cost_charges: vec![],
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed master");
+
+        // Receive 12 unrestricted BRKT-100 at US-02 (safety stock 2 => 10 verified excess!)
+        LedgerService::post_movement(
+            db.as_ref(),
+            &Actor::system_admin("local-owner"),
+            &LedgerPolicy::new(Currency::USD),
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "US-02",
+                "RAW1",
+                "BRKT-100",
+                Qty::each(12),
+                Decimal::new(2450, 2),
+                d_plan,
+                "GR-US02-1",
+            ),
+        )
+        .expect("post US-02 stock");
+
+        // 1. Multi-plant APS shortage analyzer (no `plant` filter -> scope_all_plants=true, aps_enabled=true)
+        let (st_sh, sh_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/hybrid-books-mfg/analyzers/shortage",
+            &[("Authorization", &auth)],
+            Some(&json!({
+                "company": "US01",
+                "planning_date": "2026-07-01"
+            })),
+        )
+        .await;
+        assert_eq!(st_sh, StatusCode::OK, "{sh_res}");
+        assert_eq!(sh_res["data"]["scope_all_plants"], true);
+        assert_eq!(sh_res["data"]["aps_enabled"], true);
+        assert_eq!(sh_res["data"]["report"]["shortages_analyzed"], 1);
+        let recs = sh_res["data"]["report"]["recommendations"].as_array().unwrap();
+        assert!(
+            recs.iter().any(|r| r["kind"] == "stock_transfer"),
+            "expected verified US-02 -> US-01 stock transfer recommendation, got: {recs:?}"
+        );
+
+        // 2. PDF vendor invoice (base64 `%PDF-1.4`) matching live Books PO `PO-BOOKS-101`!
+        let matched_pdf = build_minimal_pdf_bytes(&[
+            "Acme Precision Supply",
+            "Invoice #: INV-PDF-101",
+            "Date: 2026-07-02",
+            "PO #: PO-BOOKS-101",
+            "Line 1: BRKT-100 Qty 5 @ $24.50 $122.50",
+            "Subtotal: $122.50",
+            "Total: $122.50",
+        ]);
+        let (st_pdf_ok, pdf_ok) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/hybrid-books-mfg/analyzers/invoice-match",
+            &[("Authorization", &auth)],
+            Some(&json!({
+                "company": "US01",
+                "filename": "acme-inv-101.pdf",
+                "mime_type": "application/pdf",
+                "content_base64": encode_base64_for_test(&matched_pdf),
+                "stage_proposals": true
+            })),
+        )
+        .await;
+        assert_eq!(st_pdf_ok, StatusCode::OK, "{pdf_ok}");
+        assert_eq!(pdf_ok["data"]["detected_format"], "pdf-invoice");
+        assert_eq!(pdf_ok["data"]["matched_count"], 1, "{pdf_ok}");
+        assert_eq!(pdf_ok["data"]["blocked_count"], 0);
+        assert_eq!(pdf_ok["data"]["reports"][0]["po_id"], "PO-BOOKS-101");
+        assert_eq!(pdf_ok["data"]["staged_proposals"][0]["kind"], "vendor_bill");
+
+        // 3. Overbilled PDF invoice against Books PO `PO-BOOKS-101` -> BLOCKED on price variance!
+        let overbilled_pdf = build_minimal_pdf_bytes(&[
+            "Acme Precision Supply",
+            "Invoice #: INV-PDF-102",
+            "Date: 2026-07-02",
+            "PO #: PO-BOOKS-101",
+            "Total: $175.00",
+        ]);
+        let (st_pdf_blk, pdf_blk) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/hybrid-books-mfg/analyzers/invoice-match",
+            &[("Authorization", &auth)],
+            Some(&json!({
+                "company": "US01",
+                "filename": "acme-inv-102.pdf",
+                "mime_type": "application/pdf",
+                "content_base64": encode_base64_for_test(&overbilled_pdf),
+                "stage_proposals": true
+            })),
+        )
+        .await;
+        assert_eq!(st_pdf_blk, StatusCode::OK, "{pdf_blk}");
+        assert_eq!(pdf_blk["data"]["matched_count"], 0, "{pdf_blk}");
+        assert_eq!(pdf_blk["data"]["blocked_count"], 1, "{pdf_blk}");
+        assert_eq!(
+            pdf_blk["data"]["staged_proposals"][0]["kind"],
+            "invoice_three_way_block"
+        );
+
+        // 4. JSON invoice matching MasterStore PO `PO-MSTR-1`!
+        let (st_json, json_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/hybrid-books-mfg/analyzers/invoice-match",
+            &[("Authorization", &auth)],
+            Some(&json!({
+                "company": "US01",
+                "po_id": "PO-MSTR-1",
+                "invoice_json": {
+                    "invoice_id": "INV-JSON-55",
+                    "vendor_id": "V-ACME",
+                    "date": "2026-07-02",
+                    "currency": "USD",
+                    "lines": [
+                        { "po_line_no": 1, "part_id": "BRKT-100", "quantity": "2", "unit_price": "24.50" }
+                    ]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_json, StatusCode::OK, "{json_res}");
+        assert_eq!(json_res["data"]["detected_format"], "json-invoice");
+        assert_eq!(json_res["data"]["matched_count"], 1, "{json_res}");
     }
 }

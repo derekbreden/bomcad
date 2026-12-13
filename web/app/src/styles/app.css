@@ -408,6 +408,10 @@ textarea {
   background: var(--bg-canvas);
 }
 
+.main-pane > * {
+  flex-shrink: 0;
+}
+
 .view-header {
   display: flex;
   align-items: flex-start;
@@ -1340,6 +1344,23 @@ textarea {
     box-shadow: var(--shadow-modal);
   }
   .topbar-center {
+    display: none;
+  }
+  .topbar {
+    padding: 0 8px;
+    gap: 6px;
+  }
+  .topbar-left {
+    min-width: 0;
+    overflow: hidden;
+  }
+  .topbar-right {
+    flex-shrink: 0;
+    gap: 4px;
+  }
+  .topbar .segmented,
+  [data-testid="topbar-profile-pill"],
+  .topbar .breadcrumb {
     display: none;
   }
 }

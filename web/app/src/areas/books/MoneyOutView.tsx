@@ -1,41 +1,110 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
-import { Download, FileUp, Printer, Receipt, Truck } from "lucide-react";
+import {
+  Ban,
+  CreditCard,
+  Download,
+  FileUp,
+  Landmark,
+  Plus,
+  Printer,
+  Receipt,
+  Truck,
+  UserCheck,
+} from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { bomcadApi } from "../../api/client";
 import { DEMO_BILLS, type DemoVendorBill } from "../../data/demoWorkspace";
-import { fileToBase64, formatMoney, todayIsoDate, triggerBlobDownload } from "../../lib/format";
+import {
+  fileToBase64,
+  formatMoney,
+  parseDecimal,
+  todayIsoDate,
+  triggerBlobDownload,
+} from "../../lib/format";
+import { getProfileConfig } from "../../lib/profiles";
 import { useAppState } from "../../state/AppStateContext";
+import type {
+  AllocationBasis,
+  LandedCostCharge,
+  LandedCostRequest,
+  WriteCheckV2Request,
+} from "../../types/domain";
+import {
+  ReceiptInboxPanel,
+  type StagedPreviewReceipt,
+} from "./components/ReceiptInboxPanel";
+import {
+  NachaAchModal,
+  NewVendorBillModal,
+  PayBillModal,
+  PurchaseOrderModal,
+  VendorTaxProfileModal,
+} from "./components/VendorBillCheckModals";
 
-interface StagedReceipt {
-  id: string;
-  filename: string;
-  mimeType: string;
-  sizeBytes: number;
-  base64Prefix: string;
+interface RichBillRow extends DemoVendorBill {
+  vendorId?: string;
+  openAmount: string;
 }
 
 interface Vendor1099Row {
   id: string;
   vendor: string;
+  tin?: string;
   category: string;
   amount: string;
   boxLabel: string;
 }
 
-function extractLiveBills(raw: Record<string, unknown> | undefined): DemoVendorBill[] | null {
+interface LiveCheckRow {
+  check_id: string;
+  check_number: string;
+  bank_account_code: string;
+  date: string;
+  payee_name: string;
+  memo: string;
+  total_amount: string;
+  status: string;
+}
+
+interface LivePoRow {
+  po_id: string;
+  date: string;
+  vendor_name: string;
+  part_id: string;
+  total_amount: string;
+  status: string;
+}
+
+interface LiveGoodsReceiptRow {
+  receipt_id: string;
+  po_id: string;
+  date: string;
+  part_id: string;
+  quantity: string;
+  total_cost: string;
+}
+
+function extractLiveBills(raw: unknown): RichBillRow[] | null {
   if (!raw || typeof raw !== "object") return null;
-  const list = Array.isArray(raw.bills) ? raw.bills : Array.isArray(raw) ? raw : null;
+  const list = Array.isArray(raw)
+    ? raw
+    : Array.isArray((raw as Record<string, unknown>).bills)
+      ? ((raw as Record<string, unknown>).bills as unknown[])
+      : null;
   if (!list) return null;
   return (list as Array<Record<string, unknown>>).map((b, idx) => {
     const st = String(b.status ?? "open").toLowerCase();
+    const amount = String(b.amount ?? "0.00");
     return {
       id: String(b.bill_id ?? b.internal_bill_id ?? `BILL-${idx + 1}`),
+      vendorId: typeof b.vendor_id === "string" ? b.vendor_id : undefined,
       vendor: String(b.vendor_name ?? b.vendor_id ?? "Vendor"),
       billDate: String(b.date ?? ""),
       dueDate: String(b.due_date ?? ""),
-      amount: String(b.amount ?? "0.00"),
+      amount,
+      openAmount: String(b.open_amount ?? (st.includes("paid") ? "0.00" : amount)),
       status: st.includes("paid") ? "Paid" : "Open",
       poRef: String(b.receipt_id ?? b.printed_reference ?? "—"),
       category: String(b.offset_account ?? "5000"),
@@ -44,45 +113,156 @@ function extractLiveBills(raw: Record<string, unknown> | undefined): DemoVendorB
   });
 }
 
-function extractLive1099(raw: Record<string, unknown> | undefined): Vendor1099Row[] | null {
+function extractLive1099(raw: unknown): Vendor1099Row[] | null {
   if (!raw || typeof raw !== "object") return null;
-  const nec = Array.isArray(raw.nec_vendors) ? (raw.nec_vendors as Array<Record<string, unknown>>) : [];
-  const misc = Array.isArray(raw.misc_rent_vendors)
-    ? (raw.misc_rent_vendors as Array<Record<string, unknown>>)
+  const rec = raw as Record<string, unknown>;
+  const nec = Array.isArray(rec.nec_vendors)
+    ? (rec.nec_vendors as Array<Record<string, unknown>>)
+    : [];
+  const misc = Array.isArray(rec.misc_rent_vendors)
+    ? (rec.misc_rent_vendors as Array<Record<string, unknown>>)
     : [];
   return [...nec, ...misc].map((v, idx) => ({
     id: String(v.vendor_id ?? `V1099-${idx + 1}`),
     vendor: String(v.legal_name ?? v.vendor_id ?? "Contractor"),
+    tin: typeof v.tin_or_ein === "string" ? v.tin_or_ein : undefined,
     category: String(v.box_label ?? v.form_1099_type ?? "1099-NEC"),
     amount: String(v.reportable_amount ?? "0.00"),
     boxLabel: String(v.box_label ?? "1099-NEC Required"),
   }));
 }
 
+function extractLiveChecks(raw: unknown): LiveCheckRow[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).checks)
+      ? ((raw as Record<string, unknown>).checks as unknown[])
+      : [];
+  return (list as Array<Record<string, unknown>>).map((c, idx) => ({
+    check_id: String(c.check_id ?? `CHK-${idx + 1}`),
+    check_number: String(c.check_number ?? ""),
+    bank_account_code: String(c.bank_account_code ?? "1100"),
+    date: String(c.date ?? ""),
+    payee_name: String(c.payee_name ?? ""),
+    memo: String(c.memo ?? ""),
+    total_amount: String(c.total_amount ?? "0.00"),
+    status: String(c.status ?? "issued"),
+  }));
+}
+
+function extractLivePos(raw: unknown): LivePoRow[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).purchase_orders)
+      ? ((raw as Record<string, unknown>).purchase_orders as unknown[])
+      : [];
+  return (list as Array<Record<string, unknown>>).map((p, idx) => ({
+    po_id: String(p.po_id ?? p.id ?? `PO-${idx + 1}`),
+    date: String(p.date ?? p.order_date ?? ""),
+    vendor_name: String(p.vendor_name ?? p.vendor_id ?? "Supplier"),
+    part_id: String(p.part_id ?? ""),
+    total_amount: String(p.total_amount ?? "0.00"),
+    status: String(p.status ?? "open"),
+  }));
+}
+
+function extractLiveGoodsReceipts(raw: unknown): LiveGoodsReceiptRow[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).receipts)
+      ? ((raw as Record<string, unknown>).receipts as unknown[])
+      : [];
+  return (list as Array<Record<string, unknown>>).map((g, idx) => ({
+    receipt_id: String(g.receipt_id ?? g.gr_id ?? `GR-${idx + 1}`),
+    po_id: String(g.po_id ?? ""),
+    date: String(g.date ?? ""),
+    part_id: String(g.part_id ?? ""),
+    quantity: String(g.quantity ?? "0"),
+    total_cost: String(g.total_cost ?? "0.00"),
+  }));
+}
+
+function extractCoaOptions(raw: unknown): Array<{ code: string; name: string }> {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
+      ? ((raw as Record<string, unknown>).accounts as unknown[])
+      : [];
+  return (list as Array<Record<string, unknown>>)
+    .filter((a) => typeof a?.code === "string")
+    .map((a) => ({ code: String(a.code), name: String(a.name ?? a.code) }));
+}
+
 export function MoneyOutView() {
-  const { activeTenant, isLiveServerConnected, authUser, inspect, pushToast, reportApiError } =
-    useAppState();
+  const {
+    activeTenant,
+    activeTenantObj,
+    activeTenantProfile,
+    hanaMeta,
+    isLiveServerConnected,
+    authUser,
+    inspect,
+    pushToast,
+    reportApiError,
+  } = useAppState();
   const queryClient = useQueryClient();
+
+  const profileCfg = useMemo(
+    () =>
+      getProfileConfig(activeTenantProfile, {
+        isLive: isLiveServerConnected,
+        hasHanaSandbox: hanaMeta.active,
+      }),
+    [activeTenantProfile, isLiveServerConnected, hanaMeta.active],
+  );
+
   const [subtab, setSubtab] = useState<"bills" | "checks" | "landed" | "1099">("bills");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [receipts, setReceipts] = useState<StagedReceipt[]>([]);
+  const [stagedReceipts, setStagedReceipts] = useState<StagedPreviewReceipt[]>([]);
 
-  // Check Writer State
-  const [checkPayee, setCheckPayee] = useState("Midwest Anodize & Plating LLC");
+  // Transactional drawers
+  const [newBillOpen, setNewBillOpen] = useState(false);
+  const [payBillTarget, setPayBillTarget] = useState<{
+    id: string;
+    vendor: string;
+    vendorId?: string;
+    amount: string;
+  } | null>(null);
+  const [poModalMode, setPoModalMode] = useState<null | "create" | "receive">(null);
+  const [w9ModalOpen, setW9ModalOpen] = useState(false);
+  const [nachaModalOpen, setNachaModalOpen] = useState(false);
+
+  // Check Writer State (C6 unified WriteCheckV2 + PDF)
+  const [checkBankAccount, setCheckBankAccount] = useState("1100");
+  const [checkPayee, setCheckPayee] = useState(() =>
+    isLiveServerConnected ? "" : "Midwest Anodize & Plating LLC",
+  );
   const [checkNumber, setCheckNumber] = useState("1048");
-  const [checkAmount, setCheckAmount] = useState("3850.00");
-  const [checkMemo, setCheckMemo] = useState("PO-4415 Type III Hard Anodize");
+  const [checkDate, setCheckDate] = useState(todayIsoDate);
+  const [checkExpenseAccount, setCheckExpenseAccount] = useState("6320");
+  const [checkAmount, setCheckAmount] = useState(() => (isLiveServerConnected ? "" : "3850.00"));
+  const [checkMemo, setCheckMemo] = useState(() =>
+    isLiveServerConnected ? "" : "PO-4415 Type III Hard Anodize",
+  );
+  const [selectedBillIdsForCheck, setSelectedBillIdsForCheck] = useState<string[]>([]);
+  const [writingCheck, setWritingCheck] = useState(false);
 
-  // Landed Cost State
+  // Landed Cost State (C1 pinned LandedCostCharge)
   const [landedPo, setLandedPo] = useState("PO-4418");
+  const [landedGrId, setLandedGrId] = useState("GR-4418");
   const [freightAmt, setFreightAmt] = useState("340.00");
   const [tariffAmt, setTariffAmt] = useState("185.00");
+  const [dutyCostType, setDutyCostType] = useState<"tariff" | "customs_duty">("tariff");
+  const [allocationBasis, setAllocationBasis] = useState<AllocationBasis>("by_value");
+  const [freightVendorId, setFreightVendorId] = useState("");
+  const [postingLanded, setPostingLanded] = useState(false);
+  const [exportingIris, setExportingIris] = useState(false);
 
   const liveAuthed = isLiveServerConnected && Boolean(authUser);
 
   const billsQuery = useQuery({
     queryKey: ["books-bills", activeTenant],
-    queryFn: () => bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.bills.list", {}),
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.bills.list", {}),
     enabled: liveAuthed,
     retry: false,
   });
@@ -90,18 +270,92 @@ export function MoneyOutView() {
   const summary1099Query = useQuery({
     queryKey: ["books-1099", activeTenant],
     queryFn: () =>
-      bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.1099.summary", {
+      bomcadApi.booksOp<unknown>(activeTenant, "books.1099.summary", {
         year: new Date().getFullYear(),
       }),
     enabled: liveAuthed,
     retry: false,
   });
 
-  const bills = useMemo<DemoVendorBill[]>(() => {
+  const checksQuery = useQuery({
+    queryKey: ["books-checks", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.checks.list", {}),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  const nextCheckNumQuery = useQuery({
+    queryKey: ["books-checks-next-number", activeTenant, checkBankAccount],
+    queryFn: () =>
+      bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.checks.next_number", {
+        bank_account_code: checkBankAccount,
+      }),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  const accountsQuery = useQuery({
+    queryKey: ["books-accounts", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  const posQuery = useQuery({
+    queryKey: ["books-pos", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.po.list", {}),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  const grsQuery = useQuery({
+    queryKey: ["books-po-receipts", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.receipts_po.list", {}),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  useEffect(() => {
+    if (!isLiveServerConnected) return;
+    setCheckPayee((prev) => (prev === "Midwest Anodize & Plating LLC" ? "" : prev));
+    setCheckAmount((prev) => (prev === "3850.00" ? "" : prev));
+    setCheckMemo((prev) => (prev === "PO-4415 Type III Hard Anodize" ? "" : prev));
+  }, [isLiveServerConnected]);
+
+  useEffect(() => {
+    const nextNum = nextCheckNumQuery.data?.next_check_number;
+    if (liveAuthed && typeof nextNum === "string" && nextNum.trim().length > 0) {
+      setCheckNumber(nextNum.trim());
+    }
+  }, [liveAuthed, nextCheckNumQuery.data]);
+
+  const bills = useMemo<RichBillRow[]>(() => {
     const live = extractLiveBills(billsQuery.data);
     if (live) return live;
-    return liveAuthed ? [] : DEMO_BILLS;
+    return liveAuthed
+      ? []
+      : DEMO_BILLS.map((b) => ({
+          ...b,
+          openAmount: b.status === "Paid" ? "0.00" : b.amount,
+        }));
   }, [billsQuery.data, liveAuthed]);
+
+  const openBills = useMemo(() => bills.filter((b) => b.status !== "Paid"), [bills]);
+  const liveChecks = useMemo(() => extractLiveChecks(checksQuery.data), [checksQuery.data]);
+  const coaOptions = useMemo(() => extractCoaOptions(accountsQuery.data), [accountsQuery.data]);
+  const livePos = useMemo(() => extractLivePos(posQuery.data), [posQuery.data]);
+  const liveGrs = useMemo(() => extractLiveGoodsReceipts(grsQuery.data), [grsQuery.data]);
+
+  useEffect(() => {
+    if (!liveAuthed) return;
+    if (livePos.length > 0 && landedPo === "PO-4418") {
+      setLandedPo(livePos[0].po_id);
+    }
+    if (liveGrs.length > 0 && landedGrId === "GR-4418") {
+      setLandedGrId(liveGrs[0].receipt_id);
+      if (liveGrs[0].po_id) setLandedPo(liveGrs[0].po_id);
+    }
+  }, [liveAuthed, livePos, liveGrs, landedPo, landedGrId]);
 
   const vendors1099 = useMemo<Vendor1099Row[]>(() => {
     const live = extractLive1099(summary1099Query.data);
@@ -128,8 +382,11 @@ export function MoneyOutView() {
           mime_type: file.type || "application/pdf",
           content_base64: contentBase64,
         });
-        await queryClient.invalidateQueries({ queryKey: ["books-bills", activeTenant] });
-        setReceipts((prev) => [
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["books-receipts", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["books-bills", activeTenant] }),
+        ]);
+        setStagedReceipts((prev) => [
           {
             id: `RCP-${Date.now().toString().slice(-5)}`,
             filename: file.name,
@@ -142,7 +399,7 @@ export function MoneyOutView() {
         pushToast({
           tone: "ok",
           title: `Uploaded binary receipt ${file.name}`,
-          detail: `${(file.size / 1024).toFixed(1)} KB ingested via books.receipts.ingest.`,
+          detail: `${(file.size / 1024).toFixed(1)} KB ingested to persistent Receipt Inbox.`,
         });
       } catch (err) {
         reportApiError(`Upload receipt ${file.name}`, err);
@@ -150,7 +407,7 @@ export function MoneyOutView() {
       return;
     }
 
-    setReceipts((prev) => [
+    setStagedReceipts((prev) => [
       {
         id: `RCP-${Date.now().toString().slice(-5)}`,
         filename: file.name,
@@ -167,72 +424,372 @@ export function MoneyOutView() {
     });
   };
 
-  const handlePrintCheckPdf = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      const res = await bomcadApi.downloadCheckPdf(activeTenant, {
-        check_number: checkNumber,
-        date: todayIsoDate(),
-        payee: checkPayee,
-        amount: checkAmount,
-        memo: checkMemo,
-      });
-      triggerBlobDownload(res.blob, res.filename);
-      pushToast({ tone: "ok", title: `Downloaded 3-part Laser Check #${checkNumber} PDF` });
-    } catch (err) {
-      if (isLiveServerConnected) {
-        reportApiError(`Generate check #${checkNumber}`, err);
-      } else {
-        pushToast({
-          tone: "info",
-          title: `Laser Voucher Check #${checkNumber} prepared (${formatMoney(checkAmount)})`,
-          detail: "Local Studio Preview — connect live server to stream binary PDF.",
+  const selectedBillsForCheck = useMemo(
+    () => openBills.filter((b) => selectedBillIdsForCheck.includes(b.id)),
+    [openBills, selectedBillIdsForCheck],
+  );
+
+  const selectedBillsSum = useMemo(
+    () => selectedBillsForCheck.reduce((s, b) => s + parseDecimal(b.openAmount), 0),
+    [selectedBillsForCheck],
+  );
+
+  const effectiveCheckAmount =
+    selectedBillsForCheck.length > 0 ? selectedBillsSum.toFixed(2) : parseDecimal(checkAmount).toFixed(2);
+
+  const streamCheckPdfWithFallback = async (args: {
+    checkId?: string;
+    checkNumber: string;
+    date: string;
+    payeeName: string;
+    amount: string;
+    memo: string;
+    stubLines: Array<{
+      reference: string;
+      date?: string;
+      account_code?: string;
+      description: string;
+      amount: string;
+    }>;
+  }) => {
+    if (args.checkId) {
+      try {
+        const res = await bomcadApi.downloadBookCheckPdf(activeTenant, args.checkId, {
+          company: activeTenantObj?.companies?.[0],
         });
+        triggerBlobDownload(res.blob, res.filename);
+        return;
+      } catch (err) {
+        const is404 =
+          err instanceof Error &&
+          "status" in err &&
+          (err as { status?: number }).status === 404;
+        if (!is404) throw err;
       }
+    }
+    // C6: POST /docs/check with canonical `payee_name` + `stub_lines`
+    const res = await bomcadApi.downloadCheckPdf(activeTenant, {
+      company: activeTenantObj?.companies?.[0],
+      check_number: args.checkNumber,
+      date: args.date,
+      payee_name: args.payeeName,
+      amount: args.amount,
+      memo: args.memo,
+      stub_lines: args.stubLines,
+    });
+    triggerBlobDownload(res.blob, res.filename);
+  };
+
+  /** C6: Unified `books.checks.write` (GL + AP bill settlement) + real PDF download */
+  const handleWriteAndPrintCheck = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const payeeName =
+      checkPayee.trim() || selectedBillsForCheck[0]?.vendor || "Payee";
+    const totalAmt = parseDecimal(effectiveCheckAmount);
+    if (totalAmt <= 0) {
+      pushToast({ tone: "warn", title: "Check amount must be positive" });
+      return;
+    }
+
+    const stubLines =
+      selectedBillsForCheck.length > 0
+        ? selectedBillsForCheck.map((b) => ({
+            reference: b.id,
+            date: b.billDate || checkDate,
+            account_code: "2100",
+            description: `AP Bill ${b.id} (${b.vendor})`,
+            amount: parseDecimal(b.openAmount).toFixed(2),
+          }))
+        : [
+            {
+              reference: `CHK-${checkNumber}`,
+              date: checkDate,
+              account_code: checkExpenseAccount.trim() || "6320",
+              description: checkMemo.trim() || `Check #${checkNumber} to ${payeeName}`,
+              amount: totalAmt.toFixed(2),
+            },
+          ];
+
+    if (isLiveServerConnected) {
+      setWritingCheck(true);
+      try {
+        const writeReq: WriteCheckV2Request = {
+          check_number: checkNumber.trim() || undefined,
+          bank_account_code: checkBankAccount,
+          date: checkDate,
+          payee_vendor_id: selectedBillsForCheck[0]?.vendorId,
+          payee_name: payeeName,
+          memo: checkMemo.trim(),
+          ...(selectedBillsForCheck.length > 0
+            ? {
+                apply_to_bill_ids: selectedBillsForCheck.map((b) => b.id),
+                apply_to_bills: selectedBillsForCheck.map((b) => ({
+                  bill_id: b.id,
+                  amount: parseDecimal(b.openAmount).toFixed(2),
+                })),
+                lines: [],
+              }
+            : {
+                lines: [
+                  {
+                    account_code: checkExpenseAccount.trim() || "6320",
+                    amount: totalAmt.toFixed(2),
+                    memo: checkMemo.trim() || `Check #${checkNumber} to ${payeeName}`,
+                  },
+                ],
+              }),
+        };
+
+        const written = await bomcadApi.booksOp<Record<string, unknown>>(
+          activeTenant,
+          "books.checks.write",
+          writeReq as unknown as Record<string, unknown>,
+        );
+        const writtenCheckId =
+          typeof written.check_id === "string" ? written.check_id : undefined;
+        const writtenCheckNum = String(written.check_number ?? checkNumber);
+
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["books-checks", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["books-checks-next-number", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["books-bills", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+        ]);
+
+        await streamCheckPdfWithFallback({
+          checkId: writtenCheckId,
+          checkNumber: writtenCheckNum,
+          date: checkDate,
+          payeeName,
+          amount: totalAmt.toFixed(2),
+          memo: checkMemo.trim(),
+          stubLines,
+        });
+
+        setSelectedBillIdsForCheck([]);
+        pushToast({
+          tone: "ok",
+          title: `Posted & Downloaded Check #${writtenCheckNum} (${formatMoney(totalAmt)})`,
+          detail:
+            selectedBillsForCheck.length > 0
+              ? `Settled ${selectedBillsForCheck.length} AP bill(s) via Dr 2100 / Cr ${checkBankAccount}.`
+              : `Posted Dr ${checkExpenseAccount} / Cr ${checkBankAccount} and streamed Laser Check PDF.`,
+        });
+      } catch (err) {
+        reportApiError(`Write & print check #${checkNumber}`, err);
+      } finally {
+        setWritingCheck(false);
+      }
+      return;
+    }
+
+    pushToast({
+      tone: "info",
+      title: `Laser Voucher Check #${checkNumber} prepared (${formatMoney(totalAmt)})`,
+      detail: "Local Studio Preview — connect live server to post GL and stream binary PDF.",
+    });
+  };
+
+  const handleVoidCheck = async (chk: LiveCheckRow) => {
+    if (!isLiveServerConnected) return;
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.checks.void", {
+        check_id: chk.check_id,
+        void_date: todayIsoDate(),
+        reason: "Voided from Money Out Check Register",
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["books-checks", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "warn",
+        title: `Voided Check #${chk.check_number}`,
+        detail: "Posted append-only reversal journal entry.",
+      });
+    } catch (err) {
+      reportApiError(`Void check #${chk.check_number}`, err);
     }
   };
 
+  /** C1: Exact Rust `LandedCostCharge` (`crates/procure/src/landed.rs:56-67`) */
   const handleApplyLandedCost = async (e: React.FormEvent) => {
     e.preventDefault();
+    const freightNum = parseDecimal(freightAmt);
+    const tariffNum = parseDecimal(tariffAmt);
+    const totalAdded = freightNum + tariffNum;
+
     if (isLiveServerConnected) {
-      try {
-        await bomcadApi.postLandedCost(activeTenant, {
-          po_id: landedPo,
-          freight: freightAmt,
-          duty_tariff: tariffAmt,
+      const charges: LandedCostCharge[] = [];
+      const stamp = Date.now().toString().slice(-5);
+      if (freightNum > 0) {
+        charges.push({
+          id: `LC-FRT-${stamp}`,
+          cost_type: "freight",
+          description: `Inbound Freight & Brokerage (${landedPo})`,
+          amount: { amount: freightNum.toFixed(2), currency: "USD" },
+          basis: allocationBasis,
+          ...(freightVendorId.trim() ? { vendor_id: freightVendorId.trim() } : {}),
         });
+      }
+      if (tariffNum > 0) {
+        charges.push({
+          id: `LC-TAR-${stamp}`,
+          cost_type: dutyCostType,
+          description: `Customs Duty / Tariff (${landedPo})`,
+          amount: { amount: tariffNum.toFixed(2), currency: "USD" },
+          basis: allocationBasis,
+          ...(freightVendorId.trim() ? { vendor_id: freightVendorId.trim() } : {}),
+        });
+      }
+      if (charges.length === 0) {
+        pushToast({ tone: "warn", title: "Enter a positive freight or duty/tariff amount" });
+        return;
+      }
+
+      const payload: LandedCostRequest = {
+        company: activeTenantObj?.companies?.[0],
+        po_id: landedPo.trim(),
+        gr_id: landedGrId.trim(),
+        posting_date: todayIsoDate(),
+        charges,
+      };
+
+      setPostingLanded(true);
+      try {
+        await bomcadApi.postLandedCost(activeTenant, payload);
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["books-po-receipts", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+        ]);
         pushToast({
           tone: "ok",
-          title: `Capitalized ${formatMoney(Number(freightAmt) + Number(tariffAmt))} landed cost onto ${landedPo}`,
-          detail: "Allocated proportionally across received inventory layers.",
+          title: `Capitalized ${formatMoney(totalAdded)} landed cost onto ${landedPo}`,
+          detail: `Allocated ${allocationBasis.replace("_", " ")} across GR ${landedGrId} inventory layers (Dr 1300 / Cr 2110).`,
         });
       } catch (err) {
         reportApiError(`Landed cost on ${landedPo}`, err);
+      } finally {
+        setPostingLanded(false);
       }
       return;
     }
 
     pushToast({
       tone: "ok",
-      title: `Capitalized ${formatMoney(Number(freightAmt) + Number(tariffAmt))} landed cost onto ${landedPo}`,
+      title: `Capitalized ${formatMoney(totalAdded)} landed cost onto ${landedPo}`,
       detail: "Allocated proportionally across received bar stock inventory layers.",
     });
   };
 
-  const billColumns = useMemo<ColumnDef<DemoVendorBill, unknown>[]>(
+  const handleDownload1099Iris = async (format: "csv" | "xml") => {
+    const taxYear = new Date().getFullYear();
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: `Prepared IRS 1099 IRIS ${format.toUpperCase()} (${taxYear})`,
+        detail: "Connect live server to generate SHA-256 verified IRS IRIS submission.",
+      });
+      return;
+    }
+    setExportingIris(true);
+    try {
+      const payload = {
+        company: activeTenantObj?.companies?.[0],
+        format,
+        tax_year: taxYear,
+        payer: {
+          legal_name: activeTenantObj?.legal_name || activeTenant,
+          tin: "12-3456789",
+          street: "100 Main St",
+          city: "Omaha",
+          state: "NE",
+          postal_code: "68102",
+        },
+        recipients: vendors1099.map((v) => ({
+          vendor_id: v.id,
+          legal_name: v.vendor,
+          tin: v.tin || "00-0000000",
+          street: "100 Contractor Way",
+          city: "Omaha",
+          state: "NE",
+          postal_code: "68102",
+          is_exempt_corporation: false,
+          is_attorney_or_medical: false,
+          payments: [
+            {
+              payment_id: `YTD-${v.id}`,
+              date: `${taxYear}-12-15`,
+              amount: parseDecimal(v.amount).toFixed(2),
+              method: "check",
+            },
+          ],
+        })),
+      };
+      const res = await bomcadApi.export1099Iris(activeTenant, payload, {
+        company: activeTenantObj?.companies?.[0],
+        format,
+      });
+      const content = String(res.content ?? "");
+      const mime = format === "xml" ? "application/xml" : "text/csv";
+      triggerBlobDownload(new Blob([content], { type: mime }), `iris-1099-${taxYear}.${format}`);
+      pushToast({
+        tone: "ok",
+        title: `Downloaded IRS 1099 IRIS ${format.toUpperCase()} (${taxYear})`,
+        detail: `${Number(res.reportable_count ?? vendors1099.length)} reportable recipient(s).`,
+      });
+    } catch (err) {
+      reportApiError("Download 1099 IRIS export", err);
+    } finally {
+      setExportingIris(false);
+    }
+  };
+
+  const billColumns = useMemo<ColumnDef<RichBillRow, unknown>[]>(
     () => [
-      { accessorKey: "id", header: "Bill ID", cell: ({ row }) => <span className="mono" style={{ fontWeight: 700 }}>{row.original.id}</span> },
+      {
+        accessorKey: "id",
+        header: "Bill ID",
+        cell: ({ row }) => (
+          <span className="mono" style={{ fontWeight: 700 }}>
+            {row.original.id}
+          </span>
+        ),
+      },
       { accessorKey: "vendor", header: "Vendor" },
-      { accessorKey: "poRef", header: "PO Ref", cell: ({ row }) => <span className="mono">{row.original.poRef}</span> },
-      { accessorKey: "category", header: "GL Account", cell: ({ row }) => <span className="mono">{row.original.category}</span> },
-      { accessorKey: "dueDate", header: "Due Date", cell: ({ row }) => <span className="mono">{row.original.dueDate}</span> },
+      {
+        accessorKey: "poRef",
+        header: "PO / Ref",
+        cell: ({ row }) => <span className="mono">{row.original.poRef}</span>,
+      },
+      {
+        accessorKey: "category",
+        header: "GL Account",
+        cell: ({ row }) => <span className="mono">{row.original.category}</span>,
+      },
+      {
+        accessorKey: "dueDate",
+        header: "Due Date",
+        cell: ({ row }) => <span className="mono">{row.original.dueDate}</span>,
+      },
       {
         accessorKey: "is1099",
         header: "1099",
         cell: ({ row }) =>
-          row.original.is1099 ? <span className="badge badge-amber">1099-NEC</span> : <span style={{ color: "var(--text-muted)" }}>—</span>,
+          row.original.is1099 ? (
+            <span className="badge badge-amber">1099-NEC</span>
+          ) : (
+            <span style={{ color: "var(--text-muted)" }}>—</span>
+          ),
       },
-      { accessorKey: "amount", header: "Amount", meta: { align: "right" }, cell: ({ row }) => <span className="money">{formatMoney(row.original.amount)}</span> },
+      {
+        accessorKey: "amount",
+        header: "Amount",
+        meta: { align: "right" },
+        cell: ({ row }) => <span className="money">{formatMoney(row.original.amount)}</span>,
+      },
       {
         accessorKey: "status",
         header: "Status",
@@ -241,6 +798,34 @@ export function MoneyOutView() {
             {row.original.status}
           </span>
         ),
+      },
+      {
+        id: "actions",
+        header: "Actions",
+        meta: { align: "right" },
+        cell: ({ row }) => {
+          const b = row.original;
+          if (b.status === "Paid") return null;
+          return (
+            <div style={{ display: "inline-flex", gap: 4 }} onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() =>
+                  setPayBillTarget({
+                    id: b.id,
+                    vendor: b.vendor,
+                    vendorId: b.vendorId,
+                    amount: b.openAmount,
+                  })
+                }
+              >
+                <CreditCard size={11} />
+                <span>Pay Bill</span>
+              </button>
+            </div>
+          );
+        },
       },
     ],
     [],
@@ -252,57 +837,93 @@ export function MoneyOutView() {
         <div>
           <h1 className="view-title">Money Out — Bills, Receipts, Checks & 1099s</h1>
           <p className="view-subtitle">
-            Vendor bills, binary PDF/photo receipt ingestion, 3-part laser check printing, landed cost capitalization, and 1099-NEC tracking.
+            Vendor bills (GL 2100 AP), persisted receipt OCR inbox, 3-part laser voucher checks,
+            landed cost capitalization, NACHA ACH, and IRS 1099 IRIS.
           </p>
         </div>
-        <div className="view-actions">
-          <label className="btn btn-primary" style={{ cursor: "pointer" }} data-testid="binary-receipt-upload">
+        <div className="view-actions" style={{ flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setNewBillOpen(true)}
+            data-testid="new-vendor-bill-btn"
+          >
+            <Plus size={13} />
+            <span>New Vendor Bill</span>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setNachaModalOpen(true)}
+            data-testid="open-nacha-btn"
+          >
+            <Landmark size={13} />
+            <span>NACHA ACH</span>
+          </button>
+          <label
+            className="btn btn-primary"
+            style={{ cursor: "pointer" }}
+            data-testid="binary-receipt-upload"
+          >
             <FileUp size={13} />
             <span>Upload Binary Receipt (PDF/JPG/PNG)</span>
             <input
               type="file"
               accept="application/pdf,image/*"
               hidden
-              onChange={(e) => void handleReceiptUpload(e.target.files?.[0] ?? null)}
+              onChange={(e) => {
+                const f = e.target.files?.[0] ?? null;
+                e.currentTarget.value = "";
+                void handleReceiptUpload(f);
+              }}
             />
           </label>
         </div>
       </div>
 
       <div className="subtabs" role="tablist">
-        <button type="button" className={`subtab${subtab === "bills" ? " active" : ""}`} onClick={() => setSubtab("bills")}>
+        <button
+          type="button"
+          className={`subtab${subtab === "bills" ? " active" : ""}`}
+          onClick={() => setSubtab("bills")}
+        >
           <Receipt size={13} />
           <span>Bills & Receipts ({bills.length})</span>
         </button>
-        <button type="button" className={`subtab${subtab === "checks" ? " active" : ""}`} onClick={() => setSubtab("checks")}>
+        <button
+          type="button"
+          className={`subtab${subtab === "checks" ? " active" : ""}`}
+          onClick={() => setSubtab("checks")}
+        >
           <Printer size={13} />
-          <span>Checks & Laser PDF</span>
+          <span>Checks & Laser PDF ({liveChecks.length})</span>
         </button>
-        <button type="button" className={`subtab${subtab === "landed" ? " active" : ""}`} onClick={() => setSubtab("landed")}>
+        <button
+          type="button"
+          className={`subtab${subtab === "landed" ? " active" : ""}`}
+          onClick={() => setSubtab("landed")}
+        >
           <Truck size={13} />
           <span>POs & Landed Cost</span>
         </button>
-        <button type="button" className={`subtab${subtab === "1099" ? " active" : ""}`} onClick={() => setSubtab("1099")}>
+        <button
+          type="button"
+          className={`subtab${subtab === "1099" ? " active" : ""}`}
+          onClick={() => setSubtab("1099")}
+        >
           <Download size={13} />
           <span>1099-NEC Summary ({vendors1099.length})</span>
         </button>
       </div>
 
       {subtab === "bills" && (
-        <>
-          {receipts.length > 0 && (
-            <div className="banner banner-ok">
-              <div>
-                <strong>{receipts.length} binary receipt(s) ingested via ArrayBuffer → Base64</strong>
-                <div className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                  Latest: {receipts[0].filename} ({receipts[0].mimeType}, {receipts[0].sizeBytes} bytes, b64: {receipts[0].base64Prefix}…)
-                </div>
-              </div>
-            </div>
-          )}
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <ReceiptInboxPanel stagedPreviewReceipts={stagedReceipts} coaAccounts={coaOptions} />
+
           <div className="card">
             <div className="card-header">
-              <h2 className="card-title">Accounts Payable (GL 2000)</h2>
+              <h2 className="card-title">Accounts Payable (GL 2100)</h2>
+              <span className="badge badge-neutral mono">{openBills.length} open</span>
             </div>
             <DataTable
               data={bills}
@@ -316,13 +937,18 @@ export function MoneyOutView() {
                   kind: "Vendor Bill",
                   area: "books",
                   title: bill.vendor,
-                  status: { label: bill.status, tone: bill.status === "Paid" ? "green" : "orange" },
+                  status: {
+                    label: bill.status,
+                    tone: bill.status === "Paid" ? "green" : "orange",
+                  },
                   deepLink: `bomcad://${activeTenant}/books/bills/${bill.id}`,
                   sections: [
                     {
                       title: "Payable Details",
                       items: [
+                        { label: "AP Liability", value: "2100 Accounts Payable", mono: true },
                         { label: "Amount", value: formatMoney(bill.amount), mono: true },
+                        { label: "Open Balance", value: formatMoney(bill.openAmount), mono: true },
                         { label: "GL Expense / Asset", value: bill.category, mono: true },
                         { label: "PO Reference", value: bill.poRef, mono: true },
                         { label: "1099-NEC Reportable", value: bill.is1099 ? "Yes" : "No" },
@@ -335,78 +961,490 @@ export function MoneyOutView() {
               searchPlaceholder="Search vendor bills…"
             />
           </div>
-        </>
+        </div>
       )}
 
       {subtab === "checks" && (
-        <form className="card" onSubmit={handlePrintCheckPdf}>
-          <div className="card-header">
-            <h2 className="card-title">
-              <Printer size={14} />
-              <span>3-Part US Letter Laser Voucher Check Generator</span>
-            </h2>
-            <span className="badge badge-teal mono">Check #{checkNumber}</span>
-          </div>
-          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div className="form-grid">
-              <div className="field">
-                <label htmlFor="chk-num">Check #</label>
-                <input id="chk-num" className="input mono" value={checkNumber} onChange={(e) => setCheckNumber(e.target.value)} />
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <form className="card" onSubmit={(e) => void handleWriteAndPrintCheck(e)}>
+            <div className="card-header">
+              <h2 className="card-title">
+                <Printer size={14} />
+                <span>Write & Print 3-Part US Letter Laser Voucher Check</span>
+              </h2>
+              <span className="badge badge-teal mono">Check #{checkNumber}</span>
+            </div>
+            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div className="form-grid">
+                <div className="field">
+                  <label htmlFor="chk-bank">Paying Bank Account</label>
+                  <select
+                    id="chk-bank"
+                    className="select mono"
+                    value={checkBankAccount}
+                    onChange={(e) => setCheckBankAccount(e.target.value)}
+                  >
+                    <option value="1100">1100 — Operating Checking</option>
+                    <option value="1105">1105 — Secondary Checking</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="chk-num">Check #</label>
+                  <input
+                    id="chk-num"
+                    className="input mono"
+                    value={checkNumber}
+                    onChange={(e) => setCheckNumber(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="chk-date">Check Date</label>
+                  <input
+                    id="chk-date"
+                    type="date"
+                    className="input mono"
+                    value={checkDate}
+                    onChange={(e) => setCheckDate(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="chk-payee">Pay to the Order Of</label>
+                  <input
+                    id="chk-payee"
+                    className="input"
+                    placeholder={profileCfg.copy.moneyOutDefaultPayeePlaceholder}
+                    value={checkPayee}
+                    onChange={(e) => setCheckPayee(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="chk-amt">Amount ($)</label>
+                  <input
+                    id="chk-amt"
+                    className="input mono num"
+                    value={
+                      selectedBillsForCheck.length > 0 ? effectiveCheckAmount : checkAmount
+                    }
+                    readOnly={selectedBillsForCheck.length > 0}
+                    onChange={(e) => setCheckAmount(e.target.value)}
+                    required
+                  />
+                </div>
+                {selectedBillsForCheck.length === 0 && (
+                  <div className="field">
+                    <label htmlFor="chk-exp-gl">Direct Expense / Asset GL</label>
+                    <input
+                      id="chk-exp-gl"
+                      className="input mono"
+                      value={checkExpenseAccount}
+                      onChange={(e) => setCheckExpenseAccount(e.target.value)}
+                    />
+                  </div>
+                )}
+                <div className="field">
+                  <label htmlFor="chk-memo">Memo</label>
+                  <input
+                    id="chk-memo"
+                    className="input"
+                    placeholder="Invoice reference or payment memo"
+                    value={checkMemo}
+                    onChange={(e) => setCheckMemo(e.target.value)}
+                  />
+                </div>
               </div>
-              <div className="field">
-                <label htmlFor="chk-payee">Pay to the Order Of</label>
-                <input id="chk-payee" className="input" value={checkPayee} onChange={(e) => setCheckPayee(e.target.value)} />
-              </div>
-              <div className="field">
-                <label htmlFor="chk-amt">Amount ($)</label>
-                <input id="chk-amt" className="input mono num" value={checkAmount} onChange={(e) => setCheckAmount(e.target.value)} />
-              </div>
-              <div className="field">
-                <label htmlFor="chk-memo">Memo</label>
-                <input id="chk-memo" className="input" value={checkMemo} onChange={(e) => setCheckMemo(e.target.value)} />
+
+              {openBills.length > 0 && (
+                <div
+                  style={{
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: "var(--radius-sm)",
+                    padding: 10,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ fontSize: "var(--text-xs)", fontWeight: 600, color: "var(--text-secondary)" }}>
+                    Apply Check to Open AP Bills (GL 2100 Settlement — Optional)
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    {openBills.slice(0, 10).map((b) => {
+                      const checked = selectedBillIdsForCheck.includes(b.id);
+                      return (
+                        <label
+                          key={b.id}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            padding: "5px 8px",
+                            borderRadius: "var(--radius-sm)",
+                            border: "1px solid var(--border-hairline)",
+                            background: checked ? "var(--accent-subtle)" : "var(--bg-card)",
+                            cursor: "pointer",
+                            fontSize: "var(--text-xs)",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setSelectedBillIdsForCheck((prev) => [...prev, b.id]);
+                                if (!checkPayee.trim()) setCheckPayee(b.vendor);
+                              } else {
+                                setSelectedBillIdsForCheck((prev) =>
+                                  prev.filter((id) => id !== b.id),
+                                );
+                              }
+                            }}
+                          />
+                          <span className="mono" style={{ fontWeight: 600 }}>
+                            {b.id}
+                          </span>
+                          <span>{b.vendor}</span>
+                          <span className="money">{formatMoney(b.openAmount)}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={writingCheck}
+                  data-testid="write-print-check-btn"
+                >
+                  <Printer size={13} />
+                  <span>
+                    {writingCheck
+                      ? "Posting & Streaming PDF…"
+                      : "Write Check & Download Laser PDF"}
+                  </span>
+                </button>
               </div>
             </div>
-            <div>
-              <button type="submit" className="btn btn-primary">
-                <Printer size={13} />
-                <span>Generate & Download Check PDF</span>
-              </button>
+          </form>
+
+          {liveAuthed && (
+            <div className="card">
+              <div className="card-header">
+                <h2 className="card-title">Check Register ({liveChecks.length})</h2>
+              </div>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Check #</th>
+                      <th>Date</th>
+                      <th>Payee</th>
+                      <th>Bank GL</th>
+                      <th className="align-right">Amount</th>
+                      <th>Status</th>
+                      <th className="align-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {liveChecks.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={7}
+                          style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}
+                        >
+                          No checks written yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      liveChecks.map((c) => (
+                        <tr key={c.check_id}>
+                          <td className="mono" style={{ fontWeight: 700 }}>
+                            #{c.check_number}
+                          </td>
+                          <td className="mono">{c.date}</td>
+                          <td>{c.payee_name}</td>
+                          <td className="mono">{c.bank_account_code}</td>
+                          <td className="align-right money">{formatMoney(c.total_amount)}</td>
+                          <td>
+                            <span
+                              className={`badge ${
+                                c.status === "voided"
+                                  ? "badge-red"
+                                  : c.status === "cleared"
+                                    ? "badge-green"
+                                    : "badge-teal"
+                              }`}
+                            >
+                              {c.status}
+                            </span>
+                          </td>
+                          <td className="align-right">
+                            <div style={{ display: "inline-flex", gap: 4 }}>
+                              <button
+                                type="button"
+                                className="btn btn-ghost"
+                                onClick={() =>
+                                  void streamCheckPdfWithFallback({
+                                    checkId: c.check_id,
+                                    checkNumber: c.check_number,
+                                    date: c.date,
+                                    payeeName: c.payee_name,
+                                    amount: c.total_amount,
+                                    memo: c.memo,
+                                    stubLines: [
+                                      {
+                                        reference: c.check_id,
+                                        date: c.date,
+                                        description: c.memo || c.payee_name,
+                                        amount: c.total_amount,
+                                      },
+                                    ],
+                                  }).catch((err) => reportApiError(`Reprint check #${c.check_number}`, err))
+                                }
+                              >
+                                <Printer size={12} />
+                                <span>PDF</span>
+                              </button>
+                              {c.status !== "voided" && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost"
+                                  onClick={() => void handleVoidCheck(c)}
+                                >
+                                  <Ban size={12} />
+                                  <span>Void</span>
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
-          </div>
-        </form>
+          )}
+        </div>
       )}
 
       {subtab === "landed" && (
-        <form className="card" onSubmit={handleApplyLandedCost}>
-          <div className="card-header">
-            <h2 className="card-title">Purchase Order Landed Cost Capitalization</h2>
-          </div>
-          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div className="form-grid">
-              <div className="field">
-                <label htmlFor="lc-po">Purchase Order</label>
-                <input id="lc-po" className="input mono" value={landedPo} onChange={(e) => setLandedPo(e.target.value)} />
-              </div>
-              <div className="field">
-                <label htmlFor="lc-freight">Freight & Brokerage ($)</label>
-                <input id="lc-freight" className="input mono num" value={freightAmt} onChange={(e) => setFreightAmt(e.target.value)} />
-              </div>
-              <div className="field">
-                <label htmlFor="lc-tariff">Customs Duty / Tariff ($)</label>
-                <input id="lc-tariff" className="input mono num" value={tariffAmt} onChange={(e) => setTariffAmt(e.target.value)} />
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <form className="card" onSubmit={(e) => void handleApplyLandedCost(e)}>
+            <div className="card-header">
+              <h2 className="card-title">Purchase Order Landed Cost Capitalization</h2>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setPoModalMode("create")}
+                >
+                  <Plus size={12} />
+                  <span>New PO</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setPoModalMode("receive")}
+                >
+                  <Truck size={12} />
+                  <span>Receive PO</span>
+                </button>
               </div>
             </div>
-            <div>
-              <button type="submit" className="btn btn-primary">Capitalize onto Inventory Layers</button>
+            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <datalist id="live-po-list">
+                {livePos.map((p) => (
+                  <option key={p.po_id} value={p.po_id}>
+                    {p.po_id} — {p.vendor_name}
+                  </option>
+                ))}
+              </datalist>
+              <datalist id="live-gr-list">
+                {liveGrs.map((g) => (
+                  <option key={g.receipt_id} value={g.receipt_id}>
+                    {g.receipt_id} ({g.po_id})
+                  </option>
+                ))}
+              </datalist>
+              <div className="form-grid">
+                <div className="field">
+                  <label htmlFor="lc-po">Purchase Order</label>
+                  <input
+                    id="lc-po"
+                    list="live-po-list"
+                    className="input mono"
+                    value={landedPo}
+                    onChange={(e) => setLandedPo(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="lc-gr">Goods Receipt ID</label>
+                  <input
+                    id="lc-gr"
+                    list="live-gr-list"
+                    className="input mono"
+                    value={landedGrId}
+                    onChange={(e) => setLandedGrId(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="lc-freight">Freight & Brokerage ($)</label>
+                  <input
+                    id="lc-freight"
+                    className="input mono num"
+                    value={freightAmt}
+                    onChange={(e) => setFreightAmt(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="lc-tariff">Customs Duty / Tariff ($)</label>
+                  <input
+                    id="lc-tariff"
+                    className="input mono num"
+                    value={tariffAmt}
+                    onChange={(e) => setTariffAmt(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="lc-duty-type">Duty Classification</label>
+                  <select
+                    id="lc-duty-type"
+                    className="select"
+                    value={dutyCostType}
+                    onChange={(e) =>
+                      setDutyCostType(
+                        e.target.value === "customs_duty" ? "customs_duty" : "tariff",
+                      )
+                    }
+                  >
+                    <option value="tariff">Section 301 / Import Tariff</option>
+                    <option value="customs_duty">Customs Duty</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="lc-basis">Allocation Basis</label>
+                  <select
+                    id="lc-basis"
+                    className="select"
+                    value={allocationBasis}
+                    onChange={(e) => setAllocationBasis(e.target.value as AllocationBasis)}
+                  >
+                    <option value="by_value">Proportional by Line Value</option>
+                    <option value="by_quantity">Proportional by Quantity</option>
+                    <option value="by_weight">Proportional by Weight (kg)</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="lc-vendor">Carrier / Broker Vendor ID (Optional)</label>
+                  <input
+                    id="lc-vendor"
+                    className="input mono"
+                    placeholder="e.g. V-DHL"
+                    value={freightVendorId}
+                    onChange={(e) => setFreightVendorId(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={postingLanded}
+                  data-testid="capitalize-landed-cost-btn"
+                >
+                  {postingLanded ? "Allocating…" : "Capitalize onto Inventory Layers"}
+                </button>
+              </div>
             </div>
-          </div>
-        </form>
+          </form>
+
+          {liveAuthed && (livePos.length > 0 || liveGrs.length > 0) && (
+            <div className="card">
+              <div className="card-header">
+                <h2 className="card-title">
+                  Purchase Orders ({livePos.length}) & Goods Receipts ({liveGrs.length})
+                </h2>
+              </div>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>GR ID</th>
+                      <th>PO ID</th>
+                      <th>Date</th>
+                      <th>Part</th>
+                      <th className="align-right">Qty</th>
+                      <th className="align-right">Total Cost</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {liveGrs.map((g) => (
+                      <tr
+                        key={g.receipt_id}
+                        style={{ cursor: "pointer" }}
+                        onClick={() => {
+                          setLandedPo(g.po_id);
+                          setLandedGrId(g.receipt_id);
+                        }}
+                      >
+                        <td className="mono" style={{ fontWeight: 700 }}>
+                          {g.receipt_id}
+                        </td>
+                        <td className="mono">{g.po_id}</td>
+                        <td className="mono">{g.date}</td>
+                        <td className="mono">{g.part_id}</td>
+                        <td className="align-right mono num">{g.quantity}</td>
+                        <td className="align-right money">{formatMoney(g.total_cost)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
       )}
 
       {subtab === "1099" && (
         <div className="card">
           <div className="card-header">
-            <h2 className="card-title">IRS 1099-NEC Reportable Contractors (≥ $600 Threshold)</h2>
+            <h2 className="card-title">IRS 1099-NEC / 1099-MISC Contractors (≥ $600 Threshold)</h2>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setW9ModalOpen(true)}
+                data-testid="add-vendor-w9-btn"
+              >
+                <UserCheck size={12} />
+                <span>Vendor W-9 Profile</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={exportingIris}
+                onClick={() => void handleDownload1099Iris("csv")}
+                data-testid="download-1099-iris-csv-btn"
+              >
+                <Download size={12} />
+                <span>Download 1099 IRIS CSV</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={exportingIris}
+                onClick={() => void handleDownload1099Iris("xml")}
+              >
+                <Download size={12} />
+                <span>IRIS XML</span>
+              </button>
+            </div>
           </div>
           <div className="table-wrap">
             <table className="data-table">
@@ -421,7 +1459,10 @@ export function MoneyOutView() {
               <tbody>
                 {vendors1099.length === 0 ? (
                   <tr>
-                    <td colSpan={4} style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}>
+                    <td
+                      colSpan={4}
+                      style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}
+                    >
                       No reportable 1099 contractors recorded for this tax year.
                     </td>
                   </tr>
@@ -431,7 +1472,9 @@ export function MoneyOutView() {
                       <td style={{ fontWeight: 600 }}>{v.vendor}</td>
                       <td className="mono">{v.category}</td>
                       <td className="align-right money">{formatMoney(v.amount)}</td>
-                      <td><span className="badge badge-amber">{v.boxLabel}</span></td>
+                      <td>
+                        <span className="badge badge-amber">{v.boxLabel}</span>
+                      </td>
                     </tr>
                   ))
                 )}
@@ -440,6 +1483,34 @@ export function MoneyOutView() {
           </div>
         </div>
       )}
+
+      {/* Transactional Drawers */}
+      <NewVendorBillModal
+        open={newBillOpen}
+        onClose={() => setNewBillOpen(false)}
+        coaAccounts={coaOptions}
+        defaultPayeePlaceholder={profileCfg.copy.moneyOutDefaultPayeePlaceholder}
+      />
+
+      <PayBillModal
+        open={Boolean(payBillTarget)}
+        onClose={() => setPayBillTarget(null)}
+        bill={payBillTarget}
+      />
+
+      <PurchaseOrderModal
+        open={Boolean(poModalMode)}
+        onClose={() => setPoModalMode(null)}
+        mode={poModalMode ?? "create"}
+        defaultPoId={landedPo}
+      />
+
+      <VendorTaxProfileModal
+        open={w9ModalOpen}
+        onClose={() => setW9ModalOpen(false)}
+      />
+
+      <NachaAchModal open={nachaModalOpen} onClose={() => setNachaModalOpen(false)} />
     </>
   );
 }

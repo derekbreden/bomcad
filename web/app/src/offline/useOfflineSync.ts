@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { bomcadApi } from "../api/client";
+import type { VisitStatus } from "../types/domain";
 import {
   enqueueOfflineServiceVisit,
   flushOfflineQueue,
   listQueuedMutations,
   removeQueuedMutation,
   type FlushResult,
+  type OfflineAttachmentKind,
   type OfflinePhotoAttachment,
   type OfflineQueuedMutation,
+  type VisitAddOnInput,
 } from "./queue";
 
 export interface OfflineSyncState {
@@ -21,11 +24,14 @@ export interface OfflineSyncState {
     routeId: string;
     propertyName: string;
     visitDate: string;
+    status?: VisitStatus;
+    addOnLines?: VisitAddOnInput[];
     crewId?: string;
     durationMinutes?: number;
     mileage?: string;
     notes?: string;
     attachment?: OfflinePhotoAttachment;
+    attachmentKind?: OfflineAttachmentKind;
   }) => Promise<{ mode: "online" | "offline-queued"; id: string }>;
   flushNow: (tenant?: string) => Promise<FlushResult>;
   discardQueued: (id: string) => Promise<void>;
@@ -42,23 +48,24 @@ export function useOfflineSync(activeTenant: string): OfflineSyncState {
 
   const refreshQueue = useCallback(async () => {
     try {
-      const items = await listQueuedMutations();
+      const items = await listQueuedMutations(activeTenant);
       setQueued(items);
     } catch {
       setQueued([]);
     }
-  }, []);
+  }, [activeTenant]);
 
   const flushNow = useCallback(
     async (tenant?: string): Promise<FlushResult> => {
+      const targetTenant = tenant ?? activeTenant;
       if (flushingRef.current) {
-        const items = await listQueuedMutations(tenant);
+        const items = await listQueuedMutations(targetTenant);
         return { flushed: 0, failed: 0, remaining: items.length, errors: [] };
       }
       flushingRef.current = true;
       setIsFlushing(true);
       try {
-        const result = await flushOfflineQueue(bomcadApi.deliverOfflineMutation, tenant);
+        const result = await flushOfflineQueue(bomcadApi.deliverOfflineMutation, targetTenant);
         setLastFlush(result);
         await refreshQueue();
         return result;
@@ -67,17 +74,17 @@ export function useOfflineSync(activeTenant: string): OfflineSyncState {
         setIsFlushing(false);
       }
     },
-    [refreshQueue],
+    [activeTenant, refreshQueue],
   );
 
   useEffect(() => {
     void refreshQueue();
-  }, [refreshQueue, activeTenant]);
+  }, [refreshQueue]);
 
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
-      void flushNow();
+      void flushNow(activeTenant);
     };
     const handleOffline = () => {
       setIsOnline(false);
@@ -88,7 +95,7 @@ export function useOfflineSync(activeTenant: string): OfflineSyncState {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
     };
-  }, [flushNow]);
+  }, [activeTenant, flushNow]);
 
   const recordServiceVisit = useCallback(
     async (args: {
@@ -96,11 +103,14 @@ export function useOfflineSync(activeTenant: string): OfflineSyncState {
       routeId: string;
       propertyName: string;
       visitDate: string;
+      status?: VisitStatus;
+      addOnLines?: VisitAddOnInput[];
       crewId?: string;
       durationMinutes?: number;
       mileage?: string;
       notes?: string;
       attachment?: OfflinePhotoAttachment;
+      attachmentKind?: OfflineAttachmentKind;
     }): Promise<{ mode: "online" | "offline-queued"; id: string }> => {
       const item = await enqueueOfflineServiceVisit(args);
       await refreshQueue();

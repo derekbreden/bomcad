@@ -1,0 +1,1571 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { AlertTriangle, Fuel, Landmark, Scale } from "lucide-react";
+import { DrawerModal } from "../../../components/DrawerModal";
+import { bomcadApi } from "../../../api/client";
+import { formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
+import { useAppState } from "../../../state/AppStateContext";
+
+export interface RegisterFixedAssetModalProps {
+  open: boolean;
+  onClose: () => void;
+  existingAssets: Array<{ inServiceDate: string; costBasis: string; macrsClass: string }>;
+  isAgFarm: boolean;
+}
+
+const MACRS_OPTIONS = [
+  { value: "macrs3", label: "MACRS 3-Year (Breeding hogs, specialty tools)" },
+  { value: "macrs5", label: "MACRS 5-Year (Trucks, breeding cattle, computers)" },
+  { value: "macrs7", label: "MACRS 7-Year (Farm machinery, CNC mills, equipment)" },
+  { value: "macrs10", label: "MACRS 10-Year (Single-purpose ag structures, grain bins)" },
+  { value: "macrs15", label: "MACRS 15-Year (Land improvements, fencing, drainage tile)" },
+  { value: "macrs20", label: "MACRS 20-Year (Farm buildings, machine sheds)" },
+  { value: "macrs27_5", label: "MACRS 27.5-Year (Residential rental real property)" },
+  { value: "macrs39", label: "MACRS 39-Year (Commercial / shop real property)" },
+  { value: "section179", label: "Section 179 Immediate Expensing" },
+  { value: "straight_line", label: "Straight-Line Book Depreciation" },
+] as const;
+
+export function RegisterFixedAssetModal({
+  open,
+  onClose,
+  existingAssets,
+  isAgFarm,
+}: RegisterFixedAssetModalProps) {
+  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+  const queryClient = useQueryClient();
+
+  const [assetId, setAssetId] = useState(() => `FA-${todayIsoDate().replace(/-/g, "")}-01`);
+  const [name, setName] = useState("");
+  const [category, setCategory] = useState("equipment");
+  const [inServiceDate, setInServiceDate] = useState(todayIsoDate);
+  const [costBasis, setCostBasis] = useState("45000.00");
+  const [salvageValue, setSalvageValue] = useState("0.00");
+  const [method, setMethod] = useState("macrs7");
+  const [sec179Election, setSec179Election] = useState("0.00");
+  const [bonusElected, setBonusElected] = useState(false);
+  const [livestockClass, setLivestockClass] = useState("none");
+  const [headCount, setHeadCount] = useState("");
+  const [assetAccount, setAssetAccount] = useState("1510");
+  const [fundingAccount, setFundingAccount] = useState("1100");
+  const [enterpriseTag, setEnterpriseTag] = useState("");
+  const [serialOrVin, setSerialOrVin] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setAssetId(`FA-${todayIsoDate().replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
+  }, [open]);
+
+  // IRC §168(d)(3) Mid-Quarter Q4 > 40% advisory check
+  const mqAdvisory = useMemo(() => {
+    const year = inServiceDate.slice(0, 4);
+    const month = Number(inServiceDate.slice(5, 7));
+    const isRealProp = method === "macrs27_5" || method === "macrs39";
+    if (!year || isRealProp) return null;
+
+    let totalYear = parseDecimal(costBasis);
+    let q4Year = month >= 10 ? parseDecimal(costBasis) : 0;
+    for (const a of existingAssets) {
+      if (!a.inServiceDate.startsWith(year)) continue;
+      const cls = a.macrsClass.toLowerCase();
+      if (cls.includes("27.5") || cls.includes("27_5") || cls.includes("39")) continue;
+      const basis = parseDecimal(a.costBasis);
+      totalYear += basis;
+      const m = Number(a.inServiceDate.slice(5, 7));
+      if (m >= 10) q4Year += basis;
+    }
+    if (totalYear <= 0) return null;
+    const q4Ratio = (q4Year / totalYear) * 100;
+    return {
+      q4Ratio,
+      triggered: q4Ratio > 40,
+    };
+  }, [inServiceDate, costBasis, method, existingAssets]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const basisNum = livestockClass === "raised_breeding" ? 0 : parseDecimal(costBasis);
+    const sec179Num = parseDecimal(sec179Election);
+    const payload: Record<string, unknown> = {
+      asset_id: assetId.trim(),
+      name: name.trim(),
+      category,
+      in_service_date: inServiceDate,
+      cost_basis: basisNum.toFixed(2),
+      salvage_value: parseDecimal(salvageValue).toFixed(2),
+      method,
+      ...(sec179Num > 0 ? { section_179_election: sec179Num.toFixed(2) } : {}),
+      bonus_depreciation_elected: bonusElected,
+      livestock_class: livestockClass,
+      ...(headCount.trim() ? { head_count: Math.max(1, Number(headCount) || 1) } : {}),
+      asset_account: assetAccount.trim() || "1510",
+      ...(fundingAccount.trim() && basisNum > 0
+        ? { funding_account: fundingAccount.trim() }
+        : {}),
+      ...(enterpriseTag.trim() ? { enterprise_tag: enterpriseTag.trim() } : {}),
+      ...(serialOrVin.trim() ? { serial_or_vin: serialOrVin.trim() } : {}),
+    };
+
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "ok",
+        title: `Registered Fixed Asset ${assetId} (${formatMoney(basisNum)})`,
+        detail: `${method} · Local Studio Preview.`,
+      });
+      onClose();
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.assets.register", payload);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["books-assets", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: `Registered Fixed Asset ${assetId}`,
+        detail: `${name} · Basis ${formatMoney(basisNum)} (${method}).`,
+      });
+      onClose();
+    } catch (err) {
+      reportApiError(`Register fixed asset ${assetId}`, err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <DrawerModal
+      open={open}
+      onClose={onClose}
+      title="Register Fixed Asset / Breeding Livestock"
+      subtitle="IRS Pub. 946 MACRS (3–39 yr), §168(d)(3) Mid-Quarter check, opt-in §168(k) Bonus & §179"
+      width="lg"
+      testId="register-asset-drawer"
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form="register-asset-form"
+            className="btn btn-primary"
+            disabled={submitting}
+            data-testid="submit-register-asset-btn"
+          >
+            <Scale size={13} />
+            <span>{submitting ? "Registering…" : "Register Fixed Asset"}</span>
+          </button>
+        </>
+      }
+    >
+      <form
+        id="register-asset-form"
+        onSubmit={(e) => void handleSubmit(e)}
+        style={{ display: "flex", flexDirection: "column", gap: 10 }}
+      >
+        {mqAdvisory && mqAdvisory.triggered && (
+          <div className="banner banner-warn">
+            <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+            <div>
+              <strong>IRC §168(d)(3) Mid-Quarter Convention Triggered:</strong> Q4 personal-property
+              additions represent <strong>{mqAdvisory.q4Ratio.toFixed(1)}%</strong> (&gt; 40%) of{" "}
+              {inServiceDate.slice(0, 4)} additions — MACRS tables A-2..A-5 apply automatically.
+            </div>
+          </div>
+        )}
+
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="fa-id">Asset ID</label>
+            <input
+              id="fa-id"
+              className="input mono"
+              value={assetId}
+              onChange={(e) => setAssetId(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="fa-name">Asset Description</label>
+            <input
+              id="fa-name"
+              className="input"
+              placeholder={
+                isAgFarm
+                  ? "e.g. John Deere 8R 340 Tractor / Angus Cow Herd"
+                  : "e.g. Haas VF-2SS CNC Mill / Commercial Zero-Turn Mower"
+              }
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="fa-date">Placed In Service Date</label>
+            <input
+              id="fa-date"
+              type="date"
+              className="input mono"
+              value={inServiceDate}
+              onChange={(e) => setInServiceDate(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="fa-cat">Asset Category</label>
+            <select
+              id="fa-cat"
+              className="select"
+              value={category}
+              onChange={(e) => setCategory(e.target.value)}
+            >
+              <option value="equipment">Machinery & Equipment</option>
+              <option value="vehicle">Truck / Trailer / Vehicle</option>
+              <option value="livestock">Breeding / Market Livestock</option>
+              <option value="building">Farm / Shop Building</option>
+              <option value="land_improvement">Land Improvement / Fencing</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="field">
+          <label htmlFor="fa-method">MACRS / Depreciation Method</label>
+          <select
+            id="fa-method"
+            className="select"
+            value={method}
+            onChange={(e) => setMethod(e.target.value)}
+          >
+            {MACRS_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="fa-basis">Tax Cost Basis ($)</label>
+            <input
+              id="fa-basis"
+              className="input mono num"
+              disabled={livestockClass === "raised_breeding"}
+              value={livestockClass === "raised_breeding" ? "0.00" : costBasis}
+              onChange={(e) => setCostBasis(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="fa-salvage">Salvage Value ($)</label>
+            <input
+              id="fa-salvage"
+              className="input mono num"
+              value={salvageValue}
+              onChange={(e) => setSalvageValue(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="fa-179">§179 Immediate Expense ($)</label>
+            <input
+              id="fa-179"
+              className="input mono num"
+              value={sec179Election}
+              onChange={(e) => setSec179Election(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="fa-vin">Serial # / VIN</label>
+            <input
+              id="fa-vin"
+              className="input mono"
+              value={serialOrVin}
+              onChange={(e) => setSerialOrVin(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <label
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            padding: "7px 10px",
+            borderRadius: "var(--radius-sm)",
+            border: "1px solid var(--border-hairline)",
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={bonusElected}
+            onChange={(e) => setBonusElected(e.target.checked)}
+          />
+          <span>
+            Opt-in to <strong>IRC §168(k) Bonus Depreciation</strong> (phased statutory rate for
+            in-service year; off by default)
+          </span>
+        </label>
+
+        {(isAgFarm || category === "livestock") && (
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="fa-livestock">Livestock Tax Class</label>
+              <select
+                id="fa-livestock"
+                className="select"
+                value={livestockClass}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setLivestockClass(val);
+                  if (val === "raised_breeding") setCostBasis("0.00");
+                  if (val === "purchased_breeding") setMethod("macrs5");
+                }}
+              >
+                <option value="none">Not Livestock</option>
+                <option value="raised_breeding">
+                  Raised Breeding ($0 basis, Form 4797 Part I §1231)
+                </option>
+                <option value="purchased_breeding">
+                  Purchased Breeding (MACRS 5-yr, Form 4797 Part III §1245)
+                </option>
+                <option value="feeder_resale">Feeder / Market Resale (Schedule F Line 1)</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="fa-head-count">Herd Head Count (Optional)</label>
+              <input
+                id="fa-head-count"
+                type="number"
+                min={1}
+                className="input mono num"
+                placeholder="e.g. 45"
+                value={headCount}
+                onChange={(e) => setHeadCount(e.target.value)}
+              />
+            </div>
+          </div>
+        )}
+
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="fa-gl">Fixed Asset GL Account</label>
+            <input
+              id="fa-gl"
+              className="input mono"
+              value={assetAccount}
+              onChange={(e) => setAssetAccount(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="fa-funding">Funding Account (Optional GL Entry)</label>
+            <select
+              id="fa-funding"
+              className="select mono"
+              value={fundingAccount}
+              onChange={(e) => setFundingAccount(e.target.value)}
+            >
+              <option value="1100">1100 — Paid Cash from Checking</option>
+              <option value="2500">2500 — Financed via Equipment Loan</option>
+              <option value="">Register Only (Already Booked in GL)</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="fa-ent">Enterprise / Division Tag</label>
+            <input
+              id="fa-ent"
+              className="input"
+              placeholder="e.g. cattle-herd / corn-2026"
+              value={enterpriseTag}
+              onChange={(e) => setEnterpriseTag(e.target.value)}
+            />
+          </div>
+        </div>
+      </form>
+    </DrawerModal>
+  );
+}
+
+export interface RunDepreciationModalProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProps) {
+  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+  const queryClient = useQueryClient();
+  const currentYear = new Date().getFullYear();
+  const [taxYear, setTaxYear] = useState(String(currentYear));
+  const [postingDate, setPostingDate] = useState(() => `${currentYear}-12-31`);
+  const [runId, setRunId] = useState(() => `DEPR-${currentYear}-ANNUAL`);
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const yr = Number(taxYear) || currentYear;
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "ok",
+        title: `Posted ${yr} MACRS Depreciation Run (${runId})`,
+        detail: "Local Studio Preview.",
+      });
+      onClose();
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await bomcadApi.booksOp<Record<string, unknown>>(
+        activeTenant,
+        "books.assets.depreciate",
+        {
+          run_id: runId.trim() || `DEPR-${yr}-ANNUAL`,
+          tax_year: yr,
+          posting_date: postingDate,
+        },
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["books-assets", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: `Posted ${yr} Depreciation: ${formatMoney(String(res.total_depreciation ?? "0"))}`,
+        detail: `Journal ${String(res.journal_entry_id ?? "idempotent replay")} · Cr 1590 Accum Depr.`,
+      });
+      onClose();
+    } catch (err) {
+      reportApiError("Run depreciation", err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <DrawerModal
+      open={open}
+      onClose={onClose}
+      title="Run Annual MACRS / §179 Depreciation"
+      subtitle="Posts balanced Dr Depreciation Expense / Cr 1590 Accumulated Depreciation (idempotent by run ID)"
+      width="sm"
+      testId="run-depreciation-drawer"
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form="run-depr-form"
+            className="btn btn-primary"
+            disabled={submitting}
+          >
+            {submitting ? "Posting…" : "Post Depreciation Run"}
+          </button>
+        </>
+      }
+    >
+      <form
+        id="run-depr-form"
+        onSubmit={(e) => void handleSubmit(e)}
+        style={{ display: "flex", flexDirection: "column", gap: 10 }}
+      >
+        <div className="field">
+          <label htmlFor="depr-run-id">Depreciation Run ID</label>
+          <input
+            id="depr-run-id"
+            className="input mono"
+            value={runId}
+            onChange={(e) => setRunId(e.target.value)}
+            required
+          />
+        </div>
+        <div className="field">
+          <label htmlFor="depr-year">Tax Year</label>
+          <input
+            id="depr-year"
+            type="number"
+            className="input mono"
+            value={taxYear}
+            onChange={(e) => {
+              setTaxYear(e.target.value);
+              setRunId(`DEPR-${e.target.value}-ANNUAL`);
+              setPostingDate(`${e.target.value}-12-31`);
+            }}
+            required
+          />
+        </div>
+        <div className="field">
+          <label htmlFor="depr-date">GL Posting Date</label>
+          <input
+            id="depr-date"
+            type="date"
+            className="input mono"
+            value={postingDate}
+            onChange={(e) => setPostingDate(e.target.value)}
+            required
+          />
+        </div>
+      </form>
+    </DrawerModal>
+  );
+}
+
+export interface DisposeAssetModalProps {
+  open: boolean;
+  onClose: () => void;
+  asset: { id: string; name: string; costBasis: string; netBookValue: string } | null;
+}
+
+export function DisposeAssetModal({ open, onClose, asset }: DisposeAssetModalProps) {
+  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+  const queryClient = useQueryClient();
+
+  const [disposalId, setDisposalId] = useState("");
+  const [disposalDate, setDisposalDate] = useState(todayIsoDate);
+  const [saleProceeds, setSaleProceeds] = useState("0.00");
+  const [disposalCosts, setDisposalCosts] = useState("0.00");
+  const [proceedsAccount, setProceedsAccount] = useState("1100");
+  const [headCountDisposed, setHeadCountDisposed] = useState("");
+  const [isCattleOrHorse, setIsCattleOrHorse] = useState(true);
+  const [autoDisposalDepr, setAutoDisposalDepr] = useState(true);
+  const [notes, setNotes] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open || !asset) return;
+    setDisposalId(`DISP-${asset.id}-${todayIsoDate().replace(/-/g, "")}`);
+    setDisposalDate(todayIsoDate());
+    setSaleProceeds(parseDecimal(asset.netBookValue).toFixed(2));
+    setDisposalCosts("0.00");
+    setHeadCountDisposed("");
+  }, [open, asset]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!asset) return;
+
+    const payload: Record<string, unknown> = {
+      disposal_id: disposalId.trim(),
+      asset_id: asset.id,
+      disposal_date: disposalDate,
+      sale_proceeds: parseDecimal(saleProceeds).toFixed(2),
+      disposal_costs: parseDecimal(disposalCosts).toFixed(2),
+      proceeds_account: proceedsAccount,
+      post_to_ledger: true,
+      is_cattle_or_horse: isCattleOrHorse,
+      auto_post_disposal_year_depreciation: autoDisposalDepr,
+      ...(headCountDisposed.trim()
+        ? { head_count_disposed: Math.max(1, Number(headCountDisposed) || 1) }
+        : {}),
+      notes: notes.trim(),
+    };
+
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "ok",
+        title: `Disposed ${asset.id} for Form 4797 (${formatMoney(saleProceeds)})`,
+        detail: "Local Studio Preview.",
+      });
+      onClose();
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await bomcadApi.booksOp<Record<string, unknown>>(
+        activeTenant,
+        "books.assets.dispose",
+        payload,
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["books-assets", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: `Form 4797 Disposal Posted (${String(res.form_4797_part ?? "Disposed")})`,
+        detail: `§1231 Gain/Loss ${formatMoney(String(res.section_1231_gain_loss ?? "0"))} · §1245 Recapture ${formatMoney(String(res.section_1245_recapture ?? "0"))}.`,
+      });
+      onClose();
+    } catch (err) {
+      reportApiError(`Dispose asset ${asset.id}`, err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <DrawerModal
+      open={open && Boolean(asset)}
+      onClose={onClose}
+      title="Dispose / Cull Fixed Asset (Form 4797)"
+      subtitle={
+        asset
+          ? `${asset.id} · ${asset.name} · NBV ${formatMoney(asset.netBookValue)}`
+          : undefined
+      }
+      width="md"
+      testId="dispose-asset-drawer"
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form="dispose-asset-form"
+            className="btn btn-primary"
+            disabled={submitting}
+          >
+            {submitting ? "Posting Form 4797…" : "Post Form 4797 Disposal"}
+          </button>
+        </>
+      }
+    >
+      <form
+        id="dispose-asset-form"
+        onSubmit={(e) => void handleSubmit(e)}
+        style={{ display: "flex", flexDirection: "column", gap: 10 }}
+      >
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="disp-id">Disposal ID</label>
+            <input
+              id="disp-id"
+              className="input mono"
+              value={disposalId}
+              onChange={(e) => setDisposalId(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="disp-date">Sale / Trade-In Date</label>
+            <input
+              id="disp-date"
+              type="date"
+              className="input mono"
+              value={disposalDate}
+              onChange={(e) => setDisposalDate(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="disp-proceeds">Sale / Trade-In Proceeds ($)</label>
+            <input
+              id="disp-proceeds"
+              className="input mono num"
+              value={saleProceeds}
+              onChange={(e) => setSaleProceeds(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="disp-costs">Sale Commission / Hauling ($)</label>
+            <input
+              id="disp-costs"
+              className="input mono num"
+              value={disposalCosts}
+              onChange={(e) => setDisposalCosts(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="disp-acct">Proceeds GL Account</label>
+            <select
+              id="disp-acct"
+              className="select mono"
+              value={proceedsAccount}
+              onChange={(e) => setProceedsAccount(e.target.value)}
+            >
+              <option value="1100">1100 — Cash Deposited to Checking</option>
+              <option value="1500">1500 — Trade-In Credit Toward Replacement</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="disp-head">Partial Herd Cull Head Count (Optional)</label>
+            <input
+              id="disp-head"
+              type="number"
+              min={1}
+              className="input mono num"
+              placeholder="Leave blank for full disposal"
+              value={headCountDisposed}
+              onChange={(e) => setHeadCountDisposed(e.target.value)}
+            />
+          </div>
+        </div>
+        <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <input
+            type="checkbox"
+            checked={autoDisposalDepr}
+            onChange={(e) => setAutoDisposalDepr(e.target.checked)}
+          />
+          <span>Auto-post disposal-year MACRS depreciation if not yet run</span>
+        </label>
+        <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <input
+            type="checkbox"
+            checked={isCattleOrHorse}
+            onChange={(e) => setIsCattleOrHorse(e.target.checked)}
+          />
+          <span>Breeding cattle/horse 24-month §1231 holding rule (when applicable)</span>
+        </label>
+        <div className="field">
+          <label htmlFor="disp-notes">Disposition Notes</label>
+          <input
+            id="disp-notes"
+            className="input"
+            placeholder="e.g. Culled 4 open cows at sale barn / Traded grain cart"
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+          />
+        </div>
+      </form>
+    </DrawerModal>
+  );
+}
+
+export interface RegisterLoanModalProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
+  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+  const queryClient = useQueryClient();
+
+  const today = useMemo(() => todayIsoDate(), []);
+  const [loanId, setLoanId] = useState(() => `LN-${today.replace(/-/g, "")}-01`);
+  const [loanKind, setLoanKind] = useState<"term_loan" | "operating_loc">("term_loan");
+  const [lenderName, setLenderName] = useState("");
+  const [liabilityAccount, setLiabilityAccount] = useState("2500");
+  const [originalPrincipal, setOriginalPrincipal] = useState("75000.00");
+  const [creditLimit, setCreditLimit] = useState("250000.00");
+  const [aprPercent, setAprPercent] = useState("6.75");
+  const [originationDate, setOriginationDate] = useState(today);
+  const [maturityDate, setMaturityDate] = useState(() => {
+    const yr = Number(today.slice(0, 4)) + 5;
+    return `${yr}${today.slice(4)}`;
+  });
+  const [paymentFrequency, setPaymentFrequency] = useState("monthly");
+  const [proceedsAccount, setProceedsAccount] = useState("1100");
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const payload: Record<string, unknown> = {
+      loan_id: loanId.trim(),
+      loan_kind: loanKind,
+      lender_name: lenderName.trim(),
+      liability_account: liabilityAccount.trim(),
+      original_principal: parseDecimal(originalPrincipal).toFixed(2),
+      ...(loanKind === "operating_loc"
+        ? { credit_limit: parseDecimal(creditLimit).toFixed(2) }
+        : {}),
+      apr_percent: parseDecimal(aprPercent).toFixed(3),
+      origination_date: originationDate,
+      maturity_date: maturityDate,
+      payment_frequency: paymentFrequency,
+      ...(proceedsAccount.trim() && parseDecimal(originalPrincipal) > 0
+        ? { proceeds_account: proceedsAccount.trim() }
+        : {}),
+    };
+
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "ok",
+        title: `Registered ${loanKind === "operating_loc" ? "Operating LOC" : "Term Loan"} ${loanId}`,
+        detail: "Local Studio Preview.",
+      });
+      onClose();
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.loans.register", payload);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["books-loans", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-accounts", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: `Registered ${loanKind === "operating_loc" ? "Operating LOC" : "Term Loan"} ${loanId}`,
+        detail: `${lenderName} · GL ${liabilityAccount} · ${aprPercent}% APR.`,
+      });
+      onClose();
+    } catch (err) {
+      reportApiError(`Register loan ${loanId}`, err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <DrawerModal
+      open={open}
+      onClose={onClose}
+      title="Register Equipment Loan or Operating LOC"
+      subtitle="Supports Term Loans (2500) and Revolving Operating Lines of Credit (2310 / 2510)"
+      width="md"
+      testId="register-loan-drawer"
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form="register-loan-form"
+            className="btn btn-primary"
+            disabled={submitting}
+            data-testid="submit-register-loan-btn"
+          >
+            <Landmark size={13} />
+            <span>{submitting ? "Registering…" : "Register Loan / LOC"}</span>
+          </button>
+        </>
+      }
+    >
+      <form
+        id="register-loan-form"
+        onSubmit={(e) => void handleSubmit(e)}
+        style={{ display: "flex", flexDirection: "column", gap: 10 }}
+      >
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="ln-id">Loan / LOC ID</label>
+            <input
+              id="ln-id"
+              className="input mono"
+              value={loanId}
+              onChange={(e) => setLoanId(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="ln-kind">Facility Type</label>
+            <select
+              id="ln-kind"
+              className="select"
+              value={loanKind}
+              onChange={(e) => {
+                const next = e.target.value === "operating_loc" ? "operating_loc" : "term_loan";
+                setLoanKind(next);
+                setLiabilityAccount(next === "operating_loc" ? "2310" : "2500");
+                if (next === "operating_loc") setOriginalPrincipal("0.00");
+              }}
+            >
+              <option value="term_loan">Equipment / Term Loan</option>
+              <option value="operating_loc">Revolving Operating Line of Credit (LOC)</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="ln-lender">Lender Name</label>
+            <input
+              id="ln-lender"
+              className="input"
+              placeholder="e.g. Farm Credit Services / John Deere Financial"
+              value={lenderName}
+              onChange={(e) => setLenderName(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="ln-gl">Liability GL Account</label>
+            <select
+              id="ln-gl"
+              className="select mono"
+              value={liabilityAccount}
+              onChange={(e) => setLiabilityAccount(e.target.value)}
+            >
+              <option value="2500">2500 — Term / Equipment Loans Payable</option>
+              <option value="2310">2310 — Operating Line of Credit</option>
+              <option value="2510">2510 — Revolving Line of Credit</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="ln-principal">Starting Principal ($)</label>
+            <input
+              id="ln-principal"
+              className="input mono num"
+              value={originalPrincipal}
+              onChange={(e) => setOriginalPrincipal(e.target.value)}
+            />
+          </div>
+          {loanKind === "operating_loc" && (
+            <div className="field">
+              <label htmlFor="ln-limit">LOC Credit Limit ($)</label>
+              <input
+                id="ln-limit"
+                className="input mono num"
+                value={creditLimit}
+                onChange={(e) => setCreditLimit(e.target.value)}
+              />
+            </div>
+          )}
+          <div className="field">
+            <label htmlFor="ln-apr">APR (%)</label>
+            <input
+              id="ln-apr"
+              className="input mono num"
+              value={aprPercent}
+              onChange={(e) => setAprPercent(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="ln-freq">Payment Frequency</label>
+            <select
+              id="ln-freq"
+              className="select"
+              value={paymentFrequency}
+              onChange={(e) => setPaymentFrequency(e.target.value)}
+            >
+              <option value="monthly">Monthly</option>
+              <option value="quarterly">Quarterly</option>
+              <option value="semi_annual">Semi-Annual</option>
+              <option value="annual">Annual</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="ln-orig">Origination Date</label>
+            <input
+              id="ln-orig"
+              type="date"
+              className="input mono"
+              value={originationDate}
+              onChange={(e) => setOriginationDate(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="ln-mat">Maturity Date</label>
+            <input
+              id="ln-mat"
+              type="date"
+              className="input mono"
+              value={maturityDate}
+              onChange={(e) => setMaturityDate(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="ln-proc">Origination Proceeds GL (Optional)</label>
+            <select
+              id="ln-proc"
+              className="select mono"
+              value={proceedsAccount}
+              onChange={(e) => setProceedsAccount(e.target.value)}
+            >
+              <option value="1100">1100 — Deposit Proceeds to Checking</option>
+              <option value="1510">1510 — Direct Equipment Purchase</option>
+              <option value="">Register Only (Already Booked)</option>
+            </select>
+          </div>
+        </div>
+      </form>
+    </DrawerModal>
+  );
+}
+
+export interface LoanActivityModalProps {
+  open: boolean;
+  onClose: () => void;
+  loan: {
+    id: string;
+    lender: string;
+    kind: string;
+    principalRemaining: string;
+    monthlyPayment: string;
+  } | null;
+}
+
+export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProps) {
+  const { activeTenant, isLiveServerConnected, authUser, pushToast, reportApiError } =
+    useAppState();
+  const queryClient = useQueryClient();
+  const liveAuthed = isLiveServerConnected && Boolean(authUser);
+
+  const [tab, setTab] = useState<"pay" | "draw" | "amortization">("pay");
+  const [date, setDate] = useState(todayIsoDate);
+  const [totalPayment, setTotalPayment] = useState("0.00");
+  const [principalOverride, setPrincipalOverride] = useState("");
+  const [interestOverride, setInterestOverride] = useState("");
+  const [useActual365, setUseActual365] = useState(false);
+  const [drawAmount, setDrawAmount] = useState("25000.00");
+  const [bankAccount, setBankAccount] = useState("1100");
+  const [memo, setMemo] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open || !loan) return;
+    setTab("pay");
+    setDate(todayIsoDate());
+    setTotalPayment(parseDecimal(loan.monthlyPayment).toFixed(2));
+    setPrincipalOverride("");
+    setInterestOverride("");
+    setUseActual365(loan.kind.toLowerCase().includes("credit"));
+    setMemo("");
+  }, [open, loan]);
+
+  const amortQuery = useQuery({
+    queryKey: ["books-loan-amortization", activeTenant, loan?.id],
+    queryFn: () =>
+      bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.loans.amortization", {
+        loan_id: loan?.id,
+      }),
+    enabled: liveAuthed && open && tab === "amortization" && Boolean(loan?.id),
+    retry: false,
+  });
+
+  const amortRows = useMemo(() => {
+    const raw = amortQuery.data;
+    if (!raw || !Array.isArray(raw.schedule)) return [];
+    return raw.schedule as Array<Record<string, unknown>>;
+  }, [amortQuery.data]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!loan || tab === "amortization") return;
+
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "ok",
+        title:
+          tab === "pay"
+            ? `Posted Loan Payment on ${loan.id} (${formatMoney(totalPayment)})`
+            : `Posted LOC Draw on ${loan.id} (${formatMoney(drawAmount)})`,
+        detail: "Local Studio Preview.",
+      });
+      onClose();
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      if (tab === "pay") {
+        const payPayload: Record<string, unknown> = {
+          payment_id: `LPMT-${loan.id}-${Date.now().toString().slice(-5)}`,
+          loan_id: loan.id,
+          date,
+          pay_from_account: bankAccount,
+          use_actual_365_interest: useActual365,
+          memo: memo.trim(),
+          ...(principalOverride.trim() || interestOverride.trim()
+            ? {
+                principal_amount: parseDecimal(principalOverride).toFixed(2),
+                interest_amount: parseDecimal(interestOverride).toFixed(2),
+              }
+            : { total_payment: parseDecimal(totalPayment).toFixed(2) }),
+        };
+        try {
+          await bomcadApi.booksOp(activeTenant, "books.loans.payment", payPayload);
+        } catch (primaryErr) {
+          const is404 =
+            primaryErr instanceof Error &&
+            "status" in primaryErr &&
+            (primaryErr as { status?: number }).status === 404;
+          if (!is404) throw primaryErr;
+          await bomcadApi.booksOp(activeTenant, "books.loans.pay", payPayload);
+        }
+        pushToast({
+          tone: "ok",
+          title: `Posted P+I Loan Payment on ${loan.id}`,
+          detail: "Split principal & interest against bank account cleanly.",
+        });
+      } else {
+        await bomcadApi.booksOp(activeTenant, "books.loans.draw", {
+          draw_id: `DRAW-${loan.id}-${Date.now().toString().slice(-5)}`,
+          loan_id: loan.id,
+          date,
+          amount: parseDecimal(drawAmount).toFixed(2),
+          deposit_account: bankAccount,
+          memo: memo.trim(),
+        });
+        pushToast({
+          tone: "ok",
+          title: `Posted LOC Draw ${formatMoney(drawAmount)} on ${loan.id}`,
+          detail: "Tagged as financing activity (never counted as Cash P&L revenue).",
+        });
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["books-loans", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+      ]);
+      onClose();
+    } catch (err) {
+      reportApiError(tab === "pay" ? `Pay loan ${loan.id}` : `Draw LOC ${loan.id}`, err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <DrawerModal
+      open={open && Boolean(loan)}
+      onClose={onClose}
+      title="Loan & LOC Activity"
+      subtitle={
+        loan
+          ? `${loan.id} · ${loan.lender} · Principal ${formatMoney(loan.principalRemaining)}`
+          : undefined
+      }
+      width="lg"
+      testId="loan-activity-drawer"
+      footer={
+        tab === "amortization" ? (
+          <button type="button" className="btn btn-primary" onClick={onClose}>
+            Done
+          </button>
+        ) : (
+          <>
+            <button type="button" className="btn" onClick={onClose}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="loan-activity-form"
+              className="btn btn-primary"
+              disabled={submitting}
+            >
+              {submitting
+                ? "Posting…"
+                : tab === "pay"
+                  ? "Post Loan Payment (P + I)"
+                  : `Post LOC Draw (${formatMoney(drawAmount)})`}
+            </button>
+          </>
+        )
+      }
+    >
+      <div className="subtabs" style={{ marginBottom: 12 }}>
+        <button
+          type="button"
+          className={`subtab${tab === "pay" ? " active" : ""}`}
+          onClick={() => setTab("pay")}
+        >
+          Record Payment (P + I)
+        </button>
+        <button
+          type="button"
+          className={`subtab${tab === "draw" ? " active" : ""}`}
+          onClick={() => setTab("draw")}
+        >
+          Record LOC Draw
+        </button>
+        <button
+          type="button"
+          className={`subtab${tab === "amortization" ? " active" : ""}`}
+          onClick={() => setTab("amortization")}
+        >
+          Amortization Schedule
+        </button>
+      </div>
+
+      {tab === "amortization" ? (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Due Date</th>
+                <th className="align-right">Payment</th>
+                <th className="align-right">Principal</th>
+                <th className="align-right">Interest</th>
+                <th className="align-right">Ending Bal</th>
+              </tr>
+            </thead>
+            <tbody>
+              {amortRows.length === 0 ? (
+                <tr>
+                  <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}>
+                    {amortQuery.isLoading
+                      ? "Computing level-payment amortization schedule…"
+                      : "Connect live server to inspect full amortization schedule."}
+                  </td>
+                </tr>
+              ) : (
+                amortRows.slice(0, 60).map((row) => (
+                  <tr key={String(row.period_number)}>
+                    <td className="mono">{String(row.period_number)}</td>
+                    <td className="mono">{String(row.due_date ?? "")}</td>
+                    <td className="align-right money">{formatMoney(String(row.scheduled_payment ?? "0"))}</td>
+                    <td className="align-right money">{formatMoney(String(row.principal_amount ?? "0"))}</td>
+                    <td className="align-right money">{formatMoney(String(row.interest_amount ?? "0"))}</td>
+                    <td className="align-right money" style={{ fontWeight: 600 }}>
+                      {formatMoney(String(row.ending_balance ?? "0"))}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <form
+          id="loan-activity-form"
+          onSubmit={(e) => void handleSubmit(e)}
+          style={{ display: "flex", flexDirection: "column", gap: 10 }}
+        >
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="la-date">Transaction Date</label>
+              <input
+                id="la-date"
+                type="date"
+                className="input mono"
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="la-bank">Bank Account GL</label>
+              <input
+                id="la-bank"
+                className="input mono"
+                value={bankAccount}
+                onChange={(e) => setBankAccount(e.target.value)}
+              />
+            </div>
+          </div>
+
+          {tab === "pay" ? (
+            <>
+              <div className="form-grid">
+                <div className="field">
+                  <label htmlFor="la-total-pmt">Total Payment (Auto-Split P + I)</label>
+                  <input
+                    id="la-total-pmt"
+                    className="input mono num"
+                    value={totalPayment}
+                    onChange={(e) => setTotalPayment(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="la-princ">Explicit Principal Override (Optional)</label>
+                  <input
+                    id="la-princ"
+                    className="input mono num"
+                    placeholder="Auto"
+                    value={principalOverride}
+                    onChange={(e) => setPrincipalOverride(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="la-int">Explicit Interest Override (Optional)</label>
+                  <input
+                    id="la-int"
+                    className="input mono num"
+                    placeholder="Auto"
+                    value={interestOverride}
+                    onChange={(e) => setInterestOverride(e.target.value)}
+                  />
+                </div>
+              </div>
+              <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={useActual365}
+                  onChange={(e) => setUseActual365(e.target.checked)}
+                />
+                <span>Use Actual/365 daily accrued interest calculation (Operating LOC)</span>
+              </label>
+            </>
+          ) : (
+            <div className="field">
+              <label htmlFor="la-draw-amt">Draw Amount ($)</label>
+              <input
+                id="la-draw-amt"
+                className="input mono num"
+                value={drawAmount}
+                onChange={(e) => setDrawAmount(e.target.value)}
+                required
+              />
+            </div>
+          )}
+
+          <div className="field">
+            <label htmlFor="la-memo">Memo</label>
+            <input
+              id="la-memo"
+              className="input"
+              value={memo}
+              onChange={(e) => setMemo(e.target.value)}
+            />
+          </div>
+        </form>
+      )}
+    </DrawerModal>
+  );
+}
+
+export interface RecordFuelPurchaseModalProps {
+  open: boolean;
+  onClose: () => void;
+  defaultFarmingUse: boolean;
+}
+
+export function RecordFuelPurchaseModal({
+  open,
+  onClose,
+  defaultFarmingUse,
+}: RecordFuelPurchaseModalProps) {
+  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+  const queryClient = useQueryClient();
+
+  const [purchaseId, setPurchaseId] = useState(() => `FUEL-${todayIsoDate().replace(/-/g, "")}-01`);
+  const [date, setDate] = useState(todayIsoDate);
+  const [vendorName, setVendorName] = useState("");
+  const [fuelKind, setFuelKind] = useState("undyed_off_road_diesel");
+  const [gallons, setGallons] = useState("450");
+  const [totalCost, setTotalCost] = useState("1575.00");
+  const [farmingUse, setFarmingUse] = useState(defaultFarmingUse);
+  const [postToLedger, setPostToLedger] = useState(true);
+  const [paidFromAccount, setPaidFromAccount] = useState("1100");
+  const [enterpriseTag, setEnterpriseTag] = useState("");
+  const [notes, setNotes] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setPurchaseId(`FUEL-${todayIsoDate().replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
+    setFarmingUse(defaultFarmingUse);
+  }, [open, defaultFarmingUse]);
+
+  const estimatedCredit = useMemo(() => {
+    const gal = parseDecimal(gallons);
+    if (fuelKind === "undyed_off_road_diesel") return gal * 0.243;
+    if (fuelKind === "off_road_gasoline") return gal * 0.183;
+    return 0;
+  }, [fuelKind, gallons]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const payload = {
+      purchase_id: purchaseId.trim(),
+      date,
+      vendor_name: vendorName.trim() || "Fuel Supplier",
+      fuel_kind: fuelKind,
+      gallons: parseDecimal(gallons).toFixed(3),
+      total_cost: parseDecimal(totalCost).toFixed(2),
+      farming_use: farmingUse,
+      post_to_ledger: postToLedger,
+      paid_from_account: paidFromAccount,
+      ...(enterpriseTag.trim() ? { enterprise_tag: enterpriseTag.trim() } : {}),
+      notes: notes.trim(),
+    };
+
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "ok",
+        title: `Logged ${gallons} gal fuel purchase (Est. Form 4136 credit ${formatMoney(estimatedCredit)})`,
+        detail: "Local Studio Preview.",
+      });
+      onClose();
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.fuel.record", payload);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["books-fuel-summary", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-fuel-list", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: `Recorded Fuel Purchase ${payload.purchase_id} (${gallons} gal)`,
+        detail: `Estimated Form 4136 refundable credit: ${formatMoney(estimatedCredit)}.`,
+      });
+      onClose();
+    } catch (err) {
+      reportApiError("Record fuel purchase", err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <DrawerModal
+      open={open}
+      onClose={onClose}
+      title="Log Off-Road / Highway Fuel Purchase (Form 4136)"
+      subtitle="Separates dyed off-road diesel ($0 credit), undyed off-road diesel ($0.243/gal), and off-road gas ($0.183/gal)"
+      width="md"
+      testId="record-fuel-drawer"
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form="record-fuel-form"
+            className="btn btn-primary"
+            disabled={submitting}
+          >
+            <Fuel size={13} />
+            <span>{submitting ? "Recording…" : "Record Fuel Purchase"}</span>
+          </button>
+        </>
+      }
+    >
+      <form
+        id="record-fuel-form"
+        onSubmit={(e) => void handleSubmit(e)}
+        style={{ display: "flex", flexDirection: "column", gap: 10 }}
+      >
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="fuel-id">Purchase ID</label>
+            <input
+              id="fuel-id"
+              className="input mono"
+              value={purchaseId}
+              onChange={(e) => setPurchaseId(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="fuel-date">Purchase Date</label>
+            <input
+              id="fuel-date"
+              type="date"
+              className="input mono"
+              value={date}
+              onChange={(e) => setDate(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="fuel-vendor">Fuel Supplier</label>
+            <input
+              id="fuel-vendor"
+              className="input"
+              placeholder="e.g. Frontier Co-op / QuikTrip"
+              value={vendorName}
+              onChange={(e) => setVendorName(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="fuel-kind">IRS Fuel Class</label>
+            <select
+              id="fuel-kind"
+              className="select"
+              value={fuelKind}
+              onChange={(e) => setFuelKind(e.target.value)}
+            >
+              <option value="undyed_off_road_diesel">
+                Undyed Off-Road Diesel ($0.243/gal Form 4136 credit)
+              </option>
+              <option value="off_road_gasoline">
+                Off-Road Gasoline — Mowers/Equip ($0.183/gal credit)
+              </option>
+              <option value="dyed_off_road_diesel">
+                Dyed Off-Road Diesel (Tax-free at rack, $0.00 credit)
+              </option>
+              <option value="highway_diesel">Highway Diesel ($0.00 credit)</option>
+              <option value="highway_gasoline">Highway Gasoline ($0.00 credit)</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="fuel-gal">Gallons</label>
+            <input
+              id="fuel-gal"
+              className="input mono num"
+              value={gallons}
+              onChange={(e) => setGallons(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="fuel-cost">Total Cost ($)</label>
+            <input
+              id="fuel-cost"
+              className="input mono num"
+              value={totalCost}
+              onChange={(e) => setTotalCost(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="fuel-acct">Paid From GL</label>
+            <select
+              id="fuel-acct"
+              className="select mono"
+              value={paidFromAccount}
+              onChange={(e) => setPaidFromAccount(e.target.value)}
+            >
+              <option value="1100">1100 — Operating Checking</option>
+              <option value="2050">2050 — Business Credit Card</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="fuel-ent">Enterprise Tag</label>
+            <input
+              id="fuel-ent"
+              className="input"
+              placeholder="e.g. corn-2026 / crew-1"
+              value={enterpriseTag}
+              onChange={(e) => setEnterpriseTag(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <input
+            type="checkbox"
+            checked={farmingUse}
+            onChange={(e) => setFarmingUse(e.target.checked)}
+          />
+          <span>IRS Type of Use 1 (Farming) — uncheck for Type of Use 2 (Off-Highway Business)</span>
+        </label>
+        <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <input
+            type="checkbox"
+            checked={postToLedger}
+            onChange={(e) => setPostToLedger(e.target.checked)}
+          />
+          <span>Post balanced fuel expense journal entry (Dr Fuel & Oil / Cr Paid Account)</span>
+        </label>
+
+        <div className="field">
+          <label htmlFor="fuel-notes">Notes</label>
+          <input
+            id="fuel-notes"
+            className="input"
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+          />
+        </div>
+
+        <div className="banner banner-info" style={{ justifyContent: "space-between" }}>
+          <span>Estimated IRS Form 4136 Refundable Credit for this delivery</span>
+          <strong className="money">{formatMoney(estimatedCredit)}</strong>
+        </div>
+      </form>
+    </DrawerModal>
+  );
+}

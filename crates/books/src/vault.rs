@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -13,10 +14,109 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use bomcad_erp_core::{
-    CompanyCode, Currency, ErpError, ErpResult, EventFilter, EventStore, SqliteWalServerStore,
+    Checkpoint, CompanyCode, Currency, ErpError, ErpResult, EventEnvelope, EventFilter, EventId,
+    EventStore, SqliteWalServerStore,
 };
+use bomcad_master::{BusinessProfile, CompanyRecord, MasterStore};
+use bomcad_platform_db::TenantDb;
 
 use crate::types::ProviderBoundaryStatus;
+
+/// Concrete `Sized` event-store backend backing a [`BooksWorkspace`].
+///
+/// - `Standalone`: isolated per-customer `<vault>/server.sqlite` WAL store (Mac FFI & standalone tests).
+/// - `Tenant`: single canonical per-tenant [`TenantDb`] (`workspace.sqlite`, zero shadow DB).
+pub enum BooksEventBackend {
+    Standalone(SqliteWalServerStore),
+    Tenant(Arc<TenantDb>),
+}
+
+impl BooksEventBackend {
+    /// Returns the underlying [`TenantDb`] when mounted directly on a v2 tenant database.
+    pub fn as_tenant_db(&self) -> Option<&Arc<TenantDb>> {
+        match self {
+            Self::Standalone(_) => None,
+            Self::Tenant(db) => Some(db),
+        }
+    }
+
+    /// Returns `true` when backed directly by a single-DB v2 [`TenantDb`].
+    pub fn is_tenant_backed(&self) -> bool {
+        matches!(self, Self::Tenant(_))
+    }
+}
+
+impl EventStore for BooksEventBackend {
+    fn append(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
+        match self {
+            Self::Standalone(s) => s.append(events),
+            Self::Tenant(db) => db.append(events),
+        }
+    }
+
+    fn append_expected(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        expected_version: u64,
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
+        match self {
+            Self::Standalone(s) => {
+                s.append_expected(aggregate_type, aggregate_id, expected_version, events)
+            }
+            Self::Tenant(db) => {
+                db.append_expected(aggregate_type, aggregate_id, expected_version, events)
+            }
+        }
+    }
+
+    fn append_expected_all(
+        &self,
+        expected: &[(&str, &str, u64)],
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
+        match self {
+            Self::Standalone(s) => s.append_expected_all(expected, events),
+            Self::Tenant(db) => db.append_expected_all(expected, events),
+        }
+    }
+
+    fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
+        match self {
+            Self::Standalone(s) => s.query(filter),
+            Self::Tenant(db) => db.query(filter),
+        }
+    }
+
+    fn get(&self, id: EventId) -> ErpResult<Option<EventEnvelope>> {
+        match self {
+            Self::Standalone(s) => s.get(id),
+            Self::Tenant(db) => db.get(id),
+        }
+    }
+
+    fn latest_seq(&self) -> ErpResult<u64> {
+        match self {
+            Self::Standalone(s) => s.latest_seq(),
+            Self::Tenant(db) => db.latest_seq(),
+        }
+    }
+
+    fn save_checkpoint(&self, cp: &Checkpoint) -> ErpResult<()> {
+        match self {
+            Self::Standalone(s) => s.save_checkpoint(cp),
+            Self::Tenant(db) => db.save_checkpoint(cp),
+        }
+    }
+
+    fn latest_checkpoint(&self, company: &CompanyCode) -> ErpResult<Option<Checkpoint>> {
+        match self {
+            Self::Standalone(s) => s.latest_checkpoint(company),
+            Self::Tenant(db) => db.latest_checkpoint(company),
+        }
+    }
+}
 
 /// Current portable vault archive format version.
 pub const VAULT_FORMAT_VERSION: u32 = 1;
@@ -145,14 +245,137 @@ pub struct RestoreVaultReport {
     pub trial_balance_credits: String,
 }
 
-/// Portable per-customer private SQLite workspace (`vault.json` + `server.sqlite` + `attachments/`).
+/// Portable per-customer private SQLite workspace (`vault.json` + `server.sqlite` + `attachments/`)
+/// OR single-DB v2 tenant workspace mounted directly onto [`TenantDb`].
 pub struct BooksWorkspace {
     root: PathBuf,
+    attachments_dir: PathBuf,
+    legacy_attachments_dirs: Vec<PathBuf>,
     meta: CompanyVaultMeta,
-    store: SqliteWalServerStore,
+    business_profile: Option<BusinessProfile>,
+    store: BooksEventBackend,
 }
 
 impl BooksWorkspace {
+    /// Mounts a [`BooksWorkspace`] directly onto a canonical per-tenant [`TenantDb`] with
+    /// zero shadow `server.sqlite`, seeding/syncing the tenant's COA from [`MasterStore`].
+    pub fn open_on_tenant_db(
+        tenant_db: Arc<TenantDb>,
+        company: CompanyCode,
+        attachments_dir: PathBuf,
+        profile: Option<BusinessProfile>,
+    ) -> ErpResult<Self> {
+        let company_str = company.as_str().trim();
+        if company_str.is_empty() {
+            return Err(ErpError::Validation(
+                "company code must not be empty when opening tenant BooksWorkspace".into(),
+            ));
+        }
+
+        tenant_db.with_writer_tx(|tx| MasterStore::init_schema(tx))?;
+
+        let company_rec: Option<CompanyRecord> = tenant_db
+            .with_reader(|conn| MasterStore::get::<CompanyRecord>(conn, company_str))?
+            .map(|se| se.data);
+
+        let resolved_profile = profile.or_else(|| company_rec.as_ref().map(|c| c.business_profile));
+
+        // Seed the profile's curated COA into `master_accounts` when empty so Books & MasterStore
+        // share one canonical non-colliding Chart of Accounts from request #1.
+        if let Some(bp) = resolved_profile {
+            let has_accounts = tenant_db.with_reader(|conn| {
+                Ok(!MasterStore::list_accounts(conn, company_str, true)?.is_empty())
+            })?;
+            if !has_accounts {
+                tenant_db.with_writer_tx(|tx| {
+                    MasterStore::seed_coa_for_profile(tx, company_str, bp)?;
+                    Ok(())
+                })?;
+            }
+        }
+
+        if !attachments_dir.exists() {
+            fs::create_dir_all(&attachments_dir)?;
+            set_private_dir_perms(&attachments_dir)?;
+        }
+
+        let root = attachments_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| attachments_dir.clone());
+
+        let mut legacy_attachments_dirs = Vec::new();
+        let slug_lower = company_str.to_ascii_lowercase();
+        let legacy_lower = root
+            .join("books_vaults")
+            .join(&slug_lower)
+            .join("attachments");
+        legacy_attachments_dirs.push(legacy_lower);
+        if slug_lower != company_str {
+            legacy_attachments_dirs.push(
+                root.join("books_vaults")
+                    .join(company_str)
+                    .join("attachments"),
+            );
+        }
+
+        let opt_non_empty = |s: &str| {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        };
+
+        let meta = match company_rec {
+            Some(c) => CompanyVaultMeta {
+                vault_version: VAULT_FORMAT_VERSION,
+                vault_id: format!("tenant-{}", company_str),
+                company_code: c.company_code,
+                legal_name: c.legal_name,
+                currency: c.base_currency,
+                fiscal_year_start_month: c.fiscal_year_start_month.clamp(1, 12),
+                is_private: true,
+                created_at: Utc::now(),
+                linked_cad_project: None,
+                tax_id: opt_non_empty(&c.tax_id),
+                street: opt_non_empty(&c.street),
+                city: opt_non_empty(&c.city),
+                state: opt_non_empty(&c.state),
+                postal_code: opt_non_empty(&c.postal_code),
+                country_iso2: if c.country_iso2.trim().is_empty() {
+                    "US".to_string()
+                } else {
+                    c.country_iso2.trim().to_ascii_uppercase()
+                },
+            },
+            None => CompanyVaultMeta {
+                vault_version: VAULT_FORMAT_VERSION,
+                vault_id: format!("tenant-{}", company_str),
+                company_code: CompanyCode::new(company_str),
+                legal_name: company_str.to_string(),
+                currency: Currency::USD,
+                fiscal_year_start_month: 1,
+                is_private: true,
+                created_at: Utc::now(),
+                linked_cad_project: None,
+                tax_id: None,
+                street: None,
+                city: None,
+                state: None,
+                postal_code: None,
+                country_iso2: "US".to_string(),
+            },
+        };
+
+        Ok(Self {
+            root,
+            attachments_dir,
+            legacy_attachments_dirs,
+            meta,
+            business_profile: resolved_profile,
+            store: BooksEventBackend::Tenant(tenant_db),
+        })
+    }
+
     /// Creates a brand-new blank private company vault at `vault_dir`.
     /// Fails if `vault.json` or `server.sqlite` already exists so existing books are never overwritten.
     pub fn create_blank(
@@ -221,10 +444,14 @@ impl BooksWorkspace {
         set_private_file_perms(&meta_path)?;
 
         let canonical_root = root.canonicalize().unwrap_or(root);
+        let attachments_dir = canonical_root.join("attachments");
         Ok(Self {
             root: canonical_root,
+            attachments_dir,
+            legacy_attachments_dirs: Vec::new(),
             meta,
-            store,
+            business_profile: None,
+            store: BooksEventBackend::Standalone(store),
         })
     }
 
@@ -259,19 +486,33 @@ impl BooksWorkspace {
         }
         let store = SqliteWalServerStore::open(&sqlite_path)?;
         let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let attachments_dir = canonical_root.join("attachments");
         Ok(Self {
             root: canonical_root,
+            attachments_dir,
+            legacy_attachments_dirs: Vec::new(),
             meta,
-            store,
+            business_profile: None,
+            store: BooksEventBackend::Standalone(store),
         })
     }
 
-    /// Run one owner action on a dedicated connection. An error or unwind drops
-    /// the uncommitted connection, including any stock, journal and checkpoint writes.
+    /// Run one owner action.
+    ///
+    /// - On `Standalone`, wraps `action(&self)` in `begin_write()` / `commit_write()` so an error
+    ///   or unwind rolls back uncommitted writes on the dedicated connection.
+    /// - On `Tenant`, executes `action(&self)` directly WITHOUT pre-locking `TenantDb.writer`
+    ///   (avoiding self-deadlock on non-reentrant `Mutex<Connection>` / `InMemoryShared` readers);
+    ///   multi-event Books writes commit atomically inside `ws.store().append*(&batch)`.
     pub fn transact<T>(mut self, action: impl FnOnce(&Self) -> ErpResult<T>) -> ErpResult<T> {
-        self.store.begin_write()?;
+        match &mut self.store {
+            BooksEventBackend::Standalone(s) => s.begin_write()?,
+            BooksEventBackend::Tenant(_) => return action(&self),
+        }
         let result = action(&self)?;
-        self.store.commit_write()?;
+        if let BooksEventBackend::Standalone(s) = self.store {
+            s.commit_write()?;
+        }
         Ok(result)
     }
 
@@ -280,15 +521,29 @@ impl BooksWorkspace {
     }
 
     pub fn sqlite_path(&self) -> PathBuf {
-        self.root.join("server.sqlite")
+        match &self.store {
+            BooksEventBackend::Standalone(_) => self.root.join("server.sqlite"),
+            BooksEventBackend::Tenant(db) => db
+                .path()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.root.join("workspace.sqlite")),
+        }
     }
 
     pub fn attachments_dir(&self) -> PathBuf {
-        self.root.join("attachments")
+        self.attachments_dir.clone()
     }
 
     pub fn meta(&self) -> &CompanyVaultMeta {
         &self.meta
+    }
+
+    pub fn business_profile(&self) -> Option<BusinessProfile> {
+        self.business_profile
+    }
+
+    pub fn tenant_db(&self) -> Option<&Arc<TenantDb>> {
+        self.store.as_tenant_db()
     }
 
     pub fn company(&self) -> &CompanyCode {
@@ -299,7 +554,7 @@ impl BooksWorkspace {
         self.meta.currency
     }
 
-    pub fn store(&self) -> &SqliteWalServerStore {
+    pub fn store(&self) -> &BooksEventBackend {
         &self.store
     }
 
@@ -323,7 +578,7 @@ impl BooksWorkspace {
         })
     }
 
-    /// Stores raw attachment bytes content-addressed under `<vault>/attachments/<sha256>.bin`.
+    /// Stores raw attachment bytes content-addressed under `<attachments_dir>/<sha256>.bin`.
     /// Identical file bytes deduplicate cleanly to the same attachment file.
     pub fn store_attachment(
         &self,
@@ -334,11 +589,12 @@ impl BooksWorkspace {
         let clean_name = sanitize_filename(filename);
         let sha256 = sha256_hex(bytes);
         let rel = format!("attachments/{sha256}.bin");
-        let full = self.root.join(&rel);
-        let meta_sidecar = self.root.join(format!("attachments/{sha256}.meta.json"));
+        let att_dir = self.attachments_dir();
+        let full = att_dir.join(format!("{sha256}.bin"));
+        let meta_sidecar = att_dir.join(format!("{sha256}.meta.json"));
 
-        fs::create_dir_all(self.attachments_dir())?;
-        set_private_dir_perms(&self.attachments_dir())?;
+        fs::create_dir_all(&att_dir)?;
+        set_private_dir_perms(&att_dir)?;
 
         if !full.exists() {
             fs::write(&full, bytes)?;
@@ -366,35 +622,46 @@ impl BooksWorkspace {
     }
 
     /// Reads a stored attachment by `attachment_id` (`att-<16hex>`) or full `sha256`.
+    /// Checks the primary attachments directory first and falls back to legacy per-company vault
+    /// attachment directories when mounted on a v2 [`TenantDb`].
     pub fn read_attachment(&self, id_or_sha: &str) -> ErpResult<(AttachmentMeta, Vec<u8>)> {
         let needle = id_or_sha.trim();
         if needle.is_empty() || needle.contains('/') || needle.contains('\\') || needle.contains("..") {
             return Err(ErpError::Validation("invalid attachment identifier".into()));
         }
-        let att_dir = self.attachments_dir();
-        if !att_dir.is_dir() {
-            return Err(ErpError::NotFound(format!("attachment '{needle}' not found")));
-        }
-        for entry in fs::read_dir(&att_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() {
+        let mut search_dirs = Vec::with_capacity(1 + self.legacy_attachments_dirs.len());
+        search_dirs.push(self.attachments_dir());
+        search_dirs.extend(self.legacy_attachments_dirs.iter().cloned());
+
+        for att_dir in search_dirs {
+            if !att_dir.is_dir() {
                 continue;
             }
-            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !fname.ends_with(".meta.json") {
-                continue;
-            }
-            let raw = fs::read_to_string(&path)?;
-            let Ok(meta) = serde_json::from_str::<AttachmentMeta>(&raw) else {
-                continue;
-            };
-            if meta.attachment_id == needle || meta.sha256 == needle {
-                let bin_path = self.root.join(&meta.relative_path);
-                let bytes = fs::read(&bin_path)?;
-                return Ok((meta, bytes));
+            for entry in fs::read_dir(&att_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !fname.ends_with(".meta.json") {
+                    continue;
+                }
+                let raw = fs::read_to_string(&path)?;
+                let Ok(meta) = serde_json::from_str::<AttachmentMeta>(&raw) else {
+                    continue;
+                };
+                if meta.attachment_id == needle || meta.sha256 == needle {
+                    let direct_bin = att_dir.join(format!("{}.bin", meta.sha256));
+                    let bytes = if direct_bin.is_file() {
+                        fs::read(&direct_bin)?
+                    } else {
+                        fs::read(self.root.join(&meta.relative_path))?
+                    };
+                    return Ok((meta, bytes));
+                }
             }
         }
         Err(ErpError::NotFound(format!("attachment '{needle}' not found")))
@@ -417,15 +684,28 @@ impl BooksWorkspace {
         if temp_snap.exists() {
             let _ = fs::remove_file(&temp_snap);
         }
-        {
-            let conn = Connection::open(self.sqlite_path())?;
-            conn.busy_timeout(std::time::Duration::from_secs(5))?;
-            conn.execute("VACUUM INTO ?1", rusqlite::params![temp_snap.to_string_lossy().as_ref()])?;
+        match &self.store {
+            BooksEventBackend::Standalone(_) => {
+                let conn = Connection::open(self.sqlite_path())?;
+                conn.busy_timeout(std::time::Duration::from_secs(5))?;
+                conn.execute(
+                    "VACUUM INTO ?1",
+                    rusqlite::params![temp_snap.to_string_lossy().as_ref()],
+                )?;
+            }
+            BooksEventBackend::Tenant(db) => {
+                db.vacuum_into(&temp_snap)?;
+            }
         }
         let sqlite_bytes = fs::read(&temp_snap)?;
         let _ = fs::remove_file(&temp_snap);
 
-        let meta_bytes = fs::read(self.root.join("vault.json"))?;
+        let vault_json_path = self.root.join("vault.json");
+        let meta_bytes = if vault_json_path.is_file() {
+            fs::read(&vault_json_path)?
+        } else {
+            serde_json::to_vec_pretty(&self.meta)?
+        };
 
         let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         entries.insert("vault.json".to_string(), meta_bytes);
@@ -818,4 +1098,168 @@ pub fn write_private_gitignore(dir: &Path) -> ErpResult<()> {
         set_private_file_perms(&gitignore)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_erp_core::{AccountType, CompanyCode};
+    use bomcad_master::{BusinessProfile, MasterStore};
+    use bomcad_platform_db::TenantDb;
+    use chrono::NaiveDate;
+    use rust_decimal::Decimal;
+
+    use crate::accounts::{
+        AccountRole, CreateAccountV2Request, OpeningBalanceLine, OpeningBalanceRequest,
+        build_finance_engine, create_account, load_accounts_catalog, record_opening_balances,
+        resolve_account_by_role,
+    };
+    use crate::dispatch::dispatch_json_with_workspace;
+    use crate::types::ActionSignOff;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    fn owner() -> ActionSignOff {
+        ActionSignOff {
+            confirmed: true,
+            actor_id: Some("owner".into()),
+            display_name: Some("Callahan Farms".into()),
+            role: Some("Owner".into()),
+        }
+    }
+
+    #[test]
+    fn tenant_db_single_db_mount_zero_shadow_zero_deadlock_and_ag_farm_coa() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_sqlite = dir.path().join("workspace.sqlite");
+        let tenant_db = Arc::new(TenantDb::open(&tenant_sqlite).unwrap());
+        let company = CompanyCode::new("CALLAHAN");
+
+        let attachments_dir = dir.path().join("attachments");
+        let ws = BooksWorkspace::open_on_tenant_db(
+            tenant_db.clone(),
+            company.clone(),
+            attachments_dir,
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        // R2/R3: ZERO shadow server.sqlite created!
+        assert!(
+            !dir.path().join("server.sqlite").exists(),
+            "TenantDb-mounted BooksWorkspace MUST NOT create shadow server.sqlite"
+        );
+        assert!(ws.tenant_db().is_some());
+        assert_eq!(ws.business_profile(), Some(BusinessProfile::AgFarm));
+
+        // T6: ProfileOwned AgFarm COA resolves 6140 Depreciation, 6190 Fuel (Sch F Line 19), 6215 Interest, 2310 Operating LOC!
+        assert_eq!(
+            resolve_account_by_role(&ws, AccountRole::Depreciation, "6520")
+                .unwrap()
+                .as_str(),
+            "6140"
+        );
+        assert_eq!(
+            resolve_account_by_role(&ws, AccountRole::Fuel, "6400")
+                .unwrap()
+                .as_str(),
+            "6190"
+        );
+        assert_eq!(
+            resolve_account_by_role(&ws, AccountRole::LoanInterest, "6550")
+                .unwrap()
+                .as_str(),
+            "6215"
+        );
+        assert_eq!(
+            resolve_account_by_role(&ws, AccountRole::OperatingLoc, "2310")
+                .unwrap()
+                .as_str(),
+            "2510"
+        );
+        let catalog = load_accounts_catalog(&ws).unwrap();
+        assert!(
+            catalog
+                .get(&bomcad_erp_core::AccountCode::from("2510"))
+                .unwrap()
+                .role
+                .is_reconcilable(),
+            "Operating LOC 2510 on AgFarm COA MUST be reconcilable"
+        );
+
+        // Bidirectional MasterStore sync when creating a custom account in Books.
+        create_account(
+            &ws,
+            CreateAccountV2Request {
+                code: "6199".into(),
+                name: "Crop Scouting & Agronomy".into(),
+                account_type: AccountType::Expense,
+                role: AccountRole::Expense,
+                parent_code: None,
+                tax_line_hint: Some("Schedule F Line 32 Other".into()),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let synced = tenant_db
+            .with_reader(|conn| MasterStore::list_accounts(conn, company.as_str(), true))
+            .unwrap();
+        assert!(
+            synced.iter().any(|a| a.code.as_str() == "6199"),
+            "new Books account must sync back to MasterStore"
+        );
+
+        // R4: dispatch_json_with_workspace runs directly on TenantDb with zero shadow DB!
+        let disp_accts = dispatch_json_with_workspace(
+            &ws,
+            "books.accounts.list",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        assert!(disp_accts.as_array().unwrap().iter().any(|a| a["code"] == "6199"));
+
+        // R3: BooksWorkspace::transact MUST NOT deadlock on TenantDb!
+        let posted = ws
+            .transact(|w| {
+                record_opening_balances(
+                    w,
+                    OpeningBalanceRequest {
+                        entry_id: "TENANT-OPEN-1".into(),
+                        date: d(2026, 1, 1),
+                        memo: "Tenant opening".into(),
+                        lines: vec![
+                            OpeningBalanceLine {
+                                account: "1100".into(),
+                                amount: Decimal::new(5000000, 2),
+                                side: Some("debit".into()),
+                            },
+                            OpeningBalanceLine {
+                                account: "3000".into(),
+                                amount: Decimal::new(5000000, 2),
+                                side: Some("credit".into()),
+                            },
+                        ],
+                        sign_off: owner(),
+                    },
+                )
+            })
+            .expect("TenantDb transact must not deadlock");
+        assert_eq!(posted.entry.id, "OPEN-TENANT-OPEN-1");
+
+        // Verify FinanceEngine ChartOfAccounts reads the posted opening balance cleanly.
+        let ws2 = BooksWorkspace::open_on_tenant_db(
+            tenant_db,
+            company,
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+        let engine = build_finance_engine(&ws2).unwrap();
+        let tb = engine
+            .trial_balance(ws2.store(), ws2.company(), d(2026, 12, 31))
+            .unwrap();
+        assert_eq!(tb.account_debit_minus_credit("1100"), Decimal::new(5000000, 2));
+    }
 }

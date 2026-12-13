@@ -52,7 +52,7 @@ bomcad-configurator.workspace = true
 bomcad-eto.workspace = true
 bomcad-sales.workspace = true
 bomcad-field.workspace = true
-bomcad-sap-bridge.workspace = true
+bomcad-sap-bridge = { workspace = true, features = ["postgres"] }
 bomcad-compliance-global.workspace = true
 bomcad-docs-pdf.workspace = true
 bomcad-wms.workspace = true

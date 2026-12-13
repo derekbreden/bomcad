@@ -39,6 +39,11 @@ pub struct AccountDef {
     pub account_type: AccountType,
     pub normal_balance: NormalBalance,
     pub is_intercompany: bool,
+    /// Optional explicit Financial Statement Version / reporting section tag (e.g., `"revenue"`,
+    /// `"cogs"`, `"variance"`, `"opex"`, `"expense"`, `"payroll"`, `"fx_realized"`, `"fx_unrealized"`).
+    /// Evaluated BEFORE legacy string-code rules in Income Statement classification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fsv_section: Option<String>,
 }
 
 impl AccountDef {
@@ -53,11 +58,20 @@ impl AccountDef {
             account_type,
             normal_balance: NormalBalance::for_account_type(account_type),
             is_intercompany: false,
+            fsv_section: None,
         }
     }
 
     pub fn intercompany(mut self) -> Self {
         self.is_intercompany = true;
+        self
+    }
+
+    pub fn with_fsv_section(mut self, section: impl Into<String>) -> Self {
+        let s = section.into();
+        if !s.trim().is_empty() {
+            self.fsv_section = Some(s);
+        }
         self
     }
 }
@@ -339,6 +353,11 @@ impl ChartOfAccounts {
             "Accumulated Depreciation",
             AccountType::ContraAsset,
         ));
+        coa.register(AccountDef::new(
+            accounts::COOP_RETAINED_EQUITY,
+            "Co-op Retained Equity Investment",
+            AccountType::Asset,
+        ));
 
         // Liabilities & Clearing (2xxx)
         coa.register(AccountDef::new(accounts::CREDIT_CARD, "Credit Cards Payable", AccountType::Liability));
@@ -393,9 +412,29 @@ impl ChartOfAccounts {
                 .intercompany(),
         );
         coa.register(AccountDef::new(accounts::ETO_PROJECT_REVENUE, "ETO Project Revenue", AccountType::Revenue));
+        coa.register(AccountDef::new(
+            accounts::COOP_PATRONAGE_DIVIDENDS,
+            "Cooperative Distributions / Patronage Dividends",
+            AccountType::Revenue,
+        ));
+        coa.register(AccountDef::new(
+            accounts::CCC_COMMODITY_LOANS,
+            "CCC Commodity Loans (IRC Sec. 77)",
+            AccountType::Revenue,
+        ));
         coa.register(AccountDef::new(accounts::SPARE_PARTS_REVENUE, "Spare Parts Revenue", AccountType::Revenue));
         coa.register(AccountDef::new(accounts::SERVICE_REVENUE, "Service Revenue", AccountType::Revenue));
         coa.register(AccountDef::new(accounts::TIPS_REVENUE, "Tips Revenue", AccountType::Revenue));
+        coa.register(AccountDef::new(
+            accounts::FORM_4797_SEC_1231_GAIN_LOSS,
+            "Form 4797 Part I Sec. 1231 Gain / (Loss)",
+            AccountType::Revenue,
+        ));
+        coa.register(AccountDef::new(
+            accounts::FORM_4797_SEC_1245_RECAPTURE,
+            "Form 4797 Part III Sec. 1245 Ordinary Recapture",
+            AccountType::Revenue,
+        ));
 
         // Expenses / Costing / FX (5xxx - 6xxx)
         coa.register(AccountDef::new(accounts::COGS, "Cost of Goods Sold", AccountType::Expense));
@@ -442,6 +481,11 @@ impl ChartOfAccounts {
             AccountType::Expense,
         ));
         coa.register(AccountDef::new(accounts::PAYROLL_EXPENSE, "Payroll Expense", AccountType::Expense));
+        coa.register(AccountDef::new(
+            accounts::WARRANTY_RMA_EXPENSE,
+            "Warranty & RMA Replacement Expense",
+            AccountType::Expense,
+        ));
         coa.register(AccountDef::new(
             accounts::FX_REALIZED_GAIN_LOSS,
             "FX Realized Gain / (Loss)",
@@ -522,6 +566,9 @@ impl ChartOfAccounts {
         if !stripped.is_empty() {
             self.alpha_index.insert(stripped, def.code.clone());
         }
+        if let Some(sec) = def.fsv_section.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.fsv_nodes.insert(def.code.clone(), sec.to_string());
+        }
         self.accounts.insert(def.code.clone(), def);
     }
 
@@ -531,17 +578,34 @@ impl ChartOfAccounts {
         let code = code.into();
         let node = node.into();
         if !node.trim().is_empty() {
+            if let Some(def) = self.accounts.get_mut(&code) {
+                def.fsv_section = Some(node.clone());
+            }
             self.fsv_nodes.insert(code, node);
         }
     }
 
     /// Resolves the Financial Statement Version / reporting bucket tag for `code` (checking exact
-    /// code and `ALPHA`-normalized equivalents).
+    /// code and `ALPHA`-normalized equivalents, including `AccountDef.fsv_section`).
     pub fn fsv_node(&self, code: &AccountCode) -> Option<&str> {
+        if let Some(def) = self.accounts.get(code)
+            && let Some(sec) = def.fsv_section.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            return Some(sec);
+        }
         if let Some(node) = self.fsv_nodes.get(code) {
             return Some(node.as_str());
         }
         if let Some(canon) = self.resolve_canonical_code(code) {
+            if let Some(def) = self.accounts.get(canon)
+                && let Some(sec) = def
+                    .fsv_section
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                return Some(sec);
+            }
             return self.fsv_nodes.get(canon).map(|s| s.as_str());
         }
         None
@@ -577,11 +641,10 @@ impl ChartOfAccounts {
             {
                 def = def.intercompany();
             }
-            let code = def.code.clone();
-            self.register(def);
             if let Some(node) = row.fsv_node.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                self.fsv_nodes.insert(code, node.to_string());
+                def = def.with_fsv_section(node);
             }
+            self.register(def);
         }
     }
 
@@ -712,8 +775,8 @@ struct PeriodCloseCheckpointState {
     pub account_balances: BTreeMap<String, String>,
 }
 
-/// Fiscal-year variant controlling the maximum special adjustment period accepted on December postings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+/// Fiscal-year variant controlling period mapping and maximum special adjustment periods.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FiscalYearVariant {
     /// Standard calendar year: 12 regular periods + 1 year-end adjustment period (`1..=13`).
@@ -721,14 +784,115 @@ pub enum FiscalYearVariant {
     Standard13,
     /// SAP `K4` calendar-year variant: 12 regular periods + 4 special audit periods (`13..=16`).
     SapK4,
+    /// Custom SAP `T009`/`T009B` non-calendar fiscal year variant (e.g., `V3` Apr–Mar with
+    /// `month_shift = -3, special_periods = 4`, or `V9` Oct–Sep with `month_shift = +3`).
+    CustomT009 {
+        variant_code: String,
+        /// Month shift applied to calendar month (`cal_month + month_shift`):
+        /// e.g. `-3` for April–March (`V3`), `+3` for October–September (`V9`).
+        month_shift: i32,
+        /// Number of special adjustment periods (`0..=4`, mapping to `13..=12+special_periods`).
+        special_periods: u8,
+    },
 }
 
 impl FiscalYearVariant {
-    pub fn max_special_period(self) -> u8 {
+    /// Convenience constructor for SAP `V3` (April–March fiscal year, 4 special periods).
+    pub fn sap_v3() -> Self {
+        Self::CustomT009 {
+            variant_code: "V3".to_string(),
+            month_shift: -3,
+            special_periods: 4,
+        }
+    }
+
+    /// Constructs a [`FiscalYearVariant`] from an SAP `T009` variant code, month shift, and special
+    /// period count (`K4` -> `SapK4`, `V3` -> Apr–Mar, etc.).
+    pub fn from_t009_code(variant_code: &str, month_shift: i32, special_periods: u8) -> Self {
+        let code = variant_code.trim().to_ascii_uppercase();
+        if code == "K4" && month_shift == 0 {
+            return Self::SapK4;
+        }
+        Self::CustomT009 {
+            variant_code: if code.is_empty() { "CUSTOM".to_string() } else { code },
+            month_shift: month_shift.clamp(-11, 11),
+            special_periods: special_periods.min(4),
+        }
+    }
+
+    pub fn max_special_period(&self) -> u8 {
         match self {
             Self::Standard13 => 13,
             Self::SapK4 => 16,
+            Self::CustomT009 {
+                special_periods, ..
+            } => 12u8.saturating_add((*special_periods).min(4)),
         }
+    }
+
+    /// Maps a calendar [`NaiveDate`] to its fiscal `(year, period)` under this variant.
+    pub fn period_for_date(&self, date: NaiveDate) -> FiscalPeriod {
+        match self {
+            Self::Standard13 | Self::SapK4 => FiscalPeriod::from_date(date),
+            Self::CustomT009 { month_shift, .. } => {
+                let shift = (*month_shift).clamp(-11, 11);
+                let shifted = date.month() as i32 + shift;
+                let (year, period) = if shifted <= 0 {
+                    (date.year() - 1, (shifted + 12) as u8)
+                } else if shifted > 12 {
+                    (date.year() + 1, (shifted - 12) as u8)
+                } else {
+                    (date.year(), shifted as u8)
+                };
+                FiscalPeriod { year, period }
+            }
+        }
+    }
+
+    /// Computes the calendar last day of `period` under this fiscal-year variant.
+    pub fn period_end_date(&self, period: FiscalPeriod) -> ErpResult<NaiveDate> {
+        let max_p = self.max_special_period();
+        if !(1..=max_p).contains(&period.period) {
+            return Err(ErpError::Validation(format!(
+                "fiscal period must be 1..={max_p} for {self:?}, got {}",
+                period.period
+            )));
+        }
+        let reg_period = period.period.min(12) as i32;
+        let shift = match self {
+            Self::Standard13 | Self::SapK4 => 0,
+            Self::CustomT009 { month_shift, .. } => (*month_shift).clamp(-11, 11),
+        };
+        let raw_cal_month = reg_period - shift;
+        let (cal_year, cal_month) = if raw_cal_month > 12 {
+            (period.year + 1, (raw_cal_month - 12) as u32)
+        } else if raw_cal_month <= 0 {
+            (period.year - 1, (raw_cal_month + 12) as u32)
+        } else {
+            (period.year, raw_cal_month as u32)
+        };
+        if cal_month == 12 {
+            return NaiveDate::from_ymd_opt(cal_year, 12, 31).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "fiscal period {period} is outside valid calendar date range"
+                ))
+            });
+        }
+        NaiveDate::from_ymd_opt(cal_year, cal_month + 1, 1)
+            .and_then(|d| d.pred_opt())
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "fiscal period {period} is outside valid calendar date range"
+                ))
+            })
+    }
+
+    pub(crate) fn period_end_utc(&self, period: FiscalPeriod) -> ErpResult<DateTime<Utc>> {
+        Ok(self
+            .period_end_date(period)?
+            .and_hms_opt(23, 59, 59)
+            .expect("23:59:59 is always valid")
+            .and_utc())
     }
 }
 
@@ -801,11 +965,16 @@ impl FinanceEngine {
     }
 
     pub fn fiscal_year_variant(&self) -> FiscalYearVariant {
-        self.fiscal_year_variant
+        self.fiscal_year_variant.clone()
     }
 
     pub fn max_special_period(&self) -> u8 {
         self.fiscal_year_variant.max_special_period()
+    }
+
+    /// Maps a calendar posting date to its [`FiscalPeriod`] under this engine's [`FiscalYearVariant`].
+    pub fn period_for_date(&self, date: NaiveDate) -> FiscalPeriod {
+        self.fiscal_year_variant.period_for_date(date)
     }
 
     /// Constructs a validated [`FiscalPeriod`] honoring this engine's [`FiscalYearVariant`]
@@ -901,7 +1070,7 @@ impl FinanceEngine {
             "period.opened",
             payload,
         )
-        .with_occurred_at(period_end_utc_with_max(period, self.max_special_period())?);
+        .with_occurred_at(self.fiscal_year_variant.period_end_utc(period)?);
         store.append(&[ev])?;
         Ok(PeriodStatus::Open)
     }
@@ -939,7 +1108,7 @@ impl FinanceEngine {
             "period.soft_closed",
             payload,
         )
-        .with_occurred_at(period_end_utc_with_max(period, self.max_special_period())?);
+        .with_occurred_at(self.fiscal_year_variant.period_end_utc(period)?);
         store.append(&[ev])?;
         Ok(PeriodStatus::SoftClosed)
     }
@@ -962,7 +1131,7 @@ impl FinanceEngine {
             });
         }
 
-        let cutoff_date = period_end_date_with_max(period, self.max_special_period())?;
+        let cutoff_date = self.fiscal_year_variant.period_end_date(period)?;
         let tb = self.trial_balance(store, company, cutoff_date)?;
         if tb.total_debits != tb.total_credits {
             return Err(ErpError::UnbalancedJournal {
@@ -989,7 +1158,7 @@ impl FinanceEngine {
             "period.closed",
             close_payload,
         )
-        .with_occurred_at(period_end_utc_with_max(period, self.max_special_period())?);
+        .with_occurred_at(self.fiscal_year_variant.period_end_utc(period)?);
 
         let appended = store.append(&[close_ev])?;
         let persisted_close = appended.into_iter().next().ok_or_else(|| {
@@ -1073,7 +1242,7 @@ impl FinanceEngine {
             "period.reopened",
             payload,
         )
-        .with_occurred_at(period_end_utc_with_max(period, self.max_special_period())?);
+        .with_occurred_at(self.fiscal_year_variant.period_end_utc(period)?);
         let event_id = ev.id;
         store.append(&[ev])?;
 
@@ -1410,11 +1579,14 @@ impl FinanceEngine {
                 }
             }
         }
+        let rev_date_period = self.fiscal_year_variant.period_for_date(date);
         if (13..=self.max_special_period()).contains(&orig_entry.period.period)
-            && date.year() == orig_entry.period.year
-            && date.month() == 12
+            && rev_date_period.year == orig_entry.period.year
+            && rev_date_period.period == 12
         {
             reversal.period = orig_entry.period;
+        } else {
+            reversal.period = rev_date_period;
         }
 
         self.validate_entry_for_posting(store, &reversal, true)?;
@@ -1494,7 +1666,7 @@ impl FinanceEngine {
             )));
         }
         self.validate_period_writable(store, actor, company, entry_period)?;
-        let date_period = FiscalPeriod::from_date(posting_date);
+        let date_period = self.fiscal_year_variant.period_for_date(posting_date);
         if (13..=max_p).contains(&entry_period.period)
             && entry_period.year == date_period.year
             && date_period.period == 12
@@ -1534,9 +1706,9 @@ impl FinanceEngine {
             )));
         }
 
-        // Enforce that entry.period matches posting_date (allowing special periods 13..=max_p for December).
+        // Enforce that entry.period matches posting_date (allowing special periods 13..=max_p for period 12).
         let max_p = self.max_special_period();
-        let date_period = FiscalPeriod::from_date(entry.posting_date);
+        let date_period = self.fiscal_year_variant.period_for_date(entry.posting_date);
         let period_matches = entry.period == date_period
             || ((13..=max_p).contains(&entry.period.period)
                 && entry.period.year == date_period.year
@@ -1773,16 +1945,6 @@ pub fn period_end_date_with_max(period: FiscalPeriod, max_period: u8) -> ErpResu
                 period
             ))
         })
-}
-
-pub(crate) fn period_end_utc_with_max(
-    period: FiscalPeriod,
-    max_period: u8,
-) -> ErpResult<DateTime<Utc>> {
-    Ok(period_end_date_with_max(period, max_period)?
-        .and_hms_opt(23, 59, 59)
-        .expect("23:59:59 is always valid")
-        .and_utc())
 }
 
 /// Infers a company's functional currency from its journal entries (defaulting to USD if empty),
@@ -2302,5 +2464,46 @@ mod tests {
         let combined_standalone =
             combine_balance_sheets(&[bs1, bs2], d(2026, 12, 31), Currency::USD, &fx).unwrap();
         assert_eq!(combined, combined_standalone);
+    }
+
+    #[test]
+    fn custom_t009_v3_apr_to_mar_period_mapping_and_special_periods() {
+        let v3 = FiscalYearVariant::sap_v3();
+        assert_eq!(v3.max_special_period(), 16);
+        // April 2026 -> FY 2026 Period 01
+        assert_eq!(v3.period_for_date(d(2026, 4, 15)), FiscalPeriod { year: 2026, period: 1 });
+        // December 2026 -> FY 2026 Period 09
+        assert_eq!(v3.period_for_date(d(2026, 12, 31)), FiscalPeriod { year: 2026, period: 9 });
+        // January 2027 -> FY 2026 Period 10
+        assert_eq!(v3.period_for_date(d(2027, 1, 15)), FiscalPeriod { year: 2026, period: 10 });
+        // March 2027 -> FY 2026 Period 12
+        assert_eq!(v3.period_for_date(d(2027, 3, 31)), FiscalPeriod { year: 2026, period: 12 });
+        assert_eq!(v3.period_end_date(FiscalPeriod { year: 2026, period: 1 }).unwrap(), d(2026, 4, 30));
+        assert_eq!(v3.period_end_date(FiscalPeriod { year: 2026, period: 12 }).unwrap(), d(2027, 3, 31));
+        assert_eq!(v3.period_end_date(FiscalPeriod { year: 2026, period: 16 }).unwrap(), d(2027, 3, 31));
+
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("ctrl");
+        let co = CompanyCode::new("JP01");
+        let engine = FinanceEngine::new("v3-fin").with_fiscal_year_variant(v3);
+
+        // Posting on March 31, 2027 into FY 2026 special period 14 succeeds!
+        let p14 = engine.make_fiscal_period(2026, 14).unwrap();
+        let je = JournalEntry {
+            id: "JE-V3-P14".into(),
+            company: co.clone(),
+            posting_date: d(2027, 3, 31),
+            document_date: d(2027, 3, 31),
+            period: p14,
+            reference: "V3-AUDIT".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            posted_by: admin.id.clone(),
+            lines: vec![
+                JournalLine::debit(accounts::CASH, dec("100.00"), Currency::USD, "V3 audit"),
+                JournalLine::credit(accounts::PRODUCT_REVENUE, dec("100.00"), Currency::USD, "V3 audit"),
+            ],
+        };
+        engine.post_journal(&store, &admin, je).expect("post V3 period 14");
     }
 }

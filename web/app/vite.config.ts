@@ -1,12 +1,88 @@
-import { defineConfig } from "vite";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const viewerDir = path.resolve(__dirname, "../viewer");
 
 const basePath = process.env.BOMCAD_BASE ?? "./";
 const apiTarget = process.env.BOMCAD_API_ORIGIN ?? "http://127.0.0.1:3480";
 
+const VIEWER_MIME_TYPES: Record<string, string> = {
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".mesh": "application/octet-stream",
+  ".glb": "model/gltf-binary",
+  ".stl": "application/octet-stream",
+};
+
+function createViewerStaticMiddleware() {
+  return (
+    req: { url?: string; method?: string },
+    res: {
+      statusCode: number;
+      setHeader: (name: string, value: string) => void;
+      end: (chunk?: unknown) => void;
+    },
+    next: () => void,
+  ) => {
+    const rawUrl = req.url ?? "";
+    if (!rawUrl.startsWith("/viewer/")) {
+      next();
+      return;
+    }
+    const pathname = decodeURIComponent(rawUrl.split("?")[0] ?? "");
+    const relPath = pathname.slice("/viewer/".length);
+    if (!relPath || relPath.includes("\0")) {
+      next();
+      return;
+    }
+    const candidate = path.resolve(viewerDir, relPath);
+    if (candidate !== viewerDir && !candidate.startsWith(`${viewerDir}${path.sep}`)) {
+      res.statusCode = 403;
+      res.end("Forbidden");
+      return;
+    }
+    if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
+      next();
+      return;
+    }
+    const ext = path.extname(candidate).toLowerCase();
+    res.statusCode = 200;
+    res.setHeader("Content-Type", VIEWER_MIME_TYPES[ext] ?? "application/octet-stream");
+    res.setHeader("Cache-Control", "no-cache");
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    fs.createReadStream(candidate).pipe(res as unknown as NodeJS.WritableStream);
+  };
+}
+
+function serveBomcadViewerPlugin(): Plugin {
+  const middleware = createViewerStaticMiddleware();
+  return {
+    name: "bomcad-serve-local-viewer",
+    configureServer(server) {
+      server.middlewares.use(middleware);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(middleware);
+    },
+  };
+}
+
 export default defineConfig({
   base: basePath,
-  plugins: [react()],
+  plugins: [react(), serveBomcadViewerPlugin()],
   server: {
     host: "127.0.0.1",
     port: 5173,
@@ -18,6 +94,10 @@ export default defineConfig({
         ws: false,
       },
       "/cad": {
+        target: apiTarget,
+        changeOrigin: false,
+      },
+      "/viewer": {
         target: apiTarget,
         changeOrigin: false,
       },

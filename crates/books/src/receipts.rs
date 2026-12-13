@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
+use std::io::Read;
 
 use base64::Engine as _;
 use chrono::NaiveDate;
+use flate2::read::ZlibDecoder;
 use regex::Regex;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -12,7 +14,8 @@ use bomcad_erp_core::{
 };
 
 use crate::accounts::{
-    build_finance_engine, load_accounts_catalog, require_active_account, small_biz_accounts,
+    AccountRole, BooksAccount, build_finance_engine, load_accounts_catalog, require_active_account,
+    resolve_account_in_catalog, small_biz_accounts,
 };
 use crate::banking::{
     MatchLineRequest, StatementSignConvention, list_statement_lines, prepare_statement_match,
@@ -138,21 +141,27 @@ pub fn ingest_receipt(ws: &BooksWorkspace, req: IngestReceiptRequest) -> ErpResu
         .sign_off
         .require_confirmed(ws.company(), "books.receipts.ingest")?;
 
-    let (bytes, text_for_ocr) = match (&req.content_base64, &req.raw_text) {
+    let (bytes, text_for_ocr, extracted_from_pdf) = match (&req.content_base64, &req.raw_text) {
         (Some(b64), opt_txt) => {
             let decoded = base64::engine::general_purpose::STANDARD
                 .decode(b64.trim())
                 .map_err(|e| ErpError::Validation(format!("invalid receipt base64: {e}")))?;
-            let txt = opt_txt.clone().unwrap_or_else(|| {
-                if req.mime_type.starts_with("text/") || req.mime_type == "application/json" {
-                    std::str::from_utf8(&decoded).unwrap_or_default().to_owned()
-                } else {
-                    String::new()
-                }
-            });
-            (decoded, txt)
+            let is_pdf = req.mime_type.eq_ignore_ascii_case("application/pdf")
+                || req.filename.to_ascii_lowercase().ends_with(".pdf")
+                || decoded.starts_with(b"%PDF");
+            if let Some(txt) = opt_txt {
+                (decoded, txt.clone(), false)
+            } else if req.mime_type.starts_with("text/") || req.mime_type == "application/json" {
+                let s = std::str::from_utf8(&decoded).unwrap_or_default().to_owned();
+                (decoded, s, false)
+            } else if is_pdf {
+                let pdf_txt = extract_text_from_pdf_bytes(&decoded);
+                (decoded, pdf_txt, true)
+            } else {
+                (decoded, String::new(), false)
+            }
         }
-        (None, Some(txt)) => (txt.as_bytes().to_vec(), txt.clone()),
+        (None, Some(txt)) => (txt.as_bytes().to_vec(), txt.clone(), false),
         (None, None) => {
             return Err(ErpError::Validation(
                 "receipt ingest requires `content_base64` or `raw_text`".into(),
@@ -170,7 +179,11 @@ pub fn ingest_receipt(ws: &BooksWorkspace, req: IngestReceiptRequest) -> ErpResu
         return Ok(dup);
     }
 
-    let mut extracted = extract_receipt_fields_locally(&text_for_ocr);
+    let catalog = load_accounts_catalog(ws).ok();
+    let mut extracted = extract_receipt_fields_for_catalog(&text_for_ocr, catalog.as_ref());
+    if extracted_from_pdf && !text_for_ocr.trim().is_empty() {
+        extracted.extractor_mode = "local_pdf_text".to_string();
+    }
     if let Some(total) = extracted.total {
         let search_accts: Vec<String> = match &req.search_statement_account {
             Some(a) if !a.trim().is_empty() => vec![a.trim().to_string()],
@@ -385,9 +398,368 @@ pub fn list_receipts(ws: &BooksWorkspace) -> ErpResult<Vec<ReceiptRecord>> {
     Ok(map.into_values().collect())
 }
 
-/// Parses supplied text for vendor, ISO date, subtotal, tax, and total,
-/// and suggests a small-business category with explicit reasoning (zero external network calls).
+/// Pure-Rust PDF text-stream extractor supporting uncompressed & `/FlateDecode` zlib content
+/// streams (`BT ... ET`, `Tj`, `TJ`, `Td`, `TD`, `T*`, `'` operators) with zero external binaries.
+pub fn extract_text_from_pdf_bytes(bytes: &[u8]) -> String {
+    let mut chunks: Vec<String> = Vec::new();
+    let needle_start = b"stream";
+    let needle_end = b"endstream";
+    let mut cursor = 0usize;
+
+    while let Some(rel) = find_subslice(&bytes[cursor..], needle_start) {
+        let pos = cursor + rel;
+        // Skip "endstream" false match!
+        if pos >= 3 && &bytes[pos - 3..pos] == b"end" {
+            cursor = pos + needle_start.len();
+            continue;
+        }
+        let mut data_start = pos + needle_start.len();
+        if data_start < bytes.len() && bytes[data_start] == b'\r' {
+            data_start += 1;
+        }
+        if data_start < bytes.len() && bytes[data_start] == b'\n' {
+            data_start += 1;
+        } else {
+            cursor = pos + needle_start.len();
+            continue;
+        }
+        let Some(end_rel) = find_subslice(&bytes[data_start..], needle_end) else {
+            break;
+        };
+        let mut data_end = data_start + end_rel;
+        while data_end > data_start
+            && (bytes[data_end - 1] == b'\n' || bytes[data_end - 1] == b'\r')
+        {
+            data_end -= 1;
+        }
+        let raw_stream = &bytes[data_start..data_end];
+        cursor = data_start + end_rel + needle_end.len();
+
+        // Try zlib decompression first (standard `/FlateDecode`), fall back to raw stream bytes.
+        let mut decompressed = Vec::new();
+        let stream_bytes: &[u8] = if ZlibDecoder::new(raw_stream)
+            .read_to_end(&mut decompressed)
+            .is_ok()
+            && !decompressed.is_empty()
+        {
+            &decompressed
+        } else {
+            raw_stream
+        };
+
+        let extracted = parse_pdf_content_stream_text(stream_bytes);
+        if !extracted.trim().is_empty() {
+            chunks.push(extracted);
+        }
+    }
+
+    chunks.join("\n")
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_pdf_content_stream_text(stream: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stream);
+    let mut out = String::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut in_bt = false;
+
+    let read_literal_string = |idx: &mut usize| -> String {
+        // Assumes bytes[*idx] == b'('
+        *idx += 1;
+        let mut depth = 1usize;
+        let mut s = String::new();
+        while *idx < bytes.len() && depth > 0 {
+            let b = bytes[*idx];
+            *idx += 1;
+            if b == b'\\' && *idx < bytes.len() {
+                let esc = bytes[*idx];
+                *idx += 1;
+                match esc {
+                    b'n' => s.push('\n'),
+                    b'r' => s.push('\r'),
+                    b't' => s.push('\t'),
+                    b'(' => s.push('('),
+                    b')' => s.push(')'),
+                    b'\\' => s.push('\\'),
+                    b'0'..=b'7' => {
+                        let mut oct = (esc - b'0') as u32;
+                        for _ in 0..2 {
+                            if *idx < bytes.len() && (b'0'..=b'7').contains(&bytes[*idx]) {
+                                oct = oct * 8 + (bytes[*idx] - b'0') as u32;
+                                *idx += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Some(ch) = char::from_u32(oct) {
+                            s.push(ch);
+                        }
+                    }
+                    other => s.push(other as char),
+                }
+            } else if b == b'(' {
+                depth += 1;
+                s.push('(');
+            } else if b == b')' {
+                depth -= 1;
+                if depth > 0 {
+                    s.push(')');
+                }
+            } else {
+                s.push(b as char);
+            }
+        }
+        s
+    };
+
+    let read_hex_string = |idx: &mut usize| -> String {
+        // Assumes bytes[*idx] == b'<'
+        *idx += 1;
+        let mut hex = Vec::new();
+        while *idx < bytes.len() && bytes[*idx] != b'>' {
+            let b = bytes[*idx];
+            *idx += 1;
+            if b.is_ascii_hexdigit() {
+                hex.push(b);
+            }
+        }
+        if *idx < bytes.len() && bytes[*idx] == b'>' {
+            *idx += 1;
+        }
+        if hex.len() % 2 == 1 {
+            hex.push(b'0');
+        }
+        let mut decoded = Vec::with_capacity(hex.len() / 2);
+        for pair in hex.chunks_exact(2) {
+            if let Ok(hex_str) = std::str::from_utf8(pair)
+                && let Ok(val) = u8::from_str_radix(hex_str, 16)
+            {
+                decoded.push(val);
+            }
+        }
+        String::from_utf8_lossy(&decoded).into_owned()
+    };
+
+    let mut pending_strings: Vec<String> = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            let lit = read_literal_string(&mut i);
+            if in_bt {
+                pending_strings.push(lit);
+            }
+            continue;
+        }
+        if b == b'<' && i + 1 < bytes.len() && bytes[i + 1] != b'<' {
+            let hex = read_hex_string(&mut i);
+            if in_bt {
+                pending_strings.push(hex);
+            }
+            continue;
+        }
+        if b == b'[' && in_bt {
+            i += 1;
+            let mut arr_str = String::new();
+            while i < bytes.len() && bytes[i] != b']' {
+                if bytes[i] == b'(' {
+                    arr_str.push_str(&read_literal_string(&mut i));
+                } else if bytes[i] == b'<' && i + 1 < bytes.len() && bytes[i + 1] != b'<' {
+                    arr_str.push_str(&read_hex_string(&mut i));
+                } else if bytes[i] == b'-' || bytes[i].is_ascii_digit() {
+                    let start = i;
+                    i += 1;
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_digit() || bytes[i] == b'.')
+                    {
+                        i += 1;
+                    }
+                    if let Ok(num) = std::str::from_utf8(&bytes[start..i])
+                        .unwrap_or("")
+                        .parse::<f64>()
+                    {
+                        // Large negative kerning adjustment represents a word space in TJ arrays.
+                        if num < -120.0 && !arr_str.ends_with(' ') {
+                            arr_str.push(' ');
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if i < bytes.len() && bytes[i] == b']' {
+                i += 1;
+            }
+            if !arr_str.is_empty() {
+                pending_strings.push(arr_str);
+            }
+            continue;
+        }
+        // Read token/operator.
+        let tok_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'(' | b')' | b'[' | b']' | b'<' | b'>' | b'/' | b'%')
+        {
+            i += 1;
+        }
+        if i == tok_start {
+            i += 1;
+            continue;
+        }
+        let tok = &text[tok_start..i];
+        match tok {
+            "BT" => {
+                in_bt = true;
+                pending_strings.clear();
+            }
+            "ET" => {
+                in_bt = false;
+                pending_strings.clear();
+                if !out.ends_with('\n') && !out.is_empty() {
+                    out.push('\n');
+                }
+            }
+            "Tj" | "TJ" => {
+                if in_bt && !pending_strings.is_empty() {
+                    for s in pending_strings.drain(..) {
+                        out.push_str(&s);
+                    }
+                    out.push('\n');
+                }
+            }
+            "'" | "\"" => {
+                if in_bt && !pending_strings.is_empty() {
+                    if !out.ends_with('\n') && !out.is_empty() {
+                        out.push('\n');
+                    }
+                    for s in pending_strings.drain(..) {
+                        out.push_str(&s);
+                    }
+                    out.push('\n');
+                }
+            }
+            "Td" | "TD" | "T*" => {
+                pending_strings.clear();
+                if !out.ends_with('\n') && !out.is_empty() {
+                    out.push('\n');
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Parses ISO (`YYYY-MM-DD`), US numeric (`MM/DD/YYYY`, `M/D/YY`, `MM-DD-YYYY`), and US
+/// month-name dates (`Jun 14, 2026`, `October 3, 2026`, `14 Jun 2026`) from receipt text.
+pub fn parse_receipt_date_from_text(text: &str) -> Option<NaiveDate> {
+    // 1. ISO YYYY-MM-DD
+    let iso_re = Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").expect("valid iso regex");
+    if let Some(c) = iso_re.captures(text)
+        && let Ok(d) = NaiveDate::parse_from_str(&c[0], "%Y-%m-%d")
+    {
+        return Some(d);
+    }
+
+    // 2. US numeric M/D/YYYY, MM/DD/YYYY, M/D/YY, MM-DD-YYYY
+    let us_re =
+        Regex::new(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b").expect("valid us date regex");
+    for c in us_re.captures_iter(text) {
+        let m: u32 = c[1].parse().ok()?;
+        let day: u32 = c[2].parse().ok()?;
+        let mut yr: i32 = c[3].parse().ok()?;
+        if yr < 100 {
+            yr += 2000;
+        }
+        if (1990..=2100).contains(&yr)
+            && let Some(d) = NaiveDate::from_ymd_opt(yr, m, day)
+        {
+            return Some(d);
+        }
+    }
+
+    // 3. US month name: "Jun 14, 2026", "June 14, 2026", "Oct. 3, 2026"
+    let mon_re = Regex::new(
+        r"(?i)\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b",
+    )
+    .expect("valid month regex");
+    if let Some(c) = mon_re.captures(text)
+        && let (Some(m), Ok(day), Ok(yr)) = (
+            month_name_to_num(&c[1]),
+            c[2].parse::<u32>(),
+            c[3].parse::<i32>(),
+        )
+        && let Some(d) = NaiveDate::from_ymd_opt(yr, m, day)
+    {
+        return Some(d);
+    }
+
+    // 4. Day-first month name: "14 Jun 2026"
+    let dmy_re = Regex::new(
+        r"(?i)\b(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{4})\b",
+    )
+    .expect("valid dmy regex");
+    if let Some(c) = dmy_re.captures(text)
+        && let (Ok(day), Some(m), Ok(yr)) = (
+            c[1].parse::<u32>(),
+            month_name_to_num(&c[2]),
+            c[3].parse::<i32>(),
+        )
+        && let Some(d) = NaiveDate::from_ymd_opt(yr, m, day)
+    {
+        return Some(d);
+    }
+
+    None
+}
+
+fn month_name_to_num(raw: &str) -> Option<u32> {
+    match raw.trim().to_ascii_lowercase().get(..3)? {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+/// Parses supplied text for vendor, ISO/US date, subtotal, tax, and total,
+/// and suggests a category mapped against the active Chart of Accounts (zero external network calls).
 pub fn extract_receipt_fields_locally(text: &str) -> ExtractedReceiptFields {
+    extract_receipt_fields_for_catalog(text, None)
+}
+
+/// Catalog-aware receipt extraction resolving semantic roles (e.g. `Fuel` -> `6190` on `ag_farm`
+/// or `6400` on `local_service`).
+pub fn extract_receipt_fields_for_catalog(
+    text: &str,
+    catalog: Option<&BTreeMap<AccountCode, BooksAccount>>,
+) -> ExtractedReceiptFields {
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
@@ -410,14 +782,33 @@ pub fn extract_receipt_fields_locally(text: &str) -> ExtractedReceiptFields {
         })
         .or_else(|| lines.first().map(|s| (*s).to_string()));
 
-    let date_re = Regex::new(r"(\d{4}-\d{2}-\d{2})").expect("valid date regex");
-    let date = date_re
-        .captures(text)
-        .and_then(|c| NaiveDate::parse_from_str(&c[1], "%Y-%m-%d").ok());
+    let date = parse_receipt_date_from_text(text);
 
     let subtotal = extract_labeled_amount(text, &["subtotal", "sub-total", "sub total"]);
     let tax = extract_labeled_amount(text, &["sales tax", "tax", "vat"]);
-    let total = extract_labeled_amount(text, &["grand total", "total due", "total", "amount"]);
+    let total = extract_labeled_amount(
+        text,
+        &["grand total", "total due", "balance due", "amount due", "total", "amount"],
+    );
+
+    let pick_existing = |candidates: &[&str], fallback: &str| -> AccountCode {
+        if let Some(cat) = catalog {
+            for c in candidates {
+                let ac = AccountCode::from(*c);
+                if cat.get(&ac).is_some_and(|a| a.active) {
+                    return ac;
+                }
+            }
+        }
+        AccountCode::from(fallback)
+    };
+    let pick_role = |role: AccountRole, fallback: &str| -> AccountCode {
+        if let Some(cat) = catalog {
+            resolve_account_in_catalog(cat, role, fallback)
+        } else {
+            AccountCode::from(fallback)
+        }
+    };
 
     let low = text.to_ascii_lowercase();
     let (suggested_category, suggested_category_reason) = if low.contains("aws")
@@ -425,39 +816,122 @@ pub fn extract_receipt_fields_locally(text: &str) -> ExtractedReceiptFields {
         || low.contains("software")
         || low.contains("saas")
         || low.contains("subscription")
+        || low.contains("jobber")
+        || low.contains("gusto")
+        || low.contains("adobe")
     {
         (
-            AccountCode::from(small_biz_accounts::SOFTWARE_EXPENSE),
+            pick_existing(&[small_biz_accounts::SOFTWARE_EXPENSE, "6310"], small_biz_accounts::SOFTWARE_EXPENSE),
             "Matched software/subscription keywords".to_string(),
+        )
+    } else if low.contains("diesel")
+        || low.contains("gasoline")
+        || low.contains("fuel")
+        || low.contains("cenex")
+        || low.contains("casey")
+        || low.contains("phillips 66")
+        || low.contains("quiktrip")
+        || low.contains("shell oil")
+        || low.contains("pilot travel")
+        || low.contains("love's")
+    {
+        (
+            pick_role(AccountRole::Fuel, small_biz_accounts::FUEL_OIL_EXPENSE),
+            "Matched fuel/diesel/gasoline keywords".to_string(),
+        )
+    } else if low.contains("nutrien")
+        || low.contains("pioneer")
+        || low.contains("dekalb")
+        || low.contains("syngenta")
+        || low.contains("seed corn")
+        || low.contains("soybean seed")
+        || low.contains("anhydrous")
+        || low.contains("fertilizer")
+        || low.contains("herbicide")
+        || low.contains("fungicide")
+    {
+        (
+            pick_existing(&["6150", "6160", "6120", small_biz_accounts::OFFICE_SHOP_SUPPLIES], small_biz_accounts::OFFICE_SHOP_SUPPLIES),
+            "Matched agricultural seed/fertilizer/chemical input keywords".to_string(),
+        )
+    } else if low.contains("scag")
+        || low.contains("toro")
+        || low.contains("exmark")
+        || low.contains("john deere")
+        || low.contains("stihl")
+        || low.contains("mower")
+        || low.contains("siteone")
+        || low.contains("lesco")
+        || low.contains("mulch")
+        || low.contains("trimmer")
+    {
+        (
+            pick_existing(&["6110", "6250", "6410", small_biz_accounts::OFFICE_SHOP_SUPPLIES], small_biz_accounts::OFFICE_SHOP_SUPPLIES),
+            "Matched turf/lawn equipment & supplies keywords".to_string(),
         )
     } else if low.contains("ups")
         || low.contains("fedex")
         || low.contains("usps")
+        || low.contains("dhl")
         || low.contains("freight")
         || low.contains("shipping")
+        || low.contains("pirate ship")
     {
         (
-            AccountCode::from(small_biz_accounts::SHIPPING_FREIGHT),
+            pick_existing(&[small_biz_accounts::SHIPPING_FREIGHT, "6180"], small_biz_accounts::SHIPPING_FREIGHT),
             "Matched carrier/shipping keywords".to_string(),
         )
     } else if low.contains("rent") || low.contains("lease") {
         (
-            AccountCode::from(small_biz_accounts::RENT_EXPENSE),
+            pick_existing(&["6245", small_biz_accounts::RENT_EXPENSE], small_biz_accounts::RENT_EXPENSE),
             "Matched rent/lease keywords".to_string(),
+        )
+    } else if low.contains("electric")
+        || low.contains("oppd")
+        || low.contains("evergy")
+        || low.contains("insurance")
+        || low.contains("farm bureau")
+        || low.contains("verizon")
+        || low.contains("utility")
+    {
+        (
+            pick_existing(&[small_biz_accounts::UTILITIES_INSURANCE, "6200", "6290"], small_biz_accounts::UTILITIES_INSURANCE),
+            "Matched utilities/insurance keywords".to_string(),
+        )
+    } else if low.contains("hotel")
+        || low.contains("marriott")
+        || low.contains("hilton")
+        || low.contains("airlines")
+        || low.contains("restaurant")
+        || low.contains("travel")
+    {
+        (
+            pick_existing(&[small_biz_accounts::MEALS_TRAVEL], small_biz_accounts::MEALS_TRAVEL),
+            "Matched meals/travel keywords".to_string(),
         )
     } else if low.contains("bank fee") || low.contains("service charge") {
         (
-            AccountCode::from(small_biz_accounts::BANK_FEES),
+            pick_existing(&[small_biz_accounts::BANK_FEES], small_biz_accounts::BANK_FEES),
             "Matched bank fee keywords".to_string(),
         )
-    } else if low.contains("mcmaster") || low.contains("pump") || low.contains("valve") || low.contains("hardware") {
+    } else if low.contains("mcmaster")
+        || low.contains("harvey tool")
+        || low.contains("kennametal")
+        || low.contains("grainger")
+        || low.contains("digikey")
+        || low.contains("mouser")
+        || low.contains("pump")
+        || low.contains("valve")
+        || low.contains("hardware")
+        || low.contains("carbide")
+    {
         (
-            AccountCode::from(small_biz_accounts::OFFICE_SHOP_SUPPLIES),
+            pick_existing(&[small_biz_accounts::OFFICE_SHOP_SUPPLIES, "5010"], small_biz_accounts::OFFICE_SHOP_SUPPLIES),
             "Check for an existing purchase order or stock receipt before expensing shop supplies".to_string(),
         )
     } else {
         (
-            AccountCode::from(small_biz_accounts::OFFICE_SHOP_SUPPLIES),
+            pick_existing(&[small_biz_accounts::OFFICE_SHOP_SUPPLIES], small_biz_accounts::OFFICE_SHOP_SUPPLIES),
             "Default small-business shop/office supplies category (review before approving)".to_string(),
         )
     };
@@ -474,7 +948,12 @@ pub fn extract_receipt_fields_locally(text: &str) -> ExtractedReceiptFields {
     .to_string();
 
     ExtractedReceiptFields {
-        extractor_mode: if text.trim().is_empty() { "manual_review" } else { "local_text" }.into(),
+        extractor_mode: if text.trim().is_empty() {
+            "manual_review"
+        } else {
+            "local_text"
+        }
+        .into(),
         vendor,
         date,
         subtotal,
@@ -506,4 +985,53 @@ fn extract_labeled_amount(text: &str, labels: &[&str]) -> Option<Decimal> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    #[test]
+    fn parses_us_dates_and_extracts_flate_compressed_pdf_receipt_text() {
+        // US date formats + Month name formats!
+        assert_eq!(
+            parse_receipt_date_from_text("Date: 06/14/2026\nTotal: $84.50"),
+            NaiveDate::from_ymd_opt(2026, 6, 14)
+        );
+        assert_eq!(
+            parse_receipt_date_from_text("Invoice Date 6/4/26"),
+            NaiveDate::from_ymd_opt(2026, 6, 4)
+        );
+        assert_eq!(
+            parse_receipt_date_from_text("Issued Jun 19, 2026"),
+            NaiveDate::from_ymd_opt(2026, 6, 19)
+        );
+
+        // Build a real /FlateDecode PDF content stream with BT..ET Tj & TJ operators!
+        let content_stream = b"BT\n/F1 12 Tf\n(Central Valley Co-op Fuel) Tj\n0 -14 Td\n(Date: 07/04/2026) Tj\n0 -14 Td\n[(Subtotal: ) -10 ($120.00)] TJ\n0 -14 Td\n(Total: $128.40) Tj\nET\n";
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(content_stream).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n1 0 obj\n<< /Length ");
+        pdf.extend_from_slice(compressed.len().to_string().as_bytes());
+        pdf.extend_from_slice(b" /Filter /FlateDecode >>\nstream\n");
+        pdf.extend_from_slice(&compressed);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+        let extracted_text = extract_text_from_pdf_bytes(&pdf);
+        assert!(
+            extracted_text.contains("Central Valley Co-op Fuel"),
+            "PDF extractor must decompress /FlateDecode text streams: '{extracted_text}'"
+        );
+        let fields = extract_receipt_fields_locally(&extracted_text);
+        assert_eq!(fields.vendor.as_deref(), Some("Central Valley Co-op Fuel"));
+        assert_eq!(fields.date, NaiveDate::from_ymd_opt(2026, 7, 4));
+        assert_eq!(fields.total, Some("128.40".parse::<Decimal>().unwrap()));
+        assert_eq!(fields.suggested_category.as_str(), "6400");
+    }
 }

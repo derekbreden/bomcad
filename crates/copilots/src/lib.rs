@@ -26,12 +26,20 @@ pub use invoice_match::{
     parse_x12_810, run_invoice_match_copilot, run_invoice_match_copilot_x12_batch,
 };
 pub use proposal_bus::{
+    BankCategorizationItemPayload, BankCategorizationSplitPayload, BankCategorizationsPayload,
+    BatchInvoiceItemPayload, BatchInvoiceLinePayload, BatchInvoicesPayload, BomSubstitutePayload,
+    BuildComponentPayload, BuildConversionCostsPayload, BuildPayload, CancelPoPayload,
     EVENT_ECO_PROPOSAL_RELEASED, EVENT_PROPOSAL_APPROVED, EVENT_PROPOSAL_CREATED,
     EVENT_PROPOSAL_EXECUTED, EVENT_PROPOSAL_EXECUTION_CLAIMED, EVENT_PROPOSAL_EXECUTION_FAILED,
-    EVENT_PROPOSAL_REJECTED, EVENT_SAP_REPAIR_APPLIED, PROPOSAL_AGGREGATE_TYPE, ProposalBus,
-    ProposalBusSummary, ProposalKind, StageProposalRequest, VerificationContext,
-    build_proposal_deep_link, execute_books_op_in_vault, execute_bus_proposal_default,
-    execute_proposal, verify_proposal,
+    EVENT_PROPOSAL_REJECTED, EVENT_SAP_REPAIR_APPLIED, EcoBomChangePayload, EcoProposalPayload,
+    InvoiceThreeWayBlockPayload, JournalLinePayload, JournalPayload, LandedCostEstimatePayload,
+    PROPOSAL_AGGREGATE_TYPE, ProposalBus, ProposalBusSummary, ProposalKind, ProposalPayload,
+    PurchaseOrderLinePayload, PurchaseOrderPayload, QuoteLinePayload, QuotePayload,
+    ReschedulePoPayload, RescheduleWoPayload, SapRepairPayload, StageProposalRequest,
+    StockTransferPayload, VendorBillLinePayload, VendorBillPayload, VerificationContext,
+    build_proposal_deep_link, execute_books_op_in_vault, execute_books_op_on_workspace,
+    execute_bus_proposal_default, execute_bus_proposal_on_tenant, execute_proposal,
+    parse_dimensions_value, verify_proposal,
 };
 pub use queue::{
     AGGREGATE_TYPE, ApprovalProposal, ApprovalQueue, BlockedApInvoiceRecord,

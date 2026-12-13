@@ -11,7 +11,8 @@
 //!   is blocked (returning `422 VALIDATION_ERROR` with the full diagnostic report in `error.details`
 //!   and committing 0 records).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Cursor, Read};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -20,24 +21,37 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
+use bomcad_books::{
+    AccountRole, ActionSignOff, BooksWorkspace, Form1099Type as BooksForm1099Type,
+    UpsertServiceCustomerRequest, UpsertVendorTaxProfileRequest, VendorEntityType,
+    list_service_customers, list_vendor_tax_profiles, load_accounts_catalog,
+    upsert_service_customer, upsert_vendor_tax_profile,
+};
 use bomcad_erp_core::{Currency, Permission, PlantId};
 use bomcad_integrations::migrate::{
     ExpectedTrialBalance, QuickBooksFormat, QuickBooksImportOptions, QuickBooksImporter,
     SapCutoverImporter, SapCutoverOptions,
 };
-use bomcad_master::{CompanyRecord, MasterStore};
+use bomcad_master::{
+    CompanyRecord, CustomerRecord, Form1099Type as MasterForm1099Type, ListQuery, MasterStore,
+    PostalAddress, VendorRecord,
+};
 use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::v2::finance_routes::{
-    enforce_tenant_write, open_synced_books_workspace, resolve_company_code,
+    enforce_tenant_write, open_synced_books_workspace, principal_sign_off, resolve_company_code,
 };
 use crate::v2::middleware::{
     ApiV2Err, ApiV2Result, authenticate_for_tenant, map_erp_err_v2, ok_v2, parse_json_body,
 };
 use crate::v2::state::V2State;
+
+const MAX_MIGRATION_B64_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MIGRATION_ZIP_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_MIGRATION_ZIP_ENTRIES: usize = 256;
 
 fn default_qb_format() -> String {
     "auto".to_string()
@@ -52,12 +66,19 @@ fn default_true() -> bool {
 pub struct QuickBooksMigrationBody {
     #[serde(default)]
     pub company: Option<String>,
-    /// `"auto"`, `"iif"`, `"csv"`, or `"qbo_json"` (also accepts `"qbo-json"`).
+    /// `"auto"`, `"iif"`, `"csv"`, `"qbo_json"` (`"qbo-json"`), or `"zip"` (unpacked automatically).
     #[serde(default = "default_qb_format")]
     pub format: String,
-    /// Raw text payload (`.IIF`, CSV, or QBO JSON text).
-    #[serde(default)]
+    /// Raw text payload (`.IIF`, CSV, or QBO JSON text). Also accepts `raw_content` / `content`.
+    #[serde(default, alias = "raw_content", alias = "content")]
     pub payload: Option<String>,
+    /// Optional base64-encoded binary payload (supports `.zip` archive unpacking -> CSV/JSON/IIF
+    /// extraction as well as base64-encoded single `.iif`/`.csv`/`.json` files).
+    #[serde(default)]
+    pub content_base64: Option<String>,
+    /// Optional original filename hint (e.g. `"GeneralLedger.csv"` or `"quickbooks-export.zip"`).
+    #[serde(default)]
+    pub filename: Option<String>,
     /// Optional structured JSON payload when `format` is `qbo_json`.
     #[serde(default)]
     pub payload_json: Option<Value>,
@@ -141,7 +162,12 @@ pub async fn post_quickbooks_migration(
     enforce_tenant_write(&principal, &company, None, Permission::ManageMasterData)?;
     enforce_tenant_write(&principal, &company, None, Permission::PostJournal)?;
 
-    let format = QuickBooksFormat::from_str(&req.format).map_err(map_erp_err_v2)?;
+    let raw_fmt = req.format.trim().to_ascii_lowercase();
+    let format = if raw_fmt == "zip" || raw_fmt == "archive" {
+        QuickBooksFormat::Auto
+    } else {
+        QuickBooksFormat::from_str(&req.format).map_err(map_erp_err_v2)?
+    };
     let currency = resolve_currency(&db, company.as_str(), req.currency.as_deref())?;
     let as_of_date = parse_optional_date(req.as_of_date.as_deref(), "as_of_date")?
         .unwrap_or_else(|| Utc::now().date_naive());
@@ -162,11 +188,72 @@ pub async fn post_quickbooks_migration(
         expected_tb,
     };
 
-    let report = if !req.files.is_empty() {
-        QuickBooksImporter::import_files_map(&req.files, &db, None, &opts)
+    let mut merged_files = req.files.clone();
+    let mut decoded_single_payload: Option<String> = None;
+
+    if let Some(ref b64_raw) = req.content_base64
+        && !b64_raw.trim().is_empty()
+    {
+        let decoded = decode_base64_payload(b64_raw)?;
+        let looks_like_zip = is_zip_bytes(&decoded)
+            || raw_fmt == "zip"
+            || raw_fmt == "archive"
+            || req
+                .filename
+                .as_deref()
+                .is_some_and(|n| n.trim().to_ascii_lowercase().ends_with(".zip"));
+        if looks_like_zip {
+            let unpacked = unpack_quickbooks_zip(&decoded)?;
+            for (name, content) in unpacked {
+                merged_files.insert(name, content);
+            }
+        } else {
+            let text = bytes_to_text_lossy_latin1(&decoded);
+            if let Some(fname) = req
+                .filename
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                merged_files.insert(fname.to_string(), text);
+            } else {
+                decoded_single_payload = Some(text);
+            }
+        }
+    }
+
+    let report = if !merged_files.is_empty() {
+        if let Some(ref raw_payload) = req.payload
+            && !raw_payload.trim().is_empty()
+        {
+            let name = req
+                .filename
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("payload.csv");
+            merged_files
+                .entry(name.to_string())
+                .or_insert_with(|| raw_payload.clone());
+        }
+        QuickBooksImporter::import_files_map(&merged_files, &db, None, &opts)
             .map_err(map_erp_err_v2)?
     } else if let Some(ref raw_payload) = req.payload {
-        QuickBooksImporter::import_payload(raw_payload, &db, &opts).map_err(map_erp_err_v2)?
+        if let Some(fname) = req
+            .filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut single = BTreeMap::new();
+            single.insert(fname.to_string(), raw_payload.clone());
+            QuickBooksImporter::import_files_map(&single, &db, None, &opts)
+                .map_err(map_erp_err_v2)?
+        } else {
+            QuickBooksImporter::import_payload(raw_payload, &db, &opts).map_err(map_erp_err_v2)?
+        }
+    } else if let Some(ref decoded_payload) = decoded_single_payload {
+        QuickBooksImporter::import_payload(decoded_payload, &db, &opts).map_err(map_erp_err_v2)?
     } else if let Some(ref val) = req.payload_json {
         let serialized = serde_json::to_string(val)
             .map_err(|e| ApiV2Err::validation(format!("invalid payload_json: {e}")))?;
@@ -178,7 +265,7 @@ pub async fn post_quickbooks_migration(
             .map_err(map_erp_err_v2)?
     } else {
         return Err(ApiV2Err::validation(
-            "QuickBooks migration requires 'payload', 'payload_json', or non-empty 'files'",
+            "QuickBooks migration requires 'payload' (or 'raw_content'), 'content_base64', 'payload_json', or non-empty 'files'",
         ));
     };
 
@@ -193,11 +280,14 @@ pub async fn post_quickbooks_migration(
     }
 
     if report.committed {
-        // Sync persisted COA & journals into the tenant's Books vault so /finance/* queries see them immediately.
-        let _ = open_synced_books_workspace(&state, &tenant, &db, &company)?;
+        // Hydrate BooksWorkspace subledgers directly on TenantDb (zero shadow SQLite) so
+        // 1099 vendor profiles, service customers, COA, and journals are immediately queryable.
+        let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
+        hydrate_books_subledgers_from_master(&db, &ws, &company, principal_sign_off(&principal));
         state.publish_tenant_event(
             &tenant,
             json!({
+                "kind": "migration.quickbooks.committed",
                 "event_type": "migration.quickbooks.committed",
                 "company": company.as_str(),
                 "source_format": report.source_format,
@@ -386,6 +476,317 @@ fn build_expected_tb(
         total_credits,
         account_net_balances,
     }))
+}
+
+fn is_zip_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 4
+        && ((bytes[0] == b'P' && bytes[1] == b'K' && bytes[2] == 3 && bytes[3] == 4)
+            || (bytes[0] == b'P' && bytes[1] == b'K' && bytes[2] == 5 && bytes[3] == 6))
+}
+
+/// Pure-Rust RFC 4648 standard/URL-safe base64 decoder (strips optional `data:...;base64,` prefix).
+fn decode_base64_payload(input: &str) -> Result<Vec<u8>, ApiV2Err> {
+    let trimmed = input.trim();
+    let payload = if let Some(rest) = trimmed.strip_prefix("data:")
+        && let Some((_, b64)) = rest.split_once(";base64,")
+    {
+        b64
+    } else {
+        trimmed
+    };
+
+    let filtered: Vec<u8> = payload
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if filtered.is_empty() {
+        return Err(ApiV2Err::validation("empty content_base64 payload"));
+    }
+    if filtered.len() % 4 != 0 {
+        return Err(ApiV2Err::validation(
+            "invalid content_base64 length (must be a multiple of 4)",
+        ));
+    }
+    let estimated_bytes = (filtered.len() / 4) * 3;
+    if estimated_bytes > MAX_MIGRATION_B64_BYTES {
+        return Err(ApiV2Err::validation(format!(
+            "content_base64 exceeds maximum allowed size ({MAX_MIGRATION_B64_BYTES} bytes)"
+        )));
+    }
+
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    };
+
+    let mut out = Vec::with_capacity(estimated_bytes);
+    for (idx, chunk) in filtered.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == filtered.len();
+        let a = val(chunk[0]).ok_or_else(|| ApiV2Err::validation("invalid base64 character"))?;
+        let b = val(chunk[1]).ok_or_else(|| ApiV2Err::validation("invalid base64 character"))?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err(ApiV2Err::validation("malformed base64 padding"));
+            }
+            break;
+        }
+        let c = val(chunk[2]).ok_or_else(|| ApiV2Err::validation("invalid base64 character"))?;
+        out.push((b << 4) | (c >> 2));
+        if chunk[3] == b'=' {
+            if !is_last {
+                return Err(ApiV2Err::validation("malformed base64 padding"));
+            }
+            break;
+        }
+        let d = val(chunk[3]).ok_or_else(|| ApiV2Err::validation("invalid base64 character"))?;
+        out.push((c << 6) | d);
+    }
+    Ok(out)
+}
+
+fn bytes_to_text_lossy_latin1(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => bytes.iter().map(|&b| b as char).collect(),
+    }
+}
+
+/// Safely unpacks a `.zip` archive of QuickBooks CSV / IIF / JSON exports with strict zip-bomb
+/// and path-traversal guards.
+fn unpack_quickbooks_zip(zip_bytes: &[u8]) -> Result<BTreeMap<String, String>, ApiV2Err> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| ApiV2Err::validation(format!("invalid QuickBooks ZIP archive: {e}")))?;
+
+    if archive.len() > MAX_MIGRATION_ZIP_ENTRIES {
+        return Err(ApiV2Err::validation(format!(
+            "QuickBooks ZIP archive contains too many entries ({} > max {MAX_MIGRATION_ZIP_ENTRIES})",
+            archive.len()
+        )));
+    }
+
+    let mut extracted: BTreeMap<String, String> = BTreeMap::new();
+    let mut total_uncompressed: u64 = 0;
+
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| ApiV2Err::validation(format!("failed reading ZIP entry #{i}: {e}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry.name().replace('\\', "/");
+        if raw_name.starts_with("__MACOSX/")
+            || raw_name.contains("/__MACOSX/")
+            || raw_name.split('/').next_back().is_some_and(|b| b.starts_with("._"))
+        {
+            continue;
+        }
+        if raw_name.split('/').any(|seg| seg == "..") {
+            return Err(ApiV2Err::validation(format!(
+                "ZIP entry '{raw_name}' contains forbidden path traversal"
+            )));
+        }
+
+        let lower = raw_name.to_ascii_lowercase();
+        let supported = lower.ends_with(".csv")
+            || lower.ends_with(".iif")
+            || lower.ends_with(".json")
+            || lower.ends_with(".txt")
+            || lower.ends_with(".tsv");
+        if !supported {
+            continue;
+        }
+
+        let remaining = MAX_MIGRATION_ZIP_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
+        if remaining == 0 {
+            return Err(ApiV2Err::validation(
+                "QuickBooks ZIP archive exceeds maximum uncompressed size limit",
+            ));
+        }
+
+        let mut buf = Vec::new();
+        entry
+            .take(remaining.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| {
+                ApiV2Err::validation(format!("failed decompressing ZIP entry '{raw_name}': {e}"))
+            })?;
+        if buf.len() as u64 > remaining {
+            return Err(ApiV2Err::validation(
+                "QuickBooks ZIP archive exceeds maximum uncompressed size limit",
+            ));
+        }
+        total_uncompressed = total_uncompressed.saturating_add(buf.len() as u64);
+
+        let clean_key = raw_name
+            .trim_start_matches('/')
+            .split('/')
+            .next_back()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&raw_name)
+            .to_string();
+        let text = bytes_to_text_lossy_latin1(&buf);
+        if !text.trim().is_empty() {
+            extracted.insert(clean_key, text);
+        }
+    }
+
+    if extracted.is_empty() {
+        return Err(ApiV2Err::validation(
+            "QuickBooks ZIP archive contained no readable .csv, .iif, or .json files",
+        ));
+    }
+
+    Ok(extracted)
+}
+
+fn format_postal_address(addr: &PostalAddress) -> Option<String> {
+    let parts: Vec<&str> = [
+        addr.street.trim(),
+        addr.city.trim(),
+        addr.state.trim(),
+        addr.postal_code.trim(),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+fn map_vendor_entity_type(raw: Option<&str>) -> VendorEntityType {
+    match raw
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "individual" => VendorEntityType::Individual,
+        "sole_prop" | "sole_proprietor" => VendorEntityType::SoleProp,
+        "partnership" => VendorEntityType::Partnership,
+        "s_corp" | "scorp" => VendorEntityType::SCorp,
+        "c_corp" | "ccorp" | "corp" | "corporation" => VendorEntityType::CCorp,
+        _ => VendorEntityType::Llc,
+    }
+}
+
+/// Idempotently hydrates Books subledgers (`books_vendor_tax_profile` and `books_service_customer`)
+/// from newly committed `MasterStore` entities on the unified `TenantDb`-backed `BooksWorkspace`.
+fn hydrate_books_subledgers_from_master(
+    db: &bomcad_platform_db::TenantDb,
+    ws: &BooksWorkspace,
+    company: &bomcad_erp_core::CompanyCode,
+    sign_off: ActionSignOff,
+) {
+    let query = ListQuery {
+        company: Some(company.as_str().to_string()),
+        include_archived: false,
+        limit: Some(1_000),
+        ..Default::default()
+    };
+    let Ok((vendors, customers)) = db.with_reader(|conn| {
+        let v = MasterStore::list::<VendorRecord>(conn, &query)?.items;
+        let c = MasterStore::list::<CustomerRecord>(conn, &query)?.items;
+        Ok((v, c))
+    }) else {
+        return;
+    };
+
+    if !vendors.is_empty() {
+        let existing_vids: BTreeSet<String> = list_vendor_tax_profiles(ws)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.vendor_id)
+            .collect();
+        for stored in vendors {
+            let v = stored.data;
+            let vid = v.id.as_str().trim();
+            if vid.is_empty() || v.name.trim().is_empty() || existing_vids.contains(vid) {
+                continue;
+            }
+            let form_1099_type = match v.form_1099_type {
+                MasterForm1099Type::MiscRent => BooksForm1099Type::MiscRent,
+                MasterForm1099Type::Nec | MasterForm1099Type::None => BooksForm1099Type::Nec,
+            };
+            let tin = v.tax_id_tin.clone().unwrap_or_default();
+            let _ = upsert_vendor_tax_profile(
+                ws,
+                UpsertVendorTaxProfileRequest {
+                    vendor_id: vid.to_string(),
+                    legal_name: v.name.clone(),
+                    tin_or_ein: tin.clone(),
+                    entity_type: map_vendor_entity_type(v.legal_entity_type.as_deref()),
+                    track_1099: v.track_1099,
+                    form_1099_type,
+                    is_attorney_or_medical: false,
+                    address: v.address.as_ref().and_then(format_postal_address),
+                    w9_on_file: !tin.trim().is_empty(),
+                    sign_off: sign_off.clone(),
+                },
+            );
+        }
+    }
+
+    if !customers.is_empty() {
+        let existing_cids: BTreeSet<String> = list_service_customers(ws)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.customer_id)
+            .collect();
+        let default_rev_acct = load_accounts_catalog(ws)
+            .ok()
+            .and_then(|cat| {
+                if cat.values().any(|a| a.code.as_str() == "4000" && a.active) {
+                    Some("4000".to_string())
+                } else {
+                    cat.values()
+                        .find(|a| a.active && a.role == AccountRole::Revenue)
+                        .map(|a| a.code.as_str().to_string())
+                }
+            })
+            .unwrap_or_else(|| "4000".to_string());
+
+        for stored in customers {
+            let c = stored.data;
+            let cid = c.id.as_str().trim();
+            if cid.is_empty() || c.name.trim().is_empty() || existing_cids.contains(cid) {
+                continue;
+            }
+            let _ = upsert_service_customer(
+                ws,
+                UpsertServiceCustomerRequest {
+                    customer_id: cid.to_string(),
+                    name: c.name.clone(),
+                    email: c.email.clone(),
+                    phone: c.phone.clone(),
+                    sms_opt_in: c.sms_opt_in,
+                    payment_terms_days: c.payment_terms_days,
+                    tax_exempt: c.tax_exempt,
+                    exemption_cert_no: c.exemption_cert_no.clone(),
+                    default_revenue_account: default_rev_acct.clone(),
+                    default_tax_zone: c
+                        .shipping_address
+                        .as_ref()
+                        .or(c.billing_address.as_ref())
+                        .map(|a| a.state.trim().to_ascii_uppercase())
+                        .filter(|s| !s.is_empty()),
+                    properties: Vec::new(),
+                    active: true,
+                    sign_off: sign_off.clone(),
+                },
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -635,5 +1036,153 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "cust={cust_resp}");
         assert_eq!(cust_resp["data"]["data"]["name"], "Story County Co-op");
+    }
+
+    fn encode_b64_for_test(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(n & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn quickbooks_migration_unpacks_content_base64_zip_and_hydrates_books_subledgers() {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            Some(&owner_tok),
+            Some(&json!({
+                "slug": "qb-zip-co",
+                "company_code": "QBZ1",
+                "legal_name": "QB Zip Farm LLC",
+                "business_profile": "ag_farm"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        // Build a real .zip containing QuickBooks IIF + Customers + Vendors.
+        let iif = "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n\
+            ACCNT\tChecking\tBANK\t1100\n\
+            ACCNT\tCrop Sales\tINC\t4010\n\
+            !CUST\tNAME\tREFNUM\tEMAIL\n\
+            CUST\tHeartland Grain Co\tC1\tgrain@heartland.example\n\
+            !VEND\tNAME\tREFNUM\t1099\tTAXID\n\
+            VEND\tPrairie Custom Harvest\tV1\tY\t47-9876543\n\
+            !TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tDOCNUM\tMEMO\n\
+            !SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tDOCNUM\tMEMO\n\
+            !ENDTRNS\n\
+            TRNS\t1\tDEPOSIT\t05/12/2026\tChecking\t8400.00\tDEP-84\tSoybean settlement\n\
+            SPL\t2\tDEPOSIT\t05/12/2026\tCrop Sales\t-8400.00\tDEP-84\tSoybean settlement\n\
+            ENDTRNS\n";
+
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut cursor);
+            z.start_file("export.iif", SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(iif.as_bytes()).unwrap();
+            z.finish().unwrap();
+        }
+        let zip_b64 = encode_b64_for_test(&cursor.into_inner());
+
+        // Dry-run first with format="zip" and content_base64
+        let (st_dry, dry_resp) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/qb-zip-co/migrations/quickbooks",
+            Some(&owner_tok),
+            Some(&json!({
+                "company": "QBZ1",
+                "format": "zip",
+                "filename": "qb-export.zip",
+                "content_base64": zip_b64,
+                "commit": false
+            })),
+        )
+        .await;
+        assert_eq!(st_dry, StatusCode::OK, "dry={dry_resp}");
+        assert_eq!(dry_resp["data"]["balanced"], true);
+        assert_eq!(dry_resp["data"]["committed"], false);
+
+        // Commit -> populates MasterStore + TenantDb + Books subledgers (zero shadow server.sqlite!)
+        let (st_ok, ok_resp) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/qb-zip-co/migrations/quickbooks",
+            Some(&owner_tok),
+            Some(&json!({
+                "company": "QBZ1",
+                "format": "zip",
+                "filename": "qb-export.zip",
+                "content_base64": zip_b64,
+                "commit": true
+            })),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "commit={ok_resp}");
+        assert_eq!(ok_resp["data"]["committed"], true);
+        assert_eq!(ok_resp["data"]["journals_persisted"], 1);
+
+        let (st_vend, vend_resp) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/qb-zip-co/books/op/books.vendors.tax_profile.list",
+            Some(&owner_tok),
+            Some(&json!({ "company": "QBZ1" })),
+        )
+        .await;
+        assert_eq!(st_vend, StatusCode::OK, "vend={vend_resp}");
+        assert!(
+            !vend_resp["data"].as_array().unwrap().is_empty(),
+            "Books vendor tax profiles must be hydrated on commit"
+        );
+
+        let (st_cust, cust_resp) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/qb-zip-co/books/op/books.service.customers.list",
+            Some(&owner_tok),
+            Some(&json!({ "company": "QBZ1" })),
+        )
+        .await;
+        assert_eq!(st_cust, StatusCode::OK, "cust={cust_resp}");
+        assert!(
+            !cust_resp["data"].as_array().unwrap().is_empty(),
+            "Books service customers must be hydrated on commit"
+        );
+
+        // Confirm zero shadow server.sqlite was created under books_vaults/!
+        let tenant_dir = state.tenants.tenant_dir("qb-zip-co").unwrap();
+        assert!(
+            !tenant_dir.join("books_vaults").exists(),
+            "unified TenantDb BooksWorkspace must NEVER create shadow books_vaults/"
+        );
     }
 }

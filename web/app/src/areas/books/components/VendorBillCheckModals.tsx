@@ -1,0 +1,1189 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { Download, Plus, Trash2 } from "lucide-react";
+import { DrawerModal } from "../../../components/DrawerModal";
+import { bomcadApi } from "../../../api/client";
+import {
+  formatMoney,
+  parseDecimal,
+  todayIsoDate,
+  triggerBlobDownload,
+} from "../../../lib/format";
+import { useAppState } from "../../../state/AppStateContext";
+
+interface BillDraftLine {
+  id: string;
+  account_code: string;
+  amount: string;
+  memo: string;
+  enterprise: string;
+}
+
+function addDaysIso(baseIso: string, days: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(baseIso);
+  if (!m) return baseIso;
+  const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  dt.setDate(dt.getDate() + days);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+}
+
+export interface NewVendorBillModalProps {
+  open: boolean;
+  onClose: () => void;
+  coaAccounts: Array<{ code: string; name: string }>;
+  defaultPayeePlaceholder: string;
+}
+
+export function NewVendorBillModal({
+  open,
+  onClose,
+  coaAccounts,
+  defaultPayeePlaceholder,
+}: NewVendorBillModalProps) {
+  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+  const queryClient = useQueryClient();
+
+  const today = useMemo(() => todayIsoDate(), []);
+  const [billId, setBillId] = useState(() => `BILL-${today.replace(/-/g, "")}-01`);
+  const [date, setDate] = useState(today);
+  const [dueDate, setDueDate] = useState(() => addDaysIso(today, 30));
+  const [vendorId, setVendorId] = useState("V-001");
+  const [vendorName, setVendorName] = useState("");
+  const [printedRef, setPrintedRef] = useState("");
+  const [receiptId, setReceiptId] = useState("");
+  const [description, setDescription] = useState("");
+  const [finalReceiptMatch, setFinalReceiptMatch] = useState(false);
+  const [lines, setLines] = useState<BillDraftLine[]>([
+    { id: "bl-1", account_code: "6320", amount: "0.00", memo: "", enterprise: "" },
+  ]);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const nowIso = todayIsoDate();
+    setBillId(`BILL-${nowIso.replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
+    setDate(nowIso);
+    setDueDate(addDaysIso(nowIso, 30));
+  }, [open]);
+
+  const totalAmount = useMemo(
+    () => lines.reduce((sum, l) => sum + parseDecimal(l.amount), 0),
+    [lines],
+  );
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanedLines = lines
+      .filter((l) => l.account_code.trim() && parseDecimal(l.amount) !== 0)
+      .map((l) => ({
+        account_code: l.account_code.trim(),
+        amount: parseDecimal(l.amount).toFixed(2),
+        memo: l.memo.trim(),
+        ...(l.enterprise.trim() ? { dimensions: { enterprise: l.enterprise.trim() } } : {}),
+      }));
+
+    if (cleanedLines.length === 0) {
+      pushToast({
+        tone: "warn",
+        title: "Add at least one bill distribution line",
+        detail: "Provide a GL account code and non-zero amount.",
+      });
+      return;
+    }
+
+    const payload: Record<string, unknown> = {
+      bill_id: billId.trim(),
+      date,
+      due_date: dueDate || undefined,
+      vendor_id: vendorId.trim() || "V-001",
+      vendor_name: vendorName.trim() || vendorId.trim(),
+      printed_reference: printedRef.trim() || billId.trim(),
+      ...(receiptId.trim() ? { receipt_id: receiptId.trim() } : {}),
+      description: description.trim() || `Vendor Bill ${billId.trim()}`,
+      lines: cleanedLines,
+      final_receipt_match: finalReceiptMatch,
+    };
+
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "ok",
+        title: `Recorded Vendor Bill ${billId} (${formatMoney(totalAmount)})`,
+        detail: "Cr 2100 Accounts Payable — Local Studio Preview.",
+      });
+      onClose();
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.bills.record", payload);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["books-bills", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: `Posted Vendor Bill ${billId} (${formatMoney(totalAmount)})`,
+        detail: `Credited GL 2100 AP across ${cleanedLines.length} line(s).`,
+      });
+      onClose();
+    } catch (err) {
+      reportApiError(`Record vendor bill ${billId}`, err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <DrawerModal
+      open={open}
+      onClose={onClose}
+      title="Enter Vendor Bill (Cr 2100 AP)"
+      subtitle="Multi-line supplier bill supporting GR/IR 2110 clearing, rebates, and enterprise tags"
+      width="lg"
+      testId="new-vendor-bill-drawer"
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form="new-vendor-bill-form"
+            className="btn btn-primary"
+            disabled={submitting}
+            data-testid="submit-vendor-bill-btn"
+          >
+            {submitting ? "Posting Bill…" : `Post Bill (${formatMoney(totalAmount)})`}
+          </button>
+        </>
+      }
+    >
+      <form
+        id="new-vendor-bill-form"
+        onSubmit={(e) => void handleSubmit(e)}
+        style={{ display: "flex", flexDirection: "column", gap: 10 }}
+      >
+        <datalist id="bill-coa-options">
+          {coaAccounts.map((a) => (
+            <option key={a.code} value={a.code}>
+              {a.code} — {a.name}
+            </option>
+          ))}
+        </datalist>
+
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="vb-id">Bill ID</label>
+            <input
+              id="vb-id"
+              className="input mono"
+              value={billId}
+              onChange={(e) => setBillId(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="vb-ref">Vendor Invoice #</label>
+            <input
+              id="vb-ref"
+              className="input mono"
+              placeholder="e.g. INV-88412"
+              value={printedRef}
+              onChange={(e) => setPrintedRef(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="vb-date">Bill Date</label>
+            <input
+              id="vb-date"
+              type="date"
+              className="input mono"
+              value={date}
+              onChange={(e) => setDate(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="vb-due">Due Date</label>
+            <input
+              id="vb-due"
+              type="date"
+              className="input mono"
+              value={dueDate}
+              onChange={(e) => setDueDate(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="vb-vendor-id">Vendor ID</label>
+            <input
+              id="vb-vendor-id"
+              className="input mono"
+              value={vendorId}
+              onChange={(e) => setVendorId(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="vb-vendor-name">Vendor Name</label>
+            <input
+              id="vb-vendor-name"
+              className="input"
+              placeholder={defaultPayeePlaceholder}
+              value={vendorName}
+              onChange={(e) => setVendorName(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="vb-gr-id">Goods Receipt ID (Clears 2110, Optional)</label>
+            <input
+              id="vb-gr-id"
+              className="input mono"
+              placeholder="e.g. GR-2026-01"
+              value={receiptId}
+              onChange={(e) => setReceiptId(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="vb-desc">Summary Memo</label>
+            <input
+              id="vb-desc"
+              className="input"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+            />
+          </div>
+        </div>
+
+        {receiptId.trim() && (
+          <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <input
+              type="checkbox"
+              checked={finalReceiptMatch}
+              onChange={(e) => setFinalReceiptMatch(e.target.checked)}
+            />
+            <span>Final Receipt Match (sweep remaining 2110 GR/IR residual to 5100 PPV)</span>
+          </label>
+        )}
+
+        <div className="card" style={{ margin: 0 }}>
+          <div className="card-header">
+            <span className="card-title">GL Distribution Lines</span>
+            <button
+              type="button"
+              className="btn"
+              onClick={() =>
+                setLines((prev) => [
+                  ...prev,
+                  {
+                    id: `bl-${Date.now()}-${prev.length + 1}`,
+                    account_code: "6320",
+                    amount: "0.00",
+                    memo: "",
+                    enterprise: "",
+                  },
+                ])
+              }
+            >
+              <Plus size={12} />
+              <span>Add Line</span>
+            </button>
+          </div>
+          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {lines.map((line, idx) => (
+              <div
+                key={line.id}
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "130px 115px 1fr 130px auto",
+                  gap: 6,
+                  alignItems: "end",
+                }}
+              >
+                <div className="field">
+                  <label htmlFor={`vb-acct-${idx}`}>GL Account</label>
+                  <input
+                    id={`vb-acct-${idx}`}
+                    list="bill-coa-options"
+                    className="input mono"
+                    value={line.account_code}
+                    onChange={(e) =>
+                      setLines((prev) =>
+                        prev.map((r) =>
+                          r.id === line.id ? { ...r, account_code: e.target.value } : r,
+                        ),
+                      )
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor={`vb-amt-${idx}`}>Amount ($)</label>
+                  <input
+                    id={`vb-amt-${idx}`}
+                    className="input mono num"
+                    value={line.amount}
+                    onChange={(e) =>
+                      setLines((prev) =>
+                        prev.map((r) => (r.id === line.id ? { ...r, amount: e.target.value } : r)),
+                      )
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor={`vb-memo-${idx}`}>Line Memo</label>
+                  <input
+                    id={`vb-memo-${idx}`}
+                    className="input"
+                    value={line.memo}
+                    onChange={(e) =>
+                      setLines((prev) =>
+                        prev.map((r) => (r.id === line.id ? { ...r, memo: e.target.value } : r)),
+                      )
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor={`vb-ent-${idx}`}>Enterprise</label>
+                  <input
+                    id={`vb-ent-${idx}`}
+                    className="input"
+                    placeholder="Optional"
+                    value={line.enterprise}
+                    onChange={(e) =>
+                      setLines((prev) =>
+                        prev.map((r) =>
+                          r.id === line.id ? { ...r, enterprise: e.target.value } : r,
+                        ),
+                      )
+                    }
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-icon btn-ghost"
+                  aria-label="Remove bill line"
+                  disabled={lines.length <= 1}
+                  onClick={() => setLines((prev) => prev.filter((r) => r.id !== line.id))}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      </form>
+    </DrawerModal>
+  );
+}
+
+export interface PayBillModalProps {
+  open: boolean;
+  onClose: () => void;
+  bill: { id: string; vendor: string; vendorId?: string; amount: string } | null;
+}
+
+export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
+  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+  const queryClient = useQueryClient();
+  const [paymentId, setPaymentId] = useState("");
+  const [date, setDate] = useState(todayIsoDate);
+  const [amount, setAmount] = useState("0.00");
+  const [payFromAccount, setPayFromAccount] = useState("1100");
+  const [reference, setReference] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open || !bill) return;
+    setPaymentId(`APPAY-${bill.id}-${Date.now().toString().slice(-4)}`);
+    setDate(todayIsoDate());
+    setAmount(parseDecimal(bill.amount).toFixed(2));
+    setReference(`Bill payment ${bill.id}`);
+  }, [open, bill]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bill) return;
+    const amtNum = parseDecimal(amount);
+    if (amtNum <= 0) {
+      pushToast({ tone: "warn", title: "Payment amount must be positive" });
+      return;
+    }
+
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "ok",
+        title: `Paid Vendor Bill ${bill.id} (${formatMoney(amtNum)})`,
+        detail: `Dr 2100 AP / Cr ${payFromAccount} — Local Studio Preview.`,
+      });
+      onClose();
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.bills.pay", {
+        payment_id: paymentId.trim(),
+        bill_id: bill.id,
+        ...(bill.vendorId ? { vendor_id: bill.vendorId } : {}),
+        date,
+        amount: amtNum.toFixed(2),
+        pay_from_account: payFromAccount,
+        reference: reference.trim(),
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["books-bills", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-checks", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: `Paid Vendor Bill ${bill.id} (${formatMoney(amtNum)})`,
+        detail: `Dr 2100 AP / Cr ${payFromAccount} via books.bills.pay.`,
+      });
+      onClose();
+    } catch (err) {
+      reportApiError(`Pay bill ${bill.id}`, err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <DrawerModal
+      open={open && Boolean(bill)}
+      onClose={onClose}
+      title="Pay Vendor Bill (Dr 2100 AP)"
+      subtitle={bill ? `${bill.id} · ${bill.vendor}` : undefined}
+      width="sm"
+      testId="pay-bill-drawer"
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form="pay-bill-form"
+            className="btn btn-primary"
+            disabled={submitting}
+          >
+            {submitting ? "Posting Payment…" : `Pay ${formatMoney(amount)}`}
+          </button>
+        </>
+      }
+    >
+      <form
+        id="pay-bill-form"
+        onSubmit={(e) => void handleSubmit(e)}
+        style={{ display: "flex", flexDirection: "column", gap: 10 }}
+      >
+        <div className="field">
+          <label htmlFor="pb-id">Payment ID</label>
+          <input
+            id="pb-id"
+            className="input mono"
+            value={paymentId}
+            onChange={(e) => setPaymentId(e.target.value)}
+            required
+          />
+        </div>
+        <div className="field">
+          <label htmlFor="pb-date">Payment Date</label>
+          <input
+            id="pb-date"
+            type="date"
+            className="input mono"
+            value={date}
+            onChange={(e) => setDate(e.target.value)}
+            required
+          />
+        </div>
+        <div className="field">
+          <label htmlFor="pb-amt">Amount ($)</label>
+          <input
+            id="pb-amt"
+            className="input mono num"
+            value={amount}
+            onChange={(e) => setAmount(e.target.value)}
+            required
+          />
+        </div>
+        <div className="field">
+          <label htmlFor="pb-acct">Pay From GL Account</label>
+          <select
+            id="pb-acct"
+            className="select mono"
+            value={payFromAccount}
+            onChange={(e) => setPayFromAccount(e.target.value)}
+          >
+            <option value="1100">1100 — Operating Checking</option>
+            <option value="2050">2050 — Business Credit Card</option>
+            <option value="2310">2310 — Operating Line of Credit</option>
+            <option value="2510">2510 — Revolving Line of Credit</option>
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="pb-ref">Reference / ACH / Check #</label>
+          <input
+            id="pb-ref"
+            className="input"
+            value={reference}
+            onChange={(e) => setReference(e.target.value)}
+          />
+        </div>
+      </form>
+    </DrawerModal>
+  );
+}
+
+export interface PurchaseOrderModalProps {
+  open: boolean;
+  onClose: () => void;
+  mode: "create" | "receive";
+  defaultPoId?: string;
+}
+
+export function PurchaseOrderModal({
+  open,
+  onClose,
+  mode,
+  defaultPoId,
+}: PurchaseOrderModalProps) {
+  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+  const queryClient = useQueryClient();
+
+  const [poId, setPoId] = useState(() => defaultPoId || `PO-${todayIsoDate().replace(/-/g, "")}`);
+  const [receiptId, setReceiptId] = useState(() => `GR-${todayIsoDate().replace(/-/g, "")}-01`);
+  const [date, setDate] = useState(todayIsoDate);
+  const [vendorId, setVendorId] = useState("V-SUPPLIER");
+  const [vendorName, setVendorName] = useState("Primary Supplier");
+  const [partId, setPartId] = useState("PART-001");
+  const [description, setDescription] = useState("Production Components");
+  const [lotId, setLotId] = useState(() => `LOT-${todayIsoDate().replace(/-/g, "")}`);
+  const [quantity, setQuantity] = useState("100");
+  const [unitCost, setUnitCost] = useState("12.500000");
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    if (defaultPoId) setPoId(defaultPoId);
+    setReceiptId(`GR-${todayIsoDate().replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
+  }, [open, defaultPoId]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "ok",
+        title: mode === "create" ? `Created PO ${poId}` : `Received PO ${poId} (${receiptId})`,
+        detail: "Local Studio Preview.",
+      });
+      onClose();
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      if (mode === "create") {
+        await bomcadApi.booksOp(activeTenant, "books.po.create", {
+          po_id: poId.trim(),
+          date,
+          vendor_id: vendorId.trim(),
+          vendor_name: vendorName.trim(),
+          lines: [
+            {
+              part_id: partId.trim(),
+              description: description.trim(),
+              quantity: parseDecimal(quantity).toString(),
+              unit_cost: parseDecimal(unitCost).toFixed(6),
+              unit: "ea",
+            },
+          ],
+        });
+      } else {
+        await bomcadApi.booksOp(activeTenant, "books.po.receive", {
+          receipt_id: receiptId.trim(),
+          po_id: poId.trim(),
+          date,
+          lines: [
+            {
+              part_id: partId.trim(),
+              lot_id: lotId.trim() || `LOT-${date.replace(/-/g, "")}`,
+              quantity: parseDecimal(quantity).toString(),
+              unit_cost: parseDecimal(unitCost).toFixed(6),
+            },
+          ],
+        });
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["books-pos", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-po-receipts", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title:
+          mode === "create"
+            ? `Created Purchase Order ${poId}`
+            : `Posted Goods Receipt ${receiptId} for ${poId}`,
+        detail:
+          mode === "create"
+            ? "Committed via books.po.create."
+            : "Dr 1300 Inventory / Cr 2110 GR/IR Clearing via books.po.receive.",
+      });
+      onClose();
+    } catch (err) {
+      reportApiError(mode === "create" ? `Create PO ${poId}` : `Receive PO ${poId}`, err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <DrawerModal
+      open={open}
+      onClose={onClose}
+      title={mode === "create" ? "Create Purchase Order" : "Receive Purchase Order Goods"}
+      subtitle={
+        mode === "create"
+          ? "6-dp unit cost PO persisted to Books vault"
+          : "Creates FIFO stock layer (Dr 1300 / Cr 2110 GR/IR) ready for landed cost allocation"
+      }
+      width="md"
+      testId={mode === "create" ? "create-po-drawer" : "receive-po-drawer"}
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form="po-modal-form"
+            className="btn btn-primary"
+            disabled={submitting}
+          >
+            {submitting
+              ? "Saving…"
+              : mode === "create"
+                ? "Create Purchase Order"
+                : "Post Goods Receipt"}
+          </button>
+        </>
+      }
+    >
+      <form
+        id="po-modal-form"
+        onSubmit={(e) => void handleSubmit(e)}
+        style={{ display: "flex", flexDirection: "column", gap: 10 }}
+      >
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="po-m-id">Purchase Order ID</label>
+            <input
+              id="po-m-id"
+              className="input mono"
+              value={poId}
+              onChange={(e) => setPoId(e.target.value)}
+              required
+            />
+          </div>
+          {mode === "receive" && (
+            <div className="field">
+              <label htmlFor="po-m-gr">Goods Receipt ID</label>
+              <input
+                id="po-m-gr"
+                className="input mono"
+                value={receiptId}
+                onChange={(e) => setReceiptId(e.target.value)}
+                required
+              />
+            </div>
+          )}
+          <div className="field">
+            <label htmlFor="po-m-date">Date</label>
+            <input
+              id="po-m-date"
+              type="date"
+              className="input mono"
+              value={date}
+              onChange={(e) => setDate(e.target.value)}
+            />
+          </div>
+        </div>
+
+        {mode === "create" && (
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="po-m-vid">Vendor ID</label>
+              <input
+                id="po-m-vid"
+                className="input mono"
+                value={vendorId}
+                onChange={(e) => setVendorId(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="po-m-vname">Vendor Name</label>
+              <input
+                id="po-m-vname"
+                className="input"
+                value={vendorName}
+                onChange={(e) => setVendorName(e.target.value)}
+              />
+            </div>
+          </div>
+        )}
+
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="po-m-part">Part / SKU ID</label>
+            <input
+              id="po-m-part"
+              className="input mono"
+              value={partId}
+              onChange={(e) => setPartId(e.target.value)}
+              required
+            />
+          </div>
+          {mode === "receive" ? (
+            <div className="field">
+              <label htmlFor="po-m-lot">Lot / Heat #</label>
+              <input
+                id="po-m-lot"
+                className="input mono"
+                value={lotId}
+                onChange={(e) => setLotId(e.target.value)}
+                required
+              />
+            </div>
+          ) : (
+            <div className="field">
+              <label htmlFor="po-m-desc">Description</label>
+              <input
+                id="po-m-desc"
+                className="input"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+              />
+            </div>
+          )}
+          <div className="field">
+            <label htmlFor="po-m-qty">Quantity</label>
+            <input
+              id="po-m-qty"
+              className="input mono num"
+              value={quantity}
+              onChange={(e) => setQuantity(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="po-m-cost">Unit Cost (6-dp $)</label>
+            <input
+              id="po-m-cost"
+              className="input mono num"
+              value={unitCost}
+              onChange={(e) => setUnitCost(e.target.value)}
+              required
+            />
+          </div>
+        </div>
+      </form>
+    </DrawerModal>
+  );
+}
+
+export interface VendorTaxProfileModalProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+export function VendorTaxProfileModal({ open, onClose }: VendorTaxProfileModalProps) {
+  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+  const queryClient = useQueryClient();
+
+  const [vendorId, setVendorId] = useState("V-CONTRACTOR-01");
+  const [legalName, setLegalName] = useState("");
+  const [tinOrEin, setTinOrEin] = useState("");
+  const [entityType, setEntityType] = useState("sole_prop");
+  const [formType, setFormType] = useState<"nec" | "misc_rent">("nec");
+  const [isAttorneyOrMedical, setIsAttorneyOrMedical] = useState(false);
+  const [w9OnFile, setW9OnFile] = useState(true);
+  const [address, setAddress] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const payload = {
+      vendor_id: vendorId.trim(),
+      legal_name: legalName.trim(),
+      tin_or_ein: tinOrEin.trim(),
+      entity_type: entityType,
+      track_1099: true,
+      form_1099_type: formType,
+      is_attorney_or_medical: isAttorneyOrMedical,
+      address: address.trim() || undefined,
+      w9_on_file: w9OnFile,
+    };
+
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "ok",
+        title: `Saved W-9 / 1099 Profile for ${legalName || vendorId}`,
+        detail: "Local Studio Preview.",
+      });
+      onClose();
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.vendors.tax_profile.upsert", payload);
+      await queryClient.invalidateQueries({ queryKey: ["books-1099", activeTenant] });
+      pushToast({
+        tone: "ok",
+        title: `Saved 1099 W-9 Tax Profile for ${payload.legal_name}`,
+        detail: `Entity: ${entityType} · Form: ${formType === "misc_rent" ? "1099-MISC Box 1" : "1099-NEC Box 1"}.`,
+      });
+      onClose();
+    } catch (err) {
+      reportApiError("Save vendor W-9 profile", err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <DrawerModal
+      open={open}
+      onClose={onClose}
+      title="Vendor W-9 & 1099 Tax Profile"
+      subtitle="Tracks TIN/EIN, entity exemption rules (S/C-Corp vs attorney/medical), and 1099-NEC / MISC Box 1"
+      width="md"
+      testId="vendor-w9-drawer"
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form="vendor-w9-form"
+            className="btn btn-primary"
+            disabled={submitting}
+          >
+            {submitting ? "Saving…" : "Save W-9 Tax Profile"}
+          </button>
+        </>
+      }
+    >
+      <form
+        id="vendor-w9-form"
+        onSubmit={(e) => void handleSubmit(e)}
+        style={{ display: "flex", flexDirection: "column", gap: 10 }}
+      >
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="w9-vid">Vendor ID</label>
+            <input
+              id="w9-vid"
+              className="input mono"
+              value={vendorId}
+              onChange={(e) => setVendorId(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="w9-name">Legal Name (per W-9)</label>
+            <input
+              id="w9-name"
+              className="input"
+              value={legalName}
+              onChange={(e) => setLegalName(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="w9-tin">TIN / EIN</label>
+            <input
+              id="w9-tin"
+              className="input mono"
+              placeholder="XX-XXXXXXX"
+              value={tinOrEin}
+              onChange={(e) => setTinOrEin(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="w9-entity">Entity Type</label>
+            <select
+              id="w9-entity"
+              className="select"
+              value={entityType}
+              onChange={(e) => setEntityType(e.target.value)}
+            >
+              <option value="individual">Individual</option>
+              <option value="sole_prop">Sole Proprietorship</option>
+              <option value="partnership">Partnership</option>
+              <option value="llc">LLC (Non-Corporate)</option>
+              <option value="s_corp">S-Corporation (Exempt unless Attorney/Medical)</option>
+              <option value="c_corp">C-Corporation (Exempt unless Attorney/Medical)</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="w9-form">IRS 1099 Form</label>
+            <select
+              id="w9-form"
+              className="select"
+              value={formType}
+              onChange={(e) => setFormType(e.target.value === "misc_rent" ? "misc_rent" : "nec")}
+            >
+              <option value="nec">Form 1099-NEC Box 1 (Contractors)</option>
+              <option value="misc_rent">Form 1099-MISC Box 1 (Cash Rent)</option>
+            </select>
+          </div>
+        </div>
+        <div className="field">
+          <label htmlFor="w9-addr">Mailing Address</label>
+          <input
+            id="w9-addr"
+            className="input"
+            placeholder="Street, City, ST ZIP"
+            value={address}
+            onChange={(e) => setAddress(e.target.value)}
+          />
+        </div>
+        <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <input
+            type="checkbox"
+            checked={w9OnFile}
+            onChange={(e) => setW9OnFile(e.target.checked)}
+          />
+          <span>Signed Form W-9 on file</span>
+        </label>
+        <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <input
+            type="checkbox"
+            checked={isAttorneyOrMedical}
+            onChange={(e) => setIsAttorneyOrMedical(e.target.checked)}
+          />
+          <span>Attorney / Medical Provider (Reportable even if S-Corp/C-Corp)</span>
+        </label>
+      </form>
+    </DrawerModal>
+  );
+}
+
+export interface NachaAchModalProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+export function NachaAchModal({ open, onClose }: NachaAchModalProps) {
+  const { activeTenant, activeTenantObj, isLiveServerConnected, pushToast, reportApiError } =
+    useAppState();
+  const [destRouting, setDestRouting] = useState("021000021");
+  const [originId, setOriginId] = useState("123456789");
+  const [bankName, setBankName] = useState("FIRST NATIONAL BANK");
+  const [companyName, setCompanyName] = useState(
+    () => (activeTenantObj?.legal_name || "BOMCAD PAYER").slice(0, 16).toUpperCase(),
+  );
+  const [vendorName, setVendorName] = useState("VENDOR ACH PAYEE");
+  const [vendorRouting, setVendorRouting] = useState("021000021");
+  const [vendorAccount, setVendorAccount] = useState("000123456789");
+  const [amount, setAmount] = useState("1250.00");
+  const [effectiveDate, setEffectiveDate] = useState(todayIsoDate);
+  const [downloading, setDownloading] = useState(false);
+
+  const handleGenerateNacha = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: "NACHA ACH batch file prepared",
+        detail: "Connect live server to generate checksum-verified 94-column NACHA .ach file.",
+      });
+      onClose();
+      return;
+    }
+
+    setDownloading(true);
+    try {
+      const nowIso = `${effectiveDate}T12:00:00`;
+      const payload = {
+        immediate_destination: destRouting.trim(),
+        immediate_origin: originId.trim(),
+        immediate_destination_name: bankName.trim(),
+        immediate_origin_name: companyName.trim(),
+        file_creation_datetime: nowIso,
+        batches: [
+          {
+            sec_code: "CCD",
+            company_name: companyName.trim().slice(0, 16),
+            company_id: originId.trim().slice(0, 10),
+            company_entry_description: "VENDORPAY",
+            effective_entry_date: effectiveDate,
+            originating_dfi_id: destRouting.trim(),
+            entries: [
+              {
+                transaction_code: "checking_credit",
+                receiving_dfi_routing: vendorRouting.trim(),
+                dfi_account_number: vendorAccount.trim(),
+                amount: parseDecimal(amount).toFixed(2),
+                individual_id: "V-ACH-01",
+                individual_name: vendorName.trim().slice(0, 22),
+              },
+            ],
+          },
+        ],
+      };
+      const file = await bomcadApi.downloadNacha(activeTenant, payload, {
+        company: activeTenantObj?.companies?.[0],
+      });
+      triggerBlobDownload(file.blob, file.filename);
+      pushToast({
+        tone: "ok",
+        title: `Downloaded NACHA ACH file ${file.filename}`,
+        detail: file.sha256 ? `SHA-256: ${file.sha256.slice(0, 16)}…` : "94-char fixed-width ACH.",
+      });
+      onClose();
+    } catch (err) {
+      reportApiError("Generate NACHA ACH file", err);
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  return (
+    <DrawerModal
+      open={open}
+      onClose={onClose}
+      title="Download NACHA ACH Vendor Payment File"
+      subtitle="Human-only 94-character fixed-width ACH CCD file with Mod-10 ABA routing validation"
+      width="md"
+      testId="nacha-ach-drawer"
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form="nacha-ach-form"
+            className="btn btn-primary"
+            disabled={downloading}
+          >
+            <Download size={13} />
+            <span>{downloading ? "Generating…" : "Download NACHA .ach"}</span>
+          </button>
+        </>
+      }
+    >
+      <form
+        id="nacha-ach-form"
+        onSubmit={(e) => void handleGenerateNacha(e)}
+        style={{ display: "flex", flexDirection: "column", gap: 10 }}
+      >
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="ach-dest-aba">Originating Bank ABA (9 digits)</label>
+            <input
+              id="ach-dest-aba"
+              className="input mono"
+              value={destRouting}
+              onChange={(e) => setDestRouting(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="ach-origin-id">Company EIN / Origin ID</label>
+            <input
+              id="ach-origin-id"
+              className="input mono"
+              value={originId}
+              onChange={(e) => setOriginId(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="ach-bank-name">Originating Bank Name</label>
+            <input
+              id="ach-bank-name"
+              className="input"
+              value={bankName}
+              onChange={(e) => setBankName(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="ach-co-name">Company Name</label>
+            <input
+              id="ach-co-name"
+              className="input"
+              value={companyName}
+              onChange={(e) => setCompanyName(e.target.value)}
+            />
+          </div>
+        </div>
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="ach-v-name">Payee / Vendor Name</label>
+            <input
+              id="ach-v-name"
+              className="input"
+              value={vendorName}
+              onChange={(e) => setVendorName(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="ach-v-aba">Payee ABA Routing (9 digits)</label>
+            <input
+              id="ach-v-aba"
+              className="input mono"
+              value={vendorRouting}
+              onChange={(e) => setVendorRouting(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="ach-v-acct">Payee Checking Account #</label>
+            <input
+              id="ach-v-acct"
+              className="input mono"
+              value={vendorAccount}
+              onChange={(e) => setVendorAccount(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="ach-amt">ACH Credit Amount ($)</label>
+            <input
+              id="ach-amt"
+              className="input mono num"
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="ach-eff-date">Effective Entry Date</label>
+            <input
+              id="ach-eff-date"
+              type="date"
+              className="input mono"
+              value={effectiveDate}
+              onChange={(e) => setEffectiveDate(e.target.value)}
+            />
+          </div>
+        </div>
+      </form>
+    </DrawerModal>
+  );
+}

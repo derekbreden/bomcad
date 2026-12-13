@@ -14,21 +14,30 @@ use bomcad_erp_core::{
 
 use crate::accounts::{
     AccountRole, build_finance_engine, find_existing_journal, load_accounts_catalog,
-    require_active_account, small_biz_accounts,
+    require_active_account, resolve_account_by_role, small_biz_accounts,
 };
 use crate::tax_payroll::ensure_system_books_account;
 use crate::types::{ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, round_ccy};
 use crate::vault::BooksWorkspace;
+use bomcad_master::{
+    DepreciationMethod as MasterDepreciationMethod, FixedAssetRecord as MasterFixedAssetRecord,
+    FixedAssetStatus as MasterFixedAssetStatus, LivestockClass as MasterLivestockClass,
+    LoanKind as MasterLoanKind, LoanRecord as MasterLoanRecord, LoanStatus as MasterLoanStatus,
+    MasterStore, PaymentFrequency as MasterPaymentFrequency,
+};
 
-/// Other-income account credited on net gain from fixed asset / breeding livestock disposal (Form 4797).
+/// Other-income account credited on short-term Form 4797 Part II ordinary gain.
 pub const GAIN_ON_ASSET_DISPOSAL_ACCOUNT: &str = "4900";
 /// Other-expense account debited on net loss from fixed asset / breeding livestock disposal (Form 4797).
 pub const LOSS_ON_ASSET_DISPOSAL_ACCOUNT: &str = "6590";
+/// Feeder/market livestock sales account (Schedule F Part I Line 1).
+pub const FEEDER_LIVESTOCK_SALES_ACCOUNT: &str = "4110";
 /// IRS statutory 1099-NEC / 1099-MISC Box 1 reporting threshold ($600.00).
 pub const IRS_1099_THRESHOLD_CENTS: i64 = 60_000;
 
 // Official IRS Publication 946, Appendix A, Table A-1 (GDS Half-Year Convention) percentages.
 // Every table sums to exactly 100.000% (1.00000).
+const MACRS_3_HY: &[&str] = &["0.3333", "0.4445", "0.1481", "0.0741"];
 const MACRS_5_HY: &[&str] = &["0.2000", "0.3200", "0.1920", "0.1152", "0.1152", "0.0576"];
 const MACRS_7_HY: &[&str] = &[
     "0.1429", "0.2449", "0.1749", "0.1249", "0.0893", "0.0892", "0.0893", "0.0446",
@@ -47,6 +56,70 @@ const MACRS_20_HY: &[&str] = &[
     "0.04462", "0.04461", "0.04462", "0.04461", "0.02231",
 ];
 
+// Official IRS Publication 946, Appendix A, Tables A-2..A-5 (GDS Mid-Quarter Convention Q1..Q4).
+const MACRS_3_MQ: [&[&str]; 4] = [
+    &["0.5833", "0.2778", "0.1235", "0.0154"],
+    &["0.4167", "0.3889", "0.1414", "0.0530"],
+    &["0.2500", "0.5000", "0.1667", "0.0833"],
+    &["0.0833", "0.6111", "0.2037", "0.1019"],
+];
+const MACRS_5_MQ: [&[&str]; 4] = [
+    &["0.3500", "0.2600", "0.1560", "0.1101", "0.1101", "0.0138"],
+    &["0.2500", "0.3000", "0.1800", "0.1137", "0.1137", "0.0426"],
+    &["0.1500", "0.3400", "0.2040", "0.1224", "0.1130", "0.0706"],
+    &["0.0500", "0.3800", "0.2280", "0.1368", "0.1094", "0.0958"],
+];
+const MACRS_7_MQ: [&[&str]; 4] = [
+    &["0.2500", "0.2143", "0.1531", "0.1093", "0.0875", "0.0874", "0.0875", "0.0109"],
+    &["0.1785", "0.2347", "0.1676", "0.1197", "0.0887", "0.0887", "0.0887", "0.0334"],
+    &["0.1071", "0.2551", "0.1822", "0.1302", "0.0930", "0.0885", "0.0886", "0.0553"],
+    &["0.0357", "0.2755", "0.1968", "0.1406", "0.1004", "0.0873", "0.0873", "0.0764"],
+];
+const MACRS_10_MQ: [&[&str]; 4] = [
+    &["0.1750", "0.1650", "0.1320", "0.1056", "0.0845", "0.0676", "0.0655", "0.0655", "0.0656", "0.0655", "0.0082"],
+    &["0.1250", "0.1750", "0.1400", "0.1120", "0.0896", "0.0717", "0.0655", "0.0655", "0.0656", "0.0655", "0.0246"],
+    &["0.0750", "0.1850", "0.1480", "0.1184", "0.0947", "0.0758", "0.0655", "0.0655", "0.0656", "0.0655", "0.0410"],
+    &["0.0250", "0.1950", "0.1560", "0.1248", "0.0998", "0.0799", "0.0655", "0.0655", "0.0656", "0.0655", "0.0574"],
+];
+const MACRS_15_MQ: [&[&str]; 4] = [
+    &["0.0875", "0.0913", "0.0821", "0.0739", "0.0665", "0.0599", "0.0590", "0.0591", "0.0590", "0.0591", "0.0590", "0.0591", "0.0590", "0.0591", "0.0590", "0.0074"],
+    &["0.0625", "0.0938", "0.0844", "0.0759", "0.0683", "0.0615", "0.0591", "0.0590", "0.0591", "0.0590", "0.0591", "0.0590", "0.0591", "0.0590", "0.0591", "0.0221"],
+    &["0.0375", "0.0963", "0.0866", "0.0780", "0.0702", "0.0631", "0.0590", "0.0590", "0.0591", "0.0590", "0.0591", "0.0590", "0.0591", "0.0590", "0.0591", "0.0369"],
+    &["0.0125", "0.0988", "0.0889", "0.0800", "0.0720", "0.0648", "0.0590", "0.0590", "0.0590", "0.0591", "0.0590", "0.0591", "0.0590", "0.0591", "0.0590", "0.0517"],
+];
+const MACRS_20_MQ: [&[&str]; 4] = [
+    &["0.06563", "0.07000", "0.06482", "0.05996", "0.05546", "0.05130", "0.04746", "0.04459", "0.04459", "0.04459", "0.04459", "0.04460", "0.04459", "0.04460", "0.04459", "0.04460", "0.04459", "0.04460", "0.04459", "0.04460", "0.00565"],
+    &["0.04688", "0.07148", "0.06612", "0.06116", "0.05658", "0.05233", "0.04841", "0.04478", "0.04463", "0.04463", "0.04463", "0.04463", "0.04463", "0.04463", "0.04462", "0.04463", "0.04462", "0.04463", "0.04462", "0.04463", "0.01673"],
+    &["0.02813", "0.07289", "0.06742", "0.06237", "0.05769", "0.05336", "0.04936", "0.04566", "0.04460", "0.04460", "0.04460", "0.04460", "0.04461", "0.04460", "0.04461", "0.04460", "0.04461", "0.04460", "0.04461", "0.04460", "0.02788"],
+    &["0.00938", "0.07430", "0.06872", "0.06357", "0.05880", "0.05439", "0.05031", "0.04654", "0.04458", "0.04458", "0.04458", "0.04458", "0.04458", "0.04458", "0.04458", "0.04458", "0.04458", "0.04459", "0.04458", "0.04459", "0.03901"],
+];
+
+/// Statutory IRC § 168(k) Bonus Depreciation phase-down rate by in-service tax year.
+pub fn statutory_bonus_depreciation_rate(tax_year: i32) -> Decimal {
+    match tax_year {
+        ..=2022 => Decimal::new(100, 2),
+        2023 => Decimal::new(80, 2),
+        2024 => Decimal::new(60, 2),
+        2025 => Decimal::new(40, 2),
+        2026 => Decimal::new(20, 2),
+        _ => Decimal::ZERO,
+    }
+}
+
+/// Statutory IRC § 179 `(max_deduction, phaseout_threshold)` limits by tax year.
+pub fn statutory_section_179_limits(tax_year: i32) -> (Decimal, Decimal) {
+    match tax_year {
+        ..=2023 => (Decimal::from(1_160_000), Decimal::from(2_890_000)),
+        2024 => (Decimal::from(1_220_000), Decimal::from(3_050_000)),
+        2025 => (Decimal::from(1_250_000), Decimal::from(3_130_000)),
+        _ => (Decimal::from(1_290_000), Decimal::from(3_220_000)),
+    }
+}
+
+fn calendar_quarter(date: NaiveDate) -> usize {
+    ((date.month() - 1) / 3) as usize // 0=Q1, 1=Q2, 2=Q3, 3=Q4
+}
+
 // ============================================================================
 // 1. Fixed Asset & Livestock Basis Register (MACRS / Sec 179 / Form 4797)
 // ============================================================================
@@ -56,34 +129,80 @@ const MACRS_20_HY: &[&str] = &[
 #[serde(rename_all = "snake_case")]
 pub enum DepreciationMethod {
     StraightLine,
+    Macrs3,
     Macrs5,
     Macrs7,
     Macrs10,
     Macrs15,
     Macrs20,
+    /// 27.5-year residential rental real property (IRS Pub. 946 Table A-6 Mid-Month Convention).
+    #[serde(alias = "macrs_27_5")]
+    Macrs27_5MidMonth,
+    /// 39-year nonresidential real property (IRS Pub. 946 Table A-7a Mid-Month Convention).
+    #[serde(alias = "macrs_39")]
+    Macrs39MidMonth,
     Section179,
 }
 
 impl DepreciationMethod {
     pub fn macrs_table(self) -> Option<&'static [&'static str]> {
         match self {
+            Self::Macrs3 => Some(MACRS_3_HY),
             Self::Macrs5 => Some(MACRS_5_HY),
             Self::Macrs7 => Some(MACRS_7_HY),
             Self::Macrs10 => Some(MACRS_10_HY),
             Self::Macrs15 => Some(MACRS_15_HY),
             Self::Macrs20 => Some(MACRS_20_HY),
-            Self::StraightLine | Self::Section179 => None,
+            Self::StraightLine
+            | Self::Macrs27_5MidMonth
+            | Self::Macrs39MidMonth
+            | Self::Section179 => None,
         }
+    }
+
+    pub fn macrs_mid_quarter_table(self, quarter_idx: usize) -> Option<&'static [&'static str]> {
+        let q = quarter_idx.min(3);
+        match self {
+            Self::Macrs3 => Some(MACRS_3_MQ[q]),
+            Self::Macrs5 => Some(MACRS_5_MQ[q]),
+            Self::Macrs7 => Some(MACRS_7_MQ[q]),
+            Self::Macrs10 => Some(MACRS_10_MQ[q]),
+            Self::Macrs15 => Some(MACRS_15_MQ[q]),
+            Self::Macrs20 => Some(MACRS_20_MQ[q]),
+            Self::StraightLine
+            | Self::Macrs27_5MidMonth
+            | Self::Macrs39MidMonth
+            | Self::Section179 => None,
+        }
+    }
+
+    pub fn is_mid_month_real_property(self) -> bool {
+        matches!(self, Self::Macrs27_5MidMonth | Self::Macrs39MidMonth)
+    }
+
+    pub fn is_bonus_eligible(self) -> bool {
+        matches!(
+            self,
+            Self::Macrs3
+                | Self::Macrs5
+                | Self::Macrs7
+                | Self::Macrs10
+                | Self::Macrs15
+                | Self::Macrs20
+        )
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::StraightLine => "straight_line",
+            Self::Macrs3 => "macrs_3yr_hy",
             Self::Macrs5 => "macrs_5yr_hy",
             Self::Macrs7 => "macrs_7yr_hy",
             Self::Macrs10 => "macrs_10yr_hy",
             Self::Macrs15 => "macrs_15yr_hy",
             Self::Macrs20 => "macrs_20yr_hy",
+            Self::Macrs27_5MidMonth => "macrs_27_5yr_mm",
+            Self::Macrs39MidMonth => "macrs_39yr_mm",
             Self::Section179 => "section_179",
         }
     }
@@ -145,6 +264,79 @@ pub struct RegisterFixedAssetRequest {
     pub sign_off: ActionSignOff,
 }
 
+/// Extended v2 fixed asset registration supporting opt-in IRC § 168(k) Bonus Depreciation,
+/// real-property classification (blocks § 179 / Mid-Quarter), and livestock herd head counts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterFixedAssetV2Request {
+    pub asset_id: String,
+    pub name: String,
+    #[serde(default = "default_asset_category")]
+    pub category: String,
+    pub in_service_date: NaiveDate,
+    #[serde(deserialize_with = "de_decimal_flex")]
+    pub cost_basis: Decimal,
+    #[serde(default, deserialize_with = "de_decimal_flex")]
+    pub salvage_value: Decimal,
+    pub method: DepreciationMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub useful_life_months: Option<u32>,
+    #[serde(default, deserialize_with = "crate::types::de_opt_decimal_flex")]
+    pub section_179_election: Option<Decimal>,
+    /// Opt-in IRC § 168(k) Special (Bonus) Depreciation election (defaults `false` on legacy).
+    #[serde(default)]
+    pub bonus_depreciation_elected: bool,
+    /// Optional explicit bonus rate override in `[0.00, 1.00]` (defaults to statutory § 168(k) phase-down).
+    #[serde(default, deserialize_with = "crate::types::de_opt_decimal_flex")]
+    pub bonus_depreciation_rate_override: Option<Decimal>,
+    /// True for land improvements/buildings not eligible for § 179 or Mid-Quarter personal-property test.
+    #[serde(default)]
+    pub is_real_property: bool,
+    /// Optional head count for livestock herds enabling pro-rata partial culling on disposal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_count: Option<u32>,
+    #[serde(default)]
+    pub livestock_class: LivestockClass,
+    #[serde(default = "default_fixed_asset_acct")]
+    pub asset_account: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enterprise_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_or_vin: Option<String>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+impl From<RegisterFixedAssetRequest> for RegisterFixedAssetV2Request {
+    fn from(r: RegisterFixedAssetRequest) -> Self {
+        Self {
+            asset_id: r.asset_id,
+            name: r.name,
+            category: r.category,
+            in_service_date: r.in_service_date,
+            cost_basis: r.cost_basis,
+            salvage_value: r.salvage_value,
+            method: r.method,
+            useful_life_months: r.useful_life_months,
+            section_179_election: r.section_179_election,
+            bonus_depreciation_elected: false,
+            bonus_depreciation_rate_override: None,
+            is_real_property: r.method.is_mid_month_real_property(),
+            head_count: None,
+            livestock_class: r.livestock_class,
+            asset_account: r.asset_account,
+            funding_account: r.funding_account,
+            enterprise_tag: r.enterprise_tag,
+            serial_or_vin: r.serial_or_vin,
+            notes: r.notes,
+            sign_off: r.sign_off,
+        }
+    }
+}
+
 fn default_asset_category() -> String {
     "equipment".to_string()
 }
@@ -168,6 +360,20 @@ pub struct FixedAsset {
     pub useful_life_months: u32,
     #[serde(with = "rust_decimal::serde::str")]
     pub section_179_election: Decimal,
+    #[serde(default)]
+    pub bonus_depreciation_elected: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub bonus_depreciation_rate_override: Option<Decimal>,
+    #[serde(default)]
+    pub is_real_property: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_head_count: Option<u32>,
     pub livestock_class: LivestockClass,
     pub asset_account: AccountCode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,9 +392,11 @@ pub struct FixedAsset {
     pub acquisition_journal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disposal: Option<AssetDisposalRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial_disposals: Vec<AssetDisposalRecord>,
 }
 
-/// Request to compute and post an annual depreciation run (`Dr 6520 / Cr 1590`) with `DimensionTags`.
+/// Request to compute and post an annual depreciation run (`Dr Depreciation / Cr Accum Depr`) with `DimensionTags`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostDepreciationRunRequest {
     pub run_id: String,
@@ -201,6 +409,34 @@ pub struct PostDepreciationRunRequest {
     pub sign_off: ActionSignOff,
 }
 
+/// Extended v2 depreciation run request supporting optional taxable business income cap for IRC § 179(b)(3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostDepreciationRunV2Request {
+    pub run_id: String,
+    pub tax_year: i32,
+    pub posting_date: NaiveDate,
+    #[serde(default)]
+    pub asset_ids: Vec<String>,
+    /// Optional taxable business income ceiling for IRC § 179(b)(3); excess carries forward.
+    #[serde(default, deserialize_with = "crate::types::de_opt_decimal_flex")]
+    pub business_income_limit: Option<Decimal>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+impl From<PostDepreciationRunRequest> for PostDepreciationRunV2Request {
+    fn from(r: PostDepreciationRunRequest) -> Self {
+        Self {
+            run_id: r.run_id,
+            tax_year: r.tax_year,
+            posting_date: r.posting_date,
+            asset_ids: r.asset_ids,
+            business_income_limit: None,
+            sign_off: r.sign_off,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DepreciationLineSummary {
     pub asset_id: String,
@@ -209,16 +445,26 @@ pub struct DepreciationLineSummary {
     pub recovery_year: u32,
     #[serde(with = "rust_decimal::serde::str")]
     pub section_179_amount: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub bonus_depreciation_amount: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub regular_depreciation: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_depreciation: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub section_179_carryforward: Decimal,
+    #[serde(default = "default_convention_hy")]
+    pub convention: String,
     #[serde(with = "rust_decimal::serde::str")]
     pub ending_accumulated_depreciation: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub ending_adjusted_basis: Decimal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enterprise_tag: Option<String>,
+}
+
+fn default_convention_hy() -> String {
+    "HY".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +477,12 @@ pub struct DepreciationRunResult {
     pub journal_entry_id: Option<String>,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_depreciation: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub total_bonus_depreciation: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub section_179_carryforward: Decimal,
+    #[serde(default)]
+    pub mid_quarter_triggered: bool,
     pub lines: Vec<DepreciationLineSummary>,
 }
 
@@ -259,6 +511,55 @@ pub struct DisposeFixedAssetRequest {
     pub notes: String,
     #[serde(default)]
     pub sign_off: ActionSignOff,
+}
+
+/// Extended v2 disposal request supporting partial livestock herd culling (`culled_head_count`)
+/// and safe opt-in disposal-year depreciation (`auto_post_disposal_year_depreciation`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisposeFixedAssetV2Request {
+    pub disposal_id: String,
+    pub asset_id: String,
+    pub disposal_date: NaiveDate,
+    #[serde(deserialize_with = "de_decimal_flex")]
+    pub sale_proceeds: Decimal,
+    #[serde(default, deserialize_with = "de_decimal_flex")]
+    pub disposal_costs: Decimal,
+    #[serde(default = "default_checking_acct")]
+    pub proceeds_account: String,
+    #[serde(default = "default_true_flag")]
+    pub post_to_ledger: bool,
+    #[serde(default = "default_true_flag")]
+    pub is_cattle_or_horse: bool,
+    /// Optional number of head culled from a multi-head livestock lot (computes pro-rata basis).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub culled_head_count: Option<u32>,
+    /// When `true` and depreciation has not yet been posted for `disposal_date.year()`,
+    /// automatically posts disposal-year MACRS/SL depreciation before computing Form 4797 basis.
+    #[serde(default)]
+    pub auto_post_disposal_year_depreciation: bool,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+impl From<DisposeFixedAssetRequest> for DisposeFixedAssetV2Request {
+    fn from(r: DisposeFixedAssetRequest) -> Self {
+        Self {
+            disposal_id: r.disposal_id,
+            asset_id: r.asset_id,
+            disposal_date: r.disposal_date,
+            sale_proceeds: r.sale_proceeds,
+            disposal_costs: r.disposal_costs,
+            proceeds_account: r.proceeds_account,
+            post_to_ledger: r.post_to_ledger,
+            is_cattle_or_horse: r.is_cattle_or_horse,
+            culled_head_count: None,
+            auto_post_disposal_year_depreciation: false,
+            notes: r.notes,
+            sign_off: r.sign_off,
+        }
+    }
 }
 
 fn default_checking_acct() -> String {
@@ -305,6 +606,12 @@ pub struct AssetDisposalRecord {
     pub ordinary_gain_loss: Decimal,
     pub form_4797_part: String,
     pub form_classification: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub culled_head_count: Option<u32>,
+    #[serde(default)]
+    pub is_partial_disposal: bool,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub disposal_year_depreciation_posted: Decimal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_entry_id: Option<String>,
     pub notes: String,
@@ -372,6 +679,18 @@ struct FixedAssetRegisteredPayload {
     useful_life_months: u32,
     #[serde(with = "rust_decimal::serde::str")]
     section_179_election: Decimal,
+    #[serde(default)]
+    bonus_depreciation_elected: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    bonus_depreciation_rate_override: Option<Decimal>,
+    #[serde(default)]
+    is_real_property: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head_count: Option<u32>,
     livestock_class: LivestockClass,
     asset_account: AccountCode,
     enterprise_tag: Option<String>,
@@ -380,10 +699,121 @@ struct FixedAssetRegisteredPayload {
     acquisition_journal_id: Option<String>,
 }
 
+fn ensure_role_account(
+    ws: &BooksWorkspace,
+    sign_off: &ActionSignOff,
+    role: AccountRole,
+    fallback_code: &str,
+    fallback_name: &str,
+    fallback_type: AccountType,
+    fallback_hint: Option<&str>,
+) -> ErpResult<AccountCode> {
+    let resolved = resolve_account_by_role(ws, role, fallback_code)?;
+    let catalog = load_accounts_catalog(ws)?;
+    if !catalog.contains_key(&resolved) {
+        ensure_system_books_account(
+            ws,
+            sign_off,
+            resolved.as_str(),
+            fallback_name,
+            fallback_type,
+            role,
+            fallback_hint,
+        )?;
+    }
+    Ok(resolved)
+}
+
+fn sync_fixed_asset_to_master(ws: &BooksWorkspace, asset: &FixedAsset) {
+    let Some(tenant_db) = ws.tenant_db() else {
+        return;
+    };
+    let depr_acct = resolve_account_by_role(
+        ws,
+        AccountRole::Depreciation,
+        accounts::DEPRECIATION_EXPENSE,
+    )
+    .unwrap_or_else(|_| AccountCode::from(accounts::DEPRECIATION_EXPENSE));
+    let accum_acct = resolve_account_by_role(
+        ws,
+        AccountRole::ContraAsset,
+        accounts::ACCUMULATED_DEPRECIATION,
+    )
+    .unwrap_or_else(|_| AccountCode::from(accounts::ACCUMULATED_DEPRECIATION));
+    let master_method = match asset.method {
+        DepreciationMethod::StraightLine
+        | DepreciationMethod::Macrs27_5MidMonth
+        | DepreciationMethod::Macrs39MidMonth => MasterDepreciationMethod::StraightLine,
+        DepreciationMethod::Macrs3 | DepreciationMethod::Macrs5 => MasterDepreciationMethod::Macrs5,
+        DepreciationMethod::Macrs7 => MasterDepreciationMethod::Macrs7,
+        DepreciationMethod::Macrs10 => MasterDepreciationMethod::Macrs10,
+        DepreciationMethod::Macrs15 => MasterDepreciationMethod::Macrs15,
+        DepreciationMethod::Macrs20 => MasterDepreciationMethod::Macrs20,
+        DepreciationMethod::Section179 => MasterDepreciationMethod::Section179,
+    };
+    let master_livestock = match asset.livestock_class {
+        LivestockClass::None => MasterLivestockClass::None,
+        LivestockClass::RaisedBreeding => MasterLivestockClass::RaisedBreeding,
+        LivestockClass::PurchasedBreeding => MasterLivestockClass::PurchasedBreeding,
+        LivestockClass::FeederResale => MasterLivestockClass::FeederResale,
+    };
+    let status = if asset.status == "disposed" {
+        MasterFixedAssetStatus::Disposed
+    } else if asset.net_book_value <= Decimal::ZERO && asset.cost_basis > Decimal::ZERO {
+        MasterFixedAssetStatus::FullyDepreciated
+    } else {
+        MasterFixedAssetStatus::InService
+    };
+    let rec = MasterFixedAssetRecord {
+        id: asset.asset_id.clone(),
+        company: ws.company().clone(),
+        asset_tag: asset.asset_id.clone(),
+        name: asset.name.clone(),
+        category: asset.category.clone(),
+        serial_no: asset
+            .serial_or_vin
+            .as_ref()
+            .map(|s| bomcad_erp_core::SerialNo::new(s.clone())),
+        in_service_date: asset.in_service_date,
+        cost_basis: asset.cost_basis,
+        salvage_value: asset.salvage_value,
+        accumulated_depreciation: asset.accumulated_depreciation,
+        asset_account: asset.asset_account.clone(),
+        accum_depr_account: accum_acct,
+        depr_expense_account: depr_acct,
+        depreciation_method: master_method,
+        livestock_class: master_livestock,
+        enterprise_tag: asset.enterprise_tag.clone(),
+        disposed_date: asset.disposal.as_ref().map(|d| d.disposal_date),
+        disposal_proceeds: asset.disposal.as_ref().map(|d| d.sale_proceeds),
+        status,
+    };
+    let _ = tenant_db.with_writer_tx(|tx| {
+        match MasterStore::get::<MasterFixedAssetRecord>(tx, &rec.id)? {
+            Some(existing) => {
+                let _ = MasterStore::update(tx, &rec, existing.version)?;
+            }
+            None => {
+                let _ = MasterStore::create(tx, &rec)?;
+            }
+        }
+        Ok(())
+    });
+}
+
 /// Registers a fixed asset or livestock basis record (idempotent by `asset_id`).
 pub fn register_fixed_asset(
     ws: &BooksWorkspace,
-    req: RegisterFixedAssetRequest,
+    req: impl Into<RegisterFixedAssetV2Request>,
+) -> ErpResult<FixedAsset> {
+    register_fixed_asset_v2(ws, req.into())
+}
+
+/// Concrete-typed v2 entry point supporting IRC § 168(k) Bonus Depreciation, real property,
+/// and livestock herd head counts.
+pub fn register_fixed_asset_v2(
+    ws: &BooksWorkspace,
+    req: RegisterFixedAssetV2Request,
 ) -> ErpResult<FixedAsset> {
     let actor = req
         .sign_off
@@ -417,6 +847,14 @@ pub fn register_fixed_asset(
         ));
     }
 
+    if let Some(hc) = req.head_count
+        && hc == 0
+    {
+        return Err(ErpError::Validation(
+            "head_count must be positive when provided".into(),
+        ));
+    }
+
     match req.livestock_class {
         LivestockClass::RaisedBreeding => {
             if cost_basis != Decimal::ZERO {
@@ -434,6 +872,7 @@ pub fn register_fixed_asset(
         }
     }
 
+    let is_real_property = req.is_real_property || req.method.is_mid_month_real_property();
     let sec179 = match req.section_179_election {
         Some(v) => {
             let r = round_ccy(v, ccy);
@@ -441,6 +880,11 @@ pub fn register_fixed_asset(
                 return Err(ErpError::Validation(format!(
                     "section_179_election ({r}) must be within 0..={cost_basis}"
                 )));
+            }
+            if is_real_property && r > Decimal::ZERO {
+                return Err(ErpError::Validation(
+                    "Section 179 immediate expensing is not permitted on 27.5-yr / 39-yr real property".into(),
+                ));
             }
             if matches!(
                 req.livestock_class,
@@ -454,6 +898,7 @@ pub fn register_fixed_asset(
             r
         }
         None if req.method == DepreciationMethod::Section179
+            && !is_real_property
             && !matches!(
                 req.livestock_class,
                 LivestockClass::RaisedBreeding | LivestockClass::FeederResale
@@ -464,13 +909,24 @@ pub fn register_fixed_asset(
         None => Decimal::ZERO,
     };
 
+    if let Some(rate) = req.bonus_depreciation_rate_override
+        && (rate < Decimal::ZERO || rate > Decimal::ONE)
+    {
+        return Err(ErpError::Validation(format!(
+            "bonus_depreciation_rate_override ({rate}) must be within 0..=1"
+        )));
+    }
+
     let useful_life_months = req.useful_life_months.unwrap_or(match req.method {
         DepreciationMethod::StraightLine => 60,
+        DepreciationMethod::Macrs3 => 36,
         DepreciationMethod::Macrs5 => 60,
         DepreciationMethod::Macrs7 => 84,
         DepreciationMethod::Macrs10 => 120,
         DepreciationMethod::Macrs15 => 180,
         DepreciationMethod::Macrs20 => 240,
+        DepreciationMethod::Macrs27_5MidMonth => 330,
+        DepreciationMethod::Macrs39MidMonth => 468,
         DepreciationMethod::Section179 => 12,
     });
     if useful_life_months == 0 {
@@ -479,17 +935,21 @@ pub fn register_fixed_asset(
         ));
     }
 
-    ensure_system_books_account(
-        ws,
-        &req.sign_off,
-        accounts::FIXED_ASSETS,
-        "Property, Plant & Equipment",
-        AccountType::Asset,
-        AccountRole::Other,
-        Some("Form 4562 Fixed Assets"),
-    )?;
+    let resolved_asset_code = if req.asset_account.trim() == accounts::FIXED_ASSETS {
+        ensure_role_account(
+            ws,
+            &req.sign_off,
+            AccountRole::FixedAsset,
+            accounts::FIXED_ASSETS,
+            "Property, Plant & Equipment",
+            AccountType::Asset,
+            Some("Form 4562 Fixed Assets"),
+        )?
+    } else {
+        AccountCode::from(req.asset_account.trim())
+    };
     let catalog = load_accounts_catalog(ws)?;
-    let asset_acct = require_active_account(&catalog, &req.asset_account)?;
+    let asset_acct = require_active_account(&catalog, resolved_asset_code.as_str())?;
 
     let ent_tag = req
         .enterprise_tag
@@ -547,6 +1007,10 @@ pub fn register_fixed_asset(
         method: req.method,
         useful_life_months,
         section_179_election: sec179,
+        bonus_depreciation_elected: req.bonus_depreciation_elected,
+        bonus_depreciation_rate_override: req.bonus_depreciation_rate_override,
+        is_real_property,
+        head_count: req.head_count,
         livestock_class: req.livestock_class,
         asset_account: asset_acct.code.clone(),
         enterprise_tag: ent_tag.clone(),
@@ -572,7 +1036,7 @@ pub fn register_fixed_asset(
     .with_occurred_at(date_to_utc(req.in_service_date));
     ws.store().append(&[ev])?;
 
-    Ok(FixedAsset {
+    let asset = FixedAsset {
         asset_id: payload.asset_id,
         name: payload.name,
         category: payload.category,
@@ -582,6 +1046,11 @@ pub fn register_fixed_asset(
         method: payload.method,
         useful_life_months: payload.useful_life_months,
         section_179_election: payload.section_179_election,
+        bonus_depreciation_elected: payload.bonus_depreciation_elected,
+        bonus_depreciation_rate_override: payload.bonus_depreciation_rate_override,
+        is_real_property: payload.is_real_property,
+        head_count: payload.head_count,
+        remaining_head_count: payload.head_count,
         livestock_class: payload.livestock_class,
         asset_account: payload.asset_account,
         enterprise_tag: payload.enterprise_tag,
@@ -593,38 +1062,87 @@ pub fn register_fixed_asset(
         status: "active".to_string(),
         acquisition_journal_id: payload.acquisition_journal_id,
         disposal: None,
-    })
+        partial_disposals: vec![],
+    };
+    sync_fixed_asset_to_master(ws, &asset);
+    Ok(asset)
 }
 
-/// Computes exact statutory depreciation `(sec179_part, regular_depr, recovery_year)` for one
-/// asset in `tax_year`, respecting MACRS half-year tables, Section 179, Straight-Line salvage,
-/// disposition-year half-year rule, and non-depreciable livestock classes.
-pub fn compute_asset_year_depreciation(
+/// Evaluates the IRC § 168(d)(3) Mid-Quarter Convention test for `placed_in_service_year`:
+/// returns `true` when strictly more than 40% of aggregate depreciable basis (after § 179) of
+/// personal property placed in service during `placed_in_service_year` was placed in service in Q4.
+pub fn is_mid_quarter_convention_triggered(assets: &[FixedAsset], placed_in_service_year: i32) -> bool {
+    let mut total_basis = Decimal::ZERO;
+    let mut q4_basis = Decimal::ZERO;
+    for a in assets {
+        if a.in_service_date.year() != placed_in_service_year {
+            continue;
+        }
+        if a.is_real_property
+            || a.method.is_mid_month_real_property()
+            || a.method == DepreciationMethod::StraightLine
+            || matches!(
+                a.livestock_class,
+                LivestockClass::RaisedBreeding | LivestockClass::FeederResale
+            )
+        {
+            continue;
+        }
+        // Property placed in service and disposed of in the exact same year is excluded from § 168(d)(3).
+        if a.disposal
+            .as_ref()
+            .is_some_and(|d| d.disposal_date.year() == placed_in_service_year)
+        {
+            continue;
+        }
+        let basis_after_179 = (a.cost_basis - a.section_179_election).max(Decimal::ZERO);
+        if basis_after_179 <= Decimal::ZERO {
+            continue;
+        }
+        total_basis += basis_after_179;
+        if calendar_quarter(a.in_service_date) == 3 {
+            q4_basis += basis_after_179;
+        }
+    }
+    total_basis > Decimal::ZERO && q4_basis * Decimal::from(100) > total_basis * Decimal::from(40)
+}
+
+/// Detailed statutory depreciation breakdown for one asset in `tax_year`:
+/// `(sec179_allowed, bonus_depr, regular_depr, recovery_year, convention_code)`.
+pub fn compute_asset_year_depreciation_detailed(
     asset: &FixedAsset,
     tax_year: i32,
     prior_accumulated: Decimal,
-    disposal_year: Option<i32>,
+    disposal_date: Option<NaiveDate>,
+    use_mid_quarter: bool,
+    sec179_allowed_override: Option<Decimal>,
     currency: Currency,
-) -> (Decimal, Decimal, u32) {
+) -> (Decimal, Decimal, Decimal, u32, &'static str) {
     if matches!(
         asset.livestock_class,
         LivestockClass::RaisedBreeding | LivestockClass::FeederResale
     ) {
-        return (Decimal::ZERO, Decimal::ZERO, 0);
+        return (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, 0, "NONE");
     }
     if tax_year < asset.in_service_date.year() {
-        return (Decimal::ZERO, Decimal::ZERO, 0);
+        return (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, 0, "NONE");
     }
+    let disposal_year = disposal_date.map(|d| d.year());
     if let Some(dy) = disposal_year {
         if tax_year > dy {
-            return (Decimal::ZERO, Decimal::ZERO, 0);
+            return (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, 0, "NONE");
         }
-        // Treas. Reg. § 1.168(d)-1(b)(3)(ii): no MACRS depreciation if placed in service and
-        // disposed in the exact same tax year.
+        // Treas. Reg. § 1.168(d)-1(b)(3)(ii): no MACRS personal-property depreciation if placed in
+        // service and disposed in the exact same tax year.
         if dy == asset.in_service_date.year()
-            && asset.method != DepreciationMethod::StraightLine
+            && !matches!(
+                asset.method,
+                DepreciationMethod::StraightLine
+                    | DepreciationMethod::Macrs27_5MidMonth
+                    | DepreciationMethod::Macrs39MidMonth
+            )
         {
-            return (Decimal::ZERO, Decimal::ZERO, 1);
+            return (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, 1, "HY");
         }
     }
 
@@ -636,16 +1154,17 @@ pub fn compute_asset_year_depreciation(
         _ => (asset.cost_basis - prior_accumulated).max(Decimal::ZERO),
     };
     if depreciable_cap <= Decimal::ZERO {
-        return (Decimal::ZERO, Decimal::ZERO, recovery_year);
+        return (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, recovery_year, "HY");
     }
 
     match asset.method {
         DepreciationMethod::Section179 => {
             if recovery_year == 1 {
-                let sec179 = asset.cost_basis.min(depreciable_cap);
-                (round_ccy(sec179, currency), Decimal::ZERO, 1)
+                let desired = sec179_allowed_override.unwrap_or(asset.cost_basis);
+                let sec179 = desired.min(depreciable_cap);
+                (round_ccy(sec179, currency), Decimal::ZERO, Decimal::ZERO, 1, "S179")
             } else {
-                (Decimal::ZERO, Decimal::ZERO, recovery_year)
+                (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, recovery_year, "S179")
             }
         }
         DepreciationMethod::StraightLine => {
@@ -653,61 +1172,155 @@ pub fn compute_asset_year_depreciation(
             let life_months = Decimal::from(asset.useful_life_months.max(1));
             let active_months: u32 = if tax_year == asset.in_service_date.year() {
                 let end_month = if disposal_year == Some(tax_year) {
-                    asset
-                        .disposal
-                        .as_ref()
-                        .map(|d| d.disposal_date.month())
-                        .unwrap_or(12)
+                    disposal_date.map(|d| d.month()).unwrap_or(12)
                 } else {
                     12
                 };
                 end_month.saturating_sub(asset.in_service_date.month()) + 1
             } else if disposal_year == Some(tax_year) {
-                asset
-                    .disposal
-                    .as_ref()
-                    .map(|d| d.disposal_date.month())
-                    .unwrap_or(6)
+                disposal_date.map(|d| d.month()).unwrap_or(6)
             } else {
                 12
             };
             let raw = total_depreciable * Decimal::from(active_months) / life_months;
             let amt = round_ccy(raw, currency).min(depreciable_cap);
-            (Decimal::ZERO, amt, recovery_year)
+            (Decimal::ZERO, Decimal::ZERO, amt, recovery_year, "SL")
+        }
+        DepreciationMethod::Macrs27_5MidMonth | DepreciationMethod::Macrs39MidMonth => {
+            // Official IRS Pub. 946 Mid-Month Convention (Tables A-6 & A-7a):
+            // 27.5-yr = 330 months, 39-yr = 468 months.
+            let life_months = if asset.method == DepreciationMethod::Macrs27_5MidMonth {
+                Decimal::from(330)
+            } else {
+                Decimal::from(468)
+            };
+            let in_m = Decimal::from(asset.in_service_date.month());
+            let months_in_year = if disposal_year == Some(tax_year) {
+                let disp_m = Decimal::from(disposal_date.map(|d| d.month()).unwrap_or(6));
+                if tax_year == asset.in_service_date.year() {
+                    (disp_m - in_m).max(Decimal::ZERO)
+                } else {
+                    (disp_m - Decimal::new(5, 1)).max(Decimal::ZERO)
+                }
+            } else if recovery_year == 1 {
+                Decimal::new(125, 1) - in_m // 12.5 - month (Jan=11.5 .. Dec=0.5)
+            } else {
+                Decimal::from(12)
+            };
+            let raw = asset.cost_basis * months_in_year / life_months;
+            let amt = round_ccy(raw, currency).min(depreciable_cap);
+            (Decimal::ZERO, Decimal::ZERO, amt, recovery_year, "MM")
         }
         macrs => {
-            let table = macrs.macrs_table().expect("MACRS table present");
             let idx = (recovery_year - 1) as usize;
+            let raw_sec179 = sec179_allowed_override.unwrap_or(asset.section_179_election);
             let sec179_this_year = if recovery_year == 1 {
-                asset.section_179_election.min(depreciable_cap)
+                round_ccy(raw_sec179.min(depreciable_cap), currency)
             } else {
                 Decimal::ZERO
             };
-            let macrs_basis = (asset.cost_basis - asset.section_179_election).max(Decimal::ZERO);
+
+            let bonus_rate = if asset.bonus_depreciation_elected
+                && macrs.is_bonus_eligible()
+                && !asset.is_real_property
+            {
+                asset
+                    .bonus_depreciation_rate_override
+                    .unwrap_or_else(|| statutory_bonus_depreciation_rate(asset.in_service_date.year()))
+            } else {
+                Decimal::ZERO
+            };
+            let basis_after_179 = (asset.cost_basis - raw_sec179).max(Decimal::ZERO);
+            let bonus_total = round_ccy(basis_after_179 * bonus_rate, currency);
             let remaining_after_179 = (depreciable_cap - sec179_this_year).max(Decimal::ZERO);
+            let bonus_this_year = if recovery_year == 1 {
+                bonus_total.min(remaining_after_179)
+            } else {
+                Decimal::ZERO
+            };
+
+            let macrs_basis = (basis_after_179 - bonus_total).max(Decimal::ZERO);
+            let remaining_for_regular = (remaining_after_179 - bonus_this_year).max(Decimal::ZERO);
+            let (table, conv_code) = if use_mid_quarter {
+                let q = calendar_quarter(asset.in_service_date);
+                (
+                    macrs
+                        .macrs_mid_quarter_table(q)
+                        .expect("MACRS MQ table present"),
+                    "MQ",
+                )
+            } else {
+                (macrs.macrs_table().expect("MACRS HY table present"), "HY")
+            };
             let regular = if idx < table.len() && macrs_basis > Decimal::ZERO {
                 let pct: Decimal = table[idx].parse().expect("valid IRS MACRS percentage");
                 let mut raw = macrs_basis * pct;
-                // Half-year convention disposal rule: 50% of normal annual MACRS in disposal year.
                 if disposal_year == Some(tax_year) {
-                    raw /= Decimal::from(2);
+                    if use_mid_quarter {
+                        let dq = disposal_date.map(calendar_quarter).unwrap_or(1);
+                        let mq_frac = match dq {
+                            0 => Decimal::new(15, 1) / Decimal::from(12),  // 1.5 / 12
+                            1 => Decimal::new(45, 1) / Decimal::from(12),  // 4.5 / 12
+                            2 => Decimal::new(75, 1) / Decimal::from(12),  // 7.5 / 12
+                            _ => Decimal::new(105, 1) / Decimal::from(12), // 10.5 / 12
+                        };
+                        raw *= mq_frac;
+                    } else {
+                        raw /= Decimal::from(2);
+                    }
                 }
-                round_ccy(raw, currency).min(remaining_after_179)
+                round_ccy(raw, currency).min(remaining_for_regular)
             } else {
                 Decimal::ZERO
             };
-            (round_ccy(sec179_this_year, currency), regular, recovery_year)
+            (sec179_this_year, bonus_this_year, regular, recovery_year, conv_code)
         }
     }
 }
 
-/// Computes exact IRS MACRS / Section 179 / Straight-Line depreciation for `tax_year` and posts
-/// ONE balanced `Dr 6520 Depreciation Expense / Cr 1590 Accumulated Depreciation` journal entry
-/// with per-asset `DimensionTags`. Strictly idempotent by `run_id` and guards against double-
-/// depreciating the same `(asset_id, tax_year)`.
+/// Computes exact statutory depreciation `(sec179_part, bonus_plus_regular_depr, recovery_year)` for
+/// one asset in `tax_year`, preserving backward compatibility for direct callers.
+pub fn compute_asset_year_depreciation(
+    asset: &FixedAsset,
+    tax_year: i32,
+    prior_accumulated: Decimal,
+    disposal_year: Option<i32>,
+    currency: Currency,
+) -> (Decimal, Decimal, u32) {
+    let disp_date = disposal_year.map(|dy| {
+        asset
+            .disposal
+            .as_ref()
+            .filter(|d| d.disposal_date.year() == dy)
+            .map(|d| d.disposal_date)
+            .unwrap_or_else(|| NaiveDate::from_ymd_opt(dy, 6, 30).unwrap())
+    });
+    let (s179, bonus, reg, rec_yr, _) = compute_asset_year_depreciation_detailed(
+        asset,
+        tax_year,
+        prior_accumulated,
+        disp_date,
+        false,
+        None,
+        currency,
+    );
+    (s179, round_ccy(bonus + reg, currency), rec_yr)
+}
+
+/// Computes exact IRS MACRS / Section 179 / Bonus / Mid-Quarter / Mid-Month / Straight-Line
+/// depreciation for `tax_year` and posts ONE balanced depreciation journal entry with `DimensionTags`.
 pub fn post_depreciation_run(
     ws: &BooksWorkspace,
-    req: PostDepreciationRunRequest,
+    req: impl Into<PostDepreciationRunV2Request>,
+) -> ErpResult<DepreciationRunResult> {
+    post_depreciation_run_v2(ws, req.into())
+}
+
+/// Concrete-typed v2 entry point for annual depreciation runs supporting § 179 caps & carryforward,
+/// § 168(k) bonus depreciation, Mid-Quarter 40% convention, and semantic role COA resolution.
+pub fn post_depreciation_run_v2(
+    ws: &BooksWorkspace,
+    req: PostDepreciationRunV2Request,
 ) -> ErpResult<DepreciationRunResult> {
     let actor = req
         .sign_off
@@ -730,22 +1343,22 @@ pub fn post_depreciation_run(
         return Ok(prev);
     }
 
-    ensure_system_books_account(
+    let depr_acct = ensure_role_account(
         ws,
         &req.sign_off,
+        AccountRole::Depreciation,
         accounts::DEPRECIATION_EXPENSE,
         "Depreciation Expense",
         AccountType::Expense,
-        AccountRole::Expense,
         Some("Form 4562 / Schedule C Line 13 / Schedule F Line 14"),
     )?;
-    ensure_system_books_account(
+    let accum_acct = ensure_role_account(
         ws,
         &req.sign_off,
+        AccountRole::ContraAsset,
         accounts::ACCUMULATED_DEPRECIATION,
         "Accumulated Depreciation",
         AccountType::ContraAsset,
-        AccountRole::Other,
         Some("Form 4562 Accumulated Depreciation"),
     )?;
 
@@ -758,9 +1371,43 @@ pub fn post_depreciation_run(
 
     let assets = list_fixed_assets(ws)?;
     let ccy = ws.currency();
+
+    // Determine IRC § 168(d)(3) Mid-Quarter convention per in-service year present in register.
+    let mut mq_by_year: BTreeMap<i32, bool> = BTreeMap::new();
+    for asset in &assets {
+        let yr = asset.in_service_date.year();
+        mq_by_year
+            .entry(yr)
+            .or_insert_with(|| is_mid_quarter_convention_triggered(&assets, yr));
+    }
+    let mid_quarter_triggered_this_year = mq_by_year.get(&req.tax_year).copied().unwrap_or(false);
+
+    // IRC § 179 annual statutory limit & phaseout cap for assets placed in service in `req.tax_year`.
+    let (sec179_max, sec179_phaseout) = statutory_section_179_limits(req.tax_year);
+    let total_sec179_eligible_placed: Decimal = assets
+        .iter()
+        .filter(|a| {
+            a.in_service_date.year() == req.tax_year
+                && !a.is_real_property
+                && !a.method.is_mid_month_real_property()
+                && !matches!(
+                    a.livestock_class,
+                    LivestockClass::RaisedBreeding | LivestockClass::FeederResale
+                )
+        })
+        .map(|a| a.cost_basis)
+        .sum();
+    let phaseout_reduction = (total_sec179_eligible_placed - sec179_phaseout).max(Decimal::ZERO);
+    let mut remaining_sec179_cap = (sec179_max - phaseout_reduction).max(Decimal::ZERO);
+    if let Some(income_cap) = req.business_income_limit {
+        remaining_sec179_cap = remaining_sec179_cap.min(income_cap.max(Decimal::ZERO));
+    }
+
     let mut lines = Vec::new();
     let mut je_lines = Vec::new();
     let mut total_depr = Decimal::ZERO;
+    let mut total_bonus = Decimal::ZERO;
+    let mut total_sec179_carryforward = Decimal::ZERO;
 
     for asset in &assets {
         if !filter_ids.is_empty() && !filter_ids.contains(&asset.asset_id) {
@@ -769,52 +1416,84 @@ pub fn post_depreciation_run(
         if asset.depreciated_tax_years.contains(&req.tax_year) {
             continue;
         }
-        let disposal_year = asset.disposal.as_ref().map(|d| d.disposal_date.year());
-        let (sec179, regular, rec_yr) = compute_asset_year_depreciation(
+        let disp_date = asset.disposal.as_ref().map(|d| d.disposal_date);
+        let use_mq = mq_by_year
+            .get(&asset.in_service_date.year())
+            .copied()
+            .unwrap_or(false);
+
+        let desired_179 = if req.tax_year == asset.in_service_date.year() {
+            if asset.method == DepreciationMethod::Section179 {
+                asset.cost_basis
+            } else {
+                asset.section_179_election
+            }
+        } else {
+            Decimal::ZERO
+        };
+        let (allowed_179_opt, line_carryforward) = if desired_179 > Decimal::ZERO {
+            let allowed = desired_179.min(remaining_sec179_cap);
+            remaining_sec179_cap = (remaining_sec179_cap - allowed).max(Decimal::ZERO);
+            let cf = round_ccy(desired_179 - allowed, ccy);
+            total_sec179_carryforward += cf;
+            (Some(allowed), cf)
+        } else {
+            (None, Decimal::ZERO)
+        };
+
+        let (sec179, bonus, regular, rec_yr, conv) = compute_asset_year_depreciation_detailed(
             asset,
             req.tax_year,
             asset.accumulated_depreciation,
-            disposal_year,
+            disp_date,
+            use_mq,
+            allowed_179_opt,
             ccy,
         );
-        let total = round_ccy(sec179 + regular, ccy);
+        let total = round_ccy(sec179 + bonus + regular, ccy);
         if total <= Decimal::ZERO {
             continue;
         }
 
         let mut dims = DimensionTags::new()
-            .with_tax_line_hint(if sec179 > Decimal::ZERO {
+            .with_tax_line_hint(if sec179 > Decimal::ZERO && bonus > Decimal::ZERO {
+                "Form 4562 Part I Section 179 / Part II Sec 168(k) Bonus / Part III MACRS"
+            } else if sec179 > Decimal::ZERO {
                 "Form 4562 Part I Section 179 / Part III MACRS Depreciation"
+            } else if bonus > Decimal::ZERO {
+                "Form 4562 Part II Sec 168(k) Bonus / Part III MACRS Depreciation"
             } else {
                 "Form 4562 Depreciation Expense"
             })
             .with_custom("asset_id", &asset.asset_id)
             .with_custom("depreciation_method", asset.method.label())
+            .with_custom("convention", conv)
             .with_custom("tax_year", req.tax_year.to_string());
         if let Some(ref ent) = asset.enterprise_tag {
             dims = dims.with_enterprise(ent.clone());
         }
 
         let memo = format!(
-            "TY{} depreciation ({} yr {}) — {} [{}]",
+            "TY{} depreciation ({} yr {} {}) — {} [{}]",
             req.tax_year,
             asset.method.label(),
             rec_yr,
+            conv,
             asset.name,
             asset.asset_id
         );
         je_lines.push(
-            JournalLine::debit(accounts::DEPRECIATION_EXPENSE, total, ccy, memo.clone())
+            JournalLine::debit(depr_acct.clone(), total, ccy, memo.clone())
                 .with_dimensions(dims.clone()),
         );
         je_lines.push(
-            JournalLine::credit(accounts::ACCUMULATED_DEPRECIATION, total, ccy, memo)
-                .with_dimensions(dims),
+            JournalLine::credit(accum_acct.clone(), total, ccy, memo).with_dimensions(dims),
         );
 
         let ending_accum = round_ccy(asset.accumulated_depreciation + total, ccy);
         let ending_basis = round_ccy(asset.cost_basis - ending_accum, ccy);
         total_depr += total;
+        total_bonus += bonus;
 
         lines.push(DepreciationLineSummary {
             asset_id: asset.asset_id.clone(),
@@ -822,8 +1501,11 @@ pub fn post_depreciation_run(
             method: asset.method,
             recovery_year: rec_yr,
             section_179_amount: sec179,
+            bonus_depreciation_amount: bonus,
             regular_depreciation: regular,
             total_depreciation: total,
+            section_179_carryforward: line_carryforward,
+            convention: conv.to_string(),
             ending_accumulated_depreciation: ending_accum,
             ending_adjusted_basis: ending_basis,
             enterprise_tag: asset.enterprise_tag.clone(),
@@ -857,6 +1539,9 @@ pub fn post_depreciation_run(
         idempotent_replay: false,
         journal_entry_id,
         total_depreciation: round_ccy(total_depr, ccy),
+        total_bonus_depreciation: round_ccy(total_bonus, ccy),
+        section_179_carryforward: round_ccy(total_sec179_carryforward, ccy),
+        mid_quarter_triggered: mid_quarter_triggered_this_year,
         lines,
     };
 
@@ -872,15 +1557,36 @@ pub fn post_depreciation_run(
     )
     .with_occurred_at(date_to_utc(req.posting_date));
     ws.store().append(&[ev])?;
+
+    if ws.tenant_db().is_some() {
+        if let Ok(updated) = list_fixed_assets(ws) {
+            let touched: BTreeSet<&str> =
+                result.lines.iter().map(|l| l.asset_id.as_str()).collect();
+            for a in &updated {
+                if touched.contains(a.asset_id.as_str()) {
+                    sync_fixed_asset_to_master(ws, a);
+                }
+            }
+        }
+    }
     Ok(result)
 }
 
-/// Disposes (sells or trades in) a fixed asset or livestock lot, computing exact IRS Form 4797
-/// Section 1245 ordinary depreciation recapture vs Section 1231 capital gain/loss (or Schedule F
-/// Line 1 ordinary gain/loss for feeder resale livestock) and posting a balanced disposal journal.
+/// Disposes (sells, trades in, or partially culls) a fixed asset or livestock lot, computing exact
+/// IRS Form 4797 Section 1245 ordinary depreciation recapture (`4920`) vs Section 1231 capital
+/// gain/loss (`4910`) or Schedule F Line 1 feeder livestock (`4110`).
 pub fn dispose_fixed_asset(
     ws: &BooksWorkspace,
-    req: DisposeFixedAssetRequest,
+    req: impl Into<DisposeFixedAssetV2Request>,
+) -> ErpResult<AssetDisposalRecord> {
+    dispose_fixed_asset_v2(ws, req.into())
+}
+
+/// Concrete-typed v2 disposal entry point supporting partial herd culling and safe opt-in
+/// disposal-year depreciation.
+pub fn dispose_fixed_asset_v2(
+    ws: &BooksWorkspace,
+    req: DisposeFixedAssetV2Request,
 ) -> ErpResult<AssetDisposalRecord> {
     let actor = req
         .sign_off
@@ -903,13 +1609,13 @@ pub fn dispose_fixed_asset(
         }
     }
 
-    let asset = list_fixed_assets(ws)?
+    let mut asset = list_fixed_assets(ws)?
         .into_iter()
         .find(|a| a.asset_id == req.asset_id.trim())
         .ok_or_else(|| {
             ErpError::NotFound(format!("fixed asset '{}' not found", req.asset_id))
         })?;
-    if asset.disposal.is_some() {
+    if asset.disposal.is_some() || asset.status == "disposed" {
         return Err(ErpError::Validation(format!(
             "fixed asset '{}' has already been disposed",
             asset.asset_id
@@ -931,8 +1637,178 @@ pub fn dispose_fixed_asset(
         ));
     }
 
+    // Validate optional partial herd culling head count.
+    let (is_partial, pro_rata_frac, culled_head_count) = match req.culled_head_count {
+        Some(culled) => {
+            if culled == 0 {
+                return Err(ErpError::Validation(
+                    "culled_head_count must be positive".into(),
+                ));
+            }
+            let rem = asset.remaining_head_count.ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "fixed asset '{}' does not track head_count; omit culled_head_count for full disposal",
+                    asset.asset_id
+                ))
+            })?;
+            if culled > rem {
+                return Err(ErpError::Validation(format!(
+                    "culled_head_count ({culled}) exceeds remaining head_count ({rem}) on '{}'",
+                    asset.asset_id
+                )));
+            }
+            if culled < rem {
+                (true, Decimal::from(culled) / Decimal::from(rem), Some(culled))
+            } else {
+                (false, Decimal::ONE, Some(culled))
+            }
+        }
+        None => (false, Decimal::ONE, asset.remaining_head_count),
+    };
+
+    // Safe disposal-year depreciation (T5): ONLY runs when explicitly opted in on V2 AND
+    // depreciation for `disposal_date.year()` has NOT already been posted on this asset!
+    let mut disposal_year_depr_posted = Decimal::ZERO;
+    let disposal_year = req.disposal_date.year();
+    if req.auto_post_disposal_year_depreciation
+        && !is_partial
+        && !asset.depreciated_tax_years.contains(&disposal_year)
+        && !matches!(
+            asset.livestock_class,
+            LivestockClass::RaisedBreeding | LivestockClass::FeederResale
+        )
+    {
+        let all_assets = list_fixed_assets(ws)?;
+        let use_mq = is_mid_quarter_convention_triggered(&all_assets, asset.in_service_date.year());
+        let (s179, bonus, reg, rec_yr, conv) = compute_asset_year_depreciation_detailed(
+            &asset,
+            disposal_year,
+            asset.accumulated_depreciation,
+            Some(req.disposal_date),
+            use_mq,
+            None,
+            ccy,
+        );
+        let disp_depr = round_ccy(s179 + bonus + reg, ccy);
+        if disp_depr > Decimal::ZERO {
+            let depr_acct = ensure_role_account(
+                ws,
+                &req.sign_off,
+                AccountRole::Depreciation,
+                accounts::DEPRECIATION_EXPENSE,
+                "Depreciation Expense",
+                AccountType::Expense,
+                Some("Form 4562 / Schedule C Line 13 / Schedule F Line 14"),
+            )?;
+            let accum_acct = ensure_role_account(
+                ws,
+                &req.sign_off,
+                AccountRole::ContraAsset,
+                accounts::ACCUMULATED_DEPRECIATION,
+                "Accumulated Depreciation",
+                AccountType::ContraAsset,
+                Some("Form 4562 Accumulated Depreciation"),
+            )?;
+            let mut dims = DimensionTags::new()
+                .with_tax_line_hint("Form 4562 Disposal-Year Depreciation")
+                .with_custom("asset_id", &asset.asset_id)
+                .with_custom("depreciation_method", asset.method.label())
+                .with_custom("convention", conv)
+                .with_custom("tax_year", disposal_year.to_string());
+            if let Some(ref ent) = asset.enterprise_tag {
+                dims = dims.with_enterprise(ent.clone());
+            }
+            let memo = format!(
+                "TY{} disposal-year depreciation ({} yr {} {}) — {} [{}]",
+                disposal_year,
+                asset.method.label(),
+                rec_yr,
+                conv,
+                asset.name,
+                asset.asset_id
+            );
+            let disp_run_id = format!("DISP-{did}");
+            let mut disp_je_id = None;
+            if req.post_to_ledger {
+                let entry = JournalEntry {
+                    id: format!("DEPR-{disp_run_id}"),
+                    company: ws.company().clone(),
+                    posting_date: req.disposal_date,
+                    document_date: req.disposal_date,
+                    period: FiscalPeriod::from_date(req.disposal_date),
+                    reference: format!("DEPR-DISP:{}:{}", asset.asset_id, did),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit(depr_acct, disp_depr, ccy, memo.clone())
+                            .with_dimensions(dims.clone()),
+                        JournalLine::credit(accum_acct, disp_depr, ccy, memo)
+                            .with_dimensions(dims),
+                    ],
+                    posted_by: actor.id.clone(),
+                };
+                let engine = build_finance_engine(ws)?;
+                let posted = engine.post_journal(ws.store(), &actor, entry)?;
+                disp_je_id = Some(posted.entry.id);
+            }
+            let ending_accum = round_ccy(asset.accumulated_depreciation + disp_depr, ccy);
+            let run_res = DepreciationRunResult {
+                run_id: disp_run_id.clone(),
+                tax_year: disposal_year,
+                posting_date: req.disposal_date,
+                idempotent_replay: false,
+                journal_entry_id: disp_je_id,
+                total_depreciation: disp_depr,
+                total_bonus_depreciation: bonus,
+                section_179_carryforward: Decimal::ZERO,
+                mid_quarter_triggered: use_mq,
+                lines: vec![DepreciationLineSummary {
+                    asset_id: asset.asset_id.clone(),
+                    asset_name: asset.name.clone(),
+                    method: asset.method,
+                    recovery_year: rec_yr,
+                    section_179_amount: s179,
+                    bonus_depreciation_amount: bonus,
+                    regular_depreciation: reg,
+                    total_depreciation: disp_depr,
+                    section_179_carryforward: Decimal::ZERO,
+                    convention: conv.to_string(),
+                    ending_accumulated_depreciation: ending_accum,
+                    ending_adjusted_basis: round_ccy(asset.cost_basis - ending_accum, ccy),
+                    enterprise_tag: asset.enterprise_tag.clone(),
+                }],
+            };
+            let depr_ev = EventEnvelope::new(
+                ws.company().clone(),
+                None,
+                &actor.id,
+                BOOKS_WRITER_ID,
+                "books_depreciation_run",
+                &disp_run_id,
+                "books.depreciation_posted",
+                serde_json::to_value(&run_res)?,
+            )
+            .with_occurred_at(date_to_utc(req.disposal_date));
+            ws.store().append(&[depr_ev])?;
+            asset.accumulated_depreciation = ending_accum;
+            asset.depreciated_tax_years.push(disposal_year);
+            disposal_year_depr_posted = disp_depr;
+        }
+    }
+
+    let disposed_cost_basis = if is_partial {
+        round_ccy(asset.cost_basis * pro_rata_frac, ccy)
+    } else {
+        asset.cost_basis
+    };
+    let disposed_accum_depr = if is_partial {
+        round_ccy(asset.accumulated_depreciation * pro_rata_frac, ccy)
+    } else {
+        asset.accumulated_depreciation
+    };
+
     let net_proceeds = round_ccy(sale_proceeds - disposal_costs, ccy);
-    let adjusted_basis = round_ccy(asset.cost_basis - asset.accumulated_depreciation, ccy);
+    let adjusted_basis = round_ccy(disposed_cost_basis - disposed_accum_depr, ccy);
     let total_gain_loss = round_ccy(net_proceeds - adjusted_basis, ccy);
     let holding_months = full_months_between(asset.in_service_date, req.disposal_date);
     let required_1231_months = match asset.livestock_class {
@@ -965,7 +1841,7 @@ pub fn dispose_fixed_asset(
                     .to_string(),
             )
         } else if total_gain_loss > Decimal::ZERO {
-            let recapture = total_gain_loss.min(asset.accumulated_depreciation);
+            let recapture = total_gain_loss.min(disposed_accum_depr);
             let excess = total_gain_loss - recapture;
             if is_long_term_1231 {
                 let (part, cls) = if recapture > Decimal::ZERO && excess > Decimal::ZERO {
@@ -1025,45 +1901,69 @@ pub fn dispose_fixed_asset(
     let mut journal_entry_id = None;
     if req.post_to_ledger
         && (net_proceeds != Decimal::ZERO
-            || asset.cost_basis != Decimal::ZERO
-            || asset.accumulated_depreciation != Decimal::ZERO)
+            || disposed_cost_basis != Decimal::ZERO
+            || disposed_accum_depr != Decimal::ZERO)
     {
-        ensure_system_books_account(
+        let accum_acct = ensure_role_account(
             ws,
             &req.sign_off,
-            accounts::FIXED_ASSETS,
-            "Property, Plant & Equipment",
-            AccountType::Asset,
-            AccountRole::Other,
-            Some("Form 4562 Fixed Assets"),
-        )?;
-        ensure_system_books_account(
-            ws,
-            &req.sign_off,
+            AccountRole::ContraAsset,
             accounts::ACCUMULATED_DEPRECIATION,
             "Accumulated Depreciation",
             AccountType::ContraAsset,
-            AccountRole::Other,
             Some("Form 4562 Accumulated Depreciation"),
         )?;
-        ensure_system_books_account(
+        let sec1231_acct = ensure_role_account(
             ws,
             &req.sign_off,
-            GAIN_ON_ASSET_DISPOSAL_ACCOUNT,
-            "Gain on Disposal of Assets (Form 4797)",
+            AccountRole::Form4797Sec1231,
+            small_biz_accounts::FORM_4797_SEC_1231_GAIN_LOSS,
+            "Form 4797 Part I — Sec. 1231 Capital Gain / (Loss)",
             AccountType::Revenue,
-            AccountRole::Revenue,
-            Some("Form 4797 Gain"),
+            Some("Form 4797 Part I"),
         )?;
-        ensure_system_books_account(
+        let sec1245_acct = ensure_role_account(
             ws,
             &req.sign_off,
-            LOSS_ON_ASSET_DISPOSAL_ACCOUNT,
-            "Loss on Disposal of Assets (Form 4797)",
-            AccountType::Expense,
-            AccountRole::Expense,
-            Some("Form 4797 Loss"),
+            AccountRole::Form4797Sec1245,
+            small_biz_accounts::FORM_4797_SEC_1245_RECAPTURE,
+            "Form 4797 Part III — Sec. 1245 Ordinary Recapture",
+            AccountType::Revenue,
+            Some("Form 4797 Part III"),
         )?;
+        if asset.livestock_class == LivestockClass::FeederResale {
+            ensure_system_books_account(
+                ws,
+                &req.sign_off,
+                FEEDER_LIVESTOCK_SALES_ACCOUNT,
+                "Livestock Sales (Market / Feeder)",
+                AccountType::Revenue,
+                AccountRole::Revenue,
+                Some("Schedule F Part I Line 1"),
+            )?;
+        }
+        if total_gain_loss > Decimal::ZERO && total_gain_loss > sec1245 + sec1231 {
+            ensure_system_books_account(
+                ws,
+                &req.sign_off,
+                GAIN_ON_ASSET_DISPOSAL_ACCOUNT,
+                "Gain on Disposal of Assets (Form 4797)",
+                AccountType::Revenue,
+                AccountRole::Revenue,
+                Some("Form 4797 Gain"),
+            )?;
+        }
+        if total_gain_loss < Decimal::ZERO {
+            ensure_system_books_account(
+                ws,
+                &req.sign_off,
+                LOSS_ON_ASSET_DISPOSAL_ACCOUNT,
+                "Loss on Disposal of Assets (Form 4797)",
+                AccountType::Expense,
+                AccountRole::Expense,
+                Some("Form 4797 Loss"),
+            )?;
+        }
 
         let catalog = load_accounts_catalog(ws)?;
         let proceeds_acct = require_active_account(&catalog, &req.proceeds_account)?;
@@ -1100,22 +2000,22 @@ pub fn dispose_fixed_asset(
                 .with_dimensions(dims.clone()),
             );
         }
-        if asset.accumulated_depreciation > Decimal::ZERO {
+        if disposed_accum_depr > Decimal::ZERO {
             je_lines.push(
                 JournalLine::debit(
-                    accounts::ACCUMULATED_DEPRECIATION,
-                    asset.accumulated_depreciation,
+                    accum_acct,
+                    disposed_accum_depr,
                     ccy,
                     format!("Clear accumulated depreciation — {}", asset.asset_id),
                 )
                 .with_dimensions(dims.clone()),
             );
         }
-        if asset.cost_basis > Decimal::ZERO {
+        if disposed_cost_basis > Decimal::ZERO {
             je_lines.push(
                 JournalLine::credit(
                     asset.asset_account.clone(),
-                    asset.cost_basis,
+                    disposed_cost_basis,
                     ccy,
                     format!("Remove cost basis — {}", asset.asset_id),
                 )
@@ -1123,15 +2023,52 @@ pub fn dispose_fixed_asset(
             );
         }
         if total_gain_loss > Decimal::ZERO {
-            je_lines.push(
-                JournalLine::credit(
-                    GAIN_ON_ASSET_DISPOSAL_ACCOUNT,
-                    total_gain_loss,
-                    ccy,
-                    format!("{classification} — {}", asset.name),
-                )
-                .with_dimensions(dims),
-            );
+            if asset.livestock_class == LivestockClass::FeederResale {
+                je_lines.push(
+                    JournalLine::credit(
+                        FEEDER_LIVESTOCK_SALES_ACCOUNT,
+                        total_gain_loss,
+                        ccy,
+                        format!("{classification} — {}", asset.name),
+                    )
+                    .with_dimensions(dims),
+                );
+            } else {
+                if sec1245 > Decimal::ZERO {
+                    je_lines.push(
+                        JournalLine::credit(
+                            sec1245_acct,
+                            sec1245,
+                            ccy,
+                            format!("Form 4797 Part III Sec. 1245 Recapture — {}", asset.name),
+                        )
+                        .with_dimensions(dims.clone()),
+                    );
+                }
+                if sec1231 > Decimal::ZERO {
+                    je_lines.push(
+                        JournalLine::credit(
+                            sec1231_acct,
+                            sec1231,
+                            ccy,
+                            format!("Form 4797 Part I Sec. 1231 Capital Gain — {}", asset.name),
+                        )
+                        .with_dimensions(dims.clone()),
+                    );
+                }
+                let short_term_rem = round_ccy(total_gain_loss - sec1245 - sec1231, ccy);
+                if short_term_rem > Decimal::ZERO {
+                    je_lines.push(
+                        JournalLine::credit(
+                            GAIN_ON_ASSET_DISPOSAL_ACCOUNT,
+                            short_term_rem,
+                            ccy,
+                            format!("{classification} — {}", asset.name),
+                        )
+                        .with_dimensions(dims),
+                    );
+                }
+            }
         } else if total_gain_loss < Decimal::ZERO {
             je_lines.push(
                 JournalLine::debit(
@@ -1172,8 +2109,8 @@ pub fn dispose_fixed_asset(
         disposal_date: req.disposal_date,
         holding_months,
         is_long_term_1231,
-        cost_basis: asset.cost_basis,
-        accumulated_depreciation: asset.accumulated_depreciation,
+        cost_basis: disposed_cost_basis,
+        accumulated_depreciation: disposed_accum_depr,
         adjusted_basis,
         sale_proceeds,
         disposal_costs,
@@ -1184,6 +2121,9 @@ pub fn dispose_fixed_asset(
         ordinary_gain_loss: ordinary,
         form_4797_part: part,
         form_classification: classification,
+        culled_head_count,
+        is_partial_disposal: is_partial,
+        disposal_year_depreciation_posted: disposal_year_depr_posted,
         journal_entry_id,
         notes: req.notes.trim().to_string(),
     };
@@ -1200,6 +2140,14 @@ pub fn dispose_fixed_asset(
     )
     .with_occurred_at(date_to_utc(req.disposal_date));
     ws.store().append(&[ev])?;
+
+    if ws.tenant_db().is_some() {
+        if let Ok(updated) = list_fixed_assets(ws) {
+            if let Some(a) = updated.into_iter().find(|x| x.asset_id == asset.asset_id) {
+                sync_fixed_asset_to_master(ws, &a);
+            }
+        }
+    }
     Ok(record)
 }
 
@@ -1213,7 +2161,8 @@ pub fn list_fixed_assets(ws: &BooksWorkspace) -> ErpResult<Vec<FixedAsset>> {
     reg_events.sort_by_key(|ev| ev.seq);
 
     let mut map: BTreeMap<String, FixedAsset> = BTreeMap::new();
-    let mut disposals: BTreeMap<String, AssetDisposalRecord> = BTreeMap::new();
+    let mut full_disposals: BTreeMap<String, AssetDisposalRecord> = BTreeMap::new();
+    let mut partial_disposals: BTreeMap<String, Vec<AssetDisposalRecord>> = BTreeMap::new();
     for ev in reg_events {
         match ev.event_type.as_str() {
             "books.fixed_asset_registered" => {
@@ -1230,6 +2179,11 @@ pub fn list_fixed_assets(ws: &BooksWorkspace) -> ErpResult<Vec<FixedAsset>> {
                         method: p.method,
                         useful_life_months: p.useful_life_months,
                         section_179_election: p.section_179_election,
+                        bonus_depreciation_elected: p.bonus_depreciation_elected,
+                        bonus_depreciation_rate_override: p.bonus_depreciation_rate_override,
+                        is_real_property: p.is_real_property,
+                        head_count: p.head_count,
+                        remaining_head_count: p.head_count,
                         livestock_class: p.livestock_class,
                         asset_account: p.asset_account,
                         enterprise_tag: p.enterprise_tag,
@@ -1241,12 +2195,20 @@ pub fn list_fixed_assets(ws: &BooksWorkspace) -> ErpResult<Vec<FixedAsset>> {
                         status: "active".to_string(),
                         acquisition_journal_id: p.acquisition_journal_id,
                         disposal: None,
+                        partial_disposals: vec![],
                     },
                 );
             }
             "books.fixed_asset_disposed" => {
                 let d: AssetDisposalRecord = serde_json::from_value(ev.payload)?;
-                disposals.insert(d.asset_id.clone(), d);
+                if d.is_partial_disposal {
+                    partial_disposals
+                        .entry(d.asset_id.clone())
+                        .or_default()
+                        .push(d);
+                } else {
+                    full_disposals.insert(d.asset_id.clone(), d);
+                }
             }
             _ => {}
         }
@@ -1272,15 +2234,32 @@ pub fn list_fixed_assets(ws: &BooksWorkspace) -> ErpResult<Vec<FixedAsset>> {
         }
     }
 
+    let ccy = ws.currency();
     for asset in map.values_mut() {
         asset.depreciated_tax_years.sort();
-        if let Some(d) = disposals.remove(&asset.asset_id) {
+        if let Some(partials) = partial_disposals.remove(&asset.asset_id) {
+            for p in &partials {
+                asset.cost_basis = round_ccy((asset.cost_basis - p.cost_basis).max(Decimal::ZERO), ccy);
+                asset.accumulated_depreciation = round_ccy(
+                    (asset.accumulated_depreciation - p.accumulated_depreciation).max(Decimal::ZERO),
+                    ccy,
+                );
+                if let (Some(rem), Some(culled)) = (asset.remaining_head_count, p.culled_head_count) {
+                    asset.remaining_head_count = Some(rem.saturating_sub(culled));
+                }
+            }
+            asset.partial_disposals = partials;
+        }
+        if let Some(d) = full_disposals.remove(&asset.asset_id) {
             asset.status = "disposed".to_string();
             asset.net_book_value = Decimal::ZERO;
+            if asset.remaining_head_count.is_some() {
+                asset.remaining_head_count = Some(0);
+            }
             asset.disposal = Some(d);
         } else {
             asset.net_book_value =
-                round_ccy(asset.cost_basis - asset.accumulated_depreciation, ws.currency());
+                round_ccy((asset.cost_basis - asset.accumulated_depreciation).max(Decimal::ZERO), ccy);
         }
     }
 
@@ -1309,6 +2288,14 @@ pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Fix
         }
     }
 
+    let mut mq_by_year: BTreeMap<i32, bool> = BTreeMap::new();
+    for asset in &assets {
+        let yr = asset.in_service_date.year();
+        mq_by_year
+            .entry(yr)
+            .or_insert_with(|| is_mid_quarter_convention_triggered(&assets, yr));
+    }
+
     let ccy = ws.currency();
     let mut rows = Vec::new();
     let mut form_4797_disposals = Vec::new();
@@ -1324,7 +2311,8 @@ pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Fix
         if asset.in_service_date.year() > tax_year {
             continue;
         }
-        let disp_year = asset.disposal.as_ref().map(|d| d.disposal_date.year());
+        let disp_date = asset.disposal.as_ref().map(|d| d.disposal_date);
+        let disp_year = disp_date.map(|d| d.year());
         if disp_year.is_some_and(|dy| dy < tax_year) {
             continue;
         }
@@ -1339,16 +2327,29 @@ pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Fix
         {
             Some(posted_amt) => (*posted_amt, true),
             None => {
-                let (s179, reg, _) =
-                    compute_asset_year_depreciation(&asset, tax_year, beg_accum, disp_year, ccy);
-                (round_ccy(s179 + reg, ccy), false)
+                let use_mq = mq_by_year
+                    .get(&asset.in_service_date.year())
+                    .copied()
+                    .unwrap_or(false);
+                let (s179, bonus, reg, _, _) = compute_asset_year_depreciation_detailed(
+                    &asset, tax_year, beg_accum, disp_date, use_mq, None, ccy,
+                );
+                (round_ccy(s179 + bonus + reg, ccy), false)
             }
         };
 
         let end_accum = round_ccy(beg_accum + cy_depr, ccy);
-        let adj_basis = round_ccy(asset.cost_basis - end_accum, ccy);
+        let adj_basis = round_ccy((asset.cost_basis - end_accum).max(Decimal::ZERO), ccy);
         let disposed_this_year = disp_year == Some(tax_year);
 
+        for pd in &asset.partial_disposals {
+            if pd.disposal_date.year() == tax_year {
+                total_1245 += pd.section_1245_recapture;
+                total_1231 += pd.section_1231_gain_loss;
+                total_ord += pd.ordinary_gain_loss;
+                form_4797_disposals.push(pd.clone());
+            }
+        }
         if let Some(d) = asset.disposal.clone()
             && disposed_this_year
         {
@@ -1684,40 +2685,58 @@ pub fn register_loan(ws: &BooksWorkspace, req: RegisterLoanRequest) -> ErpResult
         }
     }
 
-    let liab_code_str = req
+    let resolved_liab_code = if let Some(explicit) = req
         .liability_account
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(match req.loan_kind {
-            LoanKind::TermLoan => accounts::LOANS_PAYABLE,
-            LoanKind::OperatingLoc => accounts::OPERATING_LOC,
-        });
-
-    match liab_code_str {
-        accounts::LOANS_PAYABLE => ensure_system_books_account(
-            ws,
-            &req.sign_off,
-            accounts::LOANS_PAYABLE,
-            "Notes & Loans Payable",
-            AccountType::Liability,
-            AccountRole::Other,
-            Some("Balance Sheet Term Debt"),
-        )?,
-        accounts::OPERATING_LOC => ensure_system_books_account(
-            ws,
-            &req.sign_off,
-            accounts::OPERATING_LOC,
-            "Operating Line of Credit",
-            AccountType::Liability,
-            AccountRole::Other,
-            Some("Balance Sheet Revolving Operating LOC"),
-        )?,
-        _ => {}
-    }
+    {
+        match explicit {
+            accounts::LOANS_PAYABLE => ensure_role_account(
+                ws,
+                &req.sign_off,
+                AccountRole::LoanPayable,
+                accounts::LOANS_PAYABLE,
+                "Notes & Loans Payable",
+                AccountType::Liability,
+                Some("Balance Sheet Term Debt"),
+            )?,
+            accounts::OPERATING_LOC => ensure_role_account(
+                ws,
+                &req.sign_off,
+                AccountRole::OperatingLoc,
+                accounts::OPERATING_LOC,
+                "Operating Line of Credit",
+                AccountType::Liability,
+                Some("Balance Sheet Revolving Operating LOC"),
+            )?,
+            other => AccountCode::from(other),
+        }
+    } else {
+        match req.loan_kind {
+            LoanKind::TermLoan => ensure_role_account(
+                ws,
+                &req.sign_off,
+                AccountRole::LoanPayable,
+                accounts::LOANS_PAYABLE,
+                "Notes & Loans Payable",
+                AccountType::Liability,
+                Some("Balance Sheet Term Debt"),
+            )?,
+            LoanKind::OperatingLoc => ensure_role_account(
+                ws,
+                &req.sign_off,
+                AccountRole::OperatingLoc,
+                accounts::OPERATING_LOC,
+                "Operating Line of Credit",
+                AccountType::Liability,
+                Some("Balance Sheet Revolving Operating LOC"),
+            )?,
+        }
+    };
 
     let catalog = load_accounts_catalog(ws)?;
-    let liab_acct = require_active_account(&catalog, liab_code_str)?;
+    let liab_acct = require_active_account(&catalog, resolved_liab_code.as_str())?;
     if liab_acct.account_type != AccountType::Liability {
         return Err(ErpError::Validation(format!(
             "loan liability_account '{}' must be a Liability account",
@@ -1802,7 +2821,7 @@ pub fn register_loan(ws: &BooksWorkspace, req: RegisterLoanRequest) -> ErpResult
     .with_occurred_at(date_to_utc(req.origination_date));
     ws.store().append(&[ev])?;
 
-    Ok(LoanRecord {
+    let loan_rec = LoanRecord {
         loan_id: payload.loan_id,
         loan_kind: payload.loan_kind,
         lender_name: payload.lender_name,
@@ -1823,7 +2842,67 @@ pub fn register_loan(ws: &BooksWorkspace, req: RegisterLoanRequest) -> ErpResult
         enterprise_tag: payload.enterprise_tag,
         notes: payload.notes,
         status: "active".to_string(),
-    })
+    };
+    sync_loan_to_master(ws, &loan_rec);
+    Ok(loan_rec)
+}
+
+fn is_mortgage_loan(loan: &LoanRecord) -> bool {
+    let text = format!("{} {} {}", loan.loan_id, loan.lender_name, loan.notes).to_ascii_lowercase();
+    text.contains("mortgage") || text.contains("real estate") || text.contains("land loan")
+}
+
+fn sync_loan_to_master(ws: &BooksWorkspace, loan: &LoanRecord) {
+    let Some(tenant_db) = ws.tenant_db() else {
+        return;
+    };
+    let int_role = if is_mortgage_loan(loan) {
+        AccountRole::MortgageInterest
+    } else {
+        AccountRole::LoanInterest
+    };
+    let interest_acct = resolve_account_by_role(ws, int_role, accounts::INTEREST_EXPENSE)
+        .unwrap_or_else(|_| AccountCode::from(accounts::INTEREST_EXPENSE));
+    let rec = MasterLoanRecord {
+        id: loan.loan_id.clone(),
+        company: ws.company().clone(),
+        lender_vendor_id: None,
+        name: format!("{} ({})", loan.lender_name, loan.loan_id),
+        kind: match loan.loan_kind {
+            LoanKind::TermLoan => MasterLoanKind::TermLoan,
+            LoanKind::OperatingLoc => MasterLoanKind::OperatingLoc,
+        },
+        liability_account: loan.liability_account.clone(),
+        interest_expense_account: interest_acct,
+        original_principal: loan.original_principal,
+        current_balance: loan.current_principal_balance,
+        credit_limit: loan.credit_limit,
+        annual_interest_rate_pct: loan.apr_percent,
+        origination_date: loan.origination_date,
+        maturity_date: Some(loan.maturity_date),
+        payment_frequency: match loan.payment_frequency {
+            PaymentFrequency::Monthly => MasterPaymentFrequency::Monthly,
+            PaymentFrequency::Quarterly => MasterPaymentFrequency::Quarterly,
+            PaymentFrequency::SemiAnnual => MasterPaymentFrequency::SemiAnnual,
+            PaymentFrequency::Annual => MasterPaymentFrequency::Annual,
+        },
+        status: if loan.status == "paid_off" {
+            MasterLoanStatus::PaidOff
+        } else {
+            MasterLoanStatus::Active
+        },
+    };
+    let _ = tenant_db.with_writer_tx(|tx| {
+        match MasterStore::get::<MasterLoanRecord>(tx, &rec.id)? {
+            Some(existing) => {
+                let _ = MasterStore::update(tx, &rec, existing.version)?;
+            }
+            None => {
+                let _ = MasterStore::create(tx, &rec)?;
+            }
+        }
+        Ok(())
+    });
 }
 
 /// Records an Operating LOC / loan draw (`Dr 1100 Bank / Cr 2310 Operating LOC`), explicitly tagged
@@ -1933,6 +3012,13 @@ pub fn record_loan_draw(ws: &BooksWorkspace, req: RecordLoanDrawRequest) -> ErpR
     )
     .with_occurred_at(date_to_utc(req.date));
     ws.store().append(&[ev])?;
+    if ws.tenant_db().is_some() {
+        if let Ok(updated) = list_loans(ws) {
+            if let Some(l) = updated.into_iter().find(|x| x.loan_id == rec.loan_id) {
+                sync_loan_to_master(ws, &l);
+            }
+        }
+    }
     Ok(rec)
 }
 
@@ -2060,15 +3146,35 @@ pub fn record_loan_payment(
         )));
     }
 
-    ensure_system_books_account(
-        ws,
-        &req.sign_off,
-        accounts::INTEREST_EXPENSE,
-        "Interest Expense",
-        AccountType::Expense,
-        AccountRole::Expense,
-        Some("Schedule C Line 16 / Schedule F Line 21 Interest"),
-    )?;
+    let interest_acct = if is_mortgage_loan(&loan) {
+        let catalog_check = load_accounts_catalog(ws)?;
+        if let Some(m_acct) = catalog_check
+            .values()
+            .find(|a| a.active && a.role == AccountRole::MortgageInterest)
+        {
+            m_acct.code.clone()
+        } else {
+            ensure_role_account(
+                ws,
+                &req.sign_off,
+                AccountRole::LoanInterest,
+                accounts::INTEREST_EXPENSE,
+                "Interest Expense",
+                AccountType::Expense,
+                Some("Schedule C Line 16 / Schedule F Line 21 Interest"),
+            )?
+        }
+    } else {
+        ensure_role_account(
+            ws,
+            &req.sign_off,
+            AccountRole::LoanInterest,
+            accounts::INTEREST_EXPENSE,
+            "Interest Expense",
+            AccountType::Expense,
+            Some("Schedule C Line 16 / Schedule F Line 21 Interest"),
+        )?
+    };
 
     let catalog = load_accounts_catalog(ws)?;
     let pay_acct = require_active_account(&catalog, &req.pay_from_account)?;
@@ -2088,7 +3194,11 @@ pub fn record_loan_payment(
         .with_custom("cash_flow_activity", "financing")
         .with_custom("loan_id", &loan.loan_id);
     let mut int_dims = DimensionTags::new()
-        .with_tax_line_hint("Schedule C Line 16 / Schedule F Line 21 Interest Expense")
+        .with_tax_line_hint(if is_mortgage_loan(&loan) {
+            "Schedule F Line 21a / Mortgage Interest Paid to Banks"
+        } else {
+            "Schedule C Line 16 / Schedule F Line 21b Operating Interest"
+        })
         .with_custom("loan_id", &loan.loan_id);
     if let Some(ref ent) = loan.enterprise_tag {
         princ_dims = princ_dims.with_enterprise(ent.clone());
@@ -2110,7 +3220,7 @@ pub fn record_loan_payment(
     if interest > Decimal::ZERO {
         je_lines.push(
             JournalLine::debit(
-                accounts::INTEREST_EXPENSE,
+                interest_acct,
                 interest,
                 ccy,
                 format!("Interest expense — {} ({})", loan.loan_id, pid),
@@ -2166,9 +3276,69 @@ pub fn record_loan_payment(
     )
     .with_occurred_at(date_to_utc(req.date));
     ws.store().append(&[ev])?;
+    if ws.tenant_db().is_some() {
+        if let Ok(updated) = list_loans(ws) {
+            if let Some(l) = updated.into_iter().find(|x| x.loan_id == rec.loan_id) {
+                sync_loan_to_master(ws, &l);
+            }
+        }
+    }
     Ok(rec)
 }
 
+/// Lists all recorded loan draw events (optionally filtered to a single `loan_id` or `tax_year`).
+pub fn list_loan_draws(
+    ws: &BooksWorkspace,
+    loan_id: Option<&str>,
+    tax_year: Option<i32>,
+) -> ErpResult<Vec<LoanDrawRecord>> {
+    let mut events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_loan".to_string()),
+        event_type: Some("books.loan_drawn".to_string()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq);
+    let mut out = Vec::new();
+    for ev in events {
+        let rec: LoanDrawRecord = serde_json::from_value(ev.payload)?;
+        if loan_id.is_some_and(|id| rec.loan_id != id) {
+            continue;
+        }
+        if tax_year.is_some_and(|yr| rec.date.year() != yr) {
+            continue;
+        }
+        out.push(rec);
+    }
+    Ok(out)
+}
+
+/// Lists all recorded loan payment events (optionally filtered to a single `loan_id` or `tax_year`).
+pub fn list_loan_payments(
+    ws: &BooksWorkspace,
+    loan_id: Option<&str>,
+    tax_year: Option<i32>,
+) -> ErpResult<Vec<LoanPaymentRecord>> {
+    let mut events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_loan".to_string()),
+        event_type: Some("books.loan_payment_recorded".to_string()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq);
+    let mut out = Vec::new();
+    for ev in events {
+        let rec: LoanPaymentRecord = serde_json::from_value(ev.payload)?;
+        if loan_id.is_some_and(|id| rec.loan_id != id) {
+            continue;
+        }
+        if tax_year.is_some_and(|yr| rec.date.year() != yr) {
+            continue;
+        }
+        out.push(rec);
+    }
+    Ok(out)
+}
 /// Computes an exact level-payment amortization schedule for a [`LoanRecord`], settling the
 /// final payment to an exact `$0.00` ending balance with zero penny drift.
 pub fn amortization_schedule(loan: &LoanRecord) -> ErpResult<Vec<AmortizationRow>> {
@@ -3107,6 +4277,115 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
     })
 }
 
+/// Single recipient row formatted for IRS IRIS CSV bulk upload (1099-NEC / 1099-MISC).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Iris1099Row {
+    pub tax_year: i32,
+    pub form_type: String,
+    pub recipient_vendor_id: String,
+    pub recipient_legal_name: String,
+    pub recipient_tin: String,
+    pub recipient_address: String,
+    pub box_1_amount: String,
+    pub w9_on_file: bool,
+}
+
+/// IRS IRIS 1099-NEC / 1099-MISC CSV bulk-filing export package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Form1099IrisExport {
+    pub tax_year: i32,
+    pub payer_legal_name: String,
+    pub payer_tin: String,
+    pub nec_count: usize,
+    pub misc_count: usize,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_1099_nec: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_1099_misc_rent: Decimal,
+    pub missing_w9_vendor_ids: Vec<String>,
+    pub rows: Vec<Iris1099Row>,
+    pub csv_content: String,
+}
+
+/// Builds an IRS IRIS bulk CSV export payload for all reportable 1099-NEC & 1099-MISC vendors.
+pub fn build_1099_iris_export(
+    ws: &BooksWorkspace,
+    tax_year: i32,
+) -> ErpResult<Form1099IrisExport> {
+    let summary = compute_1099_summary(ws, tax_year)?;
+    let profiles = list_vendor_tax_profiles(ws)?;
+    let addr_by_id: BTreeMap<String, String> = profiles
+        .into_iter()
+        .map(|p| (p.vendor_id, p.address.unwrap_or_default()))
+        .collect();
+
+    let payer_name = ws.meta().legal_name.clone();
+    let payer_tin = ws.meta().tax_id.clone().unwrap_or_default();
+
+    let mut rows = Vec::new();
+    let mut missing_w9 = Vec::new();
+    let mut csv = String::from(
+        "TaxYear,FormType,PayerName,PayerTIN,RecipientVendorId,RecipientName,RecipientTIN,RecipientAddress,Box1Amount,W9OnFile\n",
+    );
+
+    let esc = |s: &str| -> String {
+        if s.contains(',') || s.contains('"') || s.contains('\n') {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_string()
+        }
+    };
+
+    for (form_code, list) in [
+        ("1099-NEC", &summary.nec_vendors),
+        ("1099-MISC", &summary.misc_rent_vendors),
+    ] {
+        for v in list {
+            if !v.w9_on_file {
+                missing_w9.push(v.vendor_id.clone());
+            }
+            let addr = addr_by_id.get(&v.vendor_id).cloned().unwrap_or_default();
+            let amt_str = format!("{:.2}", v.reportable_amount);
+            csv.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{}\n",
+                tax_year,
+                form_code,
+                esc(&payer_name),
+                esc(&payer_tin),
+                esc(&v.vendor_id),
+                esc(&v.legal_name),
+                esc(&v.tin_or_ein),
+                esc(&addr),
+                amt_str,
+                v.w9_on_file
+            ));
+            rows.push(Iris1099Row {
+                tax_year,
+                form_type: form_code.to_string(),
+                recipient_vendor_id: v.vendor_id.clone(),
+                recipient_legal_name: v.legal_name.clone(),
+                recipient_tin: v.tin_or_ein.clone(),
+                recipient_address: addr,
+                box_1_amount: amt_str,
+                w9_on_file: v.w9_on_file,
+            });
+        }
+    }
+
+    Ok(Form1099IrisExport {
+        tax_year,
+        payer_legal_name: payer_name,
+        payer_tin,
+        nec_count: summary.nec_vendors.len(),
+        misc_count: summary.misc_rent_vendors.len(),
+        total_1099_nec: summary.total_1099_nec,
+        total_1099_misc_rent: summary.total_1099_misc_rent,
+        missing_w9_vendor_ids: missing_w9,
+        rows,
+        csv_content: csv,
+    })
+}
+
 fn text_indicates_1099k_processor(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     low.contains("paypal")
@@ -3219,9 +4498,29 @@ mod tests {
 
     #[test]
     fn macrs_tables_sum_to_exact_100_percent() {
-        for table in [MACRS_5_HY, MACRS_7_HY, MACRS_10_HY, MACRS_15_HY, MACRS_20_HY] {
+        for table in [
+            MACRS_3_HY,
+            MACRS_5_HY,
+            MACRS_7_HY,
+            MACRS_10_HY,
+            MACRS_15_HY,
+            MACRS_20_HY,
+        ] {
             let sum: Decimal = table.iter().map(|s| dec(s)).sum();
-            assert_eq!(sum, Decimal::ONE, "MACRS table must sum to exactly 1.0");
+            assert_eq!(sum, Decimal::ONE, "MACRS HY table must sum to exactly 1.0");
+        }
+        for mq_group in [
+            MACRS_3_MQ,
+            MACRS_5_MQ,
+            MACRS_7_MQ,
+            MACRS_10_MQ,
+            MACRS_15_MQ,
+            MACRS_20_MQ,
+        ] {
+            for table in mq_group {
+                let sum: Decimal = table.iter().map(|s| dec(s)).sum();
+                assert_eq!(sum, Decimal::ONE, "MACRS MQ table must sum to exactly 1.0");
+            }
         }
     }
 
@@ -3803,5 +5102,252 @@ mod tests {
 
         // Total excluded 1099-K card/PSE = $1,200 + $900 = $2,100
         assert_eq!(summary.excluded_card_1099k_total, dec("2100.00"));
+
+        // IRIS bulk 1099 CSV export includes all 3 reportable vendors (1 MISC + 2 NEC).
+        let iris = build_1099_iris_export(&ws, 2026).unwrap();
+        assert_eq!(iris.rows.len(), 3);
+        assert!(iris.csv_content.contains("1099-MISC"));
+        assert!(iris.csv_content.contains("1099-NEC"));
+        assert!(iris.csv_content.contains("38000.00"));
+    }
+
+    #[test]
+    fn macrs_mid_quarter_bonus_depreciation_sec179_guard_and_partial_herd_culling() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = BooksWorkspace::create_blank(
+            dir.path().join("farm-v2"),
+            CreateCompanyRequest {
+                legal_name: "Callahan Farms LLC".into(),
+                company_code: "CALLAHAN".into(),
+                currency: bomcad_erp_core::Currency::USD,
+                fiscal_year_start_month: 1,
+                linked_cad_project: None,
+                tax_id: None,
+                street: None,
+                city: None,
+                state: None,
+                postal_code: None,
+                country_iso2: "US".into(),
+            },
+        )
+        .unwrap();
+
+        // Seed checking balance so asset funding succeeds.
+        crate::accounts::record_opening_balances(
+            &ws,
+            crate::accounts::OpeningBalanceRequest {
+                entry_id: "OPEN-FARM".into(),
+                date: d(2026, 1, 1),
+                memo: "Opening".into(),
+                lines: vec![
+                    crate::accounts::OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("500000.00"),
+                        side: Some("debit".into()),
+                    },
+                    crate::accounts::OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("500000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Real property (27.5-yr residential / 39-yr commercial) MUST reject Section 179!
+        assert!(
+            register_fixed_asset_v2(
+                &ws,
+                RegisterFixedAssetV2Request {
+                    asset_id: "BLDG-BAD".into(),
+                    name: "Machine Shed".into(),
+                    category: "buildings".into(),
+                    in_service_date: d(2026, 4, 15),
+                    cost_basis: dec("100000.00"),
+                    salvage_value: Decimal::ZERO,
+                    method: DepreciationMethod::Macrs39MidMonth,
+                    useful_life_months: None,
+                    section_179_election: Some(dec("10000.00")),
+                    bonus_depreciation_elected: false,
+                    bonus_depreciation_rate_override: None,
+                    is_real_property: true,
+                    head_count: None,
+                    livestock_class: LivestockClass::None,
+                    asset_account: "1500".into(),
+                    funding_account: Some("1100".into()),
+                    enterprise_tag: None,
+                    serial_or_vin: None,
+                    notes: String::new(),
+                    sign_off: owner(),
+                },
+            )
+            .is_err(),
+            "Section 179 is statutorily prohibited on 39-yr real property"
+        );
+
+        // 1. Register Q4 7-yr tractor ($100,000 placed in service Nov 10, 2026 -> >40% Q4 triggers Mid-Quarter!)
+        let q4_tractor = register_fixed_asset_v2(
+            &ws,
+            RegisterFixedAssetV2Request {
+                asset_id: "TRAC-Q4".into(),
+                name: "Case IH Magnum 340".into(),
+                category: "machinery".into(),
+                in_service_date: d(2026, 11, 10),
+                cost_basis: dec("100000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs7,
+                useful_life_months: None,
+                section_179_election: None,
+                bonus_depreciation_elected: false,
+                bonus_depreciation_rate_override: None,
+                is_real_property: false,
+                head_count: None,
+                livestock_class: LivestockClass::None,
+                asset_account: "1500".into(),
+                funding_account: Some("1100".into()),
+                enterprise_tag: Some("CORN-2026".into()),
+                serial_or_vin: None,
+                notes: "Q4 acquisition".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert!(!q4_tractor.bonus_depreciation_elected);
+
+        // 2. Register opt-in §168(k) bonus depreciation asset (3-yr MACRS breeding hog / tractor unit, 20% in 2026!).
+        let bonus_asset = register_fixed_asset_v2(
+            &ws,
+            RegisterFixedAssetV2Request {
+                asset_id: "BOAR-3YR".into(),
+                name: "Breeding Boar Herd (3-yr MACRS)".into(),
+                category: "livestock".into(),
+                in_service_date: d(2026, 2, 15),
+                cost_basis: dec("10000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs3,
+                useful_life_months: None,
+                section_179_election: None,
+                bonus_depreciation_elected: true,
+                bonus_depreciation_rate_override: None,
+                is_real_property: false,
+                head_count: None,
+                livestock_class: LivestockClass::PurchasedBreeding,
+                asset_account: "1500".into(),
+                funding_account: Some("1100".into()),
+                enterprise_tag: None,
+                serial_or_vin: None,
+                notes: "Opt-in 2026 20% bonus depreciation".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert!(bonus_asset.bonus_depreciation_elected);
+
+        // 3. Register purchased breeding cow herd of 10 head ($25,000 = $2,500/head) placed in service Jan 2024 (held > 24 months for §1231!).
+        register_fixed_asset_v2(
+            &ws,
+            RegisterFixedAssetV2Request {
+                asset_id: "HERD-ANGUS-10".into(),
+                name: "Purchased Angus Cow Herd (10 Head)".into(),
+                category: "livestock".into(),
+                in_service_date: d(2024, 1, 15),
+                cost_basis: dec("25000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs5,
+                useful_life_months: None,
+                section_179_election: None,
+                bonus_depreciation_elected: false,
+                bonus_depreciation_rate_override: None,
+                is_real_property: false,
+                head_count: Some(10),
+                livestock_class: LivestockClass::PurchasedBreeding,
+                asset_account: "1500".into(),
+                funding_account: Some("1100".into()),
+                enterprise_tag: Some("CATTLE".into()),
+                serial_or_vin: None,
+                notes: "10-head herd".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Check Mid-Quarter trigger: 2026 Q4 personal property = $100,000 / $110,000 = 90.9% > 40%!
+        let all_assets = list_fixed_assets(&ws).unwrap();
+        assert!(is_mid_quarter_convention_triggered(&all_assets, 2026));
+
+        // Post 2026 depreciation run!
+        let run = post_depreciation_run_v2(
+            &ws,
+            PostDepreciationRunV2Request {
+                run_id: "DEP-2026".into(),
+                tax_year: 2026,
+                posting_date: d(2026, 12, 31),
+                asset_ids: vec![],
+                business_income_limit: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert!(run.mid_quarter_triggered);
+        assert_eq!(run.total_bonus_depreciation, dec("2000.00"));
+        // Q4 7-yr MACRS Mid-Quarter Year 1 = 3.57% * $100,000 = $3,570.00 (NOT $14,290 HY!).
+        let trac_line = run.lines.iter().find(|l| l.asset_id == "TRAC-Q4").unwrap();
+        assert_eq!(trac_line.total_depreciation, dec("3570.00"));
+        assert!(trac_line.convention.contains("MQ"));
+
+        // Partial cull 3 of 10 breeding cows in 2026 for $9,000 proceeds (pro-rata cost $7,500)!
+        // Because 2026 depreciation was ALREADY posted for HERD-ANGUS-10, safe disposal-year
+        // depreciation guard MUST NOT double-depreciate!
+        let cull = dispose_fixed_asset_v2(
+            &ws,
+            DisposeFixedAssetV2Request {
+                disposal_id: "CULL-2026-3HD".into(),
+                asset_id: "HERD-ANGUS-10".into(),
+                disposal_date: d(2026, 12, 31),
+                sale_proceeds: dec("9000.00"),
+                disposal_costs: Decimal::ZERO,
+                proceeds_account: "1100".into(),
+                post_to_ledger: true,
+                is_cattle_or_horse: true,
+                culled_head_count: Some(3),
+                auto_post_disposal_year_depreciation: true,
+                notes: "Culled 3 open cows".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(cull.culled_head_count, Some(3));
+        assert!(cull.is_partial_disposal);
+        assert_eq!(cull.disposal_year_depreciation_posted, Decimal::ZERO);
+        assert!(
+            cull.section_1245_recapture > Decimal::ZERO && cull.section_1231_gain_loss > Decimal::ZERO,
+            "3 culled cows sold above original $7,500 pro-rata cost split into §1245 recapture AND §1231 capital gain: {cull:?}"
+        );
+
+        // Herd remains active with 7 remaining head and 70% remaining cost basis ($17,500)!
+        let updated_herd = list_fixed_assets(&ws)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.asset_id == "HERD-ANGUS-10")
+            .unwrap();
+        assert_eq!(updated_herd.status, "active");
+        assert_eq!(updated_herd.remaining_head_count, Some(7));
+        assert_eq!(updated_herd.cost_basis, dec("17500.00"));
+
+        // Verify GL Trial Balance split into 4910 (§1231) and 4920 (§1245)!
+        let engine = build_finance_engine(&ws).unwrap();
+        let tb = engine
+            .trial_balance(ws.store(), ws.company(), d(2026, 12, 31))
+            .unwrap();
+        assert_eq!(
+            -tb.account_debit_minus_credit("4910"),
+            cull.section_1231_gain_loss
+        );
+        assert_eq!(
+            -tb.account_debit_minus_credit("4920"),
+            cull.section_1245_recapture
+        );
     }
 }

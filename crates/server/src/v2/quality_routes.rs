@@ -1,0 +1,1813 @@
+//! Quality Management CRUD routes (`/api/v2/tenants/{tenant}/quality/*`).
+//!
+//! Exposes authenticated, RBAC-enforced, tenant-scoped CRUD over [`TenantDb`] +
+//! [`bomcad_quality::QualityEngine`] for:
+//! - Calibrated Metrology Gauges (`GET/POST /quality/gauges`, `PUT /quality/gauges/{id}`)
+//! - Inspection Plans (`GET/POST /quality/plans`)
+//! - Physical & Attribute Inspections (`GET/POST /quality/inspections` — enforces calibrated-gauge checks)
+//! - Non-Conformance Reports (`GET/POST /quality/ncrs` — posts quarantine GL JE when valued)
+//! - Corrective & Preventive Actions (`GET/POST /quality/capas`)
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, put};
+use bomcad_erp_core::{
+    CompanyCode, Currency, ErpError, EventEnvelope, EventFilter, EventStore, JournalEntry, LotId,
+    PartId, Permission, PlantId, Qty, Revision, SerialNo, Unit, WbsId, accounts,
+};
+use bomcad_master::{
+    CompanyRecord, ListQuery, MasterEntity, MasterStore, PlantRecord, WorkOrderRecord,
+};
+use bomcad_platform_db::TenantDb;
+use bomcad_quality::{
+    AttributeMeasurement, Capa, CapaId, Characteristic, CharacteristicKind, CorrectiveAction,
+    DigitalCheckEvidence, DigitalCheckKind, GaugeRecord, InspectionPlan, InspectionPlanId,
+    InspectionRecord, InspectionStage, InspectionVerdict, Ncr, NcrId, NcrSeverity, OpenCapaInput,
+    OpenNcrInput, PhysicalMeasurement, QualityEngine, RecordInspectionInput,
+};
+use chrono::{Duration, NaiveDate, Utc};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::v2::finance_routes::{enforce_tenant_read, enforce_tenant_write, resolve_company_code};
+use crate::v2::middleware::{
+    ApiV2Err, ApiV2Result, authenticate_for_tenant, created_v2, map_erp_err_v2, ok_v2,
+    parse_json_body,
+};
+use crate::v2::state::V2State;
+
+const QUALITY_WRITER_ID: &str = "v2-quality";
+const EVENT_PLAN_REGISTERED: &str = "qm.plan_registered";
+const EVENT_GAUGE_META: &str = "qm.gauge_meta";
+const EVENT_NCR_META: &str = "qm.ncr_meta";
+
+pub fn router() -> Router<Arc<V2State>> {
+    Router::new()
+        .route(
+            "/tenants/{tenant}/quality/gauges",
+            get(get_quality_gauges).post(post_quality_gauge),
+        )
+        .route(
+            "/tenants/{tenant}/quality/gauges/{id}",
+            put(put_quality_gauge),
+        )
+        .route(
+            "/tenants/{tenant}/quality/plans",
+            get(get_quality_plans).post(post_quality_plan),
+        )
+        .route(
+            "/tenants/{tenant}/quality/inspections",
+            get(get_quality_inspections).post(post_quality_inspection),
+        )
+        .route(
+            "/tenants/{tenant}/quality/ncrs",
+            get(get_quality_ncrs).post(post_quality_ncr),
+        )
+        .route(
+            "/tenants/{tenant}/quality/capas",
+            get(get_quality_capas).post(post_quality_capa),
+        )
+}
+
+// ============================================================================
+// Shared Replay & Metadata Hydration (also used by `docs_routes`)
+// ============================================================================
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct GaugeMetaRecord {
+    gauge_id: String,
+    #[serde(default)]
+    calibrated_on: Option<NaiveDate>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct NcrMetaRecord {
+    ncr_id: String,
+    #[serde(default)]
+    work_order_id: Option<String>,
+}
+
+/// Replays registered inspection plans (`qm.plan_registered`) plus all canonical `QualityEngine`
+/// events (`qm.gauge_registered`, `qm.inspection_recorded`, `ncr.*`, `capa.*`) for `company`.
+pub(crate) fn hydrate_quality_engine(
+    db: &TenantDb,
+    company: &CompanyCode,
+    writer_id: &str,
+) -> Result<QualityEngine, ApiV2Err> {
+    let mut qe = QualityEngine::new(writer_id);
+    let plan_events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("qm".to_string()),
+            event_type: Some(EVENT_PLAN_REGISTERED.to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    for ev in plan_events {
+        if let Some(plan_val) = ev.payload.get("plan")
+            && let Ok(plan) = serde_json::from_value::<InspectionPlan>(plan_val.clone())
+        {
+            let _ = qe.register_plan(plan);
+        }
+    }
+    qe.replay_from_store(db, Some(company))
+        .map_err(map_erp_err_v2)?;
+    Ok(qe)
+}
+
+fn load_gauge_meta(
+    db: &TenantDb,
+    company: &CompanyCode,
+) -> Result<BTreeMap<String, GaugeMetaRecord>, ApiV2Err> {
+    let events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("qm".to_string()),
+            event_type: Some(EVENT_GAUGE_META.to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    let mut out = BTreeMap::new();
+    for ev in events {
+        if let Ok(meta) = serde_json::from_value::<GaugeMetaRecord>(ev.payload) {
+            out.insert(meta.gauge_id.clone(), meta);
+        }
+    }
+    Ok(out)
+}
+
+fn load_ncr_meta(
+    db: &TenantDb,
+    company: &CompanyCode,
+) -> Result<BTreeMap<String, NcrMetaRecord>, ApiV2Err> {
+    let events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("ncr".to_string()),
+            event_type: Some(EVENT_NCR_META.to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    let mut out = BTreeMap::new();
+    for ev in events {
+        if let Ok(meta) = serde_json::from_value::<NcrMetaRecord>(ev.payload) {
+            out.insert(meta.ncr_id.clone(), meta);
+        }
+    }
+    Ok(out)
+}
+
+fn list_all_master<T: MasterEntity>(
+    db: &TenantDb,
+    company: &CompanyCode,
+) -> Result<Vec<T>, ApiV2Err> {
+    db.with_reader(|conn| {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        let limit = 500usize;
+        loop {
+            let page = MasterStore::list::<T>(
+                conn,
+                &ListQuery {
+                    company: Some(company.as_str().to_string()),
+                    include_archived: false,
+                    limit: Some(limit),
+                    offset,
+                    ..Default::default()
+                },
+            )?;
+            let fetched = page.items.len();
+            out.extend(page.items.into_iter().map(|e| e.data));
+            offset += fetched;
+            if fetched < limit || (offset as u64) >= page.total {
+                break;
+            }
+        }
+        Ok(out)
+    })
+    .map_err(map_erp_err_v2)
+}
+
+fn default_plant(
+    db: &TenantDb,
+    company: &CompanyCode,
+    requested: Option<&str>,
+) -> Result<PlantId, ApiV2Err> {
+    if let Some(p) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(PlantId::new(p));
+    }
+    let plants = list_all_master::<PlantRecord>(db, company)?;
+    Ok(plants
+        .into_iter()
+        .next()
+        .map(|p| p.plant_id)
+        .unwrap_or_else(|| PlantId::new(format!("{}-01", company.as_str()))))
+}
+
+fn company_currency(db: &TenantDb, company: &CompanyCode) -> Result<Currency, ApiV2Err> {
+    let rec = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?.map(|s| s.data))
+        })
+        .map_err(map_erp_err_v2)?;
+    Ok(rec.map(|c| c.base_currency).unwrap_or(Currency::USD))
+}
+
+fn append_journal_entry(
+    db: &TenantDb,
+    actor_id: &str,
+    plant: Option<&PlantId>,
+    je: &JournalEntry,
+) -> Result<(), ApiV2Err> {
+    je.validate_balanced().map_err(map_erp_err_v2)?;
+    let env = EventEnvelope::new(
+        je.company.clone(),
+        plant.cloned(),
+        actor_id,
+        QUALITY_WRITER_ID,
+        "journal",
+        &je.id,
+        "journal.posted",
+        serde_json::to_value(je)
+            .map_err(|e| ApiV2Err::internal(format!("serializing journal entry: {e}")))?,
+    );
+    db.append(&[env]).map_err(map_erp_err_v2)?;
+    Ok(())
+}
+
+// ============================================================================
+// Parsing Helpers (Flexible String/Number Decimals, Dates, Enums)
+// ============================================================================
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum FlexDecimal {
+    Str(String),
+    Float(f64),
+    Int(i64),
+}
+
+impl FlexDecimal {
+    fn parse(&self, field: &str) -> Result<Decimal, ApiV2Err> {
+        match self {
+            Self::Str(s) => s.trim().parse::<Decimal>().map_err(|_| {
+                ApiV2Err::validation(format!("invalid decimal '{}' for '{field}'", s.trim()))
+            }),
+            Self::Float(f) => {
+                if !f.is_finite() {
+                    return Err(ApiV2Err::validation(format!(
+                        "non-finite number for '{field}'"
+                    )));
+                }
+                Decimal::try_from(*f)
+                    .map_err(|_| ApiV2Err::validation(format!("invalid decimal for '{field}'")))
+            }
+            Self::Int(n) => Ok(Decimal::from(*n)),
+        }
+    }
+}
+
+fn parse_flexible_date(raw: &str, field: &str) -> Result<NaiveDate, ApiV2Err> {
+    let trimmed = raw.trim();
+    if let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return Ok(d);
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.date_naive());
+    }
+    if trimmed.len() >= 10
+        && let Ok(d) = NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d")
+    {
+        return Ok(d);
+    }
+    Err(ApiV2Err::validation(format!(
+        "invalid date '{trimmed}' for '{field}'; expected YYYY-MM-DD or RFC3339 timestamp"
+    )))
+}
+
+fn parse_inspection_stage(raw: Option<&str>) -> Result<InspectionStage, ApiV2Err> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(InspectionStage::FinalFat),
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "incoming" | "receiving" | "iqc" => Ok(InspectionStage::Incoming),
+            "in_process" | "inprocess" | "ipqc" | "first_piece" => Ok(InspectionStage::InProcess),
+            "final" | "final_fat" | "fat" | "fai" | "fqc" => Ok(InspectionStage::FinalFat),
+            "atex" | "hazardous" => Ok(InspectionStage::Atex),
+            other => Err(ApiV2Err::validation(format!(
+                "invalid inspection stage '{other}'; expected incoming, in_process, final_fat, or atex"
+            ))),
+        },
+    }
+}
+
+fn parse_ncr_severity(raw: &str) -> Result<NcrSeverity, ApiV2Err> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "minor" | "low" => Ok(NcrSeverity::Minor),
+        "major" | "medium" | "high" => Ok(NcrSeverity::Major),
+        "critical" | "safety" => Ok(NcrSeverity::Critical),
+        other => Err(ApiV2Err::validation(format!(
+            "invalid NCR severity '{other}'; expected minor, major, or critical"
+        ))),
+    }
+}
+
+fn map_quality_err(err: ErpError) -> ApiV2Err {
+    if let ErpError::Validation(ref msg) = err {
+        if msg.contains("GAUGE_CALIBRATION_EXPIRED") {
+            return ApiV2Err {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "GAUGE_CALIBRATION_EXPIRED",
+                message: msg.clone(),
+                details: Value::Null,
+            };
+        }
+        if msg.contains("not registered in GaugeRegistry") {
+            return ApiV2Err {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "GAUGE_NOT_REGISTERED",
+                message: msg.clone(),
+                details: Value::Null,
+            };
+        }
+    }
+    map_erp_err_v2(err)
+}
+
+// ============================================================================
+// DTO Serializers (Frontend Contract + Canonical Domain Fields)
+// ============================================================================
+
+fn serialize_gauge(g: &GaugeRecord, meta: Option<&GaugeMetaRecord>) -> Value {
+    let today = Utc::now().date_naive();
+    let calibrated_on = meta
+        .and_then(|m| m.calibrated_on)
+        .unwrap_or_else(|| g.calibration_due_date - Duration::days(365));
+    let status = match meta.and_then(|m| m.status.as_deref()) {
+        Some(s) if s.eq_ignore_ascii_case("out_of_service") => "out_of_service".to_string(),
+        Some(s) if !s.trim().is_empty() && !g.is_expired_on(today) => s.to_string(),
+        _ => {
+            if g.is_expired_on(today) {
+                "expired".to_string()
+            } else {
+                "active".to_string()
+            }
+        }
+    };
+    json!({
+        "gauge_id": g.gauge_id,
+        "name": g.name,
+        "serial_no": g.serial_no,
+        "calibrated_on": calibrated_on.to_string(),
+        "calibration_due": g.calibration_due_date.to_string(),
+        "calibration_due_date": g.calibration_due_date.to_string(),
+        "cert_ref": g.cert_ref,
+        "status": status,
+        "expired": g.is_expired_on(today),
+    })
+}
+
+fn serialize_plan(plan: &InspectionPlan) -> Value {
+    let chars: Vec<Value> = plan
+        .characteristics
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "label": c.name,
+                "name": c.name,
+                "kind": c.kind,
+                "nominal_mm": c.nominal.to_string(),
+                "tol_plus_mm": c.upper_tol.to_string(),
+                "tol_minus_mm": c.lower_tol.abs().to_string(),
+                "nominal": c.nominal.to_string(),
+                "lower_tol": c.lower_tol.to_string(),
+                "upper_tol": c.upper_tol.to_string(),
+                "unit": c.unit,
+                "critical": c.critical,
+                "measurement_method": c.measurement_method,
+                "datum_refs": c.datum_refs,
+                "drawing_zone": c.drawing_zone,
+            })
+        })
+        .collect();
+    json!({
+        "plan_id": plan.id.as_str(),
+        "id": plan.id.as_str(),
+        "part_id": plan.part_id.as_str(),
+        "revision": plan.revision.as_str(),
+        "stage": plan.stage,
+        "title": plan.title,
+        "characteristics": chars,
+        "required_digital_checks": plan.required_digital_checks,
+        "atex_certificate_ref": plan.atex_certificate_ref,
+    })
+}
+
+fn serialize_inspection(rec: &InspectionRecord) -> Value {
+    let eval_by_key: BTreeMap<(&str, u32), bool> = rec
+        .evaluated_results
+        .iter()
+        .map(|r| ((r.characteristic_id.as_str(), r.sample_no), r.passed))
+        .collect();
+    let measurements: Vec<Value> = rec
+        .measurements
+        .iter()
+        .map(|m| {
+            let passed = eval_by_key
+                .get(&(m.characteristic_id.as_str(), m.sample_no))
+                .copied();
+            json!({
+                "characteristic_id": m.characteristic_id,
+                "sample_no": m.sample_no,
+                "gauge_id": m.gauge_id.as_deref().unwrap_or(""),
+                "measured_value": m.measured.value.to_string(),
+                "unit": m.measured.unit,
+                "passed": passed,
+                "is_coupon": m.is_coupon,
+                "notes": m.notes,
+            })
+        })
+        .collect();
+    json!({
+        "inspection_id": rec.id,
+        "id": rec.id,
+        "company": rec.company.as_str(),
+        "plant": rec.plant.as_str(),
+        "plan_id": rec.plan_id.as_str(),
+        "work_order_id": rec.work_order_id,
+        "purchase_order_id": rec.purchase_order_id,
+        "part_id": rec.part_id.as_str(),
+        "revision": rec.revision.as_str(),
+        "stage": rec.stage,
+        "lot_id": rec.lot_id,
+        "serial_no": rec.serial_no,
+        "inspector_id": rec.inspector_id,
+        "inspected_at": rec.inspected_at.to_string(),
+        "verdict": rec.verdict,
+        "passed": rec.verdict == InspectionVerdict::Pass,
+        "measurements": measurements,
+        "evaluated_results": rec.evaluated_results,
+        "digital_checks": rec.digital_checks,
+        "failure_reasons": rec.failure_reasons,
+    })
+}
+
+fn serialize_ncr(ncr: &Ncr, meta: Option<&NcrMetaRecord>) -> Value {
+    json!({
+        "ncr_id": ncr.id.as_str(),
+        "id": ncr.id.as_str(),
+        "company": ncr.company.as_str(),
+        "plant": ncr.plant.as_str(),
+        "work_order_id": meta.and_then(|m| m.work_order_id.as_deref()),
+        "inspection_record_id": ncr.inspection_record_id,
+        "part_id": ncr.part_id.as_str(),
+        "revision": ncr.revision.as_str(),
+        "lot_id": ncr.lot_id,
+        "serial_no": ncr.serial_no,
+        "affected_qty": ncr.affected_qty,
+        "unit_cost": ncr.unit_cost.to_string(),
+        "currency": ncr.currency,
+        "severity": ncr.severity,
+        "description": ncr.description,
+        "defect_codes": ncr.defect_codes,
+        "status": ncr.status,
+        "opened_by": ncr.opened_by,
+        "created_at": ncr.opened_at.to_string(),
+        "opened_at": ncr.opened_at.to_string(),
+        "disposition": ncr.disposition,
+        "capa_id": ncr.capa_id,
+    })
+}
+
+fn serialize_capa(capa: &Capa) -> Value {
+    let first_action = capa.corrective_actions.first();
+    json!({
+        "capa_id": capa.id.as_str(),
+        "id": capa.id.as_str(),
+        "company": capa.company.as_str(),
+        "plant": capa.plant.as_str(),
+        "ncr_id": capa.ncr_ids.first().map(NcrId::as_str),
+        "ncr_ids": capa.ncr_ids,
+        "root_cause": capa.root_cause,
+        "corrective_action": first_action.map(|a| a.description.as_str()).unwrap_or(""),
+        "owner": first_action.map(|a| a.owner.as_str()),
+        "due_date": first_action.map(|a| a.due_date.to_string()),
+        "corrective_actions": capa.corrective_actions,
+        "containment_action": capa.containment_action,
+        "preventive_actions": capa.preventive_actions,
+        "status": capa.status,
+        "opened_by": capa.opened_by,
+        "opened_at": capa.opened_at.to_string(),
+        "verification": capa.verification,
+    })
+}
+
+// ============================================================================
+// 1. Gauges: GET/POST /quality/gauges, PUT /quality/gauges/{id}
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+struct QualityCompanyQuery {
+    #[serde(default)]
+    company: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateGaugeBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    plant: Option<String>,
+    #[serde(default, alias = "id")]
+    gauge_id: Option<String>,
+    name: String,
+    serial_no: String,
+    #[serde(default)]
+    calibrated_on: Option<String>,
+    #[serde(alias = "calibration_due_date")]
+    calibration_due: String,
+    #[serde(default)]
+    cert_ref: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateGaugeBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    plant: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    serial_no: Option<String>,
+    #[serde(default)]
+    calibrated_on: Option<String>,
+    #[serde(default, alias = "calibration_due_date")]
+    calibration_due: Option<String>,
+    #[serde(default)]
+    cert_ref: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+async fn get_quality_gauges(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<QualityCompanyQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    let meta = load_gauge_meta(&db, &company)?;
+    let gauges: Vec<Value> = qe
+        .gauge_registry()
+        .all()
+        .values()
+        .map(|g| serialize_gauge(g, meta.get(&g.gauge_id)))
+        .collect();
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "gauges": gauges,
+    }))
+}
+
+async fn post_quality_gauge(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: CreateGaugeBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let plant = default_plant(&db, &company, req.plant.as_deref())?;
+    enforce_tenant_write(&principal, &company, Some(&plant), Permission::WriteDraft)?;
+
+    let gauge_id = match req
+        .gauge_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => {
+            let seq = db
+                .next_sequence(&format!("GAUGE-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            format!("GAUGE-{seq:04}")
+        }
+    };
+    let calibration_due_date = parse_flexible_date(&req.calibration_due, "calibration_due")?;
+    let calibrated_on = match req.calibrated_on.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => Some(parse_flexible_date(s, "calibrated_on")?),
+        _ => Some(Utc::now().date_naive()),
+    };
+    let cert_ref = req
+        .cert_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            format!(
+                "NIST-{}-{}",
+                gauge_id,
+                calibrated_on.unwrap_or(calibration_due_date)
+            )
+        });
+
+    let record = GaugeRecord {
+        gauge_id: gauge_id.clone(),
+        name: req.name.trim().to_string(),
+        serial_no: req.serial_no.trim().to_string(),
+        calibration_due_date,
+        cert_ref,
+    };
+
+    let mut qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    qe.register_gauge(
+        db.as_ref(),
+        &principal.actor,
+        company.clone(),
+        plant.clone(),
+        record.clone(),
+    )
+    .map_err(map_quality_err)?;
+
+    let meta = GaugeMetaRecord {
+        gauge_id: gauge_id.clone(),
+        calibrated_on,
+        status: req
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+    };
+    let meta_env = EventEnvelope::new(
+        company.clone(),
+        Some(plant.clone()),
+        &principal.actor.id,
+        QUALITY_WRITER_ID,
+        "qm",
+        &gauge_id,
+        EVENT_GAUGE_META,
+        serde_json::to_value(&meta)
+            .map_err(|e| ApiV2Err::internal(format!("serializing gauge meta: {e}")))?,
+    );
+    db.append(&[meta_env]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "qm.gauge_registered",
+            "company": company.as_str(),
+            "gauge_id": gauge_id,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "gauge": serialize_gauge(&record, Some(&meta)),
+    }))
+}
+
+async fn put_quality_gauge(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, gauge_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: UpdateGaugeBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let plant = default_plant(&db, &company, req.plant.as_deref())?;
+    enforce_tenant_write(&principal, &company, Some(&plant), Permission::WriteDraft)?;
+
+    let mut qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    let existing = qe
+        .gauge_registry()
+        .get(&gauge_id)
+        .cloned()
+        .ok_or_else(|| ApiV2Err::not_found(format!("gauge '{gauge_id}' not found")))?;
+    let prev_meta = load_gauge_meta(&db, &company)?.remove(&gauge_id);
+
+    let calibration_due_date = match req.calibration_due.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => parse_flexible_date(s, "calibration_due")?,
+        _ => existing.calibration_due_date,
+    };
+    let calibrated_on = match req.calibrated_on.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => Some(parse_flexible_date(s, "calibrated_on")?),
+        _ => prev_meta.as_ref().and_then(|m| m.calibrated_on),
+    };
+    let updated = GaugeRecord {
+        gauge_id: existing.gauge_id.clone(),
+        name: req
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(existing.name),
+        serial_no: req
+            .serial_no
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(existing.serial_no),
+        calibration_due_date,
+        cert_ref: req
+            .cert_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(existing.cert_ref),
+    };
+
+    qe.register_gauge(
+        db.as_ref(),
+        &principal.actor,
+        company.clone(),
+        plant.clone(),
+        updated.clone(),
+    )
+    .map_err(map_quality_err)?;
+
+    let meta = GaugeMetaRecord {
+        gauge_id: gauge_id.clone(),
+        calibrated_on,
+        status: req
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| prev_meta.and_then(|m| m.status)),
+    };
+    let meta_env = EventEnvelope::new(
+        company.clone(),
+        Some(plant.clone()),
+        &principal.actor.id,
+        QUALITY_WRITER_ID,
+        "qm",
+        &gauge_id,
+        EVENT_GAUGE_META,
+        serde_json::to_value(&meta)
+            .map_err(|e| ApiV2Err::internal(format!("serializing gauge meta: {e}")))?,
+    );
+    db.append(&[meta_env]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "qm.gauge_updated",
+            "company": company.as_str(),
+            "gauge_id": gauge_id,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    ok_v2(json!({
+        "gauge": serialize_gauge(&updated, Some(&meta)),
+    }))
+}
+
+// ============================================================================
+// 2. Inspection Plans: GET/POST /quality/plans
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+struct ListPlansQuery {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    part_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CharacteristicInput {
+    id: String,
+    #[serde(default, alias = "name")]
+    label: Option<String>,
+    #[serde(default)]
+    kind: Option<CharacteristicKind>,
+    #[serde(default, alias = "nominal")]
+    nominal_mm: Option<FlexDecimal>,
+    #[serde(default, alias = "upper_tol")]
+    tol_plus_mm: Option<FlexDecimal>,
+    #[serde(default)]
+    tol_minus_mm: Option<FlexDecimal>,
+    #[serde(default)]
+    lower_tol: Option<FlexDecimal>,
+    #[serde(default)]
+    unit: Option<String>,
+    #[serde(default)]
+    critical: bool,
+    #[serde(default)]
+    measurement_method: Option<String>,
+    #[serde(default)]
+    datum_refs: Vec<String>,
+    #[serde(default)]
+    drawing_zone: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreatePlanBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    plant: Option<String>,
+    #[serde(default, alias = "id")]
+    plan_id: Option<String>,
+    part_id: String,
+    #[serde(default = "default_rev_a")]
+    revision: String,
+    #[serde(default)]
+    stage: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    characteristics: Vec<CharacteristicInput>,
+    #[serde(default)]
+    required_digital_checks: Vec<DigitalCheckKind>,
+    #[serde(default)]
+    atex_certificate_ref: Option<String>,
+}
+
+fn default_rev_a() -> String {
+    "A".to_string()
+}
+
+async fn get_quality_plans(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<ListPlansQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let part_filter = query
+        .part_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    let plans: Vec<Value> = qe
+        .plans()
+        .values()
+        .filter(|p| part_filter.is_none_or(|pt| p.part_id.as_str() == pt))
+        .map(serialize_plan)
+        .collect();
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "plans": plans,
+    }))
+}
+
+async fn post_quality_plan(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: CreatePlanBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let plant = default_plant(&db, &company, req.plant.as_deref())?;
+    enforce_tenant_write(&principal, &company, Some(&plant), Permission::WriteDraft)?;
+
+    let part_id_str = req.part_id.trim();
+    if part_id_str.is_empty() {
+        return Err(ApiV2Err::validation("part_id must not be empty"));
+    }
+    let rev_str = if req.revision.trim().is_empty() {
+        "A"
+    } else {
+        req.revision.trim()
+    };
+    let plan_id_str = match req
+        .plan_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => {
+            let seq = db
+                .next_sequence(&format!("IP-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            format!("IP-{part_id_str}-{rev_str}-{seq:03}")
+        }
+    };
+    let stage = parse_inspection_stage(req.stage.as_deref())?;
+
+    let mut characteristics = Vec::with_capacity(req.characteristics.len());
+    for c in req.characteristics {
+        let ch_id = c.id.trim().to_string();
+        if ch_id.is_empty() {
+            return Err(ApiV2Err::validation("characteristic id must not be empty"));
+        }
+        let name = c
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&ch_id)
+            .to_string();
+        let nominal = match c.nominal_mm {
+            Some(v) => v.parse("nominal_mm")?,
+            None => Decimal::ZERO,
+        };
+        let upper_tol = match c.tol_plus_mm {
+            Some(v) => v.parse("tol_plus_mm")?.abs(),
+            None => Decimal::ZERO,
+        };
+        let lower_tol = if let Some(lt) = c.lower_tol {
+            lt.parse("lower_tol")?
+        } else if let Some(tm) = c.tol_minus_mm {
+            let v = tm.parse("tol_minus_mm")?;
+            if v > Decimal::ZERO { -v } else { v }
+        } else {
+            -upper_tol
+        };
+        let unit = match c.unit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => Unit::parse(u).map_err(map_erp_err_v2)?,
+            None => Unit::Mm,
+        };
+        characteristics.push(Characteristic {
+            id: ch_id,
+            name,
+            kind: c.kind.unwrap_or_default(),
+            nominal,
+            lower_tol,
+            upper_tol,
+            unit,
+            critical: c.critical,
+            measurement_method: c.measurement_method,
+            datum_refs: c.datum_refs,
+            drawing_zone: c.drawing_zone,
+        });
+    }
+
+    let plan = InspectionPlan {
+        id: InspectionPlanId::new(&plan_id_str),
+        part_id: PartId::new(part_id_str),
+        revision: Revision::new(rev_str),
+        stage,
+        title: req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Inspection Plan {} Rev {}", part_id_str, rev_str)),
+        characteristics,
+        required_digital_checks: req.required_digital_checks,
+        atex_certificate_ref: req.atex_certificate_ref,
+    };
+    plan.validate().map_err(map_quality_err)?;
+
+    let env = EventEnvelope::new(
+        company.clone(),
+        Some(plant.clone()),
+        &principal.actor.id,
+        QUALITY_WRITER_ID,
+        "qm",
+        plan.id.as_str(),
+        EVENT_PLAN_REGISTERED,
+        json!({ "plan": plan }),
+    );
+    db.append(&[env]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": EVENT_PLAN_REGISTERED,
+            "company": company.as_str(),
+            "plan_id": plan.id.as_str(),
+            "part_id": plan.part_id.as_str(),
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "plan": serialize_plan(&plan),
+    }))
+}
+
+// ============================================================================
+// 3. Inspections: GET/POST /quality/inspections
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+struct ListInspectionsQuery {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    work_order_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeasurementInput {
+    characteristic_id: String,
+    #[serde(default)]
+    sample_no: Option<u32>,
+    #[serde(default)]
+    gauge_id: Option<String>,
+    #[serde(alias = "measured")]
+    measured_value: FlexDecimal,
+    #[serde(default)]
+    unit: Option<String>,
+    #[serde(default)]
+    is_coupon: bool,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateInspectionBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    plant: Option<String>,
+    #[serde(default, alias = "id")]
+    inspection_id: Option<String>,
+    plan_id: String,
+    #[serde(default)]
+    work_order_id: Option<String>,
+    #[serde(default)]
+    purchase_order_id: Option<String>,
+    #[serde(default)]
+    part_id: Option<String>,
+    #[serde(default)]
+    lot_id: Option<String>,
+    #[serde(default)]
+    serial_no: Option<String>,
+    #[serde(default)]
+    wbs_id: Option<String>,
+    #[serde(default)]
+    inspector_id: Option<String>,
+    #[serde(default)]
+    inspected_at: Option<String>,
+    #[serde(default)]
+    git_commit: Option<String>,
+    #[serde(default)]
+    measurements: Vec<MeasurementInput>,
+    #[serde(default)]
+    attribute_measurements: Vec<AttributeMeasurement>,
+    #[serde(default)]
+    digital_checks: Vec<DigitalCheckEvidence>,
+}
+
+async fn get_quality_inspections(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<ListInspectionsQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let wo_filter = query
+        .work_order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    let mut records: Vec<&InspectionRecord> = qe
+        .inspections()
+        .values()
+        .filter(|rec| principal.actor.can_access_scope(&rec.company, Some(&rec.plant)))
+        .filter(|rec| wo_filter.is_none_or(|wo| rec.work_order_id.as_deref() == Some(wo)))
+        .collect();
+    records.sort_by(|a, b| b.inspected_at.cmp(&a.inspected_at).then(a.id.cmp(&b.id)));
+
+    let inspections: Vec<Value> = records.into_iter().map(serialize_inspection).collect();
+    ok_v2(json!({
+        "company": company.as_str(),
+        "inspections": inspections,
+    }))
+}
+
+async fn post_quality_inspection(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: CreateInspectionBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    // Inherit plant from referenced work order if caller omitted `plant`.
+    let wo_plant = if let Some(wo_id) = req
+        .work_order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        db.with_reader(|conn| Ok(MasterStore::get::<WorkOrderRecord>(conn, wo_id)?.map(|s| s.data.plant_id)))
+            .map_err(map_erp_err_v2)?
+    } else {
+        None
+    };
+    let plant = match req.plant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PlantId::new(p),
+        None => match wo_plant {
+            Some(p) => p,
+            None => default_plant(&db, &company, None)?,
+        },
+    };
+    enforce_tenant_write(&principal, &company, Some(&plant), Permission::PostStock)?;
+
+    let mut qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    let gauge_meta = load_gauge_meta(&db, &company)?;
+
+    let plan_id = InspectionPlanId::new(req.plan_id.trim());
+    let plan = qe.plan(&plan_id).cloned().ok_or_else(|| {
+        ApiV2Err::not_found(format!("inspection plan '{}' not found", plan_id.as_str()))
+    })?;
+
+    if let Some(req_part) = req
+        .part_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && req_part != plan.part_id.as_str()
+    {
+        return Err(ApiV2Err::validation(format!(
+            "part_id '{req_part}' does not match inspection plan '{}' part '{}'",
+            plan.id, plan.part_id
+        )));
+    }
+
+    let inspected_at = match req.inspected_at.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => parse_flexible_date(s, "inspected_at")?,
+        _ => Utc::now().date_naive(),
+    };
+
+    // Enforce calibrated-gauge check strictly against `GaugeRegistry` whenever any gauge_id is
+    // provided OR gauges are registered in the tenant.
+    let mut measurements = Vec::with_capacity(req.measurements.len());
+    let mut sample_counters: BTreeMap<String, u32> = BTreeMap::new();
+    let mut any_gauge_referenced = false;
+
+    for m in req.measurements {
+        let ch_id = m.characteristic_id.trim().to_string();
+        if ch_id.is_empty() {
+            return Err(ApiV2Err::validation(
+                "measurement characteristic_id must not be empty",
+            ));
+        }
+        let default_unit = plan
+            .characteristic(&ch_id)
+            .map(|c| c.unit)
+            .unwrap_or(Unit::Mm);
+        let unit = match m.unit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => Unit::parse(u).map_err(map_erp_err_v2)?,
+            None => default_unit,
+        };
+        let val = m.measured_value.parse("measured_value")?;
+        let counter = sample_counters.entry(ch_id.clone()).or_insert(0);
+        *counter += 1;
+        let sample_no = m.sample_no.unwrap_or(*counter);
+        let gauge_id = m
+            .gauge_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        if let Some(ref gid) = gauge_id {
+            any_gauge_referenced = true;
+            if gauge_meta
+                .get(gid)
+                .and_then(|gm| gm.status.as_deref())
+                .is_some_and(|s| s.eq_ignore_ascii_case("out_of_service"))
+            {
+                return Err(ApiV2Err {
+                    status: StatusCode::UNPROCESSABLE_ENTITY,
+                    code: "GAUGE_OUT_OF_SERVICE",
+                    message: format!("gauge '{gid}' is marked out_of_service and cannot record measurements"),
+                    details: json!({ "gauge_id": gid }),
+                });
+            }
+        }
+
+        measurements.push(PhysicalMeasurement {
+            characteristic_id: ch_id,
+            sample_no,
+            measured: Qty::new(val, unit),
+            is_coupon: m.is_coupon,
+            gauge_id,
+            notes: m.notes,
+        });
+    }
+
+    // Strict fail-closed gauge enforcement whenever gauges are referenced or registered.
+    if any_gauge_referenced || !qe.gauge_registry().is_empty() {
+        qe.set_require_registered_gauges(true);
+    }
+
+    let inspection_id = match req
+        .inspection_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => {
+            let seq = db
+                .next_sequence(&format!("INSP-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            format!("INSP-{}-{seq:04}", inspected_at.format("%Y"))
+        }
+    };
+
+    let mut actor = principal.actor.clone();
+    if let Some(insp) = req
+        .inspector_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        // Preserve actor RBAC roles & scope while stamping inspector_id if requested.
+        actor.id = insp.to_string();
+    }
+
+    let input = RecordInspectionInput {
+        id: inspection_id,
+        company: company.clone(),
+        plant: plant.clone(),
+        plan_id,
+        lot_id: req
+            .lot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(LotId::new),
+        serial_no: req
+            .serial_no
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(SerialNo::new),
+        work_order_id: req
+            .work_order_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        purchase_order_id: req
+            .purchase_order_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        wbs_id: req
+            .wbs_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(WbsId::new),
+        inspected_at,
+        git_commit: req.git_commit,
+        digital_checks: req.digital_checks,
+        measurements,
+    };
+
+    let out = qe
+        .record_inspection_with_attributes(db.as_ref(), &actor, input, req.attribute_measurements)
+        .map_err(map_quality_err)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "qm.inspection_recorded",
+            "company": company.as_str(),
+            "inspection_id": out.record.id,
+            "work_order_id": out.record.work_order_id,
+            "verdict": out.record.verdict,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "inspection": serialize_inspection(&out.record),
+    }))
+}
+
+// ============================================================================
+// 4. NCRs: GET/POST /quality/ncrs
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+struct ListNcrsQuery {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    work_order_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateNcrBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    plant: Option<String>,
+    #[serde(default, alias = "id")]
+    ncr_id: Option<String>,
+    #[serde(default)]
+    work_order_id: Option<String>,
+    #[serde(default)]
+    inspection_record_id: Option<String>,
+    part_id: String,
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    lot_id: Option<String>,
+    #[serde(default)]
+    serial_no: Option<String>,
+    #[serde(default)]
+    affected_qty: Option<FlexDecimal>,
+    #[serde(default)]
+    unit: Option<String>,
+    #[serde(default)]
+    unit_cost: Option<FlexDecimal>,
+    #[serde(default)]
+    source_inventory_account: Option<String>,
+    severity: String,
+    description: String,
+    #[serde(default)]
+    defect_codes: Vec<String>,
+    #[serde(default)]
+    opened_at: Option<String>,
+    #[serde(default)]
+    wbs_id: Option<String>,
+}
+
+async fn get_quality_ncrs(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<ListNcrsQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let wo_filter = query
+        .work_order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    let meta = load_ncr_meta(&db, &company)?;
+    let mut list: Vec<&Ncr> = qe
+        .ncrs()
+        .values()
+        .filter(|n| principal.actor.can_access_scope(&n.company, Some(&n.plant)))
+        .filter(|n| {
+            wo_filter.is_none_or(|wo| {
+                meta.get(n.id.as_str())
+                    .and_then(|m| m.work_order_id.as_deref())
+                    == Some(wo)
+            })
+        })
+        .collect();
+    list.sort_by(|a, b| b.opened_at.cmp(&a.opened_at).then(a.id.cmp(&b.id)));
+
+    let ncrs: Vec<Value> = list
+        .into_iter()
+        .map(|n| serialize_ncr(n, meta.get(n.id.as_str())))
+        .collect();
+    ok_v2(json!({
+        "company": company.as_str(),
+        "ncrs": ncrs,
+    }))
+}
+
+async fn post_quality_ncr(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: CreateNcrBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let wo_rec = if let Some(wo_id) = req
+        .work_order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        db.with_reader(|conn| Ok(MasterStore::get::<WorkOrderRecord>(conn, wo_id)?.map(|s| s.data)))
+            .map_err(map_erp_err_v2)?
+    } else {
+        None
+    };
+    let plant = match req.plant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PlantId::new(p),
+        None => match wo_rec.as_ref() {
+            Some(wo) => wo.plant_id.clone(),
+            None => default_plant(&db, &company, None)?,
+        },
+    };
+    enforce_tenant_write(&principal, &company, Some(&plant), Permission::PostStock)?;
+
+    let part_id_str = req.part_id.trim();
+    if part_id_str.is_empty() {
+        return Err(ApiV2Err::validation("part_id must not be empty"));
+    }
+    let severity = parse_ncr_severity(&req.severity)?;
+    let opened_at = match req.opened_at.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => parse_flexible_date(s, "opened_at")?,
+        _ => Utc::now().date_naive(),
+    };
+    let ncr_id = match req
+        .ncr_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => NcrId::new(id),
+        None => {
+            let seq = db
+                .next_sequence(&format!("NCR-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            NcrId::new(format!("NCR-{}-{seq:04}", opened_at.format("%Y")))
+        }
+    };
+    let revision = req
+        .revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Revision::new)
+        .or_else(|| wo_rec.as_ref().map(|w| w.revision.clone()))
+        .unwrap_or_else(|| Revision::new("A"));
+    let qty_val = match req.affected_qty {
+        Some(v) => v.parse("affected_qty")?,
+        None => Decimal::ONE,
+    };
+    let unit = match req.unit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => Unit::parse(u).map_err(map_erp_err_v2)?,
+        None => Unit::Ea,
+    };
+    let unit_cost = match req.unit_cost {
+        Some(v) => v.parse("unit_cost")?,
+        None => Decimal::ZERO,
+    };
+    let currency = company_currency(&db, &company)?;
+    let source_inventory_account = req
+        .source_inventory_account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(accounts::INVENTORY_WIP)
+        .to_string();
+
+    let mut qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    let out = qe
+        .open_ncr(
+            db.as_ref(),
+            &principal.actor,
+            OpenNcrInput {
+                id: ncr_id.clone(),
+                company: company.clone(),
+                plant: plant.clone(),
+                inspection_record_id: req.inspection_record_id,
+                part_id: PartId::new(part_id_str),
+                revision,
+                lot_id: req
+                    .lot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(LotId::new),
+                serial_no: req
+                    .serial_no
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(SerialNo::new),
+                affected_qty: Qty::new(qty_val, unit),
+                unit_cost,
+                currency,
+                source_inventory_account,
+                severity,
+                description: req.description.trim().to_string(),
+                defect_codes: req.defect_codes,
+                opened_at,
+                wbs_id: req
+                    .wbs_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(WbsId::new)
+                    .or_else(|| wo_rec.and_then(|w| w.wbs_id)),
+            },
+        )
+        .map_err(map_quality_err)?;
+
+    if let Some(ref je) = out.journal_entry {
+        append_journal_entry(&db, &principal.actor.id, Some(&plant), je)?;
+    }
+
+    let meta = NcrMetaRecord {
+        ncr_id: ncr_id.as_str().to_string(),
+        work_order_id: req
+            .work_order_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+    };
+    if meta.work_order_id.is_some() {
+        let meta_env = EventEnvelope::new(
+            company.clone(),
+            Some(plant.clone()),
+            &principal.actor.id,
+            QUALITY_WRITER_ID,
+            "ncr",
+            ncr_id.as_str(),
+            EVENT_NCR_META,
+            serde_json::to_value(&meta)
+                .map_err(|e| ApiV2Err::internal(format!("serializing NCR meta: {e}")))?,
+        );
+        db.append(&[meta_env]).map_err(map_erp_err_v2)?;
+    }
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "ncr.opened",
+            "company": company.as_str(),
+            "ncr_id": out.ncr.id.as_str(),
+            "part_id": out.ncr.part_id.as_str(),
+            "severity": out.ncr.severity,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "ncr": serialize_ncr(&out.ncr, Some(&meta)),
+        "journal_entry": out.journal_entry,
+    }))
+}
+
+// ============================================================================
+// 5. CAPAs: GET/POST /quality/capas
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+struct ListCapasQuery {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    ncr_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateCapaBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    plant: Option<String>,
+    #[serde(default, alias = "id")]
+    capa_id: Option<String>,
+    #[serde(default)]
+    ncr_id: Option<String>,
+    #[serde(default)]
+    ncr_ids: Vec<String>,
+    root_cause: String,
+    #[serde(default)]
+    corrective_action: Option<String>,
+    #[serde(default)]
+    corrective_actions: Vec<CorrectiveAction>,
+    #[serde(default)]
+    containment_action: Option<String>,
+    #[serde(default)]
+    preventive_actions: Vec<String>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    due_date: Option<String>,
+    #[serde(default)]
+    opened_at: Option<String>,
+}
+
+async fn get_quality_capas(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<ListCapasQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let ncr_filter = query
+        .ncr_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    let mut list: Vec<&Capa> = qe
+        .capas()
+        .values()
+        .filter(|c| principal.actor.can_access_scope(&c.company, Some(&c.plant)))
+        .filter(|c| ncr_filter.is_none_or(|nid| c.ncr_ids.iter().any(|x| x.as_str() == nid)))
+        .collect();
+    list.sort_by(|a, b| b.opened_at.cmp(&a.opened_at).then(a.id.cmp(&b.id)));
+
+    let capas: Vec<Value> = list.into_iter().map(serialize_capa).collect();
+    ok_v2(json!({
+        "company": company.as_str(),
+        "capas": capas,
+    }))
+}
+
+async fn post_quality_capa(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: CreateCapaBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let mut qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+
+    let mut ncr_ids: Vec<NcrId> = req
+        .ncr_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(NcrId::new)
+        .collect();
+    if let Some(single) = req
+        .ncr_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let nid = NcrId::new(single);
+        if !ncr_ids.contains(&nid) {
+            ncr_ids.push(nid);
+        }
+    }
+
+    // Inherit plant from the first linked NCR when caller omits `plant`.
+    let ncr_plant = ncr_ids
+        .first()
+        .and_then(|nid| qe.ncr(nid))
+        .map(|n| n.plant.clone());
+    let plant = match req.plant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PlantId::new(p),
+        None => match ncr_plant {
+            Some(p) => p,
+            None => default_plant(&db, &company, None)?,
+        },
+    };
+    enforce_tenant_write(&principal, &company, Some(&plant), Permission::WriteDraft)?;
+
+    let opened_at = match req.opened_at.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => parse_flexible_date(s, "opened_at")?,
+        _ => Utc::now().date_naive(),
+    };
+    let capa_id = match req
+        .capa_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => CapaId::new(id),
+        None => {
+            let seq = db
+                .next_sequence(&format!("CAPA-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            CapaId::new(format!("CAPA-{}-{seq:04}", opened_at.format("%Y")))
+        }
+    };
+
+    let mut actions = req.corrective_actions;
+    if actions.is_empty()
+        && let Some(desc) = req
+            .corrective_action
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let due_date = match req.due_date.as_deref().map(str::trim) {
+            Some(s) if !s.is_empty() => parse_flexible_date(s, "due_date")?,
+            _ => opened_at + Duration::days(14),
+        };
+        actions.push(CorrectiveAction {
+            action_id: "CA-1".to_string(),
+            description: desc.to_string(),
+            owner: req
+                .owner
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&principal.actor.id)
+                .to_string(),
+            due_date,
+            completed_at: None,
+            linked_eco_id: None,
+        });
+    }
+
+    let out = qe
+        .open_capa(
+            db.as_ref(),
+            &principal.actor,
+            OpenCapaInput {
+                id: capa_id,
+                company: company.clone(),
+                plant: plant.clone(),
+                ncr_ids,
+                root_cause: req.root_cause.trim().to_string(),
+                containment_action: req.containment_action,
+                corrective_actions: actions,
+                preventive_actions: req.preventive_actions,
+                opened_at,
+            },
+        )
+        .map_err(map_quality_err)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "capa.opened",
+            "company": company.as_str(),
+            "capa_id": out.capa.id.as_str(),
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "capa": serialize_capa(&out.capa),
+    }))
+}

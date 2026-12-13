@@ -607,7 +607,9 @@ async fn books_http_full_pump_shop_month_rbac_pdf_download_and_restore() {
     assert_dec_eq(&final_stmts["processor_balance"], "0.00");
     assert_dec_eq(&final_stmts["receipt_clearing_balance"], "0.00");
     assert_dec_eq(&final_stmts["ledger_imbalance"], "0.00");
-    assert_dec_eq(&final_stmts["cash_basis_summary"]["net_cash_income"], "325.00");
+    // IRS Cash-Basis Net Income: $600 collected rev - $200 COGS - $18 proc fee - $5 bank fee = $377.00
+    // (unsold $100 inventory asset & $48 sales tax payable are excluded from cash-basis P&L).
+    assert_dec_eq(&final_stmts["cash_basis_summary"]["net_cash_income"], "377.00");
 
     // Verify self-protecting .gitignore files exist inside private vaults & export roots!
     assert!(tmp.path().join(".bomcad/books-vaults/.gitignore").is_file());

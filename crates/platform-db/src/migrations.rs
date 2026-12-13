@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use bomcad_erp_core::{ErpError, ErpResult};
 
 /// Current built-in schema version applied by `bomcad-platform-db`.
-pub const LATEST_SCHEMA_VERSION: u32 = 1;
+pub const LATEST_SCHEMA_VERSION: u32 = 2;
 
 /// Static versioned SQL migration definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,12 +250,251 @@ CREATE TABLE IF NOT EXISTS proj_sequences (
 );
 "#;
 
+/// Migration v2: indexed PO/WO/SO/PR projections, MRP companion tables (STOs, PIRs, source lists,
+/// quota arrangements, exception triage), persisted ECOs, tenant SHA-256 file vault metadata,
+/// webhook idempotency ledger, and SAP HANA baseline master-data snapshot.
+pub const MIGRATION_V2_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS proj_purchase_orders (
+    po_id                  TEXT    PRIMARY KEY,
+    company                TEXT    NOT NULL,
+    plant                  TEXT    NOT NULL,
+    vendor_id              TEXT    NOT NULL,
+    status                 TEXT    NOT NULL,
+    order_date             TEXT,
+    expected_date          TEXT,
+    currency               TEXT    NOT NULL,
+    total_ordered_qty_str  TEXT    NOT NULL,
+    total_received_qty_str TEXT    NOT NULL,
+    is_subcontract         INTEGER NOT NULL DEFAULT 0,
+    parent_wo_id           TEXT,
+    payload_json           TEXT    NOT NULL,
+    updated_seq            INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_proj_po_company_status
+    ON proj_purchase_orders(company, status);
+CREATE INDEX IF NOT EXISTS idx_proj_po_company_plant
+    ON proj_purchase_orders(company, plant);
+
+CREATE TABLE IF NOT EXISTS proj_work_orders (
+    wo_id             TEXT    PRIMARY KEY,
+    company           TEXT    NOT NULL,
+    plant             TEXT    NOT NULL,
+    item_id           TEXT    NOT NULL,
+    revision          TEXT    NOT NULL,
+    status            TEXT    NOT NULL,
+    qty_ordered_str   TEXT    NOT NULL,
+    qty_completed_str TEXT    NOT NULL,
+    qty_scrapped_str  TEXT    NOT NULL,
+    start_date        TEXT,
+    due_date          TEXT,
+    sales_order_id    TEXT,
+    wbs_id            TEXT,
+    payload_json      TEXT    NOT NULL,
+    updated_seq       INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_proj_wo_company_status
+    ON proj_work_orders(company, status);
+CREATE INDEX IF NOT EXISTS idx_proj_wo_company_plant_item
+    ON proj_work_orders(company, plant, item_id);
+
+CREATE TABLE IF NOT EXISTS proj_sales_orders (
+    so_id                 TEXT    PRIMARY KEY,
+    company               TEXT    NOT NULL,
+    plant                 TEXT    NOT NULL,
+    customer_id           TEXT    NOT NULL,
+    status                TEXT    NOT NULL,
+    order_date            TEXT,
+    requested_date        TEXT,
+    currency              TEXT    NOT NULL,
+    total_ordered_qty_str TEXT    NOT NULL,
+    total_shipped_qty_str TEXT    NOT NULL,
+    payload_json          TEXT    NOT NULL,
+    updated_seq           INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_proj_so_company_status
+    ON proj_sales_orders(company, status);
+
+CREATE TABLE IF NOT EXISTS proj_requisitions (
+    pr_id               TEXT    PRIMARY KEY,
+    company             TEXT    NOT NULL,
+    plant               TEXT    NOT NULL,
+    item_id             TEXT    NOT NULL,
+    qty_str             TEXT    NOT NULL,
+    needed_date         TEXT,
+    status              TEXT    NOT NULL,
+    preferred_vendor_id TEXT,
+    converted_po_id     TEXT,
+    payload_json        TEXT    NOT NULL,
+    updated_seq         INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_proj_pr_company_status
+    ON proj_requisitions(company, status);
+
+CREATE TABLE IF NOT EXISTS proj_stos (
+    sto_id              TEXT    PRIMARY KEY,
+    company             TEXT    NOT NULL,
+    supplying_plant     TEXT    NOT NULL,
+    receiving_plant     TEXT    NOT NULL,
+    part_id             TEXT    NOT NULL,
+    qty_ordered_str     TEXT    NOT NULL,
+    qty_in_transit_str  TEXT    NOT NULL,
+    qty_received_str    TEXT    NOT NULL,
+    due_date            TEXT,
+    status              TEXT    NOT NULL,
+    segment             TEXT,
+    payload_json        TEXT    NOT NULL,
+    updated_seq         INTEGER NOT NULL DEFAULT 0,
+    updated_at          TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_proj_stos_company_recv_part
+    ON proj_stos(company, receiving_plant, part_id);
+CREATE INDEX IF NOT EXISTS idx_proj_stos_company_status
+    ON proj_stos(company, status);
+
+CREATE TABLE IF NOT EXISTS proj_ecos (
+    eco_id         TEXT PRIMARY KEY,
+    company        TEXT NOT NULL,
+    part_id        TEXT NOT NULL,
+    from_rev       TEXT NOT NULL,
+    to_rev         TEXT NOT NULL,
+    title          TEXT NOT NULL,
+    status         TEXT NOT NULL,
+    process_kind   TEXT,
+    before_file_id TEXT,
+    after_file_id  TEXT,
+    payload_json   TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_proj_ecos_company_part
+    ON proj_ecos(company, part_id);
+CREATE INDEX IF NOT EXISTS idx_proj_ecos_company_status
+    ON proj_ecos(company, status);
+
+CREATE TABLE IF NOT EXISTS mrp_pirs (
+    pir_id           TEXT    PRIMARY KEY,
+    company          TEXT    NOT NULL,
+    plant            TEXT    NOT NULL,
+    part_id          TEXT    NOT NULL,
+    period_date      TEXT    NOT NULL,
+    qty_str          TEXT    NOT NULL,
+    consumed_qty_str TEXT    NOT NULL DEFAULT '0',
+    consumption_mode TEXT    NOT NULL DEFAULT 'backward_forward',
+    bwd_days         INTEGER NOT NULL DEFAULT 30,
+    fwd_days         INTEGER NOT NULL DEFAULT 30,
+    version          TEXT    NOT NULL DEFAULT '00',
+    active           INTEGER NOT NULL DEFAULT 1,
+    payload_json     TEXT    NOT NULL,
+    updated_at       TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mrp_pirs_company_plant_part
+    ON mrp_pirs(company, plant, part_id, period_date);
+
+CREATE TABLE IF NOT EXISTS mrp_source_lists (
+    id           TEXT    PRIMARY KEY,
+    company      TEXT    NOT NULL,
+    plant        TEXT    NOT NULL,
+    part_id      TEXT    NOT NULL,
+    vendor_id    TEXT    NOT NULL,
+    valid_from   TEXT    NOT NULL,
+    valid_to     TEXT    NOT NULL,
+    fixed_vendor INTEGER NOT NULL DEFAULT 0,
+    blocked      INTEGER NOT NULL DEFAULT 0,
+    supply_plant TEXT,
+    payload_json TEXT    NOT NULL,
+    updated_at   TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mrp_source_lists_company_plant_part
+    ON mrp_source_lists(company, plant, part_id);
+
+CREATE TABLE IF NOT EXISTS mrp_quota_arrangements (
+    id           TEXT PRIMARY KEY,
+    company      TEXT NOT NULL,
+    plant        TEXT NOT NULL,
+    part_id      TEXT NOT NULL,
+    valid_from   TEXT NOT NULL,
+    valid_to     TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mrp_quota_company_plant_part
+    ON mrp_quota_arrangements(company, plant, part_id);
+
+CREATE TABLE IF NOT EXISTS mrp_exception_triage (
+    company       TEXT NOT NULL,
+    exception_key TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    note          TEXT,
+    updated_by    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY (company, exception_key)
+);
+
+CREATE TABLE IF NOT EXISTS webhook_idempotency (
+    provider          TEXT NOT NULL,
+    external_event_id TEXT NOT NULL,
+    company           TEXT,
+    payload_sha256    TEXT NOT NULL,
+    status            TEXT NOT NULL,
+    processed_at      TEXT NOT NULL,
+    response_json     TEXT,
+    PRIMARY KEY (provider, external_event_id)
+);
+
+CREATE TABLE IF NOT EXISTS hana_baseline_master_snapshot (
+    sandbox_id  TEXT NOT NULL,
+    table_name  TEXT NOT NULL,
+    row_key     TEXT NOT NULL,
+    row_json    TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    PRIMARY KEY (sandbox_id, table_name, row_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_hana_baseline_snapshot_sandbox_table
+    ON hana_baseline_master_snapshot(sandbox_id, table_name);
+
+CREATE TABLE IF NOT EXISTS tenant_files (
+    file_id            TEXT    PRIMARY KEY,
+    company            TEXT    NOT NULL,
+    filename           TEXT    NOT NULL,
+    mime_type          TEXT    NOT NULL,
+    sha256             TEXT    NOT NULL,
+    size_bytes         INTEGER NOT NULL,
+    storage_rel_path   TEXT    NOT NULL,
+    linked_entity_kind TEXT,
+    linked_entity_id   TEXT,
+    uploaded_by        TEXT    NOT NULL,
+    created_at         TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tenant_files_company_sha256
+    ON tenant_files(company, sha256);
+CREATE INDEX IF NOT EXISTS idx_tenant_files_company_linked
+    ON tenant_files(company, linked_entity_id);
+"#;
+
 /// Ordered built-in schema migrations.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "v1_canonical_events_and_cqrs_projections",
-    sql: MIGRATION_V1_SQL,
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "v1_canonical_events_and_cqrs_projections",
+        sql: MIGRATION_V1_SQL,
+    },
+    Migration {
+        version: 2,
+        name: "v2_execution_mrp_files_and_hana_snapshot",
+        sql: MIGRATION_V2_SQL,
+    },
+];
 
 /// Returns the current SQLite `PRAGMA user_version`.
 pub fn current_schema_version(conn: &Connection) -> ErpResult<u32> {
@@ -347,6 +586,10 @@ fn apply_migration_if_pending(
     }
 
     tx.execute_batch(sql)?;
+    if version == 2 {
+        ensure_column_exists(&tx, "proj_stock_positions", "vfdat", "TEXT")?;
+        ensure_column_exists(&tx, "proj_stock_positions", "hsdat", "TEXT")?;
+    }
     tx.execute(
         "INSERT INTO _schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
         params![version, name, Utc::now().to_rfc3339()],
@@ -357,4 +600,23 @@ fn apply_migration_if_pending(
     }
     tx.commit()?;
     Ok(true)
+}
+
+fn ensure_column_exists(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    col_type: &str,
+) -> ErpResult<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for c in cols {
+        if c?.eq_ignore_ascii_case(column) {
+            return Ok(());
+        }
+    }
+    conn.execute_batch(&format!(
+        "ALTER TABLE {table} ADD COLUMN {column} {col_type};"
+    ))?;
+    Ok(())
 }

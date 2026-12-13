@@ -1097,6 +1097,9 @@ async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() 
         cad_part_id: None,
         cad_file: None,
         cad_digest: None,
+        min_remaining_shelf_life_days: None,
+        total_shelf_life_days: None,
+        valuation_method: None,
         plant_mrp: BTreeMap::new(),
     };
     let mut item2 = item1.clone();
@@ -1141,6 +1144,12 @@ async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() 
             is_phantom: false,
             operation_seq: Some(10),
             is_optional: false,
+            effective_from: None,
+            effective_to: None,
+            alt_group: None,
+            usage_probability_pct: None,
+            is_co_product: false,
+            is_by_product: false,
         }],
     };
     let mut bom2 = bom1.clone();
@@ -1180,8 +1189,10 @@ async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() 
         name: "Haas UMC-750".into(),
         daily_capacity_minutes: 960,
         shifts_per_day: 2,
+        machine_count: 1,
         labor_rate_per_hr: d("42.00"),
         machine_overhead_rate_per_hr: d("95.00"),
+        setup_rate_per_hr: None,
         alternate_wc_id: None,
         equipment_ids: vec!["EQ-01".into()],
     };

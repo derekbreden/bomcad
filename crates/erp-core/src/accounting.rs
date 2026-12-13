@@ -64,6 +64,7 @@ pub mod accounts {
     pub const INPUT_VAT_RECEIVABLE: &str = "1410";
     pub const FIXED_ASSETS: &str = "1500";
     pub const ACCUMULATED_DEPRECIATION: &str = "1590";
+    pub const COOP_RETAINED_EQUITY: &str = "1820";
 
     // Liabilities (2xxx)
     pub const CREDIT_CARD: &str = "2050";
@@ -88,9 +89,13 @@ pub mod accounts {
     pub const PRODUCT_REVENUE: &str = "4000";
     pub const INTERCOMPANY_REVENUE: &str = "4050";
     pub const ETO_PROJECT_REVENUE: &str = "4100";
+    pub const COOP_PATRONAGE_DIVIDENDS: &str = "4130";
+    pub const CCC_COMMODITY_LOANS: &str = "4150";
     pub const SPARE_PARTS_REVENUE: &str = "4200";
     pub const SERVICE_REVENUE: &str = "4300";
     pub const TIPS_REVENUE: &str = "4350";
+    pub const FORM_4797_SEC_1231_GAIN_LOSS: &str = "4910";
+    pub const FORM_4797_SEC_1245_RECAPTURE: &str = "4920";
 
     // Cost of Goods Sold & Direct Production Costs (5xxx)
     pub const COGS: &str = "5000";
@@ -103,6 +108,7 @@ pub mod accounts {
     pub const DIRECT_LABOR_APPLIED: &str = "5200";
     pub const MACHINE_OVERHEAD_APPLIED: &str = "5210";
     pub const PAYROLL_EXPENSE: &str = "5300";
+    pub const WARRANTY_RMA_EXPENSE: &str = "5620";
 
     // Operating Expenses & Financial Items (6xxx)
     pub const FX_REALIZED_GAIN_LOSS: &str = "6100";

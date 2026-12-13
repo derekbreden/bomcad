@@ -11,9 +11,9 @@ use bomcad_erp_core::{
 
 use crate::projection::StockLedger;
 use crate::types::{
-    CostLayer, InventoryClass, LayerDelta, LedgerPolicy, MovementRequest, MovementType,
-    PartValuationConfig, PostMovementResult, ReservationDelta, StandardCostRevaluationCommand,
-    StockBucket, StockEventPayload, StockKey, ValuationMethod,
+    BatchDates, BatchDatesRecordedPayload, CostLayer, InventoryClass, LayerDelta, LedgerPolicy,
+    MovementRequest, MovementType, PartValuationConfig, PostMovementResult, ReservationDelta,
+    StandardCostRevaluationCommand, StockBucket, StockEventPayload, StockKey, ValuationMethod,
 };
 
 /// Atomic MATDOC + ACDOCA posting and reversal service.
@@ -473,7 +473,9 @@ impl LedgerService {
         // 3. Validate valuation compatibility and determine monotonic timestamp on `ledger`
         let enforce_std_match = matches!(
             movement.movement_type,
-            MovementType::GoodsReceiptPo | MovementType::GoodsReceiptFromOrder
+            MovementType::GoodsReceiptPo
+                | MovementType::GoodsReceiptFromOrder
+                | MovementType::ByProductReceipt531
         ) || (movement.movement_type == MovementType::CycleCountAdjustment
             && base_qty.value > Decimal::ZERO);
         ensure_valuation_method_compatible(
@@ -520,6 +522,19 @@ impl LedgerService {
                 actor,
             )?,
             MovementType::GoodsReceiptFromOrder => Self::build_goods_receipt_from_order(
+                ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                tx_ccy,
+                func_ccy,
+                fx_rate,
+                occurred_at,
+                stock_event_id,
+                journal_event_id,
+                actor,
+            )?,
+            MovementType::ByProductReceipt531 => Self::build_by_product_receipt_531(
                 ledger,
                 &part_cfg,
                 &movement,
@@ -1046,6 +1061,60 @@ impl LedgerService {
             total_value: prepared.total_value,
             variance: prepared.variance,
         })
+    }
+
+    /// Records SAP `MCHA` batch expiry (`VFDAT`) and/or manufacture (`HSDAT`) dates for
+    /// `(company, plant, part_id, lot_id)` via an append-only `stock.batch_dates_recorded` event.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_batch_dates(
+        store: &dyn EventStore,
+        actor: &Actor,
+        writer_id: &str,
+        company: CompanyCode,
+        plant: PlantId,
+        part_id: PartId,
+        lot_id: LotId,
+        dates: BatchDates,
+        posting_date: NaiveDate,
+    ) -> ErpResult<EventEnvelope> {
+        Authorizer::check(actor, Permission::PostStock, &company, Some(&plant))?;
+        if dates.vfdat.is_none() && dates.hsdat.is_none() {
+            return Err(ErpError::Validation(
+                "record_batch_dates requires at least one of vfdat or hsdat".into(),
+            ));
+        }
+        if let (Some(hsdat), Some(vfdat)) = (dates.hsdat, dates.vfdat)
+            && vfdat < hsdat
+        {
+            return Err(ErpError::Validation(format!(
+                "batch expiry date vfdat ({vfdat}) cannot precede manufacture date hsdat ({hsdat})"
+            )));
+        }
+
+        let ledger = StockLedger::project(store, &company)?;
+        let occurred_at = resolve_occurred_at(&ledger, posting_date, None);
+        let payload = BatchDatesRecordedPayload {
+            company: company.clone(),
+            plant: plant.clone(),
+            part_id: part_id.clone(),
+            lot_id: lot_id.clone(),
+            vfdat: dates.vfdat,
+            hsdat: dates.hsdat,
+        };
+        let agg_id = format!("{}/{}/{}", plant.as_str(), part_id.as_str(), lot_id.as_str());
+        let env = EventEnvelope::new(
+            company,
+            Some(plant),
+            &actor.id,
+            writer_id,
+            "stock",
+            agg_id,
+            "stock.batch_dates_recorded",
+            serde_json::to_value(&payload)?,
+        )
+        .with_occurred_at(occurred_at);
+        let appended = store.append(&[env])?;
+        Ok(appended[0].clone())
     }
 
     /// Atomically revalues every on-hand `StandardCost` (`STD:*`) layer of `cmd.part_id` in
@@ -2219,6 +2288,174 @@ impl LedgerService {
         let payload = StockEventPayload {
             movement_type: MovementType::GoodsReceiptFromOrder,
             sap_code: "101-WO".to_string(),
+            part_id: m.part_id.clone(),
+            posting_date: m.posting_date,
+            reference: m.reference.clone(),
+            base_unit: part_cfg.base_unit,
+            base_qty: base_qty.value,
+            tx_qty: m.qty,
+            currency: func_ccy,
+            valuation_method: part_cfg.valuation_method,
+            inventory_class: dest_class,
+            total_value: rv.inv_value_func,
+            variance_account: var_acct,
+            variance_amount: var_amt,
+            source_key: None,
+            dest_key: Some(dest_key),
+            lot_id: m.lot_id.clone(),
+            serial_no: m.serial_no.clone(),
+            order_id: Some(order_id),
+            wbs_id: eff_wbs,
+            partner_company: m.partner_company.clone(),
+            wip_delta: -rv.actual_value_func,
+            layer_deltas: vec![rv.layer_delta],
+            reservation_deltas: vec![],
+            journal_event_id,
+            paired_event_id: None,
+            reason: m.reason.clone(),
+        };
+
+        Ok((payload, Some(je), var_out))
+    }
+
+    /// SAP `531` — By-product / co-product receipt from a production order (e.g. machining swarf
+    /// recovery, secondary co-product yield). Debits destination inventory (`1300`/`1320`/`1330`)
+    /// and credits `1310` WIP (production cost credit), posting `5110` variance if standard-costed.
+    #[allow(clippy::too_many_arguments)]
+    fn build_by_product_receipt_531(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        tx_ccy: Currency,
+        func_ccy: Currency,
+        fx_rate: Decimal,
+        occurred_at: DateTime<Utc>,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        if matches!(
+            m.bucket,
+            StockBucket::InTransit
+                | StockBucket::AtSubcontractor { .. }
+                | StockBucket::VendorConsignmentKStock { .. }
+                | StockBucket::CustomerReturns
+        ) {
+            return Err(ErpError::Validation(format!(
+                "ByProductReceipt531 cannot receive directly into {:?} bucket",
+                m.bucket
+            )));
+        }
+        if let StockBucket::SalesOrderEStock { sales_order_id } = &m.bucket
+            && sales_order_id.trim().is_empty()
+        {
+            return Err(ErpError::Validation(
+                "ByProductReceipt531 into SalesOrderEStock requires a non-empty sales_order_id"
+                    .into(),
+            ));
+        }
+        validate_q_stock_wbs(&m.bucket, m.wbs_id.as_ref())?;
+
+        let dest_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            m.bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        ensure_serial_not_on_hand(ledger, &dest_key)?;
+
+        let (mut rv, effective_tx_ccy) = match (m.unit_cost, part_cfg.valuation_method) {
+            (Some(c), _) => (
+                compute_receipt_valuation(
+                    &dest_key,
+                    part_cfg,
+                    base_qty.value,
+                    m.qty.value,
+                    c,
+                    tx_ccy,
+                    func_ccy,
+                    fx_rate,
+                    occurred_at,
+                    stock_event_id,
+                )?,
+                tx_ccy,
+            ),
+            (None, ValuationMethod::StandardCost { standard_unit_cost }) => {
+                let actual_func = round_money(
+                    checked_mul_dec(
+                        base_qty.value,
+                        standard_unit_cost,
+                        "ByProductReceipt531 standard cost valuation",
+                    )?,
+                    func_ccy.minor_units(),
+                );
+                let rv = compute_receipt_valuation_from_total(
+                    &dest_key,
+                    part_cfg,
+                    base_qty.value,
+                    actual_func,
+                    standard_unit_cost,
+                    func_ccy,
+                    occurred_at,
+                    stock_event_id,
+                )?;
+                (rv, func_ccy)
+            }
+            (None, _) => {
+                return Err(ErpError::Validation(
+                    "ByProductReceipt531 requires unit_cost for FIFO/MovingAverage parts".into(),
+                ));
+            }
+        };
+
+        let dest_class = ledger
+            .position(&dest_key)
+            .filter(|p| p.on_hand > Decimal::ZERO)
+            .map(|p| p.inventory_class)
+            .unwrap_or(part_cfg.inventory_class);
+        rv.layer_delta.inventory_class = dest_class;
+
+        let inv_acct = dest_key.bucket.inventory_account(dest_class);
+        let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
+        let order_id = m.order_id.clone().unwrap_or_else(|| m.reference.clone());
+
+        let lines = build_receipt_journal_lines(
+            &inv_acct,
+            AccountCode::from(accounts::INVENTORY_WIP),
+            AccountCode::from(accounts::MFG_USAGE_VARIANCE),
+            &rv,
+            effective_tx_ccy,
+            func_ccy,
+            part_cfg.valuation_method,
+            &eff_wbs,
+            m.cost_center.as_ref(),
+            m.partner_company.as_ref(),
+            &m.part_id,
+            m.lot_id.as_ref(),
+            &format!("By-product receipt 531 {order_id}"),
+            &format!("WIP by-product credit 531 {order_id}"),
+            &format!("By-product valuation variance 531 {order_id}"),
+        );
+
+        let je = make_journal_entry(
+            &m.company,
+            m.posting_date,
+            &m.reference,
+            stock_event_id,
+            &actor.id,
+            lines,
+        );
+
+        let (var_acct, var_amt, var_out) =
+            variance_fields(accounts::MFG_USAGE_VARIANCE, rv.variance_func, func_ccy);
+
+        let payload = StockEventPayload {
+            movement_type: MovementType::ByProductReceipt531,
+            sap_code: "531".to_string(),
             part_id: m.part_id.clone(),
             posting_date: m.posting_date,
             reference: m.reference.clone(),

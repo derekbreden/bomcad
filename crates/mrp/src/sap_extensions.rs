@@ -94,7 +94,19 @@ pub struct BatchFilterResult {
 
 /// Returns `true` when `batch` is NOT expired as of `as_of` (`vfdat >= as_of` or `vfdat.is_none()`).
 pub fn is_batch_valid_on(batch: &BatchExpiryRecord, as_of: NaiveDate) -> bool {
-    batch.vfdat.is_none_or(|vfdat| vfdat >= as_of)
+    is_batch_valid_on_with_mhdrz(batch, as_of, 0)
+}
+
+/// Returns `true` when `batch` has at least `min_remaining_days` (`MARA-MHDRZ`) of shelf life
+/// remaining on `as_of` (`(vfdat - as_of).num_days() >= min_remaining_days` or `vfdat.is_none()`).
+pub fn is_batch_valid_on_with_mhdrz(
+    batch: &BatchExpiryRecord,
+    as_of: NaiveDate,
+    min_remaining_days: u32,
+) -> bool {
+    batch
+        .vfdat
+        .is_none_or(|vfdat| (vfdat - as_of).num_days() >= i64::from(min_remaining_days))
 }
 
 /// Filters SAP batch records (`MCHB`/`MCHA.VFDAT`) as of `as_of`, strictly excluding any batch
@@ -102,6 +114,16 @@ pub fn is_batch_valid_on(batch: &BatchExpiryRecord, as_of: NaiveDate) -> bool {
 pub fn filter_valid_batches(
     batches: &[BatchExpiryRecord],
     as_of: NaiveDate,
+) -> BatchFilterResult {
+    filter_valid_batches_with_mhdrz(batches, as_of, 0)
+}
+
+/// Filters SAP batch records (`MCHB`/`MCHA.VFDAT`) enforcing `min_remaining_days` (`MARA-MHDRZ`)
+/// remaining shelf life on `as_of`.
+pub fn filter_valid_batches_with_mhdrz(
+    batches: &[BatchExpiryRecord],
+    as_of: NaiveDate,
+    min_remaining_days: u32,
 ) -> BatchFilterResult {
     let mut valid_batches = Vec::new();
     let mut expired_batches = Vec::new();
@@ -119,7 +141,7 @@ pub fn filter_valid_batches(
         let (status, is_expired, days_until_expiry) = match batch.vfdat {
             Some(vfdat) => {
                 let delta = (vfdat - as_of).num_days();
-                if vfdat < as_of {
+                if delta < i64::from(min_remaining_days) {
                     (BatchExpiryStatus::Expired, true, Some(delta))
                 } else {
                     (BatchExpiryStatus::Valid, false, Some(delta))
@@ -234,6 +256,20 @@ impl DateEffectiveBomEdge {
         }
     }
 
+    /// Constructs a date-effective co-product / by-product yield edge (`qty_per < 0`, SAP `531`).
+    pub fn by_product(
+        plant: impl Into<PlantId>,
+        parent: impl Into<PartId>,
+        child: impl Into<PartId>,
+        yield_qty_per: Decimal,
+    ) -> Self {
+        Self::new(plant, parent, child, -yield_qty_per.abs())
+    }
+
+    pub fn is_by_product(&self) -> bool {
+        self.qty_per < Decimal::ZERO
+    }
+
     pub fn with_validity(
         mut self,
         valid_from: Option<NaiveDate>,
@@ -274,9 +310,9 @@ impl DateEffectiveBomEdge {
     }
 
     pub fn checked_effective_qty_per(&self) -> ErpResult<Decimal> {
-        if self.qty_per <= Decimal::ZERO {
+        if self.qty_per.is_zero() {
             return Err(ErpError::Validation(format!(
-                "BOM edge {} -> {} must have qty_per > 0, got {}",
+                "BOM edge {} -> {} must have non-zero qty_per, got {}",
                 self.parent, self.child, self.qty_per
             )));
         }
@@ -285,6 +321,9 @@ impl DateEffectiveBomEdge {
                 "BOM edge {} -> {} must have scrap_rate >= 0, got {}",
                 self.parent, self.child, self.scrap_rate
             )));
+        }
+        if self.qty_per < Decimal::ZERO {
+            return Ok(self.qty_per);
         }
         let factor = Decimal::ONE.checked_add(self.scrap_rate).ok_or_else(|| {
             ErpError::Validation(format!(

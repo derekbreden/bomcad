@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fs;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,11 +17,18 @@ use bomcad_books::{
     AccountRole, AccountingBasis, financial_statements, list_accounts, list_customer_invoices,
     list_vendor_bills,
 };
-use bomcad_erp_core::{CompanyCode, Currency, EventEnvelope, EventStore, Permission, Role};
-use bomcad_master::{BusinessProfile, CompanyRecord, MasterStore};
+use bomcad_erp_core::{CompanyCode, Currency, EventEnvelope, EventStore, Permission, PlantId, Role};
+use bomcad_ledger::{RemnantLedger, RemnantStatus};
+use bomcad_master::{
+    BusinessProfile, CompanyRecord, ItemRecord, ListQuery, MasterStore, PlannedOrderRecord,
+    PlannedOrderStatus, PurchaseOrderRecord, PurchaseOrderStatus, SalesOrderRecord,
+    SalesOrderStatus, WorkOrderRecord, WorkOrderStatus,
+};
 use bomcad_platform_db::{TenantHealthStats, validate_tenant_slug};
+use bomcad_quality::QualityEngine;
 use chrono::{Datelike, NaiveDate, Utc};
 use futures_util::stream::{self, Stream};
+use rusqlite::OptionalExtension;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -71,7 +79,9 @@ struct CreateTenantRequest {
 #[derive(Debug, Serialize)]
 struct TenantSummaryView {
     slug: String,
+    legal_name: Option<String>,
     business_profile: Option<String>,
+    has_hana_sandbox: bool,
     schema_version: u32,
     last_seq: u64,
     event_count: u64,
@@ -103,9 +113,81 @@ pub async fn list_tenants(
         let Ok(stats) = db.health_stats() else {
             continue;
         };
+        let (legal_name, company_profile, has_hana_sandbox): (Option<String>, Option<String>, bool) =
+            db.with_reader(|conn| {
+                let has_hana_tbl: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hana_sandbox_runs')",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|v| v != 0)
+                    .unwrap_or(false);
+                let has_hana = if has_hana_tbl {
+                    conn.query_row("SELECT EXISTS(SELECT 1 FROM hana_sandbox_runs)", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .map(|v| v != 0)
+                    .unwrap_or(false)
+                } else {
+                    false
+                };
+
+                let has_master: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'master_entities')",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|v| v != 0)
+                    .unwrap_or(false);
+                if has_master
+                    && let Ok(page) = MasterStore::list::<CompanyRecord>(
+                        conn,
+                        &ListQuery {
+                            include_archived: false,
+                            limit: Some(1),
+                            ..Default::default()
+                        },
+                    )
+                    && let Some(first) = page.items.into_iter().next()
+                {
+                    let name = first.data.legal_name.trim().to_string();
+                    return Ok((
+                        (!name.is_empty()).then_some(name),
+                        Some(first.data.business_profile.as_str().to_string()),
+                        has_hana,
+                    ));
+                }
+
+                let row: Option<(String, String)> = conn
+                    .query_row(
+                        "SELECT legal_name, profile FROM proj_companies ORDER BY company_code ASC LIMIT 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                Ok(match row {
+                    Some((ln, prof)) => (
+                        (!ln.trim().is_empty()).then(|| ln.trim().to_string()),
+                        (!prof.trim().is_empty()).then(|| prof.trim().to_string()),
+                        has_hana,
+                    ),
+                    None => (None, None, has_hana),
+                })
+            })
+            .unwrap_or((None, None, false));
+
+        let business_profile = stats
+            .business_profile
+            .filter(|s| !s.trim().is_empty())
+            .or(company_profile);
+
         items.push(TenantSummaryView {
             slug,
-            business_profile: stats.business_profile,
+            legal_name,
+            business_profile,
+            has_hana_sandbox,
             schema_version: stats.schema_version,
             last_seq: stats.last_seq,
             event_count: stats.event_count,
@@ -296,8 +378,12 @@ pub async fn get_tenant_overview(
         .map_err(map_erp_err_v2)?;
 
     let pending_proposals = db
-        .query_proposals(&company, Some("pending"))
+        .query_proposals(&company, Some("pending_approval"))
         .map_err(map_erp_err_v2)?;
+    let verified_proposals_count = pending_proposals
+        .iter()
+        .filter(|p| p.verification_passed)
+        .count();
     let all_proposals = db.query_proposals(&company, None).map_err(map_erp_err_v2)?;
     let mut pending_by_area: BTreeMap<String, u64> = BTreeMap::new();
     for p in &pending_proposals {
@@ -313,15 +399,172 @@ pub async fn get_tenant_overview(
             o.plant.trim().is_empty()
                 || principal
                     .actor
-                    .can_access_scope(&company, Some(&bomcad_erp_core::PlantId::new(&o.plant)))
+                    .can_access_scope(&company, Some(&PlantId::new(&o.plant)))
         })
         .count();
+
+    // Live bar-stock remnants count (available remnants scoped to actor).
+    let remnant_ledger =
+        RemnantLedger::project_from_store(db.as_ref(), &company).map_err(map_erp_err_v2)?;
+    let remnant_count = remnant_ledger
+        .all()
+        .filter(|r| {
+            r.status == RemnantStatus::Available
+                && r.remaining_length_in > Decimal::ZERO
+                && principal.actor.can_access_scope(&r.company, Some(&r.plant))
+        })
+        .count();
+
+    // Live Quality CoC readiness check across active/shippable work orders.
+    let mut qm_engine = QualityEngine::new("v2-overview");
+    qm_engine
+        .replay_from_store(db.as_ref(), Some(&company))
+        .map_err(map_erp_err_v2)?;
+
+    let co_query = ListQuery {
+        company: Some(company.as_str().to_string()),
+        include_archived: false,
+        limit: Some(1_000),
+        ..Default::default()
+    };
+    let (work_orders, purchase_orders, sales_orders, planned_orders, items) = db
+        .with_reader(|conn| {
+            let wos = MasterStore::list::<WorkOrderRecord>(conn, &co_query)?.items;
+            let pos = MasterStore::list::<PurchaseOrderRecord>(conn, &co_query)?.items;
+            let sos = MasterStore::list::<SalesOrderRecord>(conn, &co_query)?.items;
+            let plos = MasterStore::list::<PlannedOrderRecord>(conn, &co_query)?.items;
+            let its = MasterStore::list::<ItemRecord>(conn, &co_query)?.items;
+            Ok((wos, pos, sos, plos, its))
+        })
+        .map_err(map_erp_err_v2)?;
+
+    let coc_blocked_count = work_orders
+        .iter()
+        .filter(|wo| {
+            matches!(
+                wo.data.status,
+                WorkOrderStatus::Released
+                    | WorkOrderStatus::InProgress
+                    | WorkOrderStatus::OnHold
+                    | WorkOrderStatus::Completed
+            ) && principal
+                .actor
+                .can_access_scope(&company, Some(&wo.data.plant_id))
+        })
+        .filter(|wo| qm_engine.validate_coc_readiness(&wo.data.id).is_err())
+        .count();
+
+    // Live MD07 MRP exception count (past-due open orders + stock below safety/reorder point,
+    // excluding explicitly resolved triage entries).
+    let mut raw_md07_exceptions: usize = 0;
+    for wo in &work_orders {
+        if matches!(
+            wo.data.status,
+            WorkOrderStatus::Planned
+                | WorkOrderStatus::Released
+                | WorkOrderStatus::InProgress
+                | WorkOrderStatus::OnHold
+        ) && wo.data.due_date < as_of
+            && principal
+                .actor
+                .can_access_scope(&company, Some(&wo.data.plant_id))
+        {
+            raw_md07_exceptions += 1;
+        }
+    }
+    for po in &purchase_orders {
+        if matches!(
+            po.data.status,
+            PurchaseOrderStatus::Draft
+                | PurchaseOrderStatus::Issued
+                | PurchaseOrderStatus::PartiallyReceived
+        ) && po.data.expected_date.is_some_and(|d| d < as_of)
+            && principal
+                .actor
+                .can_access_scope(&company, Some(&po.data.plant_id))
+        {
+            raw_md07_exceptions += 1;
+        }
+    }
+    for so in &sales_orders {
+        if matches!(
+            so.data.status,
+            SalesOrderStatus::Confirmed
+                | SalesOrderStatus::InProduction
+                | SalesOrderStatus::PartiallyShipped
+        ) && so.data.requested_date.is_some_and(|d| d < as_of)
+            && principal
+                .actor
+                .can_access_scope(&company, Some(&so.data.plant_id))
+        {
+            raw_md07_exceptions += 1;
+        }
+    }
+    for plo in &planned_orders {
+        if matches!(
+            plo.data.status,
+            PlannedOrderStatus::Planned | PlannedOrderStatus::Firmed
+        ) && (plo.data.start_date < as_of || plo.data.due_date < as_of)
+            && principal
+                .actor
+                .can_access_scope(&company, Some(&plo.data.plant_id))
+        {
+            raw_md07_exceptions += 1;
+        }
+    }
+
+    let stock_rows = db
+        .query_stock_positions(&company, None, None)
+        .map_err(map_erp_err_v2)?;
+    let mut unrestricted_by_plant_part: BTreeMap<(String, String), Decimal> = BTreeMap::new();
+    for row in &stock_rows {
+        let bucket_low = row.bucket.trim().to_ascii_lowercase();
+        if bucket_low == "unrestricted" || bucket_low.contains("unrestricted") {
+            let qty = Decimal::from_str(row.qty_str.trim()).unwrap_or(Decimal::ZERO);
+            *unrestricted_by_plant_part
+                .entry((row.plant.clone(), row.part_id.clone()))
+                .or_insert(Decimal::ZERO) += qty;
+        }
+    }
+    for item in &items {
+        for (plant_id, mrp) in &item.data.plant_mrp {
+            let pid = PlantId::new(plant_id);
+            if !principal.actor.can_access_scope(&company, Some(&pid)) {
+                continue;
+            }
+            let threshold = mrp
+                .reorder_point
+                .unwrap_or(Decimal::ZERO)
+                .max(mrp.safety_stock);
+            if threshold > Decimal::ZERO {
+                let on_hand = unrestricted_by_plant_part
+                    .get(&(plant_id.clone(), item.data.id.as_str().to_string()))
+                    .copied()
+                    .unwrap_or(Decimal::ZERO);
+                if on_hand < threshold {
+                    raw_md07_exceptions += 1;
+                }
+            }
+        }
+    }
+    let resolved_triage_count = db
+        .list_mrp_exception_triage(&company)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.status.eq_ignore_ascii_case("resolved"))
+        .count();
+    let md07_exceptions = raw_md07_exceptions.saturating_sub(resolved_triage_count);
 
     let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
     let books_accounts = list_accounts(&ws, as_of).map_err(map_erp_err_v2)?;
     let cash_balance: Decimal = books_accounts
         .iter()
         .filter(|a| matches!(a.role, AccountRole::Bank | AccountRole::ProcessorClearing))
+        .map(|a| a.balance)
+        .sum();
+    let credit_card_balance: Decimal = books_accounts
+        .iter()
+        .filter(|a| matches!(a.role, AccountRole::CreditCard))
         .map(|a| a.balance)
         .sum();
     let ar_report = list_customer_invoices(&ws, as_of).map_err(map_erp_err_v2)?;
@@ -340,39 +583,94 @@ pub async fn get_tenant_overview(
         .filter(|b| b.open_amount > Decimal::ZERO)
         .count();
 
-    ok_v2(json!({
-        "tenant": tenant,
-        "company": company.as_str(),
-        "as_of": as_of.to_string(),
-        "health": health,
-        "master_counts": master_counts,
-        "coa_accounts_count": accounts_count,
-        "proposals": {
+    let books_json = json!({
+        "currency": ws.currency().as_str(),
+        "cash_balance": cash_balance.to_string(),
+        "checking_balance": statements.checking_balance.to_string(),
+        "processor_balance": statements.processor_balance.to_string(),
+        "credit_card_balance": credit_card_balance.to_string(),
+        "ar_open_total": ar_report.total_open_invoices.to_string(),
+        "ar_balance": ar_report.total_open_invoices.to_string(),
+        "ar_overdue_total": ar_report.total_overdue_invoices.to_string(),
+        "ar_open_invoice_count": open_invoice_count,
+        "open_invoices_count": open_invoice_count,
+        "ap_open_total": ap_report.total_open_bills.to_string(),
+        "ap_balance": ap_report.total_open_bills.to_string(),
+        "ap_overdue_total": ap_report.total_overdue_bills.to_string(),
+        "ap_open_bill_count": open_bill_count,
+        "open_bills_count": open_bill_count,
+        "total_assets": statements.balance_sheet.total_assets.to_string(),
+        "total_liabilities": statements.balance_sheet.total_liabilities.to_string(),
+        "total_equity": statements.balance_sheet.total_equity.to_string(),
+        "ytd_net_income": statements.income_statement.net_income.to_string(),
+        "ledger_balanced": statements.ledger_imbalance.is_zero(),
+    });
+
+    let mut overview = serde_json::Map::new();
+    overview.insert("tenant".to_string(), json!(tenant));
+    overview.insert("company".to_string(), json!(company.as_str()));
+    overview.insert("as_of".to_string(), json!(as_of.to_string()));
+    overview.insert("health".to_string(), json!(health));
+    overview.insert("master_counts".to_string(), json!(master_counts));
+    overview.insert("coa_accounts_count".to_string(), json!(accounts_count));
+    // Top-level compatibility fields (C11)
+    overview.insert("pending_proposals".to_string(), json!(pending_proposals.len()));
+    overview.insert("verified_proposals".to_string(), json!(verified_proposals_count));
+    overview.insert("coc_blocked_count".to_string(), json!(coc_blocked_count));
+    overview.insert("md07_exceptions".to_string(), json!(md07_exceptions));
+    overview.insert("remnant_count".to_string(), json!(remnant_count));
+    overview.insert("pm_outages".to_string(), json!(visible_active_outages));
+    overview.insert(
+        "credit_card_balance".to_string(),
+        json!(credit_card_balance.to_string()),
+    );
+    overview.insert(
+        "checking_cash".to_string(),
+        json!(statements.checking_balance.to_string()),
+    );
+    overview.insert(
+        "accounts_receivable".to_string(),
+        json!(ar_report.total_open_invoices.to_string()),
+    );
+    overview.insert(
+        "accounts_payable".to_string(),
+        json!(ap_report.total_open_bills.to_string()),
+    );
+    overview.insert(
+        "net_income".to_string(),
+        json!(statements.income_statement.net_income.to_string()),
+    );
+    overview.insert("open_invoices".to_string(), json!(open_invoice_count));
+    overview.insert("open_bills".to_string(), json!(open_bill_count));
+    // Canonical nested objects (C11)
+    overview.insert(
+        "proposals".to_string(),
+        json!({
             "pending_count": pending_proposals.len(),
+            "verified_count": verified_proposals_count,
             "total_count": all_proposals.len(),
             "pending_by_area": pending_by_area,
-        },
-        "maintenance": {
-            "active_breakdowns_count": visible_active_outages,
-        },
-        "books": {
-            "currency": ws.currency().as_str(),
-            "cash_balance": cash_balance.to_string(),
-            "checking_balance": statements.checking_balance.to_string(),
-            "processor_balance": statements.processor_balance.to_string(),
-            "ar_open_total": ar_report.total_open_invoices.to_string(),
-            "ar_overdue_total": ar_report.total_overdue_invoices.to_string(),
-            "ar_open_invoice_count": open_invoice_count,
-            "ap_open_total": ap_report.total_open_bills.to_string(),
-            "ap_overdue_total": ap_report.total_overdue_bills.to_string(),
-            "ap_open_bill_count": open_bill_count,
-            "total_assets": statements.balance_sheet.total_assets.to_string(),
-            "total_liabilities": statements.balance_sheet.total_liabilities.to_string(),
-            "total_equity": statements.balance_sheet.total_equity.to_string(),
-            "ytd_net_income": statements.income_statement.net_income.to_string(),
-            "ledger_balanced": statements.ledger_imbalance.is_zero(),
-        },
-    }))
+        }),
+    );
+    overview.insert(
+        "quality".to_string(),
+        json!({ "coc_blocked_count": coc_blocked_count }),
+    );
+    overview.insert(
+        "mrp".to_string(),
+        json!({ "md07_exceptions": md07_exceptions }),
+    );
+    overview.insert(
+        "inventory".to_string(),
+        json!({ "remnant_count": remnant_count }),
+    );
+    overview.insert(
+        "maintenance".to_string(),
+        json!({ "active_breakdowns_count": visible_active_outages }),
+    );
+    overview.insert("books".to_string(), books_json);
+
+    ok_v2(Value::Object(overview))
 }
 
 /// `GET /api/v2/tenants/{tenant}/backup` — streams a SHA-256 verified portable `.tar.gz` backup
@@ -439,6 +737,9 @@ pub async fn stream_tenant_events(
     let db = state.open_tenant(&tenant).map_err(map_erp_err_v2)?;
     let last_seq = db.latest_seq().unwrap_or(0);
     let rx = state.subscribe_tenant_sse(&tenant);
+    // Start lightweight SQLite `PRAGMA data_version` watcher so out-of-process MCP writes
+    // immediately emit `tenant.updated` events to this connected browser stream.
+    state.ensure_tenant_db_watcher(&tenant);
 
     let init = Event::default().event("connected").data(
         json!({
@@ -481,4 +782,147 @@ pub async fn stream_tenant_events(
             .interval(Duration::from_secs(15))
             .text("keep-alive"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, Request};
+    use tower::ServiceExt;
+
+    use crate::v2::v2_router;
+
+    async fn call_json(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        bearer: &str,
+        body: Option<&Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        let req_body = match body {
+            Some(v) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(serde_json::to_vec(v).unwrap())
+            }
+            None => Body::empty(),
+        };
+        let resp = app
+            .clone()
+            .oneshot(builder.body(req_body).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn list_tenants_and_overview_expose_legal_name_pending_approval_and_c11_metrics() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "ridgeway-cnc",
+                "company_code": "RWG1",
+                "legal_name": "Ridgeway Precision CNC LLC",
+                "business_profile": "cnc_job_shop"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        // 1. GET /api/v2/tenants exposes legal_name + business_profile
+        let (st_list, list_json) = call_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK, "{list_json}");
+        let t0 = &list_json["data"]["tenants"][0];
+        assert_eq!(t0["slug"], "ridgeway-cnc");
+        assert_eq!(t0["legal_name"], "Ridgeway Precision CNC LLC");
+        assert_eq!(t0["business_profile"], "cnc_job_shop");
+
+        // 2. Stage a pending_approval proposal directly into TenantDb + create an uninspected released WO
+        let db = state.open_tenant_for_master("ridgeway-cnc").unwrap();
+        let prop_ev = EventEnvelope::new(
+            "RWG1",
+            None,
+            "agent-1",
+            "test-writer",
+            "proposal",
+            "PROP-OV-1",
+            "proposal.created",
+            json!({
+                "proposal_id": "PROP-OV-1",
+                "area": "books",
+                "kind": "journal",
+                "status": "pending_approval",
+                "proposed_by": "agent-1",
+                "verification_passed": true
+            }),
+        );
+        db.append(&[prop_ev]).unwrap();
+
+        let (st_wo, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ridgeway-cnc/master/work-orders",
+            &owner_tok,
+            Some(&json!({
+                "id": "WO-COC-1",
+                "company": "RWG1",
+                "plant_id": "US-01",
+                "item_id": "SHAFT-1",
+                "revision": "A",
+                "qty_ordered": "10",
+                "start_date": "2026-05-01",
+                "due_date": "2026-05-10",
+                "status": "released"
+            })),
+        )
+        .await;
+        assert_eq!(st_wo, StatusCode::CREATED);
+
+        // 3. GET /overview reflects accurate pending_approval count (1), coc_blocked_count (1),
+        //    overdue md07_exceptions (1), and both nested + top-level C11 compat keys!
+        let (st_ov, ov) = call_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ridgeway-cnc/overview?company=RWG1&as_of=2026-06-30",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_ov, StatusCode::OK, "{ov}");
+        assert_eq!(ov["data"]["proposals"]["pending_count"], 1);
+        assert_eq!(ov["data"]["pending_proposals"], 1);
+        assert_eq!(ov["data"]["quality"]["coc_blocked_count"], 1);
+        assert_eq!(ov["data"]["coc_blocked_count"], 1);
+        assert_eq!(ov["data"]["mrp"]["md07_exceptions"], 1);
+        assert_eq!(ov["data"]["md07_exceptions"], 1);
+        assert_eq!(ov["data"]["inventory"]["remnant_count"], 0);
+        assert_eq!(ov["data"]["remnant_count"], 0);
+        assert!(ov["data"]["books"]["credit_card_balance"].is_string());
+        assert!(ov["data"]["credit_card_balance"].is_string());
+        assert!(ov["data"]["books"]["ar_balance"].is_string());
+        assert!(ov["data"]["books"]["ap_balance"].is_string());
+        assert_eq!(ov["data"]["books"]["open_invoices_count"], 0);
+        assert_eq!(ov["data"]["books"]["open_bills_count"], 0);
+    }
 }

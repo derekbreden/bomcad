@@ -26,14 +26,37 @@ impl BomEdge {
         }
     }
 
+    /// Constructs a co-product / by-product yield edge (`qty_per < 0`, SAP `531` receipt).
+    pub fn by_product(
+        parent: impl Into<PartId>,
+        child: impl Into<PartId>,
+        yield_qty_per: Decimal,
+    ) -> Self {
+        Self {
+            parent: parent.into(),
+            child: child.into(),
+            qty_per: -yield_qty_per.abs(),
+            scrap_rate: Decimal::ZERO,
+        }
+    }
+
+    /// Returns `true` when this edge represents a negative co-product / by-product yield.
+    pub fn is_by_product(&self) -> bool {
+        self.qty_per < Decimal::ZERO
+    }
+
     pub fn with_scrap_rate(mut self, scrap_rate: Decimal) -> Self {
         self.scrap_rate = scrap_rate;
         self
     }
 
-    /// Effective component quantity per 1 parent unit including scrap allowance.
+    /// Effective component quantity per 1 parent unit including scrap allowance
+    /// (by-product negative yields are returned as-is without scrap inflation).
     /// Returns an error on Decimal overflow.
     pub fn checked_effective_qty_per(&self) -> ErpResult<Decimal> {
+        if self.qty_per < Decimal::ZERO {
+            return Ok(self.qty_per);
+        }
         let factor = Decimal::ONE.checked_add(self.scrap_rate).ok_or_else(|| {
             ErpError::Validation(format!(
                 "numeric overflow computing scrap factor for BOM edge {} -> {}",
@@ -97,9 +120,9 @@ impl CompactBom {
             intern(p);
         }
         for e in edges {
-            if e.qty_per <= Decimal::ZERO {
+            if e.qty_per.is_zero() {
                 return Err(ErpError::Validation(format!(
-                    "BOM edge {} -> {} must have qty_per > 0, got {}",
+                    "BOM edge {} -> {} must have non-zero qty_per, got {}",
                     e.parent, e.child, e.qty_per
                 )));
             }
@@ -345,12 +368,35 @@ impl PlantBomEdge {
         }
     }
 
+    /// Constructs a plant-scoped co-product / by-product yield edge (`qty_per < 0`, SAP `531`).
+    pub fn by_product(
+        plant: impl Into<PlantId>,
+        parent: impl Into<PartId>,
+        child: impl Into<PartId>,
+        yield_qty_per: Decimal,
+    ) -> Self {
+        Self {
+            plant: plant.into(),
+            parent: parent.into(),
+            child: child.into(),
+            qty_per: -yield_qty_per.abs(),
+            scrap_rate: Decimal::ZERO,
+        }
+    }
+
+    pub fn is_by_product(&self) -> bool {
+        self.qty_per < Decimal::ZERO
+    }
+
     pub fn with_scrap_rate(mut self, scrap_rate: Decimal) -> Self {
         self.scrap_rate = scrap_rate;
         self
     }
 
     pub fn checked_effective_qty_per(&self) -> ErpResult<Decimal> {
+        if self.qty_per < Decimal::ZERO {
+            return Ok(self.qty_per);
+        }
         let factor = Decimal::ONE.checked_add(self.scrap_rate).ok_or_else(|| {
             ErpError::Validation(format!(
                 "numeric overflow computing scrap factor for plant BOM edge ({}) {} -> {}",
@@ -426,9 +472,9 @@ impl MultiPlantBom {
             intern(n);
         }
         for e in edges {
-            if e.kind == MultiPlantEdgeKind::Bom && e.effective_qty_per <= Decimal::ZERO {
+            if e.kind == MultiPlantEdgeKind::Bom && e.effective_qty_per.is_zero() {
                 return Err(ErpError::Validation(format!(
-                    "BOM edge ({}@{}) -> ({}@{}) must have qty_per > 0",
+                    "BOM edge ({}@{}) -> ({}@{}) must have non-zero qty_per",
                     e.from.0, e.from.1, e.to.0, e.to.1
                 )));
             }

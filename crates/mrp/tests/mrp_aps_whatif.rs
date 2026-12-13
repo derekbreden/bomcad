@@ -5,15 +5,22 @@ use bomcad_erp_core::{
     Revision, StorageLocation, WbsId,
 };
 use bomcad_mrp::{
-    apply_lot_sizing, run_mrp, schedule_finite_capacity, ApsConfig, BomChangeDelta, BomEdge,
-    CapacityExceptionKind, CompactBom, DemandSource, FastMrpEngine, IndependentDemand,
-    LotSizingRule, MakeOrBuy, Md04ElementKind, MrpExceptionKind, MrpInput, MrpPart, PeggingLink,
-    PlannedOrder, PlannedOrderKind, ScheduledReceipt, SupplySource, WhatIfScenario,
+    apply_lot_sizing, run_fast_multiplant_mrp_v2, run_mrp, run_mrp_v2, run_what_if_v2_diff,
+    run_what_if_v2_diff_with_aps, schedule_finite_capacity, trace_supply_to_root_demands,
+    ApsConfig, BomChangeDelta, BomEdge, CapacityExceptionKind, CompactBom, DemandSource,
+    DependentReservation, FastMrpEngine, IndependentDemand, LotSizingPolicy, LotSizingRule,
+    MakeOrBuy, MakeOrBuyV2, Md04ElementKind, MrpExceptionKind, MrpInput, MrpPart, MrpPartV2,
+    MrpV2Input, PeggingLink, PlannedOrder, PlannedOrderKind, PlanningSegment, PmBreakdownOutage,
+    ScheduledReceipt, SupplyRef, SupplySource, WhatIfDelta, WhatIfScenario,
+};
+use bomcad_mrp::sap_extensions::{
+    BatchExpiryRecord, DateEffectiveBomEdge, QuotaArrangement, QuotaArrangementItem,
+    SourceListEntry,
 };
 use bomcad_ops::{
     ComponentReservation, CreateWorkOrderInput, OperationConfirmation, OpsEngine, Routing,
-    RoutingId, RoutingOperation, WorkCenter, WorkCenterId, WorkCenterKind, WorkOrder, WorkOrderId,
-    WorkOrderStatus,
+    RoutingId, RoutingOperation, WorkCenter, WorkCenterExtensions, WorkCenterId, WorkCenterKind,
+    WorkOrder, WorkOrderId, WorkOrderStatus,
 };
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -2339,4 +2346,773 @@ fn rt5_p7_p1_02_aps_unconstrained_loop_horizon_cap_and_naivedate_overflow_guard(
     });
     assert!(r3.is_ok(), "APS at NaiveDate::MAX must NOT panic");
     assert!(matches!(r3.unwrap(), Err(ErpError::Validation(_))));
+}
+
+#[test]
+fn w1c_lot_sizing_hb_wb_mb_and_universal_bstrf_rounding() {
+    let cal = BusinessCalendar::standard_mon_fri("US-STD");
+    let plan_dt = d(2026, 6, 1); // Monday
+    let plant = PlantId::new("US-01");
+
+    // 1. HB (ReplenishToMax = 100) + BSTRF rounding = 25:
+    //    Stock = 30, demand = 20 on Jun 5 -> projected drops to 10 (< safety 20),
+    //    replenish to 100 needs 90 -> rounded up to BSTRF 25 = 100!
+    let mut part_hb = MrpPartV2::new("PART-HB", plant.clone(), MakeOrBuyV2::Buy, 2, Decimal::from(5));
+    part_hb.safety_stock = Decimal::from(20);
+    part_hb.lot_sizing_policy = Some(LotSizingPolicy::ReplenishToMax {
+        max_stock_level: Decimal::from(100),
+    });
+    part_hb.rounding_value = Some(Decimal::from(25));
+
+    // 2. WB (WeeklyBucket ISO week) + BSTRF rounding = 10:
+    //    Two demands in ISO week 23 (Mon Jun 1: 7, Thu Jun 4: 8 -> total 15 -> BSTRF 10 => 20!)
+    //    One demand in ISO week 24 (Mon Jun 8: 6 -> BSTRF 10 => 10, covered partially by 5 leftover -> net 1 -> BSTRF 10 => 10!)
+    let mut part_wb = MrpPartV2::new("PART-WB", plant.clone(), MakeOrBuyV2::Buy, 1, Decimal::from(3));
+    part_wb.lot_sizing_policy = Some(LotSizingPolicy::WeeklyBucket);
+    part_wb.rounding_value = Some(Decimal::from(10));
+
+    // 3. MB (MonthlyBucket) + BSTRF rounding = 15:
+    //    Jun 3: 10, Jun 25: 12 (same calendar month => pooled 22 -> BSTRF 15 => 30!)
+    //    Jul 2: 20 (next month, 8 surplus carried over => net 12 -> BSTRF 15 => 15!)
+    let mut part_mb = MrpPartV2::new("PART-MB", plant.clone(), MakeOrBuyV2::Buy, 1, Decimal::from(4));
+    part_mb.lot_sizing_policy = Some(LotSizingPolicy::MonthlyBucket);
+    part_mb.rounding_value = Some(Decimal::from(15));
+
+    let mut input = MrpV2Input::new(plan_dt, cal)
+        .with_part(part_hb)
+        .with_part(part_wb)
+        .with_part(part_mb);
+    input
+        .plant_initial_stock
+        .insert((PartId::new("PART-HB"), plant.clone()), Decimal::from(30));
+    input.independent_demands = vec![
+        IndependentDemand {
+            id: "SO-HB-1".into(),
+            part_id: PartId::new("PART-HB"),
+            plant: plant.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 6, 5),
+            qty: Decimal::from(20),
+        },
+        IndependentDemand {
+            id: "SO-WB-1".into(),
+            part_id: PartId::new("PART-WB"),
+            plant: plant.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 6, 1),
+            qty: Decimal::from(7),
+        },
+        IndependentDemand {
+            id: "SO-WB-2".into(),
+            part_id: PartId::new("PART-WB"),
+            plant: plant.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 6, 4),
+            qty: Decimal::from(8),
+        },
+        IndependentDemand {
+            id: "SO-WB-3".into(),
+            part_id: PartId::new("PART-WB"),
+            plant: plant.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 6, 8),
+            qty: Decimal::from(6),
+        },
+        IndependentDemand {
+            id: "SO-MB-1".into(),
+            part_id: PartId::new("PART-MB"),
+            plant: plant.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 6, 3),
+            qty: Decimal::from(10),
+        },
+        IndependentDemand {
+            id: "SO-MB-2".into(),
+            part_id: PartId::new("PART-MB"),
+            plant: plant.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 6, 25),
+            qty: Decimal::from(12),
+        },
+        IndependentDemand {
+            id: "SO-MB-3".into(),
+            part_id: PartId::new("PART-MB"),
+            plant: plant.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 7, 2),
+            qty: Decimal::from(20),
+        },
+    ];
+
+    let out = run_mrp_v2(&input).unwrap();
+    let hb_orders: Vec<_> = out
+        .planned_orders
+        .iter()
+        .filter(|o| o.part_id == PartId::new("PART-HB"))
+        .collect();
+    assert_eq!(hb_orders.len(), 1);
+    assert_eq!(hb_orders[0].qty, Decimal::from(100));
+
+    let wb_orders: Vec<_> = out
+        .planned_orders
+        .iter()
+        .filter(|o| o.part_id == PartId::new("PART-WB"))
+        .collect();
+    assert_eq!(wb_orders.len(), 2, "expected 1 weekly bucket order per ISO week: {wb_orders:?}");
+    assert_eq!(wb_orders[0].due_date, d(2026, 6, 1));
+    assert_eq!(wb_orders[0].qty, Decimal::from(20));
+    assert_eq!(wb_orders[1].due_date, d(2026, 6, 8));
+    assert_eq!(wb_orders[1].qty, Decimal::from(10));
+
+    let mb_orders: Vec<_> = out
+        .planned_orders
+        .iter()
+        .filter(|o| o.part_id == PartId::new("PART-MB"))
+        .collect();
+    assert_eq!(mb_orders.len(), 2, "expected 1 monthly bucket order per calendar month: {mb_orders:?}");
+    assert_eq!(mb_orders[0].due_date, d(2026, 6, 3));
+    assert_eq!(mb_orders[0].qty, Decimal::from(30));
+    assert_eq!(mb_orders[1].due_date, d(2026, 7, 2));
+    assert_eq!(mb_orders[1].qty, Decimal::from(15));
+}
+
+#[test]
+fn w1c_negative_bom_byproducts_531_netting_and_parallel_parity() {
+    let cal = BusinessCalendar::standard_mon_fri("US-STD");
+    let plan_dt = d(2026, 6, 1);
+    let plant = PlantId::new("US-01");
+
+    let mut input = MrpV2Input::new(plan_dt, cal)
+        .with_part(MrpPartV2::new("HOUSING", plant.clone(), MakeOrBuyV2::Make, 2, Decimal::from(50)))
+        .with_part(MrpPartV2::new("BAR-6061", plant.clone(), MakeOrBuyV2::Buy, 3, Decimal::from(12)))
+        .with_part(MrpPartV2::new("AL-SWARF", plant.clone(), MakeOrBuyV2::Buy, 2, Decimal::from(2)));
+
+    // Each machined HOUSING consumes 1 BAR-6061 and yields 2 kg of AL-SWARF (`qty_per = -2`, 531)!
+    input.bom_edges = vec![
+        BomEdge::new("HOUSING", "BAR-6061", Decimal::from(1)),
+        BomEdge::by_product("HOUSING", "AL-SWARF", Decimal::from(2)),
+    ];
+    input.independent_demands = vec![
+        IndependentDemand {
+            id: "SO-HOUSING-1".into(),
+            part_id: PartId::new("HOUSING"),
+            plant: plant.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 6, 15),
+            qty: Decimal::from(10),
+        },
+        // Scrap broker / recycling smelter demand for 25 kg of AL-SWARF on Jun 19:
+        // 20 kg covered by HOUSING's 531 by-product receipt -> only 5 kg net Buy needed!
+        IndependentDemand {
+            id: "SO-SWARF-1".into(),
+            part_id: PartId::new("AL-SWARF"),
+            plant: plant.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 6, 19),
+            qty: Decimal::from(25),
+        },
+    ];
+
+    let seq = run_mrp_v2(&input).unwrap();
+    let par = run_fast_multiplant_mrp_v2(&input).unwrap();
+
+    assert_eq!(seq.by_product_receipts.len(), 1);
+    assert_eq!(seq.by_product_receipts[0].part_id, PartId::new("AL-SWARF"));
+    assert_eq!(seq.by_product_receipts[0].qty, Decimal::from(20));
+
+    let swarf_plos: Vec<_> = seq
+        .planned_orders
+        .iter()
+        .filter(|o| o.part_id == PartId::new("AL-SWARF"))
+        .collect();
+    assert_eq!(swarf_plos.len(), 1);
+    assert_eq!(swarf_plos[0].qty, Decimal::from(5));
+
+    // Bit-for-bit sequential vs parallel parity!
+    assert_eq!(seq.planned_orders, par.planned_orders);
+    assert_eq!(seq.by_product_receipts, par.by_product_receipts);
+    assert_eq!(seq.pegging_links, par.pegging_links);
+    assert_eq!(seq.supply_pegging_links, par.supply_pegging_links);
+}
+
+#[test]
+fn w1c_live_date_effective_bom_alpgr_eord_equk_and_fefo_vfdat_mhdrz() {
+    let cal = BusinessCalendar::standard_mon_fri("US-STD");
+    let plan_dt = d(2026, 6, 1);
+    let plant = PlantId::new("US-01");
+
+    let mut seal = MrpPartV2::new("SEAL-VITON", plant.clone(), MakeOrBuyV2::Buy, 2, Decimal::from(4));
+    seal.min_remaining_shelf_life_days = 10; // MHDRZ = 10 days
+
+    let mut input = MrpV2Input::new(plan_dt, cal)
+        .with_part(MrpPartV2::new("VALVE-ASM", plant.clone(), MakeOrBuyV2::Make, 2, Decimal::from(100)))
+        .with_part(MrpPartV2::new("BODY-REV-A", plant.clone(), MakeOrBuyV2::Buy, 2, Decimal::from(20)))
+        .with_part(MrpPartV2::new("BODY-REV-B", plant.clone(), MakeOrBuyV2::Buy, 2, Decimal::from(22)))
+        .with_part(MrpPartV2::new("SPRING-ALT1", plant.clone(), MakeOrBuyV2::Buy, 2, Decimal::from(3)))
+        .with_part(MrpPartV2::new("SPRING-ALT2", plant.clone(), MakeOrBuyV2::Buy, 2, Decimal::from(4)))
+        .with_part(seal);
+
+    // Date-effective BOM: BODY-REV-A active through Jun 30, BODY-REV-B active starting Jul 1!
+    // Plus ALPGR group "SPR" splitting SPRING-ALT1 (70%) / SPRING-ALT2 (30%)!
+    input.date_effective_bom = vec![
+        DateEffectiveBomEdge::new(plant.clone(), "VALVE-ASM", "BODY-REV-A", Decimal::ONE)
+            .with_validity(Some(d(2026, 1, 1)), Some(d(2026, 6, 30))),
+        DateEffectiveBomEdge::new(plant.clone(), "VALVE-ASM", "BODY-REV-B", Decimal::ONE)
+            .with_validity(Some(d(2026, 7, 1)), None),
+        DateEffectiveBomEdge::new(plant.clone(), "VALVE-ASM", "SPRING-ALT1", Decimal::ONE)
+            .with_alt_item_group("SPR", 1, Decimal::from(70)),
+        DateEffectiveBomEdge::new(plant.clone(), "VALVE-ASM", "SPRING-ALT2", Decimal::ONE)
+            .with_alt_item_group("SPR", 2, Decimal::from(30)),
+    ];
+
+    // EORD + EQUK/EQUP quota on BODY-REV-B: V-PRIME 60%, V-ALT 40%!
+    input.source_list = vec![
+        SourceListEntry {
+            part_id: PartId::new("BODY-REV-B"),
+            plant: plant.clone(),
+            vendor_id: "V-PRIME".into(),
+            valid_from: Some(d(2026, 1, 1)),
+            valid_to: Some(d(2026, 12, 31)),
+            is_fixed: false,
+            is_blocked: false,
+            mrp_relevant: Some("1".into()),
+            block_reason: None,
+        },
+        SourceListEntry {
+            part_id: PartId::new("BODY-REV-B"),
+            plant: plant.clone(),
+            vendor_id: "V-ALT".into(),
+            valid_from: Some(d(2026, 1, 1)),
+            valid_to: Some(d(2026, 12, 31)),
+            is_fixed: false,
+            is_blocked: false,
+            mrp_relevant: Some("1".into()),
+            block_reason: None,
+        },
+    ];
+    input.quota_arrangements = vec![QuotaArrangement {
+        quota_number: "QA-BODY-B".into(),
+        part_id: PartId::new("BODY-REV-B"),
+        plant: plant.clone(),
+        valid_from: Some(d(2026, 1, 1)),
+        valid_to: Some(d(2026, 12, 31)),
+        items: vec![
+            QuotaArrangementItem {
+                item_no: 1,
+                vendor_id: "V-PRIME".into(),
+                quota_pct: Decimal::from(60),
+                quota_allocated_qty: Decimal::ZERO,
+                quota_base_qty: Decimal::ZERO,
+            },
+            QuotaArrangementItem {
+                item_no: 2,
+                vendor_id: "V-ALT".into(),
+                quota_pct: Decimal::from(40),
+                quota_allocated_qty: Decimal::ZERO,
+                quota_base_qty: Decimal::ZERO,
+            },
+        ],
+    }];
+
+    // Batch VFDAT + MHDRZ (10d): B-SHORT has 10 units expiring Jun 20 (valid on Jun 5, EXPIRED on Jun 15!)
+    input.batch_stock = vec![BatchExpiryRecord {
+        part_id: PartId::new("SEAL-VITON"),
+        plant: plant.clone(),
+        storage_location: "MAIN".into(),
+        batch_id: "B-SHORT".into(),
+        unrestricted_qty: Decimal::from(10),
+        quality_qty: Decimal::ZERO,
+        blocked_qty: Decimal::ZERO,
+        vfdat: Some(d(2026, 6, 20)),
+        heat_lot: None,
+        mill_cert_url: None,
+    }];
+
+    input.independent_demands = vec![
+        // Order 1 starts in June -> explodes BODY-REV-A!
+        IndependentDemand {
+            id: "SO-JUNE".into(),
+            part_id: PartId::new("VALVE-ASM"),
+            plant: plant.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 6, 15),
+            qty: Decimal::from(10),
+        },
+        // Order 2 starts in July -> explodes BODY-REV-B (with 60/40 vendor quota split)!
+        IndependentDemand {
+            id: "SO-JULY".into(),
+            part_id: PartId::new("VALVE-ASM"),
+            plant: plant.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 7, 15),
+            qty: Decimal::from(10),
+        },
+        // SEAL-VITON demand 1 on Jun 5 (qty 4): rem shelf life = 15d >= 10d -> covered by B-SHORT!
+        IndependentDemand {
+            id: "SO-SEAL-1".into(),
+            part_id: PartId::new("SEAL-VITON"),
+            plant: plant.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 6, 5),
+            qty: Decimal::from(4),
+        },
+        // SEAL-VITON demand 2 on Jun 15 (qty 6): rem shelf life = 5d < 10d -> remaining 6 of B-SHORT expires!
+        IndependentDemand {
+            id: "SO-SEAL-2".into(),
+            part_id: PartId::new("SEAL-VITON"),
+            plant: plant.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 6, 15),
+            qty: Decimal::from(6),
+        },
+    ];
+
+    let out = run_mrp_v2(&input).unwrap();
+
+    // Verify per-order date-effective BOM switch within ONE MRP run!
+    let rev_a_qty: Decimal = out
+        .planned_orders
+        .iter()
+        .filter(|o| o.part_id == PartId::new("BODY-REV-A"))
+        .map(|o| o.qty)
+        .sum();
+    let rev_b_orders: Vec<_> = out
+        .planned_orders
+        .iter()
+        .filter(|o| o.part_id == PartId::new("BODY-REV-B"))
+        .collect();
+    assert_eq!(rev_a_qty, Decimal::from(10));
+    assert_eq!(rev_b_orders.len(), 2, "EQUK 60/40 quota should split BODY-REV-B into 2 vendor PLOs");
+    let mut rev_b_qtys: Vec<Decimal> = rev_b_orders.iter().map(|o| o.qty).collect();
+    rev_b_qtys.sort();
+    assert_eq!(rev_b_qtys, vec![Decimal::from(4), Decimal::from(6)]);
+    for o in &rev_b_orders {
+        assert!(out.planned_order_vendors.contains_key(&o.id));
+    }
+
+    // Verify ALPGR 70%/30% split across both orders (total 20 valves -> 14 ALT1 + 6 ALT2)!
+    let alt1_qty: Decimal = out
+        .planned_orders
+        .iter()
+        .filter(|o| o.part_id == PartId::new("SPRING-ALT1"))
+        .map(|o| o.qty)
+        .sum();
+    let alt2_qty: Decimal = out
+        .planned_orders
+        .iter()
+        .filter(|o| o.part_id == PartId::new("SPRING-ALT2"))
+        .map(|o| o.qty)
+        .sum();
+    assert_eq!(alt1_qty, Decimal::from(14));
+    assert_eq!(alt2_qty, Decimal::from(6));
+    assert!(!out.alt_item_allocations.is_empty());
+
+    // Verify FEFO VFDAT + MHDRZ future-date expiry netting!
+    assert_eq!(out.expired_batch_exclusions.len(), 1);
+    assert_eq!(out.expired_batch_exclusions[0].batch_id, "B-SHORT");
+    assert_eq!(out.expired_batch_exclusions[0].excluded_qty, Decimal::from(6));
+    assert_eq!(out.expired_batch_exclusions[0].demand_date, d(2026, 6, 15));
+    let seal_plos: Vec<_> = out
+        .planned_orders
+        .iter()
+        .filter(|o| o.part_id == PartId::new("SEAL-VITON"))
+        .collect();
+    assert_eq!(seal_plos.len(), 1);
+    assert_eq!(seal_plos[0].qty, Decimal::from(6));
+    let seal_roots = trace_supply_to_root_demands(&out, &seal_plos[0].id);
+    assert_eq!(seal_roots.len(), 1);
+    assert_eq!(seal_roots[0].root_demand_id, "SO-SEAL-2");
+}
+
+#[test]
+fn w1c_sobsl30_subcontractor_o_stock_and_sobsl40_in_transit_netting() {
+    let cal = BusinessCalendar::standard_mon_fri("US-STD");
+    let plan_dt = d(2026, 6, 1);
+    let us = PlantId::new("US-01");
+    let de = PlantId::new("DE-01");
+
+    let mut subcon_part = MrpPartV2::new("ANODIZED-BODY", us.clone(), MakeOrBuyV2::Buy, 5, Decimal::from(40));
+    subcon_part.subcontract_vendor = Some("V-ANODIZE".into());
+
+    let mut input = MrpV2Input::new(plan_dt, cal)
+        .with_part(subcon_part)
+        .with_part(MrpPartV2::new("RAW-BLANK", us.clone(), MakeOrBuyV2::Buy, 3, Decimal::from(15)))
+        .with_part(MrpPartV2::new(
+            "PUMP-HEAD",
+            us.clone(),
+            MakeOrBuyV2::Transfer {
+                source_plant: de.clone(),
+                transit_days: 4,
+            },
+            1,
+            Decimal::from(120),
+        ))
+        .with_part(MrpPartV2::new("PUMP-HEAD", de.clone(), MakeOrBuyV2::Make, 3, Decimal::from(120)));
+
+    input.bom_edges = vec![BomEdge::new("ANODIZED-BODY", "RAW-BLANK", Decimal::ONE)];
+    // Vendor already holds 6 RAW-BLANK units in O-stock (`AtSubcontractor`)!
+    input.subcontractor_stock.insert(
+        (PartId::new("RAW-BLANK"), us.clone(), "V-ANODIZE".into()),
+        Decimal::from(6),
+    );
+    // 4 PUMP-HEAD units already InTransit to US-01!
+    input
+        .in_transit_stock
+        .insert((PartId::new("PUMP-HEAD"), us.clone()), Decimal::from(4));
+
+    input.independent_demands = vec![
+        IndependentDemand {
+            id: "SO-SUB-1".into(),
+            part_id: PartId::new("ANODIZED-BODY"),
+            plant: us.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 6, 19),
+            qty: Decimal::from(10),
+        },
+        IndependentDemand {
+            id: "SO-STO-1".into(),
+            part_id: PartId::new("PUMP-HEAD"),
+            plant: us.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 6, 19),
+            qty: Decimal::from(10),
+        },
+    ];
+
+    let out = run_mrp_v2(&input).unwrap();
+    // 10 ANODIZED-BODY need 10 RAW-BLANK, minus 6 already at V-ANODIZE O-stock => net 4 RAW-BLANK!
+    let blank_qty: Decimal = out
+        .planned_orders
+        .iter()
+        .filter(|o| o.part_id == PartId::new("RAW-BLANK"))
+        .map(|o| o.qty)
+        .sum();
+    assert_eq!(blank_qty, Decimal::from(4));
+
+    // 10 PUMP-HEAD at US-01 minus 4 InTransit => only 6 transferred from DE-01!
+    let sto_qty: Decimal = out
+        .planned_orders
+        .iter()
+        .filter(|o| o.part_id == PartId::new("PUMP-HEAD") && o.plant == us)
+        .map(|o| o.qty)
+        .sum();
+    let de_make_qty: Decimal = out
+        .planned_orders
+        .iter()
+        .filter(|o| o.part_id == PartId::new("PUMP-HEAD") && o.plant == de)
+        .map(|o| o.qty)
+        .sum();
+    assert_eq!(sto_qty, Decimal::from(6));
+    assert_eq!(de_make_qty, Decimal::from(6));
+}
+
+#[test]
+fn w1c_multilevel_supply_pegging_across_po_resb_wo_to_sales_order() {
+    let cal = BusinessCalendar::standard_mon_fri("US-STD");
+    let plan_dt = d(2026, 6, 1);
+    let plant = PlantId::new("US-01");
+
+    let mut input = MrpV2Input::new(plan_dt, cal)
+        .with_part(MrpPartV2::new("FINAL-ASM", plant.clone(), MakeOrBuyV2::Make, 2, Decimal::from(200)))
+        .with_part(MrpPartV2::new("RAW-FORGING", plant.clone(), MakeOrBuyV2::Buy, 5, Decimal::from(35)));
+    input.bom_edges = vec![BomEdge::new("FINAL-ASM", "RAW-FORGING", Decimal::ONE)];
+
+    // 2 units on hand + open WO-200 (8 units) satisfy Customer Sales Order SO-900 (10 units)!
+    // WO-200 has an open RESB reservation for 8 RAW-FORGING units satisfied by open PO-100!
+    input
+        .plant_initial_stock
+        .insert((PartId::new("FINAL-ASM"), plant.clone()), Decimal::from(2));
+    input.scheduled_receipts = vec![
+        ScheduledReceipt {
+            id: "WO-200".into(),
+            part_id: PartId::new("FINAL-ASM"),
+            plant: plant.clone(),
+            source: SupplySource::WorkOrder,
+            due_date: d(2026, 6, 12),
+            qty: Decimal::from(8),
+        },
+        ScheduledReceipt {
+            id: "PO-100".into(),
+            part_id: PartId::new("RAW-FORGING"),
+            plant: plant.clone(),
+            source: SupplySource::PurchaseOrder,
+            due_date: d(2026, 6, 8),
+            qty: Decimal::from(8),
+        },
+    ];
+    input.wo_reservations = vec![DependentReservation {
+        reservation_id: "RESB-1".into(),
+        work_order_id: "WO-200".into(),
+        part_id: PartId::new("RAW-FORGING"),
+        plant: plant.clone(),
+        segment: PlanningSegment::PlantUnrestricted,
+        required_date: d(2026, 6, 9),
+        open_qty: Decimal::from(8),
+    }];
+    input.independent_demands = vec![IndependentDemand {
+        id: "SO-900".into(),
+        part_id: PartId::new("FINAL-ASM"),
+        plant: plant.clone(),
+        source: DemandSource::SalesOrder,
+        due_date: d(2026, 6, 15),
+        qty: Decimal::from(10),
+    }];
+
+    let out = run_mrp_v2(&input).unwrap();
+    // Both ON_HAND and open ScheduledReceipts MUST appear in `supply_pegging_links`!
+    assert!(out
+        .supply_pegging_links
+        .iter()
+        .any(|l| l.supply_ref == SupplyRef::OnHand && l.root_demand_id == "SO-900" && l.pegged_qty == Decimal::from(2)));
+    assert!(out
+        .supply_pegging_links
+        .iter()
+        .any(|l| l.supply_ref == SupplyRef::ScheduledReceipt("WO-200".into()) && l.root_demand_id == "SO-900"));
+    assert!(out
+        .supply_pegging_links
+        .iter()
+        .any(|l| l.supply_ref == SupplyRef::ScheduledReceipt("PO-100".into()) && l.parent_doc_id.as_deref() == Some("WO-200")));
+
+    // Multi-level upward trace from vendor PO-100 MUST walk PO-100 -> WO-200 -> SO-900!
+    let chains = trace_supply_to_root_demands(&out, "PO-100");
+    assert_eq!(chains.len(), 1, "chains={chains:?}");
+    assert_eq!(chains[0].root_demand_id, "SO-900");
+    assert_eq!(chains[0].order_chain, vec!["PO-100".to_string(), "WO-200".to_string()]);
+    assert_eq!(chains[0].pegged_qty, Decimal::from(8));
+}
+
+#[test]
+fn w1c_multiplant_aps_overflow_leveling_and_pure_v2_what_if_diff() {
+    let cal = BusinessCalendar::standard_mon_fri("US-STD");
+    let plan_dt = d(2026, 6, 1); // Monday
+    let us = PlantId::new("US-01");
+    let de = PlantId::new("DE-01");
+
+    let wc_mill_1 = WorkCenter::new(
+        WorkCenterId::new("WC-MILL-1"),
+        us.clone(),
+        "Haas VF-2SS #1",
+        WorkCenterKind::Cnc,
+        480,
+        Decimal::from(95),
+        Decimal::from(35),
+        cal.clone(),
+    );
+    let wc_mill_2 = WorkCenter::new(
+        WorkCenterId::new("WC-MILL-2"),
+        us.clone(),
+        "Haas VF-2SS #2 (Alternate)",
+        WorkCenterKind::Cnc,
+        480,
+        Decimal::from(95),
+        Decimal::from(35),
+        cal.clone(),
+    );
+    let wc_de_cell = WorkCenter::new(
+        WorkCenterId::new("WC-DE-CELL"),
+        de.clone(),
+        "Munich 5-Axis Cell",
+        WorkCenterKind::Cnc,
+        480,
+        Decimal::from(110),
+        Decimal::from(40),
+        cal.clone(),
+    );
+
+    let rtg_us = Routing {
+        id: RoutingId::new("RTG-US"),
+        part_id: PartId::new("BRACKET"),
+        plant: us.clone(),
+        revision: Revision::new("A"),
+        operations: vec![RoutingOperation {
+            seq: 10,
+            work_center_id: WorkCenterId::new("WC-MILL-1"),
+            description: "CNC Mill US".into(),
+            setup_minutes: Decimal::from(60),
+            run_minutes_per_unit: Decimal::from(60),
+            queue_minutes: Decimal::ZERO,
+            linked_plate_or_guide: None,
+        }],
+    };
+    let rtg_de = Routing {
+        id: RoutingId::new("RTG-DE"),
+        part_id: PartId::new("BRACKET"),
+        plant: de.clone(),
+        revision: Revision::new("A"),
+        operations: vec![RoutingOperation {
+            seq: 10,
+            work_center_id: WorkCenterId::new("WC-DE-CELL"),
+            description: "CNC Mill DE".into(),
+            setup_minutes: Decimal::from(30),
+            run_minutes_per_unit: Decimal::from(60),
+            queue_minutes: Decimal::ZERO,
+            linked_plate_or_guide: None,
+        }],
+    };
+
+    // Configure WC-MILL-1 with alternate WC-MILL-2 and a PM outage on Jun 1-3!
+    // Configure WC-DE-CELL with 2 machines * 2 shifts = 1,920 min/day effective capacity!
+    let mut aps = ApsConfig::new(vec![wc_mill_1, wc_mill_2, wc_de_cell], BTreeMap::new(), vec![])
+        .with_plant_routing(us.clone(), PartId::new("BRACKET"), rtg_us)
+        .with_plant_routing(de.clone(), PartId::new("BRACKET"), rtg_de)
+        .with_wc_extensions(
+            "WC-MILL-1",
+            WorkCenterExtensions {
+                alternate_wc_id: Some("WC-MILL-2".into()),
+                machine_count: 1,
+                shifts_per_day: 1,
+                setup_rate_per_hr: Some(Decimal::from(120)),
+            },
+        )
+        .with_wc_extensions(
+            "WC-DE-CELL",
+            WorkCenterExtensions {
+                alternate_wc_id: None,
+                machine_count: 2,
+                shifts_per_day: 2,
+                setup_rate_per_hr: None,
+            },
+        );
+    aps.inject_pm_outage(PmBreakdownOutage {
+        order_id: "PM-BRK-1".into(),
+        equipment_id: "EQ-VF2-1".into(),
+        work_center_id: WorkCenterId::new("WC-MILL-1"),
+        plant: Some(us.clone()),
+        start_date: d(2026, 6, 1),
+        end_date: d(2026, 6, 3),
+        capacity_share: Decimal::ONE,
+        reduced_capacity_minutes: Some(0),
+        is_breakdown: true,
+        reason: "Spindle chiller repair".into(),
+    });
+
+    let plos = vec![
+        PlannedOrder {
+            id: "PLO-US-1".into(),
+            part_id: PartId::new("BRACKET"),
+            plant: us.clone(),
+            kind: PlannedOrderKind::Make,
+            llc: 0,
+            start_date: d(2026, 6, 1),
+            due_date: d(2026, 6, 2),
+            qty: Decimal::from(4),
+            estimated_cost: Decimal::from(400),
+        },
+        PlannedOrder {
+            id: "PLO-DE-1".into(),
+            part_id: PartId::new("BRACKET"),
+            plant: de.clone(),
+            kind: PlannedOrderKind::Make,
+            llc: 0,
+            start_date: d(2026, 6, 1),
+            due_date: d(2026, 6, 1),
+            qty: Decimal::from(15), // 30 + 900 = 930 min -> fits in 1 day on 2x2=1920 min WC-DE-CELL!
+            estimated_cost: Decimal::from(1500),
+        },
+    ];
+    let sched = schedule_finite_capacity(plan_dt, &aps, &plos, &[]).unwrap();
+
+    // US order MUST overflow off downed WC-MILL-1 onto healthy alternate WC-MILL-2 on Jun 1!
+    let us_op = sched.operations.iter().find(|o| o.order_id == "PLO-US-1").unwrap();
+    assert_eq!(us_op.work_center_id, WorkCenterId::new("WC-MILL-2"));
+    assert_eq!(sched.order_ctps["PLO-US-1"].ctp_date, d(2026, 6, 1));
+    assert!(sched.order_ctps["PLO-US-1"].on_time);
+
+    // DE order MUST pick DE routing (`WC-DE-CELL`) and finish in 1 day thanks to 2x2=1920 cap!
+    let de_op = sched.operations.iter().find(|o| o.order_id == "PLO-DE-1").unwrap();
+    assert_eq!(de_op.work_center_id, WorkCenterId::new("WC-DE-CELL"));
+    assert_eq!(sched.order_ctps["PLO-DE-1"].ctp_date, d(2026, 6, 1));
+    assert_eq!(
+        sched.work_center_loads[&WorkCenterId::new("WC-DE-CELL")].daily_buckets[0].capacity_minutes,
+        1920
+    );
+
+    // Pure v2 multi-plant What-If diff (preserving `plant_initial_stock` without empty v1 downgrade!)
+    let mut v2_in = MrpV2Input::new(plan_dt, cal)
+        .with_part(MrpPartV2::new("BRACKET", us.clone(), MakeOrBuyV2::Make, 2, Decimal::from(100)))
+        .with_part(MrpPartV2::new("RAW-BAR", us.clone(), MakeOrBuyV2::Buy, 3, Decimal::from(20)));
+    v2_in.bom_edges = vec![BomEdge::new("BRACKET", "RAW-BAR", Decimal::ONE)];
+    v2_in
+        .plant_initial_stock
+        .insert((PartId::new("BRACKET"), us.clone()), Decimal::from(5));
+    v2_in.scheduled_receipts = vec![ScheduledReceipt {
+        id: "PO-BAR-50".into(),
+        part_id: PartId::new("RAW-BAR"),
+        plant: us.clone(),
+        source: SupplySource::PurchaseOrder,
+        due_date: d(2026, 6, 8),
+        qty: Decimal::from(10),
+    }];
+    v2_in.independent_demands = vec![IndependentDemand {
+        id: "SO-BRK-1".into(),
+        part_id: PartId::new("BRACKET"),
+        plant: us.clone(),
+        source: DemandSource::SalesOrder,
+        due_date: d(2026, 6, 15),
+        qty: Decimal::from(10),
+    }];
+
+    // Baseline uses 5 plant_initial_stock -> only 5 BRACKET + 0 RAW-BAR (covered by PO-BAR-50).
+    // Scenario cancels PO-BAR-50 + shifts SO-BRK-1 qty by +5 -> forces 10 RAW-BAR buy!
+    let res = run_what_if_v2_diff(
+        &v2_in,
+        &[
+            WhatIfDelta::CancelPo {
+                receipt_id: "PO-BAR-50".into(),
+            },
+            WhatIfDelta::DemandShift {
+                demand_id: "SO-BRK-1".into(),
+                new_due_date: Some(d(2026, 6, 12)),
+                qty_delta: Some(Decimal::from(5)),
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        res.baseline_mrp
+            .planned_orders
+            .iter()
+            .filter(|o| o.part_id == PartId::new("BRACKET"))
+            .map(|o| o.qty)
+            .sum::<Decimal>(),
+        Decimal::from(5),
+        "v2 baseline MUST respect plant_initial_stock = 5!"
+    );
+    assert_eq!(
+        res.scenario_mrp
+            .planned_orders
+            .iter()
+            .filter(|o| o.part_id == PartId::new("RAW-BAR"))
+            .map(|o| o.qty)
+            .sum::<Decimal>(),
+        Decimal::from(10)
+    );
+    assert!(res.diff.delta_spend > Decimal::ZERO);
+
+    // Also exercise ReschedulePo + RescheduleWo + CapacityOutage via `run_what_if_v2_diff_with_aps`!
+    let res_aps = run_what_if_v2_diff_with_aps(
+        "reschedule-and-outage",
+        &v2_in,
+        Some(&aps),
+        &[
+            WhatIfDelta::ReschedulePo {
+                receipt_id: "PO-BAR-50".into(),
+                new_due_date: d(2026, 6, 22),
+            },
+            WhatIfDelta::RescheduleWo {
+                work_order_id: "WO-NONE".into(),
+                new_due_date: d(2026, 6, 18),
+                new_start_date: None,
+            },
+            WhatIfDelta::CapacityOutage {
+                work_center_id: WorkCenterId::new("WC-MILL-2"),
+                start_date: d(2026, 6, 1),
+                end_date: d(2026, 6, 2),
+                reduced_capacity_minutes: 0,
+            },
+        ],
+    )
+    .unwrap();
+    assert!(res_aps.baseline_aps.is_some());
+    assert!(res_aps.scenario_aps.is_some());
 }

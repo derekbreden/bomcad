@@ -29,9 +29,12 @@ pub use match3::{
 };
 pub use po::{
     convert_rfq_to_po, CapitalizedChargeRecord, GoodsReceipt, GoodsReceiptLine,
-    GoodsReceiptLineInput, GoodsReceiptRequest, PoLine, PoLineUpdate, PoStatus,
-    PreparedGoodsReceipt, PurchaseOrder, PurchaseOrderUpdate, QuotedLineEval, RankedQuote, Rfq,
-    RfqComparison, RfqLine, RfqStatus, VendorQuote, VendorQuoteLine,
+    GoodsReceiptLineInput, GoodsReceiptRequest, PoLine, PoLineReschedule, PoLineUpdate, PoStatus,
+    PreparedGoodsReceipt, ProcurementEngine, PurchaseOrder, PurchaseOrderUpdate, QuotedLineEval,
+    RankedQuote, Rfq, RfqComparison, RfqLine, RfqStatus, VendorQuote, VendorQuoteLine,
+};
+pub use sap_extensions::{
+    reconcile_ekbe_history_v2, EkbeHistoryRowV2, EkbeLocalCurrencySummary,
 };
 pub use sourcing::{
     best_source_for, rank_sources_for, PriceBreak, PurchaseRequisition, PurchaseRequisitionLine,

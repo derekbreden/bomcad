@@ -9,12 +9,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
-    CompanyCode, Currency, FxTable, PlantId, Unit, tcurx_scale_factor,
+    CompanyCode, Currency, FiscalPeriod, FxTable, PlantId, Unit, tcurx_scale_factor,
 };
 
 use crate::error::{SapBridgeError, SapBridgeResult};
@@ -40,7 +40,12 @@ pub fn row_matches_mandt(row: &HanaRow, target_mandt: &str) -> bool {
     if target.is_empty() {
         return true;
     }
-    if let Some(val) = row.get("MANDT").or_else(|| row.get("RCLNT")) {
+    if let Some(val) = row
+        .get("MANDT")
+        .or_else(|| row.get("RCLNT"))
+        .or_else(|| row.get("CLIENT"))
+        .or_else(|| row.get("MANDANT"))
+    {
         val.trim() == target
     } else {
         true
@@ -53,7 +58,12 @@ pub fn filter_mandt_rows(rows: Vec<HanaRow>, target_mandt: &str) -> MandtFilterO
     let target = target_mandt.trim();
     let mut outcome = MandtFilterOutcome::default();
     for row in rows {
-        if let Some(val) = row.get("MANDT").or_else(|| row.get("RCLNT")) {
+        if let Some(val) = row
+            .get("MANDT")
+            .or_else(|| row.get("RCLNT"))
+            .or_else(|| row.get("CLIENT"))
+            .or_else(|| row.get("MANDANT"))
+        {
             let trimmed = val.trim();
             if !target.is_empty() && trimmed != target {
                 outcome.filtered_out_count += 1;
@@ -380,6 +390,12 @@ pub fn resolve_tcurr_and_tcurf(
         {
             return (found.ffact, found.tfact);
         }
+        // Fallback: reverse pair stored in TCURF (swap ffact/tfact)
+        if let Some(list) = factors.get(&(kurst.to_string(), tcurr, fcurr))
+            && let Some(found) = list.iter().rev().find(|f| f.valid_from <= on)
+        {
+            return (found.tfact, found.ffact);
+        }
         (Decimal::ONE, Decimal::ONE)
     };
 
@@ -496,6 +512,11 @@ impl SapUomResolver {
             }
         }
         for r in t006a_rows {
+            let spras = r
+                .get("SPRAS")
+                .or_else(|| r.get("LANGU"))
+                .map(|s| s.trim().to_ascii_uppercase())
+                .unwrap_or_default();
             let msehi = r
                 .get("MSEHI")
                 .map(|s| s.trim().to_ascii_uppercase())
@@ -505,7 +526,10 @@ impl SapUomResolver {
                 .map(|s| s.trim().to_ascii_uppercase())
                 .unwrap_or_default();
             if !msehi.is_empty() && !mseh3.is_empty() {
-                commercial_to_sap.insert(mseh3, msehi);
+                let is_en = spras.is_empty() || spras == "E" || spras == "EN";
+                if is_en || !commercial_to_sap.contains_key(&mseh3) {
+                    commercial_to_sap.insert(mseh3, msehi);
+                }
             }
         }
         Self {
@@ -618,8 +642,119 @@ pub fn normalize_price_per_unit(price_scaled: Decimal, peinh: Decimal) -> SapBri
 }
 
 // ============================================================================
-// 7. T001 / T001W / T001K / T001L / T141 Enterprise Org & Material Status Topology
+// 7. T000 / T001 / T001W / T001K / T001L / T141 / T141T / TVKO / T009 / T009B /
+//    T001B / T007A / FINSC_LEDGER / T093 Enterprise Org & Fiscal Topology
 // ============================================================================
+
+/// Returns `true` for English SAP language codes (`"E"`, `"EN"`, or blank default).
+pub fn is_preferred_sap_language(spras: &str) -> bool {
+    let up = spras.trim().to_ascii_uppercase();
+    up.is_empty() || up == "E" || up == "EN"
+}
+
+/// SAP `T000` client header metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SapClientInfo {
+    pub mandt: String,
+    pub client_name: String,
+    pub city: String,
+    pub currency: Currency,
+    pub category: String,
+}
+
+/// SAP `FINSC_LEDGER` Universal Journal ledger definition (`0L` leading, `2L` parallel, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SapLedgerInfo {
+    pub rldnr: String,
+    pub is_leading: bool,
+    pub name: String,
+    pub curtp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<Currency>,
+}
+
+/// SAP `TVKO` Sales Organization -> Company Code mapping (`VKORG != BUKRS` safe!).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SapSalesOrgInfo {
+    pub vkorg: String,
+    pub bukrs: CompanyCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<Currency>,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// One SAP `T009B` calendar-month -> fiscal-period mapping rule (e.g. `V3` Apr–Mar).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SapFyvPeriodRule {
+    pub calendar_month: u8,
+    pub calendar_day: u8,
+    pub fiscal_period: u8,
+    pub year_shift: i32,
+}
+
+/// SAP `T009` + `T009B` Fiscal Year Variant definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SapFyvDefinition {
+    pub periv: String,
+    pub is_calendar_year: bool,
+    pub regular_periods: u8,
+    pub special_periods: u8,
+    pub description: String,
+    #[serde(default)]
+    pub period_rules: Vec<SapFyvPeriodRule>,
+}
+
+/// SAP `T001B` OB52 Permitted Posting Period window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SapOb52PeriodRule {
+    pub variant_or_bukrs: String,
+    pub account_type_mkoar: String,
+    pub from_account: String,
+    pub to_account: String,
+    pub from_year_1: i32,
+    pub from_period_1: u8,
+    pub to_year_1: i32,
+    pub to_period_1: u8,
+    pub from_year_2: i32,
+    pub from_period_2: u8,
+    pub to_year_2: i32,
+    pub to_period_2: u8,
+}
+
+impl SapOb52PeriodRule {
+    /// Checks whether `(year, period)` falls within interval 1 or interval 2 of this OB52 rule.
+    pub fn permits(&self, year: i32, period: u8) -> bool {
+        let target = (year, period);
+        let in_1 = self.from_year_1 > 0
+            && target >= (self.from_year_1, self.from_period_1)
+            && target <= (self.to_year_1, self.to_period_1);
+        let in_2 = self.from_year_2 > 0
+            && target >= (self.from_year_2, self.from_period_2)
+            && target <= (self.to_year_2, self.to_period_2);
+        in_1 || in_2
+    }
+}
+
+/// SAP `T007A` / `T007S` VAT & sales/use tax code metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SapTaxCodeRule {
+    pub kalsm: String,
+    pub mwskz: String,
+    pub mwart: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rust_decimal::serde::str_option")]
+    pub rate_pct: Option<Decimal>,
+    pub description: String,
+}
+
+/// SAP `T093` Fixed Asset Depreciation Area -> Ledger mapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SapAssetAreaMapping {
+    pub chart_or_bukrs: String,
+    pub afabe: String,
+    pub ledger: String,
+    pub area_name: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SapCompanyInfo {
@@ -630,6 +765,10 @@ pub struct SapCompanyInfo {
     pub currency: Currency,
     pub chart_of_accounts: String,
     pub fiscal_year_variant: String,
+    #[serde(default)]
+    pub posting_period_variant: String,
+    #[serde(default)]
+    pub credit_control_area: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -640,6 +779,8 @@ pub struct SapPlantInfo {
     pub name: String,
     pub city: String,
     pub country_iso2: String,
+    #[serde(default)]
+    pub factory_calendar: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -658,15 +799,58 @@ pub struct SapMaterialStatusRule {
     pub blocks_bom: bool,
 }
 
-/// Authoritative enterprise topology resolved directly from SAP `T001`/`T001W`/`T001K`/`T001L`/`T141`
-/// (zero hardcoded `DE*`/`MX*` prefix heuristics!).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_currency_usd() -> Currency {
+    Currency::USD
+}
+
+/// Authoritative enterprise topology resolved directly from SAP `T000`/`T001`/`T001W`/`T001K`/
+/// `T001L`/`T141`/`T141T`/`TVKO`/`T009`/`T009B`/`T001B`/`T007A`/`FINSC_LEDGER`/`T093`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SapOrgTopology {
     pub companies: BTreeMap<CompanyCode, SapCompanyInfo>,
     pub plants: BTreeMap<PlantId, SapPlantInfo>,
     pub valuation_area_to_company: BTreeMap<String, CompanyCode>,
     pub storage_locations: BTreeMap<String, SapStorageLocationInfo>,
     pub material_statuses: BTreeMap<String, SapMaterialStatusRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_info: Option<SapClientInfo>,
+    #[serde(default)]
+    pub ledgers: Vec<SapLedgerInfo>,
+    #[serde(default = "default_currency_usd")]
+    pub group_currency: Currency,
+    #[serde(default)]
+    pub sales_org_to_company: BTreeMap<String, CompanyCode>,
+    #[serde(default)]
+    pub sales_orgs: BTreeMap<String, SapSalesOrgInfo>,
+    #[serde(default)]
+    pub fyv_definitions: BTreeMap<String, SapFyvDefinition>,
+    #[serde(default)]
+    pub ob52_periods: Vec<SapOb52PeriodRule>,
+    #[serde(default)]
+    pub tax_codes: Vec<SapTaxCodeRule>,
+    #[serde(default)]
+    pub asset_area_ledgers: BTreeMap<String, SapAssetAreaMapping>,
+}
+
+impl Default for SapOrgTopology {
+    fn default() -> Self {
+        Self {
+            companies: BTreeMap::new(),
+            plants: BTreeMap::new(),
+            valuation_area_to_company: BTreeMap::new(),
+            storage_locations: BTreeMap::new(),
+            material_statuses: BTreeMap::new(),
+            client_info: None,
+            ledgers: Vec::new(),
+            group_currency: Currency::USD,
+            sales_org_to_company: BTreeMap::new(),
+            sales_orgs: BTreeMap::new(),
+            fyv_definitions: BTreeMap::new(),
+            ob52_periods: Vec::new(),
+            tax_codes: Vec::new(),
+            asset_area_ledgers: BTreeMap::new(),
+        }
+    }
 }
 
 impl SapOrgTopology {
@@ -705,6 +889,12 @@ impl SapOrgTopology {
                         .cloned()
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| "K4".to_string()),
+                    posting_period_variant: r
+                        .get("OPVAR")
+                        .cloned()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| bukrs.to_string()),
+                    credit_control_area: r.get("KKBER").cloned().unwrap_or_default(),
                 },
             );
         }
@@ -754,6 +944,7 @@ impl SapOrgTopology {
                         .unwrap_or_else(|| format!("Plant {werks}")),
                     city: r.get("ORT01").cloned().unwrap_or_default(),
                     country_iso2: r.get("LAND1").cloned().unwrap_or_default(),
+                    factory_calendar: r.get("FABKL").cloned().unwrap_or_default(),
                 },
             );
         }
@@ -792,6 +983,7 @@ impl SapOrgTopology {
                     description: r
                         .get("MTSTB")
                         .cloned()
+                        .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| format!("SAP Material Status {mmsta}")),
                     blocks_procurement: is_block("DEINB") || mmsta == "04",
                     blocks_production: is_block("DFERT") || mmsta == "04" || mmsta == "02",
@@ -803,6 +995,353 @@ impl SapOrgTopology {
         Ok(topo)
     }
 
+    /// Enriches `T000` client info and updates default group currency from `T000.MWAER`.
+    pub fn enrich_t000(&mut self, t000: &[HanaRow], target_mandt: &str) {
+        let target = target_mandt.trim();
+        let chosen = t000
+            .iter()
+            .find(|r| r.get("MANDT").map(|s| s.trim()) == Some(target))
+            .or_else(|| t000.first());
+        if let Some(r) = chosen {
+            let mandt = r
+                .get("MANDT")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| target.to_string());
+            let ccy = Currency::new(r.get("MWAER").map(String::as_str).unwrap_or("USD"))
+                .unwrap_or(Currency::USD);
+            self.group_currency = ccy;
+            self.client_info = Some(SapClientInfo {
+                mandt: mandt.clone(),
+                client_name: r
+                    .get("MTEXT")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("SAP Client {mandt}")),
+                city: r.get("ORT01").cloned().unwrap_or_default(),
+                currency: ccy,
+                category: r.get("CCCATEGORY").cloned().unwrap_or_default(),
+            });
+        }
+    }
+
+    /// Enriches `FINSC_LEDGER` leading/parallel ledger metadata.
+    pub fn enrich_finsc_ledger(&mut self, rows: &[HanaRow]) {
+        for r in rows {
+            let rldnr = r.get("RLDNR").map(|s| s.trim()).unwrap_or("");
+            if rldnr.is_empty() {
+                continue;
+            }
+            let is_leading = r
+                .get("XLEADING")
+                .map(|s| s.trim().eq_ignore_ascii_case("X"))
+                .unwrap_or(rldnr == "0L");
+            let name = r
+                .get("NAME")
+                .or_else(|| r.get("LTEXT"))
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("Ledger {rldnr}"));
+            let curtp = r
+                .get("CURTP")
+                .or_else(|| r.get("CURTPK"))
+                .cloned()
+                .unwrap_or_else(|| "30".to_string());
+            let currency = r
+                .get("WAERS")
+                .or_else(|| r.get("RKCUR"))
+                .and_then(|s| Currency::new(s).ok());
+            if is_leading && let Some(c) = currency {
+                self.group_currency = c;
+            }
+            self.ledgers.push(SapLedgerInfo {
+                rldnr: rldnr.to_string(),
+                is_leading,
+                name,
+                curtp,
+                currency,
+            });
+        }
+    }
+
+    /// Enriches `TVKO` Sales Organization -> Company Code mapping (`VKORG -> BUKRS`).
+    pub fn enrich_tvko(&mut self, rows: &[HanaRow]) {
+        for r in rows {
+            let vkorg = r.get("VKORG").map(|s| s.trim()).unwrap_or("");
+            let bukrs = r.get("BUKRS").map(|s| s.trim()).unwrap_or("");
+            if vkorg.is_empty() || bukrs.is_empty() {
+                continue;
+            }
+            let co = CompanyCode::new(bukrs);
+            let currency = r.get("WAERS").and_then(|s| Currency::new(s).ok());
+            let name = r
+                .get("VTEXT")
+                .or_else(|| r.get("TXNAM_ADR"))
+                .cloned()
+                .unwrap_or_default();
+            self.sales_org_to_company.insert(vkorg.to_string(), co.clone());
+            self.sales_orgs.insert(
+                vkorg.to_string(),
+                SapSalesOrgInfo {
+                    vkorg: vkorg.to_string(),
+                    bukrs: co,
+                    currency,
+                    name,
+                },
+            );
+        }
+    }
+
+    /// Enriches `T141T` language-aware material status descriptions onto `T141` rules.
+    pub fn enrich_t141t(&mut self, rows: &[HanaRow]) {
+        let mut preferred_applied: BTreeSet<String> = BTreeSet::new();
+        for r in rows {
+            let mmsta = r.get("MMSTA").map(|s| s.trim()).unwrap_or("");
+            let txt = r.get("MTSTB").map(|s| s.trim()).unwrap_or("");
+            if mmsta.is_empty() || txt.is_empty() {
+                continue;
+            }
+            let spras = r.get("SPRAS").map(String::as_str).unwrap_or("");
+            let preferred = is_preferred_sap_language(spras);
+            if preferred || !preferred_applied.contains(mmsta) {
+                if preferred {
+                    preferred_applied.insert(mmsta.to_string());
+                }
+                self.material_statuses
+                    .entry(mmsta.to_string())
+                    .and_modify(|rule| rule.description = txt.to_string())
+                    .or_insert_with(|| SapMaterialStatusRule {
+                        mmsta: mmsta.to_string(),
+                        description: txt.to_string(),
+                        blocks_procurement: mmsta == "04",
+                        blocks_production: mmsta == "04" || mmsta == "02",
+                        blocks_bom: mmsta == "04",
+                    });
+            }
+        }
+    }
+
+    /// Enriches `T009` + `T009B` Fiscal Year Variants (supporting non-calendar variants like `V3` Apr–Mar).
+    pub fn enrich_t009(&mut self, t009: &[HanaRow], t009b: &[HanaRow]) {
+        let mut rules_by_periv: BTreeMap<String, Vec<SapFyvPeriodRule>> = BTreeMap::new();
+        for r in t009b {
+            let periv = r
+                .get("PERIV")
+                .map(|s| s.trim().to_ascii_uppercase())
+                .unwrap_or_default();
+            if periv.is_empty() {
+                continue;
+            }
+            let bumon = r
+                .get("BUMON")
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                .unwrap_or(0);
+            let butag = r
+                .get("BUTAG")
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                .unwrap_or(31);
+            let poper = r
+                .get("POPER")
+                .and_then(|s| s.trim().trim_start_matches('0').parse::<u8>().ok())
+                .unwrap_or(0);
+            let reljr = r
+                .get("RELJR")
+                .and_then(|s| parse_sap_decimal(s).ok())
+                .and_then(|d| d.to_string().parse::<i32>().ok())
+                .unwrap_or(0);
+            if (1..=12).contains(&bumon) && (1..=16).contains(&poper) {
+                rules_by_periv.entry(periv).or_default().push(SapFyvPeriodRule {
+                    calendar_month: bumon,
+                    calendar_day: butag,
+                    fiscal_period: poper,
+                    year_shift: reljr,
+                });
+            }
+        }
+        for list in rules_by_periv.values_mut() {
+            list.sort_by_key(|r| (r.calendar_month, r.calendar_day));
+        }
+
+        for r in t009 {
+            let periv = r
+                .get("PERIV")
+                .map(|s| s.trim().to_ascii_uppercase())
+                .unwrap_or_default();
+            if periv.is_empty() {
+                continue;
+            }
+            let xkale = r
+                .get("XKALE")
+                .map(|s| s.trim().eq_ignore_ascii_case("X"))
+                .unwrap_or(false);
+            let anzbp = r
+                .get("ANZBP")
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                .unwrap_or(12);
+            let anzsp = r
+                .get("ANZSP")
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                .unwrap_or(4);
+            let desc = r
+                .get("LTEXT")
+                .or_else(|| r.get("TEXT"))
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("Fiscal Year Variant {periv}"));
+            let period_rules = rules_by_periv.remove(&periv).unwrap_or_default();
+            self.fyv_definitions.insert(
+                periv.clone(),
+                SapFyvDefinition {
+                    periv,
+                    is_calendar_year: xkale,
+                    regular_periods: anzbp,
+                    special_periods: anzsp,
+                    description: desc,
+                    period_rules,
+                },
+            );
+        }
+        for (periv, period_rules) in rules_by_periv {
+            self.fyv_definitions.insert(
+                periv.clone(),
+                SapFyvDefinition {
+                    periv: periv.clone(),
+                    is_calendar_year: false,
+                    regular_periods: 12,
+                    special_periods: 4,
+                    description: format!("Fiscal Year Variant {periv}"),
+                    period_rules,
+                },
+            );
+        }
+    }
+
+    /// Enriches `T001B` OB52 open/closed posting periods.
+    pub fn enrich_t001b(&mut self, rows: &[HanaRow]) {
+        for r in rows {
+            let bukrs = r
+                .get("BUKRS")
+                .or_else(|| r.get("OPVAR"))
+                .map(|s| s.trim())
+                .unwrap_or("");
+            if bukrs.is_empty() {
+                continue;
+            }
+            let parse_yr = |k: &str| {
+                r.get(k)
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .unwrap_or(0)
+            };
+            let parse_pe = |k: &str| {
+                r.get(k)
+                    .and_then(|s| s.trim().trim_start_matches('0').parse::<u8>().ok())
+                    .unwrap_or(0)
+            };
+            self.ob52_periods.push(SapOb52PeriodRule {
+                variant_or_bukrs: bukrs.to_string(),
+                account_type_mkoar: r
+                    .get("MKOAR")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "+".to_string()),
+                from_account: r.get("BKONT").cloned().unwrap_or_default(),
+                to_account: r.get("VKONT").cloned().unwrap_or_default(),
+                from_year_1: parse_yr("FRYE1"),
+                from_period_1: parse_pe("FRPE1"),
+                to_year_1: parse_yr("TOYE1"),
+                to_period_1: parse_pe("TOPE1"),
+                from_year_2: parse_yr("FRYE2"),
+                from_period_2: parse_pe("FRPE2"),
+                to_year_2: parse_yr("TOYE2"),
+                to_period_2: parse_pe("TOPE2"),
+            });
+        }
+    }
+
+    /// Enriches `T007A` / `T007S` VAT & tax code definitions.
+    pub fn enrich_t007a(&mut self, t007a: &[HanaRow], t007s: &[HanaRow]) {
+        let mut texts: BTreeMap<(String, String), String> = BTreeMap::new();
+        let mut preferred_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        for r in t007s {
+            let kalsm = r.get("KALSM").map(|s| s.trim().to_string()).unwrap_or_default();
+            let mwskz = r.get("MWSKZ").map(|s| s.trim().to_string()).unwrap_or_default();
+            let txt = r.get("TEXT1").map(|s| s.trim().to_string()).unwrap_or_default();
+            let spras = r.get("SPRAS").map(String::as_str).unwrap_or("");
+            if !mwskz.is_empty() && !txt.is_empty() {
+                let key = (kalsm, mwskz);
+                let pref = is_preferred_sap_language(spras);
+                if pref || !preferred_keys.contains(&key) {
+                    if pref {
+                        preferred_keys.insert(key.clone());
+                    }
+                    texts.insert(key, txt);
+                }
+            }
+        }
+        for r in t007a {
+            let kalsm = r.get("KALSM").map(|s| s.trim().to_string()).unwrap_or_default();
+            let mwskz = r.get("MWSKZ").map(|s| s.trim().to_string()).unwrap_or_default();
+            if mwskz.is_empty() {
+                continue;
+            }
+            let mwart = r.get("MWART").map(|s| s.trim().to_string()).unwrap_or_default();
+            let rate_pct = r
+                .get("KBETR")
+                .or_else(|| r.get("TAX_RATE"))
+                .and_then(|s| parse_sap_decimal(s).ok());
+            let description = r
+                .get("TEXT1")
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| texts.get(&(kalsm.clone(), mwskz.clone())).cloned())
+                .unwrap_or_else(|| format!("VAT Code {mwskz}"));
+            self.tax_codes.push(SapTaxCodeRule {
+                kalsm,
+                mwskz,
+                mwart,
+                rate_pct,
+                description,
+            });
+        }
+    }
+
+    /// Enriches `T093` Asset Accounting Depreciation Area -> Ledger mappings.
+    pub fn enrich_t093(&mut self, rows: &[HanaRow]) {
+        for r in rows {
+            let chart = r
+                .get("BUKRS")
+                .or_else(|| r.get("AFAPL"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| "*".to_string());
+            let afabe = r.get("AFABE").map(|s| s.trim().to_string()).unwrap_or_default();
+            if afabe.is_empty() {
+                continue;
+            }
+            let ledger = r
+                .get("LDGRP")
+                .or_else(|| r.get("RLDNR"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| if afabe == "30" { "2L".to_string() } else { "0L".to_string() });
+            let area_name = r
+                .get("AREA_NAME")
+                .or_else(|| r.get("AFABEZ"))
+                .or_else(|| r.get("NAME"))
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("Area {afabe} ({ledger})"));
+            self.asset_area_ledgers.insert(
+                format!("{chart}:{afabe}"),
+                SapAssetAreaMapping {
+                    chart_or_bukrs: chart,
+                    afabe,
+                    ledger,
+                    area_name,
+                },
+            );
+        }
+    }
+
     /// Resolves `WERKS` plant to its owning `BUKRS` company code strictly via `T001W`/`T001K`.
     pub fn company_for_plant(&self, plant: &str) -> Option<CompanyCode> {
         let p = PlantId::new(plant.trim());
@@ -812,11 +1351,156 @@ impl SapOrgTopology {
             .or_else(|| self.valuation_area_to_company.get(plant.trim()).cloned())
     }
 
+    /// Resolves billing/owning company code for an SD Sales Order using `VBAK.BUKRS_VF` first,
+    /// then `TVKO(VKORG).BUKRS`, and only falling back to `VKORG` when `TVKO` is absent.
+    pub fn company_for_sales_org(&self, vkorg: &str, vbak_bukrs_vf: Option<&str>) -> CompanyCode {
+        if let Some(vf) = vbak_bukrs_vf.map(str::trim).filter(|s| !s.is_empty()) {
+            return CompanyCode::new(vf);
+        }
+        let v = vkorg.trim();
+        if let Some(co) = self.sales_org_to_company.get(v) {
+            return co.clone();
+        }
+        CompanyCode::new(v)
+    }
+
     /// Resolves functional currency for `BUKRS` strictly via `T001`.
     pub fn currency_for_company(&self, company: &CompanyCode) -> Currency {
         self.companies
             .get(company)
             .map(|c| c.currency)
             .unwrap_or(Currency::USD)
+    }
+
+    /// Derives the calendar start month (`1..=12`) for `bukrs` from its `T009`/`T009B` FYV
+    /// (e.g. `4` for `V3` Apr–Mar, `1` for `K4` Jan–Dec).
+    pub fn fiscal_year_start_month(&self, bukrs: &str) -> u8 {
+        let periv = self
+            .companies
+            .get(&CompanyCode::new(bukrs))
+            .map(|c| c.fiscal_year_variant.trim().to_ascii_uppercase())
+            .unwrap_or_else(|| "K4".to_string());
+        if let Some(def) = self.fyv_definitions.get(&periv) {
+            if def.is_calendar_year {
+                return 1;
+            }
+            if let Some(first) = def.period_rules.iter().find(|r| r.fiscal_period == 1) {
+                return first.calendar_month;
+            }
+        }
+        match periv.as_str() {
+            "V3" => 4,
+            "V6" => 7,
+            "V9" => 10,
+            _ => 1,
+        }
+    }
+
+    /// Resolves the authoritative SAP [`FiscalPeriod`] for a posting in company `bukrs`:
+    /// honors explicit `ACDOCA` `(GJAHR, POPER)` (including `000` carryforward & `013..016` special
+    /// periods), else maps `posting_date` via `T009`/`T009B` rules (e.g. `V3` Apr–Mar).
+    pub fn resolve_fiscal_period(
+        &self,
+        bukrs: &str,
+        posting_date: NaiveDate,
+        raw_gjahr: Option<i32>,
+        raw_poper: Option<u8>,
+    ) -> FiscalPeriod {
+        if let (Some(yr), Some(pe)) = (raw_gjahr, raw_poper)
+            && let Ok(fp) = FiscalPeriod::new_extended(yr, pe)
+        {
+            return fp;
+        }
+        let periv = self
+            .companies
+            .get(&CompanyCode::new(bukrs))
+            .map(|c| c.fiscal_year_variant.trim().to_ascii_uppercase())
+            .unwrap_or_else(|| "K4".to_string());
+        if let Some(def) = self.fyv_definitions.get(&periv)
+            && !def.is_calendar_year
+            && !def.period_rules.is_empty()
+        {
+            let m = posting_date.month() as u8;
+            let day = posting_date.day() as u8;
+            let matched = def
+                .period_rules
+                .iter()
+                .find(|r| r.calendar_month == m && day <= r.calendar_day)
+                .or_else(|| def.period_rules.iter().find(|r| r.calendar_month == m));
+            if let Some(rule) = matched {
+                let fy = posting_date.year() + rule.year_shift;
+                if let Ok(fp) = FiscalPeriod::new_extended(fy, rule.fiscal_period) {
+                    return fp;
+                }
+            }
+        }
+        if periv == "V3" {
+            let m = posting_date.month() as u8;
+            let (fy, pe) = if m >= 4 {
+                (posting_date.year() + 1, m - 3)
+            } else {
+                (posting_date.year(), m + 9)
+            };
+            return FiscalPeriod::new_extended(fy, pe).unwrap_or_else(|_| FiscalPeriod::from_date(posting_date));
+        }
+        FiscalPeriod::from_date(posting_date)
+    }
+
+    /// Evaluates OB52 (`T001B`) open/closed posting period rules for `(bukrs, account_type, year, period)`.
+    /// Returns `None` when no `T001B` rules are loaded for this company.
+    pub fn is_posting_period_open(
+        &self,
+        bukrs: &str,
+        account_type_mkoar: &str,
+        year: i32,
+        period: u8,
+    ) -> Option<bool> {
+        let variant = self
+            .companies
+            .get(&CompanyCode::new(bukrs))
+            .map(|c| c.posting_period_variant.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(bukrs);
+        let matching: Vec<&SapOb52PeriodRule> = self
+            .ob52_periods
+            .iter()
+            .filter(|r| r.variant_or_bukrs == variant || r.variant_or_bukrs == bukrs)
+            .collect();
+        if matching.is_empty() {
+            return None;
+        }
+        // Check header '+' mask first if present, then specific account type ('S'/'D'/'K'/'A'/'M').
+        let plus_ok = matching
+            .iter()
+            .filter(|r| r.account_type_mkoar == "+")
+            .all(|r| r.permits(year, period));
+        if !plus_ok {
+            return Some(false);
+        }
+        let specific: Vec<&&SapOb52PeriodRule> = matching
+            .iter()
+            .filter(|r| r.account_type_mkoar.eq_ignore_ascii_case(account_type_mkoar))
+            .collect();
+        if specific.is_empty() {
+            return Some(plus_ok);
+        }
+        Some(specific.iter().any(|r| r.permits(year, period)))
+    }
+
+    /// Resolves `(ledger, default_label)` for an asset depreciation area `(bukrs, afabe)` using
+    /// `T093` when present, falling back to `AFABE == "30" => ("2L", ...)` else `("0L", ...)` for BKQ.
+    pub fn ledger_for_asset_area(&self, bukrs: &str, afabe: &str) -> (String, String) {
+        if let Some(m) = self
+            .asset_area_ledgers
+            .get(&format!("{bukrs}:{afabe}"))
+            .or_else(|| self.asset_area_ledgers.get(&format!("*:{afabe}")))
+        {
+            return (m.ledger.clone(), m.area_name.clone());
+        }
+        if afabe == "30" {
+            ("2L".to_string(), "Tax / HGB Accelerated DB".to_string())
+        } else {
+            ("0L".to_string(), "IFRS Straight-Line".to_string())
+        }
     }
 }

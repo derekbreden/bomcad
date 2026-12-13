@@ -1,14 +1,20 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
   Camera,
   CheckCheck,
   CloudOff,
+  CreditCard,
+  Download,
   FileText,
+  Landmark,
+  Plus,
   RefreshCw,
+  RotateCcw,
   Trash2,
   Truck,
+  Users,
   X,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
@@ -19,103 +25,439 @@ import {
   type DemoInvoice,
   type DemoRecurringRoute,
 } from "../../data/demoWorkspace";
-import { fileToBase64, formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
-import type { OfflinePhotoAttachment } from "../../offline/queue";
+import {
+  fileToBase64,
+  formatMoney,
+  parseDecimal,
+  todayIsoDate,
+  triggerBlobDownload,
+} from "../../lib/format";
+import { captureReceiptNative, hasNativeReceiptCamera } from "../../lib/nativeBridge";
+import { getProfileConfig } from "../../lib/profiles";
+import {
+  loadOfflineRouteCache,
+  saveOfflineRouteCache,
+  type OfflineAttachmentKind,
+  type OfflinePhotoAttachment,
+} from "../../offline/queue";
 import type { OfflineSyncState } from "../../offline/useOfflineSync";
 import { useAppState } from "../../state/AppStateContext";
+import type { VisitAddOnLine, VisitStatus } from "../../types/domain";
+import {
+  AgDomainQuickPanel,
+  CreateEstimateModal,
+  CreateInvoiceModal,
+  CreditMemoRmaModal,
+  CustomerDepositModal,
+  RecordPaymentModal,
+  type InvoiceModalInvoiceSummary,
+  type InvoicePrefillFromEstimate,
+} from "./components/InvoiceModals";
+import {
+  ServiceCrmPanel,
+  type LiveRouteVisit,
+  type LiveServiceCustomer,
+  type LiveServiceRouteRaw,
+} from "./components/ServiceCrmPanel";
 
 interface MoneyInViewProps {
   offlineSync: OfflineSyncState;
 }
 
-function extractLiveInvoices(raw: Record<string, unknown> | undefined): DemoInvoice[] | null {
+interface RichInvoiceRow extends DemoInvoice {
+  customerId?: string;
+  taxAmount?: string;
+  paymentLinkUrl?: string;
+}
+
+interface LiveEstimateRow {
+  estimate_id: string;
+  date: string;
+  valid_until: string;
+  customer_id: string;
+  customer_name: string;
+  total: string;
+  estimated_tax: string;
+  status: string;
+  lines: Array<{
+    part_id?: string;
+    description: string;
+    quantity: string;
+    unit_price: string;
+    is_service?: boolean;
+  }>;
+}
+
+interface DraftAddOn {
+  id: string;
+  description: string;
+  quantity: string;
+  unit_price: string;
+  taxable: boolean;
+}
+
+function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
   if (!raw || typeof raw !== "object") return null;
-  const list = Array.isArray(raw.invoices)
-    ? raw.invoices
-    : Array.isArray(raw)
-      ? raw
+  const list = Array.isArray(raw)
+    ? raw
+    : Array.isArray((raw as Record<string, unknown>).invoices)
+      ? ((raw as Record<string, unknown>).invoices as unknown[])
       : null;
   if (!list) return null;
   return (list as Array<Record<string, unknown>>).map((inv, idx) => {
     const rawStatus = String(inv.status ?? "open").toLowerCase();
-    const status: DemoInvoice["status"] =
-      rawStatus.includes("paid")
-        ? "Paid"
-        : rawStatus.includes("overdue")
-          ? "Overdue"
-          : rawStatus.includes("credit")
-            ? "Credit Memo"
-            : "Open";
-    const total = String(inv.total ?? inv.subtotal ?? "0.00");
+    const status: DemoInvoice["status"] = rawStatus.includes("paid")
+      ? "Paid"
+      : rawStatus.includes("overdue")
+        ? "Overdue"
+        : rawStatus.includes("credit")
+          ? "Credit Memo"
+          : "Open";
+    const total = String(inv.grand_total ?? inv.total ?? inv.subtotal ?? "0.00");
     return {
       id: String(inv.invoice_id ?? inv.id ?? `INV-${idx + 1}`),
+      customerId: typeof inv.customer_id === "string" ? inv.customer_id : undefined,
       customer: String(inv.customer_name ?? inv.customer_id ?? "Customer"),
       issueDate: String(inv.date ?? inv.issue_date ?? ""),
       dueDate: String(inv.due_date ?? ""),
       total,
-      balanceDue: String(inv.open_amount ?? inv.balance_due ?? (status === "Paid" ? "0.00" : total)),
+      taxAmount: inv.tax_amount != null ? String(inv.tax_amount) : undefined,
+      balanceDue: String(
+        inv.open_amount ?? inv.balance_due ?? (status === "Paid" ? "0.00" : total),
+      ),
       status,
       source: String(inv.estimate_id ?? inv.shipment_id ?? inv.revenue_account ?? "Books Invoice"),
+      paymentLinkUrl:
+        typeof inv.payment_link_url === "string" ? inv.payment_link_url : undefined,
     };
   });
 }
 
-function extractLiveRoutes(raw: Record<string, unknown> | undefined): DemoRecurringRoute[] | null {
+function extractLiveEstimates(raw: unknown): LiveEstimateRow[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).estimates)
+      ? ((raw as Record<string, unknown>).estimates as unknown[])
+      : [];
+  return (list as Array<Record<string, unknown>>).map((e, idx) => ({
+    estimate_id: String(e.estimate_id ?? e.id ?? `EST-${idx + 1}`),
+    date: String(e.date ?? ""),
+    valid_until: String(e.valid_until ?? ""),
+    customer_id: String(e.customer_id ?? "CUST-001"),
+    customer_name: String(e.customer_name ?? e.customer_id ?? "Customer"),
+    total: String(e.total ?? e.subtotal ?? "0.00"),
+    estimated_tax: String(e.estimated_tax ?? "0.00"),
+    status: String(e.status ?? "open"),
+    lines: Array.isArray(e.lines)
+      ? (e.lines as Array<Record<string, unknown>>).map((l) => ({
+          part_id: typeof l.part_id === "string" ? l.part_id : "",
+          description: String(l.description ?? ""),
+          quantity: String(l.quantity ?? "1"),
+          unit_price: String(l.unit_price ?? "0.00"),
+          is_service: Boolean(l.is_service),
+        }))
+      : [],
+  }));
+}
+
+function extractLiveServiceCustomers(raw: unknown): LiveServiceCustomer[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).customers)
+      ? ((raw as Record<string, unknown>).customers as unknown[])
+      : [];
+  return (list as Array<Record<string, unknown>>).map((c, idx) => ({
+    customer_id: String(c.customer_id ?? c.id ?? `CUST-${idx + 1}`),
+    name: String(c.name ?? "Service Customer"),
+    email: typeof c.email === "string" ? c.email : undefined,
+    phone: typeof c.phone === "string" ? c.phone : undefined,
+    default_tax_zone: typeof c.default_tax_zone === "string" ? c.default_tax_zone : undefined,
+    default_revenue_account:
+      typeof c.default_revenue_account === "string" ? c.default_revenue_account : undefined,
+    properties: Array.isArray(c.properties)
+      ? (c.properties as Array<Record<string, unknown>>).map((p, pidx) => ({
+          property_id: String(p.property_id ?? `PROP-${pidx + 1}`),
+          label: String(p.label ?? "Primary Property"),
+          street: typeof p.street === "string" ? p.street : undefined,
+          city: typeof p.city === "string" ? p.city : undefined,
+          state: typeof p.state === "string" ? p.state : undefined,
+          postal_code: typeof p.postal_code === "string" ? p.postal_code : undefined,
+          lot_sqft: p.lot_sqft != null ? String(p.lot_sqft) : undefined,
+          gate_code: typeof p.gate_code === "string" ? p.gate_code : undefined,
+          dog_warning: Boolean(p.dog_warning),
+          mowing_height_in: p.mowing_height_in != null ? String(p.mowing_height_in) : undefined,
+          tax_zone: typeof p.tax_zone === "string" ? p.tax_zone : undefined,
+          notes: typeof p.notes === "string" ? p.notes : undefined,
+        }))
+      : [],
+  }));
+}
+
+function extractLiveVisits(raw: unknown): LiveRouteVisit[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).visits)
+      ? ((raw as Record<string, unknown>).visits as unknown[])
+      : [];
+  return (list as Array<Record<string, unknown>>).map((v, idx) => ({
+    visit_id: String(v.visit_id ?? v.id ?? `VIS-${idx + 1}`),
+    route_id: String(v.route_id ?? ""),
+    customer_id: String(v.customer_id ?? ""),
+    property_id: String(v.property_id ?? ""),
+    visit_date: String(v.visit_date ?? ""),
+    status: String(v.status ?? "completed").toLowerCase(),
+    crew_id: typeof v.crew_id === "string" ? v.crew_id : undefined,
+    duration_minutes: Number(v.duration_minutes ?? 0),
+    mileage: String(v.mileage ?? "0"),
+    notes: typeof v.notes === "string" ? v.notes : undefined,
+    billed_invoice_id:
+      typeof v.billed_invoice_id === "string" && v.billed_invoice_id.trim().length > 0
+        ? v.billed_invoice_id
+        : null,
+    add_on_lines: Array.isArray(v.add_on_lines)
+      ? (v.add_on_lines as Array<Record<string, unknown>>).map((a) => ({
+          description: String(a.description ?? ""),
+          quantity: String(a.quantity ?? "1"),
+          unit_price: String(a.unit_price ?? "0.00"),
+          taxable: Boolean(a.taxable),
+        }))
+      : [],
+  }));
+}
+
+function extractRawRoutes(raw: unknown): LiveServiceRouteRaw[] | null {
   if (!raw) return null;
   const list = Array.isArray(raw)
     ? raw
-    : Array.isArray((raw as Record<string, unknown>).routes)
+    : typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).routes)
       ? ((raw as Record<string, unknown>).routes as unknown[])
       : null;
   if (!list) return null;
   return (list as Array<Record<string, unknown>>).map((r, idx) => ({
-    routeId: String(r.route_id ?? r.id ?? `RT-${idx + 1}`),
-    customer: String(r.name ?? r.customer_name ?? r.customer_id ?? "Recurring Customer"),
-    propertyAddress: String(r.property_id ?? r.property_address ?? "—"),
-    frequency: String(r.cadence ?? "Weekly") as DemoRecurringRoute["frequency"],
-    crewId: String(r.crew_id ?? "CREW-1"),
-    rate: String(r.price ?? r.rate ?? "0.00"),
-    lastVisitDate: String(r.last_visit_date ?? r.next_due_date ?? ""),
-    unbilledVisits: Number(r.unbilled_visits ?? 1),
+    route_id: String(r.route_id ?? r.id ?? `RT-${idx + 1}`),
+    name: String(r.name ?? r.customer_name ?? r.customer_id ?? "Recurring Customer"),
+    customer_id: String(r.customer_id ?? ""),
+    property_id: String(r.property_id ?? ""),
+    cadence: String(r.cadence ?? "weekly"),
+    day_of_week: Number(r.day_of_week ?? 5),
+    start_date: String(r.start_date ?? ""),
+    next_due_date: String(r.next_due_date ?? ""),
+    price: String(r.price ?? r.rate ?? "0.00"),
+    taxable: Boolean(r.taxable),
+    assigned_crew_id:
+      typeof r.assigned_crew_id === "string"
+        ? r.assigned_crew_id
+        : typeof r.crew_id === "string"
+          ? r.crew_id
+          : "CREW-1",
   }));
 }
 
+function buildRouteRowsFromLive(
+  rawRoutes: LiveServiceRouteRaw[],
+  visits: LiveRouteVisit[],
+  customers: LiveServiceCustomer[],
+): DemoRecurringRoute[] {
+  const customerMap = new Map(customers.map((c) => [c.customer_id, c]));
+  return rawRoutes.map((r) => {
+    const routeVisits = visits.filter((v) => v.route_id === r.route_id);
+    const unbilledCount = routeVisits.filter(
+      (v) => v.status === "completed" && !v.billed_invoice_id,
+    ).length;
+    const latestVisitDate =
+      routeVisits
+        .map((v) => v.visit_date)
+        .filter(Boolean)
+        .sort()
+        .at(-1) ?? "";
+    const cust = customerMap.get(r.customer_id);
+    const prop = cust?.properties.find((p) => p.property_id === r.property_id);
+    const address = prop
+      ? [prop.street, prop.city, prop.state].filter(Boolean).join(", ") || prop.label
+      : r.property_id || "—";
+    const cadenceLabel =
+      r.cadence.toLowerCase() === "biweekly"
+        ? "Bi-Weekly"
+        : r.cadence.toLowerCase() === "monthly"
+          ? "Monthly"
+          : "Weekly";
+    return {
+      routeId: r.route_id,
+      customer: cust ? `${cust.name} — ${r.name}` : r.name,
+      propertyAddress: address,
+      frequency: cadenceLabel as DemoRecurringRoute["frequency"],
+      crewId: r.assigned_crew_id || "CREW-1",
+      rate: r.price,
+      lastVisitDate: latestVisitDate,
+      unbilledVisits: unbilledCount,
+    };
+  });
+}
+
+function base64ToBlob(base64: string, mimeType: string): Blob {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType });
+}
+
 export function MoneyInView({ offlineSync }: MoneyInViewProps) {
-  const { activeTenant, isLiveServerConnected, authUser, inspect, pushToast, reportApiError } =
-    useAppState();
+  const {
+    activeTenant,
+    activeTenantProfile,
+    hanaMeta,
+    isLiveServerConnected,
+    authUser,
+    inspect,
+    pushToast,
+    reportApiError,
+  } = useAppState();
   const queryClient = useQueryClient();
-  const [subtab, setSubtab] = useState<"batch" | "invoices" | "visits">("batch");
-  const [previewInvoices, setPreviewInvoices] = useState<DemoInvoice[]>(DEMO_INVOICES);
+
+  const profileCfg = useMemo(
+    () =>
+      getProfileConfig(activeTenantProfile, {
+        isLive: isLiveServerConnected,
+        hasHanaSandbox: hanaMeta.active,
+      }),
+    [activeTenantProfile, isLiveServerConnected, hanaMeta.active],
+  );
+
+  const defaultTab: "batch" | "invoices" | "visits" | "crm" =
+    profileCfg.defaultMoneyInTab === "routes" ? "batch" : "invoices";
+
+  const [subtab, setSubtab] = useState<"batch" | "invoices" | "visits" | "crm">(defaultTab);
+  const [previewInvoices, setPreviewInvoices] = useState<RichInvoiceRow[]>(DEMO_INVOICES);
   const [previewRoutes, setPreviewRoutes] = useState<DemoRecurringRoute[]>(DEMO_RECURRING_ROUTES);
+  const [cachedOfflineRoutes, setCachedOfflineRoutes] = useState<LiveServiceRouteRaw[]>([]);
+  const [cachedOfflineCustomers, setCachedOfflineCustomers] = useState<LiveServiceCustomer[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  // Sync default Money In tab cleanly when switching tenant/profile/live connectivity
+  useEffect(() => {
+    setSubtab(profileCfg.defaultMoneyInTab === "routes" ? "batch" : "invoices");
+  }, [activeTenant, profileCfg.defaultMoneyInTab]);
+
+  // Transactional drawers
+  const [createInvoiceOpen, setCreateInvoiceOpen] = useState(false);
+  const [invoicePrefill, setInvoicePrefill] = useState<InvoicePrefillFromEstimate | null>(null);
+  const [createEstimateOpen, setCreateEstimateOpen] = useState(false);
+  const [depositDrawerOpen, setDepositDrawerOpen] = useState(false);
+  const [creditDrawerOpen, setCreditDrawerOpen] = useState(false);
+  const [paymentInvoice, setPaymentInvoice] = useState<InvoiceModalInvoiceSummary | null>(null);
+  const [creditInvoice, setCreditInvoice] = useState<InvoiceModalInvoiceSummary | null>(null);
 
   const liveAuthed = isLiveServerConnected && Boolean(authUser);
 
   const invoicesQuery = useQuery({
     queryKey: ["books-invoices", activeTenant],
-    queryFn: () => bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.invoices.list", {}),
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.invoices.list", {}),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  const estimatesQuery = useQuery({
+    queryKey: ["books-estimates", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.estimates.list", {}),
     enabled: liveAuthed,
     retry: false,
   });
 
   const routesQuery = useQuery({
     queryKey: ["books-routes", activeTenant],
-    queryFn: () => bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.service.routes.list", {}),
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.service.routes.list", {}),
     enabled: liveAuthed,
     retry: false,
   });
 
-  const invoices = useMemo<DemoInvoice[]>(() => {
+  const visitsQuery = useQuery({
+    queryKey: ["books-visits", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.service.visits.list", {}),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  const customersQuery = useQuery({
+    queryKey: ["books-service-customers", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.service.customers.list", {}),
+    enabled: liveAuthed,
+    retry: false,
+  });
+
+  const liveRawRoutes = useMemo(() => extractRawRoutes(routesQuery.data), [routesQuery.data]);
+  const liveVisits = useMemo(() => extractLiveVisits(visitsQuery.data), [visitsQuery.data]);
+  const liveCustomers = useMemo(
+    () => extractLiveServiceCustomers(customersQuery.data),
+    [customersQuery.data],
+  );
+  const liveEstimates = useMemo(
+    () => extractLiveEstimates(estimatesQuery.data),
+    [estimatesQuery.data],
+  );
+
+  // Persist live service routes/customers into `bomcad_route_cache_v1` for offline field crews
+  useEffect(() => {
+    if (!liveAuthed || !liveRawRoutes) return;
+    void saveOfflineRouteCache(
+      activeTenant,
+      liveRawRoutes as unknown as Array<Record<string, unknown>>,
+      liveCustomers as unknown as Array<Record<string, unknown>>,
+    ).catch(() => {});
+  }, [activeTenant, liveAuthed, liveRawRoutes, liveCustomers]);
+
+  // Hydrate cached offline routes when disconnected
+  useEffect(() => {
+    if (liveAuthed) return;
+    void loadOfflineRouteCache(activeTenant).then((snap) => {
+      if (!snap) return;
+      const parsedRoutes = extractRawRoutes(snap.routes);
+      if (parsedRoutes && parsedRoutes.length > 0) {
+        setCachedOfflineRoutes(parsedRoutes);
+      }
+      if (snap.customers.length > 0) {
+        setCachedOfflineCustomers(extractLiveServiceCustomers(snap.customers));
+      }
+    });
+  }, [activeTenant, liveAuthed]);
+
+  const invoices = useMemo<RichInvoiceRow[]>(() => {
     const live = extractLiveInvoices(invoicesQuery.data);
     if (live) return live;
     return liveAuthed ? [] : previewInvoices;
   }, [invoicesQuery.data, liveAuthed, previewInvoices]);
 
+  const effectiveRawRoutes = useMemo<LiveServiceRouteRaw[]>(() => {
+    if (liveRawRoutes) return liveRawRoutes;
+    if (liveAuthed) return [];
+    return cachedOfflineRoutes;
+  }, [liveRawRoutes, liveAuthed, cachedOfflineRoutes]);
+
+  const effectiveCustomers = useMemo<LiveServiceCustomer[]>(() => {
+    if (liveAuthed) return liveCustomers;
+    return cachedOfflineCustomers;
+  }, [liveAuthed, liveCustomers, cachedOfflineCustomers]);
+
   const routes = useMemo<DemoRecurringRoute[]>(() => {
-    const live = extractLiveRoutes(routesQuery.data);
-    if (live) return live;
-    return liveAuthed ? [] : previewRoutes;
-  }, [routesQuery.data, liveAuthed, previewRoutes]);
+    if (liveRawRoutes) {
+      return buildRouteRowsFromLive(liveRawRoutes, liveVisits, liveCustomers);
+    }
+    if (liveAuthed) return [];
+    if (!offlineSync.isOnline && cachedOfflineRoutes.length > 0) {
+      return buildRouteRowsFromLive(cachedOfflineRoutes, [], cachedOfflineCustomers);
+    }
+    return previewRoutes;
+  }, [
+    liveRawRoutes,
+    liveVisits,
+    liveCustomers,
+    liveAuthed,
+    offlineSync.isOnline,
+    cachedOfflineRoutes,
+    cachedOfflineCustomers,
+    previewRoutes,
+  ]);
 
   // 1-Click Friday Batch Invoicing single summary confirmation modal (ZERO 336-modal fatigue!)
   const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
@@ -124,35 +466,88 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   // Offline-first Field Crew Visit Logger
   const [visitRouteId, setVisitRouteId] = useState(DEMO_RECURRING_ROUTES[0].routeId);
   const [visitDate, setVisitDate] = useState(todayIsoDate);
+  const [visitStatus, setVisitStatus] = useState<VisitStatus>("completed");
   const [visitCrew, setVisitCrew] = useState("CREW-1");
   const [visitDuration, setVisitDuration] = useState(45);
   const [visitMileage, setVisitMileage] = useState("4.2");
   const [visitNotes, setVisitNotes] = useState("");
+  const [addOns, setAddOns] = useState<DraftAddOn[]>([]);
+  const [epaProduct, setEpaProduct] = useState("");
+  const [epaRegNo, setEpaRegNo] = useState("");
+  const [epaRate, setEpaRate] = useState("");
   const [visitPhoto, setVisitPhoto] = useState<OfflinePhotoAttachment | undefined>(undefined);
+  const [tagAsVisitProof, setTagAsVisitProof] = useState(false);
   const [savingVisit, setSavingVisit] = useState(false);
 
-  const unbilledRoutes = useMemo(() => routes.filter((r) => r.unbilledVisits > 0), [routes]);
-  const batchTotal = useMemo(
-    () => unbilledRoutes.reduce((sum, r) => sum + parseDecimal(r.rate) * r.unbilledVisits, 0),
-    [unbilledRoutes],
+  // Keep visitRouteId synced to first live route so we never submit stale demo IDs
+  useEffect(() => {
+    if (routes.length === 0) return;
+    if (!routes.some((r) => r.routeId === visitRouteId)) {
+      setVisitRouteId(routes[0].routeId);
+    }
+  }, [routes, visitRouteId]);
+
+  const unbilledCompletedVisits = useMemo(
+    () => liveVisits.filter((v) => v.status === "completed" && !v.billed_invoice_id),
+    [liveVisits],
   );
+  const unbilledVisitIds = useMemo(
+    () => unbilledCompletedVisits.map((v) => v.visit_id),
+    [unbilledCompletedVisits],
+  );
+  const unbilledRoutes = useMemo(() => routes.filter((r) => r.unbilledVisits > 0), [routes]);
+
+  const batchTotal = useMemo(() => {
+    if (liveAuthed && unbilledCompletedVisits.length > 0) {
+      const rateByRoute = new Map(routes.map((r) => [r.routeId, parseDecimal(r.rate)]));
+      return unbilledCompletedVisits.reduce((sum, v) => {
+        const base = rateByRoute.get(v.route_id) ?? 0;
+        const addOnSum = v.add_on_lines.reduce(
+          (s, a) => s + parseDecimal(a.quantity) * parseDecimal(a.unit_price),
+          0,
+        );
+        return sum + base + addOnSum;
+      }, 0);
+    }
+    return unbilledRoutes.reduce((sum, r) => sum + parseDecimal(r.rate) * r.unbilledVisits, 0);
+  }, [liveAuthed, unbilledCompletedVisits, routes, unbilledRoutes]);
+
+  const batchReadyCount = liveAuthed
+    ? unbilledVisitIds.length > 0
+      ? unbilledVisitIds.length
+      : unbilledRoutes.length
+    : unbilledRoutes.length;
 
   const handleConfirmFridayBatch = async () => {
     setBatching(true);
     if (isLiveServerConnected) {
       try {
+        const invDate = todayIsoDate();
+        const batchId = `BATCH-${invDate.replace(/-/g, "")}-${Date.now().toString().slice(-4)}`;
+        const filterIds =
+          unbilledVisitIds.length > 0
+            ? unbilledVisitIds
+            : unbilledRoutes.map((r) => r.routeId);
         await bomcadApi.booksOp(activeTenant, "books.service.batch_invoice", {
-          through_date: todayIsoDate(),
-          mode: "completed_visits",
-          route_ids: unbilledRoutes.map((r) => r.routeId),
+          batch_id: batchId,
+          invoice_date: invDate,
+          through_date: invDate,
+          mode: unbilledVisitIds.length > 0 ? "completed_visits" : "recurring_due",
+          filter_ids: filterIds,
+          visit_ids: unbilledVisitIds,
         });
-        await queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] });
-        await queryClient.invalidateQueries({ queryKey: ["books-routes", activeTenant] });
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["books-routes", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["books-visits", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+        ]);
         setBatchConfirmOpen(false);
         pushToast({
           tone: "ok",
-          title: `Batched ${unbilledRoutes.length} properties in 1 click (${formatMoney(batchTotal)})`,
-          detail: "Committed to live Books vault via books.service.batch_invoice.",
+          title: `Batched ${filterIds.length} completed visit(s) in 1 click (${formatMoney(batchTotal)})`,
+          detail: `Batch ${batchId} committed via books.service.batch_invoice.`,
         });
       } catch (err) {
         reportApiError("Friday batch invoicing", err);
@@ -164,7 +559,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
 
     const count = unbilledRoutes.length;
     const total = batchTotal;
-    const newInvoice: DemoInvoice = {
+    const newInvoice: RichInvoiceRow = {
       id: `INV-BATCH-${todayIsoDate().replace(/-/g, "")}`,
       customer: `Friday Batch (${count} recurring properties)`,
       issueDate: todayIsoDate(),
@@ -185,6 +580,32 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     });
   };
 
+  const handleDownloadInvoicePdf = async (inv: RichInvoiceRow) => {
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: `Invoice PDF prepared for ${inv.id}`,
+        detail: "Connect live server to stream signed invoice PDF.",
+      });
+      return;
+    }
+    try {
+      const res = await bomcadApi.booksOp<Record<string, unknown>>(
+        activeTenant,
+        "books.invoices.pdf",
+        { invoice_id: inv.id },
+      );
+      const b64 = typeof res.pdf_base64 === "string" ? res.pdf_base64 : "";
+      if (b64) {
+        const blob = base64ToBlob(b64, "application/pdf");
+        triggerBlobDownload(blob, String(res.filename ?? `invoice-${inv.id}.pdf`));
+        pushToast({ tone: "ok", title: `Downloaded Invoice PDF ${inv.id}` });
+      }
+    } catch (err) {
+      reportApiError(`Download invoice PDF ${inv.id}`, err);
+    }
+  };
+
   const handlePhotoUpload = async (file: File | null) => {
     if (!file) return;
     const contentBase64 = await fileToBase64(file);
@@ -201,23 +622,75 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     });
   };
 
+  const handleNativeVisitCamera = async () => {
+    try {
+      const captured = await captureReceiptNative({ source: "camera" });
+      if (!captured) return;
+      setVisitPhoto({
+        filename: captured.filename,
+        mimeType: captured.mimeType || "image/jpeg",
+        sizeBytes: captured.byteLength,
+        contentBase64: captured.base64,
+      });
+      pushToast({
+        tone: "ok",
+        title: `Captured native photo: ${captured.filename}`,
+        detail: `${(captured.byteLength / 1024).toFixed(1)} KB ready to submit with visit.`,
+      });
+    } catch (err) {
+      reportApiError("Capture field visit photo", err);
+    }
+  };
+
   const handleRecordVisit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingVisit(true);
     try {
       const route = routes.find((r) => r.routeId === visitRouteId) ?? routes[0];
+      // C7: Exact VisitAddOnLine { description, quantity, unit_price, taxable }
+      const normalizedAddOns: VisitAddOnLine[] = addOns
+        .filter((a) => a.description.trim().length > 0 && parseDecimal(a.unit_price) > 0)
+        .map((a) => ({
+          description: a.description.trim(),
+          quantity: Math.max(1, parseDecimal(a.quantity)).toString(),
+          unit_price: parseDecimal(a.unit_price).toFixed(2),
+          taxable: a.taxable,
+        }));
+
+      const epaSummary =
+        epaProduct.trim().length > 0
+          ? `EPA Chem: ${epaProduct.trim()}${epaRegNo.trim() ? ` (Reg# ${epaRegNo.trim()})` : ""}${epaRate.trim() ? ` @ ${epaRate.trim()}` : ""}`
+          : "";
+      const fullNotes = [visitNotes.trim(), epaSummary].filter(Boolean).join(" | ");
+      const attachmentKind: OfflineAttachmentKind = tagAsVisitProof ? "visit_proof" : "receipt";
+
       const res = await offlineSync.recordServiceVisit({
         tenant: activeTenant,
         routeId: route?.routeId ?? visitRouteId,
         propertyName: route?.customer ?? visitRouteId,
         visitDate,
+        status: visitStatus,
+        addOnLines: normalizedAddOns,
         crewId: visitCrew,
         durationMinutes: visitDuration,
         mileage: visitMileage,
-        notes: visitNotes,
+        notes: fullNotes,
         attachment: visitPhoto,
+        attachmentKind: visitPhoto ? attachmentKind : undefined,
       });
+
+      if (res.mode === "online" && isLiveServerConnected) {
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["books-visits", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["books-routes", activeTenant] }),
+        ]);
+      }
+
       setVisitNotes("");
+      setAddOns([]);
+      setEpaProduct("");
+      setEpaRegNo("");
+      setEpaRate("");
       setVisitPhoto(undefined);
       pushToast({
         tone: res.mode === "online" ? "ok" : "warn",
@@ -235,15 +708,51 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     }
   };
 
-  const invoiceColumns = useMemo<ColumnDef<DemoInvoice, unknown>[]>(
+  const invoiceColumns = useMemo<ColumnDef<RichInvoiceRow, unknown>[]>(
     () => [
-      { accessorKey: "id", header: "Invoice / CM", cell: ({ row }) => <span className="mono" style={{ fontWeight: 700 }}>{row.original.id}</span> },
+      {
+        accessorKey: "id",
+        header: "Invoice / CM",
+        cell: ({ row }) => (
+          <span className="mono" style={{ fontWeight: 700 }}>
+            {row.original.id}
+          </span>
+        ),
+      },
       { accessorKey: "customer", header: "Customer" },
-      { accessorKey: "issueDate", header: "Issued", cell: ({ row }) => <span className="mono">{row.original.issueDate}</span> },
-      { accessorKey: "dueDate", header: "Due", cell: ({ row }) => <span className="mono">{row.original.dueDate}</span> },
-      { accessorKey: "source", header: "Source", cell: ({ row }) => <span style={{ color: "var(--text-secondary)" }}>{row.original.source}</span> },
-      { accessorKey: "total", header: "Total", meta: { align: "right" }, cell: ({ row }) => <span className="money">{formatMoney(row.original.total)}</span> },
-      { accessorKey: "balanceDue", header: "Balance", meta: { align: "right" }, cell: ({ row }) => <span className="money" style={{ fontWeight: 650 }}>{formatMoney(row.original.balanceDue)}</span> },
+      {
+        accessorKey: "issueDate",
+        header: "Issued",
+        cell: ({ row }) => <span className="mono">{row.original.issueDate}</span>,
+      },
+      {
+        accessorKey: "dueDate",
+        header: "Due",
+        cell: ({ row }) => <span className="mono">{row.original.dueDate}</span>,
+      },
+      {
+        accessorKey: "source",
+        header: "Source",
+        cell: ({ row }) => (
+          <span style={{ color: "var(--text-secondary)" }}>{row.original.source}</span>
+        ),
+      },
+      {
+        accessorKey: "total",
+        header: "Grand Total",
+        meta: { align: "right" },
+        cell: ({ row }) => <span className="money">{formatMoney(row.original.total)}</span>,
+      },
+      {
+        accessorKey: "balanceDue",
+        header: "Balance",
+        meta: { align: "right" },
+        cell: ({ row }) => (
+          <span className="money" style={{ fontWeight: 650 }}>
+            {formatMoney(row.original.balanceDue)}
+          </span>
+        ),
+      },
       {
         accessorKey: "status",
         header: "Status",
@@ -263,69 +772,234 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
           </span>
         ),
       },
+      {
+        id: "actions",
+        header: "Actions",
+        meta: { align: "right" },
+        cell: ({ row }) => {
+          const inv = row.original;
+          return (
+            <div style={{ display: "inline-flex", gap: 4 }} onClick={(e) => e.stopPropagation()}>
+              {inv.status !== "Paid" && inv.status !== "Credit Memo" && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() =>
+                    setPaymentInvoice({
+                      id: inv.id,
+                      customerId: inv.customerId,
+                      customer: inv.customer,
+                      total: inv.total,
+                      balanceDue: inv.balanceDue,
+                      paymentLinkUrl: inv.paymentLinkUrl,
+                    })
+                  }
+                >
+                  <CreditCard size={11} />
+                  <span>Pay / Link</span>
+                </button>
+              )}
+              {inv.status !== "Credit Memo" && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  title="Issue Credit Memo or $0 Warranty RMA"
+                  onClick={() => {
+                    setCreditInvoice({
+                      id: inv.id,
+                      customerId: inv.customerId,
+                      customer: inv.customer,
+                      total: inv.total,
+                      balanceDue: inv.balanceDue,
+                    });
+                    setCreditDrawerOpen(true);
+                  }}
+                >
+                  <RotateCcw size={12} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-ghost"
+                title="Download Invoice PDF"
+                onClick={() => void handleDownloadInvoicePdf(inv)}
+              >
+                <Download size={12} />
+              </button>
+            </div>
+          );
+        },
+      },
     ],
-    [],
+    [activeTenant, isLiveServerConnected],
   );
 
   const routeColumns = useMemo<ColumnDef<DemoRecurringRoute, unknown>[]>(
     () => [
-      { accessorKey: "routeId", header: "Route", cell: ({ row }) => <span className="mono" style={{ fontWeight: 700 }}>{row.original.routeId}</span> },
+      {
+        accessorKey: "routeId",
+        header: "Route",
+        cell: ({ row }) => (
+          <span className="mono" style={{ fontWeight: 700 }}>
+            {row.original.routeId}
+          </span>
+        ),
+      },
       { accessorKey: "customer", header: "Property / Customer" },
-      { accessorKey: "frequency", header: "Cadence", cell: ({ row }) => <span className="badge badge-neutral">{row.original.frequency}</span> },
-      { accessorKey: "crewId", header: "Crew", cell: ({ row }) => <span className="mono">{row.original.crewId}</span> },
-      { accessorKey: "lastVisitDate", header: "Last Visit", cell: ({ row }) => <span className="mono">{row.original.lastVisitDate}</span> },
-      { accessorKey: "unbilledVisits", header: "Unbilled", meta: { align: "right" }, cell: ({ row }) => <span className="mono num">{row.original.unbilledVisits}</span> },
-      { accessorKey: "rate", header: "Rate", meta: { align: "right" }, cell: ({ row }) => <span className="money">{formatMoney(row.original.rate)}</span> },
+      {
+        accessorKey: "frequency",
+        header: "Cadence",
+        cell: ({ row }) => <span className="badge badge-neutral">{row.original.frequency}</span>,
+      },
+      {
+        accessorKey: "crewId",
+        header: "Crew",
+        cell: ({ row }) => <span className="mono">{row.original.crewId}</span>,
+      },
+      {
+        accessorKey: "lastVisitDate",
+        header: "Last Visit",
+        cell: ({ row }) => <span className="mono">{row.original.lastVisitDate || "—"}</span>,
+      },
+      {
+        accessorKey: "unbilledVisits",
+        header: "Unbilled",
+        meta: { align: "right" },
+        cell: ({ row }) => <span className="mono num">{row.original.unbilledVisits}</span>,
+      },
+      {
+        accessorKey: "rate",
+        header: "Rate",
+        meta: { align: "right" },
+        cell: ({ row }) => <span className="money">{formatMoney(row.original.rate)}</span>,
+      },
     ],
     [],
   );
+
+  const showServiceTabs = profileCfg.showServiceCrmRoutes;
+  const nativeCameraAvailable = hasNativeReceiptCamera();
 
   return (
     <>
       <div className="view-header">
         <div>
-          <h1 className="view-title">Money In — Billing, Invoices & Field Visits</h1>
-          <p className="view-subtitle">
-            1-click Friday batch invoicing across recurring properties, customer invoices, credit memos, and offline field capture.
-          </p>
+          <h1 className="view-title">
+            {isLiveServerConnected && !showServiceTabs
+              ? "Money In — Invoices, Estimates, Deposits & Settlements"
+              : "Money In — Billing, Invoices & Field Visits"}
+          </h1>
+          <p className="view-subtitle">{profileCfg.copy.moneyInSummarySubtitle}</p>
         </div>
-        <div className="view-actions">
+        <div className="view-actions" style={{ flexWrap: "wrap" }}>
           <button
             type="button"
-            className="btn btn-primary"
-            disabled={unbilledRoutes.length === 0}
-            onClick={() => setBatchConfirmOpen(true)}
-            data-testid="friday-batch-invoice-btn"
+            className="btn"
+            onClick={() => {
+              setInvoicePrefill(null);
+              setCreateInvoiceOpen(true);
+            }}
+            data-testid="new-invoice-btn"
           >
-            <CheckCheck size={14} />
-            <span>
-              Friday Batch Invoice ({unbilledRoutes.length} · {formatMoney(batchTotal)})
-            </span>
+            <Plus size={13} />
+            <span>New Invoice</span>
           </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setCreateEstimateOpen(true)}
+            data-testid="new-estimate-btn"
+          >
+            <FileText size={13} />
+            <span>Estimate</span>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setDepositDrawerOpen(true)}
+            data-testid="record-deposit-btn"
+          >
+            <Landmark size={13} />
+            <span>Deposit (2400)</span>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              setCreditInvoice(null);
+              setCreditDrawerOpen(true);
+            }}
+            data-testid="credit-memo-btn"
+          >
+            <RotateCcw size={13} />
+            <span>Credit / RMA</span>
+          </button>
+          {showServiceTabs && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={batchReadyCount === 0}
+              onClick={() => setBatchConfirmOpen(true)}
+              data-testid="friday-batch-invoice-btn"
+            >
+              <CheckCheck size={14} />
+              <span>
+                Friday Batch Invoice ({batchReadyCount} · {formatMoney(batchTotal)})
+              </span>
+            </button>
+          )}
         </div>
       </div>
 
+      {activeTenantProfile === "ag_farm" && <AgDomainQuickPanel />}
+
       <div className="subtabs" role="tablist">
-        <button type="button" className={`subtab${subtab === "batch" ? " active" : ""}`} onClick={() => setSubtab("batch")}>
-          <CheckCheck size={13} />
-          <span>Friday Batch Billing ({unbilledRoutes.length})</span>
-        </button>
-        <button type="button" className={`subtab${subtab === "invoices" ? " active" : ""}`} onClick={() => setSubtab("invoices")}>
+        {showServiceTabs && (
+          <button
+            type="button"
+            className={`subtab${subtab === "batch" ? " active" : ""}`}
+            onClick={() => setSubtab("batch")}
+          >
+            <CheckCheck size={13} />
+            <span>Friday Batch Billing ({batchReadyCount})</span>
+          </button>
+        )}
+        <button
+          type="button"
+          className={`subtab${subtab === "invoices" ? " active" : ""}`}
+          onClick={() => setSubtab("invoices")}
+        >
           <FileText size={13} />
           <span>Invoices & Credit Memos ({invoices.length})</span>
         </button>
-        <button type="button" className={`subtab${subtab === "visits" ? " active" : ""}`} onClick={() => setSubtab("visits")}>
-          <Truck size={13} />
-          <span>Offline Field Visits ({offlineSync.queued.length} queued)</span>
-        </button>
+        {showServiceTabs && (
+          <>
+            <button
+              type="button"
+              className={`subtab${subtab === "visits" ? " active" : ""}`}
+              onClick={() => setSubtab("visits")}
+            >
+              <Truck size={13} />
+              <span>Offline Field Visits ({offlineSync.queued.length} queued)</span>
+            </button>
+            <button
+              type="button"
+              className={`subtab${subtab === "crm" ? " active" : ""}`}
+              onClick={() => setSubtab("crm")}
+            >
+              <Users size={13} />
+              <span>Service CRM & Profitability</span>
+            </button>
+          </>
+        )}
       </div>
 
-      {subtab === "batch" && (
+      {subtab === "batch" && showServiceTabs && (
         <div className="card">
           <div className="card-header">
             <h2 className="card-title">Recurring Service Routes Ready for 1-Click Friday Batch</h2>
             <span className="badge badge-teal num">
-              {unbilledRoutes.length} ready · Total {formatMoney(batchTotal)}
+              {batchReadyCount} ready · Total {formatMoney(batchTotal)}
             </span>
           </div>
           <DataTable
@@ -353,7 +1027,11 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                       { label: "Frequency", value: route.frequency },
                       { label: "Crew", value: route.crewId, mono: true },
                       { label: "Rate / Visit", value: formatMoney(route.rate), mono: true },
-                      { label: "Unbilled Visits", value: String(route.unbilledVisits), mono: true },
+                      {
+                        label: "Unbilled Visits",
+                        value: String(route.unbilledVisits),
+                        mono: true,
+                      },
                     ],
                   },
                 ],
@@ -365,49 +1043,120 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       )}
 
       {subtab === "invoices" && (
-        <div className="card">
-          <div className="card-header">
-            <h2 className="card-title">Customer Invoices & Credit Memos</h2>
-          </div>
-          <DataTable
-            data={invoices}
-            columns={invoiceColumns}
-            getRowId={(r) => r.id}
-            selectedId={selectedId}
-            onSelectRow={(inv) => {
-              setSelectedId(inv.id);
-              inspect({
-                id: inv.id,
-                kind: inv.status === "Credit Memo" ? "Credit Memo" : "Customer Invoice",
-                area: "books",
-                title: inv.customer,
-                status: {
-                  label: inv.status,
-                  tone: inv.status === "Paid" ? "green" : inv.status === "Overdue" ? "red" : "teal",
-                },
-                deepLink: `bomcad://${activeTenant}/books/invoices/${inv.id}`,
-                sections: [
-                  {
-                    title: "Receivable Posting",
-                    items: [
-                      { label: "GL Account", value: "1200 Accounts Receivable", mono: true },
-                      { label: "Total", value: formatMoney(inv.total), mono: true },
-                      { label: "Balance Due", value: formatMoney(inv.balanceDue), mono: true },
-                      { label: "Due Date", value: inv.dueDate, mono: true },
-                      { label: "Source", value: inv.source },
-                    ],
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div className="card">
+            <div className="card-header">
+              <h2 className="card-title">Customer Invoices & Credit Memos</h2>
+              <span className="badge badge-neutral mono">GL 1200 AR · 2400 Deposits</span>
+            </div>
+            <DataTable
+              data={invoices}
+              columns={invoiceColumns}
+              getRowId={(r) => r.id}
+              selectedId={selectedId}
+              onSelectRow={(inv) => {
+                setSelectedId(inv.id);
+                inspect({
+                  id: inv.id,
+                  kind: inv.status === "Credit Memo" ? "Credit Memo" : "Customer Invoice",
+                  area: "books",
+                  title: inv.customer,
+                  status: {
+                    label: inv.status,
+                    tone:
+                      inv.status === "Paid"
+                        ? "green"
+                        : inv.status === "Overdue"
+                          ? "red"
+                          : "teal",
                   },
-                ],
-              });
-            }}
-            searchPlaceholder="Search invoices by number or customer…"
-          />
+                  deepLink: `bomcad://${activeTenant}/books/invoices/${inv.id}`,
+                  sections: [
+                    {
+                      title: "Receivable Posting",
+                      items: [
+                        { label: "GL Account", value: "1200 Accounts Receivable", mono: true },
+                        { label: "Grand Total", value: formatMoney(inv.total), mono: true },
+                        ...(inv.taxAmount
+                          ? [{ label: "Sales Tax", value: formatMoney(inv.taxAmount), mono: true }]
+                          : []),
+                        { label: "Balance Due", value: formatMoney(inv.balanceDue), mono: true },
+                        { label: "Due Date", value: inv.dueDate || "—", mono: true },
+                        { label: "Source", value: inv.source },
+                        ...(inv.paymentLinkUrl
+                          ? [{ label: "Payment Link", value: inv.paymentLinkUrl }]
+                          : []),
+                      ],
+                    },
+                  ],
+                });
+              }}
+              searchPlaceholder="Search invoices by number or customer…"
+            />
+          </div>
+
+          {liveEstimates.length > 0 && (
+            <div className="card">
+              <div className="card-header">
+                <h2 className="card-title">Customer Estimates ({liveEstimates.length})</h2>
+              </div>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Estimate #</th>
+                      <th>Customer</th>
+                      <th>Date</th>
+                      <th>Valid Until</th>
+                      <th className="align-right">Total</th>
+                      <th>Status</th>
+                      <th className="align-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {liveEstimates.map((est) => (
+                      <tr key={est.estimate_id}>
+                        <td className="mono" style={{ fontWeight: 700 }}>
+                          {est.estimate_id}
+                        </td>
+                        <td>{est.customer_name}</td>
+                        <td className="mono">{est.date}</td>
+                        <td className="mono">{est.valid_until}</td>
+                        <td className="align-right money">{formatMoney(est.total)}</td>
+                        <td>
+                          <span className="badge badge-neutral">{est.status}</span>
+                        </td>
+                        <td className="align-right">
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            onClick={() => {
+                              setInvoicePrefill({
+                                estimateId: est.estimate_id,
+                                customerId: est.customer_id,
+                                customerName: est.customer_name,
+                                lines: est.lines,
+                                estimatedTax: est.estimated_tax,
+                              });
+                              setCreateInvoiceOpen(true);
+                            }}
+                          >
+                            Convert → Invoice
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
-      {subtab === "visits" && (
+      {subtab === "visits" && showServiceTabs && (
         <div className="grid-2">
-          <form className="card" onSubmit={handleRecordVisit}>
+          <form className="card" onSubmit={(e) => void handleRecordVisit(e)}>
             <div className="card-header">
               <h2 className="card-title">
                 <Truck size={14} />
@@ -445,6 +1194,19 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                   />
                 </div>
                 <div className="field">
+                  <label htmlFor="visit-status">Visit Outcome</label>
+                  <select
+                    id="visit-status"
+                    className="select"
+                    value={visitStatus}
+                    onChange={(e) => setVisitStatus(e.target.value as VisitStatus)}
+                  >
+                    <option value="completed">Completed (Billable)</option>
+                    <option value="skipped_rain">Rainout / Skipped (Weather)</option>
+                    <option value="skipped_locked_gate">Skipped (Locked Gate / Reschedule)</option>
+                  </select>
+                </div>
+                <div className="field">
                   <label htmlFor="visit-crew">Crew ID</label>
                   <input
                     id="visit-crew"
@@ -473,6 +1235,147 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                 </div>
               </div>
 
+              {/* C7: VisitAddOnLine builder ({ description, quantity, unit_price, taxable }) */}
+              <div
+                style={{
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: "var(--radius-sm)",
+                  padding: 8,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <span style={{ fontSize: "var(--text-xs)", fontWeight: 600 }}>
+                    Add-On Charges ({addOns.length})
+                  </span>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() =>
+                      setAddOns((prev) => [
+                        ...prev,
+                        {
+                          id: `addon-${Date.now()}-${prev.length + 1}`,
+                          description: "",
+                          quantity: "1",
+                          unit_price: "25.00",
+                          taxable: true,
+                        },
+                      ])
+                    }
+                  >
+                    <Plus size={11} />
+                    <span>Add Charge</span>
+                  </button>
+                </div>
+                {addOns.map((a) => (
+                  <div
+                    key={a.id}
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "1fr 64px 88px auto auto",
+                      gap: 6,
+                      alignItems: "center",
+                    }}
+                  >
+                    <input
+                      aria-label="Add-on description"
+                      className="input"
+                      placeholder="e.g. Leaf haul-off / Shrub trim"
+                      value={a.description}
+                      onChange={(e) =>
+                        setAddOns((prev) =>
+                          prev.map((row) =>
+                            row.id === a.id ? { ...row, description: e.target.value } : row,
+                          ),
+                        )
+                      }
+                    />
+                    <input
+                      aria-label="Add-on qty"
+                      className="input mono num"
+                      value={a.quantity}
+                      onChange={(e) =>
+                        setAddOns((prev) =>
+                          prev.map((row) =>
+                            row.id === a.id ? { ...row, quantity: e.target.value } : row,
+                          ),
+                        )
+                      }
+                    />
+                    <input
+                      aria-label="Add-on unit price"
+                      className="input mono num"
+                      value={a.unit_price}
+                      onChange={(e) =>
+                        setAddOns((prev) =>
+                          prev.map((row) =>
+                            row.id === a.id ? { ...row, unit_price: e.target.value } : row,
+                          ),
+                        )
+                      }
+                    />
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: "var(--text-xs)" }}>
+                      <input
+                        type="checkbox"
+                        checked={a.taxable}
+                        onChange={(e) =>
+                          setAddOns((prev) =>
+                            prev.map((row) =>
+                              row.id === a.id ? { ...row, taxable: e.target.checked } : row,
+                            ),
+                          )
+                        }
+                      />
+                      <span>Tax</span>
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-icon btn-ghost"
+                      aria-label="Remove add-on"
+                      onClick={() => setAddOns((prev) => prev.filter((row) => row.id !== a.id))}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              {/* Optional EPA Chemical Application Log */}
+              <div className="form-grid">
+                <div className="field">
+                  <label htmlFor="visit-epa-prod">EPA Chemical Product (Optional)</label>
+                  <input
+                    id="visit-epa-prod"
+                    className="input"
+                    placeholder="e.g. Prodiamine 65 WDG"
+                    value={epaProduct}
+                    onChange={(e) => setEpaProduct(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="visit-epa-reg">EPA Reg # / App Rate</label>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      id="visit-epa-reg"
+                      className="input mono"
+                      placeholder="100-1139"
+                      value={epaRegNo}
+                      onChange={(e) => setEpaRegNo(e.target.value)}
+                    />
+                    <input
+                      aria-label="Application rate"
+                      className="input"
+                      placeholder="0.37 oz/ksf"
+                      value={epaRate}
+                      onChange={(e) => setEpaRate(e.target.value)}
+                    />
+                  </div>
+                </div>
+              </div>
+
               <div className="field">
                 <label htmlFor="visit-notes">Property Notes & Add-On Details</label>
                 <textarea
@@ -485,19 +1388,54 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                 />
               </div>
 
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-                <label className="btn" style={{ cursor: "pointer" }}>
-                  <Camera size={13} />
-                  <span>{visitPhoto ? `Photo: ${visitPhoto.filename}` : "Attach Photo Receipt"}</span>
-                  <input
-                    type="file"
-                    accept="image/*,application/pdf"
-                    hidden
-                    onChange={(e) => void handlePhotoUpload(e.target.files?.[0] ?? null)}
-                  />
-                </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-xs)" }}>
+                <input
+                  type="checkbox"
+                  checked={tagAsVisitProof}
+                  onChange={(e) => setTagAsVisitProof(e.target.checked)}
+                />
+                <span>Route photo as Visit Yard Proof (instead of Expense Receipt Inbox)</span>
+              </label>
+
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <label className="btn" style={{ cursor: "pointer" }}>
+                    <Camera size={13} />
+                    <span>
+                      {visitPhoto ? `Photo: ${visitPhoto.filename}` : "Attach Photo Receipt"}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/*,application/pdf"
+                      hidden
+                      onChange={(e) => void handlePhotoUpload(e.target.files?.[0] ?? null)}
+                    />
+                  </label>
+                  {nativeCameraAvailable && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void handleNativeVisitCamera()}
+                    >
+                      <Camera size={13} />
+                      <span>Native Camera</span>
+                    </button>
+                  )}
+                </div>
                 <button type="submit" className="btn btn-primary" disabled={savingVisit}>
-                  {savingVisit ? "Saving…" : offlineSync.isOnline ? "Record Visit" : "Queue Visit Offline"}
+                  {savingVisit
+                    ? "Saving…"
+                    : offlineSync.isOnline
+                      ? "Record Visit"
+                      : "Queue Visit Offline"}
                 </button>
               </div>
             </div>
@@ -539,9 +1477,15 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                     }}
                   >
                     <div>
-                      <div style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>{item.label}</div>
-                      <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                        {item.id} · {item.status} {item.attachment ? `· 📎 ${item.attachment.filename}` : ""}
+                      <div style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>
+                        {item.label}
+                      </div>
+                      <div
+                        className="mono"
+                        style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
+                      >
+                        {item.id} · {item.status}{" "}
+                        {item.attachment ? `· ${item.attachment.filename}` : ""}
                       </div>
                     </div>
                     <button
@@ -560,6 +1504,14 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         </div>
       )}
 
+      {subtab === "crm" && showServiceTabs && (
+        <ServiceCrmPanel
+          customers={effectiveCustomers}
+          routes={effectiveRawRoutes}
+          visits={liveVisits}
+        />
+      )}
+
       {/* Single Summary Confirmation Modal for Friday Batch Invoicing (replaces 42 modals!) */}
       {batchConfirmOpen && (
         <div
@@ -569,41 +1521,106 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
           aria-label="Confirm Friday Batch Invoicing"
           onClick={() => setBatchConfirmOpen(false)}
         >
-          <div className="modal-card" style={{ maxWidth: 480 }} onClick={(e) => e.stopPropagation()}>
+          <div
+            className="modal-card"
+            style={{ maxWidth: 480 }}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="modal-header">
               <strong>Confirm 1-Click Friday Batch Invoicing</strong>
-              <button type="button" className="btn btn-icon btn-ghost" onClick={() => setBatchConfirmOpen(false)}>
+              <button
+                type="button"
+                className="btn btn-icon btn-ghost"
+                onClick={() => setBatchConfirmOpen(false)}
+              >
                 <X size={14} />
               </button>
             </div>
             <div className="modal-body">
               <div className="banner banner-info">
-                Generates and posts invoices for all <strong>{unbilledRoutes.length} completed recurring properties</strong> in one atomic transaction.
+                Generates and posts invoices for all{" "}
+                <strong>{batchReadyCount} completed recurring properties</strong> in one atomic
+                transaction.
               </div>
               <div className="inspector-kv">
                 <span className="inspector-k">Properties Selected</span>
-                <span className="inspector-v mono num">{unbilledRoutes.length} routes</span>
+                <span className="inspector-v mono num">{batchReadyCount} routes</span>
                 <span className="inspector-k">Total Batch Revenue</span>
-                <span className="inspector-v money" style={{ fontWeight: 700 }}>{formatMoney(batchTotal)}</span>
+                <span className="inspector-v money" style={{ fontWeight: 700 }}>
+                  {formatMoney(batchTotal)}
+                </span>
                 <span className="inspector-k">GL Posting</span>
                 <span className="inspector-v mono">Dr 1200 AR / Cr 4050 Service Rev</span>
               </div>
             </div>
             <div className="modal-footer">
-              <button type="button" className="btn" onClick={() => setBatchConfirmOpen(false)}>Cancel</button>
+              <button type="button" className="btn" onClick={() => setBatchConfirmOpen(false)}>
+                Cancel
+              </button>
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={handleConfirmFridayBatch}
+                onClick={() => void handleConfirmFridayBatch()}
                 disabled={batching}
                 data-testid="confirm-friday-batch-btn"
               >
-                {batching ? "Posting Batch…" : `Post All ${unbilledRoutes.length} Invoices`}
+                {batching ? "Posting Batch…" : `Post All ${batchReadyCount} Invoices`}
               </button>
             </div>
           </div>
         </div>
       )}
+
+      {/* Transactional Drawers */}
+      <CreateInvoiceModal
+        open={createInvoiceOpen}
+        onClose={() => {
+          setCreateInvoiceOpen(false);
+          setInvoicePrefill(null);
+        }}
+        prefill={invoicePrefill}
+        onCreatedPreview={(inv) =>
+          setPreviewInvoices((prev) => [{ ...inv, status: "Open" }, ...prev])
+        }
+      />
+
+      <CreateEstimateModal
+        open={createEstimateOpen}
+        onClose={() => setCreateEstimateOpen(false)}
+      />
+
+      <RecordPaymentModal
+        open={Boolean(paymentInvoice)}
+        onClose={() => setPaymentInvoice(null)}
+        invoice={paymentInvoice}
+        onPaidPreview={(invId, paidAmount) =>
+          setPreviewInvoices((prev) =>
+            prev.map((inv) => {
+              if (inv.id !== invId) return inv;
+              const rem = Math.max(0, parseDecimal(inv.balanceDue) - paidAmount);
+              return {
+                ...inv,
+                balanceDue: rem.toFixed(2),
+                status: rem < 0.01 ? "Paid" : inv.status,
+              };
+            }),
+          )
+        }
+      />
+
+      <CustomerDepositModal
+        open={depositDrawerOpen}
+        onClose={() => setDepositDrawerOpen(false)}
+      />
+
+      <CreditMemoRmaModal
+        open={creditDrawerOpen}
+        onClose={() => {
+          setCreditDrawerOpen(false);
+          setCreditInvoice(null);
+        }}
+        defaultInvoice={creditInvoice}
+      />
     </>
   );
 }

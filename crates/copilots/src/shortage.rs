@@ -22,8 +22,10 @@ use bomcad_erp_core::{
 };
 use bomcad_fit::{CONTACT_RESIDUE_MM3, Kind, Meant, Options as FitOptions, State};
 use bomcad_mrp::{
-    ApsConfig, ApsSchedule, BomChangeDelta, LotSizingRule, MakeOrBuy, MrpDiff, MrpException,
-    MrpExceptionKind, MrpInput, MrpOutput, MrpPart, WhatIfDelta, WhatIfScenario, run_mrp,
+    ApsConfig, ApsSchedule, BomChangeDelta, LotSizingRule, MakeOrBuy, MakeOrBuyV2, MrpDiff,
+    MrpException, MrpExceptionKind, MrpInput, MrpOutput, MrpPart, MrpPartV2, MrpV2Input,
+    WhatIfDelta, WhatIfScenario, apply_what_if_deltas_v2, run_mrp, run_mrp_v2,
+    run_what_if_v2_diff_with_aps,
 };
 use bomcad_query::Prepared;
 use bomcad_scene::Scene;
@@ -1482,6 +1484,34 @@ pub struct DeterministicShortageRequest {
     pub tenant_slug: Option<String>,
 }
 
+/// Multi-plant SAP PP MRP II + Finite-Capacity APS deterministic shortage analysis request.
+///
+/// Accepts full [`MrpV2Input`] (plant-isolated stock, `ProjectQStock`/`SalesOrderEStock`/
+/// `SubcontractorOStock` segments, `SOBSL=30`/`40`/`50`, `RESB` reservations, `EORD`/`EQUK`,
+/// `VFDAT`/`MHDRZ` batch shelf life, and per-plant calendars) plus optional [`ApsConfig`].
+#[derive(Debug, Clone)]
+pub struct DeterministicShortageV2Request {
+    pub company: CompanyCode,
+    pub plant: PlantId,
+    /// When `true`, analyzes shortages across all plants accessible to `actor` (useful when
+    /// caller omits an explicit plant filter); when `false`, focuses strictly on `plant`.
+    pub scope_all_plants: bool,
+    pub functional_currency: Currency,
+    pub mrp_v2: MrpV2Input,
+    pub baseline_mrp: Option<MrpOutput>,
+    pub aps_config: Option<ApsConfig>,
+    /// Authoritative per-part vendor/PIR sourcing (populated strictly from `ItemRecord` / `PurchaseOrder`).
+    pub part_vendors: BTreeMap<PartId, RealVendorSourcing>,
+    /// Verified excess unrestricted stock at donor plants (excluding `ProjectQStock` and donor demand).
+    pub cross_plant_excess: Vec<VerifiedCrossPlantExcess>,
+    /// Explicitly quoted vendor expedite options (NEVER synthesized as `lead/3` or `cost*1.12`).
+    pub explicit_expedite_quotes: Vec<ExpediteOption>,
+    /// Real catalog `approved_substitutes` or caller-supplied 3D candidates with real meshes/scenes.
+    pub substitute_candidates: Vec<SubstituteCandidate>,
+    pub fit_options: Option<FitOptions>,
+    pub tenant_slug: Option<String>,
+}
+
 /// Deterministic remediation recommendation ready to be staged into [`ProposalBus`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShortageRecommendation {
@@ -1538,9 +1568,35 @@ pub fn analyze_shortages_deterministic(
     req: &DeterministicShortageRequest,
     actor: &Actor,
 ) -> ErpResult<DeterministicShortageReport> {
+    let v2_req = DeterministicShortageV2Request {
+        company: req.company.clone(),
+        plant: req.plant.clone(),
+        scope_all_plants: false,
+        functional_currency: req.functional_currency,
+        mrp_v2: req.mrp_input.to_v2(),
+        baseline_mrp: req.baseline_mrp.clone(),
+        aps_config: req.aps_config.clone(),
+        part_vendors: req.part_vendors.clone(),
+        cross_plant_excess: req.cross_plant_excess.clone(),
+        explicit_expedite_quotes: req.explicit_expedite_quotes.clone(),
+        substitute_candidates: req.substitute_candidates.clone(),
+        fit_options: req.fit_options.clone(),
+        tenant_slug: req.tenant_slug.clone(),
+    };
+    analyze_shortages_deterministic_v2(&v2_req, actor)
+}
+
+/// Multi-plant MRP II + Finite-Capacity APS deterministic Shortage + 3D Fit Analyzer.
+///
+/// Runs directly over [`MrpV2Input`] and optional [`ApsConfig`] via [`run_mrp_v2`] and
+/// [`run_what_if_v2_diff_with_aps`] while strictly enforcing every zero-fabrication invariant.
+pub fn analyze_shortages_deterministic_v2(
+    req: &DeterministicShortageV2Request,
+    actor: &Actor,
+) -> ErpResult<DeterministicShortageReport> {
     let baseline_mrp = match &req.baseline_mrp {
         Some(m) => m.clone(),
-        None => run_mrp(&req.mrp_input)?,
+        None => run_mrp_v2(&req.mrp_v2)?,
     };
 
     let shortage_exceptions: Vec<&MrpException> = baseline_mrp
@@ -1555,21 +1611,32 @@ pub fn analyze_shortages_deterministic(
                     | MrpExceptionKind::SafetyStockBreach
             )
         })
+        .filter(|e| match &e.plant {
+            Some(pl) => {
+                if req.scope_all_plants {
+                    actor.can_access_scope(&req.company, Some(pl))
+                } else {
+                    pl == &req.plant
+                }
+            }
+            None => true,
+        })
         .collect();
 
-    let mut shortage_by_part: BTreeMap<PartId, Vec<&MrpException>> = BTreeMap::new();
+    let mut shortage_by_key: BTreeMap<(PartId, PlantId), Vec<&MrpException>> = BTreeMap::new();
     for ex in &shortage_exceptions {
-        shortage_by_part
-            .entry(ex.part_id.clone())
+        let plant = ex.plant.clone().unwrap_or_else(|| req.plant.clone());
+        shortage_by_key
+            .entry((ex.part_id.clone(), plant))
             .or_default()
             .push(ex);
     }
 
-    let part_map: BTreeMap<&PartId, &MrpPart> = req
-        .mrp_input
+    let part_map: BTreeMap<(&PartId, &PlantId), &MrpPartV2> = req
+        .mrp_v2
         .parts
         .iter()
-        .map(|p| (&p.part_id, p))
+        .map(|p| ((&p.part_id, &p.plant), p))
         .collect();
 
     let fit_opts = req.fit_options.clone().unwrap_or(FitOptions {
@@ -1579,28 +1646,41 @@ pub fn analyze_shortages_deterministic(
         travel_limit_mm: None,
     });
 
-    let date_tok = req.mrp_input.planning_date.format("%Y%m%d").to_string();
+    let date_tok = req.mrp_v2.planning_date.format("%Y%m%d").to_string();
     let co_tok = sanitize_id_token(req.company.as_str());
-    let pl_tok = sanitize_id_token(req.plant.as_str());
 
     let mut verified_substitutes = Vec::new();
     let mut rejected_substitutes = Vec::new();
     let mut recommendations = Vec::new();
     let mut unsourced_shortages = Vec::new();
 
-    for (shortage_part, exceptions) in &shortage_by_part {
+    for ((shortage_part, shortage_plant), exceptions) in &shortage_by_key {
         let recs_before = recommendations.len();
-        let needed_qty = compute_shortage_qty(shortage_part, exceptions, &baseline_mrp);
+        let needed_qty =
+            compute_shortage_qty_for_plant(shortage_part, shortage_plant, exceptions, &baseline_mrp);
         let earliest_due = exceptions
             .iter()
             .map(|e| e.date)
             .min()
-            .unwrap_or(req.mrp_input.planning_date);
+            .unwrap_or(req.mrp_v2.planning_date);
         let baseline_unit_cost = part_map
-            .get(shortage_part)
+            .get(&(shortage_part, shortage_plant))
+            .copied()
+            .or_else(|| {
+                req.mrp_v2
+                    .parts
+                    .iter()
+                    .find(|p| &p.part_id == shortage_part)
+            })
             .map(|p| p.unit_cost)
             .unwrap_or(Decimal::ZERO);
         let part_tok = sanitize_id_token(shortage_part.as_str());
+        let pl_tok = sanitize_id_token(shortage_plant.as_str());
+        let plant_cal = req
+            .mrp_v2
+            .plant_calendars
+            .get(shortage_plant)
+            .unwrap_or(&req.mrp_v2.calendar);
 
         // 1. Evaluate ONLY real catalog/caller-supplied 3D substitute candidates via real `bomcad-fit`.
         let mut part_rejected = Vec::new();
@@ -1609,16 +1689,20 @@ pub fn analyze_shortages_deterministic(
             .iter()
             .filter(|c| &c.replaces_part_id == shortage_part)
         {
-            let parent_edge = find_parent_bom_edge(
-                &req.mrp_input,
+            let parent_edge = find_parent_bom_edge_v2(
+                &req.mrp_v2,
+                shortage_plant,
                 cand.parent_part_id.as_ref(),
                 &cand.replaces_part_id,
             );
             let resolved_parent = cand
                 .parent_part_id
                 .clone()
-                .or_else(|| parent_edge.map(|e| e.parent.clone()));
-            let qty_per = parent_edge.map(|e| e.qty_per).unwrap_or(Decimal::ONE);
+                .or_else(|| parent_edge.as_ref().map(|(p, _)| p.clone()));
+            let qty_per = parent_edge
+                .as_ref()
+                .map(|(_, q)| *q)
+                .unwrap_or(Decimal::ONE);
 
             let geom = evaluate_substitute_geometry(
                 &cand.assembly_scene,
@@ -1649,42 +1733,44 @@ pub fn analyze_shortages_deterministic(
                 continue;
             };
 
-            let mut aug = req.mrp_input.clone();
-            if !aug.parts.iter().any(|p| p.part_id == cand.substitute_part_id) {
-                aug.parts.push(MrpPart {
-                    part_id: cand.substitute_part_id.clone(),
-                    plant: req.plant.clone(),
-                    lead_days: cand.lead_days,
-                    safety_stock: Decimal::ZERO,
-                    lot_sizing: LotSizingRule::LotForLot,
-                    make_or_buy: MakeOrBuy::Buy,
-                    unit_cost: cand.unit_cost,
-                });
+            let mut aug = req.mrp_v2.clone();
+            if !aug
+                .parts
+                .iter()
+                .any(|p| p.part_id == cand.substitute_part_id && &p.plant == shortage_plant)
+            {
+                aug.parts.push(MrpPartV2::new(
+                    cand.substitute_part_id.clone(),
+                    shortage_plant.clone(),
+                    MakeOrBuyV2::Buy,
+                    cand.lead_days,
+                    cand.unit_cost,
+                ));
             }
             if cand.initial_stock > Decimal::ZERO {
-                *aug.initial_stock
-                    .entry(cand.substitute_part_id.clone())
+                *aug.plant_initial_stock
+                    .entry((cand.substitute_part_id.clone(), shortage_plant.clone()))
                     .or_insert(Decimal::ZERO) += cand.initial_stock;
             }
 
-            let mut scenario = WhatIfScenario::new(
-                format!("sub-{}-for-{}", cand.substitute_part_id, cand.replaces_part_id),
-                aug,
-            )
-            .change_bom(BomChangeDelta::SubstituteComponent {
+            let deltas = [WhatIfDelta::BomChange(BomChangeDelta::SubstituteComponent {
                 parent: parent_id.clone(),
                 old_child: cand.replaces_part_id.clone(),
                 new_child: cand.substitute_part_id.clone(),
                 qty_per: None,
-            });
-            if let Some(aps) = &req.aps_config {
-                scenario = scenario.with_aps(aps.clone());
-            }
-            let what_if = scenario.run()?;
-            let (scen_input, _) = scenario.materialize();
-            let recovery_days = compute_delivery_recovery_days(
-                &scenario.baseline_mrp,
-                &scen_input,
+            })];
+            let what_if = run_what_if_v2_diff_with_aps(
+                format!("sub-{}-for-{}", cand.substitute_part_id, cand.replaces_part_id),
+                &aug,
+                req.aps_config.as_ref(),
+                &deltas,
+            )?;
+            let mut scen_v2 = aug.clone();
+            let mut scen_aps_cfg = req.aps_config.clone();
+            apply_what_if_deltas_v2(&deltas, &mut scen_v2, &mut scen_aps_cfg);
+            let recovery_days = compute_delivery_recovery_days_v2(
+                &aug,
+                &scen_v2,
                 &what_if.baseline_mrp,
                 &what_if.scenario_mrp,
                 what_if.baseline_aps.as_ref(),
@@ -1736,7 +1822,7 @@ pub fn analyze_shortages_deterministic(
                     "parent_part_id": parent_id,
                     "original_part_id": shortage_part,
                     "substitute_part_id": cand.substitute_part_id,
-                    "plant": req.plant,
+                    "plant": shortage_plant,
                     "qty_per": qty_per.to_string(),
                     "measured_min_gap_mm": eval.worst_gap_mm,
                     "measured_interference_mm3": eval.total_interference_mm3,
@@ -1754,7 +1840,7 @@ pub fn analyze_shortages_deterministic(
         // 2. Evaluate ONLY verified excess unrestricted cross-plant stock (NEVER ProjectQStock or donor shortage).
         for opt in req.cross_plant_excess.iter().filter(|o| {
             &o.part_id == shortage_part
-                && !(o.from_company == req.company && o.from_plant == req.plant)
+                && !(o.from_company == req.company && &o.from_plant == shortage_plant)
                 && o.verified_excess_qty() > Decimal::ZERO
                 && actor.can_access_scope(&o.from_company, Some(&o.from_plant))
         }) {
@@ -1763,26 +1849,25 @@ pub fn analyze_shortages_deterministic(
             if rescue_qty <= Decimal::ZERO {
                 continue;
             }
-            let arrival_date = req
-                .mrp_input
-                .calendar
-                .add_working_days(req.mrp_input.planning_date, i64::from(opt.transit_working_days));
-            let mut scenario = WhatIfScenario::new(
-                format!("sto-{}-to-{}-{}", opt.from_plant, req.plant, shortage_part),
-                req.mrp_input.clone(),
-            )
-            .apply(WhatIfDelta::AdjustInitialStock {
+            let arrival_date = plant_cal
+                .add_working_days(req.mrp_v2.planning_date, i64::from(opt.transit_working_days));
+            let deltas = [WhatIfDelta::AdjustPlantInitialStock {
                 part_id: shortage_part.clone(),
+                plant: shortage_plant.clone(),
                 delta_qty: rescue_qty,
-            });
-            if let Some(aps) = &req.aps_config {
-                scenario = scenario.with_aps(aps.clone());
-            }
-            let what_if = scenario.run()?;
-            let (scen_input, _) = scenario.materialize();
-            let recovery_days = compute_delivery_recovery_days(
-                &scenario.baseline_mrp,
-                &scen_input,
+            }];
+            let what_if = run_what_if_v2_diff_with_aps(
+                format!("sto-{}-to-{}-{}", opt.from_plant, shortage_plant, shortage_part),
+                &req.mrp_v2,
+                req.aps_config.as_ref(),
+                &deltas,
+            )?;
+            let mut scen_v2 = req.mrp_v2.clone();
+            let mut scen_aps_cfg = req.aps_config.clone();
+            apply_what_if_deltas_v2(&deltas, &mut scen_v2, &mut scen_aps_cfg);
+            let recovery_days = compute_delivery_recovery_days_v2(
+                &req.mrp_v2,
+                &scen_v2,
                 &what_if.baseline_mrp,
                 &what_if.scenario_mrp,
                 what_if.baseline_aps.as_ref(),
@@ -1802,7 +1887,7 @@ pub fn analyze_shortages_deterministic(
                 part_id: shortage_part.clone(),
                 title: format!(
                     "Excess Stock Transfer: {} {} of {} ({} -> {})",
-                    rescue_qty, opt.unit, shortage_part, opt.from_plant, req.plant
+                    rescue_qty, opt.unit, shortage_part, opt.from_plant, shortage_plant
                 ),
                 summary: format!(
                     "Transfer {} {} of '{}' from excess unrestricted stock at {}/{} (excess {}, excluded {} ProjectQStock) to {} (arrives {}).",
@@ -1813,7 +1898,7 @@ pub fn analyze_shortages_deterministic(
                     opt.from_plant,
                     excess,
                     opt.excluded_project_q_qty,
-                    req.plant,
+                    shortage_plant,
                     arrival_date
                 ),
                 needed_qty: rescue_qty,
@@ -1826,7 +1911,7 @@ pub fn analyze_shortages_deterministic(
                     "from_plant": opt.from_plant,
                     "from_storage_location": opt.from_storage_location,
                     "to_company": req.company,
-                    "to_plant": req.plant,
+                    "to_plant": shortage_plant,
                     "to_storage_location": opt.to_storage_location,
                     "part_id": shortage_part,
                     "quantity": rescue_qty.to_string(),
@@ -1848,22 +1933,22 @@ pub fn analyze_shortages_deterministic(
             .iter()
             .filter(|e| &e.part_id == shortage_part && e.expedited_unit_price > Decimal::ZERO)
         {
-            let mut scenario = WhatIfScenario::new(
-                format!("expedite-{}-{}", exp.part_id, exp.vendor_id),
-                req.mrp_input.clone(),
-            )
-            .apply(WhatIfDelta::SetLeadTime {
+            let deltas = [WhatIfDelta::SetLeadTime {
                 part_id: shortage_part.clone(),
                 lead_days: exp.expedited_lead_days,
-            });
-            if let Some(aps) = &req.aps_config {
-                scenario = scenario.with_aps(aps.clone());
-            }
-            let what_if = scenario.run()?;
-            let (scen_input, _) = scenario.materialize();
-            let recovery_days = compute_delivery_recovery_days(
-                &scenario.baseline_mrp,
-                &scen_input,
+            }];
+            let what_if = run_what_if_v2_diff_with_aps(
+                format!("expedite-{}-{}", exp.part_id, exp.vendor_id),
+                &req.mrp_v2,
+                req.aps_config.as_ref(),
+                &deltas,
+            )?;
+            let mut scen_v2 = req.mrp_v2.clone();
+            let mut scen_aps_cfg = req.aps_config.clone();
+            apply_what_if_deltas_v2(&deltas, &mut scen_v2, &mut scen_aps_cfg);
+            let recovery_days = compute_delivery_recovery_days_v2(
+                &req.mrp_v2,
+                &scen_v2,
                 &what_if.baseline_mrp,
                 &what_if.scenario_mrp,
                 what_if.baseline_aps.as_ref(),
@@ -1902,6 +1987,7 @@ pub fn analyze_shortages_deterministic(
                 payload: serde_json::json!({
                     "po_id": po_id,
                     "vendor_id": exp.vendor_id,
+                    "plant": shortage_plant,
                     "currency": exp.currency.as_str(),
                     "functional_currency": req.functional_currency.as_str(),
                     "fx_rate_to_functional": exp.fx_rate_to_functional.to_string(),
@@ -1954,6 +2040,7 @@ pub fn analyze_shortages_deterministic(
                         payload: serde_json::json!({
                             "po_id": po_id,
                             "vendor_id": sourcing.vendor_id,
+                            "plant": shortage_plant,
                             "currency": ccy.as_str(),
                             "functional_currency": req.functional_currency.as_str(),
                             "fx_rate_to_functional": sourcing.fx_rate_to_functional.to_string(),
@@ -2002,14 +2089,176 @@ pub fn analyze_shortages_deterministic(
     Ok(DeterministicShortageReport {
         company: req.company.clone(),
         plant: req.plant.clone(),
-        planning_date: req.mrp_input.planning_date,
-        shortages_analyzed: shortage_by_part.len(),
+        planning_date: req.mrp_v2.planning_date,
+        shortages_analyzed: shortage_by_key.len(),
         verified_substitutes,
         rejected_substitutes,
         recommendations,
         unsourced_shortages,
         staged_proposals: Vec::new(),
     })
+}
+
+fn find_parent_bom_edge_v2(
+    input: &MrpV2Input,
+    plant: &PlantId,
+    explicit_parent: Option<&PartId>,
+    child: &PartId,
+) -> Option<(PartId, Decimal)> {
+    if let Some(parent) = explicit_parent {
+        if let Some(de) = input
+            .date_effective_bom
+            .iter()
+            .find(|e| &e.plant == plant && &e.parent == parent && &e.child == child)
+        {
+            return Some((de.parent.clone(), de.qty_per));
+        }
+        if let Some(pe) = input
+            .plant_bom_edges
+            .iter()
+            .find(|e| &e.plant == plant && &e.parent == parent && &e.child == child)
+        {
+            return Some((pe.parent.clone(), pe.qty_per));
+        }
+        if let Some(e) = input
+            .bom_edges
+            .iter()
+            .find(|e| &e.parent == parent && &e.child == child)
+        {
+            return Some((e.parent.clone(), e.qty_per));
+        }
+        return None;
+    }
+
+    if let Some(de) = input
+        .date_effective_bom
+        .iter()
+        .find(|e| &e.plant == plant && &e.child == child && e.qty_per > Decimal::ZERO)
+    {
+        return Some((de.parent.clone(), de.qty_per));
+    }
+    if let Some(pe) = input
+        .plant_bom_edges
+        .iter()
+        .find(|e| &e.plant == plant && &e.child == child && e.qty_per > Decimal::ZERO)
+    {
+        return Some((pe.parent.clone(), pe.qty_per));
+    }
+    input
+        .bom_edges
+        .iter()
+        .find(|e| &e.child == child && e.qty_per > Decimal::ZERO)
+        .map(|e| (e.parent.clone(), e.qty_per))
+}
+
+fn compute_shortage_qty_for_plant(
+    part_id: &PartId,
+    plant_id: &PlantId,
+    exceptions: &[&MrpException],
+    baseline_mrp: &MrpOutput,
+) -> Decimal {
+    let planned_sum: Decimal = baseline_mrp
+        .planned_orders
+        .iter()
+        .filter(|o| {
+            &o.part_id == part_id
+                && &o.plant == plant_id
+                && o.start_date < baseline_mrp.planning_date
+        })
+        .map(|o| o.qty)
+        .sum();
+    if planned_sum > Decimal::ZERO {
+        return planned_sum;
+    }
+    compute_shortage_qty(part_id, exceptions, baseline_mrp)
+}
+
+fn compute_delivery_recovery_days_v2(
+    baseline_input: &MrpV2Input,
+    scenario_input: &MrpV2Input,
+    base_mrp: &MrpOutput,
+    scen_mrp: &MrpOutput,
+    base_aps: Option<&ApsSchedule>,
+    scen_aps: Option<&ApsSchedule>,
+    min_supply_arrival: Option<NaiveDate>,
+) -> i64 {
+    let base_dates = compute_root_feasible_dates_v2(baseline_input, base_mrp, base_aps);
+    let scen_dates = compute_root_feasible_dates_v2(scenario_input, scen_mrp, scen_aps);
+
+    let mut all_ids: BTreeSet<&str> = BTreeSet::new();
+    for d in &baseline_input.independent_demands {
+        all_ids.insert(d.id.as_str());
+    }
+
+    let mut best_recovery = 0i64;
+    for id in all_ids {
+        let Some(&base_dt) = base_dates.get(id) else {
+            continue;
+        };
+        let mut scen_dt = scen_dates.get(id).copied().unwrap_or(base_dt);
+        if let Some(arrival) = min_supply_arrival
+            && arrival > scen_dt
+        {
+            scen_dt = arrival;
+        }
+        let rec = (base_dt - scen_dt).num_days();
+        if rec > best_recovery {
+            best_recovery = rec;
+        }
+    }
+    best_recovery
+}
+
+fn compute_root_feasible_dates_v2(
+    input: &MrpV2Input,
+    mrp: &MrpOutput,
+    aps: Option<&ApsSchedule>,
+) -> BTreeMap<String, NaiveDate> {
+    let plo_by_id: BTreeMap<&str, &bomcad_mrp::PlannedOrder> = mrp
+        .planned_orders
+        .iter()
+        .map(|o| (o.id.as_str(), o))
+        .collect();
+
+    let mut result = BTreeMap::new();
+    for dem in &input.independent_demands {
+        let cal = input
+            .plant_calendars
+            .get(&dem.plant)
+            .unwrap_or(&input.calendar);
+        let mut feasible = dem.due_date;
+        for link in mrp.pegging_for_root_demand(&dem.id) {
+            if let Some(plo) = plo_by_id.get(link.planned_order_id.as_str()) {
+                if plo.start_date < input.planning_date {
+                    let plo_cal = input
+                        .plant_calendars
+                        .get(&plo.plant)
+                        .unwrap_or(cal);
+                    let slip_wd = plo_cal.working_days_between(plo.start_date, input.planning_date);
+                    let pushed = cal.add_working_days(dem.due_date, slip_wd);
+                    if pushed > feasible {
+                        feasible = pushed;
+                    }
+                }
+                if let Some(sched) = aps
+                    && let Some(ctp) = sched.order_ctps.get(&plo.id)
+                    && ctp.ctp_date > plo.due_date
+                {
+                    let cap_slip = (ctp.ctp_date - plo.due_date).num_days();
+                    let pushed = if link.level == 0 {
+                        ctp.ctp_date
+                    } else {
+                        dem.due_date + chrono::Duration::days(cap_slip)
+                    };
+                    if pushed > feasible {
+                        feasible = pushed;
+                    }
+                }
+            }
+        }
+        result.insert(dem.id.clone(), feasible);
+    }
+    result
 }
 
 /// Stages all verified recommendations from [`DeterministicShortageReport`] into [`ProposalBus`]
@@ -2232,5 +2481,122 @@ mod deterministic_analyzer_tests {
         assert_eq!(staged2.len(), 1);
         assert_eq!(staged1[0].id, staged2[0].id);
         assert_eq!(bus.list().len(), 1);
+    }
+
+    #[test]
+    fn multiplant_v2_aps_shortage_analyzer_respects_plant_isolation_and_aps() {
+        use bomcad_erp_core::Revision;
+        use bomcad_mrp::{DemandSource, IndependentDemand, PlantBomEdge, PlantPartKey};
+        use bomcad_ops::{Routing, RoutingId, RoutingOperation, WorkCenter, WorkCenterId, WorkCenterKind};
+
+        let agent = Actor {
+            id: "agent-v2".into(),
+            display_name: "Agent V2".into(),
+            roles: vec![Role::Agent],
+            allowed_companies: vec![CompanyCode::new("PV01")],
+            allowed_plants: vec![],
+        };
+
+        let cal = BusinessCalendar::standard_mon_fri("US");
+        let mut mrp_v2 = MrpV2Input::new(d(2026, 6, 1), cal.clone());
+        mrp_v2.isolate_wbs_segments = true;
+        mrp_v2.parts = vec![
+            MrpPartV2::new("VALVE-ASM", "US-01", MakeOrBuyV2::Make, 2, dec("400")),
+            MrpPartV2::new("BODY-CAST", "US-01", MakeOrBuyV2::Buy, 18, dec("120")),
+            MrpPartV2::new("BODY-CAST", "DE-01", MakeOrBuyV2::Buy, 10, dec("115")),
+        ];
+        mrp_v2.plant_bom_edges = vec![PlantBomEdge {
+            plant: PlantId::new("US-01"),
+            parent: PartId::new("VALVE-ASM"),
+            child: PartId::new("BODY-CAST"),
+            qty_per: dec("2"),
+            scrap_rate: Decimal::ZERO,
+        }];
+        // ProjectQStock at US-01 must NOT cover unrestricted SO demand; DE-01 has 20 unrestricted excess.
+        mrp_v2.segment_initial_stock.insert(
+            PlantPartKey::project_wbs("BODY-CAST", "US-01", "WBS-ETO-9"),
+            dec("50"),
+        );
+        mrp_v2
+            .plant_initial_stock
+            .insert((PartId::new("BODY-CAST"), PlantId::new("DE-01")), dec("20"));
+        mrp_v2.independent_demands = vec![IndependentDemand {
+            id: "SO-PV-100".into(),
+            part_id: PartId::new("VALVE-ASM"),
+            plant: PlantId::new("US-01"),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 6, 5),
+            qty: dec("4"),
+        }];
+
+        let mut routings = BTreeMap::new();
+        let rt = Routing {
+            id: RoutingId::new("RT-VALVE"),
+            part_id: PartId::new("VALVE-ASM"),
+            revision: Revision::new("A"),
+            plant: PlantId::new("US-01"),
+            operations: vec![RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-CNC-01"),
+                description: "Machining".into(),
+                setup_minutes: dec("30"),
+                run_minutes_per_unit: dec("60"),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            }],
+        };
+        routings.insert(PartId::new("VALVE-ASM"), rt.clone());
+        let aps = ApsConfig::new(
+            vec![WorkCenter::new(
+                "WC-CNC-01",
+                "US-01",
+                "5-Axis Mill",
+                WorkCenterKind::Cnc,
+                480,
+                dec("75"),
+                dec("55"),
+                cal,
+            )],
+            routings,
+            vec![],
+        )
+        .with_plant_routing(PlantId::new("US-01"), PartId::new("VALVE-ASM"), rt);
+
+        let req = DeterministicShortageV2Request {
+            company: CompanyCode::new("PV01"),
+            plant: PlantId::new("US-01"),
+            scope_all_plants: false,
+            functional_currency: Currency::USD,
+            mrp_v2,
+            baseline_mrp: None,
+            aps_config: Some(aps),
+            part_vendors: BTreeMap::new(),
+            cross_plant_excess: vec![VerifiedCrossPlantExcess {
+                from_company: CompanyCode::new("PV01"),
+                from_plant: PlantId::new("DE-01"),
+                from_storage_location: StorageLocation::new("FG01"),
+                to_storage_location: StorageLocation::new("RAW1"),
+                part_id: PartId::new("BODY-CAST"),
+                source_unrestricted_qty: dec("20"),
+                source_reserved_qty: dec("5"),
+                excess_available_qty: dec("15"),
+                excluded_project_q_qty: Decimal::ZERO,
+                unit: Unit::Ea,
+                transit_working_days: 2,
+                transfer_cost_per_unit: dec("4"),
+                currency: Currency::USD,
+            }],
+            explicit_expedite_quotes: vec![],
+            substitute_candidates: vec![],
+            fit_options: None,
+            tenant_slug: Some("prairie-valve".into()),
+        };
+
+        let rep = analyze_shortages_deterministic_v2(&req, &agent).expect("analyze v2");
+        assert_eq!(rep.shortages_analyzed, 1);
+        assert_eq!(rep.recommendations.len(), 1);
+        assert_eq!(rep.recommendations[0].kind, "stock_transfer");
+        assert_eq!(rep.recommendations[0].needed_qty, dec("8"));
+        assert!(rep.recommendations[0].delivery_recovery_days > 0);
     }
 }

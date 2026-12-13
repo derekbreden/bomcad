@@ -33,10 +33,11 @@ use zip::{CompressionMethod, ZipWriter};
 
 use crate::accounts::{
     AccountRole, BooksAccount, build_finance_engine, find_existing_journal, list_accounts,
-    load_accounts_catalog, require_active_account, small_biz_accounts,
+    load_accounts_catalog, require_active_account, resolve_account_in_catalog, small_biz_accounts,
 };
 use crate::assets_loans::{
-    Form1099Type, compute_1099_summary, fixed_asset_schedule, list_fixed_assets,
+    Form1099Type, compute_1099_summary, fixed_asset_schedule, list_fixed_assets, list_loan_draws,
+    list_loan_payments, list_loans,
 };
 use crate::banking::{
     ReconcileStatusRequest, list_statement_lines, reconciliation_status,
@@ -46,7 +47,12 @@ use crate::checks::list_checks;
 use crate::pdf::company_branding_from_workspace;
 use crate::purchasing::list_vendor_bills;
 use crate::receipts::list_receipts;
-use crate::reports::financial_statements;
+use crate::reports::{
+    collect_cash_basis_pnl_lines, compute_cash_basis_income_statement, financial_statements,
+};
+use crate::tax_payroll::{
+    fuel_tax_credit_summary, list_fuel_purchases, list_payroll_imports, payroll_tax_filing_summary,
+};
 use crate::types::{AccountingBasis, ActionSignOff, fmt_money_2, round_ccy};
 use crate::vault::{BooksWorkspace, sha256_hex};
 
@@ -93,7 +99,7 @@ pub struct CpaAdjustmentsImportResult {
     pub total_credits: Decimal,
 }
 
-/// Builds the complete, checksum-verified CPA Accountant Package `.zip` entirely in memory,
+/// Builds the canonical 11-file CPA Accountant Package `.zip` entirely in memory,
 /// ready to stream directly over HTTP (`GET /api/v2/tenants/{tenant}/exports/accountant/download`).
 pub fn build_accountant_zip_bytes(
     ws: &BooksWorkspace,
@@ -101,13 +107,27 @@ pub fn build_accountant_zip_bytes(
     to: NaiveDate,
     profile: &str,
 ) -> ErpResult<AccountantZipArtifact> {
+    build_accountant_zip_bytes_extended(ws, from, to, profile, false)
+}
+
+/// Builds the CPA Accountant Package `.zip`, producing the exact 11-file baseline when
+/// `include_supplemental == false` and adding 4 extended CPA tax schedules (`11_cash_to_accrual_bridge.csv`,
+/// `12_form_4136_fuel_credit.csv`, `13_form_943_payroll_summary.csv`, `14_loan_loc_interest_schedule.csv`)
+/// when `include_supplemental == true`.
+pub fn build_accountant_zip_bytes_extended(
+    ws: &BooksWorkspace,
+    from: NaiveDate,
+    to: NaiveDate,
+    profile: &str,
+    include_supplemental: bool,
+) -> ErpResult<AccountantZipArtifact> {
     if to < from {
         return Err(ErpError::Validation(format!(
             "accountant export end date ({to}) cannot precede start date ({from})"
         )));
     }
 
-    let profile_norm = normalize_profile(profile);
+    let profile_norm = normalize_profile_for_workspace(ws, profile);
     let catalog = load_accounts_catalog(ws)?;
     let engine = build_finance_engine(ws)?;
     let stmts = financial_statements(ws, from, to, AccountingBasis::Accrual)?;
@@ -116,10 +136,11 @@ pub fn build_accountant_zip_bytes(
     // Build cross-referenced Payee / Check# metadata lookup tables from vault events.
     let enrich = build_gl_enrichment(ws, &all_entries)?;
 
-    let mut ordered_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(11);
+    let mut ordered_files: Vec<(String, Vec<u8>)> =
+        Vec::with_capacity(if include_supplemental { 15 } else { 11 });
 
-    // 01. Cash-Basis P&L grouped by tax_line_hint.
-    let pl_cash = build_cash_basis_pl_csv(ws, &catalog, &all_entries, from, to, &profile_norm)?;
+    // 01. Cash-Basis P&L grouped by tax_line_hint (driven by canonical `reports.rs` cash engine).
+    let pl_cash = build_cash_basis_pl_csv(ws, &catalog, from, to, &profile_norm)?;
     ordered_files.push(("01_profit_and_loss_cash.csv".into(), pl_cash.into_bytes()));
 
     // 02. Accrual P&L grouped by tax_line_hint.
@@ -167,14 +188,14 @@ pub fn build_accountant_zip_bytes(
     let f1099_csv = build_1099_summary_csv(ws, &catalog, &all_entries, from, to)?;
     ordered_files.push(("07_1099_summary.csv".into(), f1099_csv.into_bytes()));
 
-    // 08. Fixed Assets & Depreciation Schedule.
-    let fa_csv = build_fixed_assets_csv(ws, &stmts.balance_sheet, &stmts.income_statement, from, to)?;
+    // 08. Fixed Assets & Depreciation Schedule (with Form 4797 Part I/III columns).
+    let fa_csv = build_fixed_assets_csv(ws, &catalog, &stmts.balance_sheet, &stmts.income_statement, from, to)?;
     ordered_files.push((
         "08_fixed_assets_depreciation.csv".into(),
         fa_csv.into_bytes(),
     ));
 
-    // 09. Printable CPA Bank Reconciliation PDF.
+    // 09. Printable CPA Bank Reconciliation PDF (includes Checking, Savings, Credit Card, Operating LOC).
     let recon_pdf = build_bank_reconciliation_pdf(ws, &all_entries, &enrich, from, to)?;
     ordered_files.push(("09_bank_reconciliation.pdf".into(), recon_pdf));
 
@@ -185,7 +206,43 @@ pub fn build_accountant_zip_bytes(
         template_csv.into_bytes(),
     ));
 
-    // 11. manifest.json — SHA-256 of every file inside the `.zip`.
+    if include_supplemental {
+        // 11. Cash-to-Accrual P&L Bridge.
+        let bridge_csv = build_cash_to_accrual_bridge_csv(
+            ws,
+            &catalog,
+            &stmts.income_statement,
+            from,
+            to,
+        )?;
+        ordered_files.push((
+            "11_cash_to_accrual_bridge.csv".into(),
+            bridge_csv.into_bytes(),
+        ));
+
+        // 12. IRS Form 4136 Fuel Tax Credit Schedule (+ NE state off-road refund estimate).
+        let fuel_csv = build_form_4136_fuel_csv(ws, to.year())?;
+        ordered_files.push((
+            "12_form_4136_fuel_credit.csv".into(),
+            fuel_csv.into_bytes(),
+        ));
+
+        // 13. IRS Form 941 / Form 943 & H-2A Payroll Summary.
+        let payroll_csv = build_form_943_payroll_csv(ws, to.year())?;
+        ordered_files.push((
+            "13_form_943_payroll_summary.csv".into(),
+            payroll_csv.into_bytes(),
+        ));
+
+        // 14. Term Loan & Operating LOC Interest & Principal Schedule.
+        let loan_csv = build_loan_loc_interest_csv(ws, to.year())?;
+        ordered_files.push((
+            "14_loan_loc_interest_schedule.csv".into(),
+            loan_csv.into_bytes(),
+        ));
+    }
+
+    // Final file: manifest.json — SHA-256 of every file inside the `.zip`.
     let mut files_sha256 = BTreeMap::new();
     for (name, bytes) in &ordered_files {
         files_sha256.insert(name.clone(), sha256_hex(bytes));
@@ -240,11 +297,22 @@ pub fn build_accountant_zip_bytes(
 }
 
 /// Parses Delbert CPA's year-end adjusting journal entries CSV
-/// (`Date,EntryRef,AccountCode,Debit,Credit,Enterprise,Memo`) and posts balanced adjusting
-/// journal entries cleanly and idempotently (`CPA-ADJ-<EntryRef>`).
+/// (`Date,EntryRef,AccountCode,Debit,Credit,Enterprise,Memo[,Period]`) and posts all new balanced
+/// adjusting entries in ONE atomic batch commit (`CPA-ADJ-<EntryRef>`).
 pub fn import_cpa_adjusting_entries_csv(
     ws: &BooksWorkspace,
     csv_text: &str,
+    sign_off: ActionSignOff,
+) -> ErpResult<CpaAdjustmentsImportResult> {
+    import_cpa_adjusting_entries_csv_with_options(ws, csv_text, false, sign_off)
+}
+
+/// Extended atomic CPA adjusting-entry importer supporting Period-13 year-end audit adjustments
+/// (via `period_13 == true` OR an optional `Period`/`Period13` CSV column).
+pub fn import_cpa_adjusting_entries_csv_with_options(
+    ws: &BooksWorkspace,
+    csv_text: &str,
+    period_13: bool,
     sign_off: ActionSignOff,
 ) -> ErpResult<CpaAdjustmentsImportResult> {
     let actor = sign_off.require_confirmed(ws.company(), "books.cpa.import_adjustments")?;
@@ -300,6 +368,7 @@ pub fn import_cpa_adjusting_entries_csv(
     })?;
     let idx_ent = col_idx(&["enterprise", "classenterprise", "class"]);
     let idx_memo = col_idx(&["memo", "description", "notes"]);
+    let idx_period = col_idx(&["period", "period13", "fiscalperiod"]);
 
     struct ParsedAdjLine {
         date: NaiveDate,
@@ -308,6 +377,7 @@ pub fn import_cpa_adjusting_entries_csv(
         credit: Decimal,
         enterprise: Option<String>,
         memo: String,
+        use_period_13: bool,
     }
 
     // Group lines by EntryRef preserving deterministic order of first appearance.
@@ -335,9 +405,8 @@ pub fn import_cpa_adjusting_entries_csv(
             )));
         }
         let acct_raw = rec.get(idx_acct).unwrap_or("").trim();
-        let acct = require_active_account(&catalog, acct_raw).map_err(|e| {
-            ErpError::Validation(format!("row {row_no}: {e}"))
-        })?;
+        let acct = require_active_account(&catalog, acct_raw)
+            .map_err(|e| ErpError::Validation(format!("row {row_no}: {e}")))?;
 
         let debit = parse_cpa_amount(rec.get(idx_debit).unwrap_or(""), row_no, "Debit")?;
         let credit = parse_cpa_amount(rec.get(idx_credit).unwrap_or(""), row_no, "Credit")?;
@@ -368,6 +437,13 @@ pub fn import_cpa_adjusting_entries_csv(
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("CPA Adjusting Entry {entry_ref}"));
+        let row_p13 = idx_period
+            .and_then(|i| rec.get(i))
+            .map(|v| {
+                let low = v.trim().to_ascii_lowercase();
+                low == "13" || low == "p13" || low == "true" || low == "yes" || low.ends_with("-13")
+            })
+            .unwrap_or(false);
 
         if !grouped.contains_key(entry_ref) {
             entry_order.push(entry_ref.to_string());
@@ -382,6 +458,7 @@ pub fn import_cpa_adjusting_entries_csv(
                 credit,
                 enterprise,
                 memo,
+                use_period_13: period_13 || row_p13,
             });
     }
 
@@ -391,7 +468,7 @@ pub fn import_cpa_adjusting_entries_csv(
         ));
     }
 
-    // Validate ALL grouped entries BEFORE posting ANY entry (all-or-nothing integrity).
+    // Validate ALL grouped entries BEFORE staging ANY event (all-or-nothing integrity).
     let mut prepared: Vec<JournalEntry> = Vec::with_capacity(entry_order.len());
     for entry_ref in &entry_order {
         let lines = &grouped[entry_ref];
@@ -417,6 +494,13 @@ pub fn import_cpa_adjusting_entries_csv(
             )));
         }
 
+        let use_p13 = lines.iter().any(|l| l.use_period_13);
+        let period = if use_p13 {
+            FiscalPeriod::new(posting_date.year(), 13)?
+        } else {
+            FiscalPeriod::from_date(posting_date)
+        };
+
         let journal_lines: Vec<JournalLine> = lines
             .iter()
             .map(|l| {
@@ -438,7 +522,7 @@ pub fn import_cpa_adjusting_entries_csv(
             company: ws.company().clone(),
             posting_date,
             document_date: posting_date,
-            period: FiscalPeriod::from_date(posting_date),
+            period,
             reference: format!("CPA-ADJ:{entry_ref}"),
             source_event_id: None,
             reverses_entry_id: None,
@@ -449,12 +533,14 @@ pub fn import_cpa_adjusting_entries_csv(
         prepared.push(entry);
     }
 
+    // Stage ALL new journals first so any period lock / validation error fails with ZERO partial commits!
     let engine = build_finance_engine(ws)?;
     let mut posted_count = 0usize;
     let mut skipped_existing_count = 0usize;
     let mut entry_ids = Vec::with_capacity(prepared.len());
     let mut total_debits = Decimal::ZERO;
     let mut total_credits = Decimal::ZERO;
+    let mut batch_events = Vec::with_capacity(prepared.len());
 
     for entry in prepared {
         let je_dr: Decimal = entry.lines.iter().map(|l| l.functional_debit).sum();
@@ -464,11 +550,16 @@ pub fn import_cpa_adjusting_entries_csv(
             entry_ids.push(existing.entry.id);
             continue;
         }
-        let posted = engine.post_journal(ws.store(), &actor, entry)?;
+        let (posted, ev) = engine.prepare_journal(ws.store(), &actor, entry)?;
+        batch_events.push(ev);
         posted_count += 1;
         total_debits += je_dr;
         total_credits += je_cr;
         entry_ids.push(posted.entry.id);
+    }
+
+    if !batch_events.is_empty() {
+        ws.store().append(&batch_events)?;
     }
 
     Ok(CpaAdjustmentsImportResult {
@@ -505,7 +596,9 @@ fn classify_pl_section(acct: &BooksAccount) -> Option<PlSection> {
     match acct.account_type {
         AccountType::Revenue => Some(PlSection::Revenue),
         AccountType::Expense => {
-            if acct.role == AccountRole::Cogs || acct.code.as_str().starts_with('5') {
+            if matches!(acct.role, AccountRole::Cogs | AccountRole::WarrantyRma)
+                || acct.code.as_str().starts_with('5')
+            {
                 Some(PlSection::Cogs)
             } else {
                 Some(PlSection::OperatingExpense)
@@ -515,220 +608,40 @@ fn classify_pl_section(acct: &BooksAccount) -> Option<PlSection> {
     }
 }
 
+/// Builds `01_profit_and_loss_cash.csv` directly from the single canonical cash-basis engine in
+/// `reports.rs::collect_cash_basis_pnl_lines` so CPA cash P&L totals match UI / live reports to `$0.00`.
 fn build_cash_basis_pl_csv(
     ws: &BooksWorkspace,
     catalog: &BTreeMap<AccountCode, BooksAccount>,
-    entries: &[JournalEntry],
     from: NaiveDate,
     to: NaiveDate,
     profile: &str,
 ) -> ErpResult<String> {
-    let ccy = ws.currency();
-
-    // Map invoice_id -> (revenue_account, net_ratio = subtotal / grand_total) for AR cash receipts.
-    let inv_report = list_customer_invoices(ws, NaiveDate::MAX)?;
-    let mut inv_map: BTreeMap<String, (AccountCode, Decimal)> = BTreeMap::new();
-    for inv in &inv_report.invoices {
-        let ratio = if inv.grand_total > Decimal::ZERO {
-            inv.subtotal / inv.grand_total
-        } else {
-            Decimal::ONE
-        };
-        inv_map.insert(inv.invoice_id.clone(), (inv.revenue_account.clone(), ratio));
-    }
-
-    // Map AR receipt journal_entry_id -> invoice_id from `ar.receipt_posted` events.
-    let ar_events = ws.store().query(&EventFilter {
-        company: Some(ws.company().clone()),
-        aggregate_type: Some("ar".to_string()),
-        event_type: Some("ar.receipt_posted".to_string()),
-        ..Default::default()
-    })?;
-    let mut ar_je_to_inv: BTreeMap<String, String> = BTreeMap::new();
-    for ev in ar_events {
-        if let (Some(je_id), Some(inv_id)) = (
-            ev.payload.get("journal_entry_id").and_then(|v| v.as_str()),
-            ev.payload
-                .get("invoice_id")
-                .or_else(|| ev.payload.get("document_id"))
-                .and_then(|v| v.as_str()),
-        ) {
-            ar_je_to_inv.insert(je_id.to_string(), inv_id.to_string());
-        }
-    }
-
-    // Map vendor bill internal_bill_id / bill_id -> offset_account for AP bill payments.
-    let bill_report = list_vendor_bills(ws, NaiveDate::MAX)?;
-    let mut bill_offset_map: BTreeMap<String, AccountCode> = BTreeMap::new();
-    for b in &bill_report.bills {
-        bill_offset_map.insert(b.internal_bill_id.clone(), b.offset_account.clone());
-        bill_offset_map.entry(b.bill_id.clone()).or_insert_with(|| b.offset_account.clone());
-    }
-
-    let ap_events = ws.store().query(&EventFilter {
-        company: Some(ws.company().clone()),
-        aggregate_type: Some("ap".to_string()),
-        event_type: Some("ap.payment_posted".to_string()),
-        ..Default::default()
-    })?;
-    let mut ap_je_to_bill: BTreeMap<String, String> = BTreeMap::new();
-    for ev in ap_events {
-        if let (Some(je_id), Some(bill_id)) = (
-            ev.payload.get("journal_entry_id").and_then(|v| v.as_str()),
-            ev.payload
-                .get("bill_id")
-                .or_else(|| ev.payload.get("document_id"))
-                .and_then(|v| v.as_str()),
-        ) {
-            ap_je_to_bill.insert(je_id.to_string(), bill_id.to_string());
-        }
-    }
-
-    // Key: (PlSection, tax_line_hint, account_code) -> signed_amount (Revenue +, COGS/Expense -).
+    let cash_lines = collect_cash_basis_pnl_lines(ws, from, to)?;
     let mut buckets: BTreeMap<(PlSection, String, AccountCode), Decimal> = BTreeMap::new();
 
-    for e in entries {
-        if e.posting_date < from || e.posting_date > to || e.id.starts_with("OPEN-") {
+    for line in cash_lines {
+        if line.signed_amount.is_zero() {
             continue;
         }
-
-        let touches_cash_or_card = e.lines.iter().any(|l| {
-            catalog.get(&l.account).is_some_and(|a| {
-                matches!(
-                    a.role,
-                    AccountRole::Bank | AccountRole::CreditCard | AccountRole::ProcessorClearing
-                )
-            })
-        });
-
-        let has_pl_line = e.lines.iter().any(|l| {
-            catalog
-                .get(&l.account)
-                .and_then(classify_pl_section)
-                .is_some()
-        });
-
-        // Case 1: Direct cash/card/processor entry with P&L lines (checks, receipts, bank fees, processor fees, direct sales).
-        if touches_cash_or_card && has_pl_line {
-            for l in &e.lines {
-                let Some(acct) = catalog.get(&l.account) else {
-                    continue;
-                };
-                let Some(sec) = classify_pl_section(acct) else {
-                    continue;
-                };
-                // Revenue natural credit -> positive; Expense/COGS natural debit -> negative.
-                let signed = l.functional_credit - l.functional_debit;
-                if signed.is_zero() {
-                    continue;
-                }
-                let line_hint = l
-                    .dimensions
-                    .as_ref()
-                    .and_then(|d| d.tax_line_hint.as_deref());
-                let hint = resolve_tax_line_hint(acct, line_hint, profile);
-                *buckets
-                    .entry((sec, hint, acct.code.clone()))
-                    .or_insert(Decimal::ZERO) += signed;
-            }
+        let Some(acct) = catalog.get(&line.account) else {
             continue;
-        }
-
-        // Case 2: Non-cash Depreciation Expense (6520) — deductible on cash-basis tax returns too!
-        if !touches_cash_or_card {
-            for l in &e.lines {
-                if l.account.as_str() == accounts::DEPRECIATION_EXPENSE {
-                    if let Some(acct) = catalog.get(&l.account) {
-                        let signed = l.functional_credit - l.functional_debit;
-                        if !signed.is_zero() {
-                            let line_hint = l
-                                .dimensions
-                                .as_ref()
-                                .and_then(|d| d.tax_line_hint.as_deref());
-                            let hint = resolve_tax_line_hint(acct, line_hint, profile);
-                            *buckets
-                                .entry((PlSection::OperatingExpense, hint, acct.code.clone()))
-                                .or_insert(Decimal::ZERO) += signed;
-                        }
-                    }
-                }
-            }
+        };
+        let Some(sec) = classify_pl_section(acct) else {
             continue;
-        }
-
-        // Case 3: AR Cash Receipt (`Dr Bank/Processor / Cr 1200 AR`) -> cash-basis revenue recognition.
-        let ar_credit: Decimal = e
-            .lines
-            .iter()
-            .filter(|l| {
-                catalog
-                    .get(&l.account)
-                    .is_some_and(|a| a.role == AccountRole::Receivable)
-            })
-            .map(|l| l.functional_credit - l.functional_debit)
-            .sum();
-        if !ar_credit.is_zero() {
-            let (rev_code, net_ratio) = ar_je_to_inv
-                .get(&e.id)
-                .and_then(|inv_id| inv_map.get(inv_id))
-                .cloned()
-                .unwrap_or_else(|| {
-                    let default_rev = if profile == "local_service" {
-                        AccountCode::from(small_biz_accounts::SERVICE_REVENUE)
-                    } else {
-                        AccountCode::from(accounts::PRODUCT_REVENUE)
-                    };
-                    (default_rev, Decimal::ONE)
-                });
-            let recognized = round_ccy(ar_credit * net_ratio, ccy);
-            if !recognized.is_zero()
-                && let Some(acct) = catalog.get(&rev_code)
-            {
-                let hint = resolve_tax_line_hint(acct, None, profile);
-                *buckets
-                    .entry((PlSection::Revenue, hint, acct.code.clone()))
-                    .or_insert(Decimal::ZERO) += recognized;
-            }
-            continue;
-        }
-
-        // Case 4: AP Bill Payment (`Dr 2100 AP / Cr Bank/Card`) -> cash-basis expense/COGS recognition.
-        let ap_debit: Decimal = e
-            .lines
-            .iter()
-            .filter(|l| {
-                catalog
-                    .get(&l.account)
-                    .is_some_and(|a| a.role == AccountRole::Payable)
-            })
-            .map(|l| l.functional_debit - l.functional_credit)
-            .sum();
-        if !ap_debit.is_zero() {
-            let mut offset_code = ap_je_to_bill
-                .get(&e.id)
-                .and_then(|bid| bill_offset_map.get(bid))
-                .cloned()
-                .unwrap_or_else(|| AccountCode::from(small_biz_accounts::OFFICE_SHOP_SUPPLIES));
-
-            // If bill cleared GR/IR (2110) or inventory asset, recognize under COGS (5000) on cash basis.
-            if let Some(off_acct) = catalog.get(&offset_code)
-                && matches!(
-                    off_acct.role,
-                    AccountRole::ReceiptClearing | AccountRole::Inventory
-                )
-            {
-                offset_code = AccountCode::from(accounts::COGS);
-            }
-
-            if let Some(acct) = catalog.get(&offset_code)
-                && let Some(sec) = classify_pl_section(acct)
-            {
-                let hint = resolve_tax_line_hint(acct, None, profile);
-                *buckets
-                    .entry((sec, hint, acct.code.clone()))
-                    .or_insert(Decimal::ZERO) -= round_ccy(ap_debit, ccy);
-            }
-        }
+        };
+        let signed = match sec {
+            PlSection::Revenue => line.signed_amount,
+            PlSection::Cogs | PlSection::OperatingExpense => -line.signed_amount,
+        };
+        let line_hint = line
+            .dimensions
+            .as_ref()
+            .and_then(|d| d.tax_line_hint.as_deref());
+        let hint = resolve_tax_line_hint(acct, line_hint, profile);
+        *buckets
+            .entry((sec, hint, acct.code.clone()))
+            .or_insert(Decimal::ZERO) += signed;
     }
 
     render_pl_csv(catalog, &buckets, "Net Cash Income")
@@ -1416,7 +1329,7 @@ fn build_cogs_rollforward_csv(
 ) -> ErpResult<String> {
     let inv_codes: BTreeSet<AccountCode> = catalog
         .values()
-        .filter(|a| a.role == AccountRole::Inventory)
+        .filter(|a| a.role.is_inventory_like())
         .map(|a| a.code.clone())
         .collect();
 
@@ -1671,8 +1584,12 @@ fn build_1099_summary_csv(
                 continue;
             }
 
-            let is_contractor_acct = bill.offset_account.as_str() == small_biz_accounts::CONTRACTORS_EXPENSE
-                || bill.offset_account.as_str() == accounts::OUTSIDE_SERVICES_EXPENSE;
+            let is_contractor_acct = matches!(
+                bill.offset_account.as_str(),
+                small_biz_accounts::CONTRACTORS_EXPENSE | "6130" | "6245"
+            ) || catalog
+                .get(&bill.offset_account)
+                .is_some_and(|a| a.role == AccountRole::Contractors1099);
             if !is_contractor_acct {
                 continue;
             }
@@ -1723,10 +1640,13 @@ fn build_1099_summary_csv(
             continue;
         }
         for l in &e.lines {
-            if (l.account.as_str() == small_biz_accounts::CONTRACTORS_EXPENSE
-                || l.account.as_str() == accounts::OUTSIDE_SERVICES_EXPENSE)
-                && l.functional_debit > Decimal::ZERO
-            {
+            let is_1099_exp = matches!(
+                l.account.as_str(),
+                small_biz_accounts::CONTRACTORS_EXPENSE | "6130" | "6245"
+            ) || catalog
+                .get(&l.account)
+                .is_some_and(|a| a.role == AccountRole::Contractors1099);
+            if is_1099_exp && l.functional_debit > Decimal::ZERO {
                 let payee = l
                     .dimensions
                     .as_ref()
@@ -1816,6 +1736,7 @@ fn mask_tin(raw: &str) -> String {
 
 fn build_fixed_assets_csv(
     ws: &BooksWorkspace,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
     bs: &bomcad_finance::BalanceSheet,
     is: &bomcad_finance::IncomeStatement,
     from: NaiveDate,
@@ -1835,6 +1756,9 @@ fn build_fixed_assets_csv(
         "net_book_value",
         "disposal_date",
         "form_4797_gain_loss",
+        "form_4797_part",
+        "section_1231_gain_loss",
+        "section_1245_recapture",
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
@@ -1850,13 +1774,25 @@ fn build_fixed_assets_csv(
         for row in &sched.rows {
             let extra = asset_by_id.get(&row.asset_id);
             let sec179 = extra.map(|a| a.section_179_election).unwrap_or(Decimal::ZERO);
-            let disp_date = extra
-                .and_then(|a| a.disposal.as_ref())
+            let disp_ref = extra.and_then(|a| {
+                a.disposal.as_ref().or_else(|| {
+                    a.partial_disposals
+                        .iter()
+                        .rfind(|p| p.disposal_date.year() == to.year())
+                })
+            });
+            let disp_date = disp_ref
                 .map(|d| d.disposal_date.to_string())
                 .unwrap_or_default();
-            let gain_loss = extra
-                .and_then(|a| a.disposal.as_ref())
-                .map(|d| d.total_gain_loss)
+            let gain_loss = disp_ref.map(|d| d.total_gain_loss).unwrap_or(Decimal::ZERO);
+            let form_part = disp_ref
+                .map(|d| d.form_4797_part.as_str())
+                .unwrap_or("");
+            let sec1231 = disp_ref
+                .map(|d| d.section_1231_gain_loss)
+                .unwrap_or(Decimal::ZERO);
+            let sec1245 = disp_ref
+                .map(|d| d.section_1245_recapture)
                 .unwrap_or(Decimal::ZERO);
 
             wtr.write_record([
@@ -1872,19 +1808,40 @@ fn build_fixed_assets_csv(
                 &fmt_money_2(row.adjusted_tax_basis),
                 &disp_date,
                 &fmt_money_2(gain_loss),
+                form_part,
+                &fmt_money_2(sec1231),
+                &fmt_money_2(sec1245),
             ])
             .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
             wrote_asset_rows = true;
         }
     }
 
-    // Fallback: summarize directly from live GL balances (1500 Fixed Assets / 1590 Accum Depr / 6520 Depr Exp).
+    // Fallback: summarize directly from live GL balances (role-resolved Fixed Asset / Accum Depr / Depr Exp).
     if !wrote_asset_rows {
-        let cost = bs.asset(accounts::FIXED_ASSETS);
-        let accum = bs.asset(accounts::ACCUMULATED_DEPRECIATION).abs();
+        let depr_code =
+            resolve_account_in_catalog(catalog, AccountRole::Depreciation, accounts::DEPRECIATION_EXPENSE);
+        let cost: Decimal = bs
+            .assets
+            .iter()
+            .filter(|(c, _)| {
+                c.as_str() == accounts::FIXED_ASSETS
+                    || catalog.get(*c).is_some_and(|a| a.role == AccountRole::FixedAsset)
+            })
+            .map(|(_, v)| *v)
+            .sum();
+        let accum: Decimal = bs
+            .assets
+            .iter()
+            .filter(|(c, _)| {
+                c.as_str() == accounts::ACCUMULATED_DEPRECIATION
+                    || catalog.get(*c).is_some_and(|a| a.role == AccountRole::ContraAsset)
+            })
+            .map(|(_, v)| v.abs())
+            .sum();
         let period_depr = is
             .account_balances
-            .get(&AccountCode::from(accounts::DEPRECIATION_EXPENSE))
+            .get(&depr_code)
             .copied()
             .unwrap_or(Decimal::ZERO);
         if !cost.is_zero() || !accum.is_zero() || !period_depr.is_zero() {
@@ -1892,7 +1849,7 @@ fn build_fixed_assets_csv(
             let nbv = cost - accum;
             wtr.write_record([
                 "GL-1500",
-                "Fixed Assets Control (GL 1500 / 1590)",
+                "Fixed Assets Control (GL Fixed Assets / Accum Depr)",
                 &from.to_string(),
                 &fmt_money_2(cost),
                 "GL Summary",
@@ -1903,9 +1860,305 @@ fn build_fixed_assets_csv(
                 &fmt_money_2(nbv),
                 "",
                 "0.00",
+                "",
+                "0.00",
+                "0.00",
             ])
             .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
         }
+    }
+
+    csv_into_string(wtr)
+}
+
+// =============================================================================
+// 11..14 — Extended CPA Tax Schedules (opt-in via `include_supplemental = true`)
+// =============================================================================
+
+fn build_cash_to_accrual_bridge_csv(
+    ws: &BooksWorkspace,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    accrual_is: &bomcad_finance::IncomeStatement,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> ErpResult<String> {
+    let cash_is = compute_cash_basis_income_statement(ws, from, to)?;
+    let mut all_codes: BTreeSet<AccountCode> = BTreeSet::new();
+    all_codes.extend(accrual_is.account_balances.keys().cloned());
+    all_codes.extend(cash_is.account_balances.keys().cloned());
+
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    wtr.write_record([
+        "section",
+        "account_code",
+        "account_name",
+        "accrual_amount",
+        "cash_amount",
+        "timing_difference_cash_minus_accrual",
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+
+    for code in all_codes {
+        let Some(acct) = catalog.get(&code) else {
+            continue;
+        };
+        let Some(sec) = classify_pl_section(acct) else {
+            continue;
+        };
+        let accr_raw = accrual_is
+            .account_balances
+            .get(&code)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let cash_raw = cash_is
+            .account_balances
+            .get(&code)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        if accr_raw.is_zero() && cash_raw.is_zero() {
+            continue;
+        }
+        let (accr_signed, cash_signed) = match sec {
+            PlSection::Revenue => (accr_raw, cash_raw),
+            PlSection::Cogs | PlSection::OperatingExpense => (-accr_raw, -cash_raw),
+        };
+        let diff = cash_signed - accr_signed;
+        wtr.write_record([
+            sec.label(),
+            code.as_str(),
+            acct.name.as_str(),
+            &fmt_money_2(accr_signed),
+            &fmt_money_2(cash_signed),
+            &fmt_money_2(diff),
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+
+    wtr.write_record([
+        "Summary",
+        "NET_INCOME",
+        "Net Income (Cash vs Accrual Bridge)",
+        &fmt_money_2(accrual_is.net_income),
+        &fmt_money_2(cash_is.net_income),
+        &fmt_money_2(cash_is.net_income - accrual_is.net_income),
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+
+    csv_into_string(wtr)
+}
+
+fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<String> {
+    let summary = fuel_tax_credit_summary(ws, tax_year)?;
+    let purchases = list_fuel_purchases(ws, Some(tax_year))?;
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    wtr.write_record([
+        "record_type",
+        "date",
+        "reference_or_bucket",
+        "vendor_or_description",
+        "fuel_kind",
+        "gallons",
+        "total_cost",
+        "federal_rate_per_gal",
+        "estimated_form_4136_credit",
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+
+    for p in purchases {
+        wtr.write_record([
+            "purchase",
+            &p.date.to_string(),
+            &p.purchase_id,
+            &p.vendor_name,
+            &format!("{:?}", p.fuel_kind),
+            &p.gallons.to_string(),
+            &fmt_money_2(p.total_cost),
+            "",
+            "",
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+
+    let undyed_credit = round_ccy(
+        summary.undyed_off_road_diesel_gallons * summary.undyed_diesel_credit_rate,
+        ws.currency(),
+    );
+    let gas_credit = round_ccy(
+        summary.off_road_gasoline_gallons * summary.gasoline_credit_rate,
+        ws.currency(),
+    );
+    let summary_rows = [
+        (
+            "dyed_off_road_diesel",
+            "Dyed Off-Road Diesel (Tax-Free at Rack)",
+            summary.dyed_off_road_diesel_gallons,
+            Decimal::ZERO,
+            Decimal::ZERO,
+        ),
+        (
+            "undyed_off_road_diesel",
+            "Undyed Off-Road Diesel (Form 4136 Creditable)",
+            summary.undyed_off_road_diesel_gallons,
+            summary.undyed_diesel_credit_rate,
+            undyed_credit,
+        ),
+        (
+            "off_road_gasoline",
+            "Off-Road Gasoline (Form 4136 Creditable)",
+            summary.off_road_gasoline_gallons,
+            summary.gasoline_credit_rate,
+            gas_credit,
+        ),
+        (
+            "highway_diesel",
+            "Highway Diesel (Ineligible)",
+            summary.highway_diesel_gallons,
+            Decimal::ZERO,
+            Decimal::ZERO,
+        ),
+        (
+            "highway_gasoline",
+            "Highway Gasoline (Ineligible)",
+            summary.highway_gasoline_gallons,
+            Decimal::ZERO,
+            Decimal::ZERO,
+        ),
+    ];
+    for (bucket, label, gal, rate, cred) in summary_rows {
+        wtr.write_record([
+            "summary",
+            &format!("{tax_year}-12-31"),
+            bucket,
+            label,
+            bucket,
+            &gal.to_string(),
+            "",
+            &rate.to_string(),
+            &fmt_money_2(cred),
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+    wtr.write_record([
+        "total",
+        &format!("{tax_year}-12-31"),
+        "FORM_4136_TOTAL",
+        &summary.compliance_note,
+        "all",
+        &summary.total_gallons.to_string(),
+        &fmt_money_2(summary.total_fuel_spend),
+        "",
+        &fmt_money_2(summary.estimated_form_4136_credit),
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+
+    csv_into_string(wtr)
+}
+
+fn build_form_943_payroll_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<String> {
+    let summary = payroll_tax_filing_summary(ws, tax_year)?;
+    let batches = list_payroll_imports(ws)?;
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    wtr.write_record([
+        "row_type",
+        "batch_id",
+        "payroll_form",
+        "provider",
+        "gross_wages",
+        "fica_subject_wages",
+        "h2a_exempt_wages",
+        "employer_taxes_2230",
+        "employee_withholdings_2220",
+        "net_pay",
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+
+    for b in batches {
+        wtr.write_record([
+            "batch",
+            &b.batch_id,
+            &b.payroll_form,
+            &b.provider_name,
+            &fmt_money_2(b.total_gross_wages),
+            &fmt_money_2(b.total_fica_subject_wages),
+            &fmt_money_2(b.total_h2a_exempt_wages),
+            &fmt_money_2(b.total_employer_taxes),
+            &fmt_money_2(b.total_employee_withholdings),
+            &fmt_money_2(b.total_net_pay),
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+
+    wtr.write_record([
+        "annual_total",
+        &format!("TY{tax_year}"),
+        &format!("941:{} / 943:{}", summary.form_941_batch_count, summary.form_943_batch_count),
+        "Annual Filing Summary",
+        &fmt_money_2(summary.total_gross_wages),
+        &fmt_money_2(summary.total_fica_subject_wages),
+        &fmt_money_2(summary.total_h2a_exempt_wages),
+        &fmt_money_2(summary.total_employer_taxes),
+        &fmt_money_2(summary.total_employee_withholdings),
+        &fmt_money_2(summary.total_net_pay),
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+
+    csv_into_string(wtr)
+}
+
+fn build_loan_loc_interest_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<String> {
+    let loans = list_loans(ws)?;
+    let draws = list_loan_draws(ws, None, Some(tax_year))?;
+    let payments = list_loan_payments(ws, None, Some(tax_year))?;
+
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    wtr.write_record([
+        "loan_id",
+        "loan_kind",
+        "lender_name",
+        "liability_account",
+        "apr_percent",
+        "credit_limit",
+        "period_draws",
+        "period_principal_paid",
+        "period_interest_paid",
+        "ending_principal_balance",
+        "status",
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+
+    for loan in loans {
+        let period_draws: Decimal = draws
+            .iter()
+            .filter(|d| d.loan_id == loan.loan_id)
+            .map(|d| d.amount)
+            .sum();
+        let period_principal: Decimal = payments
+            .iter()
+            .filter(|p| p.loan_id == loan.loan_id)
+            .map(|p| p.principal_amount)
+            .sum();
+        let period_interest: Decimal = payments
+            .iter()
+            .filter(|p| p.loan_id == loan.loan_id)
+            .map(|p| p.interest_amount)
+            .sum();
+        wtr.write_record([
+            &loan.loan_id,
+            &format!("{:?}", loan.loan_kind),
+            &loan.lender_name,
+            loan.liability_account.as_str(),
+            &loan.apr_percent.to_string(),
+            &loan
+                .credit_limit
+                .map(fmt_money_2)
+                .unwrap_or_default(),
+            &fmt_money_2(period_draws),
+            &fmt_money_2(period_principal),
+            &fmt_money_2(period_interest),
+            &fmt_money_2(loan.current_principal_balance),
+            &loan.status,
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     }
 
     csv_into_string(wtr)
@@ -2046,10 +2299,12 @@ fn build_bank_reconciliation_pdf(
 // Utilities
 // =============================================================================
 
-fn normalize_profile(profile: &str) -> String {
+fn normalize_profile_for_workspace(ws: &BooksWorkspace, profile: &str) -> String {
     let trimmed = profile.trim().to_ascii_lowercase();
-    if trimmed.is_empty() {
-        "smb_general".to_string()
+    if trimmed.is_empty() || trimmed == "auto" {
+        ws.business_profile()
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_else(|| "smb_general".to_string())
     } else {
         trimmed
     }
@@ -2506,5 +2761,87 @@ mod tests {
         assert!(bs2.contains("-5000.00"));
         let fa2 = String::from_utf8(read_zip_entry(&mut archive2, "08_fixed_assets_depreciation.csv")).unwrap();
         assert!(fa2.contains("45000.00"));
+        assert!(
+            fa2.contains("form_4797_part"),
+            "08_fixed_assets_depreciation.csv must include Form 4797 Part I/III columns"
+        );
+
+        // Baseline ZIP remains EXACTLY 11 files (T2!), while extended ZIP adds 4 supplemental schedules (15 files)!
+        assert_eq!(artifact2.files.len(), 11);
+        let ext = build_accountant_zip_bytes_extended(
+            &ws,
+            nd(2026, 1, 1),
+            nd(2026, 3, 31),
+            "ag_farm",
+            true,
+        )
+        .expect("extended accountant zip");
+        assert_eq!(ext.files.len(), 15);
+        assert!(ext.files.iter().any(|f| f == "11_cash_to_accrual_bridge.csv"));
+        assert!(ext.files.iter().any(|f| f == "12_form_4136_fuel_credit.csv"));
+        assert!(ext.files.iter().any(|f| f == "13_form_943_payroll_summary.csv"));
+        assert!(ext.files.iter().any(|f| f == "14_loan_loc_interest_schedule.csv"));
+
+        // Cash-basis P&L CSV driven directly from reports::compute_cash_basis_income_statement!
+        let cash_csv =
+            String::from_utf8(read_zip_entry(&mut archive2, "01_profit_and_loss_cash.csv")).unwrap();
+        let canonical_cash =
+            crate::reports::compute_cash_basis_income_statement(&ws, nd(2026, 1, 1), nd(2026, 3, 31))
+                .unwrap();
+        assert!(
+            cash_csv.contains(&fmt_money_2(canonical_cash.net_income)),
+            "01_profit_and_loss_cash.csv must match canonical compute_cash_basis_income_statement net income"
+        );
+
+        // Atomic Period-13 CPA adjusting entry import: bad 2nd entry MUST roll back 1st entry (zero partial commit!).
+        let partial_bad_csv = format!(
+            "{tmpl}2026-12-31,P13-GOOD,6520,100.00,,corn_2026,Good entry\n\
+             2026-12-31,P13-GOOD,1590,,100.00,corn_2026,Good credit\n\
+             2026-12-31,P13-BAD,6520,250.00,,corn_2026,Unbalanced entry\n\
+             2026-12-31,P13-BAD,1590,,200.00,corn_2026,Mismatch\n"
+        );
+        assert!(
+            import_cpa_adjusting_entries_csv_with_options(
+                &ws,
+                &partial_bad_csv,
+                true,
+                ActionSignOff {
+                    confirmed: true,
+                    actor_id: Some("delbert".into()),
+                    display_name: Some("Delbert CPA".into()),
+                    role: Some("Accountant".into()),
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            crate::accounts::find_existing_journal(&ws, "CPA-ADJ-P13-GOOD")
+                .unwrap()
+                .is_none(),
+            "Atomic CPA import MUST leave zero partial journals when a later entry fails validation"
+        );
+
+        // Valid Period-13 import posts with period == 13!
+        let p13_csv = format!(
+            "{tmpl}2026-12-31,P13-YE,6520,125.00,,corn_2026,Year-end audit depr\n\
+             2026-12-31,P13-YE,1590,,125.00,corn_2026,Accumulated depr\n"
+        );
+        let p13_res = import_cpa_adjusting_entries_csv_with_options(
+            &ws,
+            &p13_csv,
+            true,
+            ActionSignOff {
+                confirmed: true,
+                actor_id: Some("delbert".into()),
+                display_name: Some("Delbert CPA".into()),
+                role: Some("Accountant".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(p13_res.posted_count, 1);
+        let p13_je = crate::accounts::find_existing_journal(&ws, "CPA-ADJ-P13-YE")
+            .unwrap()
+            .unwrap();
+        assert_eq!(p13_je.entry.period.period, 13);
     }
 }

@@ -14,6 +14,7 @@ use bomcad_erp_core::{
     FxTable, JournalEntry, JournalLine,
 };
 
+use crate::consolidation::{ConsolidationReport, UnrealizedIcInventoryPosition};
 use crate::gl::{resolve_functional_currency, sap_alpha_strip, FinanceEngine};
 use crate::statements::TrialBalance;
 
@@ -144,6 +145,19 @@ pub fn compare_ledgers_0l_vs_2l(
     as_of: NaiveDate,
     fx_table: Option<&FxTable>,
 ) -> ErpResult<LedgerComparisonReport> {
+    compare_ledgers_0l_vs_2l_in_currency(engine, store, company, as_of, Currency::USD, fx_table)
+}
+
+/// Compares leading ledger `"0L"` vs parallel ledger `"2L"` in company currency (`HSL`) and an
+/// explicit `group_currency` (`KSL`, e.g., `Currency::NOK`, `Currency::EUR`, `Currency::USD`).
+pub fn compare_ledgers_0l_vs_2l_in_currency(
+    engine: &FinanceEngine,
+    store: &dyn EventStore,
+    company: &CompanyCode,
+    as_of: NaiveDate,
+    group_currency: Currency,
+    fx_table: Option<&FxTable>,
+) -> ErpResult<LedgerComparisonReport> {
     compare_ledgers(
         engine,
         store,
@@ -151,8 +165,58 @@ pub fn compare_ledgers_0l_vs_2l(
         as_of,
         "0L",
         "2L",
-        Currency::USD,
+        group_currency,
         fx_table,
+    )
+}
+
+/// Consolidates multiple legal entities for `ledger` into an explicit `group_currency`
+/// (e.g. `NOK`, `EUR`, `USD`) derived from SAP `FINSC_LEDGER`/`T000.MWAER`.
+#[allow(clippy::too_many_arguments)]
+pub fn consolidate_group_for_ledger_in_currency(
+    engine: &FinanceEngine,
+    store: &dyn EventStore,
+    companies: &[CompanyCode],
+    group_currency: Currency,
+    fx_table: &FxTable,
+    from: NaiveDate,
+    to: NaiveDate,
+    ledger: &str,
+) -> ErpResult<ConsolidationReport> {
+    engine.consolidate_group_for_ledger(
+        store,
+        companies,
+        group_currency,
+        fx_table,
+        from,
+        to,
+        ledger,
+    )
+}
+
+/// Consolidates multiple legal entities for `ledger` into `group_currency` with explicit unsold
+/// intercompany inventory profit elimination.
+#[allow(clippy::too_many_arguments)]
+pub fn consolidate_group_for_ledger_with_ic_inventory_in_currency(
+    engine: &FinanceEngine,
+    store: &dyn EventStore,
+    companies: &[CompanyCode],
+    group_currency: Currency,
+    fx_table: &FxTable,
+    from: NaiveDate,
+    to: NaiveDate,
+    ledger: &str,
+    positions: &[UnrealizedIcInventoryPosition],
+) -> ErpResult<ConsolidationReport> {
+    engine.consolidate_group_for_ledger_with_ic_inventory(
+        store,
+        companies,
+        group_currency,
+        fx_table,
+        from,
+        to,
+        ledger,
+        positions,
     )
 }
 
@@ -407,11 +471,112 @@ impl OpenItemReport {
     }
 }
 
+/// Dynamic AP/AR reconciliation account filter populated from SAP `SKB1.MITKZ` (`D` = AR,
+/// `K` = AP) and `KNB1`/`LFB1.AKONT` (e.g. SKR04 `1400`/`1600` or NS4102 `1500`/`2400`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconAccountFilter {
+    pub ar_accounts: BTreeSet<AccountCode>,
+    pub ap_accounts: BTreeSet<AccountCode>,
+}
+
+impl Default for ReconAccountFilter {
+    fn default() -> Self {
+        let mut ar_accounts = BTreeSet::new();
+        ar_accounts.insert(AccountCode::from(accounts::ACCOUNTS_RECEIVABLE));
+        ar_accounts.insert(AccountCode::from(accounts::INTERCOMPANY_RECEIVABLE));
+        let mut ap_accounts = BTreeSet::new();
+        ap_accounts.insert(AccountCode::from(accounts::ACCOUNTS_PAYABLE));
+        ap_accounts.insert(AccountCode::from(accounts::INTERCOMPANY_PAYABLE));
+        Self {
+            ar_accounts,
+            ap_accounts,
+        }
+    }
+}
+
+impl ReconAccountFilter {
+    pub fn empty() -> Self {
+        Self {
+            ar_accounts: BTreeSet::new(),
+            ap_accounts: BTreeSet::new(),
+        }
+    }
+
+    pub fn with_ar_accounts(
+        mut self,
+        codes: impl IntoIterator<Item = impl Into<AccountCode>>,
+    ) -> Self {
+        for c in codes {
+            self.ar_accounts.insert(c.into());
+        }
+        self
+    }
+
+    pub fn with_ap_accounts(
+        mut self,
+        codes: impl IntoIterator<Item = impl Into<AccountCode>>,
+    ) -> Self {
+        for c in codes {
+            self.ap_accounts.insert(c.into());
+        }
+        self
+    }
+
+    /// Builds a [`ReconAccountFilter`] from SAP `SKB1` `(saknr, mitkz)` rows (`"D"` -> AR, `"K"` -> AP).
+    pub fn from_skb1_mitkz<'a>(rows: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut filter = Self::empty();
+        for (saknr, mitkz) in rows {
+            let trimmed = saknr.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match mitkz.trim().to_ascii_uppercase().as_str() {
+                "D" => {
+                    filter.ar_accounts.insert(AccountCode::new(trimmed));
+                }
+                "K" => {
+                    filter.ap_accounts.insert(AccountCode::new(trimmed));
+                }
+                _ => {}
+            }
+        }
+        filter
+    }
+
+    /// Returns `true` if `account` matches this filter for `kind` (exact or `ALPHA`-stripped).
+    pub fn matches_account(&self, account: &AccountCode, kind: SapOpenItemKind) -> bool {
+        let target_set = match kind {
+            SapOpenItemKind::Ap => &self.ap_accounts,
+            SapOpenItemKind::Ar => &self.ar_accounts,
+        };
+        if target_set.is_empty() {
+            return false;
+        }
+        if target_set.contains(account) {
+            return true;
+        }
+        let stripped = sap_alpha_strip(account.as_str());
+        target_set
+            .iter()
+            .any(|c| sap_alpha_strip(c.as_str()) == stripped)
+    }
+}
+
 fn matches_open_item_account(
     engine: &FinanceEngine,
     account: &AccountCode,
     kind: SapOpenItemKind,
+    recon_filter: Option<&ReconAccountFilter>,
 ) -> bool {
+    if let Some(filter) = recon_filter {
+        let has_explicit = match kind {
+            SapOpenItemKind::Ap => !filter.ap_accounts.is_empty(),
+            SapOpenItemKind::Ar => !filter.ar_accounts.is_empty(),
+        };
+        if has_explicit {
+            return filter.matches_account(account, kind);
+        }
+    }
     let stripped = sap_alpha_strip(account.as_str());
     let fsv = engine.coa().fsv_node(account).map(|s| s.to_ascii_lowercase());
     match kind {
@@ -439,7 +604,28 @@ pub fn build_open_items_fbl1n(
     as_of: NaiveDate,
     ledger: &str,
 ) -> ErpResult<OpenItemReport> {
-    build_open_items_report(engine, store, company, as_of, ledger, SapOpenItemKind::Ap)
+    build_open_items_report_with_recon(engine, store, company, as_of, ledger, SapOpenItemKind::Ap, None)
+}
+
+/// Reconstructs AP (`FBL1N`) open items using explicit dynamic `SKB1.MITKZ` / `LFB1.AKONT`
+/// reconciliation accounts (`recon_filter`).
+pub fn build_open_items_fbl1n_with_recon(
+    engine: &FinanceEngine,
+    store: &dyn EventStore,
+    company: &CompanyCode,
+    as_of: NaiveDate,
+    ledger: &str,
+    recon_filter: &ReconAccountFilter,
+) -> ErpResult<OpenItemReport> {
+    build_open_items_report_with_recon(
+        engine,
+        store,
+        company,
+        as_of,
+        ledger,
+        SapOpenItemKind::Ap,
+        Some(recon_filter),
+    )
 }
 
 /// Reconstructs AR (`FBL5N`) `Cleared`, `Open`, and `Residual` items + realized FX settlement
@@ -451,7 +637,28 @@ pub fn build_open_items_fbl5n(
     as_of: NaiveDate,
     ledger: &str,
 ) -> ErpResult<OpenItemReport> {
-    build_open_items_report(engine, store, company, as_of, ledger, SapOpenItemKind::Ar)
+    build_open_items_report_with_recon(engine, store, company, as_of, ledger, SapOpenItemKind::Ar, None)
+}
+
+/// Reconstructs AR (`FBL5N`) open items using explicit dynamic `SKB1.MITKZ` / `KNB1.AKONT`
+/// reconciliation accounts (`recon_filter`).
+pub fn build_open_items_fbl5n_with_recon(
+    engine: &FinanceEngine,
+    store: &dyn EventStore,
+    company: &CompanyCode,
+    as_of: NaiveDate,
+    ledger: &str,
+    recon_filter: &ReconAccountFilter,
+) -> ErpResult<OpenItemReport> {
+    build_open_items_report_with_recon(
+        engine,
+        store,
+        company,
+        as_of,
+        ledger,
+        SapOpenItemKind::Ar,
+        Some(recon_filter),
+    )
 }
 
 /// Generic `ACDOCA` open-item reconstruction engine backing [`build_open_items_fbl1n`] and
@@ -463,6 +670,19 @@ pub fn build_open_items_report(
     as_of: NaiveDate,
     ledger: &str,
     kind: SapOpenItemKind,
+) -> ErpResult<OpenItemReport> {
+    build_open_items_report_with_recon(engine, store, company, as_of, ledger, kind, None)
+}
+
+/// Generic `ACDOCA` open-item reconstruction engine with optional dynamic [`ReconAccountFilter`].
+pub fn build_open_items_report_with_recon(
+    engine: &FinanceEngine,
+    store: &dyn EventStore,
+    company: &CompanyCode,
+    as_of: NaiveDate,
+    ledger: &str,
+    kind: SapOpenItemKind,
+    recon_filter: Option<&ReconAccountFilter>,
 ) -> ErpResult<OpenItemReport> {
     let entries = engine.load_journal_entries_for_ledger(store, company, ledger)?;
     let filtered: Vec<JournalEntry> = entries
@@ -483,7 +703,7 @@ pub fn build_open_items_report(
     for entry in &filtered {
         let doc_num_fallback = entry.id.as_str();
         for (idx, line) in entry.lines.iter().enumerate() {
-            if !matches_open_item_account(engine, &line.account, kind) {
+            if !matches_open_item_account(engine, &line.account, kind, recon_filter) {
                 continue;
             }
             let (tx_amount, fn_amount, grp_amount) = match kind {
@@ -593,7 +813,7 @@ pub fn build_open_items_report(
         let touches_kind = entry
             .lines
             .iter()
-            .any(|l| matches_open_item_account(engine, &l.account, kind));
+            .any(|l| matches_open_item_account(engine, &l.account, kind, recon_filter));
         let entry_doc_num = entry
             .lines
             .iter()

@@ -1513,6 +1513,9 @@ mod tests {
             cad_part_id: None,
             cad_file: None,
             cad_digest: None,
+            min_remaining_shelf_life_days: None,
+            total_shelf_life_days: None,
+            valuation_method: None,
             plant_mrp,
         };
         let bom = BomRecord {
@@ -1533,6 +1536,12 @@ mod tests {
                 is_phantom: false,
                 operation_seq: Some(10),
                 is_optional: false,
+                effective_from: None,
+                effective_to: None,
+                alt_group: None,
+                usage_probability_pct: None,
+                is_co_product: false,
+                is_by_product: false,
             }],
         };
         db.with_writer_tx(|tx| {

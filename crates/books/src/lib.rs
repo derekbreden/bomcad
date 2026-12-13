@@ -5,6 +5,7 @@
 //! workspace (`<vault>/vault.json`, `<vault>/server.sqlite`, `<vault>/attachments/`).
 
 pub mod accounts;
+pub mod ag_domain;
 pub mod assets_loans;
 pub mod banking;
 pub mod builds_sales;
@@ -21,12 +22,13 @@ pub mod types;
 pub mod vault;
 
 pub use accounts::*;
+pub use ag_domain::*;
 pub use assets_loans::*;
 pub use banking::*;
 pub use builds_sales::*;
 pub use checks::*;
 pub use crm_service::*;
-pub use dispatch::dispatch_json;
+pub use dispatch::{dispatch_json, dispatch_json_with_workspace, is_read_only_books_op};
 pub use export_zip::*;
 pub use pdf::{
     InvoiceLineTraceMeta, InvoiceRenderOptions, company_branding_from_workspace,

@@ -5,14 +5,26 @@
  * - ZERO "Ask your agent…", ZERO "Copy Pick" prompt builders, ZERO chat drawers,
  *   ZERO LLM API key inputs, ZERO in-app "Revision requests" prompt forms.
  * - Renders crisp, high-contrast structured metadata (Record ID, Kind/Area, Status Badge,
- *   Financial/Physical/3D/CNC/Lot/Verification properties, and Canonical Deep-Link Route)
- *   so one full-window screenshot provides complete context to external harnesses.
+ *   Financial/Physical/3D/CNC/Lot/Verification properties, live SAP HANA column lineage,
+ *   and Canonical Deep-Link Route) so one full-window screenshot provides complete context
+ *   to external harnesses.
  */
 
-import { useState } from "react";
-import { Check, Copy, Database, Link as LinkIcon, SlidersHorizontal, X } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Database,
+  Link as LinkIcon,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
+import { bomcadApi, type HanaLineageResponse } from "../api/client";
 import { useAppState } from "../state/AppStateContext";
-import type { StatusTone } from "../types/domain";
+import type { InspectedRecord, StatusTone } from "../types/domain";
 
 function badgeClass(tone: StatusTone): string {
   switch (tone) {
@@ -33,10 +45,277 @@ function badgeClass(tone: StatusTone): string {
   }
 }
 
+interface RawLineageSubRecord {
+  sap_table?: string;
+  sap_key?: string;
+  mandt?: string;
+  pii_masked?: boolean;
+  scaling_note?: string | null;
+  raw_columns?: Record<string, unknown>;
+  zz_extensions?: Record<string, string>;
+}
+
+interface NormalizedLineageView {
+  sourceTables: string[];
+  sapKey: string;
+  mandt?: string;
+  piiMasked?: boolean;
+  scalingNote?: string;
+  zzExtensions: Record<string, string>;
+  rawColumns: Array<{ table?: string; key: string; value: string }>;
+  rawColumnCount: number;
+  isLiveApi: boolean;
+}
+
+function resolveHanaLineageTarget(
+  inspected: InspectedRecord | null,
+  hanaActive: boolean,
+): { entity: string; id: string } | null {
+  if (!inspected) return null;
+  if (inspected.hanaLineageRef?.entity && inspected.hanaLineageRef?.id) {
+    return {
+      entity: inspected.hanaLineageRef.entity.trim(),
+      id: inspected.hanaLineageRef.id.trim(),
+    };
+  }
+  if (!hanaActive) return null;
+
+  const rawId = inspected.id.trim();
+  if (!rawId) return null;
+
+  const kind = inspected.kind.toLowerCase();
+  let entity = "*";
+  let id = rawId;
+
+  if (
+    kind.includes("material") ||
+    kind.includes("part") ||
+    kind.includes("item") ||
+    kind.includes("stock") ||
+    kind.includes("batch") ||
+    kind.includes("planned")
+  ) {
+    entity = "item";
+  } else if (
+    kind.includes("sales") ||
+    kind.includes("return") ||
+    kind.includes("delivery") ||
+    kind.includes("credit")
+  ) {
+    entity = "sales_order";
+  } else if (kind.includes("purchase") || kind.includes("po") || kind.includes("miro")) {
+    entity = "purchase_order";
+  } else if (kind.includes("work order") || kind.includes("production") || kind.includes("mes")) {
+    entity = "work_order";
+  } else if (
+    kind.includes("customer") ||
+    kind.includes("vendor") ||
+    kind.includes("partner") ||
+    kind.includes("bp")
+  ) {
+    entity = "business_partner";
+  } else if (
+    kind.includes("gl") ||
+    kind.includes("account") ||
+    kind.includes("journal") ||
+    kind.includes("ledger") ||
+    kind.includes("fbl") ||
+    kind.includes("acdoca")
+  ) {
+    entity = "journal_entry";
+    if (id.toUpperCase().startsWith("GL-")) {
+      id = id.slice(3);
+    }
+  } else if (kind.includes("asset")) {
+    entity = "fixed_asset";
+  } else if (kind.includes("eco") || kind.includes("ecm") || kind.includes("change")) {
+    entity = "eco";
+  } else if (kind.includes("dms") || kind.includes("document") || kind.includes("drawing")) {
+    entity = "dms_document";
+  }
+
+  return { entity, id };
+}
+
+function normalizeLiveLineageResponse(
+  data: HanaLineageResponse | undefined,
+): NormalizedLineageView | null {
+  if (!data || typeof data !== "object") return null;
+
+  const records = Array.isArray(data.records) ? (data.records as RawLineageSubRecord[]) : [];
+  const primaryTable = typeof data.sap_table === "string" ? data.sap_table.trim() : "";
+
+  const tableSet = new Set<string>();
+  if (primaryTable) tableSet.add(primaryTable);
+  for (const rec of records) {
+    if (typeof rec.sap_table === "string" && rec.sap_table.trim()) {
+      tableSet.add(rec.sap_table.trim());
+    }
+  }
+
+  if (tableSet.size === 0) {
+    return null;
+  }
+
+  const zzExtensions: Record<string, string> = {};
+  if (data.zz_extensions && typeof data.zz_extensions === "object") {
+    for (const [k, v] of Object.entries(data.zz_extensions)) {
+      if (v !== undefined && v !== null && String(v).length > 0) {
+        zzExtensions[k] = String(v);
+      }
+    }
+  }
+  for (const rec of records) {
+    if (rec.zz_extensions && typeof rec.zz_extensions === "object") {
+      for (const [k, v] of Object.entries(rec.zz_extensions)) {
+        if (!(k in zzExtensions) && v !== undefined && v !== null && String(v).length > 0) {
+          zzExtensions[k] = String(v);
+        }
+      }
+    }
+  }
+
+  const rawColumns: Array<{ table?: string; key: string; value: string }> = [];
+  const seenCols = new Set<string>();
+
+  if (records.length > 0) {
+    for (const rec of records) {
+      const tbl = typeof rec.sap_table === "string" ? rec.sap_table.trim() : primaryTable;
+      if (rec.raw_columns && typeof rec.raw_columns === "object") {
+        for (const [col, val] of Object.entries(rec.raw_columns)) {
+          const dedupeKey = `${tbl}.${col}`;
+          if (seenCols.has(dedupeKey)) continue;
+          seenCols.add(dedupeKey);
+          rawColumns.push({
+            table: records.length > 1 ? tbl : undefined,
+            key: col,
+            value: typeof val === "object" && val !== null ? JSON.stringify(val) : String(val ?? ""),
+          });
+        }
+      }
+    }
+  } else if (data.raw_columns && typeof data.raw_columns === "object") {
+    for (const [col, val] of Object.entries(data.raw_columns)) {
+      rawColumns.push({
+        key: col,
+        value: typeof val === "object" && val !== null ? JSON.stringify(val) : String(val ?? ""),
+      });
+    }
+  }
+
+  const mandtRaw = typeof data.mandt === "string" ? data.mandt.trim() : "";
+  const sapKey =
+    typeof data.sap_key === "string" && data.sap_key.trim()
+      ? data.sap_key.trim()
+      : `${primaryTable || Array.from(tableSet)[0]}`;
+  const scalingNote =
+    typeof data.scaling_note === "string" && data.scaling_note.trim()
+      ? data.scaling_note.trim()
+      : undefined;
+
+  return {
+    sourceTables: Array.from(tableSet),
+    sapKey,
+    mandt: mandtRaw || undefined,
+    piiMasked: typeof data.pii_masked === "boolean" ? data.pii_masked : undefined,
+    scalingNote,
+    zzExtensions,
+    rawColumns,
+    rawColumnCount: rawColumns.length,
+    isLiveApi: true,
+  };
+}
+
 export function PropertiesInspector() {
-  const { inspected, inspectorOpen, setInspectorOpen, activeTenant, area, destination } =
-    useAppState();
+  const {
+    inspected,
+    inspectorOpen,
+    setInspectorOpen,
+    activeTenant,
+    area,
+    destination,
+    isLiveServerConnected,
+    authUser,
+    hanaMeta,
+  } = useAppState();
   const [copied, setCopied] = useState(false);
+  const [rawColumnsExpanded, setRawColumnsExpanded] = useState(false);
+
+  const lineageTarget = useMemo(
+    () => resolveHanaLineageTarget(inspected, hanaMeta.active),
+    [inspected, hanaMeta.active],
+  );
+
+  const shouldFetchLiveLineage =
+    inspectorOpen &&
+    isLiveServerConnected &&
+    Boolean(authUser) &&
+    Boolean(activeTenant) &&
+    Boolean(lineageTarget) &&
+    (Boolean(inspected?.hanaLineageRef) || hanaMeta.active);
+
+  const liveLineageQuery = useQuery({
+    queryKey: [
+      "hana-lineage",
+      activeTenant,
+      lineageTarget?.entity ?? "",
+      lineageTarget?.id ?? "",
+    ],
+    queryFn: () =>
+      bomcadApi.getHanaLineage(activeTenant, lineageTarget!.entity, lineageTarget!.id),
+    enabled: shouldFetchLiveLineage,
+    retry: false,
+  });
+
+  useEffect(() => {
+    setRawColumnsExpanded(false);
+  }, [inspected?.id, activeTenant]);
+
+  const resolvedLineage = useMemo<NormalizedLineageView | null>(() => {
+    if (isLiveServerConnected) {
+      const liveParsed = normalizeLiveLineageResponse(liveLineageQuery.data);
+      if (liveParsed) return liveParsed;
+
+      // Only fall back to view-provided live lineage if HANA is genuinely active on this tenant
+      // and the live `/hana/lineage` query finished without data (e.g. partial mock or unmatched ID).
+      if (hanaMeta.active && !liveLineageQuery.isLoading && inspected?.sapLineage) {
+        const s = inspected.sapLineage;
+        return {
+          sourceTables: [s.sourceTable],
+          sapKey: s.sapKey,
+          mandt: s.mandt,
+          scalingNote: s.scalingNote,
+          zzExtensions: s.zzExtensions ?? {},
+          rawColumns: [],
+          rawColumnCount: s.rawColumnCount ?? 0,
+          isLiveApi: false,
+        };
+      }
+      return null;
+    }
+
+    // Offline Studio Preview fallback
+    if (inspected?.sapLineage) {
+      const s = inspected.sapLineage;
+      return {
+        sourceTables: [s.sourceTable],
+        sapKey: s.sapKey,
+        mandt: s.mandt,
+        scalingNote: s.scalingNote,
+        zzExtensions: s.zzExtensions ?? {},
+        rawColumns: [],
+        rawColumnCount: s.rawColumnCount ?? 0,
+        isLiveApi: false,
+      };
+    }
+    return null;
+  }, [
+    hanaMeta.active,
+    inspected?.sapLineage,
+    isLiveServerConnected,
+    liveLineageQuery.data,
+    liveLineageQuery.isLoading,
+  ]);
 
   if (!inspectorOpen) return null;
 
@@ -122,7 +401,22 @@ export function PropertiesInspector() {
       <div className="inspector-body">
         {inspected ? (
           <>
-            {inspected.sapLineage && (
+            {shouldFetchLiveLineage && liveLineageQuery.isLoading && !resolvedLineage && (
+              <section
+                className="inspector-sap-lineage"
+                aria-label="Loading SAP Source Lineage"
+                data-testid="inspector-sap-lineage-loading"
+              >
+                <div className="inspector-sap-lineage-title">
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                    <Database size={12} />
+                    <span>Loading SAP HANA Lineage…</span>
+                  </span>
+                </div>
+              </section>
+            )}
+
+            {resolvedLineage && (
               <section
                 className="inspector-sap-lineage"
                 aria-label="SAP Source Lineage and Custom ZZ Extensions"
@@ -133,67 +427,134 @@ export function PropertiesInspector() {
                     <Database size={12} />
                     <span>SAP Source Lineage & Custom ZZ_* Extensions</span>
                   </span>
-                  {inspected.sapLineage.mandt && (
-                    <span className="badge badge-teal mono">MANDT {inspected.sapLineage.mandt}</span>
-                  )}
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    {resolvedLineage.mandt && (
+                      <span className="badge badge-teal mono">MANDT {resolvedLineage.mandt}</span>
+                    )}
+                    {resolvedLineage.isLiveApi && resolvedLineage.piiMasked !== undefined && (
+                      <span
+                        className={`badge ${resolvedLineage.piiMasked ? "badge-green" : "badge-orange"}`}
+                      >
+                        {resolvedLineage.piiMasked ? "PII MASKED" : "PII LIVE"}
+                      </span>
+                    )}
+                  </span>
                 </div>
                 <div className="inspector-kv">
-                  <span className="inspector-k">Source Table</span>
+                  <span className="inspector-k">
+                    {resolvedLineage.sourceTables.length > 1 ? "Source Tables" : "Source Table"}
+                  </span>
                   <span className="inspector-v mono num" style={{ fontWeight: 700 }}>
-                    {inspected.sapLineage.sourceTable}
+                    {resolvedLineage.sourceTables.join(" / ")}
                   </span>
                 </div>
                 <div className="inspector-kv">
                   <span className="inspector-k">SAP Key</span>
-                  <span className="inspector-v mono num">{inspected.sapLineage.sapKey}</span>
+                  <span className="inspector-v mono num">{resolvedLineage.sapKey}</span>
                 </div>
-                {inspected.sapLineage.mandt && (
+                {resolvedLineage.mandt && (
                   <div className="inspector-kv">
                     <span className="inspector-k">Client (MANDT)</span>
-                    <span className="inspector-v mono num">{inspected.sapLineage.mandt}</span>
+                    <span className="inspector-v mono num">{resolvedLineage.mandt}</span>
                   </div>
                 )}
-                {inspected.sapLineage.scalingNote && (
+                {resolvedLineage.scalingNote && (
                   <div className="inspector-kv">
                     <span className="inspector-k">Scaling / FX Note</span>
                     <span
                       className="inspector-v mono num"
                       style={{ color: "var(--accent)", fontWeight: 650 }}
                     >
-                      {inspected.sapLineage.scalingNote}
+                      {resolvedLineage.scalingNote}
                     </span>
                   </div>
                 )}
-                {inspected.sapLineage.rawColumnCount !== undefined && (
+                {resolvedLineage.rawColumnCount > 0 && (
                   <div className="inspector-kv">
                     <span className="inspector-k">Raw Columns</span>
-                    <span className="inspector-v mono num">
-                      {inspected.sapLineage.rawColumnCount} preserved
-                    </span>
-                  </div>
-                )}
-                {inspected.sapLineage.zzExtensions &&
-                  Object.keys(inspected.sapLineage.zzExtensions).length > 0 && (
-                    <div className="inspector-zz-block" data-testid="inspector-zz-extensions">
-                      <div
+                    {resolvedLineage.rawColumns.length > 0 ? (
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        data-testid="inspector-raw-columns-toggle"
+                        aria-expanded={rawColumnsExpanded}
+                        onClick={() => setRawColumnsExpanded((v) => !v)}
                         style={{
+                          justifyContent: "flex-end",
+                          padding: "1px 4px",
                           fontSize: "var(--text-xs)",
-                          fontWeight: 650,
-                          color: "var(--text-muted)",
-                          textTransform: "uppercase",
-                          letterSpacing: "0.04em",
+                          color: "var(--accent)",
                         }}
                       >
-                        Custom ZZ_* Appends
-                      </div>
-                      {Object.entries(inspected.sapLineage.zzExtensions).map(([key, val]) => (
-                        <div className="inspector-zz-row" key={key}>
-                          <span className="inspector-zz-key">{key}</span>
-                          <span className="inspector-zz-val">{val}</span>
-                        </div>
-                      ))}
+                        {rawColumnsExpanded ? (
+                          <ChevronDown size={12} />
+                        ) : (
+                          <ChevronRight size={12} />
+                        )}
+                        <span className="mono num">
+                          {resolvedLineage.rawColumnCount} preserved
+                        </span>
+                      </button>
+                    ) : (
+                      <span className="inspector-v mono num">
+                        {resolvedLineage.rawColumnCount} preserved
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {rawColumnsExpanded && resolvedLineage.rawColumns.length > 0 && (
+                  <div
+                    className="inspector-zz-block"
+                    data-testid="inspector-raw-columns"
+                    style={{ maxHeight: 190, overflowY: "auto" }}
+                  >
+                    <div
+                      style={{
+                        fontSize: "var(--text-xs)",
+                        fontWeight: 650,
+                        color: "var(--text-muted)",
+                        textTransform: "uppercase",
+                        letterSpacing: "0.04em",
+                      }}
+                    >
+                      Preserved SAP Raw Columns ({resolvedLineage.rawColumns.length})
                     </div>
-                  )}
+                    {resolvedLineage.rawColumns.map((col, idx) => (
+                      <div
+                        className="inspector-zz-row"
+                        key={`${col.table ?? "tbl"}-${col.key}-${idx}`}
+                      >
+                        <span className="inspector-zz-key">
+                          {col.table ? `${col.table}.${col.key}` : col.key}
+                        </span>
+                        <span className="inspector-zz-val">{col.value || "—"}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {Object.keys(resolvedLineage.zzExtensions).length > 0 && (
+                  <div className="inspector-zz-block" data-testid="inspector-zz-extensions">
+                    <div
+                      style={{
+                        fontSize: "var(--text-xs)",
+                        fontWeight: 650,
+                        color: "var(--text-muted)",
+                        textTransform: "uppercase",
+                        letterSpacing: "0.04em",
+                      }}
+                    >
+                      Custom ZZ_* Appends
+                    </div>
+                    {Object.entries(resolvedLineage.zzExtensions).map(([key, val]) => (
+                      <div className="inspector-zz-row" key={key}>
+                        <span className="inspector-zz-key">{key}</span>
+                        <span className="inspector-zz-val">{val}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </section>
             )}
             {inspected.sections.map((section) => (

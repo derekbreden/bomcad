@@ -15,6 +15,7 @@ pub mod mrp_routes;
 pub mod odata_routes;
 pub mod ops_routes;
 pub mod proposals_routes;
+pub mod quality_routes;
 pub mod state;
 pub mod tenants_routes;
 
@@ -274,6 +275,13 @@ pub fn v2_nested_router(state: Arc<V2State>) -> Router {
         .merge(integrations_routes::router())
         .merge(migrations_routes::router())
         .merge(hana_routes::router())
+        // Wave 0 pre-mounted extension hooks for conflict-free Wave 2 route development (R11)
+        .merge(quality_routes::router())
+        .merge(finance_routes::extra_router())
+        .merge(mrp_routes::extra_router())
+        .merge(ops_routes::extra_router())
+        .merge(cad_routes::extra_router())
+        .merge(docs_routes::extra_router())
         // Wave 2 Authenticated Live CQRS SAP S/4HANA OData v4 Bridge
         .with_state(state.clone())
         .nest(

@@ -21,19 +21,18 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use bomcad_auth::AuthenticatedPrincipal;
-use bomcad_books::BooksWorkspace;
 use bomcad_compare::compare_scenes_with_fallback;
 use bomcad_copilots::{
     ProposalBus, ProposalKind, StageProposalRequest, SubstituteFitSpec, VerificationContext,
-    execute_books_op_in_vault, execute_bus_proposal_default, has_human_decision_role,
+    execute_books_op_on_workspace, execute_bus_proposal_on_tenant, has_human_decision_role,
     is_agent_only_actor,
 };
 use bomcad_erp_core::contracts::{
     ProposalRecord, ProposalSource, ProposalStatus, VerificationCheck, WorkspaceArea,
 };
-use bomcad_erp_core::{CompanyCode, ErpError, PartId, Permission, PlantId, Role};
+use bomcad_erp_core::{CompanyCode, ErpError, Permission, PlantId, Role};
 use bomcad_io::LoadOptions;
-use bomcad_master::{BomRecord, CompanyRecord, ListQuery, MasterStore};
+use bomcad_master::{CompanyRecord, ListQuery, MasterStore};
 use bomcad_platform_db::TenantDb;
 use bomcad_scene::{Format, Scene, Solid, Units, Up};
 use serde::Deserialize;
@@ -59,6 +58,10 @@ pub fn router() -> Router<Arc<V2State>> {
         .route(
             "/tenants/{tenant}/proposals/batch-approve",
             post(post_batch_approve_proposals),
+        )
+        .route(
+            "/tenants/{tenant}/proposals/batch-approve-and-execute",
+            post(post_batch_approve_and_execute_proposals),
         )
         .route(
             "/tenants/{tenant}/proposals/{id}/approve",
@@ -630,6 +633,141 @@ pub async fn post_batch_approve_proposals(
     }))
 }
 
+/// `POST /api/v2/tenants/{tenant}/proposals/batch-approve-and-execute`
+///
+/// STRICT human-only 1-click batch approval + atomic per-proposal execution (rejects
+/// `Role::Agent` and read-only roles with `403 FORBIDDEN` BEFORE any proposal lookup).
+pub async fn post_batch_approve_and_execute_proposals(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    require_human_principal(&principal, "batch-approve-and-execute")?;
+
+    let req: BatchApproveBody = parse_json_body(&body)?;
+    if req.proposal_ids.is_empty() {
+        return Err(ApiV2Err::validation(
+            "batch-approve-and-execute requires at least one proposal id",
+        ));
+    }
+
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let mut bus = ProposalBus::replay(db.as_ref()).map_err(map_erp_err_v2)?;
+
+    let mut seen = BTreeSet::new();
+    let mut approved_ids: Vec<String> = Vec::new();
+    let mut executed_ids: Vec<String> = Vec::new();
+    let mut failed: Vec<Value> = Vec::new();
+    let mut final_proposals: Vec<ProposalRecord> = Vec::new();
+    let mut unauthorized_failures = 0usize;
+
+    for raw_id in &req.proposal_ids {
+        let pid = raw_id.trim();
+        if pid.is_empty() || !seen.insert(pid.to_string()) {
+            continue;
+        }
+
+        let current_status = bus.get(pid).map(|p| p.status);
+        let ready_to_execute = match current_status {
+            Some(ProposalStatus::Approved) => {
+                approved_ids.push(pid.to_string());
+                true
+            }
+            _ => match bus.approve(db.as_ref(), pid, &principal.actor, req.note.clone()) {
+                Ok(_) => {
+                    approved_ids.push(pid.to_string());
+                    true
+                }
+                Err(err) => {
+                    if matches!(err, ErpError::Unauthorized { .. }) {
+                        unauthorized_failures += 1;
+                    }
+                    failed.push(json!({
+                        "proposal_id": pid,
+                        "stage": "approve",
+                        "error": err.to_string(),
+                    }));
+                    false
+                }
+            },
+        };
+
+        if !ready_to_execute {
+            continue;
+        }
+
+        match bus.execute_with(db.as_ref(), pid, &principal.actor, |prop| {
+            execute_proposal_in_tenant(&state, &tenant, &db, &principal, prop)
+        }) {
+            Ok(executed) => {
+                executed_ids.push(executed.id.clone());
+                state.publish_tenant_event(
+                    &tenant,
+                    json!({
+                        "kind": "proposal.executed",
+                        "proposal_id": executed.id,
+                        "company": executed.company.as_str(),
+                        "status": executed.status.as_str(),
+                        "execution_result": executed.execution_result,
+                        "actor": principal.actor.id,
+                    }),
+                );
+                final_proposals.push(executed);
+            }
+            Err(err) => {
+                if matches!(err, ErpError::Unauthorized { .. }) {
+                    unauthorized_failures += 1;
+                }
+                failed.push(json!({
+                    "proposal_id": pid,
+                    "stage": "execute",
+                    "error": err.to_string(),
+                }));
+                if let Some(rec) = bus.get(pid).cloned() {
+                    final_proposals.push(rec);
+                }
+            }
+        }
+    }
+
+    if approved_ids.is_empty()
+        && executed_ids.is_empty()
+        && !failed.is_empty()
+        && unauthorized_failures == failed.len()
+    {
+        return Err(ApiV2Err::forbidden(
+            "caller is not authorized to approve or execute the requested proposals",
+        ));
+    }
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "proposal.batch_approved_and_executed",
+            "approved_count": approved_ids.len(),
+            "executed_count": executed_ids.len(),
+            "failed_count": failed.len(),
+            "approved_ids": approved_ids,
+            "executed_ids": executed_ids,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    ok_v2(json!({
+        "approved_count": approved_ids.len(),
+        "executed_count": executed_ids.len(),
+        "failed_count": failed.len(),
+        "approved_ids": approved_ids,
+        "executed_ids": executed_ids,
+        "failed": failed,
+        "proposals": final_proposals,
+    }))
+}
+
 // ============================================================================
 // 4. POST /api/v2/tenants/{tenant}/proposals/{id}/approve (STRICT Human-Only)
 // ============================================================================
@@ -771,8 +909,10 @@ fn execute_proposal_in_tenant(
     principal: &AuthenticatedPrincipal,
     prop: &ProposalRecord,
 ) -> Result<Value, ErpError> {
-    // 1. If a Books proposal specifies an explicit `books_op` + `books_params`, execute through
-    //    the tenant's isolated BooksWorkspace and sync events back to `TenantDb`.
+    let sign_off = principal_sign_off(principal);
+
+    // 1. If a Books proposal specifies an explicit `books_op` + `books_params`, execute directly
+    //    against the single-DB `TenantDb`-mounted `BooksWorkspace` (ZERO shadow `server.sqlite`!).
     if prop.area == WorkspaceArea::Books
         && let Some(op_name) = prop
             .payload
@@ -783,24 +923,21 @@ fn execute_proposal_in_tenant(
     {
         let ws = open_synced_books_workspace(state, tenant_slug, db, &prop.company)
             .map_err(|e| ErpError::Validation(e.message))?;
-        let vault_root = ws.root().to_path_buf();
-        drop(ws);
-
-        let params = prop
+        let mut params = prop
             .payload
             .get("books_params")
             .cloned()
             .unwrap_or_else(|| prop.payload.clone());
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert(
+                "sign_off".to_string(),
+                serde_json::to_value(&sign_off).unwrap_or(Value::Null),
+            );
+        }
 
-        let mut res = execute_books_op_in_vault(
-            &vault_root,
-            op_name,
-            params,
-            principal_sign_off(principal),
-        )?;
+        let mut res = execute_books_op_on_workspace(&ws, op_name, params)?;
         scrub_vault_paths(&mut res);
-        let ws_after = BooksWorkspace::open(&vault_root)?;
-        let synced_events = sync_books_events_to_tenant_db(&ws_after, db)
+        let synced_events = sync_books_events_to_tenant_db(&ws, db)
             .map_err(|e| ErpError::Validation(e.message))?;
         return Ok(json!({
             "action": op_name,
@@ -809,70 +946,44 @@ fn execute_proposal_in_tenant(
         }));
     }
 
-    // 2. Run the canonical event-sourced domain executor directly against `TenantDb`.
-    let mut res = execute_bus_proposal_default(
-        prop,
-        &principal.actor,
-        db,
-        "bomcad-v2-proposal-bus",
-    )?;
-
-    // 3. For `bom_substitute`, also update any live `MasterStore` `BomRecord` for `(parent, plant)`.
-    if ProposalKind::parse(&prop.kind) == Some(ProposalKind::BomSubstitute)
-        && let (Some(parent), Some(orig), Some(sub)) = (
-            prop.payload
-                .get("parent_part_id")
-                .or_else(|| prop.payload.get("parent_item_id"))
-                .and_then(Value::as_str),
-            prop.payload
-                .get("original_part_id")
-                .or_else(|| prop.payload.get("replaces_part_id"))
-                .and_then(Value::as_str),
-            prop.payload
-                .get("substitute_part_id")
-                .or_else(|| prop.payload.get("new_part_id"))
-                .and_then(Value::as_str),
+    // 2. Run the canonical ProposalBus domain executor directly against `TenantDb` +
+    //    `BooksWorkspace::open_on_tenant_db` (for all Books/PO/Build proposals, including
+    //    `"operations.bom_build"`).
+    let needs_books_ws = matches!(
+        ProposalKind::parse(&prop.kind),
+        Some(
+            ProposalKind::BankCategorizations
+                | ProposalKind::VendorBill
+                | ProposalKind::Quote
+                | ProposalKind::BatchInvoices
+                | ProposalKind::Build
+                | ProposalKind::PurchaseOrder
         )
-    {
-        let mut updated_boms = 0usize;
-        let _ = db.with_writer_tx(|tx| {
-            let page = MasterStore::list::<BomRecord>(
-                tx,
-                &ListQuery {
-                    company: Some(prop.company.as_str().to_string()),
-                    include_archived: false,
-                    limit: Some(500),
-                    ..Default::default()
-                },
-            )?;
-            for item in page.items {
-                let mut bom = item.data;
-                if bom.parent_item_id.as_str() != parent {
-                    continue;
-                }
-                if let Some(ref pl) = prop.plant
-                    && &bom.plant_id != pl
-                {
-                    continue;
-                }
-                let mut changed = false;
-                for line in &mut bom.lines {
-                    if line.component_item_id.as_str() == orig {
-                        line.component_item_id = PartId::new(sub);
-                        changed = true;
-                    }
-                }
-                if changed {
-                    let _ = MasterStore::update(tx, &bom, item.version);
-                    updated_boms += 1;
-                }
-            }
-            Ok(())
-        });
-        if let Some(obj) = res.as_object_mut() {
-            obj.insert("master_boms_updated".to_string(), json!(updated_boms));
-        }
-    }
+    );
+    let mut res = if needs_books_ws {
+        let ws = open_synced_books_workspace(state, tenant_slug, db, &prop.company)
+            .map_err(|e| ErpError::Validation(e.message))?;
+        let out = execute_bus_proposal_on_tenant(
+            prop,
+            &principal.actor,
+            db,
+            Some(&ws),
+            sign_off,
+            "bomcad-v2-proposal-bus",
+        )?;
+        let _ = sync_books_events_to_tenant_db(&ws, db);
+        out
+    } else {
+        execute_bus_proposal_on_tenant(
+            prop,
+            &principal.actor,
+            db,
+            None,
+            sign_off,
+            "bomcad-v2-proposal-bus",
+        )?
+    };
+    scrub_vault_paths(&mut res);
 
     Ok(res)
 }
@@ -1192,5 +1303,186 @@ mod tests {
 
         // Silence unused import check for Role/EventStore in tests
         let _ = (Role::Admin, db.latest_seq().unwrap());
+    }
+
+    #[tokio::test]
+    async fn v2_batch_approve_and_execute_enforces_rbac_commits_books_and_never_creates_shadow_vault() {
+        let state = Arc::new(V2State::open_in_temp(3481).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "slug": "driftsense-v2",
+                "legal_name": "DriftSense Hardware LLC",
+                "company_code": "US01",
+                "business_profile": "hardware_d2c"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        // Mint Agent & Auditor bearer tokens
+        let (_, agent_tok_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "name": "agent-bot",
+                "tenant_slug": "driftsense-v2",
+                "is_agent": true,
+                "roles": ["agent"]
+            })),
+        )
+        .await;
+        let agent_auth = format!("Bearer {}", agent_tok_res["data"]["token"].as_str().unwrap());
+
+        let (_, auditor_tok_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "name": "readonly-auditor",
+                "tenant_slug": "driftsense-v2",
+                "is_agent": false,
+                "roles": ["auditor"]
+            })),
+        )
+        .await;
+        let auditor_auth = format!(
+            "Bearer {}",
+            auditor_tok_res["data"]["token"].as_str().unwrap()
+        );
+
+        // 1. Agent stages a VendorBill (qty=100, amount=1480.00 -> must NOT be 100x!) and a QtyBreaks Quote
+        let (st1, r1) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/driftsense-v2/proposals",
+            &[("Authorization", &agent_auth)],
+            Some(&json!({
+                "id": "PROP-BAE-BILL",
+                "area": "books",
+                "kind": "vendor_bill",
+                "company": "US01",
+                "title": "JLCPCB PCBA Bill",
+                "summary": "100 PCBAs extended total $1,480.00",
+                "payload": {
+                    "bill_id": "JLC-9001",
+                    "vendor_id": "V-JLC",
+                    "vendor_name": "JLCPCB",
+                    "date": "2026-06-15",
+                    "lines": [{
+                        "description": "100x PCBAs",
+                        "account_code": "6320",
+                        "quantity": "100",
+                        "amount": "1480.00"
+                    }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::CREATED, "{r1}");
+
+        let (st2, r2) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/driftsense-v2/proposals",
+            &[("Authorization", &agent_auth)],
+            Some(&json!({
+                "id": "PROP-BAE-QUOTE",
+                "area": "books",
+                "kind": "quote",
+                "company": "US01",
+                "title": "Tiered Quote",
+                "summary": "Mutually exclusive 50 / 250 tiers",
+                "payload": {
+                    "quote_id": "QT-BAE-1",
+                    "customer_id": "CUST-1",
+                    "mode": "qty_breaks",
+                    "setup_fee": "200.00",
+                    "tiers": [
+                        { "option_label": "Qty 50", "quantity": "50", "unit_price": "20.00" },
+                        { "option_label": "Qty 250", "quantity": "250", "unit_price": "15.00" }
+                    ]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::CREATED, "{r2}");
+
+        // 2. Agent & Auditor MUST receive 403 FORBIDDEN BEFORE lookup on batch-approve-and-execute!
+        for (label, auth) in [("agent", &agent_auth), ("auditor", &auditor_auth)] {
+            let (st_f, body_f) = send_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/driftsense-v2/proposals/batch-approve-and-execute",
+                &[("Authorization", auth)],
+                Some(&json!({ "proposal_ids": ["NON-EXISTENT-ID"] })),
+            )
+            .await;
+            assert_eq!(
+                st_f,
+                StatusCode::FORBIDDEN,
+                "{label} must be rejected 403 BEFORE lookup: {body_f}"
+            );
+        }
+
+        // 3. Human calls batch-approve-and-execute -> approves & executes BOTH atomically!
+        let (st_bae, bae_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/driftsense-v2/proposals/batch-approve-and-execute",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "proposal_ids": ["PROP-BAE-BILL", "PROP-BAE-QUOTE"],
+                "note": "Approved & posted"
+            })),
+        )
+        .await;
+        assert_eq!(st_bae, StatusCode::OK, "{bae_res}");
+        assert_eq!(bae_res["data"]["approved_ids"], json!(["PROP-BAE-BILL", "PROP-BAE-QUOTE"]));
+        assert_eq!(bae_res["data"]["executed_ids"], json!(["PROP-BAE-BILL", "PROP-BAE-QUOTE"]));
+        assert_eq!(bae_res["data"]["failed"], json!([]));
+
+        // 4. GET /proposals returns full payload, verification.checks[], summary, status, execution_result!
+        let (st_list, list_res) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/driftsense-v2/proposals?company=US01",
+            &[("Authorization", &owner_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK, "{list_res}");
+        let props = list_res["data"]["proposals"].as_array().expect("proposals array");
+        assert_eq!(props.len(), 2);
+        let bill_prop = props.iter().find(|p| p["id"] == "PROP-BAE-BILL").unwrap();
+        assert_eq!(bill_prop["status"], "executed");
+        assert!(bill_prop["payload"].is_object());
+        assert!(bill_prop["verification"]["checks"].as_array().is_some_and(|c| !c.is_empty()));
+        assert_eq!(bill_prop["execution_result"]["total"], "1480.00");
+
+        let quote_prop = props.iter().find(|p| p["id"] == "PROP-BAE-QUOTE").unwrap();
+        assert_eq!(quote_prop["status"], "executed");
+        assert!(quote_prop["execution_result"]["total"].is_null());
+        assert_eq!(quote_prop["execution_result"]["option_totals"].as_array().unwrap().len(), 2);
+
+        // 5. Verify ZERO shadow `books_vaults/` directory was created on disk!
+        let tenant_dir = state
+            .tenants
+            .tenant_dir("driftsense-v2")
+            .expect("tenant dir");
+        assert!(
+            !tenant_dir.join("books_vaults").exists(),
+            "Proposal execution MUST NOT create shadow books_vaults/ directory"
+        );
     }
 }

@@ -1,5 +1,5 @@
 {
-  "version": "cb7cf110f119",
+  "version": "13f98d4ec8a9",
   "files": {
     "css": "/app/remote.css",
     "js": "/app/remote.js",
@@ -10,11 +10,11 @@
     "entry": "/app/web-app/index.html",
     "e2eeFrame": "/app/web-app/e2ee-frame.html",
     "files": [
-      "/app/web-app/assets/index-C4uwFBL-.js",
-      "/app/web-app/assets/index-KOQlnZwR.css",
-      "/app/web-app/assets/vendor-icons-CVLS3RxC.js",
-      "/app/web-app/assets/vendor-react-Cl-mlmu9.js",
-      "/app/web-app/assets/vendor-tanstack-BFk628yZ.js",
+      "/app/web-app/assets/index-C3jhtmvy.js",
+      "/app/web-app/assets/index-b9jEzoC3.css",
+      "/app/web-app/assets/vendor-icons-C53WYt7r.js",
+      "/app/web-app/assets/vendor-react-4vRT9Rwt.js",
+      "/app/web-app/assets/vendor-tanstack-Ba1nPGsO.js",
       "/app/web-app/icon.svg",
       "/app/web-app/index.html",
       "/app/web-app/manifest.webmanifest",
