@@ -127,6 +127,10 @@
   #erp-workflows .wf-stages button { flex: auto; padding-inline: 0.42rem; }
 }
 @container (max-width: 43rem) {
+  #erp-workflows .wf-menu button { font-size: 0.94rem; padding-inline: 0.2rem; }
+  #erp-workflows .wf-menu small { font-size: 0.7rem; }
+}
+@container (max-width: 36rem) {
   #erp-workflows .wf-menu { grid-template-columns: 1fr 1fr; }
   #erp-workflows .wf-menu button { font-size: 0.96rem; padding: 0.78rem 0.15rem; }
   #erp-workflows .wf-menu button:nth-child(2) { border-top-right-radius: 1rem; }

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bomcad ERP · Purchasing, sales, planning and financial close</title>
+<meta name="description" content="See how bomcad handles familiar SAP workflows. Trace sample orders, goods receipts, invoices and payments, then look up SAP transactions and Business One documents.">
+<meta property="og:title" content="Find your SAP workflow in bomcad">
+<meta property="og:description" content="Follow a purchase from order to payment. See how a three-way match catches a $2,100 overcharge and how the corrected invoice posts to the ledger.">
+<link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="../brand/favicon-180.png">
+<link rel="stylesheet" href="../site.css">
+<link rel="stylesheet" href="./erp-site.css">
+<link rel="stylesheet" href="../erp-workflows.css">
+</head>
+<body class="erp-page">
+<a class="skip" href="#content">Skip to content</a>
+
+<header class="site">
+  <div class="bar">
+    <a class="brand" href="../">
+      <img src="../brand/mark.svg" width="22" height="22" alt="">
+      <svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg>
+      <span class="visually-hidden">bomcad home</span>
+    </a>
+    <nav aria-label="Site">
+      <a href="../">Overview</a>
+      <a href="./" aria-current="page">ERP</a>
+      <a href="../reference/">Reference</a>
+      <a href="../support/">Support</a>
+      <a href="https://github.com/derekbreden/bomcad">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="content">
+  <section class="erp-hero" id="ergonomics" aria-labelledby="erp-hero-title">
+    <div class="wrap">
+      <div class="erp-hero-copy">
+        <div class="erp-hero-eyebrow">Manufacturing ERP</div>
+        <h1 id="erp-hero-title">Find your SAP workflow <span>in bomcad.</span></h1>
+        <p class="erp-hero-lead">Check a supplier invoice, trace a sale, plan production or reconcile inventory using records from VoltTrack, a sample manufacturer.</p>
+      </div>
+      <div id="erp-workflows" role="region" aria-label="Sample transactions and related SAP codes">
+        <p>VoltTrack ordered $17,000 in goods and received all 30 units. The supplier billed $19,100. Bomcad blocked that invoice, accepted a corrected invoice for $17,100 and recorded a $100 purchase price variance.</p>
+      </div>
+      <div class="erp-hero-actions">
+        <a class="button" href="#crosswalk">Find a sample by SAP code</a>
+        <a class="more" href="../#erp-run">Run the sample locally</a>
+      </div>
+    </div>
+  </section>
+
+  <section id="crosswalk" class="wrap" aria-labelledby="sample-finder">
+    <h2 id="sample-finder">Find a transaction</h2>
+    <p>Search by task, SAP code or Business One object. Choose a result to open the related sample record in bomcad.</p>
+    <div class="sample-filter">
+      <input id="sample-search" type="search" aria-label="Find an example by task, SAP code or Business One object" placeholder="Try MIRO, MD04 or sales" autocomplete="off" spellcheck="false">
+      <span id="sample-count" role="status"></span>
+    </div>
+    <ul id="sample-results"></ul>
+  </section>
+
+</main>
+<script type="module" src="./erp-site.js"></script>
+</body>
+</html>
