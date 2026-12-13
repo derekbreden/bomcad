@@ -13,40 +13,106 @@ const TABS = [
   { id: "builds_close", label: "Builds, Margin & Close" },
 ];
 
-const PUMP_SHOP_CHECKING_CSV = [
+// Isolated fictional sample CSVs used ONLY when creating a separate fictional sample company.
+const SAMPLE_CHECKING_CSV = [
   "date,id,description,amount",
   "2026-06-08,B1,Credit card payment,-300.00",
   "2026-06-18,B2,Card processor deposit,630.00",
   "2026-06-30,B3,Monthly bank service fee,-5.00",
 ].join("\n");
 
-const PUMP_SHOP_CARD_CSV = [
+const SAMPLE_CARD_CSV = [
   "date,id,description,amount",
   "2026-06-05,C1,Pump Parts Co.,300.00",
   "2026-06-08,C2,Card payment - thank you,-300.00",
 ].join("\n");
 
-const viewState = {
-  vault: "",
-  tab: "review",
-  basis: "accrual",
-  from: "2026-06-01",
-  to: "2026-06-30",
-  bankAccount: "1100",
-  confirmed: true,
-  lastNotice: null,
-  lastError: null,
-  taxQuote: null,
-  lastExport: null,
-  lastPayroll: null,
-  showCreateVault: false,
-  walkthroughRunning: false,
-  walkthroughLog: [],
-};
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+function monthRange(year, month) {
+  const lastDay = new Date(year, month, 0).getDate();
+  const mm = pad2(month);
+  return {
+    ym: `${year}-${mm}`,
+    from: `${year}-${mm}-01`,
+    to: `${year}-${mm}-${pad2(lastDay)}`,
+  };
+}
+
+function currentMonthRange(now = new Date()) {
+  return monthRange(now.getFullYear(), now.getMonth() + 1);
+}
+
+function nextMonthFirstDay(isoDate) {
+  const m = /^(\d{4})-(\d{2})/.exec(String(isoDate || ""));
+  if (!m) {
+    const now = new Date();
+    const ny = now.getMonth() === 11 ? now.getFullYear() + 1 : now.getFullYear();
+    const nm = now.getMonth() === 11 ? 1 : now.getMonth() + 2;
+    return `${ny}-${pad2(nm)}-01`;
+  }
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const ny = mo === 12 ? y + 1 : y;
+  const nm = mo === 12 ? 1 : mo + 1;
+  return `${ny}-${pad2(nm)}-01`;
+}
+
+function extractActivityMonths(records) {
+  const months = new Set();
+  const addDate = (d) => {
+    const m = /^(\d{4})-(\d{2})-\d{2}/.exec(String(d || ""));
+    if (m) months.add(`${m[1]}-${m[2]}`);
+  };
+  for (const b of records.builds || []) addDate(b.date);
+  for (const s of records.shipments || []) addDate(s.date);
+  for (const p of records.pos || []) addDate(p.date);
+  for (const b of records.bills?.bills || []) addDate(b.date);
+  for (const inv of records.invoices?.invoices || []) addDate(inv.date);
+  for (const est of records.estimates || []) addDate(est.date);
+  for (const l of records.stmtLines || []) addDate(l.date);
+  for (const r of records.receipts || []) addDate(r.extracted?.date);
+  return [...months].sort();
+}
+
+function createInitialState() {
+  const cur = currentMonthRange();
+  return {
+    vault: "",
+    tab: "review",
+    basis: "accrual",
+    from: cur.from,
+    to: cur.to,
+    bankAccount: "1100",
+    // Always false by default; must be explicitly checked per posting and resets on every post or vault switch.
+    confirmed: false,
+    manualDateVaults: new Set(),
+    availableMonths: [],
+    autoPeriodNote: "",
+    lastNotice: null,
+    lastError: null,
+    taxQuote: null,
+    lastExport: null,
+    lastPayroll: null,
+    showCreateVault: false,
+    walkthroughRunning: false,
+    walkthroughLog: [],
+  };
+}
+
+const viewState = createInitialState();
 
 function isZeroDec(val) {
   const n = toNum(val, NaN);
   return Number.isFinite(n) && Math.abs(n) < 1e-6;
+}
+
+function fmtMarginPct(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  return s.endsWith("%") ? s : `${s}%`;
 }
 
 function moneyCell(val, ccy = "USD") {
@@ -76,6 +142,7 @@ function booksTone(status) {
   }
   if (
     s === "missing_statement" ||
+    s === "soft_closed" ||
     s === "pending" ||
     s === "partial" ||
     s === "needs_review" ||
@@ -93,13 +160,85 @@ function humanStatusLabel(status) {
   if (s === "reconciled_locked") return "reconciled & locked";
   if (s === "ready_to_lock") return "ready to lock ($0.00 diff)";
   if (s === "modified_cleared_item") return "cleared item modified";
+  if (s === "soft_closed") return "soft closed";
   return String(status || "—").replaceAll("_", " ");
+}
+
+function resetSignOff(container) {
+  viewState.confirmed = false;
+  const cb = container?.querySelector?.("#books-owner-confirm");
+  if (cb) cb.checked = false;
+}
+
+function setInlineFeedback(container, html, { highlightSignOff = false } = {}) {
+  const slot = container?.querySelector?.("#books-inline-feedback");
+  if (slot) {
+    slot.innerHTML = html || "";
+  }
+  const bar = container?.querySelector?.("#books-signoff-bar");
+  if (bar && bar.classList) {
+    bar.classList.toggle("books-signoff-highlight", Boolean(highlightSignOff));
+  }
+  if (highlightSignOff) {
+    const cb = container?.querySelector?.("#books-owner-confirm");
+    cb?.focus?.();
+  }
 }
 
 export async function renderBooks(container, ctx, isStale = () => false) {
   const { api, toast } = ctx;
   const getRole = () => ctx.role || "admin";
+  // Always require a fresh owner decision whenever Books is opened/mounted.
+  viewState.confirmed = false;
   container.innerHTML = loadingState("Loading private SQLite Books workspace…");
+
+  async function detectVaultActivePeriod(vaultSlug) {
+    const [pos, builds, shipments, billsAll, invoicesAll, estimates, receipts, chkLines, cardLines] = await Promise.all([
+      api.booksOp("books.po.list", { vault: vaultSlug }).catch(() => []),
+      api.booksOp("books.builds.list", { vault: vaultSlug }).catch(() => []),
+      api.booksOp("books.shipments.list", { vault: vaultSlug }).catch(() => []),
+      api.booksOp("books.bills.list", { vault: vaultSlug, as_of: "9999-12-31" }).catch(() => ({ bills: [] })),
+      api.booksOp("books.invoices.list", { vault: vaultSlug, as_of: "9999-12-31" }).catch(() => ({ invoices: [] })),
+      api.booksOp("books.estimates.list", { vault: vaultSlug }).catch(() => []),
+      api.booksOp("books.receipts.list", { vault: vaultSlug }).catch(() => []),
+      api.booksOp("books.statements.list", { vault: vaultSlug, account_code: "1100" }).catch(() => []),
+      api.booksOp("books.statements.list", { vault: vaultSlug, account_code: "2050" }).catch(() => []),
+    ]);
+    const months = extractActivityMonths({
+      pos: Array.isArray(pos) ? pos : [],
+      builds: Array.isArray(builds) ? builds : [],
+      shipments: Array.isArray(shipments) ? shipments : [],
+      bills: billsAll,
+      invoices: invoicesAll,
+      estimates: Array.isArray(estimates) ? estimates : [],
+      receipts: Array.isArray(receipts) ? receipts : [],
+      stmtLines: [
+        ...(Array.isArray(chkLines) ? chkLines : []),
+        ...(Array.isArray(cardLines) ? cardLines : []),
+      ],
+    });
+    viewState.availableMonths = months;
+
+    if (!viewState.manualDateVaults.has(vaultSlug)) {
+      if (months.length > 0) {
+        const latestYm = months[months.length - 1];
+        const [y, m] = latestYm.split("-").map(Number);
+        const range = monthRange(y, m);
+        viewState.from = range.from;
+        viewState.to = range.to;
+        const cur = currentMonthRange();
+        viewState.autoPeriodNote =
+          latestYm !== cur.ym
+            ? `Showing latest recorded month (${latestYm}) automatically.`
+            : "";
+      } else {
+        const cur = currentMonthRange();
+        viewState.from = cur.from;
+        viewState.to = cur.to;
+        viewState.autoPeriodNote = "";
+      }
+    }
+  }
 
   async function refresh() {
     if (isStale()) return;
@@ -114,13 +253,23 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     if (isStale()) return;
 
     const vaults = Array.isArray(vaultsData?.vaults) ? vaultsData.vaults : [];
+    const prevVault = viewState.vault;
     if (!viewState.vault || !vaults.some((v) => v.slug === viewState.vault)) {
       viewState.vault = vaults[0]?.slug || "";
+      if (viewState.vault !== prevVault) {
+        viewState.confirmed = false;
+        viewState.taxQuote = null;
+        viewState.lastExport = null;
+        viewState.lastPayroll = null;
+      }
     }
 
     let snapshot = null;
     if (viewState.vault) {
       try {
+        await detectVaultActivePeriod(viewState.vault);
+        if (isStale()) return;
+
         const [
           summary,
           dashboard,
@@ -190,15 +339,19 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     bindEvents(vaults, snapshot);
   }
 
-  async function runMutation(op, payload, successMsg) {
+  async function runMutation(op, payload, successMsg, { resetVaultAfter = false, onSuccess = null } = {}) {
     viewState.lastError = null;
     if (!viewState.confirmed) {
+      // Preserve every typed form value in the DOM — update inline feedback in place without re-rendering!
+      const msg =
+        "Review your entries below, check Owner Sign-Off to confirm this single posting, and submit again. Your typed inputs have been preserved.";
       viewState.lastNotice = {
         tone: "warn",
-        title: "Owner Confirmation Required",
-        message: "Check the Owner Sign-Off box before posting changes to the private company ledger.",
+        title: "Fresh Owner Sign-Off Required",
+        message: msg,
       };
-      await refresh();
+      setInlineFeedback(container, banner(viewState.lastNotice), { highlightSignOff: true });
+      toast?.("Check Owner Sign-Off to confirm this posting", "warn");
       return null;
     }
     try {
@@ -206,36 +359,50 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         ...payload,
         confirmed: true,
       });
+      // Immediately reset sign-off after every completed posting so the next action requires a fresh owner decision!
+      resetSignOff(container);
       viewState.lastNotice = {
         tone: "pass",
         title: successMsg || `${op} completed`,
-        message: "Committed to private SQLite company vault.",
+        message: "Committed to private SQLite company vault. Owner Sign-Off has been reset for the next action.",
       };
+      if (resetVaultAfter && payload.vault) {
+        viewState.vault = payload.vault;
+      }
+      if (typeof onSuccess === "function") {
+        onSuccess(data);
+      }
       toast?.(successMsg || `${op} saved`, "pass");
       await refresh();
       return data;
     } catch (err) {
+      // Preserve typed form inputs on rejection so the owner can correct the value and retry cleanly!
       viewState.lastError = err;
+      resetSignOff(container);
+      setInlineFeedback(container, errorBanner(err, { context: "Books Operation Rejected" }), {
+        highlightSignOff: false,
+      });
       toast?.(err?.message || `Failed: ${op}`, "danger");
-      await refresh();
       return null;
     }
   }
 
-  async function runGuidedPumpShopMonth() {
+  async function runSeparateFictionalSampleCompany() {
     if (!viewState.confirmed) {
       viewState.lastNotice = {
         tone: "warn",
-        title: "Owner Confirmation Required",
-        message: "Enable Owner Sign-Off before running the guided sample month on a fresh private vault.",
+        title: "Fresh Owner Sign-Off Required",
+        message:
+          "Check Owner Sign-Off to create a separate fictional sample company vault (your existing real vaults are never modified).",
       };
-      await refresh();
+      setInlineFeedback(container, banner(viewState.lastNotice), { highlightSignOff: true });
+      toast?.("Check Owner Sign-Off first", "warn");
       return;
     }
     viewState.walkthroughRunning = true;
     viewState.walkthroughLog = [];
     viewState.lastError = null;
-    const slug = `pump-shop-${Date.now().toString(36).slice(-5)}`;
+    const slug = `sample-workshop-${Date.now().toString(36).slice(-5)}`;
     const step = async (label, op, payload) => {
       const res = await api.booksOp(op, { ...payload, confirmed: true });
       viewState.walkthroughLog.push(`${label} ✓`);
@@ -243,18 +410,17 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     };
 
     try {
-      await step("1. Blank private SQLite vault created", "books.vault.create", {
+      await step("1. Separate blank sample SQLite vault created", "books.vault.create", {
         vault: slug,
         company_code: "PUMP01",
-        legal_name: "Fictional Pump Shop LLC",
+        legal_name: "Fictional Pump Shop LLC (Sample)",
         currency: "USD",
         fiscal_year_start_month: 1,
         linked_cad_project: "examples/pump-mount",
         country_iso2: "US",
       });
       viewState.vault = slug;
-      viewState.from = "2026-06-01";
-      viewState.to = "2026-06-30";
+      viewState.manualDateVaults.delete(slug);
 
       await step("2. Opening checking balance ($1,000)", "books.opening.record", {
         vault: slug,
@@ -377,7 +543,6 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         reference: "Processor payout",
       });
 
-      // Import checking statement TWICE to prove idempotency live.
       const checkingPayload = {
         vault: slug,
         account_code: "1100",
@@ -386,7 +551,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         statement_id: "STMT-CHK-2026-06",
         period_start: "2026-06-01",
         period_end: "2026-06-30",
-        raw_content: PUMP_SHOP_CHECKING_CSV,
+        raw_content: SAMPLE_CHECKING_CSV,
         opening_balance: "1000.00",
         closing_balance: "1325.00",
       };
@@ -404,7 +569,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         statement_id: "STMT-CARD-2026-06",
         period_start: "2026-06-01",
         period_end: "2026-06-30",
-        raw_content: PUMP_SHOP_CARD_CSV,
+        raw_content: SAMPLE_CARD_CSV,
         opening_balance: "0.00",
         closing_balance: "0.00",
       });
@@ -469,15 +634,17 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         month: 6,
       });
 
+      viewState.confirmed = false;
       viewState.lastNotice = {
         tone: "pass",
-        title: `Completed June 2026 Pump Shop in private vault '${slug}'`,
-        message: "Every number below is computed live from SQLite (`bomcad-finance` + `bomcad-ledger`).",
+        title: `Created separate fictional sample company '${slug}'`,
+        message: "Every number below is computed live from its isolated SQLite vault. Owner Sign-Off has been reset.",
       };
-      toast?.(`Pump Shop June 2026 complete in '${slug}'`, "pass");
+      toast?.(`Fictional sample company '${slug}' ready`, "pass");
     } catch (err) {
+      viewState.confirmed = false;
       viewState.lastError = err;
-      toast?.(err?.message || "Walkthrough failed", "danger");
+      toast?.(err?.message || "Sample company run failed", "danger");
     } finally {
       viewState.walkthroughRunning = false;
       await refresh();
@@ -488,20 +655,31 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     const role = (getRole?.() || "admin").toLowerCase();
     const isAgent = role === "agent" || role === "auditor";
     const ccy = snap?.summary?.meta?.currency || snap?.summary?.currency || "USD";
+    const periodStatus = String(snap?.dashboard?.period_status || "open").toLowerCase();
+    const isPeriodClosed = periodStatus === "closed" || periodStatus === "soft_closed";
+    const activeYm = String(viewState.to || "").slice(0, 7);
 
     const vaultOptions = vaults
-      .map(
-        (v) => {
-          const m = v.summary?.meta || v.summary || {};
-          return `<option value="${esc(v.slug)}" ${v.slug === viewState.vault ? "selected" : ""}>${esc(m.legal_name || v.slug)} (${esc(m.company_code || v.slug)} · ${esc(m.currency || "USD")})</option>`;
-        },
-      )
+      .map((v) => {
+        const m = v.summary?.meta || v.summary || {};
+        return `<option value="${esc(v.slug)}" ${v.slug === viewState.vault ? "selected" : ""}>${esc(m.legal_name || v.slug)} (${esc(m.company_code || v.slug)} · ${esc(m.currency || "USD")})</option>`;
+      })
       .join("");
 
     const tabsHtml = TABS.map(
       (t) =>
         `<button type="button" class="btn btn-sm ${viewState.tab === t.id ? "btn-primary" : "btn-subtle"}" data-books-tab="${esc(t.id)}">${esc(t.label)}</button>`,
     ).join("");
+
+    const curRange = currentMonthRange();
+    const periodJumpOptions = [
+      ...viewState.availableMonths.map(
+        (ym) => `<option value="${esc(ym)}" ${ym === activeYm ? "selected" : ""}>Recorded: ${esc(ym)}</option>`,
+      ),
+      ...(viewState.availableMonths.includes(curRange.ym)
+        ? []
+        : [`<option value="${esc(curRange.ym)}" ${curRange.ym === activeYm ? "selected" : ""}>Current: ${esc(curRange.ym)}</option>`]),
+    ].join("");
 
     const providerBannerHtml = `
       <div class="card" style="margin-bottom: var(--card-gap);">
@@ -518,10 +696,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                 ? `<select id="books-vault-select" class="top-select" aria-label="Active private company vault">${vaultOptions}</select>`
                 : `<span class="badge badge-info">No vaults yet</span>`
             }
-            <button type="button" id="books-toggle-create" class="btn btn-sm btn-subtle">+ Blank Company Vault</button>
-            <button type="button" id="books-run-sample" class="btn btn-sm btn-primary" ${viewState.walkthroughRunning ? "disabled" : ""}>
-              ${viewState.walkthroughRunning ? "Running Month…" : "Run Sample Month (Blank Vault)"}
-            </button>
+            <button type="button" id="books-toggle-create" class="btn btn-sm btn-primary">+ Blank Company Vault</button>
             ${
               viewState.vault
                 ? `<a class="btn btn-sm btn-subtle" href="${esc(api.booksVaultDownloadUrl(viewState.vault))}" download>Download .tar.gz Backup</a>`
@@ -529,15 +704,18 @@ export async function renderBooks(container, ctx, isStale = () => false) {
             }
           </div>
         </div>
-        <div class="card-body" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding-top:10px;padding-bottom:10px;">
+        <div id="books-signoff-bar" class="card-body" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding-top:10px;padding-bottom:10px;">
           <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
             ${badge("SQLite Vault + Attachments: Local", "pass")}
             ${badge("CSV / OFX / OCR / PDF: Local", "pass")}
             ${badge("Bank Feeds / Stripe / Payroll / Tax Filing: Sandbox & Import Boundary", "info")}
+            <button type="button" id="books-run-sample" class="btn btn-sm btn-subtle" title="Creates a separate fictional sample company vault without modifying any existing company" ${viewState.walkthroughRunning ? "disabled" : ""}>
+              ${viewState.walkthroughRunning ? "Creating Sample Company…" : "Sandbox: Separate Sample Company"}
+            </button>
           </div>
-          <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.85rem;cursor:pointer;">
+          <label style="display:inline-flex;flex-direction:row;align-items:center;gap:6px;font-size:0.85rem;cursor:pointer;color:var(--fg);">
             <input type="checkbox" id="books-owner-confirm" ${viewState.confirmed ? "checked" : ""} ${isAgent ? "disabled" : ""}>
-            <span><strong>Owner Sign-Off</strong> (confirm posting changes)</span>
+            <span><strong>Owner Sign-Off</strong> (fresh confirmation required per posting)</span>
           </label>
         </div>
       </div>
@@ -564,9 +742,9 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         <div class="card-header"><strong>Create Blank Private Company Vault</strong></div>
         <div class="card-body">
           <form id="books-create-vault-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;align-items:end;">
-            <label>Vault Slug<input name="vault" class="input" required placeholder="my-shop-2026" value="my-pump-shop"></label>
-            <label>Company Code<input name="company_code" class="input" required placeholder="SHOP01" value="SHOP01"></label>
-            <label>Legal Name<input name="legal_name" class="input" required placeholder="Garage Hardware LLC" value="Garage Hardware LLC"></label>
+            <label>Vault Slug<input name="vault" type="text" class="input" required placeholder="e.g. workshop-2026" value=""></label>
+            <label>Company Code<input name="company_code" type="text" class="input" required placeholder="e.g. SHOP01" value=""></label>
+            <label>Legal Name<input name="legal_name" type="text" class="input" required placeholder="Company legal name" value=""></label>
             <label>Currency
               <select name="currency" class="input">
                 <option value="USD" selected>USD</option>
@@ -576,7 +754,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                 <option value="MXN">MXN</option>
               </select>
             </label>
-            <label>Linked CAD Project (optional)<input name="linked_cad_project" class="input" placeholder="examples/pump-mount"></label>
+            <label>Linked CAD Project (optional)<input name="linked_cad_project" type="text" class="input" placeholder="Optional CAD project path" value=""></label>
             <button type="submit" class="btn btn-primary">Create Blank Vault</button>
           </form>
         </div>
@@ -586,7 +764,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     const walkthroughHtml = viewState.walkthroughLog.length
       ? `<details class="card" style="margin-bottom: var(--card-gap);">
            <summary class="card-header" style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;list-style:none;">
-             <strong>Live Walkthrough Execution Log</strong>
+             <strong>Isolated Fictional Sample Company Log</strong>
              <span style="display:inline-flex;gap:8px;align-items:center;">${badge(`${viewState.walkthroughLog.length} steps`, "pass")} <span class="muted" style="font-size:0.78rem;">click to expand</span></span>
            </summary>
            <div class="card-body mono" style="font-size:0.8rem;display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:4px;">
@@ -599,22 +777,45 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     if (!snap) {
       bodyHtml = emptyState(
         "Start a Private Company Vault",
-        "Create a blank SQLite company above or run the guided sample month to see live double-entry statements, bank reconciliation, and portable vault backups.",
+        "Create a blank SQLite company above (requiring Owner Sign-Off) or spin up a separate fictional sample company from the Sandbox button.",
       );
     } else {
+      const closedBanner = isPeriodClosed
+        ? banner({
+            tone: "info",
+            title: `Period ${activeYm} is ${humanStatusLabel(periodStatus)}`,
+            message:
+              "Historical postings into a closed month are blocked. You can inspect statements, PDFs, margin traces, backups, or compare non-GL future quotes — or switch the period above to an open month for new transactions.",
+          })
+        : "";
+
       bodyHtml = `
         <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:var(--card-gap);">
-          <div style="display:flex;flex-wrap:wrap;gap:6px;">${tabsHtml}</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+            ${tabsHtml}
+            ${badge(`Period ${activeYm}: ${humanStatusLabel(periodStatus)}`, booksTone(periodStatus))}
+          </div>
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:0.85rem;">
-            <label style="display:inline-flex;align-items:center;gap:4px;">From <input id="books-from" type="date" class="input" style="width:auto;" value="${esc(viewState.from)}"></label>
-            <label style="display:inline-flex;align-items:center;gap:4px;">To <input id="books-to" type="date" class="input" style="width:auto;" value="${esc(viewState.to)}"></label>
+            ${
+              periodJumpOptions
+                ? `<select id="books-period-jump" class="input" style="width:auto;" aria-label="Jump to recorded month">${periodJumpOptions}</select>`
+                : ""
+            }
+            <label style="display:inline-flex;flex-direction:row;align-items:center;gap:4px;">From <input id="books-from" type="date" class="input" style="width:auto;" value="${esc(viewState.from)}"></label>
+            <label style="display:inline-flex;flex-direction:row;align-items:center;gap:4px;">To <input id="books-to" type="date" class="input" style="width:auto;" value="${esc(viewState.to)}"></label>
             <select id="books-basis" class="input" style="width:auto;" aria-label="Statement focus">
               <option value="accrual" ${viewState.basis === "accrual" ? "selected" : ""}>Accrual Profit &amp; Loss</option>
               <option value="cash" ${viewState.basis === "cash" ? "selected" : ""}>Bank Activity Focus</option>
             </select>
           </div>
         </div>
-        ${renderTabBody(snap, ccy)}
+        ${
+          viewState.autoPeriodNote
+            ? `<div class="muted" style="font-size:0.8rem;margin-top:-10px;margin-bottom:10px;">${esc(viewState.autoPeriodNote)}</div>`
+            : ""
+        }
+        ${closedBanner}
+        ${renderTabBody(snap, ccy, { isPeriodClosed, periodStatus, activeYm })}
       `;
     }
 
@@ -650,6 +851,11 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         .books-shell .kpi-grid.books-kpi-6 {
           grid-template-columns: repeat(3, minmax(0, 1fr));
         }
+        .books-signoff-highlight {
+          outline: 2px solid var(--warn);
+          background: var(--warn-bg);
+          border-radius: var(--radius-sm);
+        }
         @media (max-width: 960px) {
           .books-shell .kpi-grid.books-kpi-6 {
             grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -659,8 +865,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
       <div class="books-shell">
         ${providerBannerHtml}
         ${rbacWarn}
-        ${noticeHtml}
-        ${errHtml}
+        <div id="books-inline-feedback">${noticeHtml}${errHtml}</div>
         ${createVaultHtml}
         ${walkthroughHtml}
         ${bodyHtml}
@@ -668,23 +873,42 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     `;
   }
 
-  function renderTabBody(snap, ccy) {
+  function renderTabBody(snap, ccy, periodCtx) {
     switch (viewState.tab) {
       case "money_out":
-        return renderMoneyOut(snap, ccy);
+        return renderMoneyOut(snap, ccy, periodCtx);
       case "money_in":
-        return renderMoneyIn(snap, ccy);
+        return renderMoneyIn(snap, ccy, periodCtx);
       case "banking":
-        return renderBanking(snap, ccy);
+        return renderBanking(snap, ccy, periodCtx);
       case "builds_close":
-        return renderBuildsAndClose(snap, ccy);
+        return renderBuildsAndClose(snap, ccy, periodCtx);
       case "review":
       default:
-        return renderReview(snap, ccy);
+        return renderReview(snap, ccy, periodCtx);
     }
   }
 
-  function renderReview(snap, ccy) {
+  function normEnum(val) {
+    return String(val || "")
+      .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+      .toLowerCase();
+  }
+
+  function activeAccountOptions(accounts, roles = null, emptyLabel = "Select account…") {
+    const allowed = roles ? new Set(roles.map(normEnum)) : null;
+    const filtered = (accounts || []).filter(
+      (a) => a.active && (!allowed || allowed.has(normEnum(a.role)) || allowed.has(normEnum(a.account_type))),
+    );
+    return [
+      `<option value="">${esc(emptyLabel)}</option>`,
+      ...filtered.map(
+        (a) => `<option value="${esc(a.code)}">${esc(a.code)} · ${esc(a.name)}</option>`,
+      ),
+    ].join("");
+  }
+
+  function renderReview(snap, ccy, { isPeriodClosed }) {
     const st = snap.statements || {};
     const is = st.income_statement || {};
     const bs = st.balance_sheet || {};
@@ -698,6 +922,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     const bankEntries = Object.entries(cf.bank_account_balances || {});
     const accounts = snap.accounts || [];
     const acctNameByCode = new Map(accounts.map((a) => [a.code, a.name]));
+    const bankCardOpts = activeAccountOptions(accounts, ["Bank", "CreditCard"], "Select bank/card…");
 
     return `
       <div class="kpi-grid books-kpi-6" style="margin-bottom: var(--card-gap);">
@@ -796,18 +1021,18 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           <div class="card-header"><strong>Opening Balances &amp; Bank / Card Transfers</strong></div>
           <div class="card-body" style="display:flex;flex-direction:column;gap:14px;">
             <form id="books-opening-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;align-items:end;">
-              <label>Entry ID<input name="entry_id" class="input" value="OPEN-1" required></label>
+              <label>Entry ID<input name="entry_id" type="text" class="input mono" placeholder="e.g. OPEN-1" value="" required></label>
               <label>Date<input name="date" type="date" class="input" value="${esc(viewState.from)}" required></label>
-              <label>Checking Cash (1100)<input name="amount" class="input mono" value="1000.00" required></label>
-              <button type="submit" class="btn btn-primary btn-sm">Record Opening Cash</button>
+              <label>Checking Cash (1100)<input name="amount" type="text" class="input mono" placeholder="0.00" value="" required></label>
+              <button type="submit" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled title=\"Period is closed\"" : ""}>Record Opening Cash</button>
             </form>
             <form id="books-transfer-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:8px;align-items:end;">
-              <label>Transfer ID<input name="transfer_id" class="input" placeholder="XFER-1" required></label>
+              <label>Transfer ID<input name="transfer_id" type="text" class="input mono" placeholder="e.g. XFER-1" value="" required></label>
               <label>Date<input name="date" type="date" class="input" value="${esc(viewState.to)}" required></label>
-              <label>From Acct<input name="from_account" class="input mono" value="1100" required></label>
-              <label>To Acct<input name="to_account" class="input mono" value="2050" required></label>
-              <label>Amount<input name="amount" class="input mono" placeholder="300.00" required></label>
-              <button type="submit" class="btn btn-subtle btn-sm">Post Transfer</button>
+              <label>From Account<select name="from_account" class="input" required>${bankCardOpts}</select></label>
+              <label>To Account<select name="to_account" class="input" required>${bankCardOpts}</select></label>
+              <label>Amount<input name="amount" type="text" class="input mono" placeholder="0.00" value="" required></label>
+              <button type="submit" class="btn btn-subtle btn-sm" ${isPeriodClosed ? "disabled title=\"Period is closed\"" : ""}>Post Transfer</button>
             </form>
           </div>
         </div>
@@ -816,24 +1041,24 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           <div class="card-header"><strong>Custom Chart of Accounts</strong> ${badge(`${accounts.length} accounts`, "neutral")}</div>
           <div class="card-body">
             <form id="books-create-account-form" style="display:grid;grid-template-columns:90px 1fr 110px 110px auto;gap:8px;align-items:end;margin-bottom:10px;">
-              <label>Code<input name="code" class="input mono" placeholder="6450" required></label>
-              <label>Name<input name="name" class="input" placeholder="Shop Rent" required></label>
+              <label>Code<input name="code" type="text" class="input mono" placeholder="e.g. 6450" value="" required></label>
+              <label>Name<input name="name" type="text" class="input" placeholder="Account name" value="" required></label>
               <label>Type
                 <select name="account_type" class="input">
-                  <option value="Expense">Expense</option>
-                  <option value="Asset">Asset</option>
-                  <option value="Liability">Liability</option>
-                  <option value="Revenue">Revenue</option>
-                  <option value="Equity">Equity</option>
+                  <option value="expense">Expense</option>
+                  <option value="asset">Asset</option>
+                  <option value="liability">Liability</option>
+                  <option value="revenue">Revenue</option>
+                  <option value="equity">Equity</option>
                 </select>
               </label>
               <label>Role
                 <select name="role" class="input">
-                  <option value="Expense">Expense</option>
-                  <option value="Bank">Bank</option>
-                  <option value="CreditCard">CreditCard</option>
-                  <option value="Revenue">Revenue</option>
-                  <option value="Other">Other</option>
+                  <option value="expense">Expense</option>
+                  <option value="bank">Bank</option>
+                  <option value="credit_card">Credit Card</option>
+                  <option value="revenue">Revenue</option>
+                  <option value="other">Other</option>
                 </select>
               </label>
               <button type="submit" class="btn btn-primary btn-sm">Add</button>
@@ -866,11 +1091,18 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     `;
   }
 
-  function renderMoneyOut(snap, ccy) {
+  function renderMoneyOut(snap, ccy, { isPeriodClosed }) {
     const pos = snap.pos || [];
     const billsReport = snap.bills || { bills: [] };
     const bills = billsReport.bills || [];
     const receipts = snap.receipts || [];
+    const openPos = pos.filter((p) => p.status !== "received");
+    const poSelectHtml = openPos.length
+      ? `<select name="po_id" class="input" required>
+           <option value="">Select open PO…</option>
+           ${openPos.map((p) => `<option value="${esc(p.po_id)}">${esc(p.po_id)} · ${esc(p.part_id)} (${esc(p.vendor_name)})</option>`).join("")}
+         </select>`
+      : `<input name="po_id" type="text" class="input mono" placeholder="PO ID" value="" required>`;
 
     return `
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:var(--card-gap);margin-bottom:var(--card-gap);">
@@ -878,22 +1110,22 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           <div class="card-header"><strong>Purchase Orders &amp; FIFO Receiving</strong></div>
           <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
             <form id="books-po-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;align-items:end;">
-              <label>PO ID<input name="po_id" class="input mono" placeholder="PO1" required></label>
-              <label>Date<input name="date" type="date" class="input" value="${esc(viewState.from)}" required></label>
-              <label>Vendor ID<input name="vendor_id" class="input" value="V-PUMP" required></label>
-              <label>Vendor Name<input name="vendor_name" class="input" value="Pump Parts Co." required></label>
-              <label>Part ID<input name="part_id" class="input mono" value="PUMP-A" required></label>
-              <label>Qty<input name="quantity" class="input mono" value="12" required></label>
-              <label>Unit Price<input name="unit_price" class="input mono" value="25.00" required></label>
-              <button type="submit" class="btn btn-primary btn-sm">Create PO</button>
+              <label>PO ID<input name="po_id" type="text" class="input mono" placeholder="e.g. PO-1001" value="" required></label>
+              <label>Date<input name="date" type="date" class="input" value="${esc(viewState.to)}" required></label>
+              <label>Vendor ID<input name="vendor_id" type="text" class="input" placeholder="e.g. V-100" value="" required></label>
+              <label>Vendor Name<input name="vendor_name" type="text" class="input" placeholder="Supplier name" value="" required></label>
+              <label>Part ID<input name="part_id" type="text" class="input mono" placeholder="Part number" value="" required></label>
+              <label>Qty<input name="quantity" type="text" class="input mono" placeholder="0" value="" required></label>
+              <label>Unit Price<input name="unit_price" type="text" class="input mono" placeholder="0.00" value="" required></label>
+              <button type="submit" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled" : ""}>Create PO</button>
             </form>
             <form id="books-receive-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:8px;align-items:end;">
-              <label>Receipt ID<input name="receipt_id" class="input mono" placeholder="REC1" required></label>
-              <label>PO ID<input name="po_id" class="input mono" value="${esc(pos[0]?.po_id || "PO1")}" required></label>
-              <label>Date<input name="date" type="date" class="input" value="${esc(viewState.from)}" required></label>
-              <label>Lot ID<input name="lot_id" class="input mono" value="LOT1" required></label>
-              <label>Qty<input name="quantity" class="input mono" value="12" required></label>
-              <button type="submit" class="btn btn-subtle btn-sm">Receive Stock</button>
+              <label>Receipt ID<input name="receipt_id" type="text" class="input mono" placeholder="e.g. REC-1" value="" required></label>
+              <label>PO ID${poSelectHtml}</label>
+              <label>Date<input name="date" type="date" class="input" value="${esc(viewState.to)}" required></label>
+              <label>Lot ID<input name="lot_id" type="text" class="input mono" placeholder="e.g. LOT-01" value="" required></label>
+              <label>Qty<input name="quantity" type="text" class="input mono" placeholder="0" value="" required></label>
+              <button type="submit" class="btn btn-subtle btn-sm" ${isPeriodClosed ? "disabled" : ""}>Receive Stock</button>
             </form>
             <table class="data-table">
               <thead><tr><th>PO</th><th>Vendor</th><th>Part</th><th class="num">Recv / Ord</th><th class="num">Total</th><th>Status</th></tr></thead>
@@ -926,15 +1158,18 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           </div>
           <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
             <form id="books-bill-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;align-items:end;">
-              <label>Bill ID<input name="bill_id" class="input mono" placeholder="BILL1" required></label>
-              <label>Date<input name="date" type="date" class="input" value="${esc(viewState.from)}" required></label>
-              <label>Vendor ID<input name="vendor_id" class="input" value="V-PUMP" required></label>
-              <label>Vendor Name<input name="vendor_name" class="input" value="Pump Parts Co." required></label>
-              <label>Printed Ref<input name="printed_reference" class="input mono" placeholder="INV-2026-001" required></label>
-              <label>Receipt ID (or blank)<input name="receipt_id" class="input mono" placeholder="REC1"></label>
-              <label>Expense Acct (if no rec)<input name="offset_account" class="input mono" placeholder="6320"></label>
-              <label>Amount<input name="amount" class="input mono" placeholder="300.00" required></label>
-              <button type="submit" class="btn btn-primary btn-sm">Record Bill</button>
+              <label>Bill ID<input name="bill_id" type="text" class="input mono" placeholder="e.g. BILL-1" value="" required></label>
+              <label>Date<input name="date" type="date" class="input" value="${esc(viewState.to)}" required></label>
+              <label>Vendor ID<input name="vendor_id" type="text" class="input" placeholder="e.g. V-100" value="" required></label>
+              <label>Vendor Name<input name="vendor_name" type="text" class="input" placeholder="Supplier name" value="" required></label>
+              <label>Printed Ref<input name="printed_reference" type="text" class="input mono" placeholder="Vendor invoice #" value="" required></label>
+              <label>Receipt ID (optional)
+                <input name="receipt_id" type="text" class="input mono" list="books-goods-receipts" placeholder="PO receipt ID" value="">
+                <datalist id="books-goods-receipts">${(snap.dashboard?.goods_receipts || []).map((gr) => `<option value="${esc(gr.receipt_id)}"></option>`).join("")}</datalist>
+              </label>
+              <label>Expense Acct (if no rec)<input name="offset_account" type="text" class="input mono" placeholder="e.g. 6320" value=""></label>
+              <label>Amount<input name="amount" type="text" class="input mono" placeholder="0.00" value="" required></label>
+              <button type="submit" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled" : ""}>Record Bill</button>
             </form>
             <table class="data-table">
               <thead><tr><th>Ref / Vendor</th><th class="num">Total</th><th class="num">Open</th><th>Status</th><th>Pay</th></tr></thead>
@@ -950,10 +1185,10 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                             <td>${badge(b.status, booksTone(b.status))}</td>
                             <td>
                               ${
-                                toNum(b.open_amount, 0) > 0
+                                toNum(b.open_amount, 0) > 1e-6 && !isPeriodClosed
                                   ? `<button type="button" class="btn btn-subtle btn-sm" data-pay-bill="${esc(b.internal_bill_id || b.bill_id)}" data-vendor="${esc(b.vendor_id)}" data-amount="${esc(b.open_amount)}" data-acct="1100">Bank</button>
                                      <button type="button" class="btn btn-subtle btn-sm" data-pay-bill="${esc(b.internal_bill_id || b.bill_id)}" data-vendor="${esc(b.vendor_id)}" data-amount="${esc(b.open_amount)}" data-acct="2050">Card</button>`
-                                  : "—"
+                                  : `<span class="muted">${toNum(b.open_amount, 0) <= 1e-6 ? "Paid" : "Closed period"}</span>`
                               }
                             </td>
                           </tr>`,
@@ -973,11 +1208,11 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           <div class="card-body" style="display:flex;flex-direction:column;gap:10px;">
             <form id="books-receipt-form" style="display:flex;flex-direction:column;gap:8px;">
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-                <label>Filename<input name="filename" class="input" value="hardware-receipt.txt" required></label>
+                <label>Filename<input name="filename" type="text" class="input" placeholder="e.g. receipt.txt" value="" required></label>
                 <label>Or Upload File<input id="books-receipt-file" type="file" class="input"></label>
               </div>
               <label>Receipt Text / OCR Extract
-                <textarea name="raw_text" class="input mono" rows="3" placeholder="Vendor: Hardware Supply Co.&#10;Date: 2026-06-14&#10;Subtotal: 80.00&#10;Tax: 6.40&#10;Total: 86.40"></textarea>
+                <textarea name="raw_text" class="input mono" rows="3" placeholder="Paste receipt text or upload a file…"></textarea>
               </label>
               <div><button type="submit" class="btn btn-primary btn-sm">Capture &amp; Extract Receipt</button></div>
             </form>
@@ -998,9 +1233,9 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                             <td>${badge(r.status, booksTone(r.status))}</td>
                             <td>
                               ${
-                                r.status !== "approved"
-                                  ? `<button type="button" class="btn btn-primary btn-sm" data-approve-receipt="${esc(r.receipt_id)}" data-cat="${esc(r.extracted?.suggested_category || "6320")}" data-amt="${esc(r.extracted?.total || "10.00")}">Approve &amp; Post</button>`
-                                  : `<span class="mono muted">${esc(r.linked_journal_id || "linked")}</span>`
+                                r.status !== "approved" && !isPeriodClosed
+                                  ? `<button type="button" class="btn btn-primary btn-sm" data-approve-receipt="${esc(r.receipt_id)}" data-cat="${esc(r.extracted?.suggested_category || "6320")}" data-amt="${esc(r.extracted?.total || "")}">Approve &amp; Post</button>`
+                                  : `<span class="mono muted">${esc(r.linked_journal_id || (isPeriodClosed ? "Closed period" : "linked"))}</span>`
                               }
                             </td>
                           </tr>`,
@@ -1020,18 +1255,18 @@ export async function renderBooks(container, ctx, isStale = () => false) {
               Gross wages, employer taxes, and withholdings are imported from your external payroll provider register (no live tax filings or direct-deposit runs).
             </p>
             <form id="books-payroll-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;align-items:end;">
-              <label>Batch ID<input name="batch_id" class="input mono" value="PR-2026-06" required></label>
+              <label>Batch ID<input name="batch_id" type="text" class="input mono" placeholder="e.g. PR-001" value="" required></label>
               <label>Pay Date<input name="posting_date" type="date" class="input" value="${esc(viewState.to)}" required></label>
-              <label>Gross Wages<input name="gross_wages" class="input mono" value="2000.00" required></label>
-              <label>Employer Tax<input name="employer_taxes" class="input mono" value="180.00" required></label>
-              <label>Withholdings<input name="employee_withholdings" class="input mono" value="320.00" required></label>
-              <button type="submit" class="btn btn-primary btn-sm">Import Payroll</button>
+              <label>Gross Wages<input name="gross_wages" type="text" class="input mono" placeholder="0.00" value="" required></label>
+              <label>Employer Tax<input name="employer_taxes" type="text" class="input mono" placeholder="0.00" value="" required></label>
+              <label>Withholdings<input name="employee_withholdings" type="text" class="input mono" placeholder="0.00" value="" required></label>
+              <button type="submit" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled" : ""}>Import Payroll</button>
             </form>
             ${
               viewState.lastPayroll
                 ? `<div class="banner banner-info" style="margin-top:10px;">
                      <div>Payroll <strong>${esc(viewState.lastPayroll.batch_id)}</strong> (${esc(viewState.lastPayroll.provider_name)}): Net Pay ${moneyCell(viewState.lastPayroll.total_net_pay, ccy)} · Tax Remittance ${moneyCell(viewState.lastPayroll.total_tax_remittance, ccy)}</div>
-                     <button type="button" class="btn btn-subtle btn-sm" data-reverse-payroll="${esc(viewState.lastPayroll.batch_id)}">Reverse Batch</button>
+                     <button type="button" class="btn btn-subtle btn-sm" data-reverse-payroll="${esc(viewState.lastPayroll.batch_id)}" ${isPeriodClosed ? "disabled" : ""}>Reverse Batch</button>
                    </div>`
                 : ""
             }
@@ -1041,12 +1276,72 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     `;
   }
 
-  function renderMoneyIn(snap, ccy) {
+  function renderMoneyIn(snap, ccy, { isPeriodClosed }) {
     const invReport = snap.invoices || { invoices: [] };
     const invoices = invReport.invoices || [];
     const estimates = snap.estimates || [];
+    const builds = snap.builds || [];
+    const shipments = snap.shipments || [];
+
+    const woSelectHtml = builds.length
+      ? `<select name="work_order_id" class="input" required>
+           <option value="">Select built work order…</option>
+           ${builds
+             .map(
+               (b) =>
+                 `<option value="${esc(b.work_order_id)}">${esc(b.work_order_id)} · ${esc(b.finished_part)} (${esc(b.revision)}, ${esc(fmtQty(b.units_built))} built)</option>`,
+             )
+             .join("")}
+         </select>`
+      : `<input name="work_order_id" type="text" class="input mono" placeholder="Work order ID" value="" required>`;
+
+    const shipmentSelectHtml = `<select name="shipment_id" class="input">
+      <option value="">No linked shipment (direct / service)</option>
+      ${shipments
+        .map(
+          (s) =>
+            `<option value="${esc(s.shipment_id)}" data-part="${esc(s.finished_part)}" data-units="${esc(s.units_shipped)}">${esc(s.shipment_id)} · ${esc(s.work_order_id)} · ${esc(s.finished_part)} (${esc(fmtQty(s.units_shipped))} shipped)</option>`,
+        )
+        .join("")}
+    </select>`;
 
     return `
+      <div class="card" style="margin-bottom: var(--card-gap);">
+        <div class="card-header"><strong>Ship Built Goods (FIFO COGS)</strong> ${badge(`${shipments.length} shipment${shipments.length === 1 ? "" : "s"}`, "neutral")}</div>
+        <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
+          <form id="books-shipment-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px;align-items:end;">
+            <label>Shipment ID<input name="shipment_id" type="text" class="input mono" placeholder="e.g. SHIP-001" value="" required></label>
+            <label>Built Work Order${woSelectHtml}</label>
+            <label>Date<input name="date" type="date" class="input" value="${esc(viewState.to)}" required></label>
+            <label>Units<input name="units" type="text" class="input mono" placeholder="0" value="" required></label>
+            <label>Serials (optional CSV)<input name="serials" type="text" class="input mono" placeholder="Optional, e.g. S01, S02" value=""></label>
+            <button type="submit" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled" : ""}>Record Shipment</button>
+          </form>
+          <table class="data-table">
+            <thead><tr><th>Shipment</th><th>Work Order</th><th>Date</th><th>Part / Rev</th><th class="num">Units</th><th class="num">COGS</th><th>Serials</th></tr></thead>
+            <tbody>
+              ${
+                shipments.length
+                  ? shipments
+                      .map(
+                        (s) => `<tr>
+                          <td class="mono">${esc(s.shipment_id)}</td>
+                          <td class="mono">${esc(s.work_order_id)}</td>
+                          <td class="mono">${esc(s.date)}</td>
+                          <td class="mono">${esc(s.finished_part)} (${esc(s.revision)})</td>
+                          <td class="num mono">${esc(fmtQty(s.units_shipped))}</td>
+                          <td class="num">${moneyCell(s.total_cogs, ccy)}</td>
+                          <td class="mono" style="font-size:0.76rem;">${esc((s.serials || []).join(", "))}</td>
+                        </tr>`,
+                      )
+                      .join("")
+                  : `<tr><td colspan="7" class="muted">No shipments recorded yet. Build finished units first, then ship them here to post FIFO COGS and link to an invoice.</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:var(--card-gap);margin-bottom:var(--card-gap);">
         <div class="card">
           <div class="card-header">
@@ -1054,16 +1349,19 @@ export async function renderBooks(container, ctx, isStale = () => false) {
             ${badge(invReport.reconciles_to_gl ? "AR == GL 1200" : "AR mismatch", invReport.reconciles_to_gl ? "pass" : "danger")}
           </div>
           <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
-            <form id="books-invoice-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;align-items:end;">
-              <label>Invoice ID<input name="invoice_id" class="input mono" placeholder="INV1" required></label>
+            <form id="books-invoice-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:8px;align-items:end;">
+              <label>Invoice ID<input name="invoice_id" type="text" class="input mono" placeholder="e.g. INV-1001" value="" required></label>
               <label>Date<input name="date" type="date" class="input" value="${esc(viewState.to)}" required></label>
-              <label>Customer<input name="customer_name" class="input" value="Riverworks Lab" required></label>
-              <label>Description<input name="description" class="input" value="Pump Mount Assembly" required></label>
-              <label>Qty<input name="quantity" class="input mono" value="8" required></label>
-              <label>Unit Price<input name="unit_price" class="input mono" value="75.00" required></label>
-              <label>Sales Tax<input name="tax_amount" class="input mono" value="48.00"></label>
-              <label style="display:inline-flex;align-items:center;gap:6px;"><input type="checkbox" name="is_service"> Service Line</label>
-              <button type="submit" class="btn btn-primary btn-sm">Create Invoice</button>
+              <label>Customer ID (optional)<input name="customer_id" type="text" class="input mono" placeholder="e.g. C-100" value=""></label>
+              <label>Customer Name<input name="customer_name" type="text" class="input" placeholder="Customer name" value="" required></label>
+              <label>Linked Shipment${shipmentSelectHtml}</label>
+              <label>Part ID (optional)<input name="part_id" type="text" class="input mono" placeholder="Part number" value=""></label>
+              <label>Description<input name="description" type="text" class="input" placeholder="Product or service" value="" required></label>
+              <label>Qty<input name="quantity" type="text" class="input mono" placeholder="1" value="" required></label>
+              <label>Unit Price<input name="unit_price" type="text" class="input mono" placeholder="0.00" value="" required></label>
+              <label>Sales Tax<input name="tax_amount" type="text" class="input mono" placeholder="0.00" value=""></label>
+              <label style="display:inline-flex;flex-direction:row;align-items:center;gap:6px;"><input type="checkbox" name="is_service"> Service Line</label>
+              <button type="submit" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled" : ""}>Create Invoice</button>
             </form>
             <table class="data-table">
               <thead><tr><th>Invoice / Customer</th><th class="num">Total</th><th class="num">Open</th><th>Status</th><th>Actions</th></tr></thead>
@@ -1071,23 +1369,33 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                 ${
                   invoices.length
                     ? invoices
-                        .map(
-                          (inv) => `<tr>
-                            <td><div class="mono">${esc(inv.invoice_id)}</div><div class="muted" style="font-size:0.78rem;">${esc(inv.customer_name)}</div></td>
-                            <td class="num">${moneyCell(inv.grand_total, ccy)}</td>
-                            <td class="num">${moneyCell(inv.open_amount, ccy)}</td>
-                            <td>${badge(inv.status, booksTone(inv.status))}</td>
-                            <td style="display:flex;gap:4px;flex-wrap:wrap;">
-                              <a class="btn btn-subtle btn-sm" target="_blank" rel="noopener" href="${esc(api.booksInvoicePdfUrl(viewState.vault, inv.invoice_id))}">PDF</a>
-                              <button type="button" class="btn btn-subtle btn-sm" data-pay-link="${esc(inv.invoice_id)}">Test Link</button>
+                        .map((inv) => {
+                          const isUnpaid = toNum(inv.open_amount, 0) > 1e-6;
+                          return `<tr>
+                            <td>
+                              <div class="mono">${esc(inv.invoice_id)}${inv.shipment_id ? ` <span class="muted">· ${esc(inv.shipment_id)}</span>` : ""}</div>
+                              <div class="muted" style="font-size:0.78rem;">${esc(inv.customer_name)}</div>
                               ${
-                                toNum(inv.open_amount, 0) > 0
-                                  ? `<button type="button" class="btn btn-primary btn-sm" data-collect-inv="${esc(inv.invoice_id)}" data-amount="${esc(inv.open_amount)}">Collect (1150)</button>`
+                                isUnpaid && inv.payment_link_url
+                                  ? `<div class="mono muted" style="font-size:0.72rem;">${esc(inv.payment_link_url)}</div>`
                                   : ""
                               }
                             </td>
-                          </tr>`,
-                        )
+                            <td class="num">${moneyCell(inv.grand_total, ccy)}</td>
+                            <td class="num">${moneyCell(inv.open_amount, ccy)}</td>
+                            <td>${badge(inv.status, booksTone(inv.status))}</td>
+                            <td style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;">
+                              <a class="btn btn-subtle btn-sm" target="_blank" rel="noopener" href="${esc(api.booksInvoicePdfUrl(viewState.vault, inv.invoice_id))}">PDF</a>
+                              ${
+                                isUnpaid && !isPeriodClosed
+                                  ? `<button type="button" class="btn btn-subtle btn-sm" data-pay-link="${esc(inv.invoice_id)}">Test Link</button>
+                                     <button type="button" class="btn btn-primary btn-sm" data-collect-inv="${esc(inv.invoice_id)}" data-amount="${esc(inv.open_amount)}" data-deposit="1150">Collect (1150)</button>
+                                     <button type="button" class="btn btn-subtle btn-sm" data-collect-inv="${esc(inv.invoice_id)}" data-amount="${esc(inv.open_amount)}" data-deposit="1100">Deposit (1100)</button>`
+                                  : `<span class="muted" style="font-size:0.78rem;">${isUnpaid ? "Closed period" : "Paid"}</span>`
+                              }
+                            </td>
+                          </tr>`;
+                        })
                         .join("")
                     : `<tr><td colspan="5" class="muted">No customer invoices yet.</td></tr>`
                 }
@@ -1100,26 +1408,23 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           <div class="card-header"><strong>Processor Payouts &amp; Storefront Settlement</strong> ${badge("Sandbox / Local", "info")}</div>
           <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
             <form id="books-payout-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;align-items:end;">
-              <label>Payout ID<input name="payout_id" class="input mono" placeholder="DEP1" required></label>
+              <label>Payout ID<input name="payout_id" type="text" class="input mono" placeholder="e.g. DEP-001" value="" required></label>
               <label>Date<input name="date" type="date" class="input" value="${esc(viewState.to)}" required></label>
-              <label>Gross<input name="gross_collected" class="input mono" value="648.00" required></label>
-              <label>Fee (6200)<input name="fee_amount" class="input mono" value="18.00" required></label>
-              <label>Net Deposit (1100)<input name="net_deposit" class="input mono" value="630.00" required></label>
-              <button type="submit" class="btn btn-primary btn-sm">Record Payout</button>
+              <label>Gross (if single)<input name="gross_collected" type="text" class="input mono" placeholder="0.00" value=""></label>
+              <label>Fee (6200)<input name="fee_amount" type="text" class="input mono" placeholder="0.00" value="" required></label>
+              <label>Net Deposit (1100)<input name="net_deposit" type="text" class="input mono" placeholder="0.00" value="" required></label>
+              <label style="grid-column:1 / -1;">Optional Grouped Charges/Refunds JSON
+                <textarea name="items_json" class="input mono" rows="2" placeholder='Optional: [{"item_id":"ch_1","kind":"charge","amount":"0.00","description":"Order"}]'></textarea>
+              </label>
+              <button type="submit" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled" : ""}>Record Payout</button>
             </form>
-            <div style="border-top:1px solid var(--line);padding-top:10px;">
-              <strong style="font-size:0.86rem;">Synthetic Grouped Storefront Payout ($24 + $36 + $24 − $24 refund − $3 fee = $57)</strong>
-              <div style="margin-top:6px;">
-                <button type="button" id="books-grouped-payout-btn" class="btn btn-subtle btn-sm">Post Grouped Payout (Idempotent)</button>
-              </div>
-            </div>
             <div style="border-top:1px solid var(--line);padding-top:10px;">
               <strong style="font-size:0.86rem;">Bounded US Sales Tax Estimator</strong>
               <form id="books-tax-quote-form" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;align-items:end;">
-                <label>State<input name="ship_to_state" class="input mono" style="width:60px;" value="NE" required></label>
-                <label>City<input name="ship_to_city" class="input" style="width:95px;" value="Omaha" required></label>
-                <label>ZIP<input name="ship_to_postal_code" class="input mono" style="width:76px;" value="68102" required></label>
-                <label>Subtotal<input name="subtotal" class="input mono" style="width:95px;" value="600.00" required></label>
+                <label>State<input name="ship_to_state" type="text" class="input mono" style="width:68px;" placeholder="e.g. NE" value="" required></label>
+                <label>City<input name="ship_to_city" type="text" class="input" style="width:110px;" placeholder="City" value="" required></label>
+                <label>ZIP<input name="ship_to_postal_code" type="text" class="input mono" style="width:82px;" placeholder="ZIP" value="" required></label>
+                <label>Subtotal<input name="subtotal" type="text" class="input mono" style="width:95px;" placeholder="0.00" value="" required></label>
                 <button type="submit" class="btn btn-subtle btn-sm">Estimate Tax</button>
               </form>
               ${
@@ -1141,11 +1446,11 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         <div class="card-header"><strong>Estimates &amp; Non-Inventory Services</strong></div>
         <div class="card-body">
           <form id="books-estimate-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:8px;align-items:end;margin-bottom:10px;">
-            <label>Estimate ID<input name="estimate_id" class="input mono" placeholder="EST-1" required></label>
-            <label>Date<input name="date" type="date" class="input" value="${esc(viewState.from)}" required></label>
-            <label>Customer<input name="customer_name" class="input" value="Northside Prototyping" required></label>
-            <label>Service Desc<input name="description" class="input" value="CAD Fixture Design" required></label>
-            <label>Amount<input name="unit_price" class="input mono" value="450.00" required></label>
+            <label>Estimate ID<input name="estimate_id" type="text" class="input mono" placeholder="e.g. EST-1001" value="" required></label>
+            <label>Date<input name="date" type="date" class="input" value="${esc(viewState.to)}" required></label>
+            <label>Customer<input name="customer_name" type="text" class="input" placeholder="Customer name" value="" required></label>
+            <label>Service Desc<input name="description" type="text" class="input" placeholder="Scope or service description" value="" required></label>
+            <label>Amount<input name="unit_price" type="text" class="input mono" placeholder="0.00" value="" required></label>
             <button type="submit" class="btn btn-primary btn-sm">Create Estimate</button>
           </form>
           <table class="data-table">
@@ -1172,13 +1477,14 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     `;
   }
 
-  function renderBanking(snap, ccy) {
+  function renderBanking(snap, ccy, { isPeriodClosed }) {
     const rec = snap.reconcile || {};
     const lines = snap.stmtLines || [];
     const outstanding = Array.isArray(rec.outstanding_book_items) ? rec.outstanding_book_items : [];
-    const bankAccounts = (snap.accounts || []).filter(
-      (a) => a.role === "Bank" || a.role === "CreditCard" || a.code === "1100" || a.code === "2050",
-    );
+    const bankAccounts = (snap.accounts || []).filter((a) => {
+      const r = normEnum(a.role);
+      return r === "bank" || r === "credit_card" || a.code === "1100" || a.code === "2050";
+    });
 
     const missingStmtExplanation =
       rec.status === "missing_statement"
@@ -1206,7 +1512,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           </div>
           <div style="display:flex;gap:6px;">
             ${
-              rec.is_reconciled && !rec.closed_reconciliation_id
+              rec.is_reconciled && !rec.closed_reconciliation_id && !isPeriodClosed
                 ? `<button type="button" id="books-lock-reconcile" class="btn btn-primary btn-sm">Complete &amp; Lock Reconciliation</button>`
                 : ""
             }
@@ -1286,12 +1592,13 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                     <option value="plaid_sandbox_fixture">Plaid Sandbox JSON</option>
                   </select>
                 </label>
-                <label>Opening<input name="opening_balance" class="input mono" value="${viewState.bankAccount === "2050" ? "0.00" : "1000.00"}" required></label>
-                <label>Closing<input name="closing_balance" class="input mono" value="${viewState.bankAccount === "2050" ? "0.00" : "1325.00"}" required></label>
+                <label>Opening<input name="opening_balance" type="text" class="input mono" placeholder="0.00" value="" required></label>
+                <label>Closing<input name="closing_balance" type="text" class="input mono" placeholder="0.00" value="" required></label>
                 <label>Period End<input name="period_end" type="date" class="input" value="${esc(viewState.to)}" required></label>
               </div>
+              <label>Upload Statement File (optional)<input id="books-stmt-file" type="file" class="input"></label>
               <label>Statement Content (re-importing exact file safely skips duplicates)
-                <textarea name="raw_content" class="input mono" rows="4">${esc(viewState.bankAccount === "2050" ? PUMP_SHOP_CARD_CSV : PUMP_SHOP_CHECKING_CSV)}</textarea>
+                <textarea name="raw_content" class="input mono" rows="4" placeholder="date,id,description,amount&#10;YYYY-MM-DD,REF1,Description,-10.00"></textarea>
               </label>
               <div><button type="submit" class="btn btn-primary btn-sm">Import Statement</button></div>
             </form>
@@ -1312,9 +1619,26 @@ export async function renderBooks(container, ctx, isStale = () => false) {
                           const attId = l.source_attachment_id || l.attachment_id;
                           let actionHtml = `<span class="mono muted">${esc(l.matched_journal_id || "—")}</span>`;
                           if (l.status === "unmatched") {
-                            actionHtml = cand
-                              ? `<button type="button" class="btn btn-primary btn-sm" data-match-line="${esc(l.line_id)}" data-je="${esc(cand.journal_entry_id)}">Match ${esc(cand.reference || cand.journal_entry_id)}</button>`
-                              : `<button type="button" class="btn btn-subtle btn-sm" data-post-line="${esc(l.line_id)}" data-cat="6210">Post Fee (6210) &amp; Match</button>`;
+                            if (isPeriodClosed) {
+                              actionHtml = `<span class="muted">Closed period</span>`;
+                            } else {
+                              const catOptions = (snap.accounts || [])
+                                .filter((a) => {
+                                  const t = normEnum(a.account_type);
+                                  return a.active && (t === "expense" || t === "revenue");
+                                })
+                                .map(
+                                  (a) =>
+                                    `<option value="${esc(a.code)}" ${a.code === "6210" ? "selected" : ""}>${esc(a.code)} · ${esc(a.name)}</option>`,
+                                )
+                                .join("");
+                              actionHtml = cand
+                                ? `<button type="button" class="btn btn-primary btn-sm" data-match-line="${esc(l.line_id)}" data-je="${esc(cand.journal_entry_id)}">Match ${esc(cand.reference || cand.journal_entry_id)}</button>`
+                                : `<div style="display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap;">
+                                     <select class="input" style="width:auto;min-height:28px;padding:2px 6px;" data-line-cat-select="${esc(l.line_id)}">${catOptions || '<option value="6210">6210 · Bank Fees</option>'}</select>
+                                     <button type="button" class="btn btn-subtle btn-sm" data-post-line="${esc(l.line_id)}">Post &amp; Match</button>
+                                   </div>`;
+                            }
                           }
                           return `<tr>
                             <td class="mono">${esc(l.date)}<div class="muted" style="font-size:0.75rem;">${esc(l.external_id || "")}</div></td>
@@ -1338,36 +1662,110 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     `;
   }
 
-  function renderBuildsAndClose(snap, ccy) {
+  function renderBuildsAndClose(snap, ccy, { isPeriodClosed, periodStatus, activeYm }) {
     const builds = snap.builds || [];
     const positions = snap.stock?.positions || [];
     const quotes = snap.quotes || [];
+    const marginTraces = Array.isArray(snap.dashboard?.margin_traces) ? snap.dashboard.margin_traces : [];
+
+    const baselineSelectHtml = builds.length
+      ? `<select name="baseline_work_order_id" class="input" required>
+           ${builds.length > 1 ? `<option value="">Select build…</option>` : ""}
+           ${builds.map((b) => `<option value="${esc(b.work_order_id)}">${esc(b.work_order_id)} · ${esc(b.finished_part)} (${esc(b.revision)})</option>`).join("")}
+         </select>`
+      : `<input name="baseline_work_order_id" type="text" class="input mono" placeholder="Work order ID" value="" required>`;
+
+    const rawPositions = positions.filter((p) => String(p.inventory_class || "").toLowerCase().includes("raw"));
+    const rawPartList = [...new Set(rawPositions.map((p) => p.part_id).filter(Boolean))];
+    const rawLotList = [...new Set(rawPositions.map((p) => p.lot_id).filter(Boolean))];
 
     return `
+      <div class="card" style="margin-bottom: var(--card-gap);">
+        <div class="card-header"><strong>Record Production Build (Issue Raw Lot → Serialized Finished Goods)</strong></div>
+        <div class="card-body">
+          <form id="books-build-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:8px;align-items:end;">
+            <label>Work Order ID<input name="work_order_id" type="text" class="input mono" placeholder="e.g. WO-001" value="" required></label>
+            <label>Date<input name="date" type="date" class="input" value="${esc(viewState.to)}" required></label>
+            <label>Component Part
+              <input name="component_part" type="text" class="input mono" list="books-raw-parts" placeholder="Raw part ID" value="" required>
+              <datalist id="books-raw-parts">${rawPartList.map((p) => `<option value="${esc(p)}"></option>`).join("")}</datalist>
+            </label>
+            <label>Component Lot
+              <input name="component_lot" type="text" class="input mono" list="books-raw-lots" placeholder="Received lot ID" value="" required>
+              <datalist id="books-raw-lots">${rawLotList.map((l) => `<option value="${esc(l)}"></option>`).join("")}</datalist>
+            </label>
+            <label>Finished Part<input name="finished_part" type="text" class="input mono" placeholder="Assembly part ID" value="" required></label>
+            <label>Revision<input name="revision" type="text" class="input mono" placeholder="e.g. R1" value="" required></label>
+            <label>Units<input name="units" type="text" class="input mono" placeholder="0" value="" required></label>
+            <label>Comp Qty / Unit<input name="component_qty_per_unit" type="text" class="input mono" placeholder="1" value=""></label>
+            <label>Serials (CSV)<input name="serials" type="text" class="input mono" placeholder="e.g. S01, S02" value="" required></label>
+            <button type="submit" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled" : ""}>Record Build</button>
+          </form>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom: var(--card-gap);">
+        <div class="card-header">
+          <strong>Per-Build Revenue, Cost &amp; Gross Profit (Margin Traces)</strong>
+          ${badge(`${marginTraces.length} build${marginTraces.length === 1 ? "" : "s"}`, "info")}
+        </div>
+        <div class="card-body">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Work Order / Rev</th>
+                <th>Part / Lot / Serials</th>
+                <th class="num">Built / Shipped</th>
+                <th class="num">Unit Cost</th>
+                <th class="num">Actual COGS</th>
+                <th class="num">Invoiced Revenue</th>
+                <th class="num">Gross Profit</th>
+                <th class="num">Margin</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                marginTraces.length
+                  ? marginTraces
+                      .map((tr) => {
+                        const gpNum = toNum(tr.gross_profit, 0);
+                        const marginTone = gpNum > 0 ? "pass" : gpNum < 0 ? "danger" : "neutral";
+                        return `<tr>
+                          <td>
+                            <div class="mono"><strong>${esc(tr.work_order_id)}</strong></div>
+                            <div class="muted" style="font-size:0.78rem;">Rev ${esc(tr.revision)}</div>
+                          </td>
+                          <td>
+                            <div class="mono">${esc(tr.finished_part)} ← ${esc(tr.component_part)} (${esc(tr.component_lot)})</div>
+                            <div class="muted mono" style="font-size:0.75rem;">${esc((tr.serials || []).join(", "))}</div>
+                          </td>
+                          <td class="num mono">${esc(fmtQty(tr.units_built))} / ${esc(fmtQty(tr.units_shipped))}</td>
+                          <td class="num">${moneyCell(tr.actual_unit_cost, ccy)}</td>
+                          <td class="num">${moneyCell(tr.actual_cogs, ccy)}</td>
+                          <td class="num">
+                            ${moneyCell(tr.invoiced_revenue, ccy)}
+                            ${
+                              Array.isArray(tr.invoice_ids) && tr.invoice_ids.length
+                                ? `<div class="muted mono" style="font-size:0.74rem;">${esc(tr.invoice_ids.join(", "))}</div>`
+                                : ""
+                            }
+                          </td>
+                          <td class="num"><strong>${moneyCell(tr.gross_profit, ccy)}</strong></td>
+                          <td class="num">${tr.gross_margin_pct ? badge(fmtMarginPct(tr.gross_margin_pct), marginTone) : "—"}</td>
+                        </tr>`;
+                      })
+                      .join("")
+                  : `<tr><td colspan="8" class="muted">No build-to-sale margin traces recorded in this vault yet.</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:var(--card-gap);margin-bottom:var(--card-gap);">
         <div class="card">
-          <div class="card-header"><strong>Builds &amp; Serialized Stock (FIFO)</strong> ${badge(snap.stock?.reconciles_to_gl ? "Stock == GL" : "mismatch", snap.stock?.reconciles_to_gl ? "pass" : "danger")}</div>
+          <div class="card-header"><strong>On-Hand Inventory &amp; FIFO Valuation</strong> ${badge(snap.stock?.reconciles_to_gl ? "Stock == GL" : "mismatch", snap.stock?.reconciles_to_gl ? "pass" : "danger")}</div>
           <div class="card-body">
-            <table class="data-table" style="margin-bottom:10px;">
-              <thead><tr><th>Work Order</th><th>Part / Rev</th><th class="num">Units</th><th class="num">Actual Unit Cost</th><th>Serials</th></tr></thead>
-              <tbody>
-                ${
-                  builds.length
-                    ? builds
-                        .map(
-                          (b) => `<tr>
-                            <td class="mono">${esc(b.work_order_id)}</td>
-                            <td class="mono">${esc(b.finished_part)} (${esc(b.revision)})</td>
-                            <td class="num mono">${esc(fmtQty(b.units_built))}</td>
-                            <td class="num">${moneyCell(b.actual_unit_cost, ccy)}</td>
-                            <td class="mono" style="font-size:0.78rem;">${esc((b.serials || []).join(", "))}</td>
-                          </tr>`,
-                        )
-                        .join("")
-                    : `<tr><td colspan="5" class="muted">No builds recorded yet.</td></tr>`
-                }
-              </tbody>
-            </table>
             <table class="data-table">
               <thead><tr><th>On-Hand Part</th><th>Class / Lot</th><th class="num">Qty</th><th class="num">FIFO Value</th></tr></thead>
               <tbody>
@@ -1394,12 +1792,12 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           <div class="card-header"><strong>Isolated Future Supplier Quote (Non-GL)</strong> ${badge("Zero Prior-Month Change", "pass")}</div>
           <div class="card-body">
             <form id="books-quote-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;align-items:end;margin-bottom:10px;">
-              <label>Quote Date<input name="date" type="date" class="input" value="2026-07-01" required></label>
-              <label>Baseline WO<input name="baseline_work_order_id" class="input mono" value="${esc(builds[0]?.work_order_id || "WO1")}" required></label>
-              <label>Proposed Rev<input name="proposed_revision" class="input mono" value="R2" required></label>
-              <label>Proposed Part<input name="proposed_part_id" class="input mono" value="PUMP-B" required></label>
-              <label>Next Run Units<input name="planned_units" class="input mono" value="8" required></label>
-              <label>Quoted Unit Cost<input name="proposed_unit_price" class="input mono" value="22.00" required></label>
+              <label>Quote Date<input name="date" type="date" class="input" value="${esc(nextMonthFirstDay(viewState.to))}" required></label>
+              <label>Baseline Build${baselineSelectHtml}</label>
+              <label>Proposed Rev<input name="proposed_revision" type="text" class="input mono" placeholder="e.g. R2" value="" required></label>
+              <label>Proposed Part<input name="proposed_part_id" type="text" class="input mono" placeholder="Part ID" value="" required></label>
+              <label>Next Run Units<input name="planned_units" type="text" class="input mono" placeholder="0" value="" required></label>
+              <label>Quoted Unit Cost<input name="proposed_unit_price" type="text" class="input mono" placeholder="0.00" value="" required></label>
               <button type="submit" class="btn btn-primary btn-sm">Compare Quote</button>
             </form>
             ${
@@ -1424,10 +1822,15 @@ export async function renderBooks(container, ctx, isStale = () => false) {
       </div>
 
       <div class="card">
-        <div class="card-header"><strong>Month Close, Accountant Package &amp; Portable Vault Restore</strong></div>
+        <div class="card-header">
+          <strong>Month Close, Accountant Package &amp; Portable Vault Restore</strong>
+          ${badge(`Period ${activeYm}: ${humanStatusLabel(periodStatus)}`, booksTone(periodStatus))}
+        </div>
         <div class="card-body" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;">
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
-            <button type="button" id="books-close-month-btn" class="btn btn-primary btn-sm">Close Month (${esc(viewState.to.slice(0, 7))})</button>
+            <button type="button" id="books-close-month-btn" class="btn btn-primary btn-sm" ${isPeriodClosed ? "disabled" : ""}>
+              ${isPeriodClosed ? `Month Closed (${esc(activeYm)})` : `Close Month (${esc(activeYm)})`}
+            </button>
             <button type="button" id="books-export-acct-btn" class="btn btn-subtle btn-sm">Export Accountant Package</button>
             <button type="button" id="books-export-restore-btn" class="btn btn-subtle btn-sm">Backup &amp; Verify Restore in Fresh Vault</button>
             <a class="btn btn-subtle btn-sm" href="${esc(api.booksVaultDownloadUrl(viewState.vault))}" download>Download .tar.gz Backup</a>
@@ -1445,7 +1848,13 @@ export async function renderBooks(container, ctx, isStale = () => false) {
   function bindEvents(vaults, snap) {
     container.querySelector("#books-vault-select")?.addEventListener("change", (e) => {
       viewState.vault = e.target.value;
+      // Require fresh owner confirmation after every company switch.
+      viewState.confirmed = false;
       viewState.lastError = null;
+      viewState.lastNotice = null;
+      viewState.taxQuote = null;
+      viewState.lastExport = null;
+      viewState.lastPayroll = null;
       refresh();
     });
     container.querySelector("#books-toggle-create")?.addEventListener("click", () => {
@@ -1455,9 +1864,13 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     });
     container.querySelector("#books-owner-confirm")?.addEventListener("change", (e) => {
       viewState.confirmed = Boolean(e.target.checked);
+      if (viewState.confirmed) {
+        const bar = container.querySelector("#books-signoff-bar");
+        bar?.classList?.remove("books-signoff-highlight");
+      }
     });
     container.querySelector("#books-run-sample")?.addEventListener("click", () => {
-      runGuidedPumpShopMonth();
+      runSeparateFictionalSampleCompany();
     });
     container.querySelectorAll("[data-books-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1465,12 +1878,28 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         refresh();
       });
     });
+    container.querySelector("#books-period-jump")?.addEventListener("change", (e) => {
+      const ym = String(e.target.value || "");
+      if (/^\d{4}-\d{2}$/.test(ym)) {
+        const [y, m] = ym.split("-").map(Number);
+        const r = monthRange(y, m);
+        viewState.from = r.from;
+        viewState.to = r.to;
+        viewState.autoPeriodNote = "";
+        if (viewState.vault) viewState.manualDateVaults.add(viewState.vault);
+        refresh();
+      }
+    });
     container.querySelector("#books-from")?.addEventListener("change", (e) => {
       viewState.from = e.target.value;
+      viewState.autoPeriodNote = "";
+      if (viewState.vault) viewState.manualDateVaults.add(viewState.vault);
       refresh();
     });
     container.querySelector("#books-to")?.addEventListener("change", (e) => {
       viewState.to = e.target.value;
+      viewState.autoPeriodNote = "";
+      if (viewState.vault) viewState.manualDateVaults.add(viewState.vault);
       refresh();
     });
     container.querySelector("#books-basis")?.addEventListener("change", (e) => {
@@ -1487,7 +1916,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
       e.preventDefault();
       const fd = new FormData(e.target);
       const slug = String(fd.get("vault") || "").trim();
-      const res = await runMutation(
+      await runMutation(
         "books.vault.create",
         {
           vault: slug,
@@ -1499,24 +1928,27 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           country_iso2: "US",
         },
         `Created private vault '${slug}'`,
+        {
+          resetVaultAfter: true,
+          onSuccess: () => {
+            viewState.vault = slug;
+            viewState.showCreateVault = false;
+            viewState.manualDateVaults.delete(slug);
+          },
+        },
       );
-      if (res) {
-        viewState.vault = slug;
-        viewState.showCreateVault = false;
-        await refresh();
-      }
     });
 
     // Opening Balance
     container.querySelector("#books-opening-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
-      const amt = String(fd.get("amount") || "0").trim();
+      const amt = String(fd.get("amount") || "").trim();
       await runMutation(
         "books.opening.record",
         {
           vault: viewState.vault,
-          entry_id: String(fd.get("entry_id") || "OPEN-1").trim(),
+          entry_id: String(fd.get("entry_id") || "").trim(),
           date: String(fd.get("date") || viewState.from),
           memo: "Opening checking cash",
           lines: [
@@ -1538,9 +1970,9 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           vault: viewState.vault,
           transfer_id: String(fd.get("transfer_id") || "").trim(),
           date: String(fd.get("date") || viewState.to),
-          from_account: String(fd.get("from_account") || "1100").trim(),
-          to_account: String(fd.get("to_account") || "2050").trim(),
-          amount: String(fd.get("amount") || "0").trim(),
+          from_account: String(fd.get("from_account") || "").trim(),
+          to_account: String(fd.get("to_account") || "").trim(),
+          amount: String(fd.get("amount") || "").trim(),
           memo: "Owner account transfer",
         },
         "Recorded transfer",
@@ -1557,8 +1989,8 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           vault: viewState.vault,
           code: String(fd.get("code") || "").trim(),
           name: String(fd.get("name") || "").trim(),
-          account_type: String(fd.get("account_type") || "Expense"),
-          role: String(fd.get("role") || "Expense"),
+          account_type: String(fd.get("account_type") || "expense"),
+          role: String(fd.get("role") || "expense"),
         },
         "Added custom account",
       );
@@ -1586,13 +2018,13 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         {
           vault: viewState.vault,
           po_id: String(fd.get("po_id") || "").trim(),
-          date: String(fd.get("date") || viewState.from),
+          date: String(fd.get("date") || viewState.to),
           vendor_id: String(fd.get("vendor_id") || "").trim(),
           vendor_name: String(fd.get("vendor_name") || "").trim(),
           part_id: String(fd.get("part_id") || "").trim(),
           description: `Purchase ${fd.get("part_id")}`,
-          quantity: String(fd.get("quantity") || "1"),
-          unit_price: String(fd.get("unit_price") || "0"),
+          quantity: String(fd.get("quantity") || "").trim(),
+          unit_price: String(fd.get("unit_price") || "").trim(),
         },
         "Created purchase order",
       );
@@ -1606,9 +2038,9 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           vault: viewState.vault,
           receipt_id: String(fd.get("receipt_id") || "").trim(),
           po_id: String(fd.get("po_id") || "").trim(),
-          date: String(fd.get("date") || viewState.from),
-          lot_id: String(fd.get("lot_id") || "LOT1").trim(),
-          quantity: String(fd.get("quantity") || "1"),
+          date: String(fd.get("date") || viewState.to),
+          lot_id: String(fd.get("lot_id") || "").trim(),
+          quantity: String(fd.get("quantity") || "").trim(),
         },
         "Received inventory lot",
       );
@@ -1623,14 +2055,14 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         {
           vault: viewState.vault,
           bill_id: String(fd.get("bill_id") || "").trim(),
-          date: String(fd.get("date") || viewState.from),
+          date: String(fd.get("date") || viewState.to),
           vendor_id: String(fd.get("vendor_id") || "").trim(),
           vendor_name: String(fd.get("vendor_name") || "").trim(),
           printed_reference: String(fd.get("printed_reference") || "").trim(),
           receipt_id: recId || null,
           offset_account: recId ? null : offAcct || "6320",
           description: "Vendor bill",
-          amount: String(fd.get("amount") || "0"),
+          amount: String(fd.get("amount") || "").trim(),
         },
         "Recorded vendor bill",
       );
@@ -1672,7 +2104,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         "books.receipts.ingest",
         {
           vault: viewState.vault,
-          filename: String(fd.get("filename") || "receipt.txt").trim(),
+          filename: String(fd.get("filename") || "").trim(),
           mime_type: "text/plain",
           raw_text: rawText,
           search_statement_account: viewState.bankAccount,
@@ -1704,7 +2136,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
       const wht = toNum(fd.get("employee_withholdings"), 0);
       const net = Math.max(0, gross - wht).toFixed(2);
       const payDate = String(fd.get("posting_date") || viewState.to);
-      const res = await runMutation(
+      await runMutation(
         "books.payroll.import",
         {
           vault: viewState.vault,
@@ -1717,20 +2149,21 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           lines: [
             {
               cost_center: "OPS",
-              gross_wages: String(fd.get("gross_wages") || "0"),
-              employer_taxes: String(fd.get("employer_taxes") || "0"),
-              employee_withholdings: String(fd.get("employee_withholdings") || "0"),
+              gross_wages: String(fd.get("gross_wages") || "").trim(),
+              employer_taxes: String(fd.get("employer_taxes") || "").trim(),
+              employee_withholdings: String(fd.get("employee_withholdings") || "").trim(),
               net_pay: net,
             },
           ],
           tax_remittance_date: payDate,
         },
         "Imported external payroll register",
+        {
+          onSuccess: (res) => {
+            viewState.lastPayroll = res;
+          },
+        },
       );
-      if (res) {
-        viewState.lastPayroll = res;
-        await refresh();
-      }
     });
     container.querySelectorAll("[data-reverse-payroll]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1746,28 +2179,97 @@ export async function renderBooks(container, ctx, isStale = () => false) {
       });
     });
 
-    // Invoices, Estimates, Collection, Payout, Tax Quote
+    // Record Build (WO), Record Shipment, Invoices, Estimates, Collection, Payout, Tax Quote
+    container.querySelector("#books-build-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const serials = String(fd.get("serials") || "")
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await runMutation(
+        "books.builds.record",
+        {
+          vault: viewState.vault,
+          work_order_id: String(fd.get("work_order_id") || "").trim(),
+          date: String(fd.get("date") || viewState.to),
+          component_part: String(fd.get("component_part") || "").trim(),
+          component_lot: String(fd.get("component_lot") || "").trim(),
+          finished_part: String(fd.get("finished_part") || "").trim(),
+          revision: String(fd.get("revision") || "").trim(),
+          units: String(fd.get("units") || "").trim(),
+          component_qty_per_unit: String(fd.get("component_qty_per_unit") || "1").trim() || "1",
+          serials,
+        },
+        "Recorded production build",
+      );
+    });
+    container.querySelector("#books-shipment-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const serialsRaw = String(fd.get("serials") || "").trim();
+      const serials = serialsRaw
+        ? serialsRaw
+            .split(/[\s,;]+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+      const payload = {
+        vault: viewState.vault,
+        shipment_id: String(fd.get("shipment_id") || "").trim(),
+        work_order_id: String(fd.get("work_order_id") || "").trim(),
+        date: String(fd.get("date") || viewState.to),
+        units: String(fd.get("units") || "").trim(),
+      };
+      if (serials.length) {
+        payload.serials = serials;
+      }
+      await runMutation("books.shipments.record", payload, "Recorded shipment & FIFO COGS");
+    });
+    container
+      .querySelector('#books-invoice-form select[name="shipment_id"]')
+      ?.addEventListener("change", (e) => {
+        const opt = e.target.selectedOptions?.[0];
+        const form = e.target.closest("form");
+        if (!opt || !form || !opt.value) return;
+        const partInput = form.querySelector('input[name="part_id"]');
+        const qtyInput = form.querySelector('input[name="quantity"]');
+        if (partInput && !partInput.value.trim() && opt.dataset.part) {
+          partInput.value = opt.dataset.part;
+        }
+        if (qtyInput && !qtyInput.value.trim() && opt.dataset.units) {
+          qtyInput.value = opt.dataset.units;
+        }
+      });
     container.querySelector("#books-invoice-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
+      const custName = String(fd.get("customer_name") || "").trim();
+      const explicitCustId = String(fd.get("customer_id") || "").trim();
+      const custId =
+        explicitCustId || `C-${custName.replace(/[^A-Za-z0-9]/g, "").slice(0, 12).toUpperCase() || "CUST"}`;
+      const shipmentId = String(fd.get("shipment_id") || "").trim() || null;
+      const isService = Boolean(fd.get("is_service"));
+      const partId = isService ? "" : String(fd.get("part_id") || "").trim();
       await runMutation(
         "books.invoices.create",
         {
           vault: viewState.vault,
           invoice_id: String(fd.get("invoice_id") || "").trim(),
           date: String(fd.get("date") || viewState.to),
-          customer_id: "C-OWNER",
-          customer_name: String(fd.get("customer_name") || "").trim(),
+          customer_id: custId,
+          customer_name: custName,
+          shipment_id: shipmentId,
           lines: [
             {
-              part_id: fd.get("is_service") ? "" : "MOUNT-ASSY",
-              description: String(fd.get("description") || "Item").trim(),
-              quantity: String(fd.get("quantity") || "1"),
-              unit_price: String(fd.get("unit_price") || "0"),
-              is_service: Boolean(fd.get("is_service")),
+              part_id: partId,
+              description: String(fd.get("description") || "").trim(),
+              quantity: String(fd.get("quantity") || "").trim(),
+              unit_price: String(fd.get("unit_price") || "").trim(),
+              is_service: isService,
             },
           ],
-          tax_amount: String(fd.get("tax_amount") || "0"),
+          tax_amount: String(fd.get("tax_amount") || "0").trim() || "0",
           tax_note: "Illustrative tax (verify jurisdiction filing separately)",
         },
         "Created customer invoice",
@@ -1784,6 +2286,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     });
     container.querySelectorAll("[data-collect-inv]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        const depositAcct = btn.dataset.deposit || "1150";
         runMutation(
           "books.payments.collect",
           {
@@ -1792,95 +2295,89 @@ export async function renderBooks(container, ctx, isStale = () => false) {
             invoice_id: btn.dataset.collectInv,
             date: viewState.to,
             amount: btn.dataset.amount,
-            deposit_account: "1150",
+            deposit_account: depositAcct,
             reference: `Payment ${btn.dataset.collectInv}`,
           },
-          `Collected ${btn.dataset.collectInv} into processor clearing`,
+          `Collected ${btn.dataset.collectInv} into ${depositAcct}`,
         );
       });
     });
     container.querySelector("#books-payout-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
-      await runMutation(
-        "books.payments.payout",
-        {
-          vault: viewState.vault,
-          payout_id: String(fd.get("payout_id") || "").trim(),
-          date: String(fd.get("date") || viewState.to),
-          bank_account: "1100",
-          processor_account: "1150",
-          fee_account: "6200",
-          gross_collected: String(fd.get("gross_collected") || "0"),
-          fee_amount: String(fd.get("fee_amount") || "0"),
-          net_deposit: String(fd.get("net_deposit") || "0"),
-          reference: "Processor payout",
-        },
-        "Recorded processor payout",
-      );
-    });
-    container.querySelector("#books-grouped-payout-btn")?.addEventListener("click", () => {
-      runMutation(
-        "books.payments.payout",
-        {
-          vault: viewState.vault,
-          payout_id: "STR-POUT-GROUPED",
-          date: viewState.to,
-          bank_account: "1100",
-          processor_account: "1150",
-          fee_account: "6200",
-          items: [
-            { item_id: "ch_1", kind: "charge", amount: "24.00", description: "Book A" },
-            { item_id: "ch_2", kind: "charge", amount: "36.00", description: "Paired Offer" },
-            { item_id: "ch_3", kind: "charge", amount: "24.00", description: "Book B" },
-            { item_id: "re_1", kind: "refund", amount: "24.00", description: "Refund Book B" },
-          ],
-          direct_revenue_account: "4000",
-          fee_amount: "3.00",
-          net_deposit: "57.00",
-          reference: "Synthetic grouped payout",
-        },
-        "Recorded grouped storefront payout ($57 net)",
-      );
+      const itemsRaw = String(fd.get("items_json") || "").trim();
+      let items = [];
+      if (itemsRaw) {
+        try {
+          const parsed = JSON.parse(itemsRaw);
+          if (!Array.isArray(parsed)) throw new Error("Grouped items JSON must be an array");
+          items = parsed;
+        } catch (parseErr) {
+          setInlineFeedback(
+            container,
+            banner({ tone: "danger", title: "Invalid Grouped Items JSON", message: parseErr.message }),
+          );
+          return;
+        }
+      }
+      const grossRaw = String(fd.get("gross_collected") || "").trim();
+      const payload = {
+        vault: viewState.vault,
+        payout_id: String(fd.get("payout_id") || "").trim(),
+        date: String(fd.get("date") || viewState.to),
+        bank_account: "1100",
+        processor_account: "1150",
+        fee_account: "6200",
+        fee_amount: String(fd.get("fee_amount") || "").trim(),
+        net_deposit: String(fd.get("net_deposit") || "").trim(),
+        reference: "Processor payout",
+      };
+      if (items.length) {
+        payload.items = items;
+        payload.direct_revenue_account = "4000";
+      } else if (grossRaw) {
+        payload.gross_collected = grossRaw;
+      }
+      await runMutation("books.payments.payout", payload, "Recorded processor payout");
     });
     container.querySelector("#books-tax-quote-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
-      const stCode = String(fd.get("ship_to_state") || "NE").trim().toUpperCase();
+      const stCode = String(fd.get("ship_to_state") || "").trim().toUpperCase();
       try {
         viewState.taxQuote = await api.booksOp("books.tax.quote", {
           vault: viewState.vault,
           date: viewState.to,
           ship_to_state: stCode,
-          ship_to_city: String(fd.get("ship_to_city") || "Omaha").trim(),
-          ship_to_postal_code: String(fd.get("ship_to_postal_code") || "68102").trim(),
+          ship_to_city: String(fd.get("ship_to_city") || "").trim(),
+          ship_to_postal_code: String(fd.get("ship_to_postal_code") || "").trim(),
           ship_to_country: "US",
-          subtotal: String(fd.get("subtotal") || "0").trim(),
+          subtotal: String(fd.get("subtotal") || "").trim(),
           nexus_states: [stCode],
         });
         await refresh();
       } catch (err) {
-        viewState.lastError = err;
-        await refresh();
+        setInlineFeedback(container, errorBanner(err, { context: "Tax Quote Error" }));
       }
     });
     container.querySelector("#books-estimate-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
+      const custName = String(fd.get("customer_name") || "").trim();
       await runMutation(
         "books.estimates.create",
         {
           vault: viewState.vault,
           estimate_id: String(fd.get("estimate_id") || "").trim(),
-          date: String(fd.get("date") || viewState.from),
-          customer_id: "C-EST",
-          customer_name: String(fd.get("customer_name") || "").trim(),
+          date: String(fd.get("date") || viewState.to),
+          customer_id: `C-${custName.replace(/[^A-Za-z0-9]/g, "").slice(0, 12).toUpperCase() || "EST"}`,
+          customer_name: custName,
           lines: [
             {
               part_id: "",
-              description: String(fd.get("description") || "Service").trim(),
+              description: String(fd.get("description") || "").trim(),
               quantity: "1",
-              unit_price: String(fd.get("unit_price") || "0"),
+              unit_price: String(fd.get("unit_price") || "").trim(),
               is_service: true,
             },
           ],
@@ -1890,12 +2387,20 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     });
 
     // Banking & Reconciliation
+    container.querySelector("#books-stmt-file")?.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const form = container.querySelector("#books-import-stmt-form");
+      if (form) {
+        form.querySelector('textarea[name="raw_content"]').value = await file.text();
+      }
+    });
     container.querySelector("#books-import-stmt-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
       const pEnd = String(fd.get("period_end") || viewState.to);
       const fmt = String(fd.get("format") || "csv");
-      const res = await runMutation(
+      await runMutation(
         "books.statements.import",
         {
           vault: viewState.vault,
@@ -1906,19 +2411,20 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           period_start: viewState.from,
           period_end: pEnd,
           raw_content: String(fd.get("raw_content") || ""),
-          opening_balance: String(fd.get("opening_balance") || "0"),
-          closing_balance: String(fd.get("closing_balance") || "0"),
+          opening_balance: String(fd.get("opening_balance") || "").trim(),
+          closing_balance: String(fd.get("closing_balance") || "").trim(),
         },
         "Imported bank statement",
+        {
+          onSuccess: (res) => {
+            viewState.lastNotice = {
+              tone: "pass",
+              title: `Statement Import (${viewState.bankAccount})`,
+              message: `Imported ${res.imported_count}, skipped ${res.duplicate_skipped_count} duplicates, updated ${res.updated_pending_count} pending, removed ${res.removed_pending_count} pending. Owner Sign-Off reset.`,
+            };
+          },
+        },
       );
-      if (res) {
-        viewState.lastNotice = {
-          tone: "pass",
-          title: `Statement Import (${viewState.bankAccount})`,
-          message: `Imported ${res.imported_count}, skipped ${res.duplicate_skipped_count} duplicates, updated ${res.updated_pending_count} pending, removed ${res.removed_pending_count} pending.`,
-        };
-        await refresh();
-      }
     });
     container.querySelectorAll("[data-match-line]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1935,15 +2441,18 @@ export async function renderBooks(container, ctx, isStale = () => false) {
     });
     container.querySelectorAll("[data-post-line]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        const lineId = btn.dataset.postLine;
+        const catSel = container.querySelector(`[data-line-cat-select="${lineId}"]`);
+        const category = catSel?.value || btn.dataset.cat || "6210";
         runMutation(
           "books.statements.create_and_match",
           {
             vault: viewState.vault,
-            line_id: btn.dataset.postLine,
-            category_account: btn.dataset.cat,
-            memo: "Bank fee from statement",
+            line_id: lineId,
+            category_account: category,
+            memo: "Statement entry posted by owner",
           },
-          "Recorded missing statement fee & matched",
+          `Posted statement line to ${category} & matched`,
         );
       });
     });
@@ -1983,12 +2492,12 @@ export async function renderBooks(container, ctx, isStale = () => false) {
         {
           vault: viewState.vault,
           proposal_id: `Q-${Date.now().toString(36).slice(-5)}`,
-          date: String(fd.get("date") || "2026-07-01"),
-          baseline_work_order_id: String(fd.get("baseline_work_order_id") || "WO1").trim(),
-          proposed_revision: String(fd.get("proposed_revision") || "R2").trim(),
-          proposed_part_id: String(fd.get("proposed_part_id") || "PUMP-B").trim(),
-          planned_units: String(fd.get("planned_units") || "8").trim(),
-          proposed_unit_price: String(fd.get("proposed_unit_price") || "22.00").trim(),
+          date: String(fd.get("date") || nextMonthFirstDay(viewState.to)),
+          baseline_work_order_id: String(fd.get("baseline_work_order_id") || "").trim(),
+          proposed_revision: String(fd.get("proposed_revision") || "").trim(),
+          proposed_part_id: String(fd.get("proposed_part_id") || "").trim(),
+          planned_units: String(fd.get("planned_units") || "").trim(),
+          proposed_unit_price: String(fd.get("proposed_unit_price") || "").trim(),
           physical_fit_status: "unverified",
           notes: "Owner candidate supplier quote comparison",
         },
@@ -2004,7 +2513,7 @@ export async function renderBooks(container, ctx, isStale = () => false) {
       );
     });
     container.querySelector("#books-export-acct-btn")?.addEventListener("click", async () => {
-      const res = await runMutation(
+      await runMutation(
         "books.export.accountant",
         {
           vault: viewState.vault,
@@ -2013,29 +2522,51 @@ export async function renderBooks(container, ctx, isStale = () => false) {
           export_name: `${viewState.vault}-accountant-${viewState.to.slice(0, 7)}`,
         },
         "Exported accountant package + portable vault backup",
+        {
+          onSuccess: (res) => {
+            viewState.lastExport = res;
+          },
+        },
       );
-      if (res) {
-        viewState.lastExport = res;
-        await refresh();
-      }
     });
     container.querySelector("#books-export-restore-btn")?.addEventListener("click", async () => {
+      if (!viewState.confirmed) {
+        viewState.lastNotice = {
+          tone: "warn",
+          title: "Fresh Owner Sign-Off Required",
+          message: "Check Owner Sign-Off to export and verify a restored copy in a fresh vault.",
+        };
+        setInlineFeedback(container, banner(viewState.lastNotice), { highlightSignOff: true });
+        return;
+      }
       const archiveName = `${viewState.vault}-verify.tar.gz`;
       const destVault = `${viewState.vault}-restored-${Date.now().toString(36).slice(-4)}`;
-      const exp = await runMutation(
-        "books.vault.export",
-        { vault: viewState.vault, archive_name: archiveName },
-        `Exported ${archiveName}`,
-      );
-      if (!exp) return;
-      const rest = await runMutation(
-        "books.vault.restore",
-        { archive_name: archiveName, dest_vault: destVault },
-        `Restored and verified in fresh vault '${destVault}'`,
-      );
-      if (rest) {
-        viewState.vault = destVault;
-        await refresh();
+      try {
+        await api.booksOp("books.vault.export", {
+          vault: viewState.vault,
+          archive_name: archiveName,
+          confirmed: true,
+        });
+        const rest = await api.booksOp("books.vault.restore", {
+          archive_name: archiveName,
+          dest_vault: destVault,
+          confirmed: true,
+        });
+        resetSignOff(container);
+        if (rest) {
+          viewState.vault = destVault;
+          viewState.manualDateVaults.delete(destVault);
+          viewState.lastNotice = {
+            tone: "pass",
+            title: `Restored and verified in fresh vault '${destVault}'`,
+            message: "SHA-256 manifest and Trial Balance verified. Owner Sign-Off has been reset.",
+          };
+          toast?.(`Verified restore in '${destVault}'`, "pass");
+          await refresh();
+        }
+      } catch (err) {
+        resetSignOff(container);
+        setInlineFeedback(container, errorBanner(err, { context: "Backup / Restore Failed" }));
       }
     });
   }
