@@ -173,6 +173,7 @@ pub fn build_router(state: AppState) -> Router {
             .route("/erp/", get(|| async { Redirect::temporary("/") }));
     }
 
+    let v2_state = state.inner.v2.clone();
     let mut app = router.with_state(state).merge(odata);
 
     if let Some(viewer_dir) = web_viewer_dir {
@@ -189,7 +190,10 @@ pub fn build_router(state: AppState) -> Router {
         }
     }
 
-    app.layer(CorsLayer::permissive())
+    // Keep legacy CorsLayer::permissive() strictly scoped to legacy routes so `/api/v2/*`
+    // enforces its own exact-match CorsPolicy without ever emitting wildcard `*`.
+    let legacy_app = app.layer(CorsLayer::permissive());
+    legacy_app.nest("/api/v2", crate::v2::v2_nested_router(v2_state))
 }
 
 async fn fallback_status_page(State(state): State<AppState>) -> Html<String> {

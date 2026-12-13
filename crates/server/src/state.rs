@@ -58,6 +58,8 @@ pub struct ServerConfig {
     pub web_dir: Option<PathBuf>,
     pub default_actor: DefaultActorConfig,
     pub hsm_path_override: Option<PathBuf>,
+    pub v2_port: u16,
+    pub v2_auth_mode: Option<bomcad_auth::AuthMode>,
 }
 
 impl ServerConfig {
@@ -67,6 +69,8 @@ impl ServerConfig {
             web_dir: None,
             default_actor: DefaultActorConfig::default(),
             hsm_path_override: None,
+            v2_port: crate::v2::DEFAULT_V2_PORT,
+            v2_auth_mode: None,
         }
     }
 
@@ -82,6 +86,16 @@ impl ServerConfig {
 
     pub fn with_hsm_path(mut self, hsm_path: Option<PathBuf>) -> Self {
         self.hsm_path_override = hsm_path;
+        self
+    }
+
+    pub fn with_v2_port(mut self, port: u16) -> Self {
+        self.v2_port = port;
+        self
+    }
+
+    pub fn with_v2_auth_mode(mut self, mode: Option<bomcad_auth::AuthMode>) -> Self {
+        self.v2_auth_mode = mode;
         self
     }
 }
@@ -112,6 +126,8 @@ pub struct ServerState {
     pub sse_tx: broadcast::Sender<EventEnvelope>,
     /// Serializes Phase 3 validate -> append critical sections to prevent TOCTOU races.
     pub write_lock: tokio::sync::Mutex<()>,
+    /// Persistent fail-closed Wave 1 `/api/v2/*` platform control plane state.
+    pub v2: Arc<crate::v2::V2State>,
 }
 
 impl AppState {
@@ -251,6 +267,32 @@ impl AppState {
             (verified_dir, Some(td))
         };
 
+        let v2 = if use_workspace_cache {
+            Arc::new(
+                crate::v2::V2State::open(
+                    &workspace.join(".bomcad"),
+                    config.v2_auth_mode.clone(),
+                    config.v2_port,
+                )
+                .with_context(|| {
+                    format!(
+                        "initializing v2 platform state under {}",
+                        workspace.join(".bomcad").display()
+                    )
+                })?,
+            )
+        } else {
+            Arc::new(
+                crate::v2::V2State::open_in_temp_with_mode(
+                    config.v2_auth_mode.clone(),
+                    config.v2_port,
+                )
+                .context(
+                    "initializing temporary v2 platform state for bare/read-only workspace",
+                )?,
+            )
+        };
+
         let field_assets = hydrate_field_assets(&*active_store.store, &snapshot);
         let compliance_records = snapshot.compliance_records.clone();
         let (sse_tx, _) = broadcast::channel(512);
@@ -274,6 +316,7 @@ impl AppState {
                 hsm_cache: RwLock::new(None),
                 sse_tx,
                 write_lock: tokio::sync::Mutex::new(()),
+                v2,
             }),
         };
         if serve_assets || app.mode() != WorkspaceMode::BareReadOnly {
@@ -856,6 +899,7 @@ fn preserve_private_permissions_at(workspace: &Path, extra_sqlite: Option<&Path>
             tighten_mode_if_regular(&real_dot_bomcad);
             tighten_sqlite_and_sidecars(&real_dot_bomcad.join("ledger.sqlite"));
             tighten_sqlite_and_sidecars(&real_dot_bomcad.join("revisions.sqlite"));
+            tighten_sqlite_and_sidecars(&real_dot_bomcad.join("auth.sqlite"));
             let cpq_cache = real_dot_bomcad.join("cpq-cache");
             if let Some(real_cpq) = verify_confined_real_dir(&cpq_cache, &canon_ws) {
                 tighten_mode_if_regular(&real_cpq);

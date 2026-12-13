@@ -254,6 +254,7 @@ impl FinanceEngine {
                 partner_company: item.partner_company.clone(),
                 part_id: None,
                 lot_id: None,
+                dimensions: None,
                 memo: format!(
                     "Period-end FX revaluation ({memo_dir}) for {} {}",
                     item.invoice_id, item.currency
@@ -272,6 +273,7 @@ impl FinanceEngine {
                 partner_company: None,
                 part_id: None,
                 lot_id: None,
+                dimensions: None,
                 memo: format!(
                     "Unrealized FX {memo_dir} on {} at rate {closing_rate}",
                     item.invoice_id

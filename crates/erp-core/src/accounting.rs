@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -41,37 +43,58 @@ impl From<&str> for AccountCode {
     }
 }
 
-/// Standard industrial chart-of-accounts codes shared across ledger, procure, ops, sales, and finance.
+/// Standard industrial & small-business chart-of-accounts codes shared across ledger, procure,
+/// ops, sales, books, and finance.
 pub mod accounts {
+    // Assets (1xxx)
     pub const CASH: &str = "1100";
+    pub const UNDEPOSITED_FUNDS: &str = "1120";
+    pub const PROCESSOR_CLEARING: &str = "1150";
     pub const ACCOUNTS_RECEIVABLE: &str = "1200";
     pub const INTERCOMPANY_RECEIVABLE: &str = "1250";
     pub const INVENTORY_RAW: &str = "1300";
     pub const INVENTORY_WIP: &str = "1310";
+    pub const INVENTORY_AT_SUBCONTRACTOR: &str = "1315";
     pub const INVENTORY_FG: &str = "1320";
     pub const INVENTORY_Q_STOCK: &str = "1330";
     pub const INVENTORY_QUARANTINE: &str = "1340";
     pub const INTERCOMPANY_IN_TRANSIT: &str = "1390";
     pub const INTERCOMPANY_INVENTORY_PROFIT_ELIM: &str = "1395";
+    pub const PREPAID_EXPENSES: &str = "1400";
     pub const INPUT_VAT_RECEIVABLE: &str = "1410";
+    pub const FIXED_ASSETS: &str = "1500";
+    pub const ACCUMULATED_DEPRECIATION: &str = "1590";
 
+    // Liabilities (2xxx)
+    pub const CREDIT_CARD: &str = "2050";
     pub const ACCOUNTS_PAYABLE: &str = "2100";
     pub const GR_IR_CLEARING: &str = "2110";
     pub const TAX_PAYABLE: &str = "2200";
     pub const WITHHOLDING_TAX_PAYABLE: &str = "2220";
+    pub const EMPLOYER_PAYROLL_TAX_PAYABLE: &str = "2230";
+    pub const CREW_TIPS_PAYABLE: &str = "2250";
     pub const INTERCOMPANY_PAYABLE: &str = "2300";
+    pub const OPERATING_LOC: &str = "2310";
     pub const DEFERRED_REVENUE: &str = "2400";
+    pub const LOANS_PAYABLE: &str = "2500";
 
+    // Equity (3xxx)
     pub const COMMON_STOCK: &str = "3000";
     pub const RETAINED_EARNINGS: &str = "3100";
     pub const CTA_FX_TRANSLATION: &str = "3200";
+    pub const OWNERS_DRAW: &str = "3300";
 
+    // Revenue (4xxx)
     pub const PRODUCT_REVENUE: &str = "4000";
     pub const INTERCOMPANY_REVENUE: &str = "4050";
     pub const ETO_PROJECT_REVENUE: &str = "4100";
     pub const SPARE_PARTS_REVENUE: &str = "4200";
+    pub const SERVICE_REVENUE: &str = "4300";
+    pub const TIPS_REVENUE: &str = "4350";
 
+    // Cost of Goods Sold & Direct Production Costs (5xxx)
     pub const COGS: &str = "5000";
+    pub const SUBCONTRACT_COGS: &str = "5020";
     pub const INTERCOMPANY_COGS: &str = "5050";
     pub const INTERCOMPANY_SELLER_COGS: &str = "5055";
     pub const PURCHASE_PRICE_VARIANCE: &str = "5100";
@@ -80,8 +103,102 @@ pub mod accounts {
     pub const DIRECT_LABOR_APPLIED: &str = "5200";
     pub const MACHINE_OVERHEAD_APPLIED: &str = "5210";
     pub const PAYROLL_EXPENSE: &str = "5300";
+
+    // Operating Expenses & Financial Items (6xxx)
     pub const FX_REALIZED_GAIN_LOSS: &str = "6100";
     pub const FX_UNREALIZED_GAIN_LOSS: &str = "6110";
+    pub const PAYMENT_PROCESSING_FEES: &str = "6200";
+    pub const BANK_FEES: &str = "6210";
+    pub const RENT_LEASE_EXPENSE: &str = "6300";
+    pub const SOFTWARE_SAAS_EXPENSE: &str = "6310";
+    pub const OFFICE_SHOP_SUPPLIES: &str = "6320";
+    pub const SHIPPING_FREIGHT_EXPENSE: &str = "6330";
+    pub const INSURANCE_EXPENSE: &str = "6340";
+    pub const UTILITIES_EXPENSE: &str = "6350";
+    pub const OUTSIDE_SERVICES_EXPENSE: &str = "6360";
+    pub const REPAIRS_MAINTENANCE_EXPENSE: &str = "6370";
+    pub const FUEL_OIL_EXPENSE: &str = "6400";
+    pub const DEPRECIATION_EXPENSE: &str = "6520";
+    pub const INTEREST_EXPENSE: &str = "6550";
+}
+
+/// Analytical reporting dimensions for journal postings (class, farm enterprise/field tract,
+/// service job/property/crew, tax line hint, and extensible custom key/value tags).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DimensionTags {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enterprise: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_tract: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crew_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_line_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom: BTreeMap<String, String>,
+}
+
+impl DimensionTags {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.class.is_none()
+            && self.enterprise.is_none()
+            && self.field_tract.is_none()
+            && self.job_id.is_none()
+            && self.property_id.is_none()
+            && self.crew_id.is_none()
+            && self.tax_line_hint.is_none()
+            && self.custom.is_empty()
+    }
+
+    pub fn with_class(mut self, class: impl Into<String>) -> Self {
+        self.class = Some(class.into());
+        self
+    }
+
+    pub fn with_enterprise(mut self, enterprise: impl Into<String>) -> Self {
+        self.enterprise = Some(enterprise.into());
+        self
+    }
+
+    pub fn with_field_tract(mut self, field_tract: impl Into<String>) -> Self {
+        self.field_tract = Some(field_tract.into());
+        self
+    }
+
+    pub fn with_job_id(mut self, job_id: impl Into<String>) -> Self {
+        self.job_id = Some(job_id.into());
+        self
+    }
+
+    pub fn with_property_id(mut self, property_id: impl Into<String>) -> Self {
+        self.property_id = Some(property_id.into());
+        self
+    }
+
+    pub fn with_crew_id(mut self, crew_id: impl Into<String>) -> Self {
+        self.crew_id = Some(crew_id.into());
+        self
+    }
+
+    pub fn with_tax_line_hint(mut self, tax_line_hint: impl Into<String>) -> Self {
+        self.tax_line_hint = Some(tax_line_hint.into());
+        self
+    }
+
+    pub fn with_custom(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.custom.insert(key.into(), value.into());
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +224,8 @@ pub struct JournalLine {
     pub part_id: Option<PartId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lot_id: Option<LotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<DimensionTags>,
     pub memo: String,
 }
 
@@ -130,6 +249,7 @@ impl JournalLine {
             partner_company: None,
             part_id: None,
             lot_id: None,
+            dimensions: None,
             memo: memo.into(),
         }
     }
@@ -153,6 +273,7 @@ impl JournalLine {
             partner_company: None,
             part_id: None,
             lot_id: None,
+            dimensions: None,
             memo: memo.into(),
         }
     }
@@ -208,6 +329,11 @@ impl JournalLine {
     pub fn with_part(mut self, part: Option<PartId>, lot: Option<LotId>) -> Self {
         self.part_id = part;
         self.lot_id = lot;
+        self
+    }
+
+    pub fn with_dimensions(mut self, dims: DimensionTags) -> Self {
+        self.dimensions = Some(dims);
         self
     }
 }
@@ -322,6 +448,7 @@ impl JournalEntry {
                 partner_company: l.partner_company.clone(),
                 part_id: l.part_id.clone(),
                 lot_id: l.lot_id.clone(),
+                dimensions: l.dimensions.clone(),
                 memo: format!("REVERSAL: {}", l.memo),
             })
             .collect();

@@ -3761,6 +3761,7 @@ fn regression_rt4_p9_p0_02_and_p0_03_export_s4_csv_conserves_transfers_and_expor
                 partner_company: None,
                 part_id: None,
                 lot_id: None,
+                dimensions: None,
                 memo: "accrual".into(),
             },
             JournalLine {
@@ -3776,6 +3777,7 @@ fn regression_rt4_p9_p0_02_and_p0_03_export_s4_csv_conserves_transfers_and_expor
                 partner_company: None,
                 part_id: None,
                 lot_id: None,
+                dimensions: None,
                 memo: "accrual".into(),
             },
         ],

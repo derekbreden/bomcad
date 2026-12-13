@@ -1,0 +1,308 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bomcad.com/contracts/v2/error_envelope.json",
+  "title": "Bomcad API v2 Response & Error Envelope",
+  "description": "Canonical frozen JSON response envelope (success and error) and HTTP status code mapping shared across all /api/v2/* routes, CLI/MCP adapters, and TypeScript clients.",
+  "oneOf": [
+    { "$ref": "#/$defs/ApiSuccessEnvelope" },
+    { "$ref": "#/$defs/ApiErrorEnvelope" }
+  ],
+  "x-contract-version": "2.0.0",
+  "x-http-status-mapping": {
+    "401": {
+      "title": "Unauthorized",
+      "description": "Missing, malformed, expired, or revoked authentication credentials or loopback token. Fail-closed; never defaults to Admin.",
+      "codes": [
+        "UNAUTHENTICATED",
+        "INVALID_CREDENTIALS",
+        "TOKEN_EXPIRED",
+        "TOKEN_REVOKED",
+        "INVALID_LOOPBACK_TOKEN",
+        "SESSION_EXPIRED"
+      ]
+    },
+    "403": {
+      "title": "Forbidden",
+      "description": "Authenticated principal lacks RBAC permission, tenant membership, company/plant scope, or failed strict CORS/origin checks.",
+      "codes": [
+        "FORBIDDEN",
+        "INSUFFICIENT_PERMISSION",
+        "TENANT_ACCESS_DENIED",
+        "SCOPE_ACCESS_DENIED",
+        "ORIGIN_NOT_ALLOWED",
+        "PROPOSAL_APPROVAL_REQUIRED"
+      ]
+    },
+    "404": {
+      "title": "Not Found",
+      "description": "Requested route, tenant workspace, entity record, document, or attachment does not exist within the caller's authorized scope.",
+      "codes": [
+        "NOT_FOUND",
+        "ROUTE_NOT_FOUND",
+        "TENANT_NOT_FOUND",
+        "ENTITY_NOT_FOUND",
+        "ATTACHMENT_NOT_FOUND",
+        "EXPORT_NOT_FOUND"
+      ]
+    },
+    "405": {
+      "title": "Method Not Allowed",
+      "description": "HTTP verb is not supported on this resource path. Responses MUST include an Allow header listing permitted methods.",
+      "codes": [
+        "METHOD_NOT_ALLOWED"
+      ]
+    },
+    "409": {
+      "title": "Conflict",
+      "description": "State or concurrency conflict: CAS expected_version mismatch, duplicate unique key, idempotency payload mismatch, already-closed period, or already-decided proposal.",
+      "codes": [
+        "CONFLICT",
+        "CONCURRENCY_CONFLICT",
+        "DUPLICATE_KEY",
+        "IDEMPOTENCY_CONFLICT",
+        "ALREADY_RECONCILED",
+        "PROPOSAL_ALREADY_DECIDED",
+        "PERIOD_ALREADY_CLOSED",
+        "ENTITY_IN_USE"
+      ]
+    },
+    "422": {
+      "title": "Unprocessable Entity",
+      "description": "Domain invariant, accounting rule, physical geometry, compliance schema, or input validation failure.",
+      "codes": [
+        "VALIDATION_ERROR",
+        "UNBALANCED_JOURNAL",
+        "CLOSED_PERIOD",
+        "CURRENCY_MISMATCH",
+        "INVALID_CURRENCY",
+        "MISSING_FX_RATE",
+        "DIMENSION_MISMATCH",
+        "UNKNOWN_UNIT",
+        "INSUFFICIENT_STOCK",
+        "STOCK_BUCKET_LOCKED",
+        "Q_STOCK_ISOLATION_VIOLATION",
+        "GR_IR_IMBALANCE",
+        "COC_EVIDENCE_MISSING",
+        "FAI_EVIDENCE_MISSING",
+        "QA_TOLERANCE_EXCEEDED",
+        "FIT_CLASH_BLOCKED",
+        "SUBTRACTIVE_REWORK_IMPOSSIBLE",
+        "INVALID_STATEMENT_FORMAT",
+        "PROPOSAL_VERIFICATION_FAILED",
+        "PROPOSAL_DIGEST_MISMATCH",
+        "COMPLIANCE_SCHEMA_INVALID",
+        "SYMLINK_REJECTED",
+        "READ_ONLY_VIOLATION"
+      ]
+    },
+    "500": {
+      "title": "Internal Server Error",
+      "description": "Unexpected storage, SQLite WAL, Postgres, I/O, serialization, PDF rendering, or CAD engine failure.",
+      "codes": [
+        "INTERNAL_ERROR",
+        "STORAGE_ERROR",
+        "DATABASE_ERROR",
+        "SERIALIZATION_ERROR",
+        "IO_ERROR",
+        "PDF_RENDER_ERROR",
+        "CAD_ENGINE_ERROR",
+        "INTEGRATION_UPSTREAM_ERROR"
+      ]
+    }
+  },
+  "$defs": {
+    "ApiSuccessEnvelope": {
+      "type": "object",
+      "description": "Canonical JSON success response wrapper for all non-binary 2xx /api/v2/* endpoints.",
+      "required": ["ok", "data"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "data": {
+          "description": "Endpoint-specific payload."
+        },
+        "meta": {
+          "$ref": "#/$defs/ResponseMeta"
+        }
+      }
+    },
+    "ResponseMeta": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "description": "Unique request correlation ID echoed from or generated for X-Request-Id."
+        },
+        "tenant_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"
+        },
+        "event_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Latest monotonic event sequence committed in the tenant store."
+        },
+        "server_time": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "next_cursor": {
+          "type": ["string", "null"]
+        },
+        "has_more": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ApiErrorEnvelope": {
+      "type": "object",
+      "description": "Canonical strict JSON error response wrapper for every 4xx and 5xx /api/v2/* response.",
+      "required": ["ok", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "$ref": "#/$defs/ApiErrorBody"
+        }
+      }
+    },
+    "ApiErrorBody": {
+      "type": "object",
+      "required": ["code", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Human-readable diagnostic summary without leaking secrets or raw host paths."
+        },
+        "details": {
+          "description": "Structured machine-readable error context (e.g. expected/actual CAS version, unbalanced totals, missing CoC inspection IDs, clash clearance).",
+          "type": ["object", "array", "string", "number", "boolean", "null"]
+        },
+        "field_errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FieldError"
+          },
+          "description": "Optional per-field validation errors keyed by JSON Pointer or dotted path."
+        },
+        "request_id": {
+          "type": "string",
+          "description": "Correlation ID for tracing logs."
+        },
+        "retryable": {
+          "type": "boolean",
+          "default": false,
+          "description": "True when the caller may retry safely (e.g. transient lock contention or CAS refresh)."
+        }
+      }
+    },
+    "FieldError": {
+      "type": "object",
+      "required": ["field", "code", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "field": {
+          "type": "string",
+          "minLength": 1
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ErrorCode": {
+      "type": "string",
+      "enum": [
+        "UNAUTHENTICATED",
+        "INVALID_CREDENTIALS",
+        "TOKEN_EXPIRED",
+        "TOKEN_REVOKED",
+        "INVALID_LOOPBACK_TOKEN",
+        "SESSION_EXPIRED",
+        "FORBIDDEN",
+        "INSUFFICIENT_PERMISSION",
+        "TENANT_ACCESS_DENIED",
+        "SCOPE_ACCESS_DENIED",
+        "ORIGIN_NOT_ALLOWED",
+        "PROPOSAL_APPROVAL_REQUIRED",
+        "NOT_FOUND",
+        "ROUTE_NOT_FOUND",
+        "TENANT_NOT_FOUND",
+        "ENTITY_NOT_FOUND",
+        "ATTACHMENT_NOT_FOUND",
+        "EXPORT_NOT_FOUND",
+        "METHOD_NOT_ALLOWED",
+        "CONFLICT",
+        "CONCURRENCY_CONFLICT",
+        "DUPLICATE_KEY",
+        "IDEMPOTENCY_CONFLICT",
+        "ALREADY_RECONCILED",
+        "PROPOSAL_ALREADY_DECIDED",
+        "PERIOD_ALREADY_CLOSED",
+        "ENTITY_IN_USE",
+        "VALIDATION_ERROR",
+        "UNBALANCED_JOURNAL",
+        "CLOSED_PERIOD",
+        "CURRENCY_MISMATCH",
+        "INVALID_CURRENCY",
+        "MISSING_FX_RATE",
+        "DIMENSION_MISMATCH",
+        "UNKNOWN_UNIT",
+        "INSUFFICIENT_STOCK",
+        "STOCK_BUCKET_LOCKED",
+        "Q_STOCK_ISOLATION_VIOLATION",
+        "GR_IR_IMBALANCE",
+        "COC_EVIDENCE_MISSING",
+        "FAI_EVIDENCE_MISSING",
+        "QA_TOLERANCE_EXCEEDED",
+        "FIT_CLASH_BLOCKED",
+        "SUBTRACTIVE_REWORK_IMPOSSIBLE",
+        "INVALID_STATEMENT_FORMAT",
+        "PROPOSAL_VERIFICATION_FAILED",
+        "PROPOSAL_DIGEST_MISMATCH",
+        "COMPLIANCE_SCHEMA_INVALID",
+        "SYMLINK_REJECTED",
+        "READ_ONLY_VIOLATION",
+        "INTERNAL_ERROR",
+        "STORAGE_ERROR",
+        "DATABASE_ERROR",
+        "SERIALIZATION_ERROR",
+        "IO_ERROR",
+        "PDF_RENDER_ERROR",
+        "CAD_ENGINE_ERROR",
+        "INTEGRATION_UPSTREAM_ERROR"
+      ]
+    },
+    "HttpStatusCode": {
+      "type": "integer",
+      "enum": [401, 403, 404, 405, 409, 422, 500]
+    }
+  }
+}

@@ -200,6 +200,104 @@ impl fmt::Display for Money {
     }
 }
 
+/// High-precision fixed-point unit cost preserving up to 6 decimal places (e.g. `$1.333333/in`
+/// for 12-ft bar stock) tagged with its ISO-4217 currency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitCost {
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount: Decimal,
+    pub currency: Currency,
+}
+
+impl UnitCost {
+    /// Maximum fractional decimal places preserved by [`UnitCost`].
+    pub const MAX_SCALE: u32 = 6;
+
+    /// Constructs a [`UnitCost`] preserving up to 6 decimal places via banker's rounding
+    /// (`MidpointNearestEven`).
+    pub fn new(amount: Decimal, currency: Currency) -> Self {
+        Self {
+            amount: amount.round_dp_with_strategy(
+                Self::MAX_SCALE,
+                RoundingStrategy::MidpointNearestEven,
+            ),
+            currency,
+        }
+    }
+
+    pub fn zero(currency: Currency) -> Self {
+        Self {
+            amount: Decimal::ZERO,
+            currency,
+        }
+    }
+
+    pub fn from_money(money: Money) -> Self {
+        Self::new(money.amount, money.currency)
+    }
+
+    /// Computes a 6-decimal-place [`UnitCost`] from an extended `total` and strictly positive `qty`.
+    pub fn from_total_and_qty(
+        total: Decimal,
+        qty: Decimal,
+        currency: Currency,
+    ) -> ErpResult<Self> {
+        if qty <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "unit cost quantity must be positive, got {qty}"
+            )));
+        }
+        let raw = total.checked_div(qty).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "unit cost overflow dividing total {total} by quantity {qty}"
+            ))
+        })?;
+        Ok(Self::new(raw, currency))
+    }
+
+    pub fn amount(self) -> Decimal {
+        self.amount
+    }
+
+    pub fn currency(self) -> Currency {
+        self.currency
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.amount.is_zero()
+    }
+
+    /// Computes exact `qty * unit_cost` rounded to currency minor units via `MidpointNearestEven`.
+    pub fn extended_money(self, qty: Decimal) -> Money {
+        Money::new(self.amount * qty, self.currency).rounded()
+    }
+
+    /// Overflow-checked variant of [`UnitCost::extended_money`].
+    pub fn try_extended_money(self, qty: Decimal) -> ErpResult<Money> {
+        let extended = self.amount.checked_mul(qty).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "unit cost overflow multiplying {} {} by quantity {qty}",
+                self.amount, self.currency
+            ))
+        })?;
+        Ok(Money::new(extended, self.currency).rounded())
+    }
+
+    /// Returns `billed_total - extended_money(qty).amount` rounded to currency minor units via
+    /// `MidpointNearestEven`, giving the minor-unit rounding variance against a billed total.
+    pub fn rounding_delta(self, qty: Decimal, billed_total: Decimal) -> Decimal {
+        let dp = self.currency.minor_units();
+        let billed = billed_total.round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
+        billed - self.extended_money(qty).amount
+    }
+}
+
+impl fmt::Display for UnitCost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.amount, self.currency)
+    }
+}
+
 /// Dated exchange rate: `1 from = rate * to`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FxRate {
@@ -372,5 +470,83 @@ impl FxTable {
             ))
         })?;
         Ok(Money::new(amount, to).rounded())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_cost_bar_stock_six_decimal_reconciliation() {
+        // 12-ft bar stock = 144 inches billed at $192.00 => $1.333333/in.
+        let billed_total = Decimal::new(19_200, 2);
+        let qty = Decimal::from(144);
+
+        let unit_cost = UnitCost::from_total_and_qty(billed_total, qty, Currency::USD).unwrap();
+        assert_eq!(unit_cost.amount, Decimal::new(1_333_333, 6));
+        assert_eq!(unit_cost.amount(), Decimal::new(1_333_333, 6));
+        assert_eq!(unit_cost.currency(), Currency::USD);
+        assert_eq!(unit_cost.to_string(), "1.333333 USD");
+
+        let extended = unit_cost.extended_money(qty);
+        assert_eq!(extended, Money::from_minor(19_200, Currency::USD));
+        assert_eq!(extended.to_string(), "192.00 USD");
+
+        let delta = unit_cost.rounding_delta(qty, billed_total);
+        assert_eq!(delta, Decimal::new(0, 2));
+        assert_eq!(delta, Decimal::ZERO);
+
+        // JSON serialization preserves all 6 decimal places as an exact string.
+        let encoded = serde_json::to_string(&unit_cost).unwrap();
+        assert!(encoded.contains("\"1.333333\""));
+        let decoded: UnitCost = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, unit_cost);
+    }
+
+    #[test]
+    fn unit_cost_rounding_delta_midpoint_and_validation() {
+        assert!(UnitCost::from_total_and_qty(Decimal::from(100), Decimal::ZERO, Currency::USD).is_err());
+        assert!(
+            UnitCost::from_total_and_qty(Decimal::from(100), Decimal::from(-1), Currency::USD)
+                .is_err()
+        );
+
+        // Banker's rounding (MidpointNearestEven) at the 6th decimal place.
+        let odd_mid = UnitCost::new(Decimal::new(12_345_675, 7), Currency::USD);
+        assert_eq!(odd_mid.amount, Decimal::new(1_234_568, 6));
+        let even_mid = UnitCost::new(Decimal::new(12_345_665, 7), Currency::USD);
+        assert_eq!(even_mid.amount, Decimal::new(1_234_566, 6));
+
+        // 2-dp truncation ($1.33/in * 144 in = $191.52) leaves a $0.48 rounding delta.
+        let coarse = UnitCost::new(Decimal::new(133, 2), Currency::USD);
+        assert_eq!(
+            coarse.extended_money(Decimal::from(144)),
+            Money::from_minor(19_152, Currency::USD)
+        );
+        assert_eq!(
+            coarse.rounding_delta(Decimal::from(144), Decimal::new(19_200, 2)),
+            Decimal::new(48, 2)
+        );
+
+        // Zero-decimal currency (JPY) reconciles cleanly too.
+        let jpy_cost = UnitCost::from_total_and_qty(Decimal::from(1000), Decimal::from(3), Currency::JPY)
+            .unwrap();
+        assert_eq!(jpy_cost.amount, Decimal::new(333_333_333, 6));
+        assert_eq!(
+            jpy_cost.extended_money(Decimal::from(3)),
+            Money::new(Decimal::from(1000), Currency::JPY)
+        );
+        assert_eq!(
+            jpy_cost.rounding_delta(Decimal::from(3), Decimal::from(1000)),
+            Decimal::ZERO
+        );
+
+        // Checked extended_money catches numeric overflow cleanly.
+        assert!(
+            UnitCost::new(Decimal::MAX, Currency::USD)
+                .try_extended_money(Decimal::from(2))
+                .is_err()
+        );
     }
 }

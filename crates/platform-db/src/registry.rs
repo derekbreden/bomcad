@@ -1,0 +1,967 @@
+//! Database-per-tenant vault registry (`TenantRegistry`).
+//!
+//! Manages isolated SQLite WAL vaults under `<root>/tenants/<slug>/workspace.sqlite`, enforces
+//! strict slug validation (`[a-z0-9_-]{1,64}`), caches open `Arc<TenantDb>` handles, produces
+//! SHA-256 verified `.tar.gz` backups, and provides read-only multi-tenant `ATTACH DATABASE`
+//! consolidation queries.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OpenFlags, params};
+use serde::{Deserialize, Serialize};
+
+use bomcad_erp_core::{CompanyCode, ErpError, ErpResult};
+
+use crate::projections::sha256_hex;
+use crate::sqlite_pool::{
+    DEFAULT_READER_POOL_SIZE, MAX_READER_POOL_SIZE, MIN_READER_POOL_SIZE, TenantDb,
+    reject_symlink_path, set_private_dir_perms, set_private_file_perms,
+    validate_db_and_sidecars_no_symlink,
+};
+
+/// Current portable tenant `.tar.gz` backup archive format version.
+pub const TENANT_BACKUP_FORMAT_VERSION: u32 = 1;
+
+/// Maximum number of tenant databases attached simultaneously in [`TenantRegistry::read_only_attached_query`].
+pub const MAX_ATTACHED_TENANTS: usize = 10;
+
+/// Canonical SQLite filename inside each tenant directory `<root>/tenants/<slug>/`.
+pub const TENANT_DB_FILENAME: &str = "workspace.sqlite";
+
+/// Validates that a tenant slug strictly matches `[a-z0-9_-]{1,64}`.
+pub fn validate_tenant_slug(slug: &str) -> ErpResult<()> {
+    let bytes = slug.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err(ErpError::Validation(format!(
+            "tenant slug must be 1..=64 characters matching [a-z0-9_-], got length {}",
+            bytes.len()
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+    {
+        return Err(ErpError::Validation(format!(
+            "invalid tenant slug '{slug}': only lowercase ASCII [a-z0-9_-] allowed"
+        )));
+    }
+    Ok(())
+}
+
+/// Summary descriptor for a tenant vault on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantDescriptor {
+    pub slug: String,
+    pub db_path: PathBuf,
+    pub cached: bool,
+    pub size_bytes: u64,
+}
+
+/// Integrity manifest embedded as `manifest.json` inside every tenant `.tar.gz` backup archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantBackupManifest {
+    pub format_version: u32,
+    pub tenant_slug: String,
+    pub business_profile: Option<String>,
+    pub exported_at: DateTime<Utc>,
+    pub schema_version: u32,
+    pub last_seq: u64,
+    pub event_count: u64,
+    pub companies: Vec<CompanyCode>,
+    pub files_sha256: BTreeMap<String, String>,
+}
+
+/// Report returned by [`TenantRegistry::backup_tenant`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantBackupReport {
+    pub archive_path: PathBuf,
+    pub archive_sha256: String,
+    pub archive_bytes: u64,
+    pub manifest: TenantBackupManifest,
+}
+
+/// Manages database-per-tenant SQLite WAL vaults under `<root>/tenants/<slug>/workspace.sqlite`.
+pub struct TenantRegistry {
+    root: PathBuf,
+    canon_tenants_dir: PathBuf,
+    reader_pool_size: usize,
+    cache: RwLock<BTreeMap<String, Arc<TenantDb>>>,
+}
+
+impl TenantRegistry {
+    /// Opens or initializes a tenant registry rooted at `root` using the default reader pool size (6).
+    pub fn open(root: impl AsRef<Path>) -> ErpResult<Self> {
+        Self::open_with_pool_size(root, DEFAULT_READER_POOL_SIZE)
+    }
+
+    /// Opens or initializes a tenant registry rooted at `root` with a custom reader pool size per tenant.
+    pub fn open_with_pool_size(root: impl AsRef<Path>, reader_pool_size: usize) -> ErpResult<Self> {
+        let root_path = root.as_ref().to_path_buf();
+        reject_symlink_path(&root_path, "tenant registry root")?;
+        if !root_path.exists() {
+            fs::create_dir_all(&root_path)?;
+        }
+        set_private_dir_perms(&root_path)?;
+
+        let canon_root = fs::canonicalize(&root_path)?;
+        let tenants_dir = canon_root.join("tenants");
+        match fs::symlink_metadata(&tenants_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(ErpError::Validation(format!(
+                        "symlink or non-directory rejected for tenants directory: '{}'",
+                        tenants_dir.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&tenants_dir)?;
+            }
+            Err(e) => return Err(ErpError::Io(e)),
+        }
+        set_private_dir_perms(&tenants_dir)?;
+
+        let canon_tenants_dir = fs::canonicalize(&tenants_dir)?;
+        if !canon_tenants_dir.starts_with(&canon_root) {
+            return Err(ErpError::Validation(format!(
+                "tenants directory escapes registry root: '{}'",
+                tenants_dir.display()
+            )));
+        }
+
+        let pool_size = reader_pool_size.clamp(MIN_READER_POOL_SIZE, MAX_READER_POOL_SIZE);
+        Ok(Self {
+            root: canon_root,
+            canon_tenants_dir,
+            reader_pool_size: pool_size,
+            cache: RwLock::new(BTreeMap::new()),
+        })
+    }
+
+    /// Canonical registry root directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Canonical `<root>/tenants` directory.
+    pub fn tenants_dir(&self) -> &Path {
+        &self.canon_tenants_dir
+    }
+
+    /// Returns `<root>/tenants/<slug>` after validating `slug`.
+    pub fn tenant_dir(&self, slug: &str) -> ErpResult<PathBuf> {
+        validate_tenant_slug(slug)?;
+        Ok(self.canon_tenants_dir.join(slug))
+    }
+
+    /// Returns `<root>/tenants/<slug>/workspace.sqlite` after validating `slug`.
+    pub fn tenant_db_path(&self, slug: &str) -> ErpResult<PathBuf> {
+        Ok(self.tenant_dir(slug)?.join(TENANT_DB_FILENAME))
+    }
+
+    /// Creates a brand-new tenant vault under `<root>/tenants/<slug>/workspace.sqlite`.
+    /// Fails if the tenant vault already exists so live data is never overwritten.
+    pub fn create_tenant(
+        &self,
+        slug: &str,
+        business_profile: Option<&str>,
+    ) -> ErpResult<Arc<TenantDb>> {
+        validate_tenant_slug(slug)?;
+        let dir = self.canon_tenants_dir.join(slug);
+        let db_path = dir.join(TENANT_DB_FILENAME);
+
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|e| ErpError::Storage(format!("tenant cache write lock poisoned: {e}")))?;
+
+        if cache.contains_key(slug) || db_path.exists() {
+            return Err(ErpError::Validation(format!(
+                "tenant '{slug}' already exists at '{}'",
+                db_path.display()
+            )));
+        }
+
+        reject_symlink_path(&dir, "tenant directory")?;
+        if !dir.exists() {
+            fs::create_dir(&dir)?;
+        }
+        set_private_dir_perms(&dir)?;
+
+        let canon_dir = fs::canonicalize(&dir)?;
+        if !canon_dir.starts_with(&self.canon_tenants_dir) {
+            return Err(ErpError::Validation(format!(
+                "tenant directory escapes registry boundary: '{}'",
+                dir.display()
+            )));
+        }
+
+        let gitignore = canon_dir.join(".gitignore");
+        if !gitignore.exists() {
+            fs::write(&gitignore, "# Private BOMCAD tenant vault — do not commit\n*\n")?;
+            set_private_file_perms(&gitignore)?;
+        }
+
+        let db = TenantDb::open_with_pool_size(&db_path, self.reader_pool_size)?;
+        db.set_tenant_metadata(Some(slug), business_profile)?;
+        let arc = Arc::new(db);
+        cache.insert(slug.to_string(), Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Opens an existing tenant vault (returning a cached `Arc<TenantDb>` if already open).
+    /// Returns [`ErpError::NotFound`] if the tenant does not exist on disk.
+    pub fn open_tenant(&self, slug: &str) -> ErpResult<Arc<TenantDb>> {
+        validate_tenant_slug(slug)?;
+
+        {
+            let cache = self
+                .cache
+                .read()
+                .map_err(|e| ErpError::Storage(format!("tenant cache read lock poisoned: {e}")))?;
+            if let Some(existing) = cache.get(slug) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|e| ErpError::Storage(format!("tenant cache write lock poisoned: {e}")))?;
+        if let Some(existing) = cache.get(slug) {
+            return Ok(Arc::clone(existing));
+        }
+
+        let db_path = self.verified_existing_db_path(slug)?;
+        let db = TenantDb::open_with_pool_size(&db_path, self.reader_pool_size)?;
+        let arc = Arc::new(db);
+        cache.insert(slug.to_string(), Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Opens an existing tenant vault or creates a fresh one if it does not yet exist.
+    pub fn open_or_create_tenant(
+        &self,
+        slug: &str,
+        business_profile: Option<&str>,
+    ) -> ErpResult<Arc<TenantDb>> {
+        validate_tenant_slug(slug)?;
+        {
+            let cache = self
+                .cache
+                .read()
+                .map_err(|e| ErpError::Storage(format!("tenant cache read lock poisoned: {e}")))?;
+            if let Some(existing) = cache.get(slug) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|e| ErpError::Storage(format!("tenant cache write lock poisoned: {e}")))?;
+        if let Some(existing) = cache.get(slug) {
+            return Ok(Arc::clone(existing));
+        }
+
+        let dir = self.canon_tenants_dir.join(slug);
+        let db_path = dir.join(TENANT_DB_FILENAME);
+        if db_path.exists() {
+            let verified = self.verified_existing_db_path(slug)?;
+            let db = TenantDb::open_with_pool_size(&verified, self.reader_pool_size)?;
+            let arc = Arc::new(db);
+            cache.insert(slug.to_string(), Arc::clone(&arc));
+            return Ok(arc);
+        }
+
+        reject_symlink_path(&dir, "tenant directory")?;
+        if !dir.exists() {
+            fs::create_dir(&dir)?;
+        }
+        set_private_dir_perms(&dir)?;
+        let canon_dir = fs::canonicalize(&dir)?;
+        if !canon_dir.starts_with(&self.canon_tenants_dir) {
+            return Err(ErpError::Validation(format!(
+                "tenant directory escapes registry boundary: '{}'",
+                dir.display()
+            )));
+        }
+        let gitignore = canon_dir.join(".gitignore");
+        if !gitignore.exists() {
+            fs::write(&gitignore, "# Private BOMCAD tenant vault — do not commit\n*\n")?;
+            set_private_file_perms(&gitignore)?;
+        }
+        let db = TenantDb::open_with_pool_size(&db_path, self.reader_pool_size)?;
+        db.set_tenant_metadata(Some(slug), business_profile)?;
+        let arc = Arc::new(db);
+        cache.insert(slug.to_string(), Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Removes a tenant handle from the in-memory cache (does not delete files on disk).
+    pub fn evict_cached(&self, slug: &str) -> ErpResult<bool> {
+        validate_tenant_slug(slug)?;
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|e| ErpError::Storage(format!("tenant cache write lock poisoned: {e}")))?;
+        Ok(cache.remove(slug).is_some())
+    }
+
+    /// Lists all valid tenant vaults found under `<root>/tenants/` sorted by slug.
+    pub fn list_tenants(&self) -> ErpResult<Vec<TenantDescriptor>> {
+        let cached_keys: BTreeSet<String> = {
+            let cache = self
+                .cache
+                .read()
+                .map_err(|e| ErpError::Storage(format!("tenant cache read lock poisoned: {e}")))?;
+            cache.keys().cloned().collect()
+        };
+
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.canon_tenants_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                return Err(ErpError::Validation(format!(
+                    "symlink rejected inside tenants directory: '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+            let Some(slug) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                continue;
+            };
+            if validate_tenant_slug(&slug).is_err() {
+                continue;
+            }
+            let db_path = path.join(TENANT_DB_FILENAME);
+            let db_meta = match fs::symlink_metadata(&db_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(ErpError::Io(e)),
+            };
+            if db_meta.file_type().is_symlink() || !db_meta.is_file() {
+                return Err(ErpError::Validation(format!(
+                    "symlink or non-regular file rejected for tenant db: '{}'",
+                    db_path.display()
+                )));
+            }
+            out.push(TenantDescriptor {
+                cached: cached_keys.contains(&slug),
+                slug,
+                db_path,
+                size_bytes: db_meta.len(),
+            });
+        }
+        out.sort_by(|a, b| a.slug.cmp(&b.slug));
+        Ok(out)
+    }
+
+    /// Creates a consistent, portable `.tar.gz` backup of tenant `slug` containing:
+    /// - `manifest.json` (metadata + SHA-256 checksums of all entries)
+    /// - `workspace.sqlite` (atomic WAL-consolidated `VACUUM INTO` snapshot)
+    /// - `events.jsonl` (Git-traceable canonical rebuild log)
+    pub fn backup_tenant(
+        &self,
+        slug: &str,
+        dest_archive: impl AsRef<Path>,
+    ) -> ErpResult<TenantBackupReport> {
+        validate_tenant_slug(slug)?;
+        let dest = dest_archive.as_ref();
+        reject_symlink_path(dest, "tenant backup archive")?;
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            reject_symlink_path(parent, "tenant backup archive parent")?;
+            if !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
+            set_private_dir_perms(parent)?;
+        }
+
+        let db = self.open_tenant(slug)?;
+        let stats = db.health_stats()?;
+        let tenant_dir = self.canon_tenants_dir.join(slug);
+        let nonce = uuid::Uuid::now_v7();
+        let snap_path = tenant_dir.join(format!(".backup-snap-{nonce}.sqlite"));
+        let jsonl_path = tenant_dir.join(format!(".backup-events-{nonce}.jsonl"));
+
+        let snap_res: ErpResult<(Vec<u8>, Vec<u8>)> = (|| {
+            db.vacuum_into(&snap_path)?;
+            db.export_jsonl_audit_log(&jsonl_path)?;
+            let sqlite_bytes = fs::read(&snap_path)?;
+            let jsonl_bytes = fs::read(&jsonl_path)?;
+            Ok((sqlite_bytes, jsonl_bytes))
+        })();
+
+        let _ = fs::remove_file(&snap_path);
+        let _ = fs::remove_file(&jsonl_path);
+        let (sqlite_bytes, jsonl_bytes) = snap_res?;
+
+        let mut files_sha256 = BTreeMap::new();
+        files_sha256.insert(TENANT_DB_FILENAME.to_string(), sha256_hex(&sqlite_bytes));
+        files_sha256.insert("events.jsonl".to_string(), sha256_hex(&jsonl_bytes));
+
+        let manifest = TenantBackupManifest {
+            format_version: TENANT_BACKUP_FORMAT_VERSION,
+            tenant_slug: slug.to_string(),
+            business_profile: stats.business_profile,
+            exported_at: Utc::now(),
+            schema_version: stats.schema_version,
+            last_seq: stats.last_seq,
+            event_count: stats.event_count,
+            companies: stats.companies,
+            files_sha256,
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+
+        let entries: [(&str, &[u8]); 3] = [
+            ("manifest.json", &manifest_bytes),
+            (TENANT_DB_FILENAME, &sqlite_bytes),
+            ("events.jsonl", &jsonl_bytes),
+        ];
+        let archive_bytes = encode_tar_gz(&entries)?;
+        let archive_sha256 = sha256_hex(&archive_bytes);
+
+        let parent_dir = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp_archive = parent_dir.join(format!(".tenant-backup-{nonce}.tar.gz.tmp"));
+        fs::write(&tmp_archive, &archive_bytes)?;
+        set_private_file_perms(&tmp_archive)?;
+        fs::rename(&tmp_archive, dest)?;
+        set_private_file_perms(dest)?;
+
+        Ok(TenantBackupReport {
+            archive_path: dest.to_path_buf(),
+            archive_sha256,
+            archive_bytes: archive_bytes.len() as u64,
+            manifest,
+        })
+    }
+
+    /// Restores and SHA-256 verifies a `.tar.gz` backup archive into a fresh tenant `target_slug`.
+    pub fn restore_tenant_backup(
+        &self,
+        target_slug: &str,
+        archive_path: impl AsRef<Path>,
+    ) -> ErpResult<(Arc<TenantDb>, TenantBackupManifest)> {
+        validate_tenant_slug(target_slug)?;
+        let archive = archive_path.as_ref();
+        let meta = fs::symlink_metadata(archive)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(ErpError::Validation(format!(
+                "backup archive must be a regular non-symlink file: '{}'",
+                archive.display()
+            )));
+        }
+
+        let raw = fs::read(archive)?;
+        let extracted = decode_tar_gz(&raw)?;
+
+        let manifest_bytes = extracted.get("manifest.json").ok_or_else(|| {
+            ErpError::Validation("tenant backup archive is missing manifest.json".into())
+        })?;
+        let manifest: TenantBackupManifest = serde_json::from_slice(manifest_bytes)
+            .map_err(|e| ErpError::Validation(format!("corrupt manifest.json: {e}")))?;
+
+        if manifest.format_version != TENANT_BACKUP_FORMAT_VERSION {
+            return Err(ErpError::Validation(format!(
+                "unsupported tenant backup format version {}",
+                manifest.format_version
+            )));
+        }
+
+        for (rel, expected_sha) in &manifest.files_sha256 {
+            validate_backup_entry_name(rel)?;
+            let data = extracted.get(rel).ok_or_else(|| {
+                ErpError::Validation(format!("backup archive missing manifest entry '{rel}'"))
+            })?;
+            let actual_sha = sha256_hex(data);
+            if &actual_sha != expected_sha {
+                return Err(ErpError::Validation(format!(
+                    "SHA-256 mismatch for '{rel}': expected {expected_sha}, got {actual_sha}"
+                )));
+            }
+        }
+
+        let sqlite_bytes = extracted.get(TENANT_DB_FILENAME).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "backup archive missing '{TENANT_DB_FILENAME}'"
+            ))
+        })?;
+
+        let dir = self.canon_tenants_dir.join(target_slug);
+        let db_path = dir.join(TENANT_DB_FILENAME);
+
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|e| ErpError::Storage(format!("tenant cache write lock poisoned: {e}")))?;
+        if cache.contains_key(target_slug) || db_path.exists() {
+            return Err(ErpError::Validation(format!(
+                "restore target tenant '{target_slug}' already exists"
+            )));
+        }
+
+        reject_symlink_path(&dir, "restore target directory")?;
+        if !dir.exists() {
+            fs::create_dir(&dir)?;
+        }
+        set_private_dir_perms(&dir)?;
+        fs::write(&db_path, sqlite_bytes)?;
+        set_private_file_perms(&db_path)?;
+
+        let db = TenantDb::open_with_pool_size(&db_path, self.reader_pool_size)?;
+        db.set_tenant_metadata(Some(target_slug), manifest.business_profile.as_deref())?;
+        let stats = db.health_stats()?;
+        if stats.event_count != manifest.event_count {
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+            return Err(ErpError::Validation(format!(
+                "restored event_count ({}) does not match manifest ({})",
+                stats.event_count, manifest.event_count
+            )));
+        }
+
+        let arc = Arc::new(db);
+        cache.insert(target_slug.to_string(), Arc::clone(&arc));
+        Ok((arc, manifest))
+    }
+
+    /// Opens an ephemeral in-memory SQLite coordinator connection, attaches up to 10 tenant
+    /// databases strictly read-only (`file:...?mode=ro` + `PRAGMA query_only = ON`), and runs
+    /// `f(conn, &attached)` where each tuple in `attached` is `(tenant_slug, schema_alias)`
+    /// (e.g. `("us_entity", "t_0")`, `("de_entity", "t_1")`) for cross-entity consolidation queries.
+    pub fn read_only_attached_query<T>(
+        &self,
+        slugs: &[&str],
+        f: impl FnOnce(&Connection, &[(String, String)]) -> ErpResult<T>,
+    ) -> ErpResult<T> {
+        if slugs.is_empty() {
+            return Err(ErpError::Validation(
+                "at least one tenant slug is required for read_only_attached_query".into(),
+            ));
+        }
+        if slugs.len() > MAX_ATTACHED_TENANTS {
+            return Err(ErpError::Validation(format!(
+                "cannot attach {} tenants in one query (SQLite limit: {MAX_ATTACHED_TENANTS})",
+                slugs.len()
+            )));
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut resolved_paths = Vec::with_capacity(slugs.len());
+        for &slug in slugs {
+            if !seen.insert(slug) {
+                return Err(ErpError::Validation(format!(
+                    "duplicate tenant slug '{slug}' in read_only_attached_query"
+                )));
+            }
+            let db_path = self.verified_existing_db_path(slug)?;
+            resolved_paths.push((slug.to_string(), db_path));
+        }
+
+        let conn = Connection::open_with_flags(
+            "file::memory:",
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        conn.busy_timeout(Duration::from_millis(5_000))?;
+
+        let mut attached = Vec::with_capacity(resolved_paths.len());
+        for (idx, (slug, db_path)) in resolved_paths.into_iter().enumerate() {
+            let alias = format!("t_{idx}");
+            let uri = sqlite_readonly_file_uri(&db_path);
+            conn.execute(&format!("ATTACH DATABASE ?1 AS {alias}"), params![uri])?;
+            attached.push((slug, alias));
+        }
+
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        f(&conn, &attached)
+    }
+
+    fn verified_existing_db_path(&self, slug: &str) -> ErpResult<PathBuf> {
+        validate_tenant_slug(slug)?;
+        let dir = self.canon_tenants_dir.join(slug);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(ErpError::Validation(format!(
+                        "symlink or non-directory rejected for tenant '{slug}': '{}'",
+                        dir.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ErpError::NotFound(format!("tenant '{slug}' not found")));
+            }
+            Err(e) => return Err(ErpError::Io(e)),
+        }
+
+        let canon_dir = fs::canonicalize(&dir)?;
+        if !canon_dir.starts_with(&self.canon_tenants_dir) {
+            return Err(ErpError::Validation(format!(
+                "tenant directory escapes registry boundary: '{}'",
+                dir.display()
+            )));
+        }
+
+        let db_path = canon_dir.join(TENANT_DB_FILENAME);
+        validate_db_and_sidecars_no_symlink(&db_path)?;
+        if !db_path.exists() {
+            return Err(ErpError::NotFound(format!(
+                "tenant database not found for '{slug}' at '{}'",
+                db_path.display()
+            )));
+        }
+
+        let canon_db = fs::canonicalize(&db_path)?;
+        if !canon_db.starts_with(&canon_dir) {
+            return Err(ErpError::Validation(format!(
+                "tenant database path escapes tenant directory: '{}'",
+                db_path.display()
+            )));
+        }
+        Ok(canon_db)
+    }
+}
+
+fn sqlite_readonly_file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            _ => encoded.push(ch),
+        }
+    }
+    if encoded.starts_with('/') {
+        format!("file:{encoded}?mode=ro")
+    } else {
+        format!("file:/{encoded}?mode=ro")
+    }
+}
+
+// ============================================================================
+// Pure-Rust POSIX ustar TAR + RFC 1952/1951 GZIP Codec (Zero External Crates)
+// ============================================================================
+
+fn validate_backup_entry_name(name: &str) -> ErpResult<()> {
+    if name.is_empty()
+        || name.len() > 100
+        || name.starts_with('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(ErpError::Validation(format!(
+            "unsafe archive entry path '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+fn write_octal(slot: &mut [u8], value: u64) {
+    let width = slot.len() - 1;
+    let formatted = format!("{value:0width$o}");
+    let bytes = formatted.as_bytes();
+    let start = bytes.len().saturating_sub(width);
+    slot[..width].copy_from_slice(&bytes[start..]);
+    slot[width] = 0;
+}
+
+fn encode_ustar(files: &[(&str, &[u8])]) -> ErpResult<Vec<u8>> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut tar = Vec::new();
+
+    for (name, data) in files {
+        validate_backup_entry_name(name)?;
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        write_octal(&mut header[100..108], 0o600);
+        write_octal(&mut header[108..116], 0);
+        write_octal(&mut header[116..124], 0);
+        write_octal(&mut header[124..136], data.len() as u64);
+        write_octal(&mut header[136..148], now_secs);
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+
+        let chksum: u32 = header.iter().map(|&b| b as u32).sum();
+        let chk_str = format!("{chksum:06o}\0 ");
+        header[148..156].copy_from_slice(chk_str.as_bytes());
+
+        tar.extend_from_slice(&header);
+        tar.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            tar.resize(tar.len() + (512 - rem), 0);
+        }
+    }
+
+    // POSIX ustar end-of-archive marker: two 512-byte zero blocks.
+    tar.resize(tar.len() + 1024, 0);
+    Ok(tar)
+}
+
+fn decode_ustar(tar: &[u8]) -> ErpResult<BTreeMap<String, Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    let mut pos = 0usize;
+
+    while pos + 512 <= tar.len() {
+        let header = &tar[pos..pos + 512];
+        pos += 512;
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+
+        // Verify POSIX tar header checksum.
+        let stored_chk_str = std::str::from_utf8(&header[148..156])
+            .map_err(|_| ErpError::Validation("invalid tar header checksum UTF-8".into()))?
+            .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+        let stored_chk = u32::from_str_radix(stored_chk_str, 8).map_err(|e| {
+            ErpError::Validation(format!("invalid tar checksum '{stored_chk_str}': {e}"))
+        })?;
+        let computed_chk: u32 = header
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| if (148..156).contains(&i) { b' ' as u32 } else { b as u32 })
+            .sum();
+        if stored_chk != computed_chk {
+            return Err(ErpError::Validation(format!(
+                "corrupt tar header checksum: stored {stored_chk:o}, computed {computed_chk:o}"
+            )));
+        }
+
+        let typeflag = header[156];
+        if typeflag != b'0' && typeflag != 0 {
+            return Err(ErpError::Validation(format!(
+                "unsupported tar entry typeflag '{typeflag}'"
+            )));
+        }
+
+        let name_end = header[..100]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(100);
+        let name = std::str::from_utf8(&header[..name_end])
+            .map_err(|_| ErpError::Validation("invalid UTF-8 tar entry filename".into()))?
+            .to_string();
+        validate_backup_entry_name(&name)?;
+
+        let size_raw = std::str::from_utf8(&header[124..136])
+            .map_err(|_| ErpError::Validation("invalid tar size header".into()))?
+            .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+        let size = u64::from_str_radix(size_raw, 8)
+            .map_err(|e| ErpError::Validation(format!("invalid octal tar size '{size_raw}': {e}")))?
+            as usize;
+
+        if pos + size > tar.len() {
+            return Err(ErpError::Validation(format!(
+                "truncated tar entry '{name}'"
+            )));
+        }
+
+        if out.contains_key(&name) {
+            return Err(ErpError::Validation(format!(
+                "duplicate tar entry '{name}'"
+            )));
+        }
+
+        let data = tar[pos..pos + size].to_vec();
+        let padded = size.div_ceil(512) * 512;
+        pos = pos.saturating_add(padded);
+        out.insert(name, data);
+    }
+
+    Ok(out)
+}
+
+/// IEEE 802.3 CRC-32 used in RFC 1952 GZIP trailers.
+pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+/// Encodes `raw` into a standard RFC 1952 GZIP stream using RFC 1951 stored DEFLATE blocks.
+/// Readable by standard `gunzip`, `tar -xzf`, `flate2`, and [`gzip_decompress_stored`].
+fn gzip_compress_stored(raw: &[u8]) -> Vec<u8> {
+    let block_count = if raw.is_empty() {
+        1
+    } else {
+        raw.len().div_ceil(u16::MAX as usize)
+    };
+    let mut out = Vec::with_capacity(10 + raw.len() + block_count * 5 + 8);
+
+    // RFC 1952 10-byte header: ID1, ID2, CM=deflate, FLG=0, MTIME=0, XFL=0, OS=unknown.
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]);
+
+    if raw.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+    } else {
+        let mut offset = 0usize;
+        while offset < raw.len() {
+            let end = (offset + u16::MAX as usize).min(raw.len());
+            let is_final = end == raw.len();
+            let len = (end - offset) as u16;
+            let nlen = !len;
+            out.push(if is_final { 0x01 } else { 0x00 });
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(&raw[offset..end]);
+            offset = end;
+        }
+    }
+
+    let crc = crc32_ieee(raw);
+    let isize_val = raw.len() as u32;
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&isize_val.to_le_bytes());
+    out
+}
+
+/// Decodes an RFC 1952 GZIP stream composed of RFC 1951 stored DEFLATE blocks and verifies CRC-32 + ISIZE.
+fn gzip_decompress_stored(gz: &[u8]) -> ErpResult<Vec<u8>> {
+    if gz.len() < 18 {
+        return Err(ErpError::Validation("gzip archive too short".into()));
+    }
+    if gz[0] != 0x1f || gz[1] != 0x8b || gz[2] != 0x08 {
+        return Err(ErpError::Validation(
+            "invalid gzip magic header or compression method".into(),
+        ));
+    }
+
+    let flg = gz[3];
+    let mut pos = 10usize;
+    let body_end = gz.len() - 8;
+
+    if (flg & 0x04) != 0 {
+        if pos + 2 > body_end {
+            return Err(ErpError::Validation("truncated gzip FEXTRA header".into()));
+        }
+        let xlen = u16::from_le_bytes([gz[pos], gz[pos + 1]]) as usize;
+        pos += 2 + xlen;
+    }
+    if (flg & 0x08) != 0 {
+        while pos < body_end && gz[pos] != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    if (flg & 0x10) != 0 {
+        while pos < body_end && gz[pos] != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    if (flg & 0x02) != 0 {
+        pos += 2;
+    }
+    if pos > body_end {
+        return Err(ErpError::Validation("truncated gzip optional headers".into()));
+    }
+
+    let mut out = Vec::new();
+    loop {
+        if pos + 5 > body_end {
+            return Err(ErpError::Validation("truncated deflate stored block".into()));
+        }
+        let bheader = gz[pos];
+        pos += 1;
+        let bfinal = (bheader & 0x01) != 0;
+        let btype = (bheader >> 1) & 0x03;
+        if btype != 0 {
+            return Err(ErpError::Validation(format!(
+                "unsupported deflate block type {btype} in pure-Rust stored gzip reader"
+            )));
+        }
+        let len = u16::from_le_bytes([gz[pos], gz[pos + 1]]);
+        let nlen = u16::from_le_bytes([gz[pos + 2], gz[pos + 3]]);
+        pos += 4;
+        if len != !nlen {
+            return Err(ErpError::Validation(
+                "corrupt deflate stored block LEN/NLEN complement check".into(),
+            ));
+        }
+        let len_usize = len as usize;
+        if pos + len_usize > body_end {
+            return Err(ErpError::Validation(
+                "truncated deflate stored block payload".into(),
+            ));
+        }
+        out.extend_from_slice(&gz[pos..pos + len_usize]);
+        pos += len_usize;
+        if bfinal {
+            break;
+        }
+    }
+
+    if pos != body_end {
+        return Err(ErpError::Validation(
+            "unexpected trailing bytes before gzip trailer".into(),
+        ));
+    }
+
+    let expected_crc = u32::from_le_bytes([
+        gz[body_end],
+        gz[body_end + 1],
+        gz[body_end + 2],
+        gz[body_end + 3],
+    ]);
+    let expected_isize = u32::from_le_bytes([
+        gz[body_end + 4],
+        gz[body_end + 5],
+        gz[body_end + 6],
+        gz[body_end + 7],
+    ]);
+
+    let actual_crc = crc32_ieee(&out);
+    if actual_crc != expected_crc {
+        return Err(ErpError::Validation(format!(
+            "gzip CRC-32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+        )));
+    }
+    let actual_isize = out.len() as u32;
+    if actual_isize != expected_isize {
+        return Err(ErpError::Validation(format!(
+            "gzip ISIZE mismatch: expected {expected_isize}, got {actual_isize}"
+        )));
+    }
+    Ok(out)
+}
+
+fn encode_tar_gz(files: &[(&str, &[u8])]) -> ErpResult<Vec<u8>> {
+    let tar = encode_ustar(files)?;
+    Ok(gzip_compress_stored(&tar))
+}
+
+fn decode_tar_gz(gz_bytes: &[u8]) -> ErpResult<BTreeMap<String, Vec<u8>>> {
+    let tar = gzip_decompress_stored(gz_bytes)?;
+    decode_ustar(&tar)
+}

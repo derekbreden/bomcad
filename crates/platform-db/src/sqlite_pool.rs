@@ -1,0 +1,989 @@
+//! Concurrent SQLite WAL connection pool (`TenantDb`) with RAII read-connection checkout,
+//! private file/directory hygiene, atomic CQRS materialized projections, and JSONL audit log I/O.
+
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+
+use bomcad_erp_core::{
+    Checkpoint, CompanyCode, ErpError, ErpResult, EventEnvelope, EventFilter, EventId, EventStore,
+    FiscalPeriod, UpcasterRegistry,
+};
+
+use crate::migrations::{apply_custom_migration, run_migrations};
+use crate::projections::{
+    BankLineRow, CompanyProjectionRow, DocumentRow, GlBalanceRow, GlEntryRow, PlannedOrderRow,
+    PmOutageRow, ProposalRow, StockPositionRow, TenantHealthStats, project_event_in_tx,
+    read_bank_lines, read_company_projections, read_documents, read_gl_balances, read_gl_entries,
+    read_health_stats, read_known_companies, read_planned_orders, read_pm_outages, read_proposals,
+    read_stock_positions, rebuild_all_projections_in_tx, row_to_event,
+};
+
+/// Default number of concurrent `SQLITE_OPEN_READ_ONLY` WAL reader connections per tenant database.
+pub const DEFAULT_READER_POOL_SIZE: usize = 6;
+/// Minimum allowed reader pool size for file-backed databases.
+pub const MIN_READER_POOL_SIZE: usize = 1;
+/// Maximum allowed reader pool size for file-backed databases.
+pub const MAX_READER_POOL_SIZE: usize = 32;
+
+const BUSY_TIMEOUT_MS: u64 = 5_000;
+
+enum ReaderPool {
+    FileBacked {
+        conns: Mutex<Vec<Connection>>,
+        available: Condvar,
+        size: usize,
+    },
+    InMemoryShared,
+}
+
+/// RAII guard for a checked-out read-only SQLite WAL connection.
+///
+/// For file-backed databases, dropping this guard returns the connection to the reader pool
+/// and wakes a waiting reader without ever acquiring the writer lock. For `:memory:` databases,
+/// it gracefully shares the single in-memory connection.
+pub struct ReadConnGuard<'a> {
+    inner: ReadConnGuardInner<'a>,
+}
+
+enum ReadConnGuardInner<'a> {
+    Pooled {
+        db: &'a TenantDb,
+        conn: Option<Connection>,
+    },
+    InMemory(MutexGuard<'a, Connection>),
+}
+
+impl Deref for ReadConnGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        match &self.inner {
+            ReadConnGuardInner::Pooled { conn, .. } => conn
+                .as_ref()
+                .expect("pooled reader connection present while guard is alive"),
+            ReadConnGuardInner::InMemory(guard) => guard,
+        }
+    }
+}
+
+impl Drop for ReadConnGuard<'_> {
+    fn drop(&mut self) {
+        if let ReadConnGuardInner::Pooled { db, conn } = &mut self.inner
+            && let Some(c) = conn.take()
+            && let ReaderPool::FileBacked {
+                conns, available, ..
+            } = &db.readers
+        {
+            let mut pool = conns.lock().unwrap_or_else(|e| e.into_inner());
+            pool.push(c);
+            available.notify_one();
+        }
+    }
+}
+
+/// Database-per-tenant ACID SQLite WAL pool with atomic CQRS materialized projections.
+///
+/// - **Writer**: single serialized read-write WAL connection (`journal_mode=WAL`,
+///   `busy_timeout=5000`, `foreign_keys=ON`, `synchronous=NORMAL`).
+/// - **Readers**: pool of `SQLITE_OPEN_READ_ONLY` WAL connections checked out via RAII
+///   [`ReadConnGuard`] for true concurrent reads with zero writer contention.
+/// - **Security**: enforces `0o700` directory permissions, `0o600` file permissions on
+///   `.sqlite` / `-wal` / `-shm`, and refuses symlinks on open or create.
+pub struct TenantDb {
+    path: Option<PathBuf>,
+    writer: Mutex<Connection>,
+    readers: ReaderPool,
+    upcasters: UpcasterRegistry,
+}
+
+impl TenantDb {
+    /// Opens or creates a file-backed tenant SQLite WAL database with the default reader pool size (6).
+    pub fn open(db_path: impl AsRef<Path>) -> ErpResult<Self> {
+        Self::open_with_upcasters(db_path, DEFAULT_READER_POOL_SIZE, UpcasterRegistry::new())
+    }
+
+    /// Opens or creates a file-backed tenant SQLite WAL database with a custom reader pool size.
+    pub fn open_with_pool_size(
+        db_path: impl AsRef<Path>,
+        reader_pool_size: usize,
+    ) -> ErpResult<Self> {
+        Self::open_with_upcasters(db_path, reader_pool_size, UpcasterRegistry::new())
+    }
+
+    /// Opens or creates a file-backed tenant SQLite WAL database with custom reader pool size and upcasters.
+    pub fn open_with_upcasters(
+        db_path: impl AsRef<Path>,
+        reader_pool_size: usize,
+        upcasters: UpcasterRegistry,
+    ) -> ErpResult<Self> {
+        let path = db_path.as_ref().to_path_buf();
+        let pool_size = reader_pool_size.clamp(MIN_READER_POOL_SIZE, MAX_READER_POOL_SIZE);
+
+        validate_db_and_sidecars_no_symlink(&path)?;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            if !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
+            set_private_dir_perms(parent)?;
+        }
+
+        let mut writer = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        configure_writer_pragmas(&writer)?;
+        run_migrations(&mut writer)?;
+        harden_sqlite_files(&path)?;
+
+        let mut readers = Vec::with_capacity(pool_size);
+        for _ in 0..pool_size {
+            let reader = Connection::open_with_flags(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            configure_reader_pragmas(&reader)?;
+            readers.push(reader);
+        }
+        harden_sqlite_files(&path)?;
+
+        Ok(Self {
+            path: Some(path),
+            writer: Mutex::new(writer),
+            readers: ReaderPool::FileBacked {
+                conns: Mutex::new(readers),
+                available: Condvar::new(),
+                size: pool_size,
+            },
+            upcasters,
+        })
+    }
+
+    /// Opens an isolated in-memory SQLite database for fast tests (gracefully sharing one connection).
+    pub fn open_in_memory() -> ErpResult<Self> {
+        Self::open_in_memory_with_upcasters(UpcasterRegistry::new())
+    }
+
+    /// Opens an isolated in-memory SQLite database with custom event upcasters.
+    pub fn open_in_memory_with_upcasters(upcasters: UpcasterRegistry) -> ErpResult<Self> {
+        let mut writer = Connection::open_in_memory()?;
+        writer.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+        writer.execute_batch("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;")?;
+        run_migrations(&mut writer)?;
+
+        Ok(Self {
+            path: None,
+            writer: Mutex::new(writer),
+            readers: ReaderPool::InMemoryShared,
+            upcasters,
+        })
+    }
+
+    /// Filesystem path of this database, or `None` if in-memory.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Configured number of pooled reader connections (returns `1` for in-memory DBs).
+    pub fn reader_pool_size(&self) -> usize {
+        match &self.readers {
+            ReaderPool::FileBacked { size, .. } => *size,
+            ReaderPool::InMemoryShared => 1,
+        }
+    }
+
+    /// Checks out a read-only connection guard from the WAL reader pool.
+    ///
+    /// For file-backed databases this never touches the writer mutex.
+    pub fn check_out_reader(&self) -> ErpResult<ReadConnGuard<'_>> {
+        match &self.readers {
+            ReaderPool::FileBacked {
+                conns, available, ..
+            } => {
+                let mut pool = conns
+                    .lock()
+                    .map_err(|e| ErpError::Storage(format!("reader pool lock poisoned: {e}")))?;
+                while pool.is_empty() {
+                    pool = available
+                        .wait(pool)
+                        .map_err(|e| ErpError::Storage(format!("reader pool wait poisoned: {e}")))?;
+                }
+                let conn = pool
+                    .pop()
+                    .expect("non-empty reader pool guaranteed after wait loop");
+                Ok(ReadConnGuard {
+                    inner: ReadConnGuardInner::Pooled {
+                        db: self,
+                        conn: Some(conn),
+                    },
+                })
+            }
+            ReaderPool::InMemoryShared => {
+                let guard = self
+                    .writer
+                    .lock()
+                    .map_err(|e| ErpError::Storage(format!("writer lock poisoned: {e}")))?;
+                Ok(ReadConnGuard {
+                    inner: ReadConnGuardInner::InMemory(guard),
+                })
+            }
+        }
+    }
+
+    /// Executes a read-only closure using a checked-out connection from the WAL reader pool.
+    pub fn with_reader<T>(&self, f: impl FnOnce(&Connection) -> ErpResult<T>) -> ErpResult<T> {
+        let guard = self.check_out_reader()?;
+        f(&guard)
+    }
+
+    /// Executes a closure inside an atomic `BEGIN IMMEDIATE` writer transaction.
+    ///
+    /// Automatically commits on `Ok` and rolls back on `Err` or unwind.
+    pub fn with_writer_tx<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> ErpResult<T>,
+    ) -> ErpResult<T> {
+        let mut conn = self
+            .writer
+            .lock()
+            .map_err(|e| ErpError::Storage(format!("writer lock poisoned: {e}")))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Applies an extension schema migration to this tenant database if not yet recorded.
+    pub fn apply_custom_migration(
+        &self,
+        version: u32,
+        name: &str,
+        sql: &str,
+    ) -> ErpResult<bool> {
+        let mut conn = self
+            .writer
+            .lock()
+            .map_err(|e| ErpError::Storage(format!("writer lock poisoned: {e}")))?;
+        apply_custom_migration(&mut conn, version, name, sql)
+    }
+
+    /// Writes a consistent, WAL-consolidated standalone SQLite snapshot to `dest` via `VACUUM INTO`.
+    pub fn vacuum_into(&self, dest: &Path) -> ErpResult<()> {
+        reject_symlink_path(dest, "vacuum destination")?;
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            reject_symlink_path(parent, "vacuum destination parent")?;
+            fs::create_dir_all(parent)?;
+            set_private_dir_perms(parent)?;
+        }
+        if dest.exists() {
+            fs::remove_file(dest)?;
+        }
+        let conn = self
+            .writer
+            .lock()
+            .map_err(|e| ErpError::Storage(format!("writer lock poisoned: {e}")))?;
+        conn.execute(
+            "VACUUM INTO ?1",
+            params![dest.to_string_lossy().as_ref()],
+        )?;
+        set_private_file_perms(dest)?;
+        Ok(())
+    }
+
+    /// Updates static tenant metadata keys (`tenant_slug`, `business_profile`) in `proj_meta`.
+    pub fn set_tenant_metadata(
+        &self,
+        tenant_slug: Option<&str>,
+        business_profile: Option<&str>,
+    ) -> ErpResult<()> {
+        self.with_writer_tx(|tx| {
+            if let Some(slug) = tenant_slug {
+                tx.execute(
+                    "INSERT INTO proj_meta (key, value) VALUES ('tenant_slug', ?1) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![slug],
+                )?;
+            }
+            if let Some(profile) = business_profile {
+                tx.execute(
+                    "INSERT INTO proj_meta (key, value) VALUES ('business_profile', ?1) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![profile],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// O(1) health statistics read exclusively from `proj_meta` (zero `events` table scans).
+    pub fn health_stats(&self) -> ErpResult<TenantHealthStats> {
+        let pool_size = self.reader_pool_size();
+        let path_str = self.path.as_ref().map(|p| p.display().to_string());
+        self.with_reader(|conn| read_health_stats(conn, pool_size, path_str))
+    }
+
+    /// O(1) list of known companies read from `proj_meta` / `proj_companies` (zero `events` scans).
+    pub fn known_companies(&self) -> ErpResult<Vec<CompanyCode>> {
+        self.with_reader(read_known_companies)
+    }
+
+    /// Atomically allocates the next monotonic sequence number for `prefix_key` inside `BEGIN IMMEDIATE`.
+    ///
+    /// Starts at `1` on first allocation for each `prefix_key`.
+    pub fn next_sequence(&self, prefix_key: &str) -> ErpResult<u64> {
+        let key = prefix_key.trim();
+        if key.is_empty() {
+            return Err(ErpError::Validation(
+                "sequence prefix_key must not be empty".into(),
+            ));
+        }
+        self.with_writer_tx(|tx| {
+            let allocated: i64 = tx.query_row(
+                "INSERT INTO proj_sequences (seq_key, next_val) VALUES (?1, 2) \
+                 ON CONFLICT(seq_key) DO UPDATE SET next_val = proj_sequences.next_val + 1 \
+                 RETURNING next_val - 1",
+                params![key],
+                |r| r.get(0),
+            )?;
+            Ok(allocated as u64)
+        })
+    }
+
+    /// Rebuilds every materialized `proj_*` table cleanly from the canonical `events` table inside
+    /// a single `BEGIN IMMEDIATE` transaction (preserving `proj_sequences` and static tenant metadata).
+    /// Returns the total number of events replayed.
+    pub fn rebuild_projections(&self) -> ErpResult<u64> {
+        self.with_writer_tx(|tx| rebuild_all_projections_in_tx(tx, &self.upcasters))
+    }
+
+    /// Exports the entire canonical event log to a Git-traceable, deterministic JSONL file at `dest`.
+    ///
+    /// Uses a pooled reader connection (zero writer blocking) and atomically renames the written file.
+    pub fn export_jsonl_audit_log(&self, dest: &Path) -> ErpResult<usize> {
+        reject_symlink_path(dest, "JSONL export destination")?;
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            reject_symlink_path(parent, "JSONL export parent directory")?;
+            if !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
+            set_private_dir_perms(parent)?;
+        }
+
+        let parent_dir = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp_name = format!(".jsonl-export-{}.tmp", uuid::Uuid::now_v7());
+        let tmp_path = parent_dir.join(tmp_name);
+
+        let write_res: ErpResult<usize> = self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT seq, event_id, schema_version, occurred_at, recorded_at, company, plant, actor_id, \
+                 writer_id, aggregate_type, aggregate_id, correlation_id, causation_id, reverses, \
+                 git_commit, event_type, payload_json FROM events ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_event)?;
+            let file = File::create(&tmp_path)?;
+            set_private_file_perms(&tmp_path)?;
+            let mut writer = BufWriter::new(file);
+            let mut count = 0usize;
+            for row in rows {
+                let mut ev = self.upcasters.upcast(row?)?;
+                ev.seq = None;
+                serde_json::to_writer(&mut writer, &ev)?;
+                writer.write_all(b"\n")?;
+                count += 1;
+            }
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            Ok(count)
+        });
+
+        match write_res {
+            Ok(count) => {
+                fs::rename(&tmp_path, dest)?;
+                set_private_file_perms(dest)?;
+                Ok(count)
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(err)
+            }
+        }
+    }
+
+    /// Imports a Git-traceable JSONL audit log into this tenant database inside a single
+    /// `BEGIN IMMEDIATE` transaction, deduplicating by `event_id` and updating all materialized
+    /// CQRS projections atomically. Returns the count of newly imported events.
+    pub fn import_jsonl_audit_log(&self, src: &Path) -> ErpResult<usize> {
+        let meta = fs::symlink_metadata(src)?;
+        if meta.file_type().is_symlink() {
+            return Err(ErpError::Validation(format!(
+                "symlink rejected for JSONL audit log import: '{}'",
+                src.display()
+            )));
+        }
+        if !meta.is_file() {
+            return Err(ErpError::Validation(format!(
+                "expected regular file for JSONL audit log import: '{}'",
+                src.display()
+            )));
+        }
+
+        let file = File::open(src)?;
+        let reader = BufReader::new(file);
+        let mut parsed = Vec::new();
+        for (line_idx, line_res) in reader.lines().enumerate() {
+            let line = line_res?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut ev: EventEnvelope = serde_json::from_str(trimmed).map_err(|e| {
+                ErpError::Validation(format!(
+                    "invalid JSONL event at '{}' line {}: {e}",
+                    src.display(),
+                    line_idx + 1
+                ))
+            })?;
+            ev.seq = None;
+            parsed.push(ev);
+        }
+
+        if parsed.is_empty() {
+            return Ok(0);
+        }
+
+        let imported = self.with_writer_tx(|tx| {
+            let mut inserted = 0usize;
+            for ev in &parsed {
+                let Some(seq) = insert_event_row(tx, ev)? else {
+                    continue;
+                };
+                project_event_in_tx(tx, ev, seq)?;
+                inserted += 1;
+            }
+            Ok(inserted)
+        })?;
+
+        if let Some(ref p) = self.path {
+            let _ = harden_sqlite_files(p);
+        }
+
+        Ok(imported)
+    }
+
+    /// Convenience alias for [`EventStore::append`].
+    pub fn append_batch(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
+        self.append(events)
+    }
+
+    /// Convenience alias for [`EventStore::get`].
+    pub fn get_by_id(&self, id: EventId) -> ErpResult<Option<EventEnvelope>> {
+        self.get(id)
+    }
+
+    // ---- O(1) Materialized Projection Queries ----
+
+    pub fn company_projections(&self) -> ErpResult<Vec<CompanyProjectionRow>> {
+        self.with_reader(read_company_projections)
+    }
+
+    pub fn query_gl_balances(
+        &self,
+        company: &CompanyCode,
+        period: Option<&str>,
+    ) -> ErpResult<Vec<GlBalanceRow>> {
+        self.with_reader(|conn| read_gl_balances(conn, company.as_str(), period))
+    }
+
+    pub fn query_gl_entries(
+        &self,
+        company: &CompanyCode,
+        period: Option<&str>,
+        limit: Option<usize>,
+    ) -> ErpResult<Vec<GlEntryRow>> {
+        self.with_reader(|conn| read_gl_entries(conn, company.as_str(), period, limit))
+    }
+
+    pub fn query_stock_positions(
+        &self,
+        company: &CompanyCode,
+        plant: Option<&str>,
+        part_id: Option<&str>,
+    ) -> ErpResult<Vec<StockPositionRow>> {
+        self.with_reader(|conn| read_stock_positions(conn, company.as_str(), plant, part_id))
+    }
+
+    pub fn query_documents(
+        &self,
+        company: &CompanyCode,
+        doc_kind: Option<&str>,
+        status: Option<&str>,
+    ) -> ErpResult<Vec<DocumentRow>> {
+        self.with_reader(|conn| read_documents(conn, company.as_str(), doc_kind, status))
+    }
+
+    pub fn query_planned_orders(
+        &self,
+        company: &CompanyCode,
+        plant: Option<&str>,
+        part_id: Option<&str>,
+    ) -> ErpResult<Vec<PlannedOrderRow>> {
+        self.with_reader(|conn| read_planned_orders(conn, company.as_str(), plant, part_id))
+    }
+
+    pub fn query_bank_lines(
+        &self,
+        company: &CompanyCode,
+        account_code: Option<&str>,
+        status: Option<&str>,
+    ) -> ErpResult<Vec<BankLineRow>> {
+        self.with_reader(|conn| read_bank_lines(conn, company.as_str(), account_code, status))
+    }
+
+    pub fn query_pm_outages(
+        &self,
+        company: &CompanyCode,
+        plant: Option<&str>,
+        active_only: bool,
+    ) -> ErpResult<Vec<PmOutageRow>> {
+        self.with_reader(|conn| read_pm_outages(conn, company.as_str(), plant, active_only))
+    }
+
+    pub fn query_proposals(
+        &self,
+        company: &CompanyCode,
+        status: Option<&str>,
+    ) -> ErpResult<Vec<ProposalRow>> {
+        self.with_reader(|conn| read_proposals(conn, company.as_str(), status))
+    }
+}
+
+impl EventStore for TenantDb {
+    fn append(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.append_expected_all(&[], events)
+    }
+
+    fn append_expected(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        expected_version: u64,
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
+        self.append_expected_all(&[(aggregate_type, aggregate_id, expected_version)], events)
+    }
+
+    fn append_expected_all(
+        &self,
+        expected: &[(&str, &str, u64)],
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
+        self.with_writer_tx(|tx| {
+            for &(kind, id, expected_version) in expected {
+                let actual: u64 = tx.query_row(
+                    "SELECT COUNT(*) FROM events WHERE aggregate_type = ?1 AND aggregate_id = ?2",
+                    params![kind, id],
+                    |r| r.get::<_, i64>(0),
+                )? as u64;
+                if actual != expected_version {
+                    return Err(ErpError::ConcurrencyConflict {
+                        aggregate: format!("{kind}:{id}"),
+                        expected: expected_version,
+                        actual,
+                    });
+                }
+            }
+
+            let mut appended = Vec::with_capacity(events.len());
+            for ev in events {
+                let Some(seq) = insert_event_row(tx, ev)? else {
+                    continue;
+                };
+                project_event_in_tx(tx, ev, seq)?;
+                let mut ret = ev.clone();
+                ret.seq = Some(seq);
+                appended.push(ret);
+            }
+            Ok(appended)
+        })
+    }
+
+    fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
+        self.with_reader(|conn| {
+            let mut sql = String::from(
+                "SELECT seq, event_id, schema_version, occurred_at, recorded_at, company, plant, actor_id, \
+                 writer_id, aggregate_type, aggregate_id, correlation_id, causation_id, reverses, \
+                 git_commit, event_type, payload_json FROM events WHERE 1=1",
+            );
+            let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(c) = &filter.company {
+                sql.push_str(" AND company = ?");
+                vals.push(c.0.clone().into());
+            }
+            if let Some(p) = &filter.plant {
+                sql.push_str(" AND plant = ?");
+                vals.push(p.0.clone().into());
+            }
+            if let Some(at) = &filter.aggregate_type {
+                sql.push_str(" AND aggregate_type = ?");
+                vals.push(at.clone().into());
+            }
+            if let Some(aid) = &filter.aggregate_id {
+                sql.push_str(" AND aggregate_id = ?");
+                vals.push(aid.clone().into());
+            }
+            if let Some(et) = &filter.event_type {
+                sql.push_str(" AND event_type = ?");
+                vals.push(et.clone().into());
+            }
+            if let Some(s) = filter.since_seq {
+                sql.push_str(" AND seq > ?");
+                vals.push((s as i64).into());
+            }
+            if let Some(t) = filter.from_time {
+                sql.push_str(" AND occurred_at >= ?");
+                vals.push(t.to_rfc3339().into());
+            }
+            if let Some(t) = filter.to_time {
+                sql.push_str(" AND occurred_at <= ?");
+                vals.push(t.to_rfc3339().into());
+            }
+            sql.push_str(" ORDER BY occurred_at ASC, event_id ASC, seq ASC");
+            if let Some(lim) = filter.limit {
+                sql.push_str(&format!(" LIMIT {lim}"));
+            }
+
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals), row_to_event)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(self.upcasters.upcast(r?)?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn get(&self, id: EventId) -> ErpResult<Option<EventEnvelope>> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT seq, event_id, schema_version, occurred_at, recorded_at, company, plant, actor_id, \
+                 writer_id, aggregate_type, aggregate_id, correlation_id, causation_id, reverses, \
+                 git_commit, event_type, payload_json FROM events WHERE event_id = ?1",
+            )?;
+            let mut rows = stmt.query_map(params![id.to_string()], row_to_event)?;
+            match rows.next() {
+                Some(r) => Ok(Some(self.upcasters.upcast(r?)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn latest_seq(&self) -> ErpResult<u64> {
+        self.with_reader(|conn| {
+            let meta_seq: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM proj_meta WHERE key = 'last_seq'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(s) = meta_seq
+                && let Ok(val) = s.parse::<u64>()
+            {
+                return Ok(val);
+            }
+            let max: Option<i64> =
+                conn.query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))?;
+            Ok(max.unwrap_or(0) as u64)
+        })
+    }
+
+    fn save_checkpoint(&self, cp: &Checkpoint) -> ErpResult<()> {
+        let state_json = serde_json::to_string(&cp.state_json)?;
+        self.with_writer_tx(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO checkpoints( \
+                    company, period_year, period_num, cutoff_event_id, cutoff_occurred_at, \
+                    event_count, state_hash, state_json, created_at \
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    cp.company.as_str(),
+                    cp.period.year,
+                    cp.period.period,
+                    cp.cutoff_event_id.to_string(),
+                    cp.cutoff_occurred_at.to_rfc3339(),
+                    cp.event_count as i64,
+                    cp.state_hash,
+                    state_json,
+                    cp.created_at.to_rfc3339(),
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn latest_checkpoint(&self, company: &CompanyCode) -> ErpResult<Option<Checkpoint>> {
+        self.with_reader(|conn| {
+            let row: Option<(String, i32, u8, String, String, i64, String, String, String)> = conn
+                .query_row(
+                    "SELECT company, period_year, period_num, cutoff_event_id, cutoff_occurred_at, \
+                     event_count, state_hash, state_json, created_at \
+                     FROM checkpoints WHERE company = ?1 \
+                     ORDER BY period_year DESC, period_num DESC LIMIT 1",
+                    params![company.as_str()],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            let Some((co, yr, per, cid, cocc, cnt, hash, sjson, cat)) = row else {
+                return Ok(None);
+            };
+            Ok(Some(Checkpoint {
+                company: CompanyCode(co),
+                period: FiscalPeriod::new(yr, per)?,
+                cutoff_event_id: EventId(
+                    uuid::Uuid::parse_str(&cid).map_err(|e| ErpError::Storage(e.to_string()))?,
+                ),
+                cutoff_occurred_at: DateTime::parse_from_rfc3339(&cocc)
+                    .map_err(|e| ErpError::Storage(e.to_string()))?
+                    .with_timezone(&Utc),
+                event_count: cnt as u64,
+                state_hash: hash,
+                state_json: serde_json::from_str(&sjson)?,
+                created_at: DateTime::parse_from_rfc3339(&cat)
+                    .map_err(|e| ErpError::Storage(e.to_string()))?
+                    .with_timezone(&Utc),
+            }))
+        })
+    }
+}
+
+// ============================================================================
+// Internal SQLite Configuration & Security Hygiene Helpers
+// ============================================================================
+
+fn configure_writer_pragmas(conn: &Connection) -> ErpResult<()> {
+    conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16000;",
+    )?;
+    Ok(())
+}
+
+fn configure_reader_pragmas(conn: &Connection) -> ErpResult<()> {
+    conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+    conn.execute_batch(
+        "PRAGMA query_only = ON;
+         PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -8000;",
+    )?;
+    Ok(())
+}
+
+fn insert_event_row(tx: &Connection, ev: &EventEnvelope) -> ErpResult<Option<u64>> {
+    let payload_json = serde_json::to_string(&ev.payload)?;
+    let changed = tx.execute(
+        "INSERT OR IGNORE INTO events ( \
+            event_id, schema_version, occurred_at, recorded_at, company, plant, actor_id, writer_id, \
+            aggregate_type, aggregate_id, correlation_id, causation_id, reverses, git_commit, \
+            event_type, payload_json \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        params![
+            ev.id.to_string(),
+            ev.schema_version,
+            ev.occurred_at.to_rfc3339(),
+            ev.recorded_at.to_rfc3339(),
+            ev.company.as_str(),
+            ev.plant.as_ref().map(|p| p.as_str()),
+            ev.actor_id,
+            ev.writer_id,
+            ev.aggregate_type,
+            ev.aggregate_id,
+            ev.correlation_id,
+            ev.causation_id.map(|u| u.to_string()),
+            ev.reverses.map(|u| u.to_string()),
+            ev.git_commit,
+            ev.event_type,
+            payload_json,
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    Ok(Some(tx.last_insert_rowid() as u64))
+}
+
+pub(crate) fn reject_symlink_path(path: &Path, label: &str) -> ErpResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ErpError::Validation(format!(
+                    "symlink rejected for {label}: '{}'",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ErpError::Io(e)),
+    }
+}
+
+pub(crate) fn sqlite_sidecar_paths(db_path: &Path) -> [PathBuf; 3] {
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let mut shm = db_path.as_os_str().to_os_string();
+    shm.push("-shm");
+    let mut journal = db_path.as_os_str().to_os_string();
+    journal.push("-journal");
+    [PathBuf::from(wal), PathBuf::from(shm), PathBuf::from(journal)]
+}
+
+pub(crate) fn validate_db_and_sidecars_no_symlink(db_path: &Path) -> ErpResult<()> {
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let mut cur = Some(parent);
+        while let Some(dir) = cur {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            match fs::symlink_metadata(dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(ErpError::Validation(format!(
+                            "symlink rejected for database parent directory: '{}'",
+                            dir.display()
+                        )));
+                    }
+                    if !meta.is_dir() {
+                        return Err(ErpError::Validation(format!(
+                            "database parent path is not a directory: '{}'",
+                            dir.display()
+                        )));
+                    }
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    cur = dir.parent();
+                }
+                Err(e) => return Err(ErpError::Io(e)),
+            }
+        }
+    }
+
+    match fs::symlink_metadata(db_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ErpError::Validation(format!(
+                    "symlink rejected for SQLite database: '{}'",
+                    db_path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(ErpError::Validation(format!(
+                    "expected regular file for SQLite database: '{}'",
+                    db_path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(ErpError::Io(e)),
+    }
+
+    for sidecar in sqlite_sidecar_paths(db_path) {
+        match fs::symlink_metadata(&sidecar) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ErpError::Validation(format!(
+                        "symlink rejected for SQLite sidecar: '{}'",
+                        sidecar.display()
+                    )));
+                }
+                if !meta.is_file() {
+                    return Err(ErpError::Validation(format!(
+                        "expected regular file for SQLite sidecar: '{}'",
+                        sidecar.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ErpError::Io(e)),
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn harden_sqlite_files(db_path: &Path) -> ErpResult<()> {
+    if db_path.exists() {
+        set_private_file_perms(db_path)?;
+    }
+    for sidecar in sqlite_sidecar_paths(db_path) {
+        if sidecar.exists() {
+            set_private_file_perms(&sidecar)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn set_private_dir_perms(path: &Path) -> ErpResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn set_private_dir_perms(_path: &Path) -> ErpResult<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn set_private_file_perms(path: &Path) -> ErpResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn set_private_file_perms(_path: &Path) -> ErpResult<()> {
+    Ok(())
+}

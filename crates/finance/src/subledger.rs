@@ -414,6 +414,7 @@ fn make_line(
             partner_company: None,
             part_id: None,
             lot_id: None,
+            dimensions: None,
             memo,
         }
     } else {
@@ -430,6 +431,7 @@ fn make_line(
             partner_company: None,
             part_id: None,
             lot_id: None,
+            dimensions: None,
             memo,
         }
     }

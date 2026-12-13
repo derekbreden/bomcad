@@ -1126,6 +1126,7 @@ pub fn federate_and_audit(
                 partner_company: partner,
                 part_id: None,
                 lot_id: None,
+                dimensions: None,
                 memo: if r.sgtxt.trim().is_empty() {
                     format!("SAP ACDOCA {belnr}/{}", r.docln)
                 } else {
@@ -1276,6 +1277,7 @@ pub fn federate_and_audit(
                     partner_company: None,
                     part_id: None,
                     lot_id: None,
+                    dimensions: None,
                     memo: if l.line_memo.trim().is_empty() {
                         memo.clone()
                     } else {

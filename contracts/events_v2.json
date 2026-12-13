@@ -1,0 +1,664 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bomcad.com/contracts/v2/events_v2.json",
+  "title": "Bomcad EventEnvelope v2 Canonical Catalog",
+  "description": "Frozen Wave 1 -> Wave 2/3 catalog of EventEnvelope v2 structure, every canonical aggregate_type and event_type across Master, Finance/Books, Banking, Ledger (including 541/543 outside processing and bar remnants), MRP, Procure, Ops, MES, Quality, Maintenance, ECM/ETO/Field/CAD, Sales/Quotes, Proposals, and Integrations/Migrations.",
+  "contract_version": "2.0.0",
+  "schema_version": 2,
+  "storage_architecture": {
+    "primary": "database_per_tenant_sqlite_wal",
+    "tenant_db_path_pattern": "<data_dir>/tenants/<tenant>/workspace.sqlite",
+    "scale_out_optional": "postgres_storage_backend_trait",
+    "cqrs_projection_mode": "atomic_in_transaction_materialized_tables",
+    "git_financial_isolation": "Zero financial, tax, PII, or event rows are ever written into tracked CAD Git repositories."
+  },
+  "envelope_schema": {
+    "type": "object",
+    "required": [
+      "id",
+      "v",
+      "occurred_at",
+      "recorded_at",
+      "company",
+      "actor_id",
+      "writer_id",
+      "aggregate_type",
+      "aggregate_id",
+      "event_type",
+      "payload"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "id": {
+        "type": "string",
+        "format": "uuid",
+        "description": "Causally ordered UUIDv7 event identifier."
+      },
+      "seq": {
+        "type": ["integer", "null"],
+        "minimum": 1,
+        "description": "Monotonic per-tenant sequence number assigned atomically on append."
+      },
+      "v": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 2,
+        "description": "Payload schema version. v1 events are upgraded deterministically through UpcasterRegistry to v2."
+      },
+      "tenant_id": {
+        "type": ["string", "null"],
+        "pattern": "^[a-z0-9][a-z0-9-]{1,62}$",
+        "description": "Tenant slug owning the isolated SQLite WAL database."
+      },
+      "occurred_at": {
+        "type": "string",
+        "format": "date-time",
+        "description": "Business timestamp (RFC 3339 UTC) when the domain event took place."
+      },
+      "recorded_at": {
+        "type": "string",
+        "format": "date-time",
+        "description": "Server commit timestamp (RFC 3339 UTC)."
+      },
+      "company": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Legal entity / CompanyCode (e.g. VOSS-FARM, US01, DE01, MX01)."
+      },
+      "plant": {
+        "type": ["string", "null"],
+        "description": "Optional PlantId scoping operational/inventory/MRP events (e.g. US-01, DE-01, MX-01)."
+      },
+      "actor_id": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Authenticated principal ID (user, token, or verified agent identity)."
+      },
+      "writer_id": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Writer node/session identifier."
+      },
+      "aggregate_type": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Canonical aggregate stream discriminator defined in domains below."
+      },
+      "aggregate_id": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Stable identifier of the aggregate instance."
+      },
+      "correlation_id": {
+        "type": ["string", "null"],
+        "description": "Cross-event workflow or HTTP X-Request-Id correlation token."
+      },
+      "causation_id": {
+        "type": ["string", "null"],
+        "format": "uuid",
+        "description": "EventId of the direct upstream event that caused this event."
+      },
+      "reverses": {
+        "type": ["string", "null"],
+        "format": "uuid",
+        "description": "Posted corrections never mutate history; reverses points to the original EventId."
+      },
+      "git_commit": {
+        "type": ["string", "null"],
+        "description": "Optional 40-hex Git SHA pinning the CAD engineering snapshot active when posted."
+      },
+      "idempotency_key": {
+        "type": ["string", "null"],
+        "description": "Optional caller-supplied deduplication key enforcing at-most-once command execution."
+      },
+      "event_type": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$",
+        "description": "Canonical dotted event name registered in this catalog."
+      },
+      "payload": {
+        "type": "object",
+        "description": "Event-specific JSON payload. All money, FX, tax rates, and quantities use exact Decimal strings."
+      }
+    }
+  },
+  "canonical_gl_accounts_v2": {
+    "1100": "Cash & Checking",
+    "1120": "Undeposited Funds (batch check deposits)",
+    "1150": "Payment Processor Clearing (Stripe / Square)",
+    "1200": "Accounts Receivable",
+    "1250": "Intercompany Receivable",
+    "1300": "Inventory Raw Material",
+    "1310": "Inventory Work-in-Process (WIP)",
+    "1315": "Inventory at Subcontractor (Special Stock O / 541)",
+    "1320": "Inventory Finished Goods",
+    "1330": "Inventory Project Q-Stock",
+    "1340": "Inventory Quarantine / QA Hold",
+    "1390": "Intercompany In-Transit",
+    "1395": "Intercompany Inventory Profit Elimination",
+    "1400": "Prepaid Expenses",
+    "1410": "Input VAT Receivable",
+    "1500": "Fixed Assets (Equipment & Machinery)",
+    "1590": "Accumulated Depreciation (Contra Asset)",
+    "2050": "Credit Cards Payable",
+    "2100": "Accounts Payable",
+    "2110": "GR/IR Clearing (MUST reconcile to 0.00 after invoice/landed-cost match)",
+    "2200": "Sales Tax / Output VAT Payable (strictly isolated from payroll taxes)",
+    "2220": "Withholding Tax Payable",
+    "2230": "Employer Payroll Tax Payable (split from 2200)",
+    "2250": "Crew Tips Payable",
+    "2300": "Intercompany Payable",
+    "2310": "Operating Lines of Credit",
+    "2400": "Deferred Revenue / Customer Prepayments",
+    "2500": "Equipment & Term Loans Payable",
+    "3000": "Common Stock / Owner Capital",
+    "3100": "Retained Earnings",
+    "3200": "CTA FX Translation Reserve",
+    "3300": "Owner's Draw / Distributions",
+    "4000": "Product Revenue",
+    "4050": "Intercompany Revenue",
+    "4100": "ETO Project Revenue",
+    "4200": "Spare Parts Revenue",
+    "4300": "Service Revenue",
+    "5000": "Cost of Goods Sold (COGS)",
+    "5050": "Intercompany COGS",
+    "5055": "Intercompany Seller COGS",
+    "5100": "Purchase Price Variance",
+    "5110": "Manufacturing Usage Variance",
+    "5120": "Scrap & Cycle-Count Variance",
+    "5200": "Direct Labor Applied (Setup & Run)",
+    "5210": "Machine Overhead Applied",
+    "5300": "Payroll Expense",
+    "6100": "FX Realized Gain/Loss",
+    "6110": "FX Unrealized Gain/Loss",
+    "6800": "Depreciation Expense",
+    "6900": "Gain/Loss on Disposal of Fixed Assets (Form 4797)"
+  },
+  "domains": {
+    "master": {
+      "owner_wave": "S1-PLATFORM",
+      "description": "Unified 21-entity transactional master data CRUD, Chart of Accounts & industry templates, dimensions, price lists, and number ranges.",
+      "aggregate_types": [
+        "master",
+        "account",
+        "vendor",
+        "customer",
+        "tax_profile",
+        "recurring_schedule",
+        "bank_connection"
+      ],
+      "events": [
+        { "aggregate_type": "master", "event_type": "master.company_upserted", "summary": "Legal entity/company profile created or updated." },
+        { "aggregate_type": "master", "event_type": "master.company_archived", "summary": "Legal entity archived." },
+        { "aggregate_type": "master", "event_type": "master.plant_upserted", "summary": "Manufacturing or distribution plant created or updated." },
+        { "aggregate_type": "master", "event_type": "master.plant_archived", "summary": "Plant archived." },
+        { "aggregate_type": "master", "event_type": "master.bin_upserted", "summary": "Warehouse storage bin created or updated." },
+        { "aggregate_type": "master", "event_type": "master.bin_archived", "summary": "Warehouse storage bin archived." },
+        { "aggregate_type": "customer", "event_type": "master.customer_upserted", "summary": "Customer master (billing/shipping, tax exemption, properties/gate codes, recurring prefs) created or updated." },
+        { "aggregate_type": "customer", "event_type": "master.customer_archived", "summary": "Customer master archived." },
+        { "aggregate_type": "vendor", "event_type": "master.vendor_upserted", "summary": "Vendor master (1099 eligibility, W-9 TIN, payment terms, subcontractor capability) created or updated." },
+        { "aggregate_type": "vendor", "event_type": "master.vendor_archived", "summary": "Vendor master archived." },
+        { "aggregate_type": "vendor", "event_type": "vendor.upserted", "summary": "Procurement vendor profile & lead-time rules synchronized." },
+        { "aggregate_type": "vendor", "event_type": "pir.upserted", "summary": "Purchasing Info Record (vendor-part price breaks, 6-dp unit price, MOQ, lead time) upserted." },
+        { "aggregate_type": "master", "event_type": "master.item_upserted", "summary": "Inventory material/part master (UoM, MRP parameters, strategy 10/20/40, FXHOR, SOBSL, valuation method) created or updated." },
+        { "aggregate_type": "master", "event_type": "master.item_archived", "summary": "Material/part master archived." },
+        { "aggregate_type": "master", "event_type": "master.service_item_upserted", "summary": "Non-inventory service item (mowing, fertilizing, consulting, anodizing fee, taxability class) created or updated." },
+        { "aggregate_type": "master", "event_type": "master.service_item_archived", "summary": "Service item archived." },
+        { "aggregate_type": "master", "event_type": "master.bom_upserted", "summary": "Multi-level Bill of Materials (effectivity dates, alt BOMs, phantom SOBSL=50, scrap %) created or updated." },
+        { "aggregate_type": "master", "event_type": "master.bom_archived", "summary": "BOM version archived." },
+        { "aggregate_type": "master", "event_type": "master.routing_upserted", "summary": "Manufacturing routing with setup/run time standards and outside-processing ops created or updated." },
+        { "aggregate_type": "master", "event_type": "master.routing_archived", "summary": "Routing archived." },
+        { "aggregate_type": "master", "event_type": "master.work_center_upserted", "summary": "Work center (capacity hours/day, labor/machine rates, cost center) created or updated." },
+        { "aggregate_type": "master", "event_type": "master.work_center_archived", "summary": "Work center archived." },
+        { "aggregate_type": "master", "event_type": "master.sales_order_upserted", "summary": "Sales order master record created or updated via CRUD." },
+        { "aggregate_type": "master", "event_type": "master.sales_order_archived", "summary": "Sales order archived." },
+        { "aggregate_type": "master", "event_type": "master.quote_upserted", "summary": "Customer quote/estimate with mutually exclusive multi-qty tiers created or updated." },
+        { "aggregate_type": "master", "event_type": "master.quote_archived", "summary": "Quote archived." },
+        { "aggregate_type": "master", "event_type": "master.work_order_upserted", "summary": "Work/production order master created or updated via CRUD." },
+        { "aggregate_type": "master", "event_type": "master.work_order_archived", "summary": "Work order archived." },
+        { "aggregate_type": "master", "event_type": "master.purchase_order_upserted", "summary": "Multi-line purchase order master created or updated via CRUD." },
+        { "aggregate_type": "master", "event_type": "master.purchase_order_archived", "summary": "Purchase order archived." },
+        { "aggregate_type": "master", "event_type": "master.requisition_upserted", "summary": "Purchase requisition (ME51N) created or updated." },
+        { "aggregate_type": "master", "event_type": "master.requisition_archived", "summary": "Purchase requisition archived." },
+        { "aggregate_type": "master", "event_type": "master.planned_order_upserted", "summary": "MRP planned order created or updated." },
+        { "aggregate_type": "master", "event_type": "master.planned_order_archived", "summary": "Planned order archived." },
+        { "aggregate_type": "master", "event_type": "master.fixed_asset_upserted", "summary": "Fixed asset record (cost basis, MACRS/SL/Section 179 schedule, salvage value) created or updated." },
+        { "aggregate_type": "master", "event_type": "master.fixed_asset_archived", "summary": "Fixed asset archived." },
+        { "aggregate_type": "master", "event_type": "master.loan_upserted", "summary": "Loan or operating line-of-credit master (lender, APR, maturity, liability account) created or updated." },
+        { "aggregate_type": "master", "event_type": "master.loan_archived", "summary": "Loan archived." },
+        { "aggregate_type": "tax_profile", "event_type": "master.tax_profile_upserted", "summary": "Jurisdiction tax profile (state/county/city/special rates, shipping/service taxability, nexus) created or updated." },
+        { "aggregate_type": "tax_profile", "event_type": "master.tax_profile_archived", "summary": "Tax profile archived." },
+        { "aggregate_type": "recurring_schedule", "event_type": "master.recurring_schedule_upserted", "summary": "Recurring service/billing/journal schedule (weekly/biweekly/monthly cadence, crew route) created or updated." },
+        { "aggregate_type": "recurring_schedule", "event_type": "master.recurring_schedule_paused", "summary": "Recurring schedule paused or resumed." },
+        { "aggregate_type": "recurring_schedule", "event_type": "master.recurring_schedule_archived", "summary": "Recurring schedule archived." },
+        { "aggregate_type": "bank_connection", "event_type": "master.bank_connection_upserted", "summary": "Bank/card feed connection (checking/savings/credit_card/loc, provider boundary) created or updated." },
+        { "aggregate_type": "bank_connection", "event_type": "master.bank_connection_synced", "summary": "Bank connection sync checkpoint updated." },
+        { "aggregate_type": "bank_connection", "event_type": "master.bank_connection_revoked", "summary": "Bank connection revoked or disconnected." },
+        { "aggregate_type": "account", "event_type": "master.account_created", "summary": "Chart of Accounts GL account created with schedule_f_line / tax_line mapping." },
+        { "aggregate_type": "account", "event_type": "master.account_updated", "summary": "Chart of Accounts GL account metadata or tax mapping updated." },
+        { "aggregate_type": "account", "event_type": "master.account_renamed", "summary": "Chart of Accounts GL account renamed." },
+        { "aggregate_type": "account", "event_type": "master.account_status_changed", "summary": "Chart of Accounts GL account activated or deactivated (no forced undeactivatable SAP accounts)." },
+        { "aggregate_type": "account", "event_type": "master.coa_template_applied", "summary": "Industry COA template (general_smb, farm_ag_schedule_f, local_service, maker_hardware, cnc_job_shop, enterprise_mfg) applied." },
+        { "aggregate_type": "master", "event_type": "master.dimension_upserted", "summary": "Accounting dimension (enterprise/crop/field, class, cost_center, project) upserted." },
+        { "aggregate_type": "master", "event_type": "master.price_list_upserted", "summary": "Customer or channel price list upserted." },
+        { "aggregate_type": "master", "event_type": "master.number_range_allocated", "summary": "Document auto-numbering counter advanced atomically." },
+        { "aggregate_type": "master", "event_type": "master.cad_synced", "summary": "Deterministic cad-bridge SHA-256 + Decimal sync reconciled Git parts/BOMs into tenant master." }
+      ]
+    },
+    "finance_books": {
+      "owner_wave": "S2-BOOKS-FINANCE",
+      "description": "Double-entry Universal Journal, true Cash & Accrual accounting, AP/AR, periods, fixed assets (4797), loans, checks, payroll (2230 vs 2200), 1099s, service CRM billing, and CPA exports.",
+      "aggregate_types": [
+        "journal",
+        "period",
+        "ap",
+        "ar",
+        "payroll",
+        "fixed_asset",
+        "loan",
+        "check",
+        "tax",
+        "service_crm",
+        "receipt_doc",
+        "export"
+      ],
+      "events": [
+        { "aggregate_type": "journal", "event_type": "journal.posted", "summary": "Balanced Universal Journal entry posted in transaction and functional currencies." },
+        { "aggregate_type": "journal", "event_type": "journal.reversed", "summary": "Append-only reversal entry referencing original journal entry." },
+        { "aggregate_type": "journal", "event_type": "journal.voided", "summary": "Journal entry voided with audit reversal and reason." },
+        { "aggregate_type": "journal", "event_type": "fx.rate_recorded", "summary": "Dated currency exchange rate inserted into tenant FX table." },
+        { "aggregate_type": "journal", "event_type": "fx.revalued", "summary": "Period-end IAS 21 unrealized FX revaluation posted." },
+        { "aggregate_type": "period", "event_type": "period.opened", "summary": "Fiscal period opened for posting." },
+        { "aggregate_type": "period", "event_type": "period.soft_closed", "summary": "Fiscal period soft-closed (adjusting entries permitted by Accountant/Admin)." },
+        { "aggregate_type": "period", "event_type": "period.closed", "summary": "Fiscal period hard-closed with balance checkpoint." },
+        { "aggregate_type": "period", "event_type": "period.reopened", "summary": "Previously closed fiscal period reopened with audit reason for CPA adjustments." },
+        { "aggregate_type": "ap", "event_type": "ap.bill_posted", "summary": "Multi-line vendor bill (supporting negative credit/deduction lines & dimension tags) posted to AP 2100." },
+        { "aggregate_type": "ap", "event_type": "ap.bill_voided", "summary": "Vendor bill voided via reversing journal entry." },
+        { "aggregate_type": "ap", "event_type": "ap.invoice_posted", "summary": "Matched PO vendor invoice posted clearing 2110 GR/IR to 2100 AP." },
+        { "aggregate_type": "ap", "event_type": "ap.payment_posted", "summary": "Vendor payment or credit-card settlement posted against AP 2100." },
+        { "aggregate_type": "ap", "event_type": "ap.payment_voided", "summary": "Vendor payment voided." },
+        { "aggregate_type": "ar", "event_type": "ar.invoice_posted", "summary": "Customer product/service/grain-settlement invoice (supporting negative deduction lines & customer_po) posted to AR 1200." },
+        { "aggregate_type": "ar", "event_type": "ar.invoice_voided", "summary": "Customer invoice voided via reversing entry." },
+        { "aggregate_type": "ar", "event_type": "ar.credit_memo_posted", "summary": "Customer credit memo / RMA posted to correct 4000/4300 revenue account with optional FG restock & COGS reversal." },
+        { "aggregate_type": "ar", "event_type": "ar.receipt_posted", "summary": "Customer payment received into Cash 1100 or Undeposited Funds 1150 (with optional tip allocation)." },
+        { "aggregate_type": "ar", "event_type": "ar.tip_recorded", "summary": "Customer gratuity/tip recorded separately from taxable service revenue." },
+        { "aggregate_type": "ar", "event_type": "ar.deferred_revenue_recorded", "summary": "Prepayment / Kickstarter deposit posted to 2400 Deferred Revenue." },
+        { "aggregate_type": "ar", "event_type": "ar.deferred_revenue_recognized", "summary": "Deferred revenue released from 2400 to 4000/4300 upon shipment or service delivery." },
+        { "aggregate_type": "payroll", "event_type": "payroll.imported", "summary": "Payroll batch posted debiting 5300 Payroll Expense, crediting 2230 Employer Payroll Tax Payable (never 2200) and 2220 Withholding." },
+        { "aggregate_type": "fixed_asset", "event_type": "fixed_asset.acquired", "summary": "Capitalized fixed asset posted to 1500 Fixed Assets." },
+        { "aggregate_type": "fixed_asset", "event_type": "fixed_asset.depreciated", "summary": "Periodic MACRS/SL/Section 179 depreciation posted (Dr 6800 / Cr 1590)." },
+        { "aggregate_type": "fixed_asset", "event_type": "fixed_asset.disposed", "summary": "Fixed asset sale or trade-in posted removing basis & 1590 accum depr with Form 4797 gain/loss to 6900." },
+        { "aggregate_type": "loan", "event_type": "loan.drawn", "summary": "Operating LOC or term loan draw posted (Dr 1100 Cash / Cr 2500 Loans Payable — never cash-basis revenue)." },
+        { "aggregate_type": "loan", "event_type": "loan.payment_posted", "summary": "Loan payment split between 2500 principal reduction (non-deductible) and Interest Expense (deductible)." },
+        { "aggregate_type": "loan", "event_type": "loan.closed", "summary": "Loan paid in full and closed." },
+        { "aggregate_type": "check", "event_type": "check.issued", "summary": "Check recorded with sequential check number, payee, multi-line expense/asset/loan splits." },
+        { "aggregate_type": "check", "event_type": "check.printed", "summary": "Laser check PDF rendered for pre-printed check stock." },
+        { "aggregate_type": "check", "event_type": "check.voided", "summary": "Check voided preserving sequential check-number audit trail." },
+        { "aggregate_type": "check", "event_type": "check.cleared", "summary": "Check matched as cleared on bank reconciliation." },
+        { "aggregate_type": "tax", "event_type": "tax.return_calculated", "summary": "Sales tax / VAT / Schedule F tax return calculated deterministically." },
+        { "aggregate_type": "tax", "event_type": "tax.form_1099_generated", "summary": "Annual 1099-NEC / 1099-MISC vendor summary generated for threshold-qualifying vendors." },
+        { "aggregate_type": "tax", "event_type": "tax.nexus_updated", "summary": "State/country tax nexus threshold status updated." },
+        { "aggregate_type": "tax", "event_type": "tax.einvoice_stamped", "summary": "Statutory e-invoice artifact validated and stamped (CFDI/XRechnung/Factur-X/FatturaPA/NF-e/GST)." },
+        { "aggregate_type": "service_crm", "event_type": "service.route_scheduled", "summary": "Crew service route scheduled for customer properties." },
+        { "aggregate_type": "service_crm", "event_type": "service.visit_completed", "summary": "Field service visit marked complete (supports offline mobile queue replay)." },
+        { "aggregate_type": "service_crm", "event_type": "service.batch_invoiced", "summary": "Batch billing run generated and posted customer invoices for completed recurring visits." },
+        { "aggregate_type": "receipt_doc", "event_type": "receipt_doc.ingested", "summary": "Binary receipt/invoice PDF or image stored verbatim with SHA-256 digest (never text-corrupted)." },
+        { "aggregate_type": "receipt_doc", "event_type": "receipt_doc.matched", "summary": "Receipt document linked to posted bill, journal entry, or bank line." },
+        { "aggregate_type": "receipt_doc", "event_type": "receipt_doc.voided", "summary": "Receipt document archived/voided." },
+        { "aggregate_type": "export", "event_type": "export.accountant_generated", "summary": "Downloadable CPA accountant .zip bundle generated with SHA-256 manifest." }
+      ]
+    },
+    "banking": {
+      "owner_wave": "S2-BOOKS-FINANCE",
+      "description": "Statement imports (US CSV/OFX/QBO/Plaid with strict Checking vs Credit Card sign semantics), matching, multi-line splits, unmatching, reconciliations, Undeposited Funds batches, and payment processor payouts.",
+      "aggregate_types": [
+        "bank_statement",
+        "bank_line",
+        "reconciliation",
+        "undeposited_funds",
+        "payout"
+      ],
+      "events": [
+        { "aggregate_type": "bank_statement", "event_type": "banking.statement_imported", "summary": "Bank/card statement header (ending balance from LEDGERBAL, period, account_kind) imported." },
+        { "aggregate_type": "bank_line", "event_type": "banking.line_imported", "summary": "Individual bank/CC line imported with check_num, normalized signed amount, and dedup fingerprint." },
+        { "aggregate_type": "bank_line", "event_type": "banking.line_updated", "summary": "Uncategorized bank line memo/payee/dimension metadata updated." },
+        { "aggregate_type": "bank_line", "event_type": "banking.line_matched", "summary": "Bank/CC line matched or posted to ledger (CC charge always debits Expense and credits 2150 Liability)." },
+        { "aggregate_type": "bank_line", "event_type": "banking.line_split", "summary": "Single bank/CC line split across multiple GL accounts/dimensions (e.g. 80/20 farm/personal utility or P+I loan)." },
+        { "aggregate_type": "bank_line", "event_type": "banking.line_unmatched", "summary": "Prior bank match reversed and line returned to uncategorized queue cleanly." },
+        { "aggregate_type": "bank_line", "event_type": "banking.line_excluded", "summary": "Duplicate or non-business bank line excluded from reconciliation." },
+        { "aggregate_type": "reconciliation", "event_type": "banking.reconciliation_started", "summary": "Account reconciliation session opened against statement ending balance." },
+        { "aggregate_type": "reconciliation", "event_type": "banking.reconciliation_completed", "summary": "Account reconciliation finalized with 0.00 difference." },
+        { "aggregate_type": "reconciliation", "event_type": "banking.reconciliation_reopened", "summary": "Completed reconciliation reopened with audit reason." },
+        { "aggregate_type": "undeposited_funds", "event_type": "banking.undeposited_received", "summary": "Check or cash receipt queued in 1150 Undeposited Funds." },
+        { "aggregate_type": "undeposited_funds", "event_type": "banking.undeposited_batch_deposited", "summary": "Multiple 1150 Undeposited Funds receipts bundled into one bank deposit (Dr 1100 / Cr 1150)." },
+        { "aggregate_type": "payout", "event_type": "banking.payout_recorded", "summary": "Stripe/Shopify/Square payout (including negative dispute/clawback payouts and processing fees) posted." }
+      ]
+    },
+    "ledger": {
+      "owner_wave": "S3-MFG-CAD-MRP",
+      "description": "7-dimensional MATDOC inventory ledger with strict Q-stock isolation, 6-dp bar stock, discrete remnants, MTR heat-lot certs, landed-cost capitalization, 541/543 outside processing, and WMS.",
+      "aggregate_types": [
+        "stock",
+        "remnant",
+        "mtr_cert",
+        "wms"
+      ],
+      "events": [
+        { "aggregate_type": "stock", "event_type": "stock.received", "sap_code": "101", "summary": "Goods receipt against PO into unrestricted or Project Q-Stock (Dr Inventory / Cr 2110 GR/IR)." },
+        { "aggregate_type": "stock", "event_type": "stock.issued", "sap_code": "261/601", "summary": "Goods issue to Work Order WIP 1310 (261) or Sales Delivery COGS 5000 (601)." },
+        { "aggregate_type": "stock", "event_type": "stock.build_completed", "sap_code": "101-WO", "summary": "Goods receipt of completed multi-component assembly from Work Order (Dr 1320 FG / Cr 1310 WIP)." },
+        { "aggregate_type": "stock", "event_type": "stock.transferred", "sap_code": "301/311", "summary": "Storage location (311) or intra-company plant-to-plant (301) stock transfer." },
+        { "aggregate_type": "stock", "event_type": "stock.sto_shipped", "sap_code": "641", "summary": "Stock Transport Order goods issue into InTransit bucket 1390." },
+        { "aggregate_type": "stock", "event_type": "stock.sto_received", "sap_code": "101-STO", "summary": "Stock Transport Order goods receipt out of InTransit bucket 1390." },
+        { "aggregate_type": "stock", "event_type": "stock.scrapped", "sap_code": "551", "summary": "Scrap write-off posting exact FIFO/Std cost to 5120 Scrap Variance." },
+        { "aggregate_type": "stock", "event_type": "stock.cycle_counted", "sap_code": "701/702", "summary": "Physical inventory cycle-count adjustment posted to 5120." },
+        { "aggregate_type": "stock", "event_type": "stock.quarantined", "sap_code": "322", "summary": "Stock moved into Quarantine bucket 1340 pending QA/MRB." },
+        { "aggregate_type": "stock", "event_type": "stock.released", "sap_code": "321", "summary": "Stock released from Quarantine 1340 into Unrestricted, Q-Stock, or Blocked." },
+        { "aggregate_type": "stock", "event_type": "stock.reserved", "sap_code": "RES", "summary": "Non-financial soft reservation against available stock (never crosses Q-stock WBS boundary)." },
+        { "aggregate_type": "stock", "event_type": "stock.unreserved", "sap_code": "UNRES", "summary": "Release of prior soft reservation." },
+        { "aggregate_type": "stock", "event_type": "stock.revalued", "sap_code": "MR21", "summary": "Standard-cost inventory revaluation across on-hand STD cost layers." },
+        { "aggregate_type": "stock", "event_type": "stock.reversed", "sap_code": "REV", "summary": "Immutable reversal of a previously posted stock movement and its GL entry." },
+        { "aggregate_type": "stock", "event_type": "stock.rma_restocked", "sap_code": "651", "summary": "Customer RMA return restocked to FG/Quarantine with COGS reversal." },
+        { "aggregate_type": "stock", "event_type": "stock.subcontract_issued", "sap_code": "541", "summary": "Outside processing issue transferring components/parts to Subcontractor Special Stock O (1315) keeping balanced GL." },
+        { "aggregate_type": "stock", "event_type": "stock.subcontract_consumed", "sap_code": "543", "summary": "Backflush consumption of component held at subcontractor (1315) upon receiving outside-processed part." },
+        { "aggregate_type": "stock", "event_type": "stock.subcontract_received", "sap_code": "101-SUB", "summary": "Receipt of outside-processed part (e.g. anodized/heat-treated) capitalizing vendor service fee into 1310/1320 with 2110 == 0.00." },
+        { "aggregate_type": "stock", "event_type": "stock.landed_cost_capitalized", "sap_code": "LC-CAP", "summary": "Capitalizes freight, DHL, duties, and tariffs across FIFO/MA layers clearing 2110 GR/IR to 0.00." },
+        { "aggregate_type": "remnant", "event_type": "remnant.created", "summary": "Discrete bar/plate stock remnant drop created from parent bar with exact 6-dp length, alloy, heat lot, and allocated FIFO cost." },
+        { "aggregate_type": "remnant", "event_type": "remnant.consumed", "summary": "Usable remnant drop issued to a work order preserving heat-lot genealogy." },
+        { "aggregate_type": "remnant", "event_type": "remnant.scrapped", "summary": "Remnant drop scrapped to 5120 Scrap Variance." },
+        { "aggregate_type": "mtr_cert", "event_type": "mtr.cert_attached", "summary": "Immutable Mill Test Report (MTR) PDF with SHA-256 digest bound to heat/lot ID." },
+        { "aggregate_type": "wms", "event_type": "wms.bin_registered", "summary": "WMS bin zone/weight/capacity profile registered." },
+        { "aggregate_type": "wms", "event_type": "wms.putaway_confirmed", "summary": "Directed putaway confirmed to target bin." },
+        { "aggregate_type": "wms", "event_type": "wms.wave_created", "summary": "Warehouse pick wave created." },
+        { "aggregate_type": "wms", "event_type": "wms.wave_released", "summary": "Warehouse pick wave released to floor scanners." },
+        { "aggregate_type": "wms", "event_type": "wms.pick_confirmed", "summary": "Pick line confirmed from bin/lot." },
+        { "aggregate_type": "wms", "event_type": "wms.hu_created", "summary": "SSCC-18 Handling Unit / LPN created." },
+        { "aggregate_type": "wms", "event_type": "wms.hu_packed", "summary": "Picked items packed into Handling Unit." },
+        { "aggregate_type": "wms", "event_type": "wms.hu_shipped", "summary": "Handling Unit loaded and shipped." },
+        { "aggregate_type": "wms", "event_type": "wms.cycle_counted", "summary": "WMS bin cycle count submitted." }
+      ]
+    },
+    "mrp": {
+      "owner_wave": "S3-MFG-CAD-MRP",
+      "description": "Multi-plant (PartId, PlantId, PlanningSegment) MRP II planning, strategies 10/20/40, firming (FXHOR), SOBSL=30/40/50, rescheduling, MD07 exceptions, and live What-If.",
+      "aggregate_types": [
+        "mrp",
+        "planned_order"
+      ],
+      "events": [
+        { "aggregate_type": "mrp", "event_type": "mrp.run_completed", "summary": "Live multi-plant MRP II run completed over current CQRS stock, POs, WOs, and PM outages." },
+        { "aggregate_type": "planned_order", "event_type": "mrp.planned_order_created", "summary": "Planned order (Buy/Make/Transfer/Subcontract) generated for (PartId, PlantId, PlanningSegment)." },
+        { "aggregate_type": "planned_order", "event_type": "mrp.planned_order_firmed", "summary": "Planned order firmed inside Planning Time Fence (FXHOR) or by planner." },
+        { "aggregate_type": "planned_order", "event_type": "mrp.planned_order_rescheduled", "summary": "Reschedule-in / reschedule-out / cancel signal applied without creating duplicate orders." },
+        { "aggregate_type": "planned_order", "event_type": "mrp.planned_order_converted", "summary": "Planned order converted to Work Order (CO40), Requisition (MD14), PO, or STO." },
+        { "aggregate_type": "planned_order", "event_type": "mrp.planned_order_deleted", "summary": "Unfirmed planned order cleared on regen." },
+        { "aggregate_type": "mrp", "event_type": "mrp.exception_raised", "summary": "MRP exception (shortage, expedite, defer, cancel, safety-stock breach, overload) raised." },
+        { "aggregate_type": "mrp", "event_type": "mrp.exception_resolved", "summary": "MRP exception resolved by planner action or supply receipt." },
+        { "aggregate_type": "mrp", "event_type": "mrp.forecast_updated", "summary": "Planned independent requirements (MD61) updated." },
+        { "aggregate_type": "mrp", "event_type": "mrp.forecast_consumed", "summary": "Strategy 40 forecast consumed by incoming customer sales order." },
+        { "aggregate_type": "mrp", "event_type": "mrp.what_if_simulated", "summary": "Branchable What-If scenario audit record logged." }
+      ]
+    },
+    "procure": {
+      "owner_wave": "S3-MFG-CAD-MRP",
+      "description": "Requisitions, RFQs, multi-line POs with 6-dp pricing, receiving, landed cost, 3-way invoice match, and outside processing orders.",
+      "aggregate_types": [
+        "requisition",
+        "rfq",
+        "po",
+        "outside_process"
+      ],
+      "events": [
+        { "aggregate_type": "requisition", "event_type": "requisition.created", "summary": "Purchase requisition created manually or from MRP." },
+        { "aggregate_type": "requisition", "event_type": "requisition.approved", "summary": "Purchase requisition approved for sourcing." },
+        { "aggregate_type": "requisition", "event_type": "requisition.converted_to_po", "summary": "Purchase requisition converted to Purchase Order." },
+        { "aggregate_type": "requisition", "event_type": "requisition.cancelled", "summary": "Purchase requisition cancelled." },
+        { "aggregate_type": "rfq", "event_type": "rfq.created", "summary": "Request for Quotation issued to candidate vendors." },
+        { "aggregate_type": "rfq", "event_type": "rfq.quote_received", "summary": "Vendor quotation captured on RFQ." },
+        { "aggregate_type": "rfq", "event_type": "rfq.awarded", "summary": "RFQ awarded to winning vendor." },
+        { "aggregate_type": "po", "event_type": "po.drafted", "summary": "Multi-line PO drafted with exact 6-dp unit pricing and delivery plant." },
+        { "aggregate_type": "po", "event_type": "po.approved", "summary": "PO approved under buyer RBAC limit." },
+        { "aggregate_type": "po", "event_type": "po.sent", "summary": "PO transmitted to vendor (PDF/EDI/email)." },
+        { "aggregate_type": "po", "event_type": "po.received", "summary": "PO goods receipt posted (101) updating live CQRS stock and MD04 immediately." },
+        { "aggregate_type": "po", "event_type": "po.landed_cost_allocated", "summary": "Freight/tariff/customs charges allocated to PO receipt lines." },
+        { "aggregate_type": "po", "event_type": "po.invoice_matched", "summary": "3-way PO-GR-Invoice match posted clearing 2110 GR/IR." },
+        { "aggregate_type": "po", "event_type": "po.closed", "summary": "PO fully received, invoiced, and closed." },
+        { "aggregate_type": "po", "event_type": "po.cancelled", "summary": "Open PO cancelled." },
+        { "aggregate_type": "outside_process", "event_type": "outside_process.ordered", "summary": "Outside processing operation (e.g. anodize/heat-treat) ordered against WO & vendor." },
+        { "aggregate_type": "outside_process", "event_type": "outside_process.shipped_541", "summary": "Parts shipped to outside processor via movement 541." },
+        { "aggregate_type": "outside_process", "event_type": "outside_process.received_543", "summary": "Finished parts received (101-SUB) with 543 component backflush and cert attachment." },
+        { "aggregate_type": "outside_process", "event_type": "outside_process.settled", "summary": "Outside processor vendor bill matched and capitalized to WIP/FG." }
+      ]
+    },
+    "ops": {
+      "owner_wave": "S3-MFG-CAD-MRP",
+      "description": "Production work orders, kitting, setup/run operation confirmations, scrap/remake splits, and finite-capacity APS scheduling (CM25).",
+      "aggregate_types": [
+        "wo",
+        "aps"
+      ],
+      "events": [
+        { "aggregate_type": "wo", "event_type": "wo.created", "summary": "Production work order created for multi-component BOM and routing." },
+        { "aggregate_type": "wo", "event_type": "wo.released", "summary": "Work order released to shop floor reserving component stock." },
+        { "aggregate_type": "wo", "event_type": "wo.kitted", "summary": "Components and bar-stock/remnants issued (261) to WIP 1310." },
+        { "aggregate_type": "wo", "event_type": "wo.operation_confirmed", "summary": "Routing operation confirmed posting good/scrap qty and setup/run labor & machine overhead." },
+        { "aggregate_type": "wo", "event_type": "wo.setup_logged", "summary": "Explicit setup time booked to WO and GL 5200/5210." },
+        { "aggregate_type": "wo", "event_type": "wo.run_logged", "summary": "Explicit production run time booked to WO and GL 5200/5210." },
+        { "aggregate_type": "wo", "event_type": "wo.scrapped", "summary": "In-process scrap posted to 5120 Scrap Variance." },
+        { "aggregate_type": "wo", "event_type": "wo.remake_spawned", "summary": "Replacement remake WO/lot spawned for scrapped units." },
+        { "aggregate_type": "wo", "event_type": "wo.completed", "summary": "Finished parts received from WIP 1310 into FG 1320 (101-WO)." },
+        { "aggregate_type": "wo", "event_type": "wo.closed", "summary": "Work order technically and financially closed." },
+        { "aggregate_type": "wo", "event_type": "wo.variance_settled", "summary": "Remaining WO production variance settled to 5110/5120." },
+        { "aggregate_type": "aps", "event_type": "aps.schedule_published", "summary": "Closed-loop finite-capacity APS work-center schedule persisted." },
+        { "aggregate_type": "aps", "event_type": "aps.operation_dispatched", "summary": "Work order operation dispatched to a work center time slot." }
+      ]
+    },
+    "mes": {
+      "owner_wave": "S3-MFG-CAD-MRP",
+      "description": "Shop-floor kiosk operations, separate Setup vs Run clocks feeding GL, lot/serial/MTR genealogy, in-process QA checks, and MRB gates.",
+      "aggregate_types": [
+        "mes"
+      ],
+      "events": [
+        { "aggregate_type": "mes", "event_type": "mes.station_registered", "summary": "Shop-floor MES kiosk station registered to a work center." },
+        { "aggregate_type": "mes", "event_type": "mes.station_logged_in", "summary": "Operator clocked into station." },
+        { "aggregate_type": "mes", "event_type": "mes.station_logged_out", "summary": "Operator clocked out of station." },
+        { "aggregate_type": "mes", "event_type": "mes.station_occupancy_claimed", "summary": "Work order claimed exclusive occupancy on station." },
+        { "aggregate_type": "mes", "event_type": "mes.station_occupancy_released", "summary": "Station occupancy released." },
+        { "aggregate_type": "mes", "event_type": "mes.work_order_registered", "summary": "Work order loaded into MES dispatch queue." },
+        { "aggregate_type": "mes", "event_type": "mes.work_dispatched", "summary": "Operation dispatched to station queue." },
+        { "aggregate_type": "mes", "event_type": "mes.setup_started", "summary": "Setup clock started on operation (distinct from run clock)." },
+        { "aggregate_type": "mes", "event_type": "mes.setup_completed", "summary": "Setup clock completed posting actual setup duration to WO & GL." },
+        { "aggregate_type": "mes", "event_type": "mes.operation_started", "summary": "Production run clock started on operation." },
+        { "aggregate_type": "mes", "event_type": "mes.operation_paused", "summary": "Active setup or run timer paused with reason." },
+        { "aggregate_type": "mes", "event_type": "mes.operation_resumed", "summary": "Paused setup or run timer resumed." },
+        { "aggregate_type": "mes", "event_type": "mes.operation_completed", "summary": "Production run completed posting actual run duration & qty to WO & GL." },
+        { "aggregate_type": "mes", "event_type": "mes.genealogy_bound", "summary": "Child component lot/serial/remnant/MTR bound to parent serial and optional 3D solid." },
+        { "aggregate_type": "mes", "event_type": "mes.as_built_frozen", "summary": "Complete as-built genealogy tree frozen for serialized unit." },
+        { "aggregate_type": "mes", "event_type": "mes.qa_passed", "summary": "Measured in-process QA inspection passed within drawing tolerances." },
+        { "aggregate_type": "mes", "event_type": "mes.qa_failed_ncr_locked", "summary": "Out-of-tolerance QA measurement locked operation and auto-opened NCR." },
+        { "aggregate_type": "mes", "event_type": "mes.mrb_gate_unlocked", "summary": "MRB disposition unlocked held operation." },
+        { "aggregate_type": "mes", "event_type": "mes.mrb_gate_rejected", "summary": "MRB disposition rejected unit to scrap/rework." },
+        { "aggregate_type": "mes", "event_type": "mes.scrap_recorded", "summary": "Shop-floor scrap event captured at operation." },
+        { "aggregate_type": "mes", "event_type": "mes.remake_triggered", "summary": "Shop-floor remake order triggered for failed/scrapped piece." }
+      ]
+    },
+    "quality": {
+      "owner_wave": "S3-MFG-CAD-MRP",
+      "description": "Real inspection records, NCRs, CAPAs, AS9102 FAI, honest fail-closed CoCs, and merged cert packets.",
+      "aggregate_types": [
+        "qm",
+        "ncr",
+        "capa",
+        "fai",
+        "coc"
+      ],
+      "events": [
+        { "aggregate_type": "qm", "event_type": "qm.inspection_plan_defined", "summary": "Characteristic inspection plan (nominal, +/- tolerance, unit) registered for part/rev." },
+        { "aggregate_type": "qm", "event_type": "qm.inspection_recorded", "summary": "Real physical measurement recorded by inspector against characteristic." },
+        { "aggregate_type": "ncr", "event_type": "ncr.opened", "summary": "Non-Conformance Report opened." },
+        { "aggregate_type": "ncr", "event_type": "ncr.dispositioned", "summary": "MRB disposition (rework, use-as-is, scrap, return-to-vendor) recorded." },
+        { "aggregate_type": "ncr", "event_type": "ncr.closed", "summary": "NCR closed." },
+        { "aggregate_type": "capa", "event_type": "capa.opened", "summary": "Corrective & Preventive Action opened." },
+        { "aggregate_type": "capa", "event_type": "capa.action_completed", "summary": "CAPA verification step completed." },
+        { "aggregate_type": "capa", "event_type": "capa.closed", "summary": "CAPA closed." },
+        { "aggregate_type": "fai", "event_type": "fai.recorded", "summary": "AS9102 First Article Inspection packet validated and recorded." },
+        { "aggregate_type": "coc", "event_type": "coc.issued", "summary": "Honest Certificate of Conformance issued strictly after verifying real QA + MTR evidence." },
+        { "aggregate_type": "coc", "event_type": "cert_packet.assembled", "summary": "Merged certification packet (CoC + MTRs + outside finish certs + FAI) assembled with SHA-256." }
+      ]
+    },
+    "maintenance": {
+      "owner_wave": "S3-MFG-CAD-MRP",
+      "description": "Equipment registry, meters, PM plans, and persisted breakdown outage intervals that live-update MRP & APS capacity.",
+      "aggregate_types": [
+        "pm"
+      ],
+      "events": [
+        { "aggregate_type": "pm", "event_type": "pm.equipment_registered", "summary": "Machine/equipment linked to work center." },
+        { "aggregate_type": "pm", "event_type": "pm.equipment_decommissioned", "summary": "Equipment removed from active capacity." },
+        { "aggregate_type": "pm", "event_type": "pm.plan_registered", "summary": "Preventive maintenance interval plan registered." },
+        { "aggregate_type": "pm", "event_type": "pm.plan_updated", "summary": "PM plan interval or checklist updated." },
+        { "aggregate_type": "pm", "event_type": "pm.meter_recorded", "summary": "Equipment spindle hours or cycle meter reading recorded." },
+        { "aggregate_type": "pm", "event_type": "pm.breakdown_reported", "summary": "Equipment breakdown persisted as work-center capacity outage immediately visible to MRP/APS." },
+        { "aggregate_type": "pm", "event_type": "pm.breakdown_resolved", "summary": "Breakdown cleared and work-center capacity restored." },
+        { "aggregate_type": "pm", "event_type": "pm.order_created", "summary": "Maintenance work order created." },
+        { "aggregate_type": "pm", "event_type": "pm.order_started", "summary": "Maintenance execution started." },
+        { "aggregate_type": "pm", "event_type": "pm.order_waiting_parts", "summary": "Maintenance order waiting on spare parts." },
+        { "aggregate_type": "pm", "event_type": "pm.spares_issued", "summary": "Spare parts issued to maintenance order." },
+        { "aggregate_type": "pm", "event_type": "pm.labor_booked", "summary": "Technician labor booked to maintenance order." },
+        { "aggregate_type": "pm", "event_type": "pm.order_completed", "summary": "Maintenance work order completed." },
+        { "aggregate_type": "pm", "event_type": "pm.order_cancelled", "summary": "Maintenance work order cancelled." }
+      ]
+    },
+    "ecm": {
+      "owner_wave": "S3-MFG-CAD-MRP",
+      "description": "Engineering Change Orders (with subtractive CNC added_mm3/removed_mm3 physics checks), ETO/WBS projects, Field digital twins, and CAD/CNC bridge events.",
+      "aggregate_types": [
+        "eco",
+        "wbs",
+        "field",
+        "cad"
+      ],
+      "events": [
+        { "aggregate_type": "eco", "event_type": "eco.drafted", "summary": "Engineering Change Order drafted linking old/new revisions." },
+        { "aggregate_type": "eco", "event_type": "eco.analyzed", "summary": "3D geometric diff (added_mm3, removed_mm3, subtractive_rework_feasible) and PO/WIP/Q-stock blast radius computed." },
+        { "aggregate_type": "eco", "event_type": "eco.submitted", "summary": "ECO submitted for engineering & operations sign-off." },
+        { "aggregate_type": "eco", "event_type": "eco.approved", "summary": "ECO approved with disposition split (e.g. scrap machined vs update untouched blanks)." },
+        { "aggregate_type": "eco", "event_type": "eco.rejected", "summary": "ECO rejected." },
+        { "aggregate_type": "eco", "event_type": "eco.implemented", "summary": "ECO implemented updating effective BOM/routing revisions." },
+        { "aggregate_type": "wbs", "event_type": "wbs.created", "summary": "ETO project WBS element created." },
+        { "aggregate_type": "wbs", "event_type": "wbs.provisional_bom_released", "summary": "Long-lead provisional ETO BOM released." },
+        { "aggregate_type": "wbs", "event_type": "wbs.bom_frozen", "summary": "ETO BOM frozen at engineering baseline." },
+        { "aggregate_type": "wbs", "event_type": "wbs.q_stock_received", "summary": "Project-dedicated Q-stock (1330) received strictly isolated to WBS." },
+        { "aggregate_type": "wbs", "event_type": "wbs.cost_recorded", "summary": "Actual project cost recorded for Earned Value (AC/CPI/SPI)." },
+        { "aggregate_type": "wbs", "event_type": "wbs.progress_updated", "summary": "Physical % complete updated for Earned Value (EV)." },
+        { "aggregate_type": "wbs", "event_type": "wbs.milestone_billed", "summary": "ETO milestone billed to customer." },
+        { "aggregate_type": "wbs", "event_type": "wbs.deferred_revenue_released", "summary": "ETO deferred milestone revenue recognized." },
+        { "aggregate_type": "wbs", "event_type": "wbs.closed", "summary": "ETO project settled and closed." },
+        { "aggregate_type": "field", "event_type": "field.asset_registered", "summary": "Shipped serialized InstalledAsset digital twin registered." },
+        { "aggregate_type": "field", "event_type": "field.part_replaced", "summary": "Field service spare part replacement recorded on installed asset." },
+        { "aggregate_type": "field", "event_type": "field.spare_resolved", "summary": "3D pick-to-spare supersession and adapter kit resolved." },
+        { "aggregate_type": "cad", "event_type": "cad.brep_analyzed", "summary": "Cached OCCT B-rep geometry analysis (in/mm, OBB, MRR, holes) recorded." },
+        { "aggregate_type": "cad", "event_type": "cad.compared", "summary": "3D model revision diff computed." },
+        { "aggregate_type": "cad", "event_type": "cad.nc_analyzed", "summary": "CNC .nc (Haas/Fanuc) or .gcode.3mf toolpath analyzed." },
+        { "aggregate_type": "cad", "event_type": "cad.bom_synced", "summary": "CAD assembly BOM synced deterministically into tenant SQLite via cad-bridge." }
+      ]
+    },
+    "sales_quotes": {
+      "owner_wave": "S3-MFG-CAD-MRP",
+      "description": "Multi-quantity tiered quotes (without summing exclusive tiers), CPQ 3D clearance verification, and sales order lifecycle.",
+      "aggregate_types": [
+        "quote",
+        "so",
+        "cpq"
+      ],
+      "events": [
+        { "aggregate_type": "quote", "event_type": "quote.created", "summary": "Customer quote/estimate created with independent qty-break tiers (e.g. Qty 1/5/10/25)." },
+        { "aggregate_type": "quote", "event_type": "quote.configured", "summary": "CPQ parametric quote configured with verified 3D geometry & live cost rollup." },
+        { "aggregate_type": "quote", "event_type": "quote.sent", "summary": "White-labeled quote PDF delivered to customer." },
+        { "aggregate_type": "quote", "event_type": "quote.accepted", "summary": "Customer accepted a specific quote quantity tier." },
+        { "aggregate_type": "quote", "event_type": "quote.expired", "summary": "Quote expired." },
+        { "aggregate_type": "quote", "event_type": "quote.converted", "summary": "Quote converted to Sales Order, Work Order, or Invoice (supporting partial conversions)." },
+        { "aggregate_type": "so", "event_type": "so.created", "summary": "Sales order created immediately visible to live MRP MD04 and OData v4." },
+        { "aggregate_type": "so", "event_type": "so.allocated", "summary": "Available plant stock allocated/reserved to sales order." },
+        { "aggregate_type": "so", "event_type": "so.shipped", "summary": "Sales delivery (601) posted for sales order." },
+        { "aggregate_type": "so", "event_type": "so.invoiced", "summary": "AR invoice posted for shipped sales order." },
+        { "aggregate_type": "so", "event_type": "so.cancelled", "summary": "Sales order cancelled and reservations released." },
+        { "aggregate_type": "cpq", "event_type": "cpq.configuration_verified", "summary": "Parametric configuration passed constraint solver and real bomcad-fit 3D clearance check." },
+        { "aggregate_type": "cpq", "event_type": "cpq.clash_blocked", "summary": "Parametric configuration blocked by real 3D solid overlap/clash." }
+      ]
+    },
+    "proposals": {
+      "owner_wave": "S4-HARNESS-MCP",
+      "description": "Unified ProposalBus across Engineering, Operations, and Books with deterministic Rust verification gates and 1-click batch human Pending Review (replaces legacy .bomcad/revisions.sqlite and Agentic Copilots).",
+      "aggregate_types": [
+        "proposal"
+      ],
+      "events": [
+        { "aggregate_type": "proposal", "event_type": "proposal.submitted", "summary": "Draft write proposal submitted by external agent harness (CLI/MCP) or analyzer with SHA-256 content_digest." },
+        { "aggregate_type": "proposal", "event_type": "proposal.verified", "summary": "Deterministic Rust verifier (FinanceEngine, StockLedger, Tax, bomcad-fit) passed proposal checks." },
+        { "aggregate_type": "proposal", "event_type": "proposal.verification_failed", "summary": "Deterministic Rust verifier flagged invariant failure preventing blind execution." },
+        { "aggregate_type": "proposal", "event_type": "proposal.approved", "summary": "Human reviewer approved proposal with CAS version and digest check." },
+        { "aggregate_type": "proposal", "event_type": "proposal.batch_approved", "summary": "Human reviewer batch-approved multiple proposals in 1 click." },
+        { "aggregate_type": "proposal", "event_type": "proposal.rejected", "summary": "Human reviewer rejected proposal with reason." },
+        { "aggregate_type": "proposal", "event_type": "proposal.withdrawn", "summary": "Proposal withdrawn before approval." },
+        { "aggregate_type": "proposal", "event_type": "proposal.execution_claimed", "summary": "Transactional execution lock claimed for approved proposal." },
+        { "aggregate_type": "proposal", "event_type": "proposal.executed", "summary": "Approved proposal executed cleanly against target domain engine with resulting event IDs." },
+        { "aggregate_type": "proposal", "event_type": "proposal.execution_failed", "summary": "Proposal execution failed atomically with zero partial state mutation." }
+      ]
+    },
+    "integrations_migrations": {
+      "owner_wave": "S5-INTEGRATIONS",
+      "description": "External money/bank/tax/commerce integrations, QuickBooks/SAP LTMC migrations, and authentication/device-pairing audit events.",
+      "aggregate_types": [
+        "integration",
+        "migration",
+        "auth_audit"
+      ],
+      "events": [
+        { "aggregate_type": "integration", "event_type": "integration.webhook_received", "summary": "HMAC-verified inbound provider webhook accepted and queued idempotently." },
+        { "aggregate_type": "integration", "event_type": "integration.sync_completed", "summary": "External provider sync (Plaid/Stripe/Shopify/Gusto/EasyPost/Tax) completed." },
+        { "aggregate_type": "integration", "event_type": "integration.sync_failed", "summary": "External provider sync failed with retryable diagnostic code." },
+        { "aggregate_type": "integration", "event_type": "integration.credential_rotated", "summary": "Encrypted per-tenant provider credential rotated." },
+        { "aggregate_type": "migration", "event_type": "migration.job_started", "summary": "QuickBooks (.IIF/CSV/QBO) or SAP LTMC migration job started." },
+        { "aggregate_type": "migration", "event_type": "migration.job_validated", "summary": "Migration dry-run validation completed with balanced trial balance check." },
+        { "aggregate_type": "migration", "event_type": "migration.job_committed", "summary": "Migration batch committed atomically into tenant SQLite WAL." },
+        { "aggregate_type": "migration", "event_type": "migration.job_rolled_back", "summary": "Migration job aborted or rolled back cleanly." },
+        { "aggregate_type": "auth_audit", "event_type": "auth.session_created", "summary": "Authenticated session or loopback exchange established." },
+        { "aggregate_type": "auth_audit", "event_type": "auth.token_issued", "summary": "Scoped personal access or MCP/CLI token issued." },
+        { "aggregate_type": "auth_audit", "event_type": "auth.token_revoked", "summary": "Personal access or device token revoked." },
+        { "aggregate_type": "auth_audit", "event_type": "auth.device_paired", "summary": "Paired Remote PWA P-256 ECDH device paired via one-time QR secret." },
+        { "aggregate_type": "auth_audit", "event_type": "auth.device_revoked", "summary": "Paired Remote PWA device revoked." }
+      ]
+    }
+  },
+  "legacy_v1_upcast_map": {
+    "books.account_created": "master.account_created",
+    "books.account_renamed": "master.account_renamed",
+    "books.account_status_changed": "master.account_status_changed",
+    "books.bill_recorded": "ap.bill_posted",
+    "books.invoice_recorded": "ar.invoice_posted",
+    "books.estimate_created": "quote.created",
+    "books.estimate_converted": "quote.converted",
+    "books.build_recorded": "stock.build_completed",
+    "books.shipment_recorded": "so.shipped",
+    "books.po_created": "po.drafted",
+    "books.po_received": "po.received",
+    "books.payroll_imported": "payroll.imported",
+    "books.payout_recorded": "banking.payout_recorded",
+    "books.statement_header_recorded": "banking.statement_imported",
+    "books.statement_line_imported": "banking.line_imported",
+    "books.statement_line_updated": "banking.line_updated",
+    "books.statement_line_matched": "banking.line_matched",
+    "books.reconciliation_completed": "banking.reconciliation_completed",
+    "books.reconciliation_reopened": "banking.reconciliation_reopened",
+    "books.receipt_ingested": "receipt_doc.ingested",
+    "books.receipt_approved": "receipt_doc.matched",
+    "copilot.proposed": "proposal.submitted",
+    "copilot.approved": "proposal.approved",
+    "copilot.rejected": "proposal.rejected",
+    "copilot.execution_claimed": "proposal.execution_claimed",
+    "copilot.executed": "proposal.executed",
+    "copilot.execution_failed": "proposal.execution_failed"
+  }
+}

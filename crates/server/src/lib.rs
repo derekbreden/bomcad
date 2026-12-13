@@ -18,6 +18,7 @@ mod review;
 pub mod revisions;
 pub mod routes;
 pub mod state;
+pub mod v2;
 pub mod workspace;
 
 use std::net::SocketAddr;
@@ -50,6 +51,7 @@ pub use rbac::{
 };
 pub use routes::build_router;
 pub use state::{AppState, GraduationOutcome, ServerConfig, WorkspaceMode};
+pub use v2::{V2State, v2_router};
 pub use workspace::{
     ComplianceRecord, DEFAULT_HSM_PATH, EcoMeshPair, ErpStateSnapshot, FiscalYearSummary,
     FxRateList, detect_hsm_root,
@@ -65,7 +67,7 @@ pub async fn serve_on_listener(listener: TcpListener, state: AppState) -> Result
 
 /// Opens `config`, binds `host:port`, prints the live endpoint summary, and serves forever.
 pub async fn serve(config: ServerConfig, host: &str, port: u16) -> Result<()> {
-    let state = AppState::open(config)?;
+    let state = AppState::open(config.with_v2_port(port))?;
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .with_context(|| format!("invalid bind address '{host}:{port}'"))?;
