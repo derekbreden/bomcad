@@ -1,0 +1,193 @@
+//! HTTP server for Bomcad.
+//!
+//! Declares every route once in [`routes::route_table`], enforces authentication and RBAC in
+//! [`caller`] before handler code runs, and generates the OpenAPI contract and client manifest
+//! from that same table.
+
+#![forbid(unsafe_code)]
+
+pub mod caller;
+pub mod contract;
+pub mod envelope;
+pub mod handlers;
+pub mod routes;
+pub mod state;
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::extract::Request;
+use axum::http::header::{
+    ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN, VARY,
+};
+use axum::http::{HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use bomcad_auth::{AuthService, AuthStore, CorsPolicy};
+use bomcad_erp_core::ErpResult;
+use bomcad_platform_db::TenantRegistry;
+use uuid::Uuid;
+
+use crate::envelope::{ApiError, HEADER_REQUEST_ID};
+use crate::routes::build_http_router;
+use crate::state::App;
+
+pub use caller::{Access, Gate, PublicContext, Session, TenantContext};
+pub use contract::{openapi_json, openapi_yaml, typescript_manifest};
+pub use envelope::{ApiError as HttpError, ApiOk, ApiResult, BinaryReply};
+pub use routes::{RouteDoc, RouteEntry, RouteTable, route_table};
+pub use state::{App as ServerApp, TenantNotification};
+
+/// Runtime configuration for starting the HTTP server.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub workspace: PathBuf,
+    pub host: String,
+    pub port: u16,
+    pub secure_cookies: bool,
+    pub cors: CorsPolicy,
+}
+
+impl ServerConfig {
+    pub fn local(workspace: impl AsRef<Path>, port: u16) -> Self {
+        Self {
+            workspace: workspace.as_ref().to_path_buf(),
+            host: "127.0.0.1".to_string(),
+            port,
+            secure_cookies: false,
+            cors: CorsPolicy::for_local_port(port),
+        }
+    }
+}
+
+/// Handle returned when booting an [`App`] against a workspace directory.
+pub struct BootedServer {
+    pub app: App,
+    pub loopback_token: Option<String>,
+    pub data_root: PathBuf,
+}
+
+/// Resolves the storage root inside `workspace` without breaking existing vaults on disk.
+pub fn resolve_data_root(workspace: &Path) -> PathBuf {
+    let base = workspace.join(".bomcad");
+    let direct = base.join("tenants");
+    if direct.is_dir() {
+        return base;
+    }
+    let existing = base.join("v2");
+    if existing.join("tenants").is_dir() || existing.join("auth").is_dir() {
+        return existing;
+    }
+    base
+}
+
+/// Opens the workspace's single `auth.sqlite` and `TenantRegistry`, returning a ready [`App`].
+pub fn boot_local_workspace(config: &ServerConfig) -> ErpResult<BootedServer> {
+    let data_root = resolve_data_root(&config.workspace);
+    let auth_store = AuthStore::open_in_dir(data_root.join("auth"))?;
+    let (auth_service, loopback_token) =
+        AuthService::local_single_owner(auth_store, "local-owner", "Local Owner")?;
+    let tenants = TenantRegistry::open(&data_root)?;
+    let app = App::new(
+        Arc::new(auth_service),
+        Arc::new(tenants),
+        config.cors.clone(),
+        &config.workspace,
+        config.secure_cookies,
+    );
+    Ok(BootedServer {
+        app,
+        loopback_token: Some(loopback_token),
+        data_root,
+    })
+}
+
+/// Starts the TCP listener and serves the single route table until shutdown.
+pub async fn serve(config: ServerConfig) -> ErpResult<()> {
+    let booted = boot_local_workspace(&config)?;
+    let router = build_http_router(booted.app);
+    let addr: SocketAddr = format!("{}:{}", config.host, config.port)
+        .parse()
+        .map_err(|e| bomcad_erp_core::ErpError::Validation(format!("invalid bind address: {e}")))?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+/// Enforces strict CORS allowlisting and attaches an `X-Request-Id` header to every response.
+pub(crate) async fn cors_and_request_id(
+    cors: CorsPolicy,
+    req: Request,
+    next: Next,
+) -> Response {
+    let req_id = req
+        .headers()
+        .get(&HEADER_REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| Uuid::now_v7().to_string());
+
+    let origin = req
+        .headers()
+        .get(ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+
+    if let Some(ref origin_val) = origin
+        && !cors.is_origin_allowed(origin_val)
+    {
+        let mut resp = ApiError::forbidden(
+            "ORIGIN_NOT_ALLOWED",
+            format!("origin '{origin_val}' is not permitted by server CORS policy"),
+        )
+        .into_response();
+        attach_request_id(&mut resp, &req_id);
+        return resp;
+    }
+
+    if req.method() == Method::OPTIONS && origin.is_some() {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        if let Some(ref origin_val) = origin {
+            attach_cors_headers(&mut resp, origin_val);
+        }
+        attach_request_id(&mut resp, &req_id);
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    if let Some(ref origin_val) = origin {
+        attach_cors_headers(&mut resp, origin_val);
+    }
+    attach_request_id(&mut resp, &req_id);
+    resp
+}
+
+fn attach_cors_headers(resp: &mut Response, origin: &str) {
+    let headers = resp.headers_mut();
+    if let Ok(val) = HeaderValue::from_str(origin) {
+        headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, val);
+    }
+    headers.insert(
+        ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        HeaderValue::from_static("true"),
+    );
+    headers.insert(
+        ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PATCH, PUT, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Authorization, Content-Type, X-Request-Id"),
+    );
+    headers.insert(VARY, HeaderValue::from_static("Origin"));
+}
+
+fn attach_request_id(resp: &mut Response, req_id: &str) {
+    if let Ok(val) = HeaderValue::from_str(req_id) {
+        resp.headers_mut().insert(HEADER_REQUEST_ID, val);
+    }
+}

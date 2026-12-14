@@ -781,6 +781,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "bomcad-http"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bomcad-auth",
+ "bomcad-erp-core",
+ "bomcad-issues",
+ "bomcad-platform-db",
+ "chrono",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+ "uuid",
+]
+
+[[package]]
 name = "bomcad-integrations"
 version = "0.1.0"
 dependencies = [
@@ -826,6 +846,23 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "zip 9.9.0",
+]
+
+[[package]]
+name = "bomcad-issues"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bomcad-erp-core",
+ "bomcad-platform-db",
+ "chrono",
+ "hex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]

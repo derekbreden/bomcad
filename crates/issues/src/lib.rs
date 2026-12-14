@@ -1,0 +1,33 @@
+//! Issue tracking engine for Bomcad.
+//!
+//! Stores projects, workflows, sprints, issues, comments, cross-domain links, attachments,
+//! and activity logs directly inside each company's [`bomcad_platform_db::TenantDb`].
+
+#![forbid(unsafe_code)]
+
+mod board;
+pub mod engine;
+mod items;
+pub mod model;
+mod projects;
+pub mod query;
+mod relations;
+pub mod schema;
+mod store;
+pub mod workflow;
+
+pub use engine::IssueEngine;
+pub use model::{
+    AddAttachmentRequest, AddCommentRequest, AddLinkRequest, BoardColumn, BoardKind, BoardView,
+    CompleteSprintRequest, CreateIssueRequest, CreateProjectRequest, CreateSprintRequest, Issue,
+    IssueActivity, IssueAttachment, IssueAttachmentMeta, IssueComment, IssueDetail, IssueFilter,
+    IssueLink, IssuePage, IssueProject, IssueRelation, IssueType, LinkTarget, LinkedEntityKind,
+    MAX_ATTACHMENT_BYTES, Priority, ProjectMetrics, Resolution, Sprint, SprintCompletionReport,
+    SprintState, SprintVelocityEntry, StatusCategory, TransitionIssueRequest, UpdateIssueRequest,
+    UpdateProjectRequest, Workflow, WorkflowPreset, WorkflowStatus, WorkflowTransition,
+};
+pub use schema::{ISSUES_SCHEMA_SQL, ensure_issues_schema};
+pub use workflow::{
+    TransitionInput, ValidatedTransition, allowed_transitions, preset_workflow,
+    validate_transition, validate_workflow,
+};

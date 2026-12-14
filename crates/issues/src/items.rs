@@ -1,0 +1,665 @@
+use bomcad_erp_core::{Actor, ErpError, ErpResult};
+use bomcad_platform_db::TenantDb;
+use chrono::Utc;
+use rusqlite::{Connection, params, params_from_iter};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::engine::{
+    IssueEngine, clean_optional, ensure_company_scope, is_agent_actor, normalize_tags,
+    validate_non_empty, validate_optional_points,
+};
+use crate::model::{
+    CreateIssueRequest, IssueDetail, IssueFilter, IssuePage, IssueType, SprintState,
+    StatusCategory, TransitionIssueRequest, UpdateIssueRequest,
+};
+use crate::query::compile_filter;
+use crate::relations::insert_link_in_tx;
+use crate::schema::ensure_issues_schema;
+use crate::store::{
+    ISSUE_SELECT_COLUMNS, build_search_text, emit_issue_event, format_date, format_utc,
+    load_activity, load_attachments_meta, load_comments, load_issue, load_links_for_issue,
+    load_project, load_sprint, read_issue_row, record_activity,
+};
+use crate::workflow::{
+    TransitionInput, allowed_transitions, initial_status, validate_transition,
+};
+
+impl IssueEngine {
+    pub fn list_issues(
+        db: &TenantDb,
+        actor: &Actor,
+        filter: &IssueFilter,
+    ) -> ErpResult<IssuePage> {
+        Self::ensure_schema(db)?;
+        let allowed_companies: Vec<String> = actor
+            .allowed_companies
+            .iter()
+            .map(|c| c.as_str().to_string())
+            .collect();
+        let compiled = compile_filter(filter, &allowed_companies)?;
+
+        db.with_reader(|conn| {
+            let count_sql = format!("SELECT COUNT(*) FROM issues_items i {}", compiled.where_sql);
+            let total: i64 = conn.query_row(
+                &count_sql,
+                params_from_iter(compiled.params.iter()),
+                |r| r.get(0),
+            )?;
+
+            let list_sql = format!(
+                "SELECT {ISSUE_SELECT_COLUMNS} FROM issues_items i {} ORDER BY {} LIMIT ? OFFSET ?",
+                compiled.where_sql, compiled.order_by_sql
+            );
+            let mut full_params = compiled.params.clone();
+            full_params.push(rusqlite::types::Value::Integer(compiled.limit as i64));
+            full_params.push(rusqlite::types::Value::Integer(compiled.offset as i64));
+
+            let mut stmt = conn.prepare(&list_sql)?;
+            let items = stmt
+                .query_map(params_from_iter(full_params.iter()), read_issue_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            Ok(IssuePage {
+                items,
+                total: total.max(0) as u64,
+                limit: compiled.limit,
+                offset: compiled.offset,
+            })
+        })
+    }
+
+    pub fn get_issue(
+        db: &TenantDb,
+        actor: &Actor,
+        issue_key: &str,
+    ) -> ErpResult<IssueDetail> {
+        Self::ensure_schema(db)?;
+        let is_agent = is_agent_actor(actor);
+        db.with_reader(|conn| {
+            let issue = load_issue(conn, issue_key)?;
+            ensure_company_scope(actor, &issue.company, "read_issue")?;
+            let project = load_project(conn, &issue.project_key)?;
+
+            let comments = load_comments(conn, &issue.key)?;
+            let links = load_links_for_issue(conn, &issue.key)?;
+            let attachments = load_attachments_meta(conn, &issue.key)?;
+            let activity = load_activity(conn, &issue.key)?;
+
+            let child_sql = format!(
+                "SELECT {ISSUE_SELECT_COLUMNS} FROM issues_items i \
+                 WHERE i.parent_key = ?1 ORDER BY i.rank ASC, i.created_at ASC"
+            );
+            let mut child_stmt = conn.prepare(&child_sql)?;
+            let children = child_stmt
+                .query_map(params![&issue.key], read_issue_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let transitions = allowed_transitions(&project.workflow, &issue.status, is_agent);
+
+            Ok(IssueDetail {
+                issue,
+                comments,
+                links,
+                attachments,
+                children,
+                activity,
+                allowed_transitions: transitions,
+            })
+        })
+    }
+
+    pub fn create_issue(
+        db: &TenantDb,
+        actor: &Actor,
+        req: CreateIssueRequest,
+    ) -> ErpResult<IssueDetail> {
+        let title = validate_non_empty(&req.title, "issue title", 240)?;
+        validate_optional_points(req.story_points)?;
+        let labels = normalize_tags(&req.labels, "label")?;
+        let components = normalize_tags(&req.components, "component")?;
+        let now = Utc::now();
+
+        let created_key = db.with_writer_tx(|tx| {
+            ensure_issues_schema(tx)?;
+            let project = load_project(tx, &req.project_key)?;
+            ensure_company_scope(actor, &project.company, "create_issue")?;
+            if project.archived {
+                return Err(ErpError::Validation(format!(
+                    "project '{}' is archived and does not accept new issues",
+                    project.key
+                )));
+            }
+
+            let initial = initial_status(&project.workflow)?;
+            let parent_key = clean_optional(req.parent_key.as_deref())
+                .map(|s| s.to_ascii_uppercase());
+            validate_parent_assignment(tx, None, req.issue_type, parent_key.as_deref())?;
+
+            let sprint_id = clean_optional(req.sprint_id.as_deref());
+            if let Some(ref sid) = sprint_id {
+                validate_sprint_assignment(tx, &project.key, sid)?;
+            }
+
+            let number = project.next_issue_number;
+            let issue_key = format!("{}-{number}", project.key);
+            let id = Uuid::now_v7().to_string();
+
+            tx.execute(
+                "UPDATE issues_projects SET next_issue_number = ?1, updated_at = ?2 \
+                 WHERE project_key = ?3",
+                params![(number + 1) as i64, format_utc(now), &project.key],
+            )?;
+
+            let max_rank: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(rank), 0) FROM issues_items WHERE project_key = ?1",
+                params![&project.key],
+                |r| r.get(0),
+            )?;
+            let rank = max_rank + 1000;
+
+            let assignee = clean_optional(req.assignee_id.as_deref())
+                .or_else(|| project.default_assignee_id.clone());
+            let description = req.description.trim().to_string();
+            let search_text =
+                build_search_text(&issue_key, &title, &description, &labels, &components);
+
+            tx.execute(
+                "INSERT INTO issues_items \
+                 (id, issue_key, project_key, company, issue_type, title, description, \
+                  status, status_category, priority, priority_weight, resolution, assignee_id, \
+                  reporter_id, parent_key, sprint_id, story_points, estimate_minutes, \
+                  logged_minutes, rank, labels_json, components_json, due_date, \
+                  custom_fields_json, search_text, version, created_at, updated_at, resolved_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13, ?14, ?15, \
+                         ?16, ?17, 0, ?18, ?19, ?20, ?21, ?22, ?23, 1, ?24, ?24, NULL)",
+                params![
+                    &id,
+                    &issue_key,
+                    &project.key,
+                    project.company.as_str(),
+                    req.issue_type.as_str(),
+                    &title,
+                    &description,
+                    &initial.key,
+                    initial.category.as_str(),
+                    req.priority.as_str(),
+                    req.priority.weight(),
+                    &assignee,
+                    &actor.id,
+                    &parent_key,
+                    &sprint_id,
+                    req.story_points.map(i64::from),
+                    req.estimate_minutes.map(i64::from),
+                    rank,
+                    serde_json::to_string(&labels)?,
+                    serde_json::to_string(&components)?,
+                    req.due_date.map(format_date),
+                    serde_json::to_string(&req.custom_fields)?,
+                    &search_text,
+                    format_utc(now),
+                ],
+            )?;
+
+            record_activity(
+                tx,
+                &issue_key,
+                actor,
+                "created",
+                None,
+                None,
+                Some(title.clone()),
+                now,
+            )?;
+
+            for target in &req.initial_links {
+                insert_link_in_tx(tx, &issue_key, target, actor, now)?;
+            }
+
+            emit_issue_event(
+                tx,
+                &project.company,
+                actor,
+                "issue",
+                &issue_key,
+                "issue.created",
+                json!({
+                    "issue_key": issue_key,
+                    "project_key": project.key,
+                    "issue_type": req.issue_type,
+                    "priority": req.priority,
+                    "status": initial.key,
+                }),
+            )?;
+
+            Ok(issue_key)
+        })?;
+
+        Self::get_issue(db, actor, &created_key)
+    }
+
+    pub fn update_issue(
+        db: &TenantDb,
+        actor: &Actor,
+        issue_key: &str,
+        req: UpdateIssueRequest,
+    ) -> ErpResult<IssueDetail> {
+        let now = Utc::now();
+        let updated_key = db.with_writer_tx(|tx| {
+            ensure_issues_schema(tx)?;
+            let mut issue = load_issue(tx, issue_key)?;
+            ensure_company_scope(actor, &issue.company, "update_issue")?;
+            if issue.version != req.expected_version {
+                return Err(ErpError::ConcurrencyConflict {
+                    aggregate: format!("issue:{}", issue.key),
+                    expected: req.expected_version,
+                    actual: issue.version,
+                });
+            }
+
+            if let Some(title) = req.title {
+                let clean = validate_non_empty(&title, "issue title", 240)?;
+                if clean != issue.title {
+                    record_activity(
+                        tx,
+                        &issue.key,
+                        actor,
+                        "updated",
+                        Some("title"),
+                        Some(issue.title.clone()),
+                        Some(clean.clone()),
+                        now,
+                    )?;
+                    issue.title = clean;
+                }
+            }
+            if let Some(desc) = req.description {
+                issue.description = desc.trim().to_string();
+            }
+            if let Some(kind) = req.issue_type
+                && kind != issue.issue_type
+            {
+                record_activity(
+                    tx,
+                    &issue.key,
+                    actor,
+                    "updated",
+                    Some("issue_type"),
+                    Some(issue.issue_type.as_str().to_string()),
+                    Some(kind.as_str().to_string()),
+                    now,
+                )?;
+                issue.issue_type = kind;
+            }
+            if let Some(priority) = req.priority
+                && priority != issue.priority
+            {
+                record_activity(
+                    tx,
+                    &issue.key,
+                    actor,
+                    "updated",
+                    Some("priority"),
+                    Some(issue.priority.as_str().to_string()),
+                    Some(priority.as_str().to_string()),
+                    now,
+                )?;
+                issue.priority = priority;
+            }
+            if let Some(assignee) = req.assignee_id {
+                let clean = clean_optional(assignee.as_deref());
+                if clean != issue.assignee_id {
+                    record_activity(
+                        tx,
+                        &issue.key,
+                        actor,
+                        "updated",
+                        Some("assignee_id"),
+                        issue.assignee_id.clone(),
+                        clean.clone(),
+                        now,
+                    )?;
+                    issue.assignee_id = clean;
+                }
+            }
+            if let Some(parent_opt) = req.parent_key {
+                let clean = clean_optional(parent_opt.as_deref()).map(|s| s.to_ascii_uppercase());
+                if clean != issue.parent_key {
+                    validate_parent_assignment(
+                        tx,
+                        Some(&issue.key),
+                        issue.issue_type,
+                        clean.as_deref(),
+                    )?;
+                    record_activity(
+                        tx,
+                        &issue.key,
+                        actor,
+                        "updated",
+                        Some("parent_key"),
+                        issue.parent_key.clone(),
+                        clean.clone(),
+                        now,
+                    )?;
+                    issue.parent_key = clean;
+                }
+            } else {
+                validate_parent_assignment(
+                    tx,
+                    Some(&issue.key),
+                    issue.issue_type,
+                    issue.parent_key.as_deref(),
+                )?;
+            }
+            if let Some(sprint_opt) = req.sprint_id {
+                let clean = clean_optional(sprint_opt.as_deref());
+                if clean != issue.sprint_id {
+                    if let Some(ref sid) = clean {
+                        validate_sprint_assignment(tx, &issue.project_key, sid)?;
+                    }
+                    record_activity(
+                        tx,
+                        &issue.key,
+                        actor,
+                        "updated",
+                        Some("sprint_id"),
+                        issue.sprint_id.clone(),
+                        clean.clone(),
+                        now,
+                    )?;
+                    issue.sprint_id = clean;
+                }
+            }
+            if let Some(pts) = req.story_points {
+                validate_optional_points(pts)?;
+                if pts != issue.story_points {
+                    record_activity(
+                        tx,
+                        &issue.key,
+                        actor,
+                        "updated",
+                        Some("story_points"),
+                        issue.story_points.map(|v| v.to_string()),
+                        pts.map(|v| v.to_string()),
+                        now,
+                    )?;
+                    issue.story_points = pts;
+                }
+            }
+            if let Some(est) = req.estimate_minutes {
+                issue.estimate_minutes = est;
+            }
+            if let Some(logged_delta) = req.add_logged_minutes
+                && logged_delta > 0
+            {
+                let next_logged = issue.logged_minutes.saturating_add(logged_delta);
+                record_activity(
+                    tx,
+                    &issue.key,
+                    actor,
+                    "worklog",
+                    Some("logged_minutes"),
+                    Some(issue.logged_minutes.to_string()),
+                    Some(next_logged.to_string()),
+                    now,
+                )?;
+                issue.logged_minutes = next_logged;
+            }
+            if let Some(rank) = req.rank {
+                issue.rank = rank;
+            }
+            if let Some(labels) = req.labels {
+                let clean = normalize_tags(&labels, "label")?;
+                if clean != issue.labels {
+                    record_activity(
+                        tx,
+                        &issue.key,
+                        actor,
+                        "updated",
+                        Some("labels"),
+                        Some(issue.labels.join(",")),
+                        Some(clean.join(",")),
+                        now,
+                    )?;
+                    issue.labels = clean;
+                }
+            }
+            if let Some(components) = req.components {
+                issue.components = normalize_tags(&components, "component")?;
+            }
+            if let Some(due) = req.due_date {
+                issue.due_date = due;
+            }
+            if let Some(fields) = req.custom_fields {
+                issue.custom_fields = fields;
+            }
+
+            let next_version = issue.version + 1;
+            let search_text = build_search_text(
+                &issue.key,
+                &issue.title,
+                &issue.description,
+                &issue.labels,
+                &issue.components,
+            );
+            tx.execute(
+                "UPDATE issues_items \
+                 SET issue_type = ?1, title = ?2, description = ?3, priority = ?4, \
+                     priority_weight = ?5, assignee_id = ?6, parent_key = ?7, sprint_id = ?8, \
+                     story_points = ?9, estimate_minutes = ?10, logged_minutes = ?11, \
+                     rank = ?12, labels_json = ?13, components_json = ?14, due_date = ?15, \
+                     custom_fields_json = ?16, search_text = ?17, version = ?18, updated_at = ?19 \
+                 WHERE issue_key = ?20",
+                params![
+                    issue.issue_type.as_str(),
+                    &issue.title,
+                    &issue.description,
+                    issue.priority.as_str(),
+                    issue.priority.weight(),
+                    &issue.assignee_id,
+                    &issue.parent_key,
+                    &issue.sprint_id,
+                    issue.story_points.map(i64::from),
+                    issue.estimate_minutes.map(i64::from),
+                    i64::from(issue.logged_minutes),
+                    issue.rank,
+                    serde_json::to_string(&issue.labels)?,
+                    serde_json::to_string(&issue.components)?,
+                    issue.due_date.map(format_date),
+                    serde_json::to_string(&issue.custom_fields)?,
+                    &search_text,
+                    next_version as i64,
+                    format_utc(now),
+                    &issue.key,
+                ],
+            )?;
+
+            emit_issue_event(
+                tx,
+                &issue.company,
+                actor,
+                "issue",
+                &issue.key,
+                "issue.updated",
+                json!({ "issue_key": issue.key, "version": next_version }),
+            )?;
+
+            Ok(issue.key)
+        })?;
+
+        Self::get_issue(db, actor, &updated_key)
+    }
+
+    pub fn transition_issue(
+        db: &TenantDb,
+        actor: &Actor,
+        issue_key: &str,
+        req: TransitionIssueRequest,
+    ) -> ErpResult<IssueDetail> {
+        let now = Utc::now();
+        let is_agent = is_agent_actor(actor);
+        let transitioned_key = db.with_writer_tx(|tx| {
+            ensure_issues_schema(tx)?;
+            let issue = load_issue(tx, issue_key)?;
+            ensure_company_scope(actor, &issue.company, "transition_issue")?;
+            if issue.version != req.expected_version {
+                return Err(ErpError::ConcurrencyConflict {
+                    aggregate: format!("issue:{}", issue.key),
+                    expected: req.expected_version,
+                    actual: issue.version,
+                });
+            }
+
+            let project = load_project(tx, &issue.project_key)?;
+            let validated = validate_transition(
+                &project.workflow,
+                TransitionInput {
+                    from_status: &issue.status,
+                    to_status: req.to_status.trim(),
+                    resolution: req.resolution,
+                    comment: req.comment.as_deref(),
+                    is_agent,
+                    actor_id: &actor.id,
+                    company: issue.company.as_str(),
+                },
+            )?;
+
+            let next_version = issue.version + 1;
+            let resolved_at = if validated.target_status.category == StatusCategory::Done {
+                Some(format_utc(now))
+            } else {
+                None
+            };
+            let resolution_str = validated.effective_resolution.map(|r| r.as_str());
+
+            tx.execute(
+                "UPDATE issues_items \
+                 SET status = ?1, status_category = ?2, resolution = ?3, \
+                     resolved_at = ?4, version = ?5, updated_at = ?6 \
+                 WHERE issue_key = ?7",
+                params![
+                    &validated.target_status.key,
+                    validated.target_status.category.as_str(),
+                    resolution_str,
+                    &resolved_at,
+                    next_version as i64,
+                    format_utc(now),
+                    &issue.key,
+                ],
+            )?;
+
+            record_activity(
+                tx,
+                &issue.key,
+                actor,
+                "transitioned",
+                Some("status"),
+                Some(issue.status.clone()),
+                Some(validated.target_status.key.clone()),
+                now,
+            )?;
+
+            if let Some(body) = clean_optional(req.comment.as_deref()) {
+                tx.execute(
+                    "INSERT INTO issues_comments \
+                     (id, issue_key, author_id, author_name, body, internal_only, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
+                    params![
+                        Uuid::now_v7().to_string(),
+                        &issue.key,
+                        &actor.id,
+                        &actor.display_name,
+                        &body,
+                        format_utc(now),
+                    ],
+                )?;
+            }
+
+            emit_issue_event(
+                tx,
+                &issue.company,
+                actor,
+                "issue",
+                &issue.key,
+                "issue.transitioned",
+                json!({
+                    "issue_key": issue.key,
+                    "from_status": issue.status,
+                    "to_status": validated.target_status.key,
+                    "transition": validated.transition.name,
+                    "resolution": resolution_str,
+                    "version": next_version,
+                }),
+            )?;
+
+            Ok(issue.key)
+        })?;
+
+        Self::get_issue(db, actor, &transitioned_key)
+    }
+}
+
+fn validate_sprint_assignment(conn: &Connection, project_key: &str, sprint_id: &str) -> ErpResult<()> {
+    let sprint = load_sprint(conn, project_key, sprint_id)?;
+    if sprint.state == SprintState::Completed {
+        return Err(ErpError::Validation(format!(
+            "cannot assign an issue to completed sprint '{}'",
+            sprint.id
+        )));
+    }
+    Ok(())
+}
+
+fn validate_parent_assignment(
+    conn: &Connection,
+    self_key: Option<&str>,
+    issue_type: IssueType,
+    parent_key: Option<&str>,
+) -> ErpResult<()> {
+    let Some(parent_key) = parent_key else {
+        if issue_type == IssueType::Subtask {
+            return Err(ErpError::Validation(
+                "subtask issues require a parent_key".into(),
+            ));
+        }
+        return Ok(());
+    };
+
+    if self_key == Some(parent_key) {
+        return Err(ErpError::Validation(
+            "an issue cannot be its own parent".into(),
+        ));
+    }
+
+    let parent = load_issue(conn, parent_key)?;
+    if parent.issue_type == IssueType::Subtask {
+        return Err(ErpError::Validation(
+            "a subtask cannot have child issues".into(),
+        ));
+    }
+    if issue_type == IssueType::Epic {
+        return Err(ErpError::Validation(
+            "an epic cannot have a parent issue".into(),
+        ));
+    }
+
+    if let Some(me) = self_key {
+        let mut cursor = parent.parent_key;
+        let mut hops = 0usize;
+        while let Some(ancestor_key) = cursor {
+            if ancestor_key == me {
+                return Err(ErpError::Validation(format!(
+                    "parent assignment '{parent_key}' creates a cycle through '{me}'"
+                )));
+            }
+            hops += 1;
+            if hops > 64 {
+                return Err(ErpError::Validation(
+                    "issue hierarchy exceeds maximum depth".into(),
+                ));
+            }
+            cursor = load_issue(conn, &ancestor_key)?.parent_key;
+        }
+    }
+    Ok(())
+}
