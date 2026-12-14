@@ -3,14 +3,16 @@
 //! It keeps decoded scenes warm and exits after a quiet spell.
 //!
 //! The socket carries one newline-terminated JSON request and one JSON reply per connection.
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(unix)]
+use anyhow::{Context, bail, ensure};
+use anyhow::Result;
 use bomcad_mcp::{Server, ToolResult};
 use bomcad_service::{Service, scenes};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::{
-    cell::RefCell,
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     os::unix::{
         fs::{OpenOptionsExt, PermissionsExt},
@@ -18,11 +20,16 @@ use std::{
         net::{UnixListener, UnixStream},
         process::CommandExt,
     },
-    path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::OnceLock,
     thread,
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::Duration,
+};
+use std::{
+    cell::RefCell,
+    fs,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::{Instant, UNIX_EPOCH},
 };
 
 /// Names this executable: a rebuilt binary gets a new id, and so a socket of its own.
@@ -130,10 +137,16 @@ impl Engine {
     }
 }
 
+#[cfg(unix)]
 pub fn runtime_dir() -> PathBuf {
     // geteuid has no preconditions and reads no credentials.
     let uid = unsafe { libc::geteuid() };
     PathBuf::from(format!("/tmp/bomcad-{uid}"))
+}
+
+#[cfg(not(unix))]
+pub fn runtime_dir() -> PathBuf {
+    std::env::temp_dir().join("bomcad")
 }
 
 /// The socket of this build and configuration. Short enough for macOS's 104-byte limit.
@@ -147,10 +160,12 @@ pub fn default_socket(configuration: &Value) -> PathBuf {
 
 pub fn private_directory(path: &Path) -> Result<()> {
     fs::create_dir_all(path)?;
+    #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
+#[cfg(unix)]
 fn lock_file(path: &Path) -> Result<File> {
     Ok(OpenOptions::new()
         .create(true)
@@ -162,6 +177,7 @@ fn lock_file(path: &Path) -> Result<File> {
 }
 
 /// Take an exclusive lock on `file`; with `wait` false, fail at once when another holds it.
+#[cfg(unix)]
 fn lock(file: &File, wait: bool) -> std::io::Result<()> {
     let op = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
     // flock reads one descriptor this process owns.
@@ -172,6 +188,7 @@ fn lock(file: &File, wait: bool) -> std::io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn read_message(stream: &mut UnixStream, limit: u64) -> Result<Value> {
     let mut line = String::new();
     if BufReader::new(stream.take(limit)).read_line(&mut line)? == 0 {
@@ -184,6 +201,7 @@ fn read_message(stream: &mut UnixStream, limit: u64) -> Result<Value> {
     Ok(serde_json::from_str(&line)?)
 }
 
+#[cfg(unix)]
 fn send(socket: &Path, request: &Value) -> Result<Value> {
     let mut stream = UnixStream::connect(socket)?;
     // A picture may wait on the GPU; a question is answered or stuck.
@@ -229,41 +247,68 @@ impl Client {
 
     /// Send one request and return the whole reply: `{"ok", "elapsed_ms", "result" | "error"}`.
     pub fn call(&self, request: &Value) -> Result<Value> {
-        if self.no_daemon {
+        #[cfg(not(unix))]
+        let force_local = true;
+        #[cfg(unix)]
+        let force_local = self.no_daemon;
+
+        if force_local {
             let mut local = self.local.borrow_mut();
             if local.is_none() {
                 *local = Some(Engine::new(self.cache_mb)?);
             }
             return Ok(local.as_ref().unwrap().reply(request));
         }
-        self.ensure_daemon()?;
-        send(&self.socket, request).or_else(|e| {
-            // A daemon that went idle between the ping and this request has closed its socket.
-            // Questions change nothing, so the request goes once more, to a fresh daemon.
-            let gone = e.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                use std::io::ErrorKind::*;
-                matches!(
-                    e.kind(),
-                    NotFound | ConnectionRefused | ConnectionReset | BrokenPipe | UnexpectedEof
-                )
-            });
-            if !gone {
-                return Err(e);
-            }
+
+        #[cfg(unix)]
+        {
             self.ensure_daemon()?;
-            send(&self.socket, request)
-        })
+            send(&self.socket, request).or_else(|e| {
+                // A daemon that went idle between the ping and this request has closed its socket.
+                // Questions change nothing, so the request goes once more, to a fresh daemon.
+                let gone = e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                    use std::io::ErrorKind::*;
+                    matches!(
+                        e.kind(),
+                        NotFound | ConnectionRefused | ConnectionReset | BrokenPipe | UnexpectedEof
+                    )
+                });
+                if !gone {
+                    return Err(e);
+                }
+                self.ensure_daemon()?;
+                send(&self.socket, request)
+            })
+        }
+        #[cfg(not(unix))]
+        unreachable!()
     }
 
     pub fn running(&self) -> bool {
-        send(&self.socket, &json!({"op": "ping"})).is_ok()
+        #[cfg(unix)]
+        {
+            send(&self.socket, &json!({"op": "ping"})).is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     /// Ask a running daemon; `None` when none answers.
     pub fn ask_running(&self, request: &Value) -> Option<Value> {
-        send(&self.socket, request).ok()
+        #[cfg(unix)]
+        {
+            send(&self.socket, request).ok()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = request;
+            None
+        }
     }
 
+    #[cfg(unix)]
     fn compatible(&self, response: &Value) -> Result<()> {
         ensure!(
             response["ok"] == true && response["result"]["build_id"] == build_id(),
@@ -282,6 +327,7 @@ impl Client {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn ensure_daemon(&self) -> Result<()> {
         let ping = || send(&self.socket, &json!({"op": "ping"}));
         if let Ok(p) = ping() {
@@ -360,6 +406,7 @@ impl Client {
 }
 
 /// Run the service in this process until it is stopped or idle for `idle_minutes` (0: never).
+#[cfg(unix)]
 pub fn serve(socket: &Path, cache_mb: u64, idle_minutes: f64) -> Result<()> {
     let parent = socket
         .parent()
@@ -412,6 +459,7 @@ pub fn serve(socket: &Path, cache_mb: u64, idle_minutes: f64) -> Result<()> {
 }
 
 /// Wait up to `timeout` for a caller; true when one is waiting.
+#[cfg(unix)]
 fn pending(listener: &UnixListener, timeout: Duration) -> Result<bool> {
     let mut fd = libc::pollfd {
         fd: listener.as_raw_fd(),
@@ -433,6 +481,7 @@ fn pending(listener: &UnixListener, timeout: Duration) -> Result<bool> {
 }
 
 /// Answer one caller; true when it asked the service to stop.
+#[cfg(unix)]
 fn answer(mut stream: UnixStream, engine: &Engine) -> bool {
     // An accepted socket inherits a non-blocking listener's mode on macOS.
     let _ = stream.set_nonblocking(false);
@@ -449,4 +498,9 @@ fn answer(mut stream: UnixStream, engine: &Engine) -> bool {
         let _ = stream.write_all(b"\n");
     }
     stopping
+}
+
+#[cfg(not(unix))]
+pub fn serve(_socket: &Path, _cache_mb: u64, _idle_minutes: f64) -> Result<()> {
+    anyhow::bail!("resident Unix socket daemon is not supported on Windows; run commands directly or use `bomcad serve`")
 }

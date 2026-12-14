@@ -823,6 +823,7 @@ fn printed(context: &Invocation, result: Result<places::Printed>, started: Insta
 fn main() {
     // A reader that stops early, such as `head`, ends the command quietly instead of a panic.
     // Restores the default action for one signal; touches nothing else.
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }

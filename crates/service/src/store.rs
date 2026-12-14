@@ -6,13 +6,14 @@ use bomcad_scene::{Scene, Units};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 /// Everything that identifies a file's bytes on disk without reading them.
+#[cfg(unix)]
 fn signature(path: &Path) -> Result<[i64; 7]> {
+    use std::os::unix::fs::MetadataExt;
     let m = path
         .metadata()
         .with_context(|| format!("scene not found: {}", path.display()))?;
@@ -25,6 +26,23 @@ fn signature(path: &Path) -> Result<[i64; 7]> {
         m.ctime(),
         m.ctime_nsec(),
     ])
+}
+
+#[cfg(not(unix))]
+fn signature(path: &Path) -> Result<[i64; 7]> {
+    use std::time::UNIX_EPOCH;
+    let m = path
+        .metadata()
+        .with_context(|| format!("scene not found: {}", path.display()))?;
+    let split = |t: std::io::Result<std::time::SystemTime>| -> (i64, i64) {
+        match t.ok().and_then(|ts| ts.duration_since(UNIX_EPOCH).ok()) {
+            Some(d) => (d.as_secs() as i64, d.subsec_nanos() as i64),
+            None => (0, 0),
+        }
+    };
+    let (mtime, mtime_nsec) = split(m.modified());
+    let (ctime, ctime_nsec) = split(m.created());
+    Ok([0, 0, m.len() as i64, mtime, mtime_nsec, ctime, ctime_nsec])
 }
 
 struct Resident {
