@@ -3,10 +3,10 @@
 
 use bomcad_erp_core::{CompanyCode, EventEnvelope, EventStore, PartId, Permission, PlantId};
 use bomcad_master::{
-    ItemKind, MasterStore, PlannedOrderKind as MasterPlannedOrderKind, PlannedOrderRecord,
-    PlannedOrderStatus, PoExpediteNoteRecord, PurchaseOrderRecord, PurchaseOrderStatus,
-    SpecialProcurement, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
-    has_master_schema,
+    ItemKind, ItemRecord, MasterStore, PlannedOrderKind as MasterPlannedOrderKind,
+    PlannedOrderRecord, PlannedOrderStatus, PoExpediteNoteRecord, PurchaseOrderRecord,
+    PurchaseOrderStatus, SpecialProcurement, WorkOrderRecord,
+    WorkOrderStatus as MasterWorkOrderStatus, has_master_schema,
 };
 use bomcad_mrp::{MrpOutput, PlannedOrderKind, run_mrp_v2};
 use bomcad_ops::{OpsEngine, WorkOrderId};
@@ -250,6 +250,60 @@ struct ExceptionExecutionOutcome {
     work_order: Option<Value>,
     purchase_order: Option<Value>,
     stock_transfer_order: Option<Value>,
+}
+
+fn compute_planned_order_reschedule_dates(
+    action_norm: &str,
+    cur_start: NaiveDate,
+    cur_due: NaiveDate,
+    planning_date: NaiveDate,
+    requested_target: Option<NaiveDate>,
+    fallback_lead_days: i64,
+    ref_id: &str,
+) -> MrpResult<(NaiveDate, NaiveDate)> {
+    let is_past_due = cur_start < planning_date || cur_due < planning_date;
+    let advance_past_due = matches!(action_norm, "reschedule" | "expedite") && is_past_due;
+    let target = requested_target
+        .or_else(|| (action_norm == "expedite" || advance_past_due).then_some(planning_date))
+        .ok_or_else(|| {
+            MrpError::Validation(format!(
+                "{action_norm} on planned order '{ref_id}' requires target_date"
+            ))
+        })?;
+    let existing_span = (cur_due - cur_start).num_days().max(0);
+    let lead_days = if existing_span > 0 {
+        existing_span
+    } else {
+        fallback_lead_days.max(0)
+    };
+    if advance_past_due {
+        let new_start = planning_date.max(target - Duration::days(lead_days));
+        let new_due = target.max(new_start + Duration::days(lead_days));
+        Ok((new_start, new_due))
+    } else {
+        let new_due = target;
+        let new_start = new_due - Duration::days(lead_days);
+        Ok((new_start, new_due))
+    }
+}
+
+fn lookup_item_lead_time_days(db: &TenantDb, part_id: &PartId, plant_id: &PlantId) -> i64 {
+    let Ok(Some(stored)) = db.with_reader(|conn| {
+        if !has_master_schema(conn)? {
+            return Ok(None);
+        }
+        MasterStore::get::<ItemRecord>(conn, part_id.as_str())
+    }) else {
+        return 0;
+    };
+    let Some(settings) = stored.data.plant_mrp.get(plant_id.as_str()) else {
+        return 0;
+    };
+    let days = settings
+        .in_house_production_days
+        .or(settings.planned_delivery_days)
+        .unwrap_or(settings.lead_time_days);
+    i64::from(days).max(0)
 }
 
 fn convert_planned_order_for_exception(
@@ -987,17 +1041,20 @@ pub fn execute_exception(
                         updated.firmed = false;
                     }
                     "expedite" | "defer" | "reschedule" => {
-                        let new_due = target_date
-                            .or_else(|| (action_norm == "expedite").then_some(planning_date))
-                            .ok_or_else(|| {
-                                MrpError::Validation(format!(
-                                    "{action_norm} on planned order '{ref_id}' requires target_date"
-                                ))
-                            })?;
+                        let fallback_lead =
+                            lookup_item_lead_time_days(db, &updated.part_id, &updated.plant_id);
+                        let (new_start, new_due) = compute_planned_order_reschedule_dates(
+                            action_norm.as_str(),
+                            updated.start_date,
+                            updated.due_date,
+                            planning_date,
+                            target_date,
+                            fallback_lead,
+                            ref_id,
+                        )?;
                         target_date = Some(new_due);
-                        let span = (updated.due_date - updated.start_date).num_days().max(0);
+                        updated.start_date = new_start;
                         updated.due_date = new_due;
-                        updated.start_date = new_due - Duration::days(span);
                         updated.firmed = true;
                         updated.status = PlannedOrderStatus::Firmed;
                     }
@@ -1108,25 +1165,27 @@ pub fn execute_exception(
                         }
                     }
                     "expedite" | "defer" | "reschedule" => {
-                        let new_due = target_date
-                            .or_else(|| {
-                                live_out
-                                    .exceptions
-                                    .iter()
-                                    .find(|e| e.reference_id == plo.id)
-                                    .and_then(|e| e.recommended_date)
-                            })
-                            .or_else(|| (action_norm == "expedite").then_some(planning_date))
-                            .ok_or_else(|| {
-                                MrpError::Validation(format!(
-                                    "{action_norm} on planned order '{}' requires target_date",
-                                    plo.id
-                                ))
-                            })?;
+                        let resolved_target = target_date.or_else(|| {
+                            live_out
+                                .exceptions
+                                .iter()
+                                .find(|e| e.reference_id == plo.id)
+                                .and_then(|e| e.recommended_date)
+                        });
+                        let (_, _, fallback_lead) =
+                            resolve_item_planned_order_spec(hydrated, &rec.part_id, &rec.plant_id);
+                        let (new_start, new_due) = compute_planned_order_reschedule_dates(
+                            action_norm.as_str(),
+                            rec.start_date,
+                            rec.due_date,
+                            planning_date,
+                            resolved_target,
+                            fallback_lead,
+                            &plo.id,
+                        )?;
                         target_date = Some(new_due);
-                        let span = (rec.due_date - rec.start_date).num_days().max(0);
+                        rec.start_date = new_start;
                         rec.due_date = new_due;
-                        rec.start_date = new_due - Duration::days(span);
                         rec.firmed = true;
                         rec.status = PlannedOrderStatus::Firmed;
                         db.with_writer_tx(|tx| {

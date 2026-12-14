@@ -156,6 +156,12 @@ pub fn get_md04(db: &TenantDb, caller: &MrpCaller, query: &Md04Query) -> MrpResu
             )));
         }
         output = filter_mrp_output_by_plant(&output, plant_id);
+    } else {
+        output.exceptions.retain(|exc| {
+            exc.plant
+                .as_ref()
+                .is_none_or(|pl| caller.actor.can_access_scope(&company, Some(pl)))
+        });
     }
 
     let requested_part_id = query
@@ -287,6 +293,7 @@ pub fn get_md04(db: &TenantDb, caller: &MrpCaller, query: &Md04Query) -> MrpResu
         if open_qty <= Decimal::ZERO {
             continue;
         }
+        let effective_in_transit = qty_in_transit.min(open_qty);
         let part_id = PartId::new(&sto.part_id);
         let recv_plant = PlantId::new(&sto.receiving_plant);
         let sup_plant = PlantId::new(&sto.supplying_plant);
@@ -297,7 +304,7 @@ pub fn get_md04(db: &TenantDb, caller: &MrpCaller, query: &Md04Query) -> MrpResu
             stock_by_part_plant
                 .entry((part_id.clone(), recv_plant.clone()))
                 .or_default()
-                .sto_in_transit_in += qty_in_transit;
+                .sto_in_transit_in += effective_in_transit;
         }
         if caller.actor.can_access_scope(&company, Some(&sup_plant)) {
             plant_names
@@ -322,12 +329,13 @@ pub fn get_md04(db: &TenantDb, caller: &MrpCaller, query: &Md04Query) -> MrpResu
                 "receiving_plant": sto.receiving_plant,
                 "to_plant_id": sto.receiving_plant,
                 "qty_ordered": qty_ordered.normalize().to_string(),
-                "qty_in_transit": qty_in_transit.normalize().to_string(),
+                "qty_in_transit": effective_in_transit.normalize().to_string(),
                 "qty_received": qty_received.normalize().to_string(),
                 "open_qty": open_qty.normalize().to_string(),
                 "due_date": sto.due_date,
                 "status": sto.status,
                 "priority": extra.get("priority").and_then(|v| v.as_str()).unwrap_or("normal"),
+                "dest_storage_location": extra.get("dest_storage_location").and_then(|v| v.as_str()),
                 "notes": extra.get("notes").and_then(|v| v.as_str()),
             }));
         }

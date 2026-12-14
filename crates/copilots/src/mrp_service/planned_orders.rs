@@ -145,7 +145,8 @@ fn map_master_err(err: bomcad_master::MasterError) -> MrpError {
         bomcad_master::MasterError::Validation(m) => MrpError::Validation(m),
         bomcad_master::MasterError::Forbidden(m) => MrpError::Forbidden(m),
         bomcad_master::MasterError::NotFound(m) => MrpError::NotFound(m),
-        bomcad_master::MasterError::ReleasedRevisionConflict { message, .. } => {
+        bomcad_master::MasterError::Conflict { message, .. }
+        | bomcad_master::MasterError::ReleasedRevisionConflict { message, .. } => {
             MrpError::Conflict(message)
         }
         bomcad_master::MasterError::MaterialStatusBlocked { message, .. } => {

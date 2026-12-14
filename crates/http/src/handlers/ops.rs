@@ -1,7 +1,7 @@
 use axum::http::StatusCode;
 use bomcad_ops::service::transfers::{
-    ExpediteTransferBody, MultiPlantStockQuery, ReceiveTransferBody, expedite_transfer,
-    get_multi_plant_stock, receive_transfer,
+    ExpediteTransferBody, MultiPlantStockQuery, ReceiveTransferBody, ShipTransferBody,
+    expedite_transfer, get_multi_plant_stock, receive_transfer, ship_transfer,
 };
 use bomcad_ops::service::{OpsCaller, OpsOutcome, OpsServiceError};
 use serde::Deserialize;
@@ -99,6 +99,20 @@ impl ApiSchema for ExpediteTransferBody {
     }
 }
 
+impl ApiSchema for ShipTransferBody {
+    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
+        reg.register("ShipTransferBody", |r| {
+            object_schema(vec![
+                ("company", String::schema(r), false),
+                ("source_storage_location", String::schema(r), false),
+                ("dest_storage_location", String::schema(r), false),
+                ("qty", JsonValue::schema(r), false),
+                ("posting_date", String::schema(r), false),
+            ])
+        })
+    }
+}
+
 impl ApiSchema for ReceiveTransferBody {
     fn schema(reg: &mut SchemaRegistry) -> JsonValue {
         reg.register("ReceiveTransferBody", |r| {
@@ -127,6 +141,16 @@ pub async fn post_expedite_transfer(
     let outcome = expedite_transfer(&ctx.db, ops_caller(&ctx), body).map_err(map_ops_err)?;
     let data = emit_outcome(&ctx, outcome);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
+}
+
+pub async fn post_ship_transfer(
+    ctx: TenantContext,
+    PathParams(path): PathParams<TransferIdPath>,
+    OptionalJsonBody(body): OptionalJsonBody<ShipTransferBody>,
+) -> ApiResult<JsonValue> {
+    let outcome = ship_transfer(&ctx.db, ops_caller(&ctx), &path.id, body).map_err(map_ops_err)?;
+    let data = emit_outcome(&ctx, outcome);
+    Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_receive_transfer(

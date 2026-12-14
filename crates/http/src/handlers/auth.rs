@@ -5,7 +5,7 @@ use bomcad_auth::{
     format_session_set_cookie,
 };
 use bomcad_erp_core::{CapabilityMap, CompanyCode, PlantId, Role};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::caller::{PublicContext, Session, SessionCookie, TenantContext};
@@ -13,6 +13,27 @@ use crate::envelope::{
     ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, JsonBody, PathParams,
 };
 use crate::state::App;
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterRequest {
+    pub email: String,
+    pub display_name: String,
+    pub password: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RegisteredUserView {
+    pub user_id: String,
+    pub email: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RegisterReply {
+    pub user: RegisteredUserView,
+    pub tenants: Vec<String>,
+    pub expires_at: DateTime<Utc>,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct LoginRequest {
@@ -69,6 +90,8 @@ pub struct MintTokenRequest {
     pub allowed_plants: Vec<PlantId>,
     #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub expires_in_days: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -97,6 +120,37 @@ fn session_cookie_reply(app: &App, session: MintedSession) -> ApiResult<SessionR
         .map_err(|_| ApiError::internal("failed to format session cookie"))?;
     Ok(ApiOk::ok(SessionReply {
         user_id: session.user_id,
+        expires_at: session.expires_at,
+    })
+    .with_header(SET_COOKIE, header_val))
+}
+
+pub async fn register(
+    ctx: PublicContext,
+    JsonBody(req): JsonBody<RegisterRequest>,
+) -> ApiCreatedResult<RegisterReply> {
+    let user = ctx
+        .app
+        .auth()
+        .register_user(&req.email, &req.display_name, &req.password)?;
+    let session = ctx
+        .app
+        .auth()
+        .authenticate_password(&req.email, &req.password)?;
+    let cookie = format_session_set_cookie(
+        &session.raw_token,
+        ctx.app.auth().session_ttl_secs(),
+        ctx.app.secure_cookies(),
+    );
+    let header_val = HeaderValue::from_str(&cookie)
+        .map_err(|_| ApiError::internal("failed to format session cookie"))?;
+    Ok(ApiCreated::new(RegisterReply {
+        user: RegisteredUserView {
+            user_id: user.user_id,
+            email: user.email,
+            display_name: user.display_name,
+        },
+        tenants: Vec::new(),
         expires_at: session.expires_at,
     })
     .with_header(SET_COOKIE, header_val))
@@ -162,6 +216,20 @@ pub async fn mint_token(
     ctx: TenantContext,
     JsonBody(req): JsonBody<MintTokenRequest>,
 ) -> ApiCreatedResult<MintedTokenReply> {
+    let expires_at = match (req.expires_at, req.expires_in_days) {
+        (Some(dt), _) => Some(dt),
+        (None, Some(days)) => {
+            if !(1..=365).contains(&days) {
+                return Err(ApiError::validation(
+                    "expires_in_days must be between 1 and 365",
+                ));
+            }
+            let delta = Duration::try_days(days)
+                .ok_or_else(|| ApiError::validation("expires_in_days out of range"))?;
+            Some(Utc::now() + delta)
+        }
+        (None, None) => None,
+    };
     let minted = if req.is_agent {
         ctx.app.auth().mint_agent_token(
             &ctx.principal.user_id,
@@ -169,7 +237,7 @@ pub async fn mint_token(
             &req.label,
             req.allowed_companies,
             req.allowed_plants,
-            req.expires_at,
+            expires_at,
         )?
     } else {
         ctx.app.auth().mint_api_token(
@@ -179,7 +247,7 @@ pub async fn mint_token(
             req.roles,
             req.allowed_companies,
             req.allowed_plants,
-            req.expires_at,
+            expires_at,
         )?
     };
     Ok(ApiCreated::new(MintedTokenReply {

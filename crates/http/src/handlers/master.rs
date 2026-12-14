@@ -45,6 +45,13 @@ fn map_master_err(err: MasterError) -> ApiError {
         MasterError::NotFound(msg) => ApiError::not_found("NOT_FOUND", msg),
         MasterError::Forbidden(msg) => ApiError::forbidden("FORBIDDEN", msg),
         MasterError::Validation(msg) => ApiError::validation(msg),
+        MasterError::Conflict { message, details } => ApiError {
+            status: StatusCode::CONFLICT,
+            code: "CONFLICT",
+            message,
+            details: Some(details),
+            retryable: false,
+        },
         MasterError::ReleasedRevisionConflict { message, details } => ApiError {
             status: StatusCode::CONFLICT,
             code: "CONFLICT",
@@ -217,13 +224,17 @@ pub async fn update_entity(
     JsonBody(raw_body): JsonBody<JsonValue>,
 ) -> ApiResult<JsonValue> {
     let (expected_version, payload) = extract_put_version_and_payload(version_spec, raw_body)?;
-    let data = MasterEngine::update_entity(
+    let wip_lookup = |co: &CompanyCode, wo_id: &str| {
+        bomcad_ops::service::work_orders::load_live_work_order_wip_snapshot(&ctx.db, co, wo_id)
+    };
+    let data = MasterEngine::update_entity_with_wip(
         &ctx.db,
         ctx.actor(),
         &path.kind,
         &path.id,
         expected_version,
         payload,
+        Some(&wip_lookup),
     )
     .map_err(map_master_err)?;
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
@@ -240,12 +251,16 @@ pub async fn archive_entity(
             "missing required expected_version for optimistic concurrency archive",
         )
     })?;
-    let data = MasterEngine::archive_entity(
+    let wip_lookup = |co: &CompanyCode, wo_id: &str| {
+        bomcad_ops::service::work_orders::load_live_work_order_wip_snapshot(&ctx.db, co, wo_id)
+    };
+    let data = MasterEngine::archive_entity_with_wip(
         &ctx.db,
         ctx.actor(),
         &path.kind,
         &path.id,
         expected_version,
+        Some(&wip_lookup),
     )
     .map_err(map_master_err)?;
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))

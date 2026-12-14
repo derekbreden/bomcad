@@ -1,7 +1,10 @@
-use bomcad_erp_core::{Actor, Authorizer, CompanyCode, ErpError, Permission, Role};
+use std::collections::{BTreeMap, BTreeSet};
+
+use bomcad_erp_core::{Actor, Authorizer, CompanyCode, ErpError, PartId, Permission, Role};
 use bomcad_platform_db::TenantDb;
 use chrono::Utc;
 use rusqlite::Connection;
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use thiserror::Error;
 
@@ -9,8 +12,21 @@ use crate::schema::has_master_schema;
 use crate::store::MasterStore;
 use crate::types::{
     BomRecord, CustomerRecord, EntityKind, ItemRecord, PurchaseOrderRecord, PurchaseOrderStatus,
-    RoutingRecord, SalesOrderRecord, WorkOrderRecord,
+    RoutingRecord, SalesOrderRecord, WorkOrderRecord, WorkOrderStatus,
 };
+
+/// Live shop-floor WIP state projected from the operations engine for master-data integrity checks.
+#[derive(Debug, Clone, Default)]
+pub struct LiveWorkOrderWipSnapshot {
+    pub is_terminal: bool,
+    pub is_active: bool,
+    pub completed_qty: Decimal,
+    pub issued_by_part: BTreeMap<PartId, Decimal>,
+    pub has_wip_cost: bool,
+}
+
+/// Callback resolving live operations WIP state for a work order in a given company.
+pub type WorkOrderWipLookup<'a> = &'a dyn Fn(&CompanyCode, &str) -> Option<LiveWorkOrderWipSnapshot>;
 
 /// Domain error returned by [`crate::MasterEngine`] operations.
 #[derive(Debug, Error)]
@@ -21,6 +37,8 @@ pub enum MasterError {
     Forbidden(String),
     #[error("{0}")]
     Validation(String),
+    #[error("{message}")]
+    Conflict { message: String, details: Value },
     #[error("{message}")]
     ReleasedRevisionConflict { message: String, details: Value },
     #[error("{message}")]
@@ -579,12 +597,332 @@ pub(crate) fn validate_master_create_governance(
     Ok(())
 }
 
+fn validate_work_order_wip_update(
+    cur: &WorkOrderRecord,
+    incoming: &WorkOrderRecord,
+    live_ops: Option<&LiveWorkOrderWipSnapshot>,
+) -> MasterResult<()> {
+    let cur_terminal = matches!(
+        cur.status,
+        WorkOrderStatus::Completed | WorkOrderStatus::Closed | WorkOrderStatus::Cancelled
+    );
+    let ops_terminal = live_ops.is_some_and(|op| op.is_terminal);
+    let incoming_open = !matches!(
+        incoming.status,
+        WorkOrderStatus::Completed | WorkOrderStatus::Closed | WorkOrderStatus::Cancelled
+    );
+    if (cur_terminal && incoming.status != cur.status) || (ops_terminal && incoming_open) {
+        return Err(MasterError::Conflict {
+            message: format!(
+                "Work order '{}' is '{}' and cannot be reopened or changed in status through Master Data. Manage work order lifecycle actions in Work Orders & Shop (COHV).",
+                cur.id,
+                cur.status.as_str()
+            ),
+            details: json!({
+                "entity_kind": "work_order",
+                "id": cur.id,
+                "existing_status": cur.status.as_str(),
+                "requested_status": incoming.status.as_str(),
+            }),
+        });
+    }
+
+    if incoming.qty_ordered <= Decimal::ZERO {
+        return Err(MasterError::Validation(format!(
+            "Work order '{}' qty_ordered must be greater than zero. Adjust production quantities in Work Orders & Shop (COHV).",
+            cur.id
+        )));
+    }
+
+    let effective_completed = cur
+        .qty_completed
+        .max(live_ops.map_or(Decimal::ZERO, |op| op.completed_qty));
+    if incoming.qty_ordered < effective_completed {
+        return Err(MasterError::Conflict {
+            message: format!(
+                "Work order '{}' qty_ordered ({}) cannot be reduced below completed quantity ({}). Manage order quantities in Work Orders & Shop (COHV).",
+                cur.id,
+                incoming.qty_ordered.normalize(),
+                effective_completed.normalize(),
+            ),
+            details: json!({
+                "entity_kind": "work_order",
+                "id": cur.id,
+                "qty_ordered": incoming.qty_ordered.normalize().to_string(),
+                "qty_completed": effective_completed.normalize().to_string(),
+            }),
+        });
+    }
+
+    let mut cur_issued_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
+    let mut cur_req_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
+    for comp in &cur.components {
+        *cur_issued_by_part
+            .entry(comp.part_id.clone())
+            .or_insert(Decimal::ZERO) += comp.qty_issued;
+        *cur_req_by_part
+            .entry(comp.part_id.clone())
+            .or_insert(Decimal::ZERO) += comp.qty_required;
+    }
+
+    let ops_issued_by_part = live_ops.map(|op| &op.issued_by_part);
+
+    let mut inc_issued_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
+    let mut inc_req_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
+    for comp in &incoming.components {
+        *inc_issued_by_part
+            .entry(comp.part_id.clone())
+            .or_insert(Decimal::ZERO) += comp.qty_issued;
+        *inc_req_by_part
+            .entry(comp.part_id.clone())
+            .or_insert(Decimal::ZERO) += comp.qty_required;
+    }
+
+    let mut all_comp_parts: BTreeSet<PartId> = cur_issued_by_part
+        .keys()
+        .chain(inc_issued_by_part.keys())
+        .cloned()
+        .collect();
+    if let Some(ops_map) = ops_issued_by_part {
+        all_comp_parts.extend(ops_map.keys().cloned());
+    }
+
+    for part_id in &all_comp_parts {
+        let cur_iss = cur_issued_by_part
+            .get(part_id)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let ops_iss = ops_issued_by_part
+            .and_then(|m| m.get(part_id))
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let inc_iss = inc_issued_by_part
+            .get(part_id)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let effective_issued = cur_iss.max(ops_iss);
+
+        if cur_iss > Decimal::ZERO && !inc_req_by_part.contains_key(part_id) {
+            return Err(MasterError::Conflict {
+                message: format!(
+                    "Component '{}' has {} issued on work order '{}' and cannot be removed via Master Data. Manage kitting and returns in Work Orders & Shop (COHV).",
+                    part_id.as_str(),
+                    cur_iss.normalize(),
+                    cur.id,
+                ),
+                details: json!({
+                    "entity_kind": "work_order",
+                    "id": cur.id,
+                    "component_part_id": part_id.as_str(),
+                    "qty_issued": cur_iss.normalize().to_string(),
+                }),
+            });
+        }
+        if ops_iss > Decimal::ZERO
+            && !inc_req_by_part.contains_key(part_id)
+            && (cur_req_by_part.contains_key(part_id) || !incoming.components.is_empty())
+        {
+            return Err(MasterError::Conflict {
+                message: format!(
+                    "Component '{}' has {} issued in shop-floor WIP on work order '{}' and cannot be removed via Master Data. Manage kitting and returns in Work Orders & Shop (COHV).",
+                    part_id.as_str(),
+                    ops_iss.normalize(),
+                    cur.id,
+                ),
+                details: json!({
+                    "entity_kind": "work_order",
+                    "id": cur.id,
+                    "component_part_id": part_id.as_str(),
+                    "qty_issued": ops_iss.normalize().to_string(),
+                }),
+            });
+        }
+        if inc_iss != cur_iss {
+            return Err(MasterError::Conflict {
+                message: format!(
+                    "Component '{}' qty_issued on work order '{}' cannot be modified directly via Master Data (existing {}, requested {}). Post material issues or returns in Work Orders & Shop (COHV).",
+                    part_id.as_str(),
+                    cur.id,
+                    cur_iss.normalize(),
+                    inc_iss.normalize(),
+                ),
+                details: json!({
+                    "entity_kind": "work_order",
+                    "id": cur.id,
+                    "component_part_id": part_id.as_str(),
+                    "existing_qty_issued": cur_iss.normalize().to_string(),
+                    "requested_qty_issued": inc_iss.normalize().to_string(),
+                }),
+            });
+        }
+        if let Some(&inc_req) = inc_req_by_part.get(part_id)
+            && effective_issued > Decimal::ZERO
+            && inc_req < effective_issued
+        {
+            return Err(MasterError::Conflict {
+                message: format!(
+                    "Component '{}' qty_required ({}) on work order '{}' cannot be reduced below issued quantity ({}). Manage component requirements in Work Orders & Shop (COHV).",
+                    part_id.as_str(),
+                    inc_req.normalize(),
+                    cur.id,
+                    effective_issued.normalize(),
+                ),
+                details: json!({
+                    "entity_kind": "work_order",
+                    "id": cur.id,
+                    "component_part_id": part_id.as_str(),
+                    "qty_required": inc_req.normalize().to_string(),
+                    "qty_issued": effective_issued.normalize().to_string(),
+                }),
+            });
+        }
+    }
+
+    let cost_checks = [
+        (
+            "actual_material_cost",
+            cur.actual_material_cost,
+            incoming.actual_material_cost,
+        ),
+        (
+            "actual_labor_cost",
+            cur.actual_labor_cost,
+            incoming.actual_labor_cost,
+        ),
+        (
+            "actual_overhead_cost",
+            cur.actual_overhead_cost,
+            incoming.actual_overhead_cost,
+        ),
+        (
+            "actual_outside_cost",
+            cur.actual_outside_cost,
+            incoming.actual_outside_cost,
+        ),
+        (
+            "actual_scrap_cost",
+            cur.actual_scrap_cost,
+            incoming.actual_scrap_cost,
+        ),
+    ];
+    for (field, cur_val, inc_val) in cost_checks {
+        if inc_val < Decimal::ZERO {
+            return Err(MasterError::Validation(format!(
+                "Work order '{}' {field} cannot be negative.",
+                cur.id
+            )));
+        }
+        if cur_val > Decimal::ZERO && inc_val < cur_val {
+            return Err(MasterError::Conflict {
+                message: format!(
+                    "Work order '{}' {field} ({}) cannot be reduced or zeroed via Master Data (requested {}). Post WIP cost adjustments or settlement in Work Orders & Shop (COHV).",
+                    cur.id,
+                    cur_val.normalize(),
+                    inc_val.normalize(),
+                ),
+                details: json!({
+                    "entity_kind": "work_order",
+                    "id": cur.id,
+                    "field": field,
+                    "existing": cur_val.normalize().to_string(),
+                    "requested": inc_val.normalize().to_string(),
+                }),
+            });
+        }
+    }
+
+    let has_any_issued = cur_issued_by_part.values().any(|q| *q > Decimal::ZERO)
+        || ops_issued_by_part
+            .is_some_and(|m| m.values().any(|q| *q > Decimal::ZERO));
+    let has_any_actual_cost = cur.actual_material_cost != Decimal::ZERO
+        || cur.actual_labor_cost != Decimal::ZERO
+        || cur.actual_overhead_cost != Decimal::ZERO
+        || cur.actual_outside_cost != Decimal::ZERO
+        || cur.actual_scrap_cost != Decimal::ZERO
+        || live_ops.is_some_and(|op| op.has_wip_cost);
+    if incoming.status == WorkOrderStatus::Cancelled
+        && cur.status != WorkOrderStatus::Cancelled
+        && (effective_completed > Decimal::ZERO || has_any_issued || has_any_actual_cost)
+    {
+        return Err(MasterError::Conflict {
+            message: format!(
+                "Work order '{}' has posted WIP or production activity and cannot be cancelled via Master Data. Use Work Orders & Shop (COHV).",
+                cur.id
+            ),
+            details: json!({
+                "entity_kind": "work_order",
+                "id": cur.id,
+                "existing_status": cur.status.as_str(),
+                "requested_status": incoming.status.as_str(),
+            }),
+        });
+    }
+
+    Ok(())
+}
+
+pub(crate) fn validate_work_order_wip_archive(
+    cur: &WorkOrderRecord,
+    live_ops: Option<&LiveWorkOrderWipSnapshot>,
+) -> MasterResult<()> {
+    let mut reasons: Vec<&'static str> = Vec::new();
+
+    if matches!(
+        cur.status,
+        WorkOrderStatus::Released | WorkOrderStatus::InProgress
+    ) || live_ops.is_some_and(|op| op.is_active)
+    {
+        reasons.push("active_work_order_status");
+    }
+
+    if cur.qty_completed > Decimal::ZERO
+        || live_ops.is_some_and(|op| op.completed_qty > Decimal::ZERO)
+    {
+        reasons.push("completed_quantity_posted");
+    }
+
+    if cur.components.iter().any(|c| c.qty_issued > Decimal::ZERO)
+        || live_ops.is_some_and(|op| op.issued_by_part.values().any(|q| *q > Decimal::ZERO))
+    {
+        reasons.push("component_material_issued");
+    }
+
+    if cur.actual_material_cost != Decimal::ZERO
+        || cur.actual_labor_cost != Decimal::ZERO
+        || cur.actual_overhead_cost != Decimal::ZERO
+        || cur.actual_outside_cost != Decimal::ZERO
+        || cur.actual_scrap_cost != Decimal::ZERO
+        || live_ops.is_some_and(|op| op.has_wip_cost)
+    {
+        reasons.push("actual_wip_cost_posted");
+    }
+
+    if !reasons.is_empty() {
+        return Err(MasterError::Conflict {
+            message: format!(
+                "Work order '{}' cannot be archived because it has active production or WIP activity ({}). Close or cancel it in Work Orders & Shop (COHV).",
+                cur.id,
+                reasons.join(", ")
+            ),
+            details: json!({
+                "entity_kind": "work_order",
+                "id": cur.id,
+                "status": cur.status.as_str(),
+                "reasons": reasons,
+            }),
+        });
+    }
+
+    Ok(())
+}
+
 pub(crate) fn validate_master_update_governance(
     db: &TenantDb,
     actor: &Actor,
     kind: EntityKind,
     path_id: &str,
     payload: &Value,
+    wip_lookup: Option<WorkOrderWipLookup<'_>>,
 ) -> MasterResult<()> {
     match kind {
         EntityKind::Item if is_planner_only_item_editor(actor) => {
@@ -598,6 +936,15 @@ pub(crate) fn validate_master_update_governance(
             {
                 let cur = &existing.data;
                 let mut forbidden_fields: Vec<&'static str> = Vec::new();
+                if incoming.name.trim() != cur.name.trim() {
+                    forbidden_fields.push("name");
+                }
+                if incoming.description.trim() != cur.description.trim() {
+                    forbidden_fields.push("description");
+                }
+                if incoming.sku.trim() != cur.sku.trim() {
+                    forbidden_fields.push("sku");
+                }
                 if incoming.revision.as_ref().map(|r| r.as_str().trim())
                     != cur.revision.as_ref().map(|r| r.as_str().trim())
                 {
@@ -766,6 +1113,24 @@ pub(crate) fn validate_master_update_governance(
                         "Buyer approval is required to modify an issued or closed purchase order.".into(),
                     ));
                 }
+            }
+        }
+        EntityKind::WorkOrder => {
+            if let Ok(incoming) = serde_json::from_value::<WorkOrderRecord>(payload.clone())
+                && let Some(existing) = db.with_reader(|conn| {
+                    if !has_master_schema(conn)? {
+                        return Ok(None);
+                    }
+                    MasterStore::get::<WorkOrderRecord>(conn, path_id)
+                })?
+            {
+                authorize_any_for_company(
+                    actor,
+                    &existing.data.company,
+                    permissions_for_master_kind(kind, MasterWriteAction::Update),
+                )?;
+                let live_ops = wip_lookup.and_then(|f| f(&existing.data.company, &existing.data.id));
+                validate_work_order_wip_update(&existing.data, &incoming, live_ops.as_ref())?;
             }
         }
         _ => {}

@@ -433,7 +433,10 @@ pub fn hydrate_live_tenant_mrp(
                 )
             });
             if master_closed
-                || !matches!(po.status, PoStatus::Approved | PoStatus::PartiallyReceived)
+                || !matches!(
+                    po.status,
+                    PoStatus::Draft | PoStatus::Approved | PoStatus::PartiallyReceived
+                )
             {
                 continue;
             }
@@ -502,7 +505,9 @@ pub fn hydrate_live_tenant_mrp(
         if seen_po_ids.contains(&po.id)
             || !matches!(
                 po.status,
-                PurchaseOrderStatus::Issued | PurchaseOrderStatus::PartiallyReceived
+                PurchaseOrderStatus::Draft
+                    | PurchaseOrderStatus::Issued
+                    | PurchaseOrderStatus::PartiallyReceived
             )
         {
             continue;
@@ -589,6 +594,7 @@ pub fn hydrate_live_tenant_mrp(
         if open_qty <= Decimal::ZERO {
             continue;
         }
+        let effective_in_transit = qty_in_transit.min(open_qty);
         let part_id = PartId::new(&sto.part_id);
         let recv_plant = PlantId::new(&sto.receiving_plant);
         let sup_plant = PlantId::new(&sto.supplying_plant);
@@ -607,14 +613,14 @@ pub fn hydrate_live_tenant_mrp(
             due_date,
             qty: open_qty,
         });
-        if qty_in_transit > Decimal::ZERO
+        if effective_in_transit > Decimal::ZERO
             && let Some(it_qty) = mrp_input
                 .in_transit_stock
                 .get_mut(&(part_id.clone(), recv_plant.clone()))
         {
-            *it_qty = (*it_qty - qty_in_transit).max(Decimal::ZERO);
+            *it_qty = (*it_qty - effective_in_transit).max(Decimal::ZERO);
         }
-        let unshipped = (qty_ordered - qty_in_transit - qty_received).max(Decimal::ZERO);
+        let unshipped = (open_qty - effective_in_transit).max(Decimal::ZERO);
         if unshipped > Decimal::ZERO && sup_plant != recv_plant {
             let transit_days = items_by_id
                 .get(&part_id)

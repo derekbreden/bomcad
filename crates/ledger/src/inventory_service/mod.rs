@@ -473,6 +473,131 @@ pub fn resolve_matching_sto_for_movement(
     Ok(None)
 }
 
+pub fn sto_remaining_unshipped(sto: &StoRow) -> Decimal {
+    let qty_ordered = sto
+        .qty_ordered_str
+        .trim()
+        .parse::<Decimal>()
+        .unwrap_or(Decimal::ZERO);
+    let qty_received = sto
+        .qty_received_str
+        .trim()
+        .parse::<Decimal>()
+        .unwrap_or(Decimal::ZERO);
+    let qty_in_transit = sto
+        .qty_in_transit_str
+        .trim()
+        .parse::<Decimal>()
+        .unwrap_or(Decimal::ZERO);
+    (qty_ordered - qty_received - qty_in_transit).max(Decimal::ZERO)
+}
+
+pub fn resolve_matching_sto_for_ship(
+    db: &TenantDb,
+    company: &CompanyCode,
+    order_id: Option<&str>,
+    reference: Option<&str>,
+    supplying_plant: &PlantId,
+    receiving_plant: Option<&PlantId>,
+    part_id: &PartId,
+) -> LedgerServiceResult<Option<StoRow>> {
+    if let Some(row) = resolve_matching_sto_for_movement(db, company, order_id, reference)?
+        && row.part_id == part_id.as_str()
+        && !matches!(
+            row.status.trim().to_ascii_lowercase().as_str(),
+            "received" | "closed" | "cancelled"
+        )
+    {
+        return Ok(Some(row));
+    }
+    let Some(recv_plant) = receiving_plant else {
+        return Ok(None);
+    };
+    let rows = db.list_stos(company, Some(recv_plant.as_str()), None)?;
+    let mut candidates: Vec<StoRow> = rows
+        .into_iter()
+        .filter(|row| {
+            let st_lower = row.status.trim().to_ascii_lowercase();
+            !matches!(st_lower.as_str(), "received" | "closed" | "cancelled")
+                && row.supplying_plant == supplying_plant.as_str()
+                && row.receiving_plant == recv_plant.as_str()
+                && row.part_id == part_id.as_str()
+                && sto_remaining_unshipped(row) > Decimal::ZERO
+        })
+        .collect();
+    if candidates.len() == 1 {
+        return Ok(candidates.pop());
+    }
+    Ok(None)
+}
+
+pub fn apply_sto_ship_to_row(
+    sto: &mut StoRow,
+    ship_qty: Decimal,
+    dest_sloc: Option<&str>,
+    ship_movement_ids: &[String],
+    actor_id: &str,
+    updated_seq: u64,
+) {
+    let qty_ordered = sto
+        .qty_ordered_str
+        .trim()
+        .parse::<Decimal>()
+        .unwrap_or(Decimal::ZERO);
+    let qty_in_transit = sto
+        .qty_in_transit_str
+        .trim()
+        .parse::<Decimal>()
+        .unwrap_or(Decimal::ZERO);
+    let qty_received = sto
+        .qty_received_str
+        .trim()
+        .parse::<Decimal>()
+        .unwrap_or(Decimal::ZERO);
+
+    let remaining_open = (qty_ordered - qty_received).max(Decimal::ZERO);
+    let new_in_transit = (qty_in_transit + ship_qty).min(remaining_open);
+    let now_iso = Utc::now().to_rfc3339();
+
+    sto.qty_in_transit_str = new_in_transit.normalize().to_string();
+    sto.status = "in_transit".to_string();
+    sto.updated_seq = updated_seq;
+    sto.updated_at = now_iso.clone();
+
+    let mut payload_val: Value =
+        serde_json::from_str(&sto.payload_json).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = payload_val.as_object_mut() {
+        obj.insert("qty_in_transit".to_string(), json!(sto.qty_in_transit_str));
+        obj.insert("status".to_string(), json!(sto.status));
+        obj.insert("dispatched".to_string(), json!(true));
+        if let Some(sloc) = dest_sloc.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("dest_storage_location".to_string(), json!(sloc));
+        }
+        obj.insert("shipped_by".to_string(), json!(actor_id));
+        obj.insert("shipped_at".to_string(), json!(now_iso));
+        if !ship_movement_ids.is_empty() {
+            for field in ["movement_ids", "ship_movement_ids"] {
+                let mut existing_ids: Vec<String> = obj
+                    .get(field)
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for mid in ship_movement_ids {
+                    if !existing_ids.iter().any(|x| x == mid) {
+                        existing_ids.push(mid.clone());
+                    }
+                }
+                obj.insert(field.to_string(), json!(existing_ids));
+            }
+        }
+    }
+    sto.payload_json = serde_json::to_string(&payload_val).unwrap_or_else(|_| "{}".to_string());
+}
+
 pub fn apply_sto_receipt_to_row(
     sto: &mut StoRow,
     receive_qty: Decimal,

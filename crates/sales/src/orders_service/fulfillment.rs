@@ -21,7 +21,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::workbench::diagnostics::evaluate_sales_order_diagnostics;
+use crate::workbench::diagnostics::{SalesOrderBlocker, evaluate_sales_order_diagnostics};
 use crate::{SalesOrderStatus, ShipmentLineInput, ShipmentRequest, ship_sales_order};
 
 use super::{
@@ -179,33 +179,89 @@ pub fn ship_order(
         partners: None,
         notes: Vec::new(),
     });
-    let diag = evaluate_sales_order_diagnostics(db, company.as_str(), &so_record_for_diag)?;
-    if !diag.can_ship {
-        let error_summaries: Vec<String> = diag
+    let full_diag = evaluate_sales_order_diagnostics(db, company.as_str(), &so_record_for_diag)?;
+    let is_line_scoped_blocker = |b: &SalesOrderBlocker| -> bool {
+        matches!(
+            b.code.as_str(),
+            "STOCK_SHORTAGE"
+                | "STOCK_PARTIAL_SHORTAGE"
+                | "MATERIAL_STATUS_BLOCKED"
+                | "ITEM_INACTIVE"
+                | "ITEM_DISCONTINUED"
+                | "ENGINEERING_ECO_HOLD"
+                | "UNCATALOGED_SKU"
+                | "CONFIGURED_VARIANT_CLASH"
+                | "INVALID_UNIT_PRICE"
+                | "BELOW_MARGIN_FLOOR"
+        ) || (b.code == "INVALID_REQUESTED_DATE" && b.title.contains(" on line "))
+    };
+    let active_blockers: Vec<SalesOrderBlocker> = if req.lines.is_empty() {
+        full_diag
             .blockers
             .iter()
             .filter(|b| b.severity.eq_ignore_ascii_case("error"))
+            .cloned()
+            .collect()
+    } else {
+        let mut req_qty_by_line: BTreeMap<u32, Decimal> = BTreeMap::new();
+        for l in &req.lines {
+            let qty = l.quantity_shipped.parse("quantity_shipped")?;
+            if qty <= Decimal::ZERO {
+                return Err(SalesOrdersError::Validation(format!(
+                    "shipment line {} quantity_shipped must be greater than zero",
+                    l.line_no
+                )));
+            }
+            *req_qty_by_line.entry(l.line_no).or_insert(Decimal::ZERO) += qty;
+        }
+
+        let mut ship_scoped_so = so_record_for_diag.clone();
+        ship_scoped_so
+            .lines
+            .retain(|line| req_qty_by_line.contains_key(&line.line_no));
+        for line in &mut ship_scoped_so.lines {
+            if let Some(&ship_qty) = req_qty_by_line.get(&line.line_no) {
+                let current_open = (line.qty_ordered - line.qty_shipped).max(Decimal::ZERO);
+                if ship_qty <= current_open {
+                    line.qty_shipped = line.qty_ordered - ship_qty;
+                } else {
+                    line.qty_ordered = line.qty_shipped + ship_qty;
+                }
+            }
+        }
+        let ship_diag = evaluate_sales_order_diagnostics(db, company.as_str(), &ship_scoped_so)?;
+
+        let mut combined: Vec<SalesOrderBlocker> = full_diag
+            .blockers
+            .iter()
+            .filter(|b| b.severity.eq_ignore_ascii_case("error") && !is_line_scoped_blocker(b))
+            .cloned()
+            .collect();
+        combined.extend(
+            ship_diag
+                .blockers
+                .into_iter()
+                .filter(|b| b.severity.eq_ignore_ascii_case("error") && is_line_scoped_blocker(b)),
+        );
+        combined
+    };
+    if !active_blockers.is_empty() {
+        let error_summaries: Vec<String> = active_blockers
+            .iter()
             .map(|b| format!("[{}] {}: {}", b.department, b.title, b.detail))
             .collect();
-        let message = if error_summaries.is_empty() {
-            format!(
-                "Shipment blocked for sales order '{}': active order blockers must be resolved before shipping.",
-                so.id
-            )
-        } else {
-            format!(
-                "Shipment blocked for sales order '{}': {}",
-                so.id,
-                error_summaries.join(" | ")
-            )
-        };
+        let message = format!(
+            "Shipment blocked for sales order '{}': {}",
+            so.id,
+            error_summaries.join(" | ")
+        );
         return Err(SalesOrdersError::Unprocessable {
             code: "SHIPMENT_BLOCKED",
             message,
             details: json!({
                 "sales_order_id": so.id,
                 "can_ship": false,
-                "blockers": diag.blockers,
+                "blockers": active_blockers,
             }),
         });
     }

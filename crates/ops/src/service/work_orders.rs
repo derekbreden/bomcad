@@ -12,8 +12,9 @@ use bomcad_ledger::inventory_service::{
     enforce_write_any, list_all_master, parse_date_opt, parse_decimal_opt, resolve_company_code,
 };
 use bomcad_master::{
-    ItemKind, ItemRecord, MasterStore, PurchaseOrderRecord, PurchaseOrderStatus,
-    WorkOrderComponentRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
+    ItemKind, ItemRecord, LiveWorkOrderWipSnapshot, MasterStore, PurchaseOrderRecord,
+    PurchaseOrderStatus, WorkOrderComponentRecord, WorkOrderRecord,
+    WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_platform_db::TenantDb;
 use chrono::{NaiveDate, Utc};
@@ -1329,4 +1330,46 @@ pub fn get_work_order_costing(
     let sheet =
         compute_job_costing_sheet_with_quote(&wo, db, effective_quoted_rev, quoted_cost_override)?;
     Ok(serde_json::to_value(sheet).unwrap_or(Value::Null))
+}
+
+/// Projects live operations WIP state for a work order so master-data mutations cannot bypass
+/// shop-floor kitting, completion, or WIP cost controls.
+pub fn load_live_work_order_wip_snapshot(
+    db: &TenantDb,
+    company: &CompanyCode,
+    wo_id: &str,
+) -> Option<LiveWorkOrderWipSnapshot> {
+    let mut ops = OpsEngine::new("master-wo-guard");
+    if ops.replay_orders_from_store(db, Some(company)).is_err() {
+        return None;
+    }
+    let op = ops.work_order(&WorkOrderId::new(wo_id))?;
+    let mut issued_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
+    for res in &op.reservations {
+        if res.issued_qty > Decimal::ZERO {
+            *issued_by_part
+                .entry(res.part_id.clone())
+                .or_insert(Decimal::ZERO) += res.issued_qty;
+        }
+    }
+    let has_wip_cost = op.wip_material_cost != Decimal::ZERO
+        || op.wip_labor_cost != Decimal::ZERO
+        || op.wip_machine_cost != Decimal::ZERO
+        || op.wip_scrapped_cost != Decimal::ZERO
+        || op.current_wip_balance() != Decimal::ZERO;
+    Some(LiveWorkOrderWipSnapshot {
+        is_terminal: matches!(
+            op.status,
+            OpsWorkOrderStatus::Completed | OpsWorkOrderStatus::Closed
+        ),
+        is_active: matches!(
+            op.status,
+            OpsWorkOrderStatus::Released
+                | OpsWorkOrderStatus::Kitted
+                | OpsWorkOrderStatus::InProgress
+        ),
+        completed_qty: op.completed_qty,
+        issued_by_part,
+        has_wip_cost,
+    })
 }

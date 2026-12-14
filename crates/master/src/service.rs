@@ -8,10 +8,11 @@ use serde_json::{Value, json};
 
 use crate::coa_templates::{MasterAccount, UpsertAccountInput};
 use crate::governance::{
-    FINANCE_MASTER_PERMS, MasterError, MasterResult, MasterWriteAction, authorize_any_for_company,
-    authorize_read_for_company, is_agent_actor, parse_entity_slug, permissions_for_master_kind,
-    permissions_for_sequence_prefix, require_human_with_any_permission,
-    validate_master_create_governance, validate_master_update_governance,
+    FINANCE_MASTER_PERMS, MasterError, MasterResult, MasterWriteAction, WorkOrderWipLookup,
+    authorize_any_for_company, authorize_read_for_company, is_agent_actor, parse_entity_slug,
+    permissions_for_master_kind, permissions_for_sequence_prefix,
+    require_human_with_any_permission, validate_master_create_governance,
+    validate_master_update_governance, validate_work_order_wip_archive,
 };
 use crate::schema::has_master_schema;
 use crate::store::{ListPage, ListQuery, MasterStore, StoredEntity};
@@ -159,6 +160,18 @@ impl MasterEngine {
         expected_version: u64,
         payload: Value,
     ) -> MasterResult<Value> {
+        Self::update_entity_with_wip(db, actor, kind_slug, id, expected_version, payload, None)
+    }
+
+    pub fn update_entity_with_wip(
+        db: &TenantDb,
+        actor: &Actor,
+        kind_slug: &str,
+        id: &str,
+        expected_version: u64,
+        payload: Value,
+        wip_lookup: Option<WorkOrderWipLookup<'_>>,
+    ) -> MasterResult<Value> {
         if is_agent_actor(actor) {
             return Err(MasterError::Forbidden(
                 "agent tokens are read-only on master data mutations".into(),
@@ -171,7 +184,7 @@ impl MasterEngine {
             actor,
             permissions_for_master_kind(kind, MasterWriteAction::Update),
         )?;
-        validate_master_update_governance(db, actor, kind, id, &payload)?;
+        validate_master_update_governance(db, actor, kind, id, &payload, wip_lookup)?;
         dispatch_master_entity!(kind, update_typed, db, actor, id, expected_version, payload)
     }
 
@@ -181,6 +194,17 @@ impl MasterEngine {
         kind_slug: &str,
         id: &str,
         expected_version: u64,
+    ) -> MasterResult<Value> {
+        Self::archive_entity_with_wip(db, actor, kind_slug, id, expected_version, None)
+    }
+
+    pub fn archive_entity_with_wip(
+        db: &TenantDb,
+        actor: &Actor,
+        kind_slug: &str,
+        id: &str,
+        expected_version: u64,
+        wip_lookup: Option<WorkOrderWipLookup<'_>>,
     ) -> MasterResult<Value> {
         if is_agent_actor(actor) {
             return Err(MasterError::Forbidden(
@@ -192,6 +216,19 @@ impl MasterEngine {
         })?;
         let perms = permissions_for_master_kind(kind, MasterWriteAction::Archive);
         require_human_with_any_permission(actor, perms)?;
+
+        if kind == EntityKind::WorkOrder
+            && let Some(existing) = db.with_reader(|conn| {
+                if !has_master_schema(conn)? {
+                    return Ok(None);
+                }
+                MasterStore::get::<WorkOrderRecord>(conn, id)
+            })?
+        {
+            authorize_any_for_company(actor, &existing.data.company, perms)?;
+            let live_ops = wip_lookup.and_then(|f| f(&existing.data.company, &existing.data.id));
+            validate_work_order_wip_archive(&existing.data, live_ops.as_ref())?;
+        }
 
         let new_version = db.with_writer_tx(|tx| {
             MasterStore::init_schema(tx)?;

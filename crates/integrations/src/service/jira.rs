@@ -24,7 +24,7 @@ pub struct JiraExportEcoInput {
     pub issue_type: Option<String>,
     #[serde(default)]
     pub webhook_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "issue_key", alias = "jira_key")]
     pub external_issue_key: Option<String>,
     #[serde(default = "default_true_stamp_issue_key")]
     pub stamp_issue_key: bool,
@@ -47,8 +47,9 @@ fn jira_priority_name(priority: Option<&str>) -> &'static str {
     }
 }
 
-/// Formats a Jira issue payload for an ECO and optionally stamps `external_issue_key`.
-pub fn export_eco_to_jira(
+/// Formats a Jira issue payload for an ECO, links an explicit `external_issue_key`, or
+/// delivers the payload to an HTTP(S) `webhook_url` and reports the delivery result.
+pub async fn export_eco_to_jira(
     db: &TenantDb,
     tenant: &str,
     company: &CompanyCode,
@@ -95,12 +96,13 @@ pub fn export_eco_to_jira(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    if let Some(ref url) = webhook_url
-        && !(url.starts_with("https://") || url.starts_with("http://"))
-    {
-        return Err(IntegrationError::Validation(
-            "webhook_url must start with https:// or http://".into(),
-        ));
+    if let Some(ref url) = webhook_url {
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+            return Err(IntegrationError::Validation(
+                "Webhook URL must start with https:// or http://".into(),
+            ));
+        }
     }
 
     let eco_row = db
@@ -252,33 +254,17 @@ pub fn export_eco_to_jira(
         fields.insert("duedate".to_string(), json!(due.to_string()));
     }
 
-    let resolved_issue_key = if let Some(explicit) = req
+    let supplied_issue_key = req
         .external_issue_key
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(explicit.to_string())
-    } else if eco.external_issue_key.is_some() {
-        eco.external_issue_key.clone()
-    } else if req.stamp_issue_key {
-        let seq = db.next_sequence(&format!("JIRA-{}-{project_key}", company.as_str()))?;
-        Some(format!("{project_key}-{seq}"))
-    } else {
-        None
-    };
+        .map(ToOwned::to_owned);
+    let mut resolved_issue_key = supplied_issue_key
+        .clone()
+        .or_else(|| eco.external_issue_key.clone());
 
-    let mut stamped = false;
-    if req.stamp_issue_key
-        && let Some(ref key) = resolved_issue_key
-        && eco.external_issue_key.as_deref() != Some(key.as_str())
-    {
-        eco.external_issue_key = Some(key.clone());
-        db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))?;
-        stamped = true;
-    }
-
-    let jira_payload = json!({
+    let mut jira_payload = json!({
         "fields": Value::Object(fields),
         "bomcad": {
             "tenant": tenant,
@@ -293,6 +279,113 @@ pub fn export_eco_to_jira(
         }
     });
 
+    let mut webhook_delivered = false;
+    let mut webhook_http_status: Option<u16> = None;
+    let mut webhook_error: Option<String> = None;
+    let mut webhook_returned_key = false;
+
+    if let Some(ref url) = webhook_url {
+        match crate::adapters::build_http_client(5) {
+            Ok(client) => match client.post(url.as_str()).json(&jira_payload).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    webhook_http_status = Some(status.as_u16());
+                    let body_text = resp.text().await.unwrap_or_default();
+                    if status.is_success() {
+                        webhook_delivered = true;
+                        if supplied_issue_key.is_none()
+                            && let Ok(parsed) = serde_json::from_str::<Value>(&body_text)
+                            && let Some(returned_key) = parsed
+                                .get("key")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        {
+                            resolved_issue_key = Some(returned_key.to_string());
+                            webhook_returned_key = true;
+                            if let Some(bomcad_obj) =
+                                jira_payload.get_mut("bomcad").and_then(Value::as_object_mut)
+                            {
+                                bomcad_obj.insert(
+                                    "external_issue_key".to_string(),
+                                    Value::String(returned_key.to_string()),
+                                );
+                            }
+                        }
+                    } else {
+                        let preview: String = body_text.trim().chars().take(240).collect();
+                        webhook_error = Some(if preview.is_empty() {
+                            format!("Webhook receiver returned HTTP {}", status.as_u16())
+                        } else {
+                            format!(
+                                "Webhook receiver returned HTTP {}: {}",
+                                status.as_u16(),
+                                preview
+                            )
+                        });
+                    }
+                }
+                Err(err) => {
+                    webhook_error = Some(format!("Webhook delivery failed: {err}"));
+                }
+            },
+            Err(err) => {
+                webhook_error = Some(format!("Unable to initialize HTTP client: {err}"));
+            }
+        }
+    }
+
+    let should_persist_key =
+        supplied_issue_key.is_some() || (webhook_returned_key && req.stamp_issue_key);
+    let mut stamped = false;
+    if should_persist_key && let Some(ref key) = resolved_issue_key {
+        if eco.external_issue_key.as_deref() != Some(key.as_str()) {
+            eco.external_issue_key = Some(key.clone());
+            db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))?;
+        }
+        stamped = true;
+    }
+
+    let mode = if webhook_url.is_some() {
+        if webhook_delivered {
+            "webhook_sent"
+        } else {
+            "webhook_failed"
+        }
+    } else if supplied_issue_key.is_some() {
+        "linked"
+    } else {
+        "payload_generated"
+    };
+    let export_status = mode;
+    let message = match mode {
+        "linked" => format!(
+            "Linked Jira issue {} to ECO {}.",
+            resolved_issue_key.as_deref().unwrap_or_default(),
+            eco.eco_id
+        ),
+        "webhook_sent" => {
+            if let Some(ref key) = resolved_issue_key {
+                format!(
+                    "Delivered ECO {} payload to Jira webhook (HTTP {}) and linked issue {}.",
+                    eco.eco_id,
+                    webhook_http_status.unwrap_or(200),
+                    key
+                )
+            } else {
+                format!(
+                    "Delivered ECO {} payload to Jira webhook (HTTP {}).",
+                    eco.eco_id,
+                    webhook_http_status.unwrap_or(200)
+                )
+            }
+        }
+        "webhook_failed" => webhook_error
+            .clone()
+            .unwrap_or_else(|| "Webhook delivery did not succeed.".to_string()),
+        _ => "Prepared Jira issue payload; supply an external issue key to link an existing ticket or configure a webhook URL to deliver.".to_string(),
+    };
+
     let ev = EventEnvelope::new(
         company.clone(),
         None,
@@ -304,29 +397,34 @@ pub fn export_eco_to_jira(
         json!({
             "eco_id": eco.eco_id,
             "project_key": project_key,
+            "mode": mode,
+            "export_status": export_status,
             "external_issue_key": resolved_issue_key,
             "webhook_url": webhook_url,
+            "webhook_delivered": webhook_delivered,
+            "webhook_http_status": webhook_http_status,
+            "webhook_error": webhook_error,
             "stamped": stamped,
         }),
     );
     db.append(&[ev])?;
-
-    let export_status = if webhook_url.is_some() {
-        "webhook_payload_ready"
-    } else {
-        "payload_generated"
-    };
 
     Ok(json!({
         "company": company.as_str(),
         "eco_id": eco.eco_id,
         "project_key": project_key,
         "issue_type": issue_type,
+        "mode": mode,
+        "export_status": export_status,
         "external_issue_key": resolved_issue_key,
         "stamped": stamped,
-        "status": export_status,
-        "webhook_url": webhook_url,
+        "webhook_delivered": webhook_delivered,
+        "webhook_http_status": webhook_http_status,
+        "webhook_error": webhook_error,
+        "message": message,
         "deep_link": deep_link,
-        "jira_payload": jira_payload,
+        "webhook_url": webhook_url,
+        "payload": jira_payload,
+        "eco": eco,
     }))
 }

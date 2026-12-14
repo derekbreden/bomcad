@@ -410,8 +410,13 @@ pub(crate) fn load_ncr_meta(
             if meta.work_order_id.is_some() {
                 entry.work_order_id = meta.work_order_id;
             }
-            if meta.linked_eco_id.is_some() {
-                entry.linked_eco_id = meta.linked_eco_id;
+            if let Some(linked) = meta.linked_eco_id {
+                let trimmed = linked.trim();
+                entry.linked_eco_id = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
             }
             if meta.quarantined_in_stock_ledger {
                 entry.quarantined_in_stock_ledger = true;
@@ -475,8 +480,13 @@ pub(crate) fn load_capa_meta(
                 linked_eco_id: None,
                 action_types: BTreeMap::new(),
             });
-            if meta.linked_eco_id.is_some() {
-                entry.linked_eco_id = meta.linked_eco_id;
+            if let Some(linked) = meta.linked_eco_id {
+                let trimmed = linked.trim();
+                entry.linked_eco_id = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
             }
             for (k, v) in meta.action_types {
                 entry.action_types.insert(k, v);

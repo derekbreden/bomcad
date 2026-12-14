@@ -24,9 +24,10 @@ pub use eco_workflows::{
     serialize_eco_workflow, snapshot_from_workflow_row, workflow_row_from_snapshot,
 };
 pub use governance::{
-    FINANCE_MASTER_PERMS, MASTER_ANY_WRITE_PERMS, MasterError, MasterResult, MasterWriteAction,
-    check_item_mmsta_block, check_item_mmsta_block_db, parse_entity_slug,
-    permissions_for_master_kind, permissions_for_sequence_prefix,
+    FINANCE_MASTER_PERMS, LiveWorkOrderWipSnapshot, MASTER_ANY_WRITE_PERMS, MasterError,
+    MasterResult, MasterWriteAction, WorkOrderWipLookup, check_item_mmsta_block,
+    check_item_mmsta_block_db, parse_entity_slug, permissions_for_master_kind,
+    permissions_for_sequence_prefix,
 };
 pub use schema::{MASTER_SCHEMA_SQL, ensure_master_schema, has_master_schema};
 pub use service::{

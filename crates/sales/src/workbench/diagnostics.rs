@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use bomcad_erp_core::{CompanyCode, CustomerId, EventFilter, EventStore, Permission, Role};
 use bomcad_ledger::StockLedger;
 use bomcad_master::{
-    CompanyRecord, CustomerRecord, EcoRecord, ItemKind, ItemRecord, MasterStore, SalesOrderRecord,
-    SalesOrderStatus, StoredEntity, has_master_schema,
+    CompanyRecord, CustomerRecord, EcoRecord, ItemKind, ItemRecord, MasterStore,
+    SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus, StoredEntity, has_master_schema,
 };
 use bomcad_platform_db::{DocumentRow, TenantDb};
 use chrono::{NaiveDate, Utc};
@@ -1036,8 +1036,13 @@ fn evaluate_order_with_snapshot(
 
     let mut seen_eco_holds: BTreeSet<(String, String)> = BTreeSet::new();
     let mut seen_item_blocks: BTreeSet<String> = BTreeSet::new();
+    let mut remaining_available_by_part_plant: BTreeMap<(String, String), Decimal> =
+        BTreeMap::new();
+    let mut allocated_by_part_plant: BTreeMap<(String, String), Decimal> = BTreeMap::new();
+    let mut ordered_lines: Vec<&SalesOrderLineRecord> = order.lines.iter().collect();
+    ordered_lines.sort_by_key(|l| l.line_no);
 
-    for line in &order.lines {
+    for line in ordered_lines {
         let qty_open = (line.qty_ordered - line.qty_shipped).max(Decimal::ZERO);
         let stored_item = snap.resolve_item(line.item_id.as_str());
 
@@ -1255,16 +1260,31 @@ fn evaluate_order_with_snapshot(
         });
         let exempt_from_stock = line.is_configured_mto || is_non_inventory;
 
+        let stock_key = (
+            line.item_id.as_str().to_string(),
+            line_plant.as_str().to_string(),
+        );
         let plant_summary =
             snap.ledger
                 .summary_filtered(&line.item_id, Some(&line_plant), None);
         let on_hand = plant_summary.total_on_hand;
-        let available = plant_summary.available;
+        let plant_total_available = plant_summary.available.max(Decimal::ZERO);
+        let remaining_entry = remaining_available_by_part_plant
+            .entry(stock_key.clone())
+            .or_insert(plant_total_available);
+        let available = *remaining_entry;
         let shortfall = if exempt_from_stock || qty_open <= Decimal::ZERO {
             Decimal::ZERO
         } else {
             (qty_open - available).max(Decimal::ZERO)
         };
+        if !exempt_from_stock && qty_open > Decimal::ZERO {
+            let consumed = qty_open.min(available);
+            *remaining_entry = (available - consumed).max(Decimal::ZERO);
+            *allocated_by_part_plant
+                .entry(stock_key)
+                .or_insert(Decimal::ZERO) += consumed;
+        }
         let status = if qty_open <= Decimal::ZERO || exempt_from_stock || shortfall <= Decimal::ZERO
         {
             "available"
@@ -1292,8 +1312,22 @@ fn evaluate_order_with_snapshot(
         });
 
         if !exempt_from_stock && shortfall > Decimal::ZERO {
-            let all_plants_available = snap.ledger.part_summary(&line.item_id).available;
-            let other_plant_avail = (all_plants_available - available).max(Decimal::ZERO);
+            let all_plants_available = snap
+                .ledger
+                .part_summary(&line.item_id)
+                .available
+                .max(Decimal::ZERO);
+            let other_plants_allocated: Decimal = allocated_by_part_plant
+                .iter()
+                .filter(|((part_id, plant_id), _)| {
+                    part_id == line.item_id.as_str() && plant_id != line_plant.as_str()
+                })
+                .map(|(_, qty)| *qty)
+                .sum();
+            let other_plant_avail = (all_plants_available
+                - plant_total_available
+                - other_plants_allocated)
+                .max(Decimal::ZERO);
             let (suggested_action, target_route) = if other_plant_avail > Decimal::ZERO {
                 (
                     format!(

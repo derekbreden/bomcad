@@ -260,6 +260,9 @@ pub(crate) fn is_placeholder_owner(raw: &str) -> bool {
         || norm == "local-owner"
         || norm == "local_owner"
         || norm == "local owner"
+        || norm == "workspace owner"
+        || norm == "workspace-owner"
+        || norm == "workspace_owner"
         || norm == "system"
         || norm.starts_with("local-owner@")
         || norm == "owner@local.bomcad"

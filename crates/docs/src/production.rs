@@ -11,7 +11,7 @@ use bomcad_erp_core::{
 };
 use bomcad_ledger::{StockEventPayload, StockLedger};
 use bomcad_master::{
-    BomRecord, CompanyRecord, ItemRecord, ListQuery, MasterStore, RoutingRecord,
+    BomRecord, CompanyRecord, EcoRecord, ItemRecord, ListQuery, MasterStore, RoutingRecord,
     WarehouseBinRecord, WorkCenterRecord, WorkOrderComponentRecord, WorkOrderRecord,
     WorkOrderStatus as MasterWorkOrderStatus,
 };
@@ -1056,6 +1056,53 @@ fn render_hydrated_work_order_pick_list_pdf(
             plant_id.as_str()
         ));
     }
+
+    let mut relevant_parts: BTreeSet<&str> = BTreeSet::new();
+    let parent_part_trimmed = part_id.as_str().trim();
+    if !parent_part_trimmed.is_empty() {
+        relevant_parts.insert(parent_part_trimmed);
+    }
+    for comp in &components {
+        let comp_part = comp.part_id.as_str().trim();
+        if !comp_part.is_empty() {
+            relevant_parts.insert(comp_part);
+        }
+    }
+    if let Ok(ecos) = db.with_reader(|conn| MasterStore::list_ecos(conn, company.as_str())) {
+        let mut pending_ecos: Vec<EcoRecord> = ecos
+            .into_iter()
+            .filter(|eco| {
+                is_pending_eco_status(&eco.status)
+                    && (relevant_parts.contains(eco.part_id.as_str().trim())
+                        || eco.held_work_orders.iter().any(|w| w.trim() == wo_trimmed)
+                        || eco.bom_changes.iter().any(|ch| {
+                            relevant_parts.contains(ch.part_id.as_str().trim())
+                                || ch.replacement_part_id.as_ref().is_some_and(|rep| {
+                                    relevant_parts.contains(rep.as_str().trim())
+                                })
+                        }))
+            })
+            .collect();
+        pending_ecos.sort_by(|a, b| a.eco_id.cmp(&b.eco_id));
+        for eco in pending_ecos {
+            let status_display = format_eco_status_label(&eco.status);
+            let from_rev = eco.from_rev.as_str().trim();
+            let to_rev = eco.to_rev.as_str().trim();
+            let rev_span = if from_rev.is_empty() && to_rev.is_empty() {
+                String::new()
+            } else {
+                format!(" Rev {from_rev} -> Rev {to_rev}")
+            };
+            callout_notes.push(format!(
+                "Pending ECO Cutover Notice: {} ({}, {}{}) affects this assembly/components \u{2014} verify revision cutover before issuing final kit.",
+                eco.eco_id,
+                status_display,
+                eco.part_id.as_str(),
+                rev_span
+            ));
+        }
+    }
+
     for n in extra_notes {
         let t = n.trim();
         if !t.is_empty() {
@@ -1074,6 +1121,41 @@ fn render_hydrated_work_order_pick_list_pdf(
 
     pdf.finish()
         .map_err(|e| DocsError::Validation(format!("pick list PDF finalize failed: {e}")))
+}
+
+fn is_pending_eco_status(raw: &str) -> bool {
+    let norm = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    !matches!(
+        norm.as_str(),
+        "implemented" | "completed" | "closed" | "rejected" | "cancelled" | "canceled"
+    )
+}
+
+fn format_eco_status_label(raw: &str) -> String {
+    match raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['-', ' '], "_")
+        .as_str()
+    {
+        "draft" => "Draft".to_string(),
+        "in_review" => "In Review".to_string(),
+        "changes_requested" => "Changes Requested".to_string(),
+        "approved" => "Approved".to_string(),
+        "analyzed" => "Analyzed".to_string(),
+        other => other
+            .split('_')
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let mut chars = w.chars();
+                match chars.next() {
+                    Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
 }
 
 pub fn render_work_order_pick_list(

@@ -197,7 +197,51 @@ pub fn ensure_so_in_event_store(
         Ok(MasterStore::get::<SalesOrderRecord>(conn, so_id)?.map(|s| s.data))
     })?;
 
-    if let Ok(so) = SalesOrder::replay_from_store_for_company(db, company, so_id) {
+    if let Ok(mut so) = SalesOrder::replay_from_store_for_company(db, company, so_id) {
+        if let Some(ref rec) = master_opt {
+            for ml in &rec.lines {
+                let effective_plant = so_line_fulfillment_plant(ml, &rec.plant_id);
+                let effective_desc = if ml.description.trim().is_empty() {
+                    ml.item_id.as_str().to_string()
+                } else {
+                    ml.description.clone()
+                };
+                if let Some(existing_line) =
+                    so.lines.iter_mut().find(|sl| sl.line_no == ml.line_no)
+                {
+                    existing_line.part_id = ml.item_id.clone();
+                    existing_line.description = effective_desc;
+                    existing_line.unit = ml.unit;
+                    existing_line.ordered_qty = ml.qty_ordered;
+                    existing_line.list_unit_price = ml.unit_price;
+                    existing_line.net_unit_price = ml.unit_price;
+                    existing_line.line_total = (ml.qty_ordered * ml.unit_price).round_dp(2);
+                    existing_line.wbs_id = ml.wbs_id.clone();
+                    existing_line.source_plant = Some(effective_plant);
+                    existing_line.promised_date = ml.requested_date.or(rec.requested_date);
+                } else {
+                    so.lines.push(SalesOrderLine {
+                        line_no: ml.line_no,
+                        part_id: ml.item_id.clone(),
+                        description: effective_desc,
+                        ordered_qty: ml.qty_ordered,
+                        allocated_qty: Decimal::ZERO,
+                        shipped_qty: ml.qty_shipped,
+                        invoiced_qty: Decimal::ZERO,
+                        unit: ml.unit,
+                        list_unit_price: ml.unit_price,
+                        discount_pct: Decimal::ZERO,
+                        net_unit_price: ml.unit_price,
+                        line_total: (ml.qty_ordered * ml.unit_price).round_dp(2),
+                        commodity_code: None,
+                        wbs_id: ml.wbs_id.clone(),
+                        source_plant: Some(effective_plant),
+                        fulfillment_path: None,
+                        promised_date: ml.requested_date.or(rec.requested_date),
+                    });
+                }
+            }
+        }
         return Ok((so, master_opt));
     }
 

@@ -15,7 +15,8 @@ use crate::envelope::{
 };
 use crate::handlers::auth::{
     DeletedReply, LoginRequest, LogoutReply, LoopbackExchangeRequest, MeReply, MembershipView,
-    MintTokenRequest, MintedTokenReply, SessionReply,
+    MintTokenRequest, MintedTokenReply, RegisterReply, RegisterRequest, RegisteredUserView,
+    SessionReply,
 };
 use crate::handlers::system::{HealthStatus, OpenApiDocument};
 use crate::handlers::tenants::{CreateTenantRequest, GrantMemberRequest, TenantMemberEntry};
@@ -487,6 +488,24 @@ impl ApiSchema for OpenApiDocument {
     }
 }
 
+impl_object_schema!(RegisterRequest, "RegisterRequest", {
+    "email": String,
+    "display_name": String,
+    "password": String,
+});
+
+impl_object_schema!(RegisteredUserView, "RegisteredUserView", {
+    "user_id": String,
+    "email": String,
+    "display_name": String,
+});
+
+impl_object_schema!(RegisterReply, "RegisterReply", {
+    "user": RegisteredUserView,
+    "tenants": Vec<String>,
+    "expires_at": DateTime<Utc>,
+});
+
 impl_object_schema!(LoginRequest, "LoginRequest", {
     "email": String,
     "password": String,
@@ -530,6 +549,7 @@ impl_object_schema!(MintTokenRequest, "MintTokenRequest", {
     "allowed_companies": Vec<CompanyCode> => opt,
     "allowed_plants": Vec<PlantId> => opt,
     "expires_at": Option<DateTime<Utc>> => opt,
+    "expires_in_days": Option<i64> => opt,
 });
 
 impl_object_schema!(MintedTokenReply, "MintedTokenReply", {

@@ -490,13 +490,16 @@ pub async fn post_jira_export_eco(
         .map_err(map_integration_err)?;
     Authorizer::check(ctx.actor(), Permission::WriteDraft, &company, None)?;
     let result = export_eco_to_jira(&ctx.db, ctx.tenant(), &company, &ctx.actor().id, req)
+        .await
         .map_err(map_integration_err)?;
 
     ctx.publish_event(json!({
         "kind": "eco.jira_exported",
         "company": company.as_str(),
         "eco_id": result.get("eco_id"),
+        "mode": result.get("mode"),
         "external_issue_key": result.get("external_issue_key"),
+        "webhook_delivered": result.get("webhook_delivered"),
         "actor": ctx.actor().id,
     }));
     Ok(ApiOk::ok(result).with_tenant(ctx.tenant()))

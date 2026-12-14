@@ -21,6 +21,7 @@ pub fn route_table() -> RouteTable {
         .route("/api/status", get(system::health), Gate::public(), doc("system", "health", "Server health status"))
         .route("/api/openapi.json", get(system::openapi_json), Gate::public(), doc("system", "openapi_json", "Generated OpenAPI 3.1 contract in JSON"))
         // Auth & sessions
+        .route("/api/auth/register", post(auth::register), Gate::public(), doc("auth", "register", "Register a new user account and start an authenticated session"))
         .route("/api/auth/login", post(auth::login), Gate::public(), doc("auth", "login", "Sign in with email and password"))
         .route("/api/auth/loopback-exchange", post(auth::loopback_exchange), Gate::public(), doc("auth", "loopback_exchange", "Exchange per-launch loopback token for a session cookie"))
         .route("/api/auth/logout", post(auth::logout), Gate::public(), doc("auth", "logout", "Revoke current session cookie"))
@@ -34,7 +35,7 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/events", get(tenants::stream_events), Gate::tenant_read(), doc("tenants", "stream_tenant_events", "Stream live Server-Sent Events for a tenant"))
         .route("/api/tenants/{tenant}/backup", get(tenants::download_backup), Gate::tenant_human_any(tenants::BACKUP_DOWNLOAD_PERMS), doc("tenants", "download_tenant_backup", "Download a portable tenant backup archive"))
         .route("/api/tenants/{tenant}/backups/restore", post(tenants::restore_backup), Gate::tenant_admin(), doc("tenants", "restore_tenant_backup", "Restore a tenant vault in place from a backup archive"))
-        .route("/api/tenants/{tenant}/members", get(tenants::list_members), Gate::tenant_admin(), doc("tenants", "list_members", "List all RBAC memberships on a tenant"))
+        .route("/api/tenants/{tenant}/members", get(tenants::list_members), Gate::tenant_read(), doc("tenants", "list_members", "List all RBAC memberships on a tenant"))
         .route("/api/tenants/{tenant}/members/{user_id}", get(tenants::get_member), Gate::tenant_admin(), doc("tenants", "get_member", "Get a user's tenant RBAC membership"))
         .route("/api/tenants/{tenant}/members", post(tenants::grant_member), Gate::tenant_admin(), doc("tenants", "grant_member", "Grant or update a tenant membership"))
         .route("/api/tenants/{tenant}/members/{user_id}", put(tenants::update_member), Gate::tenant_admin(), doc("tenants", "update_member", "Update a user's tenant RBAC membership"))
@@ -147,7 +148,7 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/integrations/nexus/evaluate", post(integrations::post_evaluate_nexus), Gate::tenant_read(), doc("integrations", "evaluate_nexus_sales", "Evaluate explicit state sales records against economic nexus rules"))
         .route("/api/tenants/{tenant}/integrations/1099/iris", post(integrations::post_1099_iris), Gate::tenant_read(), doc("integrations", "export_1099_iris", "Export IRS 1099 IRIS CSV or XML submission"))
         .route("/api/tenants/{tenant}/integrations/payments/link", post(integrations::post_payment_link), Gate::tenant_human_any(integrations::PERMS_POST_INVOICE), doc("integrations", "create_payment_link", "Create a live Stripe or Square checkout payment link"))
-        .route("/api/tenants/{tenant}/integrations/jira/export-eco", post(integrations::post_jira_export_eco), Gate::tenant_human_write(), doc("integrations", "export_eco_to_jira", "Format an ECO into a Jira issue payload and stamp external key"))
+        .route("/api/tenants/{tenant}/integrations/jira/export-eco", post(integrations::post_jira_export_eco), Gate::tenant_human_write(), doc("integrations", "export_eco_to_jira", "Format an ECO Jira issue payload, link an external key, or deliver via webhook"))
         .route("/api/tenants/{tenant}/webhooks/{provider}", post(integrations::post_tenant_webhook), Gate::signed_webhook(), doc("webhooks", "receive_tenant_webhook", "Receive a cryptographically signed tenant webhook"))
         .route("/api/tenants/{tenant}/integrations/webhooks/{provider}", post(integrations::post_tenant_webhook), Gate::signed_webhook(), doc("webhooks", "receive_tenant_integration_webhook", "Receive a cryptographically signed tenant integration webhook"))
         .route("/api/webhooks/{provider}", post(integrations::post_global_webhook), Gate::signed_webhook(), doc("webhooks", "receive_global_webhook", "Receive and route a cryptographically signed global webhook"))
@@ -288,6 +289,7 @@ pub fn route_table() -> RouteTable {
         // Multi-Plant Stock Visibility & Inter-Plant STO Transfers
         .route("/api/tenants/{tenant}/ops/multi-plant-stock", get(ops::get_multi_plant_stock_view), Gate::tenant_read(), doc("ops", "get_multi_plant_stock", "Inspect live multi-plant stock matrix, open transfers, and shortage recommendations"))
         .route("/api/tenants/{tenant}/ops/transfers/expedite", post(ops::post_expedite_transfer), Gate::tenant_human_any(bomcad_ops::service::PERMS_EXPEDITE_TRANSFER), doc("ops", "expedite_inter_plant_transfer", "Create and optionally dispatch an expedited inter-plant Stock Transfer Order"))
+        .route("/api/tenants/{tenant}/ops/transfers/{id}/ship", post(ops::post_ship_transfer), Gate::tenant_human_any(bomcad_ops::service::PERMS_POST_STOCK), doc("ops", "ship_inter_plant_transfer", "Ship unrestricted stock into inter-plant in-transit inventory for a Stock Transfer Order"))
         .route("/api/tenants/{tenant}/ops/transfers/{id}/receive", post(ops::post_receive_transfer), Gate::tenant_human_any(bomcad_ops::service::PERMS_POST_STOCK), doc("ops", "receive_inter_plant_transfer", "Receive in-transit inter-plant stock into destination unrestricted inventory"))
         // Warehouse Management (WMS Bins & Pick Waves)
         .route("/api/tenants/{tenant}/wms/bins", get(wms::get_wms_bins), Gate::tenant_read(), doc("wms", "list_wms_bins", "List warehouse bins and stock slots from WMS projection or stock ledger"))

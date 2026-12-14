@@ -24,9 +24,10 @@ use crate::{
 
 use super::{
     LedgerCaller, LedgerOutcome, LedgerServiceError, LedgerServiceResult, apply_sto_receipt_to_row,
-    build_tenant_ledger_policy, default_plant_for_company, enforce_read, enforce_write,
-    parse_date_opt, parse_decimal_opt, parse_decimal_req, resolve_company_code,
-    resolve_matching_sto_for_movement, trim_non_empty,
+    apply_sto_ship_to_row, build_tenant_ledger_policy, default_plant_for_company, enforce_read,
+    enforce_write, parse_date_opt, parse_decimal_opt, parse_decimal_req, resolve_company_code,
+    resolve_matching_sto_for_movement, resolve_matching_sto_for_ship,
+    resolve_plant_primary_storage_location, sto_remaining_unshipped, trim_non_empty,
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -649,6 +650,8 @@ pub fn post_movement(
         .reference
         .unwrap_or_else(|| format!("MVT-{}", mvt_type.sap_code()));
     let movement_sloc = req.storage_location.trim().to_string();
+    let req_dest_plant = trim_non_empty(req.dest_plant.as_deref()).map(PlantId::new);
+    let req_dest_sloc = trim_non_empty(req.dest_storage_location.as_deref());
 
     if mvt_type == MovementType::StoReceive
         && let Some(sto_row) = resolve_matching_sto_for_movement(
@@ -680,6 +683,37 @@ pub fn post_movement(
         if open_qty > Decimal::ZERO && qty_val > open_qty {
             return Err(LedgerServiceError::Validation(format!(
                 "STO '{}' receipt qty ({qty_val}) exceeds open remaining qty ({open_qty}) for part '{}'",
+                sto_row.sto_id,
+                part_id.as_str()
+            )));
+        }
+    }
+    if mvt_type == MovementType::StoShip
+        && let Some(sto_row) = resolve_matching_sto_for_movement(
+            db,
+            &company,
+            linked_order_id.as_deref(),
+            Some(&movement_ref),
+        )?
+        && sto_row.part_id == part_id.as_str()
+    {
+        let st_lower = sto_row.status.trim().to_ascii_lowercase();
+        if matches!(st_lower.as_str(), "received" | "closed" | "cancelled") {
+            return Err(LedgerServiceError::Conflict(format!(
+                "STO '{}' is already '{}' and cannot ship additional stock",
+                sto_row.sto_id, sto_row.status
+            )));
+        }
+        let remaining_unshipped = sto_remaining_unshipped(&sto_row);
+        if remaining_unshipped <= Decimal::ZERO {
+            return Err(LedgerServiceError::Conflict(format!(
+                "STO '{}' has no remaining unshipped quantity to dispatch",
+                sto_row.sto_id
+            )));
+        }
+        if qty_val > remaining_unshipped {
+            return Err(LedgerServiceError::Validation(format!(
+                "STO '{}' ship qty ({qty_val}) exceeds remaining unshipped qty ({remaining_unshipped}) for part '{}'",
                 sto_row.sto_id,
                 part_id.as_str()
             )));
@@ -756,8 +790,8 @@ pub fn post_movement(
         posting_date,
         occurred_at: None,
         bucket,
-        dest_plant: req.dest_plant.map(PlantId::new),
-        dest_storage_location: req.dest_storage_location.map(StorageLocation::new),
+        dest_plant: req_dest_plant.clone(),
+        dest_storage_location: req_dest_sloc.as_deref().map(StorageLocation::new),
         dest_bucket,
         unit_cost: parse_decimal_opt(req.unit_cost.as_deref(), "unit_cost")?,
         currency: req.currency,
@@ -898,6 +932,54 @@ pub fn post_movement(
             &mut sto_row,
             qty_val,
             Some(movement_sloc.as_str()),
+            &[res.stock_event_id.to_string()],
+            &caller.actor.id,
+            seq_num,
+        );
+        db.upsert_sto(&sto_row)?;
+        order_synced = true;
+    }
+    if mvt_type == MovementType::StoShip
+        && let Some(mut sto_row) = resolve_matching_sto_for_ship(
+            db,
+            &company,
+            linked_order_id.as_deref(),
+            Some(&movement_ref),
+            &plant,
+            req_dest_plant.as_ref(),
+            &part_id,
+        )?
+    {
+        let seq_num = res
+            .stock_events
+            .first()
+            .and_then(|e| e.seq)
+            .unwrap_or(sto_row.updated_seq);
+        let resolved_dest_sloc = if let Some(ref explicit) = req_dest_sloc {
+            Some(explicit.clone())
+        } else {
+            let extra_payload: Value =
+                serde_json::from_str(&sto_row.payload_json).unwrap_or_else(|_| json!({}));
+            let existing_dest = extra_payload
+                .get("dest_storage_location")
+                .and_then(|v| v.as_str())
+                .and_then(|s| trim_non_empty(Some(s)));
+            if existing_dest.is_some() {
+                existing_dest
+            } else {
+                let ledger = StockLedger::project(db, &company)?;
+                let recv_plant = PlantId::new(&sto_row.receiving_plant);
+                Some(
+                    resolve_plant_primary_storage_location(&ledger, &recv_plant, Some(&part_id))
+                        .as_str()
+                        .to_string(),
+                )
+            }
+        };
+        apply_sto_ship_to_row(
+            &mut sto_row,
+            qty_val,
+            resolved_dest_sloc.as_deref(),
             &[res.stock_event_id.to_string()],
             &caller.actor.id,
             seq_num,

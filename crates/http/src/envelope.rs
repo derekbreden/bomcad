@@ -88,6 +88,7 @@ impl<T: Serialize> IntoResponse for ApiOk<T> {
 pub struct ApiCreated<T> {
     data: T,
     tenant_id: Option<String>,
+    headers: Vec<(HeaderName, HeaderValue)>,
 }
 
 impl<T: Serialize> ApiCreated<T> {
@@ -95,6 +96,7 @@ impl<T: Serialize> ApiCreated<T> {
         Self {
             data,
             tenant_id: None,
+            headers: Vec::new(),
         }
     }
 
@@ -102,11 +104,16 @@ impl<T: Serialize> ApiCreated<T> {
         self.tenant_id = Some(tenant.into());
         self
     }
+
+    pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
+        self.headers.push((name, value));
+        self
+    }
 }
 
 impl<T: Serialize> IntoResponse for ApiCreated<T> {
     fn into_response(self) -> Response {
-        render_envelope(StatusCode::CREATED, self.data, self.tenant_id, Vec::new())
+        render_envelope(StatusCode::CREATED, self.data, self.tenant_id, self.headers)
     }
 }
 
