@@ -3,7 +3,7 @@ use axum::Router;
 use crate::caller::Gate;
 use crate::handlers::{
     analyzers, auth, configurator, crm, escalations, hana, integrations, issues, master,
-    migrations, odata, proposals, quality, sales_workbench, system, tenants,
+    migrations, mrp, odata, proposals, quality, sales_workbench, system, tenants,
 };
 use crate::router::{RouteDoc, RouteTable, delete, get, patch, post, put};
 use crate::state::App;
@@ -220,6 +220,23 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/quality/capas/{id}/verify-close", post(quality::post_capa_verify_close), Gate::tenant_human_roles(quality::ROLES_CAPA_VERIFY_CLOSE), doc("quality", "verify_close_quality_capa", "Verify effectiveness and close a CAPA and its linked NCRs"))
         .route("/api/tenants/{tenant}/quality/capas/{id}/close", post(quality::post_capa_verify_close), Gate::tenant_human_roles(quality::ROLES_CAPA_VERIFY_CLOSE), doc("quality", "close_quality_capa", "Verify effectiveness and close a CAPA via the close alias"))
         .route("/api/tenants/{tenant}/quality/capas/{id}/spawn-eco", post(quality::post_capa_spawn_eco), Gate::tenant_human_any(quality::PERMS_QUALITY_WRITE), doc("quality", "spawn_eco_from_capa", "Draft a linked Engineering Change Order from a CAPA"))
+        // Multi-Plant MRP II, CM25 Finite-Capacity APS & Planned Order Lifecycle
+        .route("/api/tenants/{tenant}/mrp/md04", get(mrp::get_md04), Gate::tenant_read(), doc("mrp", "get_mrp_md04", "Compute live multi-plant MD04 stock/requirements list with sibling-plant stock and inbound STOs"))
+        .route("/api/tenants/{tenant}/mrp/md04/{part_id}", get(mrp::get_md04_for_part), Gate::tenant_read(), doc("mrp", "get_mrp_md04_for_part", "Compute live MD04 stock/requirements list for a single part"))
+        .route("/api/tenants/{tenant}/mrp/md07", get(mrp::get_md07), Gate::tenant_read(), doc("mrp", "get_mrp_md07", "Build the MD07 exception cockpit merged with persisted triage statuses"))
+        .route("/api/tenants/{tenant}/mrp/run", post(mrp::post_run), Gate::tenant_human_any(bomcad_copilots::mrp_service::PERMS_MRP_RUN), doc("mrp", "run_mrp", "Run regenerative or net-change multi-plant MRP and persist non-firmed planned orders"))
+        .route("/api/tenants/{tenant}/mrp/pegging/{doc_id}", get(mrp::get_pegging), Gate::tenant_read(), doc("mrp", "get_mrp_pegging", "Trace multi-level supply pegging links to root customer demands"))
+        .route("/api/tenants/{tenant}/mrp/exceptions/triage", get(mrp::get_exception_triage), Gate::tenant_read(), doc("mrp", "list_mrp_exception_triage", "List persisted MRP exception triage records"))
+        .route("/api/tenants/{tenant}/mrp/exceptions/triage", post(mrp::post_exception_triage), Gate::tenant_human_write(), doc("mrp", "save_mrp_exception_triage", "Create or update an MRP exception triage status and note"))
+        .route("/api/tenants/{tenant}/mrp/exceptions/execute", post(mrp::post_exception_execute), Gate::tenant_human_any(bomcad_copilots::mrp_service::PERMS_MRP_EXCEPTION_EXECUTE), doc("mrp", "execute_mrp_exception", "Execute one-click OMDU expedite, defer, reschedule, cancel, or create_order action"))
+        .route("/api/tenants/{tenant}/mrp/cm25", get(mrp::get_cm25), Gate::tenant_read(), doc("mrp", "get_mrp_cm25", "Compute finite-capacity CM25 work-center schedule, loads, bottlenecks, and CTPs"))
+        .route("/api/tenants/{tenant}/mrp/cm25/dispatch", post(mrp::post_cm25_dispatch), Gate::tenant_human_any(bomcad_copilots::mrp_service::PERMS_CM25_DISPATCH), doc("mrp", "dispatch_mrp_cm25", "Dispatch an order operation onto a plant work center via per-order override"))
+        .route("/api/tenants/{tenant}/mrp/what-if", post(mrp::post_what_if), Gate::tenant_read(), doc("mrp", "run_mrp_what_if", "Run a read-only forked-store multi-plant What-If MRP and APS diff simulation"))
+        .route("/api/tenants/{tenant}/mrp/planned-orders/{id}/convert", post(mrp::post_convert_planned_order), Gate::tenant_human_write(), doc("mrp", "convert_planned_order", "Convert a planned order into a work order, purchase requisition, purchase order, or STO"))
+        .route("/api/tenants/{tenant}/mrp/planned-orders/{id}/firm", post(mrp::post_firm_planned_order), Gate::tenant_human_write(), doc("mrp", "firm_planned_order", "Firm a live or persisted planned order with optional date or quantity overrides"))
+        .route("/api/tenants/{tenant}/mrp/planned-orders/{id}/unfirm", post(mrp::post_unfirm_planned_order), Gate::tenant_human_write(), doc("mrp", "unfirm_planned_order", "Unfirm a persisted planned order back to planned status"))
+        .route("/api/tenants/{tenant}/mrp/planned-orders/{id}/split", post(mrp::post_split_planned_order), Gate::tenant_human_write(), doc("mrp", "split_planned_order", "Split a planned order into two firmed lots"))
+        .route("/api/tenants/{tenant}/mrp/planned-orders/batch-convert", post(mrp::post_batch_convert_planned_orders), Gate::tenant_human_write(), doc("mrp", "batch_convert_planned_orders", "Batch-convert multiple planned orders into execution documents"))
 }
 
 /// Builds the complete HTTP server [`Router`] with CORS and request-ID layers attached.

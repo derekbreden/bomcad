@@ -8,6 +8,7 @@ pub mod integrations;
 pub mod issues;
 pub mod master;
 pub mod migrations;
+pub mod mrp;
 pub mod odata;
 pub mod proposals;
 pub mod quality;

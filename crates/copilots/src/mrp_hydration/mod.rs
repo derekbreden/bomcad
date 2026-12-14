@@ -39,12 +39,16 @@ use bomcad_sales::{SalesOrder, SalesOrderStatus as CoreSalesOrderStatus};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
 
-pub(crate) use helpers::{ensure_master_schema, list_all_master};
+use serde_json::Value;
+
+pub(crate) use helpers::{
+    ensure_master_schema, list_all_master, list_all_master_stored, master_routing_to_ops,
+    master_wc_to_ops, parse_planning_segment, pct_points_to_fraction,
+};
 use helpers::{
-    bom_uses_date_effective_features, is_non_stock_po_category, list_all_master_stored,
-    map_item_to_mrp_part, master_routing_to_ops, master_wc_to_ops, parse_iso_date,
-    parse_planning_segment, parse_pm_outages, parse_quota_items_from_payload,
-    pct_points_to_fraction, select_active_boms_by_parent_plant,
+    bom_uses_date_effective_features, is_non_stock_po_category, map_item_to_mrp_part,
+    parse_iso_date, parse_pm_outages, parse_quota_items_from_payload,
+    select_active_boms_by_parent_plant,
 };
 
 /// Live planning snapshot hydrated from `TenantDb` and `MasterStore`.
@@ -64,6 +68,7 @@ pub struct HydratedTenantMrp {
     pub active_boms: BTreeMap<(PartId, PlantId), Vec<BomRecord>>,
     pub plants: Vec<PlantRecord>,
     pub wo_priority_by_id: BTreeMap<String, (String, bool)>,
+    pub cm25_wc_overrides: BTreeMap<(String, u32), WorkCenterId>,
 }
 
 /// Hydrates live multi-plant MRP inputs and optional APS config from a tenant database.
@@ -1234,6 +1239,31 @@ pub fn hydrate_live_tenant_mrp(
         None
     };
 
+    let mut cm25_wc_overrides: BTreeMap<(String, u32), WorkCenterId> = BTreeMap::new();
+    let cm25_events = store.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("cm25".to_string()),
+        ..Default::default()
+    })?;
+    for ev in cm25_events {
+        if matches!(
+            ev.event_type.as_str(),
+            "aps.work_center_override" | "cm25.operation_dispatched"
+        ) && let Some(order_id) = ev.payload.get("order_id").and_then(Value::as_str)
+            && let Some(wc_id) = ev.payload.get("work_center_id").and_then(Value::as_str)
+            && let Some(op_seq) = ev.payload.get("op_seq").and_then(Value::as_u64)
+        {
+            let order_trimmed = order_id.trim();
+            let wc_trimmed = wc_id.trim();
+            if !order_trimmed.is_empty() && !wc_trimmed.is_empty() {
+                cm25_wc_overrides.insert(
+                    (order_trimmed.to_string(), op_seq as u32),
+                    WorkCenterId::new(wc_trimmed),
+                );
+            }
+        }
+    }
+
     Ok(HydratedTenantMrp {
         company: company.clone(),
         default_plant,
@@ -1250,5 +1280,6 @@ pub fn hydrate_live_tenant_mrp(
         active_boms,
         plants,
         wo_priority_by_id,
+        cm25_wc_overrides,
     })
 }

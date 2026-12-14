@@ -18,6 +18,7 @@
 pub mod analyzers;
 pub mod invoice_match;
 pub mod mrp_hydration;
+pub mod mrp_service;
 pub mod proposal_bus;
 pub mod queue;
 pub mod sales_hooks;
