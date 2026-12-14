@@ -6,7 +6,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::pdf_writer::{
-    Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PdfDocument, TableColumn, TableRow,
+    Align, BadgeStyle, CellContent, Color, DocumentMeta, Font, PageSize, PdfDocument, TableColumn,
+    TableRow, wrap_text,
 };
 use crate::{
     format_amount, format_money, format_qty, format_unit_price, PartyAddress, PdfError, PdfResult,
@@ -100,48 +101,104 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
         &data.branding,
     );
     meta.subject = format!(
-        "Sales Order Confirmation {} for {}",
+        "Sales Order Acknowledgement {} for {}",
         data.order_id, data.bill_to.name
     );
 
     let mut doc = PdfDocument::new(page_size, meta);
 
-    let status_upper = if data.status.trim().is_empty() {
-        "CONFIRMED".to_string()
-    } else {
-        data.status.trim().replace('_', " ").to_ascii_uppercase()
-    };
-    let status_style = match status_upper.as_str() {
-        "CONFIRMED" | "SHIPPED" | "INVOICED" | "CLOSED" => BadgeStyle::Pass,
-        "CANCELLED" | "CANCELED" => BadgeStyle::Fail,
-        "DRAFT" => BadgeStyle::Neutral,
-        _ => BadgeStyle::Teal,
-    };
+    let raw_status = data.status.trim().to_ascii_lowercase();
+    let is_cancelled = matches!(raw_status.as_str(), "cancelled" | "canceled");
+    let missing_bill_to = !has_address_lines(&data.bill_to);
+    let missing_ship_to = !has_address_lines(&data.ship_to);
 
-    let has_credit_hold = data
-        .credit_status
-        .as_deref()
-        .is_some_and(|s| s.to_ascii_lowercase().contains("hold") || s.to_ascii_lowercase().contains("block"));
+    let has_credit_hold = data.credit_status.as_deref().is_some_and(|s| {
+        let low = s.trim().to_ascii_lowercase();
+        low.contains("hold")
+            || low.contains("block")
+            || low.contains("pending")
+            || low.contains("review")
+            || low.contains("exceed")
+    });
     let has_delivery_block = data
         .delivery_block
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
+    let has_billing_block = data
+        .billing_block
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_holds = has_credit_hold || has_delivery_block || has_billing_block;
 
-    let mut badges: Vec<(&str, BadgeStyle)> = vec![(status_upper.as_str(), status_style)];
-    if has_credit_hold {
-        badges.push(("CREDIT REVIEW", BadgeStyle::Warn));
-    }
-    if has_delivery_block {
-        badges.push(("DELIVERY HOLD", BadgeStyle::Warn));
-    }
+    let is_pending_status = raw_status.is_empty()
+        || raw_status == "draft"
+        || raw_status.contains("pending")
+        || raw_status.contains("hold")
+        || raw_status.contains("review");
+    let is_confirmed_state = matches!(
+        raw_status.as_str(),
+        "confirmed"
+            | "in_production"
+            | "in production"
+            | "partially_shipped"
+            | "partially shipped"
+            | "shipped"
+            | "invoiced"
+            | "closed"
+    );
+    let cleared_for_shipment = !is_cancelled
+        && is_confirmed_state
+        && !is_pending_status
+        && !has_holds
+        && !missing_bill_to
+        && !missing_ship_to;
 
-    let subtitle = match data.customer_po.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(po) => format!(
-            "{} · Customer PO {} · {}",
-            data.branding.legal_name, po, data.currency
-        ),
-        None => format!("{} · {}", data.branding.legal_name, data.currency),
+    let mut badges: Vec<(&str, BadgeStyle)> = if is_cancelled {
+        vec![("CANCELLED", BadgeStyle::Fail)]
+    } else if cleared_for_shipment {
+        vec![("CONFIRMED", BadgeStyle::Pass)]
+    } else {
+        vec![(
+            "DRAFT — PENDING HOLDS / ADDRESS",
+            if has_holds {
+                BadgeStyle::Fail
+            } else {
+                BadgeStyle::Warn
+            },
+        )]
     };
+    if !is_cancelled {
+        if has_credit_hold {
+            badges.push(("CREDIT REVIEW", BadgeStyle::Warn));
+        }
+        if has_delivery_block {
+            badges.push(("DELIVERY HOLD", BadgeStyle::Warn));
+        }
+        if has_billing_block {
+            badges.push(("BILLING HOLD", BadgeStyle::Warn));
+        }
+        if missing_ship_to || missing_bill_to {
+            badges.push(("ADDRESS REQUIRED", BadgeStyle::Warn));
+        }
+    }
+
+    let mut subtitle_parts = vec![data.branding.legal_name.trim().to_string()];
+    if let Some(po) = data
+        .customer_po
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        subtitle_parts.push(format!("Customer PO {po}"));
+    }
+    subtitle_parts.push(data.currency.to_string());
+    if !data.branding.phone.trim().is_empty() {
+        subtitle_parts.push(data.branding.phone.trim().to_string());
+    }
+    if !data.branding.email.trim().is_empty() {
+        subtitle_parts.push(data.branding.email.trim().to_string());
+    }
+    let subtitle = subtitle_parts.join(" · ");
     let qr_uri = format!("bomcad://sales/orders/{}", data.order_id);
     let barcode_opt = data.branding.show_barcode.then_some(data.order_id.as_str());
 
@@ -153,6 +210,61 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
         Some(&qr_uri),
         barcode_opt,
     )?;
+
+    // Prominent Page 1 order status banner reflecting live holds and address completeness.
+    let (banner_bg, banner_fg, banner_heading, banner_detail) = if is_cancelled {
+        (
+            Color::from_rgb8(0xFE, 0xE2, 0xE2),
+            Color::from_rgb8(0x99, 0x1B, 0x1B),
+            "ORDER CANCELLED — DO NOT SHIP",
+            "This sales order has been cancelled and is not scheduled for fulfillment.".to_string(),
+        )
+    } else if cleared_for_shipment {
+        (
+            Color::from_rgb8(0xDC, 0xFC, 0xE7),
+            Color::from_rgb8(0x16, 0x65, 0x34),
+            "CONFIRMED — CLEARED FOR SCHEDULED SHIPMENT",
+            "Order lines, billing and shipping addresses, and account standing are verified for scheduled shipment."
+                .to_string(),
+        )
+    } else {
+        let mut reasons: Vec<&str> = Vec::new();
+        if missing_ship_to || missing_bill_to {
+            reasons.push("address confirmation");
+        }
+        if has_credit_hold {
+            reasons.push("credit clearance");
+        }
+        if has_delivery_block {
+            reasons.push("delivery release");
+        }
+        if has_billing_block {
+            reasons.push("billing verification");
+        }
+        if reasons.is_empty() {
+            reasons.push("order review");
+        }
+        let detail = format!(
+            "Pending {} — not cleared for scheduled shipment until all holds and address details are finalized.",
+            reasons.join(" / ")
+        );
+        if has_holds {
+            (
+                Color::from_rgb8(0xFE, 0xE2, 0xE2),
+                Color::from_rgb8(0x99, 0x1B, 0x1B),
+                "DRAFT — PENDING HOLDS / ADDRESS",
+                detail,
+            )
+        } else {
+            (
+                Color::from_rgb8(0xFE, 0xF3, 0xC7),
+                Color::from_rgb8(0x92, 0x40, 0x0E),
+                "DRAFT — PENDING HOLDS / ADDRESS",
+                detail,
+            )
+        }
+    };
+    draw_status_banner(&mut doc, banner_bg, banner_fg, banner_heading, &banner_detail);
 
     let req_date_str = data
         .requested_ship_date
@@ -180,14 +292,32 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
         ("Payment Terms", data.payment_terms.clone()),
     ]);
 
-    doc.draw_two_column_cards(
+    let seller_lines = seller_contact_lines(&data.branding);
+    let mut bill_to_lines = data.bill_to.display_lines();
+    if missing_bill_to {
+        bill_to_lines.push("Billing address: Pending confirmation".to_string());
+    }
+    let mut ship_to_lines = data.ship_to.display_lines();
+    if missing_ship_to {
+        ship_to_lines.push("Shipping address: Pending confirmation".to_string());
+    }
+    doc.draw_three_column_cards(
+        "Seller / Issued By",
+        &seller_lines,
         "Bill To",
-        &data.bill_to.display_lines(),
+        &bill_to_lines,
         "Ship To",
-        &data.ship_to.display_lines(),
+        &ship_to_lines,
     );
 
-    doc.draw_section_heading("Confirmed Order Line Items");
+    let lines_heading = if is_cancelled {
+        "Cancelled Order Line Items"
+    } else if cleared_for_shipment {
+        "Confirmed Order Line Items"
+    } else {
+        "Order Line Items (Pending Final Review)"
+    };
+    doc.draw_section_heading(lines_heading);
     let columns = vec![
         TableColumn::new("Line", 28.0, Align::Center),
         TableColumn::new("Part ID", 78.0, Align::Left),
@@ -269,28 +399,39 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
     ));
     doc.draw_totals_box(&totals);
 
-    // Credit & Delivery Status Notice + Notes.
+    // Credit & Delivery Status Notice + customer-safe remarks.
     let mut notice_lines = Vec::new();
-    let credit_label = data
-        .credit_status
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Approved");
-    let deliv_label = data
-        .delivery_block
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|b| format!("Delivery Hold ({b})"))
-        .unwrap_or_else(|| "Cleared for Scheduled Shipment".to_string());
-    let billing_label = data
-        .billing_block
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|b| format!(" | Billing Hold: {b}"))
-        .unwrap_or_default();
+    let credit_label = if has_credit_hold {
+        "Pending Credit Clearance".to_string()
+    } else if !cleared_for_shipment && !is_cancelled {
+        data.credit_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "Pending Review".to_string())
+    } else {
+        data.credit_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "Approved".to_string())
+    };
+    let deliv_label = if is_cancelled {
+        "Cancelled".to_string()
+    } else if cleared_for_shipment {
+        "Cleared for Scheduled Shipment".to_string()
+    } else if has_delivery_block {
+        "Delivery Hold — Pending Clearance".to_string()
+    } else {
+        "Pending Review — Not Cleared for Shipment".to_string()
+    };
+    let billing_label = if has_billing_block {
+        " | Billing Hold: Pending Verification"
+    } else {
+        ""
+    };
     notice_lines.push(format!(
         "Credit Status: {credit_label}   |   Delivery Status: {deliv_label}{billing_label}"
     ));
@@ -304,20 +445,304 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
             notice_lines.push(t.to_string());
         }
     }
-    doc.draw_callout_box("Order Confirmation & Delivery Status Notice", &notice_lines);
+    let notice_title = if is_cancelled {
+        "Order Cancellation Notice"
+    } else if cleared_for_shipment {
+        "Order Confirmation & Delivery Status Notice"
+    } else {
+        "Order Review & Pending Clearance Notice"
+    };
+    doc.draw_callout_box(notice_title, &notice_lines);
 
-    let auth_by = data
+    let recorded_signer = data
         .authorized_by
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local-owner"))
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| data.branding.legal_name.clone());
-    doc.draw_signature_block(&[
-        ("Authorized Order Confirmation", Some(auth_by)),
-        ("Confirmation Date", Some(data.order_date.to_string())),
-        ("Customer Reference", data.customer_po.clone()),
-    ]);
+        .filter(|s| {
+            let low = s.to_ascii_lowercase();
+            !s.is_empty()
+                && low != "local-owner"
+                && low != "local_owner"
+                && low != "local owner"
+                && low != "system"
+        })
+        .map(ToOwned::to_owned);
+    if is_cancelled {
+        doc.draw_signature_block(&[
+            ("Order Status", Some("Cancelled".to_string())),
+            ("Order Date", Some(data.order_date.to_string())),
+            ("Customer Reference", data.customer_po.clone()),
+        ]);
+    } else if cleared_for_shipment {
+        let auth_by = recorded_signer.unwrap_or_else(|| "Pending Order Confirmation".to_string());
+        doc.draw_signature_block(&[
+            ("Authorized Order Confirmation", Some(auth_by)),
+            ("Confirmation Date", Some(data.order_date.to_string())),
+            ("Customer Reference", data.customer_po.clone()),
+        ]);
+    } else {
+        doc.draw_signature_block(&[
+            (
+                "Order Confirmation Status",
+                Some("Pending Order Confirmation".to_string()),
+            ),
+            ("Order Date", Some(data.order_date.to_string())),
+            ("Customer Reference", data.customer_po.clone()),
+        ]);
+    }
 
     doc.finish()
+}
+
+fn has_address_lines(party: &PartyAddress) -> bool {
+    !party.street.trim().is_empty()
+        || !party.city.trim().is_empty()
+        || !party.postal_code.trim().is_empty()
+}
+
+fn seller_contact_lines(branding: &CompanyBranding) -> Vec<String> {
+    let has_loc = !branding.city.trim().is_empty()
+        || !branding.state.trim().is_empty()
+        || !branding.postal_code.trim().is_empty();
+    let party = PartyAddress {
+        name: branding.legal_name.clone(),
+        attention: None,
+        street: branding.street.clone(),
+        city: branding.city.clone(),
+        state: branding.state.clone(),
+        postal_code: branding.postal_code.clone(),
+        country_iso2: if has_loc {
+            branding.country_iso2.clone()
+        } else {
+            String::new()
+        },
+        tax_id: (!branding.tax_id.trim().is_empty()).then(|| branding.tax_id.clone()),
+        email: (!branding.email.trim().is_empty()).then(|| branding.email.clone()),
+        phone: (!branding.phone.trim().is_empty()).then(|| branding.phone.clone()),
+    };
+    let mut lines = party.display_lines();
+    if !branding.website.trim().is_empty() {
+        lines.push(branding.website.trim().to_string());
+    }
+    lines
+}
+
+fn draw_status_banner(
+    doc: &mut PdfDocument,
+    bg: Color,
+    fg: Color,
+    heading: &str,
+    detail: &str,
+) {
+    let cw = doc.content_width();
+    let inner_w = cw - 18.0;
+    let detail_lines = wrap_text(detail, Font::Helvetica, 7.6, inner_w);
+    let banner_h = 20.0 + detail_lines.len().max(1) as f64 * 10.0 + 4.0;
+    doc.ensure_space(banner_h + 8.0);
+
+    let x = doc.margin_left();
+    let y_top = doc.cursor_y();
+    let y_bottom = y_top - banner_h;
+    doc.draw_rect(x, y_bottom, cw, banner_h, Some(bg), Some((fg, 1.0)));
+    doc.draw_rect(x, y_bottom, 4.0, banner_h, Some(fg), None);
+    doc.draw_text(x + 10.0, y_top - 12.5, heading, Font::HelveticaBold, 8.2, fg);
+    let mut ly = y_top - 23.5;
+    for line in &detail_lines {
+        doc.draw_text(x + 10.0, ly, line, Font::Helvetica, 7.6, fg);
+        ly -= 10.0;
+    }
+    doc.set_cursor_y(y_bottom - 8.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use flate2::read::ZlibDecoder;
+
+    use super::*;
+    use crate::pdf_writer::decode_winansi_byte;
+
+    fn extract_pdf_text(pdf: &[u8]) -> String {
+        let mut raw = String::new();
+        let mut pos = 0usize;
+        while let Some(rel) = pdf[pos..].windows(6).position(|w| w == b"stream") {
+            let st = pos + rel + 6;
+            let data_start = if pdf.get(st) == Some(&b'\r') && pdf.get(st + 1) == Some(&b'\n') {
+                st + 2
+            } else if matches!(pdf.get(st), Some(b'\n' | b'\r')) {
+                st + 1
+            } else {
+                pos = st;
+                continue;
+            };
+            let Some(end_rel) = pdf[data_start..].windows(9).position(|w| w == b"endstream") else {
+                break;
+            };
+            let mut chunk = &pdf[data_start..data_start + end_rel];
+            if chunk.ends_with(b"\r\n") {
+                chunk = &chunk[..chunk.len() - 2];
+            } else if chunk.ends_with(b"\n") || chunk.ends_with(b"\r") {
+                chunk = &chunk[..chunk.len() - 1];
+            }
+            let mut dec = ZlibDecoder::new(chunk);
+            let mut buf = Vec::new();
+            if dec.read_to_end(&mut buf).is_ok() {
+                raw.push_str(&String::from_utf8_lossy(&buf));
+            } else {
+                raw.push_str(&String::from_utf8_lossy(chunk));
+            }
+            raw.push('\n');
+            pos = data_start + end_rel + 9;
+        }
+        unescape_pdf_literals(&raw)
+    }
+
+    fn unescape_pdf_literals(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'(' => {
+                        out.push('(');
+                        i += 2;
+                    }
+                    b')' => {
+                        out.push(')');
+                        i += 2;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        i += 2;
+                    }
+                    b'0'..=b'3'
+                        if i + 3 < bytes.len()
+                            && matches!(bytes[i + 2], b'0'..=b'7')
+                            && matches!(bytes[i + 3], b'0'..=b'7') =>
+                    {
+                        if let Ok(val) = u8::from_str_radix(&input[i + 1..i + 4], 8) {
+                            out.push(decode_winansi_byte(val));
+                        }
+                        i += 4;
+                    }
+                    _ => {
+                        out.push(bytes[i] as char);
+                        i += 1;
+                    }
+                }
+            } else {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn seller_branding() -> CompanyBranding {
+        CompanyBranding {
+            legal_name: "Midwest Hydraulic Components Inc.".to_string(),
+            street: "900 Harbor Industrial Blvd".to_string(),
+            city: "Milwaukee".to_string(),
+            state: "WI".to_string(),
+            postal_code: "53204".to_string(),
+            country_iso2: "US".to_string(),
+            phone: "414-555-0100".to_string(),
+            email: "orders@mhc.example".to_string(),
+            website: "https://mhc.example".to_string(),
+            tax_id: "39-1234567".to_string(),
+            remit_to_note: String::new(),
+            logo_png_base64: None,
+            show_barcode: false,
+        }
+    }
+
+    fn base_ack_doc() -> SalesOrderAckDoc {
+        SalesOrderAckDoc {
+            order_id: "SO-MH-8001".to_string(),
+            branding: seller_branding(),
+            order_date: NaiveDate::from_ymd_opt(2026, 5, 10).unwrap(),
+            customer_po: Some("NS-PO-2026-4418".to_string()),
+            requested_ship_date: NaiveDate::from_ymd_opt(2026, 5, 24),
+            promised_ship_date: NaiveDate::from_ymd_opt(2026, 5, 24),
+            currency: Currency::USD,
+            status: "confirmed".to_string(),
+            payment_terms: "Net 45".to_string(),
+            bill_to: PartyAddress {
+                name: "Northstar Heavy Equipment Inc.".to_string(),
+                attention: None,
+                street: "500 Commerce Dr".to_string(),
+                city: "Green Bay".to_string(),
+                state: "WI".to_string(),
+                postal_code: "54301".to_string(),
+                country_iso2: "US".to_string(),
+                tax_id: None,
+                email: Some("ap@northstar.example".to_string()),
+                phone: Some("414-555-0190".to_string()),
+            },
+            ship_to: PartyAddress {
+                name: "Northstar Assembly Plant 2".to_string(),
+                attention: Some("Receiving Gate 3".to_string()),
+                street: "880 Assembly Way".to_string(),
+                city: "Appleton".to_string(),
+                state: "WI".to_string(),
+                postal_code: "54911".to_string(),
+                country_iso2: "US".to_string(),
+                tax_id: None,
+                email: None,
+                phone: Some("414-555-0190".to_string()),
+            },
+            lines: vec![SalesOrderAckLine {
+                line_no: 1,
+                part_id: "MHC-VALVE-ASSY".to_string(),
+                revision: Some("A".to_string()),
+                description: "Proportional 4-Way Hydraulic Control Valve".to_string(),
+                qty: Decimal::from(30),
+                unit: "EA".to_string(),
+                unit_price: Decimal::from(590),
+                promised_date: NaiveDate::from_ymd_opt(2026, 5, 24),
+            }],
+            tax_amount: Decimal::ZERO,
+            freight_amount: Decimal::ZERO,
+            credit_status: Some("Approved".to_string()),
+            delivery_block: None,
+            billing_block: None,
+            notes: Vec::new(),
+            authorized_by: Some("Elena Rostova".to_string()),
+            page_size_a4: false,
+        }
+    }
+
+    #[test]
+    fn sales_order_ack_stamps_draft_banner_when_blocked_or_missing_address() {
+        let mut doc = base_ack_doc();
+        doc.ship_to.street.clear();
+        doc.ship_to.city.clear();
+        doc.ship_to.postal_code.clear();
+        doc.credit_status = Some("Credit Hold".to_string());
+
+        let bytes = render_sales_order_ack_pdf(&doc).expect("render pending SO ack");
+        let text = extract_pdf_text(&bytes);
+
+        assert!(text.contains("DRAFT \u{2014} PENDING HOLDS / ADDRESS"));
+        assert!(text.contains("Pending Order Confirmation"));
+        assert!(!text.contains("CONFIRMED"));
+        assert!(!text.contains("Cleared for Scheduled Shipment"));
+        assert!(text.contains("900 Harbor Industrial Blvd"));
+        assert!(text.contains("orders@mhc.example"));
+    }
+
+    #[test]
+    fn sales_order_ack_stamps_confirmed_banner_and_seller_header_when_cleared() {
+        let doc = base_ack_doc();
+        let bytes = render_sales_order_ack_pdf(&doc).expect("render cleared SO ack");
+        let text = extract_pdf_text(&bytes);
+
+        assert!(text.contains("CONFIRMED \u{2014} CLEARED FOR SCHEDULED SHIPMENT"));
+        assert!(text.contains("Elena Rostova"));
+        assert!(text.contains("900 Harbor Industrial Blvd"));
+        assert!(text.contains("414-555-0100"));
+        assert!(text.contains("orders@mhc.example"));
+    }
 }

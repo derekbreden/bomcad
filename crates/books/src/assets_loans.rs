@@ -44,8 +44,20 @@ pub const GAIN_ON_ASSET_DISPOSAL_ACCOUNT: &str = "4900";
 pub const LOSS_ON_ASSET_DISPOSAL_ACCOUNT: &str = "6590";
 /// Feeder/market livestock sales account (Schedule F Part I Line 1).
 pub const FEEDER_LIVESTOCK_SALES_ACCOUNT: &str = "4110";
-/// IRS statutory 1099-NEC / 1099-MISC Box 1 reporting threshold ($600.00).
+/// IRS statutory 1099-NEC / 1099-MISC Box 1 reporting threshold through tax year 2025 ($600.00).
 pub const IRS_1099_THRESHOLD_CENTS: i64 = 60_000;
+/// IRS statutory 1099-NEC / 1099-MISC Box 1 reporting threshold for tax year 2026 and later ($2,000.00).
+pub const IRS_1099_THRESHOLD_2026_CENTS: i64 = 200_000;
+
+/// Returns the IRS Form 1099-NEC / 1099-MISC Box 1 reporting threshold for `tax_year`:
+/// `$2,000.00` for tax years `>= 2026` and `$600.00` for tax years `<= 2025`.
+pub fn form_1099_threshold(tax_year: i32) -> Decimal {
+    if tax_year >= 2026 {
+        Decimal::new(IRS_1099_THRESHOLD_2026_CENTS, 2)
+    } else {
+        Decimal::new(IRS_1099_THRESHOLD_CENTS, 2)
+    }
+}
 
 // Official IRS Publication 946, Appendix A, Table A-1 (GDS Half-Year Convention) percentages.
 // Every table sums to exactly 100.000% (1.00000).
@@ -4590,7 +4602,7 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
         }
     }
 
-    let threshold = Decimal::new(IRS_1099_THRESHOLD_CENTS, 2);
+    let threshold = form_1099_threshold(tax_year);
     let ccy = ws.currency();
     let mut nec_vendors = Vec::new();
     let mut misc_rent_vendors = Vec::new();
@@ -4625,11 +4637,11 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
         } else if !meets_threshold {
             if excluded_1099k > Decimal::ZERO {
                 Some(format!(
-                    "Cash/check/ACH reportable total ({reportable_amt}) is below $600.00 threshold (${excluded_1099k} paid via credit card/PSE excluded under Form 1099-K / IRC § 6050W)"
+                    "Cash/check/ACH reportable total ({reportable_amt}) is below ${threshold:.2} threshold (${excluded_1099k} paid via credit card/PSE excluded under Form 1099-K / IRC § 6050W)"
                 ))
             } else {
                 Some(format!(
-                    "Reportable total ({reportable_amt}) is below $600.00 IRS threshold"
+                    "Reportable total ({reportable_amt}) is below ${threshold:.2} IRS threshold for tax year {tax_year}"
                 ))
             }
         } else {
@@ -4681,7 +4693,9 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
         total_1099_nec: round_ccy(total_1099_nec, ccy),
         total_1099_misc_rent: round_ccy(total_1099_misc_rent, ccy),
         excluded_card_1099k_total: round_ccy(excluded_card_1099k_total, ccy),
-        compliance_note: "IRS 1099-NEC / 1099-MISC Box 1 summary ($600.00 threshold): includes cash, check, ACH, and wire payments; excludes credit card and third-party network (PayPal/Stripe/Venmo/Square) payments reported on Form 1099-K per IRC § 6050W; excludes C-Corp/S-Corp payees except attorney/medical services per IRC § 6045(f).".to_string(),
+        compliance_note: format!(
+            "IRS 1099-NEC / 1099-MISC Box 1 summary (${threshold:.2} threshold for tax year {tax_year}): includes cash, check, ACH, and wire payments; excludes credit card and third-party network (PayPal/Stripe/Venmo/Square) payments reported on Form 1099-K per IRC § 6050W; excludes C-Corp/S-Corp payees except attorney/medical services per IRC § 6045(f)."
+        ),
     })
 }
 
@@ -6141,5 +6155,158 @@ mod tests {
         assert!(sched.statutory_options.is_some());
         let json = serde_json::to_string(&sched).unwrap();
         assert!(!json.contains("-0.00"), "schedule must never contain -0.00: {json}");
+    }
+
+    #[test]
+    fn form_1099_threshold_uses_600_through_2025_and_2000_from_2026() {
+        assert_eq!(form_1099_threshold(2024), dec("600.00"));
+        assert_eq!(form_1099_threshold(2025), dec("600.00"));
+        assert_eq!(form_1099_threshold(2026), dec("2000.00"));
+        assert_eq!(form_1099_threshold(2027), dec("2000.00"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = BooksWorkspace::create_blank(
+            dir.path().join("obbba-1099"),
+            CreateCompanyRequest {
+                legal_name: "Cedar Creek Farms LLC".into(),
+                company_code: "CCF1".into(),
+                currency: Currency::USD,
+                fiscal_year_start_month: 1,
+                linked_cad_project: None,
+                tax_id: Some("47-1112223".into()),
+                street: None,
+                city: None,
+                state: None,
+                postal_code: None,
+                country_iso2: "US".into(),
+            },
+        )
+        .unwrap();
+
+        crate::accounts::record_opening_balances(
+            &ws,
+            crate::accounts::OpeningBalanceRequest {
+                entry_id: "OPEN-1099-OBBBA".into(),
+                date: d(2025, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    crate::accounts::OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("50000.00"),
+                        side: Some("debit".into()),
+                    },
+                    crate::accounts::OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("50000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        upsert_vendor_tax_profile(
+            &ws,
+            UpsertVendorTaxProfileRequest {
+                vendor_id: "V-FENCE".into(),
+                legal_name: "Prairie Fence & Welding".into(),
+                tin_or_ein: "123-45-6789".into(),
+                entity_type: VendorEntityType::SoleProp,
+                track_1099: true,
+                form_1099_type: Form1099Type::Nec,
+                is_attorney_or_medical: false,
+                address: Some("200 County Rd 4, Wahoo, NE 68066".into()),
+                w9_on_file: true,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        upsert_vendor_tax_profile(
+            &ws,
+            UpsertVendorTaxProfileRequest {
+                vendor_id: "V-SPRAY".into(),
+                legal_name: "Platte Aerial Applicators".into(),
+                tin_or_ein: "98-7654321".into(),
+                entity_type: VendorEntityType::Llc,
+                track_1099: true,
+                form_1099_type: Form1099Type::Nec,
+                is_attorney_or_medical: false,
+                address: Some("500 Airfield Rd, Fremont, NE 68025".into()),
+                w9_on_file: true,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // $1,200 in 2025 meets the $600 threshold; $1,200 in 2026 stays below the $2,000 threshold.
+        record_vendor_1099_payment(
+            &ws,
+            RecordVendorPaymentRequest {
+                payment_id: "VP-2025-FENCE".into(),
+                vendor_id: "V-FENCE".into(),
+                date: d(2025, 8, 10),
+                amount: dec("1200.00"),
+                payment_channel: PaymentChannel::Check,
+                expense_account: "6360".into(),
+                paid_from_account: "1100".into(),
+                enterprise_tag: None,
+                memo: "2025 fence work".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        record_vendor_1099_payment(
+            &ws,
+            RecordVendorPaymentRequest {
+                payment_id: "VP-2026-FENCE".into(),
+                vendor_id: "V-FENCE".into(),
+                date: d(2026, 4, 15),
+                amount: dec("1200.00"),
+                payment_channel: PaymentChannel::Check,
+                expense_account: "6360".into(),
+                paid_from_account: "1100".into(),
+                enterprise_tag: None,
+                memo: "2026 fence work".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        record_vendor_1099_payment(
+            &ws,
+            RecordVendorPaymentRequest {
+                payment_id: "VP-2026-SPRAY".into(),
+                vendor_id: "V-SPRAY".into(),
+                date: d(2026, 6, 20),
+                amount: dec("2100.00"),
+                payment_channel: PaymentChannel::Ach,
+                expense_account: "6360".into(),
+                paid_from_account: "1100".into(),
+                enterprise_tag: None,
+                memo: "2026 aerial spraying".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let sum_2025 = compute_1099_summary(&ws, 2025).unwrap();
+        assert_eq!(sum_2025.reporting_threshold, dec("600.00"));
+        assert_eq!(sum_2025.nec_vendors.len(), 1);
+        assert_eq!(sum_2025.nec_vendors[0].vendor_id, "V-FENCE");
+        assert!(sum_2025.below_threshold_vendors.is_empty());
+
+        let sum_2026 = compute_1099_summary(&ws, 2026).unwrap();
+        assert_eq!(sum_2026.reporting_threshold, dec("2000.00"));
+        assert_eq!(sum_2026.nec_vendors.len(), 1);
+        assert_eq!(sum_2026.nec_vendors[0].vendor_id, "V-SPRAY");
+        assert_eq!(sum_2026.below_threshold_vendors.len(), 1);
+        assert_eq!(sum_2026.below_threshold_vendors[0].vendor_id, "V-FENCE");
+        assert!(
+            sum_2026.below_threshold_vendors[0]
+                .exclusion_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("$2000.00")
+        );
     }
 }

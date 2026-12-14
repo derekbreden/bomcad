@@ -1062,9 +1062,15 @@ pub fn build_schedule_f_report_from_is(
         ("1b", "Cost or other basis of livestock or other items reported on line 1a", "Schedule F Line 1b"),
         ("2", "Sales of livestock, produce, grains, and other products you raised", "Schedule F Line 2"),
         ("3a", "Cooperative distributions (Form(s) 1099-PATR)", "Schedule F Line 3a"),
+        ("3b", "Cooperative distributions — Taxable amount", "Schedule F Line 3b"),
         ("4a", "Agricultural program payments (USDA / ARC / PLC)", "Schedule F Line 4a"),
+        ("4b", "Agricultural program payments — Taxable amount", "Schedule F Line 4b"),
         ("5a", "Commodity Credit Corporation (CCC) loans reported under election", "Schedule F Line 5a"),
-        ("6a", "Crop insurance proceeds and federal crop disaster payments", "Schedule F Line 6a"),
+        ("5b", "CCC loans forfeited", "Schedule F Line 5b"),
+        ("5c", "CCC loans forfeited — Taxable amount", "Schedule F Line 5c"),
+        ("6a", "Crop insurance proceeds and federal crop disaster payments — Amount received", "Schedule F Line 6a"),
+        ("6b", "Crop insurance proceeds and federal crop disaster payments — Taxable amount", "Schedule F Line 6b"),
+        ("6d", "Crop insurance proceeds deferred from previous year", "Schedule F Line 6d"),
         ("7", "Custom hire (machine work) income", "Schedule F Line 7"),
         ("8", "Other farm income", "Schedule F Line 8"),
     ];
@@ -1118,7 +1124,7 @@ pub fn build_schedule_f_report_from_is(
             .and_then(extract_schedule_f_line_key)
             .or_else(|| ssot_hint.and_then(extract_schedule_f_line_key))
             .unwrap_or_else(|| match acct.map(|a| a.role) {
-                Some(AccountRole::PatronageIncome) => "3a".to_string(),
+                Some(AccountRole::PatronageIncome) => "3b".to_string(),
                 Some(AccountRole::Cogs) => "1b".to_string(),
                 Some(AccountRole::Depreciation) => "14".to_string(),
                 Some(AccountRole::Fuel) => "19".to_string(),
@@ -1129,13 +1135,13 @@ pub fn build_schedule_f_report_from_is(
                 _ => "32".to_string(),
             });
 
-        // Normalize bare numeric aliases like "1" -> "1a", "3" -> "3a", "4" -> "4a", "5" -> "5a", "6" -> "6a", "21" -> "21b", "24" -> "24b"
+        // Normalize bare numeric aliases while keeping distinct a/b/c/d sublines separate.
         let normalized_key = match line_key.as_str() {
             "1" => if acct_type == AccountType::Expense { "1b" } else { "1a" },
-            "3" | "3b" => "3a",
-            "4" | "4b" => "4a",
-            "5" | "5b" | "5c" => "5a",
-            "6" | "6b" | "6d" => "6a",
+            "3" => "3b",
+            "4" => "4b",
+            "5" => "5a",
+            "6" => "6b",
             "21" => "21b",
             "24" => "24b",
             other if PART_I_SPECS.iter().any(|(k, _, _)| *k == other)
@@ -1158,11 +1164,48 @@ pub fn build_schedule_f_report_from_is(
             });
     }
 
+    // Under IRS Pub. 225, qualified cooperative distributions (3a), agricultural program
+    // payments (4a), and crop insurance proceeds (6a) default to taxable on 3b/4b/6b when
+    // no explicit taxable sub-account is posted and the account is not marked non-taxable
+    // or deferred.
+    for &(gross_key, taxable_key) in &[("3a", "3b"), ("4a", "4b"), ("6a", "6b")] {
+        let has_explicit_taxable = buckets
+            .get(taxable_key)
+            .is_some_and(|list| !list.is_empty());
+        if !has_explicit_taxable
+            && let Some(gross_accounts) = buckets.get(gross_key).cloned()
+        {
+            let is_non_taxable = |s: &str| {
+                let lc = s.to_ascii_lowercase();
+                lc.contains("non-taxable")
+                    || lc.contains("nontaxable")
+                    || lc.contains("deferred")
+                    || lc.contains("exempt")
+                    || lc.contains("personal")
+            };
+            let default_taxable: Vec<ScheduleFAccountDetail> = gross_accounts
+                .into_iter()
+                .filter(|detail| {
+                    let hint = catalog
+                        .get(&detail.account_code)
+                        .and_then(|a| a.tax_line_hint.as_deref())
+                        .unwrap_or("");
+                    !is_non_taxable(&detail.account_name) && !is_non_taxable(hint)
+                })
+                .collect();
+            if !default_taxable.is_empty() {
+                buckets.insert(taxable_key.to_string(), default_taxable);
+            }
+        }
+    }
+
     let mut part_i_income = Vec::new();
     let mut line_1a_amt = Decimal::ZERO;
     let mut line_1b_amt = Decimal::ZERO;
     let mut gross_income = Decimal::ZERO;
 
+    // IRS Schedule F Part I Line 9 sums only the taxable right-column lines:
+    // 1c, 2, 3b, 4b, 5a, 5c, 6b, 6d, 7, and 8.
     for &(key, label, irs_ref) in PART_I_SPECS {
         let accounts_list = buckets.remove(key).unwrap_or_default();
         let sum: Decimal = norm_zero(accounts_list.iter().map(|a| a.amount).sum(), ccy);
@@ -1170,7 +1213,10 @@ pub fn build_schedule_f_report_from_is(
             line_1a_amt = sum;
         } else if key == "1b" {
             line_1b_amt = sum;
-        } else {
+        } else if matches!(
+            key,
+            "2" | "3b" | "4b" | "5a" | "5c" | "6b" | "6d" | "7" | "8"
+        ) {
             gross_income += sum;
         }
         part_i_income.push(ScheduleFLineItem {
@@ -5478,5 +5524,200 @@ mod tests {
         assert!(!bs_cls.current_liabilities.iter().any(|l| l.account_code.as_str() == "2250"));
         assert_eq!(bs_cls.total_current_liabilities, dec("10000.00"));
         assert_eq!(bs_cls.total_long_term_liabilities, dec("240000.00"));
+    }
+
+    #[test]
+    fn schedule_f_part_i_keeps_taxable_and_gross_sublines_distinct_in_line_9() {
+        use std::sync::Arc;
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_platform_db::TenantDb;
+        use crate::accounts::{CreateAccountRequest, create_account};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("FARM-SF1");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company.clone(),
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        for (code, name, hint) in [
+            ("4131", "Taxable Cooperative Distributions", "Schedule F Line 3b"),
+            ("4141", "Taxable Agricultural Program Payments", "Schedule F Line 4b"),
+            ("4151", "CCC Loans Forfeited (Gross)", "Schedule F Line 5b"),
+            ("4152", "CCC Loans Forfeited (Taxable)", "Schedule F Line 5c"),
+            ("4161", "Crop Insurance Proceeds (Taxable)", "Schedule F Line 6b"),
+            ("4162", "Crop Insurance Deferred From Prior Year", "Schedule F Line 6d"),
+        ] {
+            create_account(
+                &ws,
+                CreateAccountRequest {
+                    code: code.into(),
+                    name: name.into(),
+                    account_type: AccountType::Revenue,
+                    role: AccountRole::Revenue,
+                    tax_line_hint: Some(hint.into()),
+                    sign_off: owner(),
+                },
+            )
+            .unwrap();
+        }
+
+        let engine = build_finance_engine(&ws).unwrap();
+        let actor = owner().require_confirmed(&company, "test.sf1").unwrap();
+        let ccy = ws.currency();
+        let dt = NaiveDate::from_ymd_opt(2025, 11, 15).unwrap();
+
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "JE-SF1-LINES".into(),
+                    company: company.clone(),
+                    posting_date: dt,
+                    document_date: dt,
+                    period: FiscalPeriod::from_date(dt),
+                    reference: "SF1-INCOME".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("1100", dec("130500.00"), ccy, "Farm deposits"),
+                        JournalLine::debit("5000", dec("4000.00"), ccy, "Cost of resale steers"),
+                        JournalLine::credit("4110", dec("10000.00"), ccy, "Resale steers (1a)"),
+                        JournalLine::credit("4120", dec("50000.00"), ccy, "Raised corn (2)"),
+                        JournalLine::credit("4130", dec("5000.00"), ccy, "Patronage total (3a)"),
+                        JournalLine::credit("4131", dec("3800.00"), ccy, "Patronage taxable (3b)"),
+                        JournalLine::credit("4140", dec("9000.00"), ccy, "USDA total (4a)"),
+                        JournalLine::credit("4141", dec("7500.00"), ccy, "USDA taxable (4b)"),
+                        JournalLine::credit("4150", dec("8000.00"), ccy, "CCC election (5a)"),
+                        JournalLine::credit("4151", dec("12000.00"), ccy, "CCC forfeited gross (5b)"),
+                        JournalLine::credit("4152", dec("1500.00"), ccy, "CCC forfeited taxable (5c)"),
+                        JournalLine::credit("4160", dec("15000.00"), ccy, "Crop ins received (6a)"),
+                        JournalLine::credit("4161", dec("6000.00"), ccy, "Crop ins taxable (6b)"),
+                        JournalLine::credit("4162", dec("4000.00"), ccy, "Crop ins deferred prior (6d)"),
+                        JournalLine::credit("4170", dec("2000.00"), ccy, "Custom combining (7)"),
+                        JournalLine::credit("4180", dec("700.00"), ccy, "Fuel credit refund (8)"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+
+        let sf = build_schedule_f_report(
+            &ws,
+            NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+            AccountingBasis::Accrual,
+        )
+        .unwrap();
+
+        let line_amt = |code: &str| {
+            sf.part_i_income
+                .iter()
+                .find(|l| l.line == code)
+                .unwrap_or_else(|| panic!("missing Schedule F line {code}"))
+                .amount
+        };
+
+        assert_eq!(line_amt("1a"), dec("10000.00"));
+        assert_eq!(line_amt("1b"), dec("4000.00"));
+        assert_eq!(line_amt("1c"), dec("6000.00"));
+        assert_eq!(line_amt("2"), dec("50000.00"));
+        assert_eq!(line_amt("3a"), dec("5000.00"));
+        assert_eq!(line_amt("3b"), dec("3800.00"));
+        assert_eq!(line_amt("4a"), dec("9000.00"));
+        assert_eq!(line_amt("4b"), dec("7500.00"));
+        assert_eq!(line_amt("5a"), dec("8000.00"));
+        assert_eq!(line_amt("5b"), dec("12000.00"));
+        assert_eq!(line_amt("5c"), dec("1500.00"));
+        assert_eq!(line_amt("6a"), dec("15000.00"));
+        assert_eq!(line_amt("6b"), dec("6000.00"));
+        assert_eq!(line_amt("6d"), dec("4000.00"));
+        assert_eq!(line_amt("7"), dec("2000.00"));
+        assert_eq!(line_amt("8"), dec("700.00"));
+
+        // Line 9 = 1c(6000) + 2(50000) + 3b(3800) + 4b(7500) + 5a(8000) + 5c(1500) + 6b(6000) + 6d(4000) + 7(2000) + 8(700)
+        //        = 89,500.00 (excludes informational 3a, 4a, 5b, and 6a).
+        assert_eq!(sf.gross_farm_income_line_9, dec("89500.00"));
+    }
+
+    #[test]
+    fn schedule_f_defaults_qualified_coop_distributions_3a_into_3b_and_line_9() {
+        use std::sync::Arc;
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_platform_db::TenantDb;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("SF3B");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company.clone(),
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+        let engine = build_finance_engine(&ws).unwrap();
+        let actor = owner().require_confirmed(&company, "test.sf3b").unwrap();
+        let ccy = ws.currency();
+        let dt = NaiveDate::from_ymd_opt(2025, 11, 20).unwrap();
+
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "JE-PATR-DEFAULT".into(),
+                    company: company.clone(),
+                    posting_date: dt,
+                    document_date: dt,
+                    period: FiscalPeriod::from_date(dt),
+                    reference: "PATR-2025".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("1100", dec("2400.00"), ccy, "Co-op patronage check"),
+                        JournalLine::credit("4130", dec("2400.00"), ccy, "1099-PATR patronage"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+
+        let sf = build_schedule_f_report(
+            &ws,
+            NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+            AccountingBasis::Cash,
+        )
+        .unwrap();
+        let line_amt = |code: &str| {
+            sf.part_i_income
+                .iter()
+                .find(|l| l.line == code)
+                .map(|l| l.amount)
+                .unwrap_or(Decimal::ZERO)
+        };
+        assert_eq!(line_amt("3a"), dec("2400.00"));
+        assert_eq!(line_amt("3b"), dec("2400.00"));
+        assert_eq!(sf.gross_farm_income_line_9, dec("2400.00"));
     }
 }

@@ -2,12 +2,15 @@
 //! - [`render_ncr_report_pdf`]: Formal Non-Conformance Report / Material Review Board (MRB) Report PDF.
 //! - [`render_capa_8d_pdf`]: Structured 8D Corrective & Preventive Action (CAPA) Report PDF.
 
+use std::collections::BTreeSet;
+
 use bomcad_erp_core::CompanyBranding;
 use bomcad_quality::{Capa, CapaStatus, Disposition, Ncr, NcrSeverity, NcrStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::pdf_writer::{
-    Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PdfDocument, TableColumn, TableRow,
+    Align, BORDER_LIGHT, BadgeStyle, CellContent, DocumentMeta, Font, PageSize, PdfDocument,
+    SLATE_MUTED, TableColumn, TableRow, ZEBRA_BG, wrap_text,
 };
 use crate::{format_money, format_qty, PdfError, PdfResult};
 
@@ -246,7 +249,7 @@ pub fn render_ncr_report_pdf(data: &NcrReportPdfDoc) -> PdfResult<Vec<u8>> {
             CellContent::Badge("PENDING MRB".to_string(), BadgeStyle::Warn),
             CellContent::Text("-".into()),
             CellContent::Monospace("-".into()),
-            CellContent::Text("Material held in GL 1340 Quarantine pending MRB review".into()),
+            CellContent::Text("Not yet documented".into()),
             CellContent::Monospace(format_money(quarantined_val)),
             CellContent::Badge("OPEN".to_string(), BadgeStyle::Fail),
         ])]
@@ -339,50 +342,100 @@ pub fn render_capa_8d_pdf(data: &Capa8dReportPdfDoc) -> PdfResult<Vec<u8>> {
         Some(capa.id.as_str()),
     )?;
 
+    let mut linked_eco_set: BTreeSet<String> = BTreeSet::new();
+    for action in &capa.corrective_actions {
+        if let Some(eco) = action
+            .linked_eco_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            linked_eco_set.insert(eco.to_string());
+        }
+    }
+    let mut general_notes: Vec<String> = Vec::new();
+    for n in &data.notes {
+        let t = n.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(rest) = strip_prefix_ignore_ascii_case(t, "linked eco:") {
+            for part in rest.split(',') {
+                let eco = part.trim();
+                if !eco.is_empty() {
+                    linked_eco_set.insert(eco.to_string());
+                }
+            }
+        } else {
+            general_notes.push(t.to_string());
+        }
+    }
+    let linked_ecos: Vec<String> = linked_eco_set.into_iter().collect();
+    let default_linked_eco = linked_ecos.first().cloned();
+
     let opened_by = clean_person(&capa.opened_by, &data.branding.legal_name);
-    doc.draw_kv_strip(&[
+    let mut kv_items = vec![
         ("CAPA #", capa.id.as_str().to_string()),
         ("Plant", capa.plant.as_str().to_string()),
         ("Opened Date", capa.opened_at.to_string()),
         ("Opened By", opened_by.clone()),
         ("Linked NCRs", ncr_list.clone()),
         ("Status", status_lbl.to_string()),
-    ]);
+    ];
+    if !linked_ecos.is_empty() {
+        kv_items.push(("Linked ECO", linked_ecos.join(", ")));
+    }
+    doc.draw_kv_strip(&kv_items);
 
     let d8 = capa.disciplines_8d.as_ref();
 
     // D1 Team
-    let d1_text = d8
+    match d8
         .and_then(|x| x.d1_team.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("CAPA Lead: {opened_by} (Quality, Engineering, Operations)"));
-    doc.draw_callout_box("D1 — Cross-Functional Problem-Solving Team", &[d1_text]);
+    {
+        Some(text) => doc.draw_callout_box(
+            "D1 — Cross-Functional Problem-Solving Team",
+            &[text.to_string()],
+        ),
+        None => draw_muted_callout_box(
+            &mut doc,
+            "D1 — Cross-Functional Problem-Solving Team",
+            "Not yet documented",
+        ),
+    }
 
     // D2 Problem Description
-    let d2_text = d8
+    match d8
         .and_then(|x| x.d2_problem_statement.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("Non-conformance event(s) {ncr_list} escalated to formal CAPA."));
-    doc.draw_callout_box("D2 — Problem Statement", &[d2_text]);
+    {
+        Some(text) => doc.draw_callout_box("D2 — Problem Statement", &[text.to_string()]),
+        None => draw_muted_callout_box(&mut doc, "D2 — Problem Statement", "Not yet documented"),
+    }
 
     // D3 Interim Containment
-    let d3_text = d8
+    match d8
         .and_then(|x| x.d3_containment.as_deref())
         .or(capa.containment_action.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            "Suspect material quarantined in GL 1340; 100% containment sort initiated.".to_string()
-        });
-    doc.draw_callout_box("D3 — Interim Containment Action", &[d3_text]);
+    {
+        Some(text) => doc.draw_callout_box("D3 — Interim Containment Action", &[text.to_string()]),
+        None => draw_muted_callout_box(
+            &mut doc,
+            "D3 — Interim Containment Action",
+            "Not yet documented",
+        ),
+    }
 
     // D4 Root Cause Analysis
-    let mut d4_lines = vec![format!("Verified Root Cause: {}", capa.root_cause)];
+    let mut d4_lines = Vec::new();
+    if !capa.root_cause.trim().is_empty() {
+        d4_lines.push(format!("Verified Root Cause: {}", capa.root_cause.trim()));
+    }
     if let Some(method) = d8
         .and_then(|x| x.d4_root_cause_method.as_deref())
         .map(str::trim)
@@ -390,16 +443,27 @@ pub fn render_capa_8d_pdf(data: &Capa8dReportPdfDoc) -> PdfResult<Vec<u8>> {
     {
         d4_lines.push(format!("Analysis Methodology (5-Why / Fishbone): {method}"));
     }
-    doc.draw_callout_box("D4 — Root Cause Analysis", &d4_lines);
+    if d4_lines.is_empty() {
+        draw_muted_callout_box(&mut doc, "D4 — Root Cause Analysis", "Not yet documented");
+    } else {
+        doc.draw_callout_box("D4 — Root Cause Analysis", &d4_lines);
+    }
 
     // D5 & D6 Permanent Corrective Actions Table
     doc.draw_section_heading("D5 / D6 — Permanent Corrective Actions & Implementation");
+    let mut d5_lines: Vec<String> = Vec::new();
     if let Some(chosen) = d8
         .and_then(|x| x.d5_chosen_corrective_action.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        doc.draw_callout_box("D5 — Chosen Permanent Corrective Action", &[chosen.to_string()]);
+        d5_lines.push(chosen.to_string());
+    }
+    if !linked_ecos.is_empty() {
+        d5_lines.push(format!("Linked ECO: {}", linked_ecos.join(", ")));
+    }
+    if !d5_lines.is_empty() {
+        doc.draw_callout_box("D5 — Chosen Permanent Corrective Action", &d5_lines);
     }
     let ca_cols = vec![
         TableColumn::new("Action ID", 52.0, Align::Left),
@@ -413,11 +477,11 @@ pub fn render_capa_8d_pdf(data: &Capa8dReportPdfDoc) -> PdfResult<Vec<u8>> {
     let ca_rows: Vec<TableRow> = if capa.corrective_actions.is_empty() {
         vec![TableRow::texts([
             "-",
-            "No corrective actions assigned yet.",
+            "Not yet documented",
             "-",
             "-",
             "-",
-            "-",
+            default_linked_eco.as_deref().unwrap_or("-"),
             "OPEN",
         ])]
     } else {
@@ -429,6 +493,14 @@ pub fn render_capa_8d_pdf(data: &Capa8dReportPdfDoc) -> PdfResult<Vec<u8>> {
                 } else {
                     ("OPEN", BadgeStyle::Warn)
                 };
+                let eco_cell = a
+                    .linked_eco_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(default_linked_eco.as_deref())
+                    .unwrap_or("-")
+                    .to_string();
                 TableRow::new(vec![
                     CellContent::Monospace(a.action_id.clone()),
                     CellContent::Text(a.description.clone()),
@@ -439,13 +511,7 @@ pub fn render_capa_8d_pdf(data: &Capa8dReportPdfDoc) -> PdfResult<Vec<u8>> {
                             .map(|d| d.to_string())
                             .unwrap_or_else(|| "-".to_string()),
                     ),
-                    CellContent::Monospace(
-                        a.linked_eco_id
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or("-")
-                            .to_string(),
-                    ),
+                    CellContent::Monospace(eco_cell),
                     CellContent::Badge(st_lbl.to_string(), st_style),
                 ])
             })
@@ -477,13 +543,18 @@ pub fn render_capa_8d_pdf(data: &Capa8dReportPdfDoc) -> PdfResult<Vec<u8>> {
         }
     }
     if d7_lines.is_empty() {
-        d7_lines.push("Update FMEA, control plans, and standard work instructions across sibling part families.".to_string());
+        draw_muted_callout_box(
+            &mut doc,
+            "D7 — Preventive Actions (Systemic Recurrence Prevention)",
+            "Not yet documented",
+        );
+    } else {
+        doc.draw_callout_box("D7 — Preventive Actions (Systemic Recurrence Prevention)", &d7_lines);
     }
-    doc.draw_callout_box("D7 — Preventive Actions (Systemic Recurrence Prevention)", &d7_lines);
 
     // Objective Effectiveness Verification
     doc.draw_section_heading("Objective Effectiveness Verification");
-    let ver_lines = match &capa.verification {
+    match &capa.verification {
         Some(v) => {
             let mut ls = vec![
                 format!(
@@ -507,14 +578,14 @@ pub fn render_capa_8d_pdf(data: &Capa8dReportPdfDoc) -> PdfResult<Vec<u8>> {
             if !v.notes.trim().is_empty() {
                 ls.push(format!("Verification Notes: {}", v.notes.trim()));
             }
-            ls
+            doc.draw_callout_box("Verification Evidence & Conclusion", &ls);
         }
-        None => vec![
-            "Effectiveness verification is pending objective post-implementation QA inspection evidence."
-                .to_string(),
-        ],
-    };
-    doc.draw_callout_box("Verification Evidence & Conclusion", &ver_lines);
+        None => draw_muted_callout_box(
+            &mut doc,
+            "Verification Evidence & Conclusion",
+            "Not yet documented",
+        ),
+    }
 
     // D8 Team Recognition & Closure
     let mut d8_lines = Vec::new();
@@ -524,18 +595,13 @@ pub fn render_capa_8d_pdf(data: &Capa8dReportPdfDoc) -> PdfResult<Vec<u8>> {
         .filter(|s| !s.is_empty())
     {
         d8_lines.push(recog.to_string());
-    } else if capa.status == CapaStatus::Closed {
-        d8_lines.push("Cross-functional team recognized for root-cause elimination and verified closure.".to_string());
+    }
+    d8_lines.extend(general_notes);
+    if d8_lines.is_empty() {
+        draw_muted_callout_box(&mut doc, "D8 — Team Recognition & Closure", "Not yet documented");
     } else {
-        d8_lines.push("Pending final effectiveness verification and team closure review.".to_string());
+        doc.draw_callout_box("D8 — Team Recognition & Closure", &d8_lines);
     }
-    for n in &data.notes {
-        let t = n.trim();
-        if !t.is_empty() {
-            d8_lines.push(t.to_string());
-        }
-    }
-    doc.draw_callout_box("D8 — Team Recognition & Closure", &d8_lines);
 
     let verified_by = capa
         .verification
@@ -551,11 +617,181 @@ pub fn render_capa_8d_pdf(data: &Capa8dReportPdfDoc) -> PdfResult<Vec<u8>> {
     doc.finish()
 }
 
+fn draw_muted_callout_box(doc: &mut PdfDocument, title: &str, text: &str) {
+    let cw = doc.content_width();
+    let inner_w = cw - 16.0;
+    let font_size = 7.8;
+    let line_h = 10.2;
+    let lines = wrap_text(text, Font::Helvetica, font_size, inner_w);
+    let h = 18.0 + lines.len().max(1) as f64 * line_h + 8.0;
+    doc.ensure_space(h + 8.0);
+
+    let x = doc.margin_left();
+    let y_top = doc.cursor_y();
+    let y_bottom = y_top - h;
+    doc.draw_rect(x, y_bottom, cw, h, Some(ZEBRA_BG), Some((BORDER_LIGHT, 0.6)));
+    doc.draw_rect(x, y_bottom, 3.0, h, Some(BORDER_LIGHT), None);
+    doc.draw_text(
+        x + 9.0,
+        y_top - 13.0,
+        &title.to_ascii_uppercase(),
+        Font::HelveticaBold,
+        7.5,
+        SLATE_MUTED,
+    );
+    let mut ly = y_top - 25.0;
+    for l in &lines {
+        doc.draw_text(x + 9.0, ly, l, Font::Helvetica, font_size, SLATE_MUTED);
+        ly -= line_h;
+    }
+    doc.set_cursor_y(y_bottom - 10.0);
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
 fn clean_person(raw: &str, fallback: &str) -> String {
     let t = raw.trim();
     if t.is_empty() || t.eq_ignore_ascii_case("local-owner") {
         fallback.to_string()
     } else {
         t.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use bomcad_erp_core::{CompanyCode, PlantId};
+    use bomcad_quality::{CapaId, CorrectiveAction, NcrId};
+    use chrono::NaiveDate;
+    use flate2::read::ZlibDecoder;
+
+    use super::*;
+    use crate::pdf_writer::decode_winansi_byte;
+
+    fn extract_pdf_text(pdf: &[u8]) -> String {
+        let mut raw = String::new();
+        let mut pos = 0usize;
+        while let Some(rel) = pdf[pos..].windows(6).position(|w| w == b"stream") {
+            let st = pos + rel + 6;
+            let data_start = if pdf.get(st) == Some(&b'\r') && pdf.get(st + 1) == Some(&b'\n') {
+                st + 2
+            } else if matches!(pdf.get(st), Some(b'\n' | b'\r')) {
+                st + 1
+            } else {
+                pos = st;
+                continue;
+            };
+            let Some(end_rel) = pdf[data_start..].windows(9).position(|w| w == b"endstream") else {
+                break;
+            };
+            let mut chunk = &pdf[data_start..data_start + end_rel];
+            if chunk.ends_with(b"\r\n") {
+                chunk = &chunk[..chunk.len() - 2];
+            } else if chunk.ends_with(b"\n") || chunk.ends_with(b"\r") {
+                chunk = &chunk[..chunk.len() - 1];
+            }
+            let mut dec = ZlibDecoder::new(chunk);
+            let mut buf = Vec::new();
+            if dec.read_to_end(&mut buf).is_ok() {
+                raw.push_str(&String::from_utf8_lossy(&buf));
+            } else {
+                raw.push_str(&String::from_utf8_lossy(chunk));
+            }
+            raw.push('\n');
+            pos = data_start + end_rel + 9;
+        }
+        unescape_pdf_literals(&raw)
+    }
+
+    fn unescape_pdf_literals(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'(' => {
+                        out.push('(');
+                        i += 2;
+                    }
+                    b')' => {
+                        out.push(')');
+                        i += 2;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        i += 2;
+                    }
+                    b'0'..=b'3' if i + 3 < bytes.len()
+                        && matches!(bytes[i + 2], b'0'..=b'7')
+                        && matches!(bytes[i + 3], b'0'..=b'7') =>
+                    {
+                        let oct = &input[i + 1..i + 4];
+                        if let Ok(val) = u8::from_str_radix(oct, 8) {
+                            out.push(decode_winansi_byte(val));
+                        }
+                        i += 4;
+                    }
+                    _ => {
+                        out.push(bytes[i] as char);
+                        i += 1;
+                    }
+                }
+            } else {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn capa_8d_pdf_prints_not_yet_documented_for_blank_d3_d7_and_displays_linked_eco() {
+        let capa = Capa {
+            id: CapaId::new("CAPA-2026-0042"),
+            company: CompanyCode::new("US01"),
+            plant: PlantId::new("P100"),
+            ncr_ids: vec![NcrId::new("NCR-2026-0010")],
+            root_cause: "Spindle runout exceeded 0.02 mm tolerance on bore finish pass.".to_string(),
+            containment_action: None,
+            corrective_actions: vec![CorrectiveAction {
+                action_id: "CA-1".to_string(),
+                description: "Update CNC bore probing routine and spindle alignment check."
+                    .to_string(),
+                owner: "Dr. Alan Brooks".to_string(),
+                due_date: NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+                completed_at: None,
+                linked_eco_id: Some("ECO-2026-001".to_string()),
+            }],
+            preventive_actions: Vec::new(),
+            status: CapaStatus::Open,
+            opened_by: "Kelly Morales".to_string(),
+            opened_at: NaiveDate::from_ymd_opt(2026, 5, 12).unwrap(),
+            verification: None,
+            disciplines_8d: None,
+        };
+        let bytes = render_capa_8d_pdf(&Capa8dReportPdfDoc {
+            branding: CompanyBranding::minimal("Midwest Hydraulic Components Inc."),
+            capa,
+            notes: Vec::new(),
+            page_size_a4: false,
+        })
+        .expect("render 8D CAPA PDF");
+        let text = extract_pdf_text(&bytes);
+
+        assert!(text.contains("Not yet documented"));
+        assert!(!text.contains("100% containment sort initiated"));
+        assert!(!text.contains("Update FMEA, control plans"));
+        assert!(text.contains("Linked ECO: ECO-2026-001"));
+        assert!(text.contains("CA-1"));
+        assert!(text.contains("ECO-2026-001"));
     }
 }

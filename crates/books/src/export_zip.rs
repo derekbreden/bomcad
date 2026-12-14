@@ -7,7 +7,8 @@
 //! - `03_balance_sheet.csv` (Full Balance Sheet: Assets, Contra-Assets, Liabilities, Equity, Net Income)
 //! - `04_trial_balance.csv` (Balanced Trial Balance: Total Debits == Total Credits)
 //! - `05_general_ledger_detail.csv` (Full GL Detail with Payee, CheckNumber, Class_Enterprise)
-//! - `06_cogs_inventory_rollforward.csv` (Schedule C Part III / Form 1125-A COGS Rollforward)
+//! - `06_schedule_f_form_1040.csv` (IRS Schedule F Form 1040 on `ag_farm` profiles) or
+//!   `06_cogs_inventory_rollforward.csv` (Schedule C Part III / Form 1125-A COGS Rollforward on commercial/manufacturing profiles)
 //! - `07_1099_summary.csv` (1099-NEC / 1099-MISC non-card vendor disbursements summary)
 //! - `08_fixed_assets_depreciation.csv` (Fixed assets & depreciation schedule)
 //! - `09_bank_reconciliation.pdf` (Printable white-label CPA reconciliation summary PDF)
@@ -39,13 +40,14 @@ use crate::accounts::{
     load_accounts_catalog, require_active_account, resolve_account_in_catalog, small_biz_accounts,
 };
 use crate::ag_domain::{
-    crop_share_landlord_statement, list_ccc_loan_settlements, list_ccc_loans,
-    list_coop_equity_redemptions, list_crop_share_leases, list_crop_share_splits, list_grain_bins,
-    list_grain_contracts, list_grain_tickets, list_patronage_dividends,
+    GrainBinDepositRecord, GrainContractRecord, crop_share_landlord_statement,
+    list_ccc_loan_settlements, list_ccc_loans, list_coop_equity_redemptions,
+    list_crop_share_leases, list_crop_share_splits, list_grain_tickets, list_patronage_dividends,
 };
 use crate::assets_loans::{
-    Form1099Type, Iris1099Row, build_1099_iris_export, compute_1099_summary, fixed_asset_schedule,
-    list_fixed_assets, list_loan_draws, list_loan_payments, list_loans,
+    Form1099Type, Iris1099Row, LoanKind, build_1099_iris_export, compute_1099_summary,
+    fixed_asset_schedule, form_1099_threshold, list_fixed_assets, list_loan_draws,
+    list_loan_payments, list_loans,
 };
 use crate::banking::{
     ReconcileStatusRequest, active_paper_reconciliations_for_account, list_statement_lines,
@@ -57,13 +59,13 @@ use crate::pdf::company_branding_from_workspace;
 use crate::purchasing::list_vendor_bills;
 use crate::receipts::list_receipts;
 use crate::reports::{
-    JournalHumanizer, classify_asset_class, classify_liability_class,
-    collect_cash_basis_pnl_lines, compute_cash_basis_income_statement, financial_statements,
-    is_ag_farm_workspace, is_form_4797_account,
+    JournalHumanizer, build_schedule_f_report, build_schedule_f_report_from_is,
+    classify_asset_class, classify_liability_class, collect_cash_basis_pnl_lines,
+    compute_cash_basis_income_statement, financial_statements, is_ag_farm_workspace,
+    is_form_4797_account,
 };
 use crate::tax_payroll::{
-    FuelKind, fuel_tax_credit_summary, list_fuel_purchases, list_payroll_imports,
-    payroll_tax_filing_summary,
+    FuelKind, PayrollImportSummary, fuel_tax_credit_summary, list_fuel_purchases,
 };
 use crate::types::{AccountingBasis, ActionSignOff, fmt_money_2, round_ccy};
 use crate::vault::{BooksWorkspace, sha256_hex};
@@ -186,20 +188,33 @@ pub fn build_accountant_zip_bytes_extended(
     let gl_csv = build_gl_detail_csv(&catalog, &all_entries, &enrich, from, to)?;
     ordered_files.push(("05_general_ledger_detail.csv".into(), gl_csv.into_bytes()));
 
-    // 06. Schedule C Part III / Form 1125-A COGS & Inventory Rollforward.
-    let cogs_csv = build_cogs_rollforward_csv(
-        ws,
-        &catalog,
-        &engine,
-        &stmts.income_statement,
-        &all_entries,
-        from,
-        to,
-    )?;
-    ordered_files.push((
-        "06_cogs_inventory_rollforward.csv".into(),
-        cogs_csv.into_bytes(),
-    ));
+    // 06. Farm profiles export IRS Schedule F (Form 1040); commercial/manufacturing profiles export
+    //     Schedule C Part III / Form 1125-A COGS & Inventory Rollforward.
+    if is_ag_farm {
+        let sf_csv = build_schedule_f_csv(
+            ws,
+            &catalog,
+            &engine,
+            &stmts.income_statement,
+            from,
+            to,
+        )?;
+        ordered_files.push(("06_schedule_f_form_1040.csv".into(), sf_csv.into_bytes()));
+    } else {
+        let cogs_csv = build_cogs_rollforward_csv(
+            ws,
+            &catalog,
+            &engine,
+            &stmts.income_statement,
+            &all_entries,
+            from,
+            to,
+        )?;
+        ordered_files.push((
+            "06_cogs_inventory_rollforward.csv".into(),
+            cogs_csv.into_bytes(),
+        ));
+    }
 
     // 07. 1099-NEC / 1099-MISC Summary.
     let f1099_csv = build_1099_summary_csv(ws, &catalog, &all_entries, &enrich, from, to)?;
@@ -245,14 +260,14 @@ pub fn build_accountant_zip_bytes_extended(
         ));
 
         // 13. IRS Form 941 / Form 943 & H-2A Payroll Summary.
-        let payroll_csv = build_form_943_payroll_csv(ws, to.year())?;
+        let payroll_csv = build_form_943_payroll_csv(ws, from, to)?;
         ordered_files.push((
             "13_form_943_payroll_summary.csv".into(),
             payroll_csv.into_bytes(),
         ));
 
         // 14. Term Loan & Operating LOC Interest & Principal Schedule.
-        let loan_csv = build_loan_loc_interest_csv(ws, to.year())?;
+        let loan_csv = build_loan_loc_interest_csv(ws, from, to)?;
         ordered_files.push((
             "14_loan_loc_interest_schedule.csv".into(),
             loan_csv.into_bytes(),
@@ -1644,6 +1659,166 @@ fn build_cogs_rollforward_csv(
     csv_into_string(wtr)
 }
 
+fn build_schedule_f_csv(
+    ws: &BooksWorkspace,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    engine: &bomcad_finance::FinanceEngine,
+    accrual_is: &bomcad_finance::IncomeStatement,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> ErpResult<String> {
+    let sf_cash = build_schedule_f_report(ws, from, to, AccountingBasis::Cash)?;
+    let sf_accrual = build_schedule_f_report_from_is(
+        accrual_is,
+        AccountingBasis::Accrual,
+        catalog,
+        engine.coa(),
+    );
+
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    wtr.write_record([
+        "part",
+        "line",
+        "irs_reference",
+        "description",
+        "cash_basis_amount",
+        "accrual_basis_amount",
+        "accounts",
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+
+    let join_accounts = |cash_accts: &[crate::reports::ScheduleFAccountDetail],
+                         accr_accts: &[crate::reports::ScheduleFAccountDetail]|
+     -> String {
+        let mut codes: BTreeSet<&str> = BTreeSet::new();
+        for a in cash_accts.iter().chain(accr_accts.iter()) {
+            codes.insert(a.account_code.as_str());
+        }
+        codes.into_iter().collect::<Vec<_>>().join(";")
+    };
+
+    for (cash_line, accr_line) in sf_cash
+        .part_i_income
+        .iter()
+        .zip(sf_accrual.part_i_income.iter())
+    {
+        wtr.write_record([
+            "Part I",
+            cash_line.line.as_str(),
+            cash_line.irs_reference.as_str(),
+            cash_line.label.as_str(),
+            &fmt_money_2(cash_line.amount),
+            &fmt_money_2(accr_line.amount),
+            &join_accounts(&cash_line.accounts, &accr_line.accounts),
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+    wtr.write_record([
+        "Part I Summary",
+        "9",
+        "Schedule F Line 9",
+        "Gross farm income",
+        &fmt_money_2(sf_cash.gross_farm_income_line_9),
+        &fmt_money_2(sf_accrual.gross_farm_income_line_9),
+        "",
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+
+    for (cash_line, accr_line) in sf_cash
+        .part_ii_expenses
+        .iter()
+        .zip(sf_accrual.part_ii_expenses.iter())
+    {
+        wtr.write_record([
+            "Part II",
+            cash_line.line.as_str(),
+            cash_line.irs_reference.as_str(),
+            cash_line.label.as_str(),
+            &fmt_money_2(cash_line.amount),
+            &fmt_money_2(accr_line.amount),
+            &join_accounts(&cash_line.accounts, &accr_line.accounts),
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+    wtr.write_record([
+        "Part II Summary",
+        "33",
+        "Schedule F Line 33",
+        "Total farm expenses",
+        &fmt_money_2(sf_cash.total_farm_expenses_line_33),
+        &fmt_money_2(sf_accrual.total_farm_expenses_line_33),
+        "",
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    wtr.write_record([
+        "Part II Summary",
+        "34",
+        "Schedule F Line 34",
+        "Net farm profit or (loss)",
+        &fmt_money_2(sf_cash.net_farm_profit_line_34),
+        &fmt_money_2(sf_accrual.net_farm_profit_line_34),
+        "",
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+
+    let mut f4797_codes: BTreeMap<AccountCode, (String, String, Decimal, Decimal)> =
+        BTreeMap::new();
+    for row in &sf_cash.form_4797_part_i_iii {
+        f4797_codes.insert(
+            row.account_code.clone(),
+            (
+                row.form_part.clone(),
+                row.account_name.clone(),
+                row.net_amount,
+                Decimal::ZERO,
+            ),
+        );
+    }
+    for row in &sf_accrual.form_4797_part_i_iii {
+        let entry = f4797_codes.entry(row.account_code.clone()).or_insert((
+            row.form_part.clone(),
+            row.account_name.clone(),
+            Decimal::ZERO,
+            Decimal::ZERO,
+        ));
+        entry.3 = row.net_amount;
+    }
+    for (code, (part, name, cash_amt, accr_amt)) in f4797_codes {
+        wtr.write_record([
+            "Form 4797",
+            code.as_str(),
+            part.as_str(),
+            name.as_str(),
+            &fmt_money_2(cash_amt),
+            &fmt_money_2(accr_amt),
+            code.as_str(),
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+    wtr.write_record([
+        "Form 4797 Summary",
+        "4797",
+        "Form 4797",
+        "Net Form 4797 dispositions (not subject to self-employment tax)",
+        &fmt_money_2(sf_cash.form_4797_net_total),
+        &fmt_money_2(sf_accrual.form_4797_net_total),
+        "",
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    wtr.write_record([
+        "Summary",
+        "COMPREHENSIVE",
+        "Schedule F + Form 4797",
+        "Total comprehensive net income",
+        &fmt_money_2(sf_cash.total_comprehensive_net_income),
+        &fmt_money_2(sf_accrual.total_comprehensive_net_income),
+        "",
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+
+    csv_into_string(wtr)
+}
+
 // =============================================================================
 // 07 — 1099-NEC / 1099-MISC Summary CSV
 // =============================================================================
@@ -1698,7 +1873,7 @@ fn build_1099_summary_csv(
         }
     };
 
-    let threshold = Decimal::from(600);
+    let threshold = form_1099_threshold(to.year());
     let mut aggs: BTreeMap<String, Vendor1099Agg> = BTreeMap::new();
     let mut tracked_vendor_ids: BTreeSet<String> = BTreeSet::new();
 
@@ -1755,6 +1930,10 @@ fn build_1099_summary_csv(
 
     let je_by_id: BTreeMap<&str, &JournalEntry> =
         entries.iter().map(|e| (e.id.as_str(), e)).collect();
+    let reversed_je_ids: BTreeSet<&str> = entries
+        .iter()
+        .filter_map(|e| e.reverses_entry_id.as_deref())
+        .collect();
 
     if let Ok(ap_evs) = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
@@ -1766,6 +1945,9 @@ fn build_1099_summary_csv(
             let Some(je_id) = ev.payload.get("journal_entry_id").and_then(|v| v.as_str()) else {
                 continue;
             };
+            if reversed_je_ids.contains(je_id) {
+                continue;
+            }
             let Some(je) = je_by_id.get(je_id) else {
                 continue;
             };
@@ -1846,7 +2028,12 @@ fn build_1099_summary_csv(
     // 3. Also detect direct check/bank/LOC postings to any live `AccountRole::Contractors1099` account
     // (including 6130 Custom Hire, 6245 Cash Rent, 6310 Vet on ag_farm, and 6360 Contractors on SMB).
     for e in entries {
-        if e.posting_date < from || e.posting_date > to || e.id.starts_with("AP-PAY-") {
+        if e.posting_date < from
+            || e.posting_date > to
+            || e.id.starts_with("AP-PAY-")
+            || e.reverses_entry_id.is_some()
+            || reversed_je_ids.contains(e.id.as_str())
+        {
             continue;
         }
         let paid_non_card = e.lines.iter().any(|l| {
@@ -2302,9 +2489,34 @@ fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Str
     csv_into_string(wtr)
 }
 
-fn build_form_943_payroll_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<String> {
-    let summary = payroll_tax_filing_summary(ws, tax_year)?;
-    let batches = list_payroll_imports(ws)?;
+fn build_form_943_payroll_csv(
+    ws: &BooksWorkspace,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> ErpResult<String> {
+    let mut reversed_je_ids: BTreeSet<String> = BTreeSet::new();
+    let rev_events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("journal".to_string()),
+        event_type: Some("journal.reversed".to_string()),
+        ..Default::default()
+    })?;
+    for ev in rev_events {
+        if let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload)
+            && let Some(orig) = je.reverses_entry_id
+        {
+            reversed_je_ids.insert(orig);
+        }
+    }
+
+    let mut pr_events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_payroll".to_string()),
+        event_type: Some("books.payroll_imported".to_string()),
+        ..Default::default()
+    })?;
+    pr_events.sort_by_key(|ev| ev.seq);
+
     let mut wtr = csv::Writer::from_writer(Vec::new());
     wtr.write_record([
         "row_type",
@@ -2320,14 +2532,51 @@ fn build_form_943_payroll_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<S
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
-    for b in batches {
+    let mut form_941_count: usize = 0;
+    let mut form_943_count: usize = 0;
+    let mut total_gross = Decimal::ZERO;
+    let mut total_fica = Decimal::ZERO;
+    let mut total_h2a = Decimal::ZERO;
+    let mut total_emp_tax = Decimal::ZERO;
+    let mut total_withholdings = Decimal::ZERO;
+    let mut total_net = Decimal::ZERO;
+
+    for ev in pr_events {
+        let pay_date = ev.occurred_at.date_naive();
+        if pay_date < from || pay_date > to {
+            continue;
+        }
+        let b: PayrollImportSummary = serde_json::from_value(ev.payload)?;
+        if reversed_je_ids.contains(&b.payroll_journal_id) {
+            continue;
+        }
+        if b.is_agricultural_form_943 || b.payroll_form == "943" {
+            form_943_count += 1;
+        } else {
+            form_941_count += 1;
+        }
+        let fica = if b.total_fica_subject_wages.is_zero()
+            && b.total_h2a_exempt_wages.is_zero()
+            && b.total_gross_wages > Decimal::ZERO
+        {
+            b.total_gross_wages
+        } else {
+            b.total_fica_subject_wages
+        };
+        total_gross += b.total_gross_wages;
+        total_fica += fica;
+        total_h2a += b.total_h2a_exempt_wages;
+        total_emp_tax += b.total_employer_taxes;
+        total_withholdings += b.total_employee_withholdings;
+        total_net += b.total_net_pay;
+
         wtr.write_record([
             "batch",
             &b.batch_id,
             &b.payroll_form,
             &b.provider_name,
             &fmt_money_2(b.total_gross_wages),
-            &fmt_money_2(b.total_fica_subject_wages),
+            &fmt_money_2(fica),
             &fmt_money_2(b.total_h2a_exempt_wages),
             &fmt_money_2(b.total_employer_taxes),
             &fmt_money_2(b.total_employee_withholdings),
@@ -2338,25 +2587,30 @@ fn build_form_943_payroll_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<S
 
     wtr.write_record([
         "annual_total",
-        &format!("TY{tax_year}"),
-        &format!("941:{} / 943:{}", summary.form_941_batch_count, summary.form_943_batch_count),
+        &format!("TY{}", to.year()),
+        &format!("941:{form_941_count} / 943:{form_943_count}"),
         "Annual Filing Summary",
-        &fmt_money_2(summary.total_gross_wages),
-        &fmt_money_2(summary.total_fica_subject_wages),
-        &fmt_money_2(summary.total_h2a_exempt_wages),
-        &fmt_money_2(summary.total_employer_taxes),
-        &fmt_money_2(summary.total_employee_withholdings),
-        &fmt_money_2(summary.total_net_pay),
+        &fmt_money_2(total_gross),
+        &fmt_money_2(total_fica),
+        &fmt_money_2(total_h2a),
+        &fmt_money_2(total_emp_tax),
+        &fmt_money_2(total_withholdings),
+        &fmt_money_2(total_net),
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
     csv_into_string(wtr)
 }
 
-fn build_loan_loc_interest_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<String> {
+fn build_loan_loc_interest_csv(
+    ws: &BooksWorkspace,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> ErpResult<String> {
     let loans = list_loans(ws)?;
-    let draws = list_loan_draws(ws, None, Some(tax_year))?;
-    let payments = list_loan_payments(ws, None, Some(tax_year))?;
+    let all_draws = list_loan_draws(ws, None, None)?;
+    let all_payments = list_loan_payments(ws, None, None)?;
+    let ccy = ws.currency();
 
     let mut wtr = csv::Writer::from_writer(Vec::new());
     wtr.write_record([
@@ -2374,22 +2628,41 @@ fn build_loan_loc_interest_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
-    for loan in loans {
-        let period_draws: Decimal = draws
+    for loan in loans.into_iter().filter(|l| l.origination_date <= to) {
+        let period_draws: Decimal = all_draws
             .iter()
-            .filter(|d| d.loan_id == loan.loan_id)
+            .filter(|d| d.loan_id == loan.loan_id && d.date >= from && d.date <= to)
             .map(|d| d.amount)
             .sum();
-        let period_principal: Decimal = payments
+        let period_principal: Decimal = all_payments
             .iter()
-            .filter(|p| p.loan_id == loan.loan_id)
+            .filter(|p| p.loan_id == loan.loan_id && p.date >= from && p.date <= to)
             .map(|p| p.principal_amount)
             .sum();
-        let period_interest: Decimal = payments
+        let period_interest: Decimal = all_payments
             .iter()
-            .filter(|p| p.loan_id == loan.loan_id)
+            .filter(|p| p.loan_id == loan.loan_id && p.date >= from && p.date <= to)
             .map(|p| p.interest_amount)
             .sum();
+        let cum_draws_to: Decimal = all_draws
+            .iter()
+            .filter(|d| d.loan_id == loan.loan_id && d.date <= to)
+            .map(|d| d.amount)
+            .sum();
+        let cum_principal_to: Decimal = all_payments
+            .iter()
+            .filter(|p| p.loan_id == loan.loan_id && p.date <= to)
+            .map(|p| p.principal_amount)
+            .sum();
+        let ending_principal =
+            round_ccy(loan.original_principal + cum_draws_to - cum_principal_to, ccy)
+                .max(Decimal::ZERO);
+        let status_as_of = if loan.loan_kind == LoanKind::TermLoan && ending_principal.is_zero() {
+            "paid_off"
+        } else {
+            "active"
+        };
+
         wtr.write_record([
             &loan.loan_id,
             &format!("{:?}", loan.loan_kind),
@@ -2403,8 +2676,8 @@ fn build_loan_loc_interest_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<
             &fmt_money_2(period_draws),
             &fmt_money_2(period_principal),
             &fmt_money_2(period_interest),
-            &fmt_money_2(loan.current_principal_balance),
-            &loan.status,
+            &fmt_money_2(ending_principal),
+            status_as_of,
         ])
         .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     }
@@ -2421,9 +2694,94 @@ fn build_grain_tickets_and_contracts_csv(
     from: NaiveDate,
     to: NaiveDate,
 ) -> ErpResult<String> {
-    let tickets = list_grain_tickets(ws, None)?;
-    let contracts = list_grain_contracts(ws)?;
-    let bins = list_grain_bins(ws)?;
+    let all_tickets = list_grain_tickets(ws, None)?;
+    let cutoff_year = to.year();
+
+    let mut contract_events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_ag_grain_contract".to_string()),
+        event_type: Some("books.ag.grain_contract_upserted".to_string()),
+        ..Default::default()
+    })?;
+    contract_events.sort_by_key(|ev| ev.seq);
+    let mut contracts_map: BTreeMap<String, GrainContractRecord> = BTreeMap::new();
+    for ev in contract_events {
+        let rec: GrainContractRecord = serde_json::from_value(ev.payload)?;
+        if rec.crop_year <= cutoff_year && rec.delivery_start <= to {
+            contracts_map.insert(rec.contract_id.clone(), rec);
+        }
+    }
+    for t in all_tickets.iter().filter(|t| t.date <= to) {
+        if let Some(ref cid) = t.contract_id
+            && let Some(c) = contracts_map.get_mut(cid)
+        {
+            c.delivered_bushels = (c.delivered_bushels + t.net_bushels).round_dp(3);
+            c.remaining_bushels = (c.contracted_bushels - c.delivered_bushels)
+                .max(Decimal::ZERO)
+                .round_dp(3);
+            if c.remaining_bushels.is_zero() {
+                c.status = "fulfilled".to_string();
+            } else if c.delivered_bushels > Decimal::ZERO {
+                c.status = "partially_delivered".to_string();
+            }
+        }
+    }
+
+    let dep_events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_ag_grain_bin".to_string()),
+        event_type: Some("books.ag.grain_deposited".to_string()),
+        ..Default::default()
+    })?;
+    struct BinAsOfAcc {
+        bin_id: String,
+        commodity: String,
+        crop_year: i32,
+        deposited: Decimal,
+        sold: Decimal,
+        moist_num: Decimal,
+        moist_den: Decimal,
+    }
+    let mut bins_map: BTreeMap<(String, String, i32), BinAsOfAcc> = BTreeMap::new();
+    for ev in dep_events {
+        let d: GrainBinDepositRecord = serde_json::from_value(ev.payload)?;
+        if d.date > to || d.crop_year > cutoff_year {
+            continue;
+        }
+        let key = (d.bin_id.clone(), d.commodity.clone(), d.crop_year);
+        let acc = bins_map.entry(key).or_insert(BinAsOfAcc {
+            bin_id: d.bin_id,
+            commodity: d.commodity,
+            crop_year: d.crop_year,
+            deposited: Decimal::ZERO,
+            sold: Decimal::ZERO,
+            moist_num: Decimal::ZERO,
+            moist_den: Decimal::ZERO,
+        });
+        acc.deposited += d.net_bushels;
+        if let Some(m) = d.moisture_pct {
+            acc.moist_num += m * d.net_bushels;
+            acc.moist_den += d.net_bushels;
+        }
+    }
+    for t in all_tickets
+        .iter()
+        .filter(|t| t.date <= to && t.crop_year <= cutoff_year)
+    {
+        if let Some(ref bin_id) = t.bin_id {
+            let key = (bin_id.clone(), t.commodity.clone(), t.crop_year);
+            let acc = bins_map.entry(key).or_insert(BinAsOfAcc {
+                bin_id: bin_id.clone(),
+                commodity: t.commodity.clone(),
+                crop_year: t.crop_year,
+                deposited: Decimal::ZERO,
+                sold: Decimal::ZERO,
+                moist_num: Decimal::ZERO,
+                moist_den: Decimal::ZERO,
+            });
+            acc.sold += t.net_bushels;
+        }
+    }
 
     let mut wtr = csv::Writer::from_writer(Vec::new());
     wtr.write_record([
@@ -2452,7 +2810,10 @@ fn build_grain_tickets_and_contracts_csv(
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
-    for t in tickets.into_iter().filter(|t| t.date >= from && t.date <= to) {
+    for t in all_tickets
+        .into_iter()
+        .filter(|t| t.date >= from && t.date <= to && t.crop_year <= cutoff_year)
+    {
         let def_date = t
             .deferred_payment_date
             .map(|d| d.to_string())
@@ -2488,7 +2849,7 @@ fn build_grain_tickets_and_contracts_csv(
         .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     }
 
-    for c in contracts {
+    for c in contracts_map.into_values() {
         let def_date = c
             .deferred_payment_date
             .map(|d| d.to_string())
@@ -2529,11 +2890,15 @@ fn build_grain_tickets_and_contracts_csv(
         .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     }
 
-    for b in bins {
-        let moist_note = b
-            .weighted_moisture_pct
-            .map(|m| format!("Weighted moisture: {m}%"))
-            .unwrap_or_default();
+    for b in bins_map.into_values() {
+        let deposited = b.deposited.round_dp(3);
+        let sold = b.sold.round_dp(3);
+        let on_hand = (b.deposited - b.sold).round_dp(3);
+        let moist_note = if b.moist_den > Decimal::ZERO {
+            format!("Weighted moisture: {}%", (b.moist_num / b.moist_den).round_dp(2))
+        } else {
+            String::new()
+        };
         wtr.write_record([
             "grain_bin",
             &b.bin_id,
@@ -2544,9 +2909,9 @@ fn build_grain_tickets_and_contracts_csv(
             "on_farm_storage",
             "",
             "",
-            &b.total_deposited_bushels.to_string(),
-            &b.total_sold_bushels.to_string(),
-            &b.on_hand_bushels.to_string(),
+            &deposited.to_string(),
+            &sold.to_string(),
+            &on_hand.to_string(),
             "",
             "",
             "",
@@ -2704,7 +3069,27 @@ fn build_ccc_loans_and_mlg_csv(
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
-    for l in loans {
+    for l in loans
+        .into_iter()
+        .filter(|l| l.date <= to && l.crop_year <= to.year())
+    {
+        let retired_to: Decimal = settlements
+            .iter()
+            .filter(|s| s.loan_id == l.loan_id && s.date <= to)
+            .map(|s| s.principal_retired)
+            .sum();
+        let mlg_to: Decimal = settlements
+            .iter()
+            .filter(|s| s.loan_id == l.loan_id && s.date <= to)
+            .map(|s| s.marketing_loan_gain)
+            .sum();
+        let rem_principal =
+            round_ccy(l.principal_amount - retired_to, ws.currency()).max(Decimal::ZERO);
+        let status_as_of = if rem_principal.is_zero() {
+            "settled"
+        } else {
+            "open"
+        };
         let elec_str = format!("{:?}", l.tax_election);
         wtr.write_record([
             "ccc_loan",
@@ -2718,11 +3103,11 @@ fn build_ccc_loans_and_mlg_csv(
             &l.pledged_bushels.to_string(),
             &l.loan_rate_per_bushel.to_string(),
             &fmt_money_2(l.principal_amount),
-            &fmt_money_2(l.remaining_principal),
+            &fmt_money_2(rem_principal),
             "0.00",
             "0.00",
-            &fmt_money_2(l.total_marketing_loan_gain),
-            &l.status,
+            &fmt_money_2(mlg_to),
+            status_as_of,
             &l.origination_journal_id,
             l.enterprise_tag.as_deref().unwrap_or(""),
             &l.notes,
@@ -3893,14 +4278,16 @@ mod tests {
         assert!(gl.contains(",1042,"));
         assert!(gl.contains("corn_2026"));
 
-        // Verify COGS Rollforward CSV exists with Form 1125-A lines.
-        let cogs = String::from_utf8(read_zip_entry(&mut archive, "06_cogs_inventory_rollforward.csv")).unwrap();
-        assert!(cogs.contains("Form 1125-A Line 1"));
+        // On ag_farm, slot 06 carries IRS Schedule F (Form 1040) and omits Schedule C COGS rollforward.
+        assert!(archive.by_name("06_cogs_inventory_rollforward.csv").is_err());
+        let sf_csv = String::from_utf8(read_zip_entry(&mut archive, "06_schedule_f_form_1040.csv")).unwrap();
+        assert!(sf_csv.contains("Schedule F Line 9"));
+        assert!(sf_csv.contains("Schedule F Line 34"));
 
-        // Verify 1099 Summary flags Bob's Fencing ($850 >= $600 -> filing_required=true)!
+        // Verify 1099 Summary applies the $2,000 threshold for tax year 2026 ($850 -> filing_required=false).
         let f1099 = String::from_utf8(read_zip_entry(&mut archive, "07_1099_summary.csv")).unwrap();
         assert!(f1099.contains("Bob's Fencing & Welding"));
-        assert!(f1099.contains("850.00,600.00,true"));
+        assert!(f1099.contains("850.00,2000.00,false"));
 
         // Verify Fixed Assets CSV shows $50,000 cost basis.
         let fa = String::from_utf8(read_zip_entry(&mut archive, "08_fixed_assets_depreciation.csv")).unwrap();
@@ -3971,6 +4358,13 @@ mod tests {
         )
         .expect("extended non-farm accountant zip");
         assert_eq!(ext_smb.files.len(), 15);
+        let mut smb_archive = ZipArchive::new(Cursor::new(ext_smb.zip_bytes.as_slice())).unwrap();
+        let smb_cogs = String::from_utf8(read_zip_entry(
+            &mut smb_archive,
+            "06_cogs_inventory_rollforward.csv",
+        ))
+        .unwrap();
+        assert!(smb_cogs.contains("Form 1125-A Line 1"));
         let ext = build_accountant_zip_bytes_extended(
             &ws,
             nd(2026, 1, 1),
@@ -4318,15 +4712,456 @@ mod tests {
         assert!(bs_csv.contains("Liability,2510,Farm Credit Operating LOC,Liability,5000.00,current"), "{bs_csv}");
         assert!(bs_csv.contains("Liability,2520,Combine & Machinery Term Loan,Liability,50000.00,long_term"), "{bs_csv}");
 
-        // Verify 07_1099_summary.csv includes 6310 Vet ("Prairie Vet Clinic", $1,500 >= $600 -> filing_required=true)!
+        // Verify 07_1099_summary.csv includes 6310 Vet ("Prairie Vet Clinic") with the 2026 $2,000 threshold.
         let f1099_csv = String::from_utf8(read_zip_entry(&mut archive, "07_1099_summary.csv")).unwrap();
         assert!(f1099_csv.contains("Prairie Vet Clinic"), "{f1099_csv}");
-        assert!(f1099_csv.contains("1500.00,600.00,true"), "{f1099_csv}");
+        assert!(f1099_csv.contains("1500.00,2000.00,false"), "{f1099_csv}");
 
         // Verify 12_form_4136_fuel_credit.csv emits identical canonical fuel_kind labels on purchase & summary rows!
         let fuel_csv = String::from_utf8(read_zip_entry(&mut archive, "12_form_4136_fuel_credit.csv")).unwrap();
         assert!(fuel_csv.contains("purchase,2026-06-15,FUEL-SSOT-1,Heartland Co-op,Undyed Off-Highway Diesel"), "{fuel_csv}");
         assert!(fuel_csv.contains("summary,2026-12-31,undyed_off_road_diesel,Undyed Off-Highway Diesel (Form 4136 Creditable),Undyed Off-Highway Diesel"), "{fuel_csv}");
         assert!(!fuel_csv.contains("UndyedOffRoadDiesel"), "{fuel_csv}");
+    }
+
+    #[test]
+    fn ag_farm_2025_cpa_zip_enforces_tax_year_cutoffs_includes_schedule_f_and_threshold_by_year() {
+        use std::sync::Arc;
+        use bomcad_erp_core::{CompanyCode, Currency};
+        use bomcad_master::MasterStore;
+        use bomcad_platform_db::TenantDb;
+        use crate::ag_domain::{
+            GrainBinDepositRequest, GrainContractKind, RecordGrainScaleTicketRequest,
+            UpsertGrainContractRequest, record_grain_bin_deposit, record_grain_scale_ticket,
+            upsert_grain_contract,
+        };
+        use crate::assets_loans::{
+            PaymentFrequency, RecordLoanPaymentRequest, RegisterLoanRequest, record_loan_payment,
+            register_loan,
+        };
+        use crate::tax_payroll::{
+            PayrollLineV2Input, PayrollRegisterImportV2Request, import_payroll_register_v2,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("CUTOFF-FARM");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company.clone(),
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        let owner = ActionSignOff::owner_confirmed("jerry");
+        let engine = build_finance_engine(&ws).unwrap();
+        let actor = owner.require_confirmed(&company, "test.cutoff").unwrap();
+
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "OPEN-2025".into(),
+                    company: company.clone(),
+                    posting_date: nd(2025, 1, 1),
+                    document_date: nd(2025, 1, 1),
+                    period: FiscalPeriod::from_date(nd(2025, 1, 1)),
+                    reference: "OPEN:2025".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("1100", dec("200000.00"), Currency::USD, "Checking"),
+                        JournalLine::credit("3000", dec("200000.00"), Currency::USD, "Equity"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+
+        // 1. Loans: 2025 term loan with 2025 and 2026 payments, plus a 2026 loan ($67,031.75).
+        register_loan(
+            &ws,
+            RegisterLoanRequest {
+                loan_id: "LOAN-2025".into(),
+                loan_kind: LoanKind::TermLoan,
+                lender_name: "Heartland Ag Bank".into(),
+                liability_account: Some("2520".into()),
+                original_principal: dec("50000.00"),
+                credit_limit: None,
+                apr_percent: dec("6.00"),
+                origination_date: nd(2025, 2, 1),
+                maturity_date: nd(2030, 2, 1),
+                payment_frequency: PaymentFrequency::Annual,
+                term_periods: Some(5),
+                proceeds_account: Some("1500".into()),
+                enterprise_tag: None,
+                notes: "2025 planter loan".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        record_loan_payment(
+            &ws,
+            RecordLoanPaymentRequest {
+                payment_id: "LP-2025-1".into(),
+                loan_id: "LOAN-2025".into(),
+                date: nd(2025, 12, 15),
+                total_payment: Some(dec("12500.00")),
+                principal_amount: Some(dec("10000.00")),
+                interest_amount: Some(dec("2500.00")),
+                use_actual_365_interest: false,
+                pay_from_account: "1100".into(),
+                memo: "2025 annual payment".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        record_loan_payment(
+            &ws,
+            RecordLoanPaymentRequest {
+                payment_id: "LP-2026-1".into(),
+                loan_id: "LOAN-2025".into(),
+                date: nd(2026, 3, 10),
+                total_payment: Some(dec("6200.00")),
+                principal_amount: Some(dec("5000.00")),
+                interest_amount: Some(dec("1200.00")),
+                use_actual_365_interest: false,
+                pay_from_account: "1100".into(),
+                memo: "2026 payment".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        register_loan(
+            &ws,
+            RegisterLoanRequest {
+                loan_id: "LOAN-2026-NEW".into(),
+                loan_kind: LoanKind::TermLoan,
+                lender_name: "Prairie Credit".into(),
+                liability_account: Some("2520".into()),
+                original_principal: dec("67031.75"),
+                credit_limit: None,
+                apr_percent: dec("6.50"),
+                origination_date: nd(2026, 2, 15),
+                maturity_date: nd(2031, 2, 15),
+                payment_frequency: PaymentFrequency::Annual,
+                term_periods: Some(5),
+                proceeds_account: Some("1500".into()),
+                enterprise_tag: None,
+                notes: "2026 tractor loan".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        // 2. Grain bins, contracts, and tickets spanning 2025 and 2026.
+        record_grain_bin_deposit(
+            &ws,
+            GrainBinDepositRequest {
+                deposit_id: "DEP-2025-B1".into(),
+                date: nd(2025, 10, 20),
+                bin_id: "BIN-1".into(),
+                commodity: "corn".into(),
+                crop_year: 2025,
+                gross_bushels: dec("20000"),
+                moisture_pct: Some(dec("15.5")),
+                shrink_bushels: dec("0"),
+                net_bushels: Some(dec("20000")),
+                field_tract: None,
+                enterprise_tag: Some("CORN-2025".into()),
+                notes: "2025 harvest".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        record_grain_bin_deposit(
+            &ws,
+            GrainBinDepositRequest {
+                deposit_id: "DEP-2026-B2".into(),
+                date: nd(2026, 10, 25),
+                bin_id: "BIN-2".into(),
+                commodity: "corn".into(),
+                crop_year: 2026,
+                gross_bushels: dec("18000"),
+                moisture_pct: Some(dec("16.0")),
+                shrink_bushels: dec("0"),
+                net_bushels: Some(dec("18000")),
+                field_tract: None,
+                enterprise_tag: Some("CORN-2026".into()),
+                notes: "2026 harvest".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        upsert_grain_contract(
+            &ws,
+            UpsertGrainContractRequest {
+                contract_id: "CTR-2025-01".into(),
+                buyer_name: "Heartland Elevator".into(),
+                commodity: "corn".into(),
+                crop_year: 2025,
+                contract_kind: GrainContractKind::CashForward,
+                contracted_bushels: dec("10000"),
+                futures_price: None,
+                basis: None,
+                cash_price: Some(dec("4.50")),
+                delivery_start: nd(2025, 11, 1),
+                delivery_end: nd(2026, 3, 31),
+                deferred_payment_date: None,
+                enterprise_tag: Some("CORN-2025".into()),
+                notes: "2025 crop contract".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        upsert_grain_contract(
+            &ws,
+            UpsertGrainContractRequest {
+                contract_id: "CTR-2026-01".into(),
+                buyer_name: "Heartland Elevator".into(),
+                commodity: "corn".into(),
+                crop_year: 2026,
+                contract_kind: GrainContractKind::CashForward,
+                contracted_bushels: dec("12000"),
+                futures_price: None,
+                basis: None,
+                cash_price: Some(dec("4.75")),
+                delivery_start: nd(2026, 11, 1),
+                delivery_end: nd(2026, 12, 31),
+                deferred_payment_date: None,
+                enterprise_tag: Some("CORN-2026".into()),
+                notes: "2026 crop contract".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        record_grain_scale_ticket(
+            &ws,
+            RecordGrainScaleTicketRequest {
+                ticket_id: "TKT-2025-01".into(),
+                date: nd(2025, 11, 15),
+                elevator_customer_id: "C-ELEV".into(),
+                elevator_name: "Heartland Elevator".into(),
+                commodity: "corn".into(),
+                crop_year: 2025,
+                bin_id: Some("BIN-1".into()),
+                contract_id: Some("CTR-2025-01".into()),
+                gross_bushels: dec("5000"),
+                moisture_pct: Some(dec("15.0")),
+                shrink_bushels: dec("0"),
+                net_bushels: Some(dec("5000")),
+                price_per_bushel: dec("4.50"),
+                drying_charge: Decimal::ZERO,
+                storage_charge: Decimal::ZERO,
+                checkoff_assessment: Decimal::ZERO,
+                hauling_deduction: Decimal::ZERO,
+                other_deductions: Decimal::ZERO,
+                deferred_payment_date: None,
+                deposit_account: "1100".into(),
+                revenue_account: Some("4120".into()),
+                deduction_expense_account: None,
+                enterprise_tag: Some("CORN-2025".into()),
+                field_tract: None,
+                notes: "2025 delivery".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        record_grain_scale_ticket(
+            &ws,
+            RecordGrainScaleTicketRequest {
+                ticket_id: "TKT-2026-01".into(),
+                date: nd(2026, 2, 10),
+                elevator_customer_id: "C-ELEV".into(),
+                elevator_name: "Heartland Elevator".into(),
+                commodity: "corn".into(),
+                crop_year: 2025,
+                bin_id: Some("BIN-1".into()),
+                contract_id: Some("CTR-2025-01".into()),
+                gross_bushels: dec("5000"),
+                moisture_pct: Some(dec("15.0")),
+                shrink_bushels: dec("0"),
+                net_bushels: Some(dec("5000")),
+                price_per_bushel: dec("4.50"),
+                drying_charge: Decimal::ZERO,
+                storage_charge: Decimal::ZERO,
+                checkoff_assessment: Decimal::ZERO,
+                hauling_deduction: Decimal::ZERO,
+                other_deductions: Decimal::ZERO,
+                deferred_payment_date: None,
+                deposit_account: "1100".into(),
+                revenue_account: Some("4120".into()),
+                deduction_expense_account: None,
+                enterprise_tag: Some("CORN-2025".into()),
+                field_tract: None,
+                notes: "2026 delivery of 2025 stored corn".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        // 3. Payroll batches in 2025 and 2026.
+        import_payroll_register_v2(
+            &ws,
+            PayrollRegisterImportV2Request {
+                batch_id: "PR-2025-01".into(),
+                provider_name: "Gusto".into(),
+                pay_period_start: nd(2025, 10, 1),
+                pay_period_end: nd(2025, 10, 15),
+                posting_date: nd(2025, 10, 15),
+                bank_account: "1100".into(),
+                lines: vec![PayrollLineV2Input {
+                    cost_center: "FARM".into(),
+                    gross_wages: dec("4000.00"),
+                    employer_taxes: dec("306.00"),
+                    employee_withholdings: dec("600.00"),
+                    net_pay: dec("3400.00"),
+                    is_h2a_exempt: false,
+                    h2a_exempt_wages: None,
+                    enterprise_tag: Some("CORN-2025".into()),
+                }],
+                tax_remittance_date: None,
+                payroll_form: "943".into(),
+                is_agricultural_form_943: true,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        import_payroll_register_v2(
+            &ws,
+            PayrollRegisterImportV2Request {
+                batch_id: "PR-2026-01".into(),
+                provider_name: "Gusto".into(),
+                pay_period_start: nd(2026, 3, 1),
+                pay_period_end: nd(2026, 3, 15),
+                posting_date: nd(2026, 3, 15),
+                bank_account: "1100".into(),
+                lines: vec![PayrollLineV2Input {
+                    cost_center: "FARM".into(),
+                    gross_wages: dec("4500.00"),
+                    employer_taxes: dec("344.25"),
+                    employee_withholdings: dec("700.00"),
+                    net_pay: dec("3800.00"),
+                    is_h2a_exempt: false,
+                    h2a_exempt_wages: None,
+                    enterprise_tag: Some("CORN-2026".into()),
+                }],
+                tax_remittance_date: None,
+                payroll_form: "943".into(),
+                is_agricultural_form_943: true,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        // 4. Direct $1,200 vet payment in 2025 and $1,200 vet payment in 2026 to verify 1099 threshold switch.
+        for (id, dt) in [("JE-VET-2025", nd(2025, 7, 1)), ("JE-VET-2026", nd(2026, 7, 1))] {
+            engine
+                .post_journal(
+                    ws.store(),
+                    &actor,
+                    JournalEntry {
+                        id: id.into(),
+                        company: company.clone(),
+                        posting_date: dt,
+                        document_date: dt,
+                        period: FiscalPeriod::from_date(dt),
+                        reference: id.into(),
+                        source_event_id: None,
+                        reverses_entry_id: None,
+                        lines: vec![
+                            JournalLine::debit("6310", dec("1200.00"), Currency::USD, "Vet work")
+                                .with_dimensions(
+                                    DimensionTags::new().with_custom("payee", "Platte Vet Clinic"),
+                                ),
+                            JournalLine::credit("1100", dec("1200.00"), Currency::USD, "Checking"),
+                        ],
+                        posted_by: actor.id.clone(),
+                    },
+                )
+                .unwrap();
+        }
+
+        // Export 2025 CPA ZIP on ag_farm.
+        let zip_2025 = build_accountant_zip_bytes_extended(
+            &ws,
+            nd(2025, 1, 1),
+            nd(2025, 12, 31),
+            "ag_farm",
+            true,
+        )
+        .expect("build 2025 ag_farm CPA zip");
+        let mut arc_2025 = ZipArchive::new(Cursor::new(zip_2025.zip_bytes.as_slice())).unwrap();
+
+        // Dedicated Schedule F file present; Schedule C COGS rollforward omitted.
+        assert!(arc_2025.by_name("06_cogs_inventory_rollforward.csv").is_err());
+        let sf_2025 = String::from_utf8(read_zip_entry(
+            &mut arc_2025,
+            "06_schedule_f_form_1040.csv",
+        ))
+        .unwrap();
+        assert!(sf_2025.contains("Schedule F Line 9"));
+        assert!(sf_2025.contains("22500.00"), "2025 corn sale in Schedule F: {sf_2025}");
+
+        // 14_loan_loc_interest_schedule.csv excludes LOAN-2026-NEW and keeps LOAN-2025 ending balance at 40,000.00.
+        let loan_2025 = String::from_utf8(read_zip_entry(
+            &mut arc_2025,
+            "14_loan_loc_interest_schedule.csv",
+        ))
+        .unwrap();
+        assert!(loan_2025.contains("LOAN-2025"), "{loan_2025}");
+        assert!(!loan_2025.contains("LOAN-2026-NEW"), "{loan_2025}");
+        assert!(!loan_2025.contains("67031.75"), "{loan_2025}");
+        assert!(
+            loan_2025.contains("10000.00,2500.00,40000.00,active"),
+            "2025 loan schedule must tie to 2025-12-31 principal $40,000.00: {loan_2025}"
+        );
+
+        // 15_grain_tickets_and_contracts.csv excludes 2026 ticket/contract/bin and keeps BIN-1 at 15,000 bu on hand.
+        let grain_2025 = String::from_utf8(read_zip_entry(
+            &mut arc_2025,
+            "15_grain_tickets_and_contracts.csv",
+        ))
+        .unwrap();
+        assert!(grain_2025.contains("TKT-2025-01"), "{grain_2025}");
+        assert!(!grain_2025.contains("TKT-2026-01"), "{grain_2025}");
+        assert!(grain_2025.contains("CTR-2025-01"), "{grain_2025}");
+        assert!(!grain_2025.contains("CTR-2026-01"), "{grain_2025}");
+        assert!(grain_2025.contains("BIN-1"), "{grain_2025}");
+        assert!(!grain_2025.contains("BIN-2"), "{grain_2025}");
+        assert!(grain_2025.contains(",20000,5000,15000,"), "{grain_2025}");
+
+        // 13_form_943_payroll_summary.csv includes only PR-2025-01 and excludes PR-2026-01.
+        let pr_2025 = String::from_utf8(read_zip_entry(
+            &mut arc_2025,
+            "13_form_943_payroll_summary.csv",
+        ))
+        .unwrap();
+        assert!(pr_2025.contains("PR-2025-01"), "{pr_2025}");
+        assert!(!pr_2025.contains("PR-2026-01"), "{pr_2025}");
+
+        // 07_1099_summary.csv uses $600 threshold in 2025 ($1,200 -> true) and $2,000 in 2026 ($1,200 -> false).
+        let f1099_2025 = String::from_utf8(read_zip_entry(&mut arc_2025, "07_1099_summary.csv")).unwrap();
+        assert!(f1099_2025.contains("1200.00,600.00,true"), "{f1099_2025}");
+
+        let zip_2026 = build_accountant_zip_bytes(
+            &ws,
+            nd(2026, 1, 1),
+            nd(2026, 12, 31),
+            "ag_farm",
+        )
+        .expect("build 2026 ag_farm CPA zip");
+        let mut arc_2026 = ZipArchive::new(Cursor::new(zip_2026.zip_bytes.as_slice())).unwrap();
+        let f1099_2026 = String::from_utf8(read_zip_entry(&mut arc_2026, "07_1099_summary.csv")).unwrap();
+        assert!(f1099_2026.contains("1200.00,2000.00,false"), "{f1099_2026}");
     }
 }

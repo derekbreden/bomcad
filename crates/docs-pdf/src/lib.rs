@@ -394,7 +394,7 @@ mod w1_1d_tests {
         let (pages, text) = extract_pdf_streams(pdf);
         assert!(pages >= 1, "{label}: expected >= 1 page");
         assert!(!text.contains("-$0.00"), "{label}: found -$0.00");
-        assert!(!text.contains("($0.00)"), "{label}: found ($0.00)");
+        assert!(!text.contains("\\($0.00\\)"), "{label}: found ($0.00)");
         assert!(!text.contains(", US"), "{label}: found orphan ', US'");
         assert!(!text.contains("local-owner"), "{label}: found 'local-owner'");
         assert!(

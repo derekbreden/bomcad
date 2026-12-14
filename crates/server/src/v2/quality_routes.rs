@@ -17,8 +17,9 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, patch, post, put};
 use bomcad_erp_core::{
-    Actor, CompanyCode, Currency, ErpError, EventEnvelope, EventFilter, EventStore, JournalEntry,
-    LotId, PartId, Permission, PlantId, Qty, Revision, SerialNo, Unit, WbsId, accounts,
+    Actor, CompanyCode, Currency, ErpError, EventEnvelope, EventFilter, EventStore, FiscalPeriod,
+    JournalEntry, JournalLine, LotId, PartId, Permission, PlantId, Qty, Revision, Role, SerialNo,
+    Unit, WbsId, accounts,
 };
 use bomcad_ledger::{
     InventoryClass, LedgerPolicy, LedgerService, MovementRequest, PartValuationConfig, StockBucket,
@@ -33,8 +34,8 @@ use bomcad_quality::{
     AttributeMeasurement, Capa, Capa8dDisciplines, CapaId, Characteristic, CharacteristicKind,
     CorrectiveAction, DigitalCheckEvidence, DigitalCheckKind, Disposition, DispositionDecision,
     EffectivenessVerification, GaugeRecord, InspectionPlan, InspectionPlanId, InspectionRecord,
-    InspectionStage, InspectionVerdict, Ncr, NcrId, NcrSeverity, OpenCapaInput, OpenNcrInput,
-    PassFailVerdict, PhysicalMeasurement, QualityEngine, RecordInspectionInput,
+    InspectionStage, InspectionVerdict, Ncr, NcrId, NcrSeverity, NcrStatus, OpenCapaInput,
+    OpenNcrInput, PassFailVerdict, PhysicalMeasurement, QualityEngine, RecordInspectionInput,
 };
 use chrono::{Duration, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -133,11 +134,29 @@ struct NcrMetaRecord {
     #[serde(default)]
     quarantined_in_stock_ledger: bool,
     #[serde(default)]
+    quarantine_status: Option<String>,
+    #[serde(default)]
+    quarantine_warning: Option<String>,
+    #[serde(default)]
+    quarantined_storage_location: Option<String>,
+    #[serde(default)]
+    quarantined_source_bucket: Option<StockBucket>,
+    #[serde(default)]
+    quarantined_qty: Option<String>,
+    #[serde(default)]
     quarantined_value: Option<String>,
     #[serde(default)]
     gl_journal_entry_id: Option<String>,
     #[serde(default)]
     work_order_quality_hold_placed: bool,
+    #[serde(default)]
+    prior_work_order_status: Option<WorkOrderStatus>,
+    #[serde(default)]
+    quarantine_released: bool,
+    #[serde(default)]
+    disposition_movement_event_id: Option<String>,
+    #[serde(default)]
+    disposition_journal_entry_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -147,6 +166,43 @@ struct CapaMetaRecord {
     linked_eco_id: Option<String>,
     #[serde(default)]
     action_types: BTreeMap<String, String>,
+}
+
+fn enforce_quality_write_role(
+    principal: &bomcad_auth::AuthenticatedPrincipal,
+) -> Result<(), ApiV2Err> {
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "agent tokens are read-only on /api/v2/tenants/* write endpoints; submit a proposal instead",
+        ));
+    }
+    if !principal.actor.has_permission(Permission::ManageQuality) {
+        return Err(ApiV2Err::forbidden(
+            "Quality, inspection, gauge, MRB, and CAPA actions require Quality management permission",
+        ));
+    }
+    Ok(())
+}
+
+fn enforce_capa_verify_close_role(
+    principal: &bomcad_auth::AuthenticatedPrincipal,
+) -> Result<(), ApiV2Err> {
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "Agent tokens cannot verify effectiveness or close a CAPA",
+        ));
+    }
+    let is_qa_or_admin = principal
+        .actor
+        .roles
+        .iter()
+        .any(|r| matches!(r, Role::QualityInspector | Role::Admin));
+    if !is_qa_or_admin {
+        return Err(ApiV2Err::forbidden(
+            "Only a Quality Inspector or Admin can verify effectiveness and close a CAPA",
+        ));
+    }
+    Ok(())
 }
 
 /// Authorizes Quality (`Permission::ManageQuality`: `QualityInspector`, `Engineer`, `Admin`)
@@ -252,6 +308,21 @@ fn load_ncr_meta(
             if meta.quarantined_in_stock_ledger {
                 entry.quarantined_in_stock_ledger = true;
             }
+            if meta.quarantine_status.is_some() {
+                entry.quarantine_status = meta.quarantine_status;
+            }
+            if meta.quarantine_warning.is_some() {
+                entry.quarantine_warning = meta.quarantine_warning;
+            }
+            if meta.quarantined_storage_location.is_some() {
+                entry.quarantined_storage_location = meta.quarantined_storage_location;
+            }
+            if meta.quarantined_source_bucket.is_some() {
+                entry.quarantined_source_bucket = meta.quarantined_source_bucket;
+            }
+            if meta.quarantined_qty.is_some() {
+                entry.quarantined_qty = meta.quarantined_qty;
+            }
             if meta.quarantined_value.is_some() {
                 entry.quarantined_value = meta.quarantined_value;
             }
@@ -260,6 +331,18 @@ fn load_ncr_meta(
             }
             if meta.work_order_quality_hold_placed {
                 entry.work_order_quality_hold_placed = true;
+            }
+            if meta.prior_work_order_status.is_some() {
+                entry.prior_work_order_status = meta.prior_work_order_status;
+            }
+            if meta.quarantine_released {
+                entry.quarantine_released = true;
+            }
+            if meta.disposition_movement_event_id.is_some() {
+                entry.disposition_movement_event_id = meta.disposition_movement_event_id;
+            }
+            if meta.disposition_journal_entry_id.is_some() {
+                entry.disposition_journal_entry_id = meta.disposition_journal_entry_id;
             }
         }
     }
@@ -662,9 +745,32 @@ fn serialize_ncr(ncr: &Ncr, meta: Option<&NcrMetaRecord>) -> Value {
     let work_order_id = meta
         .and_then(|m| m.work_order_id.as_deref())
         .or(ncr.work_order_id.as_deref());
+    let quarantined_in_stock_ledger = meta.map(|m| m.quarantined_in_stock_ledger).unwrap_or(false);
+    let quarantine_status = meta
+        .and_then(|m| m.quarantine_status.as_deref())
+        .unwrap_or(if quarantined_in_stock_ledger {
+            "quarantined"
+        } else {
+            "not_in_stock"
+        });
     let quarantined_value = meta
         .and_then(|m| m.quarantined_value.clone())
-        .unwrap_or_else(|| ncr.total_quarantined_value().amount.to_string());
+        .unwrap_or_else(|| {
+            if quarantined_in_stock_ledger {
+                ncr.total_quarantined_value().amount.to_string()
+            } else {
+                "0".to_string()
+            }
+        });
+    let quarantined_qty = meta
+        .and_then(|m| m.quarantined_qty.clone())
+        .unwrap_or_else(|| {
+            if quarantined_in_stock_ledger {
+                ncr.affected_qty.value.to_string()
+            } else {
+                "0".to_string()
+            }
+        });
     json!({
         "ncr_id": ncr.id.as_str(),
         "id": ncr.id.as_str(),
@@ -690,9 +796,16 @@ fn serialize_ncr(ncr: &Ncr, meta: Option<&NcrMetaRecord>) -> Value {
         "disposition": ncr.disposition,
         "capa_id": ncr.capa_id,
         "linked_eco_id": meta.and_then(|m| m.linked_eco_id.as_deref()),
-        "quarantined_in_stock_ledger": meta.map(|m| m.quarantined_in_stock_ledger).unwrap_or(false),
+        "quarantined_in_stock_ledger": quarantined_in_stock_ledger,
+        "quarantine_status": quarantine_status,
+        "quarantine_warning": meta.and_then(|m| m.quarantine_warning.as_deref()),
+        "quarantined_qty": quarantined_qty,
+        "quarantined_storage_location": meta.and_then(|m| m.quarantined_storage_location.as_deref()),
         "quarantined_value": quarantined_value,
+        "quarantine_released": meta.map(|m| m.quarantine_released).unwrap_or(false),
         "gl_journal_entry_id": meta.and_then(|m| m.gl_journal_entry_id.as_deref()),
+        "disposition_movement_event_id": meta.and_then(|m| m.disposition_movement_event_id.as_deref()),
+        "disposition_journal_entry_id": meta.and_then(|m| m.disposition_journal_entry_id.as_deref()),
         "work_order_quality_hold_placed": meta.map(|m| m.work_order_quality_hold_placed).unwrap_or(false),
     })
 }
@@ -2045,6 +2158,7 @@ async fn post_quality_ncr(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    enforce_quality_write_role(&principal)?;
     let req: CreateNcrBody = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)
@@ -2219,10 +2333,14 @@ async fn post_quality_ncr(
         .map_err(map_quality_err)?;
 
     // Physically quarantine matching unrestricted/Q-stock in StockLedger via SAP 322 (`stock.quarantined`)
-    // so quarantined units cannot be picked or shipped.
+    // so quarantined units cannot be picked or shipped. GL 1340 posts only when StockLedger moves stock.
     let mut quarantined_in_stock_ledger = false;
     let mut posted_journal_entry: Option<JournalEntry> = None;
-    let mut quarantined_value = out.ncr.total_quarantined_value().amount;
+    let mut quarantined_value = Decimal::ZERO;
+    let mut quarantined_qty = Decimal::ZERO;
+    let mut quarantined_storage_location: Option<String> = None;
+    let mut quarantined_source_bucket: Option<StockBucket> = None;
+    let mut quarantine_failure_reason: Option<String> = None;
 
     if let Ok(stock_ledger) = StockLedger::project(db.as_ref(), &company) {
         let requested_sloc = req
@@ -2294,31 +2412,51 @@ async fn post_quality_ncr(
                 out.ncr.description
             ));
             let sys_actor = Actor::system_admin(principal.actor.id.clone());
-            if let Ok(mvt_res) =
-                LedgerService::post_movement(db.as_ref(), &sys_actor, &policy, mvt)
-            {
-                quarantined_in_stock_ledger = true;
-                if mvt_res.total_value.amount > Decimal::ZERO {
+            match LedgerService::post_movement(db.as_ref(), &sys_actor, &policy, mvt) {
+                Ok(mvt_res) => {
+                    quarantined_in_stock_ledger = true;
+                    quarantined_qty = qty_val;
                     quarantined_value = mvt_res.total_value.amount;
+                    quarantined_storage_location =
+                        Some(pos.key.storage_location.as_str().to_string());
+                    quarantined_source_bucket = Some(pos.key.bucket.clone());
+                    posted_journal_entry = mvt_res.journal_entry;
                 }
-                posted_journal_entry = mvt_res.journal_entry;
+                Err(err) => {
+                    quarantine_failure_reason = Some(err.to_string());
+                }
             }
         }
     }
 
-    // Post QualityEngine's balanced DR 1340 / CR source_inventory_account JE only when
-    // LedgerService::post_movement did not already post the DR 1340 movement JE.
-    if posted_journal_entry.is_none()
-        && let Some(ref je) = out.journal_entry
-    {
-        append_journal_entry(&db, &principal.actor.id, Some(&plant), je)?;
-        posted_journal_entry = Some(je.clone());
-    }
+    let (quarantine_status, quarantine_warning) = if quarantined_in_stock_ledger {
+        ("quarantined".to_string(), None)
+    } else {
+        let lot_clause = out
+            .ncr
+            .lot_id
+            .as_ref()
+            .map(|l| format!(" (lot '{}')", l.as_str()))
+            .unwrap_or_default();
+        let detail = quarantine_failure_reason
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        (
+            "not_in_stock".to_string(),
+            Some(format!(
+                "No unrestricted shelf stock of '{}'{lot_clause} was available for {} {}; no physical quarantine transfer or GL 1340 entry was posted{detail}.",
+                out.ncr.part_id.as_str(),
+                qty_val,
+                unit,
+            )),
+        )
+    };
 
     // Place linked open WorkOrder on Quality Hold (`WorkOrderStatus::OnHold`) and emit audit event.
     let mut wo_quality_hold_placed = false;
+    let mut prior_work_order_status: Option<WorkOrderStatus> = None;
     if let Some(ref wo_id) = resolved_work_order_id {
-        let (placed, held_plant) = db
+        let (placed, held_plant, prev_status) = db
             .with_writer_tx(|tx| {
                 if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, wo_id)?
                     && stored.data.company == company
@@ -2329,16 +2467,21 @@ async fn post_quality_ncr(
                             | WorkOrderStatus::Cancelled
                     )
                 {
-                    stored.data.status = WorkOrderStatus::OnHold;
-                    let _ = MasterStore::update(tx, &stored.data, stored.version)?;
-                    return Ok((true, Some(stored.data.plant_id.clone())));
+                    let prev = stored.data.status;
+                    let captured_prev = (prev != WorkOrderStatus::OnHold).then_some(prev);
+                    if prev != WorkOrderStatus::OnHold {
+                        stored.data.status = WorkOrderStatus::OnHold;
+                        let _ = MasterStore::update(tx, &stored.data, stored.version)?;
+                    }
+                    return Ok((true, Some(stored.data.plant_id.clone()), captured_prev));
                 }
-                Ok((false, None))
+                Ok((false, None, None))
             })
             .map_err(map_erp_err_v2)?;
 
         if placed {
             wo_quality_hold_placed = true;
+            prior_work_order_status = prev_status;
             let hold_env = EventEnvelope::new(
                 company.clone(),
                 held_plant.or_else(|| Some(plant.clone())),
@@ -2354,6 +2497,7 @@ async fn post_quality_ncr(
                     "severity": out.ncr.severity,
                     "reason": out.ncr.description,
                     "quality_hold": true,
+                    "prior_status": prior_work_order_status,
                     "placed_by": principal.actor.id,
                     "placed_at": opened_at.to_string(),
                 }),
@@ -2378,28 +2522,31 @@ async fn post_quality_ncr(
         work_order_id: resolved_work_order_id,
         linked_eco_id: None,
         quarantined_in_stock_ledger,
+        quarantine_status: Some(quarantine_status.clone()),
+        quarantine_warning: quarantine_warning.clone(),
+        quarantined_storage_location,
+        quarantined_source_bucket,
+        quarantined_qty: Some(quarantined_qty.to_string()),
         quarantined_value: Some(quarantined_value.to_string()),
         gl_journal_entry_id: gl_journal_entry_id.clone(),
         work_order_quality_hold_placed: wo_quality_hold_placed,
+        prior_work_order_status,
+        quarantine_released: false,
+        disposition_movement_event_id: None,
+        disposition_journal_entry_id: None,
     };
-    if meta.work_order_id.is_some()
-        || meta.quarantined_in_stock_ledger
-        || meta.gl_journal_entry_id.is_some()
-        || meta.work_order_quality_hold_placed
-    {
-        let meta_env = EventEnvelope::new(
-            company.clone(),
-            Some(plant.clone()),
-            &principal.actor.id,
-            QUALITY_WRITER_ID,
-            "ncr",
-            ncr_id.as_str(),
-            EVENT_NCR_META,
-            serde_json::to_value(&meta)
-                .map_err(|e| ApiV2Err::internal(format!("serializing NCR meta: {e}")))?,
-        );
-        db.append(&[meta_env]).map_err(map_erp_err_v2)?;
-    }
+    let meta_env = EventEnvelope::new(
+        company.clone(),
+        Some(plant.clone()),
+        &principal.actor.id,
+        QUALITY_WRITER_ID,
+        "ncr",
+        ncr_id.as_str(),
+        EVENT_NCR_META,
+        serde_json::to_value(&meta)
+            .map_err(|e| ApiV2Err::internal(format!("serializing NCR meta: {e}")))?,
+    );
+    db.append(&[meta_env]).map_err(map_erp_err_v2)?;
 
     state.publish_tenant_event(
         &tenant,
@@ -2410,6 +2557,7 @@ async fn post_quality_ncr(
             "part_id": out.ncr.part_id.as_str(),
             "severity": out.ncr.severity,
             "quarantined_in_stock_ledger": quarantined_in_stock_ledger,
+            "quarantine_status": quarantine_status,
             "work_order_quality_hold_placed": wo_quality_hold_placed,
             "actor": principal.actor.id,
         }),
@@ -2419,6 +2567,9 @@ async fn post_quality_ncr(
         "ncr": serialize_ncr(&out.ncr, Some(&meta)),
         "journal_entry": posted_journal_entry,
         "quarantined_in_stock_ledger": quarantined_in_stock_ledger,
+        "quarantine_status": quarantine_status,
+        "quarantine_warning": quarantine_warning,
+        "quarantined_qty": quarantined_qty.to_string(),
         "quarantined_value": quarantined_value.to_string(),
         "gl_journal_entry_id": gl_journal_entry_id,
         "work_order_quality_hold_placed": wo_quality_hold_placed,
@@ -2901,6 +3052,7 @@ async fn post_quality_ncr_disposition(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    enforce_quality_write_role(&principal)?;
     let req: DispositionNcrBody = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)
@@ -2953,20 +3105,403 @@ async fn post_quality_ncr_disposition(
         decided_at,
         rationale,
         concession_approver,
-        rework_routing_id,
-        vendor_rma_ref,
+        rework_routing_id: rework_routing_id.clone(),
+        vendor_rma_ref: vendor_rma_ref.clone(),
         financial_impact: None,
     };
+
+    let mut ncr_meta = load_ncr_meta(&db, &company)?;
+    let existing_meta = ncr_meta.get(existing.id.as_str()).cloned();
 
     let out = qe
         .disposition_ncr(db.as_ref(), &qe_actor, &ncr_id, decision)
         .map_err(map_quality_err)?;
 
-    if let Some(ref je) = out.journal_entry {
-        append_journal_entry(&db, &principal.actor.id, Some(&out.ncr.plant), je)?;
+    let linked_work_order_id = existing_meta
+        .as_ref()
+        .and_then(|m| m.work_order_id.clone())
+        .or_else(|| out.ncr.work_order_id.clone());
+    let quarantined_qty_num = existing_meta
+        .as_ref()
+        .and_then(|m| m.quarantined_qty.as_deref())
+        .and_then(|s| s.parse::<Decimal>().ok())
+        .unwrap_or_else(|| {
+            if existing_meta
+                .as_ref()
+                .is_some_and(|m| m.quarantined_in_stock_ledger)
+            {
+                out.ncr.affected_qty.value
+            } else {
+                Decimal::ZERO
+            }
+        });
+    let has_physical_quarantine = existing_meta
+        .as_ref()
+        .is_some_and(|m| m.quarantined_in_stock_ledger && !m.quarantine_released)
+        && quarantined_qty_num > Decimal::ZERO;
+
+    let mut quarantine_released = false;
+    let mut disposition_movement_event_id: Option<String> = None;
+    let mut posted_disposition_je: Option<JournalEntry> = None;
+    let mut next_quarantine_status: Option<String> = None;
+
+    if has_physical_quarantine
+        && let Ok(stock_ledger) = StockLedger::project(db.as_ref(), &company)
+    {
+        let saved_sloc = existing_meta
+            .as_ref()
+            .and_then(|m| m.quarantined_storage_location.as_deref());
+        let matched_q_pos = stock_ledger
+            .positions()
+            .filter(|p| {
+                p.key.company == company
+                    && p.key.plant == out.ncr.plant
+                    && p.key.part_id == out.ncr.part_id
+                    && matches!(p.key.bucket, StockBucket::Quarantine)
+                    && match out.ncr.lot_id.as_ref() {
+                        Some(lot) => p.key.lot_id.as_ref() == Some(lot),
+                        None => true,
+                    }
+                    && match out.ncr.serial_no.as_ref() {
+                        Some(sn) => p.key.serial_no.as_ref() == Some(sn),
+                        None => p.key.serial_no.is_none(),
+                    }
+                    && p.on_hand > Decimal::ZERO
+            })
+            .min_by_key(|p| {
+                let sloc_rank = if saved_sloc.is_some_and(|s| p.key.storage_location.as_str() == s)
+                {
+                    0u8
+                } else {
+                    1u8
+                };
+                let qty_rank = if p.on_hand >= quarantined_qty_num { 0u8 } else { 1u8 };
+                (sloc_rank, qty_rank, p.key.storage_location.as_str().to_string())
+            })
+            .cloned();
+
+        if let Some(pos) = matched_q_pos {
+            let policy = build_quality_ledger_policy(
+                &db,
+                &company,
+                Some((
+                    &out.ncr.part_id,
+                    pos.base_unit,
+                    pos.valuation_method,
+                    pos.inventory_class,
+                )),
+            )?;
+            let movement_date = decided_at.max(out.ncr.opened_at);
+            let move_qty = Qty::new(quarantined_qty_num, out.ncr.affected_qty.unit);
+            let restore_bucket = existing_meta
+                .as_ref()
+                .and_then(|m| m.quarantined_source_bucket.clone())
+                .unwrap_or(StockBucket::Unrestricted);
+            let sys_actor = Actor::system_admin(principal.actor.id.clone());
+
+            match disposition {
+                Disposition::UseAsIs => {
+                    let mut mvt = MovementRequest::release_from_quarantine(
+                        company.clone(),
+                        out.ncr.plant.clone(),
+                        pos.key.storage_location.clone(),
+                        out.ncr.part_id.clone(),
+                        move_qty,
+                        movement_date,
+                        out.ncr.id.as_str(),
+                    );
+                    mvt.dest_bucket = Some(restore_bucket);
+                    mvt.lot_id = pos.key.lot_id.clone();
+                    mvt.serial_no = pos.key.serial_no.clone();
+                    mvt.wbs_id = out.ncr.wbs_id.clone();
+                    mvt.order_id = linked_work_order_id.clone();
+                    mvt.reason = Some(format!(
+                        "MRB UseAsIs release for NCR {}",
+                        out.ncr.id.as_str()
+                    ));
+                    let res = LedgerService::post_movement(db.as_ref(), &sys_actor, &policy, mvt)
+                        .map_err(map_erp_err_v2)?;
+                    quarantine_released = true;
+                    disposition_movement_event_id = Some(res.stock_event_id.to_string());
+                    posted_disposition_je = res.journal_entry;
+                    next_quarantine_status = Some("released".to_string());
+                }
+                Disposition::Scrap => {
+                    let mut mvt = MovementRequest::scrap(
+                        company.clone(),
+                        out.ncr.plant.clone(),
+                        pos.key.storage_location.clone(),
+                        out.ncr.part_id.clone(),
+                        move_qty,
+                        movement_date,
+                        out.ncr.id.as_str(),
+                    );
+                    mvt.bucket = StockBucket::Quarantine;
+                    mvt.lot_id = pos.key.lot_id.clone();
+                    mvt.serial_no = pos.key.serial_no.clone();
+                    mvt.wbs_id = out.ncr.wbs_id.clone();
+                    mvt.order_id = linked_work_order_id.clone();
+                    mvt.reason = Some(format!(
+                        "MRB Scrap write-off for NCR {}",
+                        out.ncr.id.as_str()
+                    ));
+                    let res = LedgerService::post_movement(db.as_ref(), &sys_actor, &policy, mvt)
+                        .map_err(map_erp_err_v2)?;
+                    quarantine_released = true;
+                    disposition_movement_event_id = Some(res.stock_event_id.to_string());
+                    posted_disposition_je = res.journal_entry;
+                    next_quarantine_status = Some("scrapped".to_string());
+                }
+                Disposition::ReturnToVendor => {
+                    let rma_ref = vendor_rma_ref
+                        .clone()
+                        .unwrap_or_else(|| format!("RMA-{}", out.ncr.id.as_str()));
+                    let mut mvt = MovementRequest::scrap(
+                        company.clone(),
+                        out.ncr.plant.clone(),
+                        pos.key.storage_location.clone(),
+                        out.ncr.part_id.clone(),
+                        move_qty,
+                        movement_date,
+                        rma_ref.clone(),
+                    );
+                    mvt.bucket = StockBucket::Quarantine;
+                    mvt.lot_id = pos.key.lot_id.clone();
+                    mvt.serial_no = pos.key.serial_no.clone();
+                    mvt.wbs_id = out.ncr.wbs_id.clone();
+                    mvt.order_id = linked_work_order_id.clone();
+                    mvt.reason = Some(format!(
+                        "MRB ReturnToVendor ({rma_ref}) for NCR {}",
+                        out.ncr.id.as_str()
+                    ));
+                    let res = LedgerService::post_movement(db.as_ref(), &sys_actor, &policy, mvt)
+                        .map_err(map_erp_err_v2)?;
+                    quarantine_released = true;
+                    disposition_movement_event_id = Some(res.stock_event_id.to_string());
+                    next_quarantine_status = Some("returned_to_vendor".to_string());
+
+                    if res.total_value.amount > Decimal::ZERO {
+                        let reclass_seq = db
+                            .next_sequence(&format!("JE-RTV-{}", company.as_str()))
+                            .map_err(map_erp_err_v2)?;
+                        let reclass_je = JournalEntry {
+                            id: format!("JE-RTV-{}-{reclass_seq:04}", out.ncr.id.as_str()),
+                            company: company.clone(),
+                            posting_date: movement_date,
+                            document_date: movement_date,
+                            period: FiscalPeriod::from_date(movement_date),
+                            reference: rma_ref.clone(),
+                            source_event_id: Some(res.stock_event_id),
+                            reverses_entry_id: None,
+                            lines: vec![
+                                JournalLine::debit(
+                                    accounts::GR_IR_CLEARING,
+                                    res.total_value.amount,
+                                    res.total_value.currency,
+                                    format!(
+                                        "MRB ReturnToVendor {rma_ref} claim for NCR {}",
+                                        out.ncr.id.as_str()
+                                    ),
+                                )
+                                .with_wbs(out.ncr.wbs_id.clone())
+                                .with_part(Some(out.ncr.part_id.clone()), pos.key.lot_id.clone()),
+                                JournalLine::credit(
+                                    accounts::SCRAP_CYCLE_VARIANCE,
+                                    res.total_value.amount,
+                                    res.total_value.currency,
+                                    format!(
+                                        "Reclassify RTV {rma_ref} out of scrap variance ({})",
+                                        out.ncr.id.as_str()
+                                    ),
+                                )
+                                .with_wbs(out.ncr.wbs_id.clone())
+                                .with_part(Some(out.ncr.part_id.clone()), pos.key.lot_id.clone()),
+                            ],
+                            posted_by: principal.actor.id.clone(),
+                        };
+                        append_journal_entry(
+                            &db,
+                            &principal.actor.id,
+                            Some(&out.ncr.plant),
+                            &reclass_je,
+                        )?;
+                        posted_disposition_je = Some(reclass_je);
+                    } else {
+                        posted_disposition_je = res.journal_entry;
+                    }
+                }
+                Disposition::Rework => {
+                    let mut rel_mvt = MovementRequest::release_from_quarantine(
+                        company.clone(),
+                        out.ncr.plant.clone(),
+                        pos.key.storage_location.clone(),
+                        out.ncr.part_id.clone(),
+                        move_qty,
+                        movement_date,
+                        out.ncr.id.as_str(),
+                    );
+                    rel_mvt.dest_bucket = Some(restore_bucket.clone());
+                    rel_mvt.lot_id = pos.key.lot_id.clone();
+                    rel_mvt.serial_no = pos.key.serial_no.clone();
+                    rel_mvt.wbs_id = out.ncr.wbs_id.clone();
+                    rel_mvt.order_id = linked_work_order_id.clone();
+                    rel_mvt.reason = Some(format!(
+                        "MRB Rework release from quarantine for NCR {}",
+                        out.ncr.id.as_str()
+                    ));
+                    let _ = LedgerService::post_movement(db.as_ref(), &sys_actor, &policy, rel_mvt)
+                        .map_err(map_erp_err_v2)?;
+
+                    let rework_order_id = linked_work_order_id
+                        .clone()
+                        .or(rework_routing_id.clone())
+                        .unwrap_or_else(|| format!("RWK-{}", out.ncr.id.as_str()));
+                    let mut wip_mvt = MovementRequest::goods_issue_to_order(
+                        company.clone(),
+                        out.ncr.plant.clone(),
+                        pos.key.storage_location.clone(),
+                        out.ncr.part_id.clone(),
+                        move_qty,
+                        movement_date,
+                        rework_order_id,
+                    );
+                    wip_mvt.bucket = restore_bucket.clone();
+                    wip_mvt.lot_id = pos.key.lot_id.clone();
+                    wip_mvt.serial_no = pos.key.serial_no.clone();
+                    wip_mvt.wbs_id = restore_bucket
+                        .wbs_id()
+                        .cloned()
+                        .or_else(|| out.ncr.wbs_id.clone());
+                    wip_mvt.reason = Some(format!(
+                        "MRB Rework issue to WIP for NCR {}",
+                        out.ncr.id.as_str()
+                    ));
+                    let wip_res =
+                        LedgerService::post_movement(db.as_ref(), &sys_actor, &policy, wip_mvt)
+                            .map_err(map_erp_err_v2)?;
+                    quarantine_released = true;
+                    disposition_movement_event_id = Some(wip_res.stock_event_id.to_string());
+                    posted_disposition_je = wip_res.journal_entry;
+                    next_quarantine_status = Some("rework".to_string());
+                }
+            }
+        }
     }
 
-    let ncr_meta = load_ncr_meta(&db, &company)?;
+    // Clear WorkOrderStatus::OnHold when no other open NCR holds the same work order.
+    let mut wo_quality_hold_released = false;
+    let mut restored_wo_status: Option<WorkOrderStatus> = None;
+    if let Some(ref wo_id) = linked_work_order_id {
+        let other_open_ncr_holds_wo = qe.ncrs().values().any(|other| {
+            other.id != out.ncr.id
+                && other.status == NcrStatus::Open
+                && ncr_meta
+                    .get(other.id.as_str())
+                    .and_then(|m| m.work_order_id.as_deref())
+                    .or(other.work_order_id.as_deref())
+                    == Some(wo_id.as_str())
+        });
+        if !other_open_ncr_holds_wo {
+            let target_status = existing_meta
+                .as_ref()
+                .and_then(|m| m.prior_work_order_status)
+                .or_else(|| {
+                    ncr_meta
+                        .values()
+                        .filter(|m| m.work_order_id.as_deref() == Some(wo_id.as_str()))
+                        .find_map(|m| m.prior_work_order_status)
+                })
+                .filter(|st| {
+                    !matches!(
+                        st,
+                        WorkOrderStatus::OnHold
+                            | WorkOrderStatus::Completed
+                            | WorkOrderStatus::Closed
+                            | WorkOrderStatus::Cancelled
+                    )
+                })
+                .unwrap_or(WorkOrderStatus::Released);
+            let (released, rel_plant) = db
+                .with_writer_tx(|tx| {
+                    if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, wo_id)?
+                        && stored.data.company == company
+                        && stored.data.status == WorkOrderStatus::OnHold
+                    {
+                        stored.data.status = target_status;
+                        let _ = MasterStore::update(tx, &stored.data, stored.version)?;
+                        return Ok((true, Some(stored.data.plant_id.clone())));
+                    }
+                    Ok((false, None))
+                })
+                .map_err(map_erp_err_v2)?;
+
+            if released {
+                wo_quality_hold_released = true;
+                restored_wo_status = Some(target_status);
+                let rel_env = EventEnvelope::new(
+                    company.clone(),
+                    rel_plant.or_else(|| Some(out.ncr.plant.clone())),
+                    &principal.actor.id,
+                    QUALITY_WRITER_ID,
+                    "wo",
+                    wo_id,
+                    "wo.quality_hold_released",
+                    json!({
+                        "work_order_id": wo_id,
+                        "ncr_id": out.ncr.id.as_str(),
+                        "disposition": disposition,
+                        "restored_status": target_status,
+                        "released_by": principal.actor.id,
+                        "released_at": decided_at.to_string(),
+                    }),
+                );
+                db.append(&[rel_env]).map_err(map_erp_err_v2)?;
+                state.publish_tenant_event(
+                    &tenant,
+                    json!({
+                        "kind": "wo.quality_hold_released",
+                        "company": company.as_str(),
+                        "work_order_id": wo_id,
+                        "ncr_id": out.ncr.id.as_str(),
+                        "restored_status": target_status,
+                        "actor": principal.actor.id,
+                    }),
+                );
+            }
+        }
+    }
+
+    if quarantine_released || posted_disposition_je.is_some() {
+        let mut updated_meta = existing_meta.unwrap_or_else(|| NcrMetaRecord {
+            ncr_id: out.ncr.id.as_str().to_string(),
+            ..Default::default()
+        });
+        updated_meta.ncr_id = out.ncr.id.as_str().to_string();
+        if quarantine_released {
+            updated_meta.quarantine_released = true;
+            updated_meta.quarantine_status = next_quarantine_status;
+        }
+        if disposition_movement_event_id.is_some() {
+            updated_meta.disposition_movement_event_id = disposition_movement_event_id.clone();
+        }
+        if let Some(ref je) = posted_disposition_je {
+            updated_meta.disposition_journal_entry_id = Some(je.id.clone());
+        }
+        let meta_env = EventEnvelope::new(
+            company.clone(),
+            Some(out.ncr.plant.clone()),
+            &principal.actor.id,
+            QUALITY_WRITER_ID,
+            "ncr",
+            out.ncr.id.as_str(),
+            EVENT_NCR_META,
+            serde_json::to_value(&updated_meta)
+                .map_err(|e| ApiV2Err::internal(format!("serializing NCR meta: {e}")))?,
+        );
+        db.append(&[meta_env]).map_err(map_erp_err_v2)?;
+        ncr_meta.insert(out.ncr.id.as_str().to_string(), updated_meta);
+    }
+
     state.publish_tenant_event(
         &tenant,
         json!({
@@ -2974,13 +3509,19 @@ async fn post_quality_ncr_disposition(
             "company": company.as_str(),
             "ncr_id": out.ncr.id.as_str(),
             "disposition": disposition,
+            "quarantine_released": quarantine_released,
+            "work_order_hold_released": wo_quality_hold_released,
             "actor": principal.user_id,
         }),
     );
 
     ok_v2(json!({
         "ncr": serialize_ncr(&out.ncr, ncr_meta.get(out.ncr.id.as_str())),
-        "journal_entry": out.journal_entry,
+        "journal_entry": posted_disposition_je,
+        "quarantine_released": quarantine_released,
+        "stock_movement_event_id": disposition_movement_event_id,
+        "work_order_hold_released": wo_quality_hold_released,
+        "restored_work_order_status": restored_wo_status,
     }))
 }
 
@@ -3285,6 +3826,7 @@ async fn post_quality_capa_verify_close(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    enforce_capa_verify_close_role(&principal)?;
     let req: VerifyCloseCapaBody = if body.is_empty() {
         VerifyCloseCapaBody {
             effective: true,
@@ -3375,14 +3917,25 @@ async fn post_quality_capa_verify_close(
         Some(s) if !s.is_empty() => parse_flexible_date(s, "verified_at")?,
         _ => Utc::now().date_naive(),
     };
+    let _ = req.verified_by;
+    let verified_by = state
+        .auth
+        .store()
+        .get_user_by_id(&principal.user_id)
+        .ok()
+        .flatten()
+        .map(|u| u.display_name.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let actor_dn = principal.actor.display_name.trim();
+            if !actor_dn.is_empty() {
+                actor_dn.to_string()
+            } else {
+                principal.display_name.clone()
+            }
+        });
     let verification = EffectivenessVerification {
-        verified_by: req
-            .verified_by
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&principal.actor.id)
-            .to_string(),
+        verified_by,
         verified_at,
         method,
         effective: req.effective,
@@ -3472,7 +4025,7 @@ fn spawn_eco_from_quality(
     source_ncr_id: Option<String>,
     source_capa_id: Option<String>,
     wbs_id: Option<WbsId>,
-) -> Result<EcoRecord, ApiV2Err> {
+) -> Result<(EcoRecord, Option<u32>), ApiV2Err> {
     let part_id = req
         .part_id
         .as_deref()
@@ -3524,13 +4077,36 @@ fn spawn_eco_from_quality(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or(default_title);
-    let workflow_id = req
+
+    let workflows = crate::v2::cad_routes::ensure_default_eco_workflows(db, company)?;
+    let requested_wf_id = req
         .workflow_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+        .filter(|s| !s.is_empty());
+    let resolved_workflow = if let Some(req_wf) = requested_wf_id {
+        db.get_eco_workflow(req_wf)
+            .map_err(map_erp_err_v2)?
+            .filter(|w| w.company == *company)
+            .or_else(|| workflows.iter().find(|w| w.workflow_id == req_wf).cloned())
+    } else {
+        workflows
+            .iter()
+            .find(|w| w.lane.eq_ignore_ascii_case("quality_capa_fix"))
+            .or_else(|| workflows.iter().find(|w| w.workflow_id == "WF-CAPA-FIX"))
+            .or_else(|| workflows.iter().find(|w| w.is_default))
+            .or_else(|| workflows.first())
+            .cloned()
+    };
+    let workflow_id = resolved_workflow
+        .as_ref()
+        .map(|w| w.workflow_id.clone())
+        .or_else(|| requested_wf_id.map(ToOwned::to_owned))
         .unwrap_or_else(|| "WF-CAPA-FIX".to_string());
+    let lane = resolved_workflow
+        .as_ref()
+        .map(|w| w.lane.clone())
+        .unwrap_or_else(|| "quality_capa_fix".to_string());
 
     let eco = EcoRecord {
         eco_id: eco_id.clone(),
@@ -3556,7 +4132,7 @@ fn spawn_eco_from_quality(
         source_ncr_id: source_ncr_id.clone(),
         source_capa_id: source_capa_id.clone(),
         workflow_id: Some(workflow_id),
-        lane: Some("quality_capa_fix".to_string()),
+        lane: Some(lane),
         priority: req
             .priority
             .as_deref()
@@ -3594,27 +4170,23 @@ fn spawn_eco_from_quality(
     );
     db.append(&[ev]).map_err(map_erp_err_v2)?;
 
+    let workflow_version = if let Some(ref wf) = resolved_workflow {
+        let snap = crate::v2::cad_routes::capture_eco_workflow_snapshot(
+            db,
+            company,
+            &principal.actor.id,
+            &eco_id,
+            wf,
+        )?;
+        Some(snap.version)
+    } else {
+        None
+    };
+
     if let Some(ref nid) = source_ncr_id {
-        let prev_ncr_meta = load_ncr_meta(db, company)?.remove(nid);
-        let ncr_meta = NcrMetaRecord {
-            ncr_id: nid.clone(),
-            work_order_id: prev_ncr_meta.as_ref().and_then(|m| m.work_order_id.clone()),
-            linked_eco_id: Some(eco_id.clone()),
-            quarantined_in_stock_ledger: prev_ncr_meta
-                .as_ref()
-                .map(|m| m.quarantined_in_stock_ledger)
-                .unwrap_or(false),
-            quarantined_value: prev_ncr_meta
-                .as_ref()
-                .and_then(|m| m.quarantined_value.clone()),
-            gl_journal_entry_id: prev_ncr_meta
-                .as_ref()
-                .and_then(|m| m.gl_journal_entry_id.clone()),
-            work_order_quality_hold_placed: prev_ncr_meta
-                .as_ref()
-                .map(|m| m.work_order_quality_hold_placed)
-                .unwrap_or(false),
-        };
+        let mut ncr_meta = load_ncr_meta(db, company)?.remove(nid).unwrap_or_default();
+        ncr_meta.ncr_id = nid.clone();
+        ncr_meta.linked_eco_id = Some(eco_id.clone());
         let ncr_meta_env = EventEnvelope::new(
             company.clone(),
             Some(plant.clone()),
@@ -3659,11 +4231,12 @@ fn spawn_eco_from_quality(
             "part_id": part_id.as_str(),
             "source_ncr_id": source_ncr_id,
             "source_capa_id": source_capa_id,
+            "workflow_version": workflow_version,
             "actor": principal.user_id,
         }),
     );
 
-    Ok(eco)
+    Ok((eco, workflow_version))
 }
 
 async fn post_quality_ncr_spawn_eco(
@@ -3673,6 +4246,7 @@ async fn post_quality_ncr_spawn_eco(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    enforce_quality_write_role(&principal)?;
     let req: SpawnQualityEcoBody = if body.is_empty() {
         SpawnQualityEcoBody::default()
     } else {
@@ -3698,7 +4272,7 @@ async fn post_quality_ncr_spawn_eco(
         ncr.description
     );
     let source_capa_id = ncr.capa_id.as_ref().map(|c| c.as_str().to_string());
-    let eco = spawn_eco_from_quality(
+    let (eco, workflow_version) = spawn_eco_from_quality(
         &state,
         &tenant,
         &db,
@@ -3716,7 +4290,9 @@ async fn post_quality_ncr_spawn_eco(
 
     let ncr_meta = load_ncr_meta(&db, &company)?;
     created_v2(json!({
+        "eco_id": eco.eco_id,
         "eco": eco,
+        "workflow_version": workflow_version,
         "linked_eco_id": eco.eco_id,
         "ncr": serialize_ncr(&ncr, ncr_meta.get(ncr.id.as_str())),
     }))
@@ -3729,6 +4305,7 @@ async fn post_quality_capa_spawn_eco(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    enforce_quality_write_role(&principal)?;
     let req: SpawnQualityEcoBody = if body.is_empty() {
         SpawnQualityEcoBody::default()
     } else {
@@ -3760,7 +4337,7 @@ async fn post_quality_capa_spawn_eco(
     let source_ncr_id = linked_ncr.as_ref().map(|n| n.id.as_str().to_string());
     let wbs_id = linked_ncr.and_then(|n| n.wbs_id);
 
-    let eco = spawn_eco_from_quality(
+    let (eco, workflow_version) = spawn_eco_from_quality(
         &state,
         &tenant,
         &db,
@@ -3778,7 +4355,9 @@ async fn post_quality_capa_spawn_eco(
 
     let capa_meta = load_capa_meta(&db, &company)?;
     created_v2(json!({
+        "eco_id": eco.eco_id,
         "eco": eco,
+        "workflow_version": workflow_version,
         "linked_eco_id": eco.eco_id,
         "capa": serialize_capa(&capa, capa_meta.get(capa.id.as_str())),
     }))
@@ -3790,7 +4369,7 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::{Method, Request, header};
     use bomcad_auth::{AuthMode, SESSION_COOKIE_NAME};
-    use bomcad_erp_core::{Role, StorageLocation};
+    use bomcad_erp_core::StorageLocation;
     use bomcad_platform_db::TenantFileRow;
     use tower::ServiceExt;
 
@@ -3834,6 +4413,10 @@ mod tests {
             .auth
             .register_user("kelly@qm.example", "Kelly Engineer", "EngPass!2026")
             .unwrap();
+        let qa = state
+            .auth
+            .register_user("quinn@qm.example", "Quinn QA", "QaPass!2026")
+            .unwrap();
         let auditor = state
             .auth
             .register_user("aud@qm.example", "Auditor", "AudPass!2026")
@@ -3870,6 +4453,16 @@ mod tests {
         state
             .auth
             .grant_membership(
+                &qa.user_id,
+                "qm-test",
+                vec![Role::QualityInspector],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        state
+            .auth
+            .grant_membership(
                 &auditor.user_id,
                 "qm-test",
                 vec![Role::Auditor],
@@ -3883,6 +4476,11 @@ mod tests {
             .authenticate_password("kelly@qm.example", "EngPass!2026")
             .unwrap();
         let eng_cookie = format!("{SESSION_COOKIE_NAME}={}", eng_sess.raw_token);
+        let qa_sess = state
+            .auth
+            .authenticate_password("quinn@qm.example", "QaPass!2026")
+            .unwrap();
+        let qa_cookie = format!("{SESSION_COOKIE_NAME}={}", qa_sess.raw_token);
         let aud_sess = state
             .auth
             .authenticate_password("aud@qm.example", "AudPass!2026")
@@ -3946,8 +4544,24 @@ mod tests {
         .await;
         assert_eq!(st_eco, StatusCode::CREATED, "{eco_res}");
         let eco_id = eco_res["data"]["linked_eco_id"].as_str().unwrap().to_string();
+        assert_eq!(eco_res["data"]["eco_id"], eco_id);
+        assert_eq!(eco_res["data"]["workflow_version"], 1);
         assert_eq!(eco_res["data"]["ncr"]["linked_eco_id"], eco_id);
         assert_eq!(eco_res["data"]["ncr"]["work_order_id"], "WO-9001");
+
+        // Verify spawned ECO pinned an immutable workflow snapshot event.
+        let db_check = state.open_tenant_for_master("qm-test").unwrap();
+        let snap_events = db_check
+            .query(&EventFilter {
+                company: Some(CompanyCode::new("QM01")),
+                aggregate_type: Some("eco".to_string()),
+                aggregate_id: Some(eco_id.clone()),
+                event_type: Some("eco.workflow_snapshot_captured".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(snap_events.len(), 1);
+        assert_eq!(snap_events[0].payload["workflow_id"], "WF-CAPA-FIX");
 
         // Reload GET /quality/ncrs and confirm linked_eco_id + work_order_id persist.
         let (st_list, list_res) = req_json(
@@ -4012,7 +4626,8 @@ mod tests {
             assert_eq!(st_c, StatusCode::OK, "{c_res}");
         }
 
-        let (st_cl, cl_res) = req_json(
+        // Engineer cannot self-verify or close a CAPA; QualityInspector verifies and server derives verified_by.
+        let (st_eng_deny, eng_deny_res) = req_json(
             &app,
             Method::POST,
             &format!("/api/v2/tenants/qm-test/quality/capas/{capa_id}/verify-close"),
@@ -4020,6 +4635,23 @@ mod tests {
             Some(json!({
                 "company": "QM01",
                 "effective": true,
+                "verified_by": "Spoofed Signer",
+                "method": "SPC 30-piece capability run",
+                "notes": "Cpk 1.72 verified across 30 consecutive bores"
+            })),
+        )
+        .await;
+        assert_eq!(st_eng_deny, StatusCode::FORBIDDEN, "{eng_deny_res}");
+
+        let (st_cl, cl_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/qm-test/quality/capas/{capa_id}/verify-close"),
+            &qa_cookie,
+            Some(json!({
+                "company": "QM01",
+                "effective": true,
+                "verified_by": "Spoofed Impostor",
                 "method": "SPC 30-piece capability run",
                 "notes": "Cpk 1.72 verified across 30 consecutive bores"
             })),
@@ -4027,6 +4659,10 @@ mod tests {
         .await;
         assert_eq!(st_cl, StatusCode::OK, "{cl_res}");
         assert_eq!(cl_res["data"]["capa"]["status"], "closed");
+        assert_eq!(
+            cl_res["data"]["capa"]["verification"]["verified_by"],
+            "Quinn QA"
+        );
 
         // 3. Seed Inspection Plan characteristics directly from persisted 2D drawing balloons.
         let db = state.open_tenant_for_master("qm-test").unwrap();
@@ -4510,6 +5146,359 @@ mod tests {
         .await;
         assert_eq!(st_ok, StatusCode::OK, "{ok_res}");
         assert_eq!(ok_res["data"]["capa"]["status"], "closed");
+        assert_eq!(
+            ok_res["data"]["capa"]["verification"]["verified_by"],
+            "Quinn QA"
+        );
+        let _ = admin;
+    }
+
+    #[tokio::test]
+    async fn ncr_quarantine_honesty_mrb_stock_release_and_wo_hold_clearance() {
+        let state = Arc::new(
+            V2State::open_in_temp_with_mode(Some(AuthMode::MultiUser), 3480).expect("v2 state"),
+        );
+        let admin = state
+            .auth
+            .register_user("admin@qrel.example", "Admin", "AdminPass!2026")
+            .unwrap();
+        let qa = state
+            .auth
+            .register_user("quinn@qrel.example", "Quinn QA", "QaPass!2026")
+            .unwrap();
+
+        let admin_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("admin@qrel.example", "AdminPass!2026")
+                .unwrap()
+                .raw_token
+        );
+        let app = v2_router(state.clone());
+
+        let (st_t, t_json) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &admin_cookie,
+            Some(json!({
+                "slug": "qrel-org",
+                "legal_name": "QRel Mfg Corp",
+                "company_code": "QR01",
+                "business_profile": "enterprise_mfg",
+                "currency": "USD"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{t_json}");
+
+        state
+            .auth
+            .grant_membership(
+                &qa.user_id,
+                "qrel-org",
+                vec![Role::QualityInspector],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        let qa_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("quinn@qrel.example", "QaPass!2026")
+                .unwrap()
+                .raw_token
+        );
+
+        let db = state.open_tenant_for_master("qrel-org").unwrap();
+        let co = CompanyCode::new("QR01");
+        let plant = default_plant(&db, &co, None).unwrap();
+        let today = Utc::now().date_naive();
+
+        // 1. Opening an NCR when no shelf stock exists posts no GL 1340 entry and returns not_in_stock.
+        let (st_no_stk, no_stk_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/qrel-org/quality/ncrs",
+            &qa_cookie,
+            Some(json!({
+                "company": "QR01",
+                "part_id": "GHOST-PART-0",
+                "affected_qty": 5,
+                "unit_cost": "40.00",
+                "severity": "major",
+                "description": "Defect reported before goods receipt"
+            })),
+        )
+        .await;
+        assert_eq!(st_no_stk, StatusCode::CREATED, "{no_stk_res}");
+        assert_eq!(no_stk_res["data"]["quarantined_in_stock_ledger"], false);
+        assert_eq!(no_stk_res["data"]["quarantine_status"], "not_in_stock");
+        assert!(no_stk_res["data"]["quarantine_warning"].as_str().is_some());
+        assert!(no_stk_res["data"]["gl_journal_entry_id"].is_null());
+        assert!(no_stk_res["data"]["journal_entry"].is_null());
+
+        let journals_before = db
+            .query(&EventFilter {
+                company: Some(co.clone()),
+                aggregate_type: Some("journal".to_string()),
+                event_type: Some("journal.posted".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(journals_before.is_empty(), "{journals_before:?}");
+
+        // 2. Seed item, 10 EA shelf stock, and InProgress WO; open NCR for 4 EA -> physical quarantine + OnHold.
+        db.with_writer_tx(|tx| {
+            let item = ItemRecord {
+                id: PartId::new("SHAFT-42"),
+                company: co.clone(),
+                sku: "SHAFT-42".to_string(),
+                name: "Drive Shaft".to_string(),
+                description: "Alloy drive shaft".to_string(),
+                kind: ItemKind::Manufactured,
+                base_unit: Unit::Ea,
+                uom_conversions: Vec::new(),
+                standard_unit_cost_6dp: Decimal::from(50),
+                default_sell_price: Decimal::from(120),
+                revenue_account: None,
+                cogs_account: None,
+                inventory_account: None,
+                service_tax_category: None,
+                cad_part_id: None,
+                cad_file: None,
+                cad_digest: None,
+                min_remaining_shelf_life_days: None,
+                total_shelf_life_days: None,
+                valuation_method: None,
+                plant_mrp: BTreeMap::new(),
+                revision: Some(Revision::new("A")),
+                material_status: None,
+                purchasing_group: None,
+                procurement_type: None,
+            };
+            let _ = MasterStore::create(tx, &item)?;
+            let wo = WorkOrderRecord {
+                id: "WO-QR-10".to_string(),
+                company: co.clone(),
+                plant_id: plant.clone(),
+                item_id: PartId::new("SHAFT-42"),
+                revision: Revision::new("A"),
+                qty_ordered: Decimal::from(10),
+                qty_completed: Decimal::ZERO,
+                qty_scrapped: Decimal::ZERO,
+                qty_remake: Decimal::ZERO,
+                sales_order_id: None,
+                wbs_id: None,
+                bom_id: None,
+                routing_id: None,
+                start_date: today,
+                due_date: today + Duration::days(5),
+                status: WorkOrderStatus::InProgress,
+                cad_commit: None,
+                quoted_total: None,
+                actual_material_cost: Decimal::ZERO,
+                actual_labor_cost: Decimal::ZERO,
+                actual_overhead_cost: Decimal::ZERO,
+                actual_outside_cost: Decimal::ZERO,
+                actual_scrap_cost: Decimal::ZERO,
+                priority: "normal".to_string(),
+                is_rush: false,
+                components: Vec::new(),
+            };
+            let _ = MasterStore::create(tx, &wo)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let policy = build_quality_ledger_policy(&db, &co, None).unwrap();
+        let gr = MovementRequest::goods_receipt_po(
+            co.clone(),
+            plant.clone(),
+            StorageLocation::new("MAIN"),
+            PartId::new("SHAFT-42"),
+            Qty::new(Decimal::from(10), Unit::Ea),
+            Decimal::from(50),
+            today,
+            "PO-SHAFT-1",
+        )
+        .with_lot("LOT-S42");
+        LedgerService::post_movement(db.as_ref(), &Actor::system_admin("seed"), &policy, gr)
+            .unwrap();
+
+        let (st_q1, q1_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/qrel-org/quality/ncrs",
+            &qa_cookie,
+            Some(json!({
+                "company": "QR01",
+                "part_id": "SHAFT-42",
+                "lot_id": "LOT-S42",
+                "affected_qty": 4,
+                "work_order_id": "WO-QR-10",
+                "severity": "major",
+                "description": "Minor surface chatter on journal"
+            })),
+        )
+        .await;
+        assert_eq!(st_q1, StatusCode::CREATED, "{q1_res}");
+        assert_eq!(q1_res["data"]["quarantined_in_stock_ledger"], true);
+        assert_eq!(q1_res["data"]["quarantine_status"], "quarantined");
+        let ncr1_id = q1_res["data"]["ncr"]["ncr_id"].as_str().unwrap().to_string();
+
+        // UseAsIs releases 4 EA back to Unrestricted and clears WO-QR-10 back to InProgress.
+        let (st_use, use_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/qrel-org/quality/ncrs/{ncr1_id}/disposition"),
+            &qa_cookie,
+            Some(json!({
+                "company": "QR01",
+                "disposition": "use_as_is",
+                "rationale": "Within functional runout envelope per MRB review"
+            })),
+        )
+        .await;
+        assert_eq!(st_use, StatusCode::OK, "{use_res}");
+        assert_eq!(use_res["data"]["quarantine_released"], true);
+        assert_eq!(use_res["data"]["work_order_hold_released"], true);
+        assert_eq!(use_res["data"]["restored_work_order_status"], "in_progress");
+
+        let ledger_after_use = StockLedger::project(db.as_ref(), &co).unwrap();
+        let unrestricted_after_use: Decimal = ledger_after_use
+            .positions()
+            .filter(|p| {
+                p.key.part_id.as_str() == "SHAFT-42"
+                    && matches!(p.key.bucket, StockBucket::Unrestricted)
+            })
+            .map(|p| p.on_hand)
+            .sum();
+        let quarantine_after_use: Decimal = ledger_after_use
+            .positions()
+            .filter(|p| {
+                p.key.part_id.as_str() == "SHAFT-42"
+                    && matches!(p.key.bucket, StockBucket::Quarantine)
+            })
+            .map(|p| p.on_hand)
+            .sum();
+        assert_eq!(unrestricted_after_use, Decimal::from(10));
+        assert_eq!(quarantine_after_use, Decimal::ZERO);
+
+        let wo_after_use = db
+            .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, "WO-QR-10"))
+            .unwrap()
+            .unwrap()
+            .data;
+        assert_eq!(wo_after_use.status, WorkOrderStatus::InProgress);
+
+        // 3. Open two simultaneous NCRs on WO-QR-10; Scrap on first keeps WO OnHold until second clears.
+        let (st_a, res_a) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/qrel-org/quality/ncrs",
+            &qa_cookie,
+            Some(json!({
+                "company": "QR01",
+                "part_id": "SHAFT-42",
+                "lot_id": "LOT-S42",
+                "affected_qty": 2,
+                "work_order_id": "WO-QR-10",
+                "severity": "critical",
+                "description": "Cracked keyway on 2 shafts"
+            })),
+        )
+        .await;
+        assert_eq!(st_a, StatusCode::CREATED, "{res_a}");
+        let ncr_a = res_a["data"]["ncr"]["ncr_id"].as_str().unwrap().to_string();
+
+        let (st_b, res_b) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/qrel-org/quality/ncrs",
+            &qa_cookie,
+            Some(json!({
+                "company": "QR01",
+                "part_id": "SHAFT-42",
+                "lot_id": "LOT-S42",
+                "affected_qty": 3,
+                "work_order_id": "WO-QR-10",
+                "severity": "major",
+                "description": "Vendor forging inclusion on 3 shafts"
+            })),
+        )
+        .await;
+        assert_eq!(st_b, StatusCode::CREATED, "{res_b}");
+        let ncr_b = res_b["data"]["ncr"]["ncr_id"].as_str().unwrap().to_string();
+
+        let (st_scrap, scrap_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/qrel-org/quality/ncrs/{ncr_a}/disposition"),
+            &qa_cookie,
+            Some(json!({
+                "company": "QR01",
+                "disposition": "scrap",
+                "rationale": "Keyway crack beyond repair"
+            })),
+        )
+        .await;
+        assert_eq!(st_scrap, StatusCode::OK, "{scrap_res}");
+        assert_eq!(scrap_res["data"]["quarantine_released"], true);
+        assert_eq!(scrap_res["data"]["work_order_hold_released"], false);
+
+        let wo_still_held = db
+            .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, "WO-QR-10"))
+            .unwrap()
+            .unwrap()
+            .data;
+        assert_eq!(wo_still_held.status, WorkOrderStatus::OnHold);
+
+        let (st_rtv, rtv_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/qrel-org/quality/ncrs/{ncr_b}/disposition"),
+            &qa_cookie,
+            Some(json!({
+                "company": "QR01",
+                "disposition": "return_to_vendor",
+                "rationale": "Forging inclusion returned under supplier RMA",
+                "vendor_rma_ref": "RMA-FORGE-88"
+            })),
+        )
+        .await;
+        assert_eq!(st_rtv, StatusCode::OK, "{rtv_res}");
+        assert_eq!(rtv_res["data"]["quarantine_released"], true);
+        assert_eq!(rtv_res["data"]["work_order_hold_released"], true);
+
+        let ledger_final = StockLedger::project(db.as_ref(), &co).unwrap();
+        let unrestricted_final: Decimal = ledger_final
+            .positions()
+            .filter(|p| {
+                p.key.part_id.as_str() == "SHAFT-42"
+                    && matches!(p.key.bucket, StockBucket::Unrestricted)
+            })
+            .map(|p| p.on_hand)
+            .sum();
+        let quarantine_final: Decimal = ledger_final
+            .positions()
+            .filter(|p| {
+                p.key.part_id.as_str() == "SHAFT-42"
+                    && matches!(p.key.bucket, StockBucket::Quarantine)
+            })
+            .map(|p| p.on_hand)
+            .sum();
+        assert_eq!(unrestricted_final, Decimal::from(5));
+        assert_eq!(quarantine_final, Decimal::ZERO);
+
+        let wo_final = db
+            .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, "WO-QR-10"))
+            .unwrap()
+            .unwrap()
+            .data;
+        assert_eq!(wo_final.status, WorkOrderStatus::InProgress);
         let _ = admin;
     }
 }

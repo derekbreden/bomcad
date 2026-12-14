@@ -3506,7 +3506,7 @@ async fn r2_04_greenline_turf_lawn_live_http_replay() {
             "payment_id": "PMT-1099-MARCUS-01",
             "vendor_id": "V-MARCUS-1099",
             "date": "2026-06-15",
-            "amount": "1450.00",
+            "amount": "2450.00",
             "payment_channel": "ach",
             "expense_account": "5020",
             "paid_from_account": "1100",
@@ -3530,7 +3530,7 @@ async fn r2_04_greenline_turf_lawn_live_http_replay() {
     assert_eq!(st_iris, StatusCode::OK, "1099 IRIS export failed: {iris}");
     let iris_str = iris.to_string();
     assert!(
-        iris_str.contains("Marcus Cole Turf Helper") && iris_str.contains("1450.00"),
+        iris_str.contains("Marcus Cole Turf Helper") && iris_str.contains("2450.00"),
         "IRIS export must hydrate live Books 1099 vendor automatically: {iris}"
     );
 

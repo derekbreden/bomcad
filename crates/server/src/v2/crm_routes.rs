@@ -108,8 +108,8 @@ const PERMS_RMA_RECEIVE: &[Permission] = &[
     Permission::Admin,
 ];
 const PERMS_RMA_CREDIT: &[Permission] = &[
-    Permission::PostInvoice,
     Permission::PostJournal,
+    Permission::ManageFinanceMaster,
     Permission::Admin,
 ];
 
@@ -4378,6 +4378,8 @@ struct RmaCreditMemoPayload {
     ar_account: String,
     posting_date: NaiveDate,
     memo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adjustment_reason: Option<String>,
     issued_by: String,
     issued_at: DateTime<Utc>,
 }
@@ -4418,6 +4420,10 @@ impl RmaState {
                 .map(|l| round_2dp(l.qty_authorized * l.unit_price))
                 .sum(),
         )
+    }
+
+    fn total_received_qty(&self) -> Decimal {
+        self.received_by_item.values().copied().sum()
     }
 
     fn total_received_value(&self) -> Decimal {
@@ -4553,6 +4559,7 @@ fn hydrate_credit_memo_json(cm: &RmaCreditMemoPayload) -> Value {
         "ar_account": cm.ar_account,
         "posting_date": cm.posting_date,
         "memo": cm.memo,
+        "adjustment_reason": cm.adjustment_reason,
         "issued_by": cm.issued_by,
         "issued_at": cm.issued_at,
     })
@@ -4693,6 +4700,10 @@ struct IssueCreditMemoBody {
     memo: Option<String>,
     #[serde(default, deserialize_with = "de_opt_decimal_flex")]
     amount: Option<Decimal>,
+    #[serde(default)]
+    allow_without_receipt: bool,
+    #[serde(default)]
+    adjustment_reason: Option<String>,
 }
 
 async fn list_rmas(
@@ -5243,6 +5254,23 @@ async fn issue_rma_credit_memo(
         ));
     }
 
+    let has_physical_receipt =
+        rma.status == "received" || rma.total_received_qty() > Decimal::ZERO;
+    let adjustment_reason = trim_opt(req.adjustment_reason.as_deref());
+    if !has_physical_receipt {
+        if !req.allow_without_receipt {
+            return Err(ApiV2Err::validation(format!(
+                "RMA '{}' cannot be credited before returned goods are physically received. Record a return receipt first, or pass allow_without_receipt with an adjustment_reason for a non-return price concession.",
+                rma.id
+            )));
+        }
+        if adjustment_reason.is_none() {
+            return Err(ApiV2Err::validation(
+                "Crediting an unreceived RMA with allow_without_receipt requires a non-empty adjustment_reason",
+            ));
+        }
+    }
+
     let credit_total = match req.amount {
         Some(a) => {
             if a <= Decimal::ZERO {
@@ -5322,7 +5350,7 @@ async fn issue_rma_credit_memo(
     let journal_entry_id = format!("JE-CM-{seq:05}");
 
     let memo_text = trim_opt(req.memo.as_deref()).unwrap_or_else(|| {
-        match rma.sales_order_id.as_deref() {
+        let base = match rma.sales_order_id.as_deref() {
             Some(so) => format!(
                 "AR Credit Memo {credit_memo_id} for RMA {} (SO {so}, Customer {})",
                 rma.id,
@@ -5333,6 +5361,10 @@ async fn issue_rma_credit_memo(
                 rma.id,
                 rma.customer_id.as_str()
             ),
+        };
+        match adjustment_reason.as_deref() {
+            Some(reason) => format!("{base} — Concession: {reason}"),
+            None => base,
         }
     });
 
@@ -5346,6 +5378,10 @@ async fn issue_rma_credit_memo(
     if let Some(ref so_id) = rma.sales_order_id {
         dims.custom
             .insert("sales_order_id".to_string(), so_id.clone());
+    }
+    if let Some(ref reason) = adjustment_reason {
+        dims.custom
+            .insert("adjustment_reason".to_string(), reason.clone());
     }
 
     let je_req = PostManualJournalRequest {
@@ -5393,6 +5429,7 @@ async fn issue_rma_credit_memo(
         ar_account,
         posting_date,
         memo: memo_text,
+        adjustment_reason,
         issued_by: principal.actor.id.clone(),
         issued_at: Utc::now(),
     };
@@ -6247,5 +6284,248 @@ mod tests {
             .sum();
         assert_eq!(rev_dr, 48_000);
         assert_eq!(ar_cr, 48_000);
+    }
+
+    #[tokio::test]
+    async fn rma_credit_memo_enforces_finance_sod_and_physical_receipt_guard() {
+        let state = Arc::new(
+            V2State::open_in_temp_with_mode(Some(AuthMode::MultiUser), 3480).expect("v2 state"),
+        );
+        let admin = state
+            .auth
+            .register_user("admin@sod.example", "Dana Admin", "AdminPass!2026")
+            .unwrap();
+        let sales = state
+            .auth
+            .register_user("sales@sod.example", "Shari Sales", "SalesPass!2026")
+            .unwrap();
+        let wh = state
+            .auth
+            .register_user("wh@sod.example", "Wes Warehouse", "WhPass!2026")
+            .unwrap();
+        let acct = state
+            .auth
+            .register_user("acct@sod.example", "Art Accountant", "AcctPass!2026")
+            .unwrap();
+
+        let login = |email: &str, pw: &str| {
+            let sess = state.auth.authenticate_password(email, pw).unwrap();
+            format!("{SESSION_COOKIE_NAME}={}", sess.raw_token)
+        };
+        let admin_cookie = login("admin@sod.example", "AdminPass!2026");
+        let app = v2_router(state.clone());
+
+        let (st_t, r_t) = req_json_cookie(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &admin_cookie,
+            Some(json!({
+                "slug": "rma-sod-co",
+                "legal_name": "RMA SoD Test Mfg",
+                "company_code": "US01",
+                "business_profile": "cnc_job_shop",
+                "currency": "USD"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{r_t}");
+
+        for (uid, role) in [
+            (&sales.user_id, Role::SalesRep),
+            (&wh.user_id, Role::WarehouseOperator),
+            (&acct.user_id, Role::Accountant),
+        ] {
+            state
+                .auth
+                .grant_membership(uid, "rma-sod-co", vec![role], vec![], vec![])
+                .unwrap();
+        }
+        let _ = &admin;
+
+        let sales_cookie = login("sales@sod.example", "SalesPass!2026");
+        let wh_cookie = login("wh@sod.example", "WhPass!2026");
+        let acct_cookie = login("acct@sod.example", "AcctPass!2026");
+
+        let db = state.open_tenant_for_master("rma-sod-co").unwrap();
+        db.with_writer_tx(|tx| {
+            MasterStore::create(
+                tx,
+                &PlantRecord {
+                    plant_id: PlantId::new("US-01"),
+                    company: CompanyCode::new("US01"),
+                    name: "Primary Plant".to_string(),
+                    address: PostalAddress::default(),
+                    country_iso2: "US".to_string(),
+                    timezone: "America/Chicago".to_string(),
+                    calendar_code: "STD".to_string(),
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &CustomerRecord {
+                    id: CustomerId::new("CUST-SOD"),
+                    company: CompanyCode::new("US01"),
+                    code: "SODCUST".to_string(),
+                    name: "Cascade Instruments".to_string(),
+                    email: Some("ap@cascade.example".to_string()),
+                    phone: None,
+                    sms_opt_in: false,
+                    billing_address: None,
+                    shipping_address: None,
+                    payment_terms_days: 30,
+                    credit_limit: Some(Decimal::from(50_000)),
+                    tax_exempt: false,
+                    exemption_cert_no: None,
+                    saved_payment_ref: None,
+                    properties: vec![],
+                    credit_hold: false,
+                    delivery_block: None,
+                    billing_block: None,
+                    contacts: vec![],
+                    customer_tier: None,
+                    price_list_id: None,
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: PartId::new("PART-SOD-1"),
+                    company: CompanyCode::new("US01"),
+                    sku: "SOD-1".to_string(),
+                    name: "Precision Bracket".to_string(),
+                    description: String::new(),
+                    kind: ItemKind::Manufactured,
+                    base_unit: Unit::Ea,
+                    uom_conversions: vec![],
+                    standard_unit_cost_6dp: Decimal::from(50),
+                    default_sell_price: Decimal::from(125),
+                    revenue_account: None,
+                    cogs_account: None,
+                    inventory_account: None,
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: None,
+                    plant_mrp: BTreeMap::new(),
+                    revision: None,
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: None,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        // SalesRep authorizes two RMAs.
+        let mut rma_ids = Vec::new();
+        for reason in ["Returned bent bracket", "Cosmetic price concession"] {
+            let (st, r) = req_json_cookie(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/rma-sod-co/crm/rmas",
+                &sales_cookie,
+                Some(json!({
+                    "customer_id": "CUST-SOD",
+                    "reason": reason,
+                    "lines": [{
+                        "item_id": "PART-SOD-1",
+                        "qty_authorized": 2,
+                        "unit_price": "125.00"
+                    }]
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{r}");
+            rma_ids.push(r["data"]["id"].as_str().unwrap().to_string());
+        }
+        let rma_return = &rma_ids[0];
+        let rma_concession = &rma_ids[1];
+
+        // SalesRep receives 403 on credit-memo posting before body parsing.
+        let req_sales_bad = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v2/tenants/rma-sod-co/crm/rmas/{rma_return}/credit-memo"))
+            .header(header::COOKIE, &sales_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{invalid json"))
+            .unwrap();
+        let resp_sales = app.clone().oneshot(req_sales_bad).await.unwrap();
+        assert_eq!(resp_sales.status(), StatusCode::FORBIDDEN);
+
+        // Accountant cannot credit an unreceived RMA without an explicit concession override.
+        let (st_unrecv, r_unrecv) = req_json_cookie(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/rma-sod-co/crm/rmas/{rma_return}/credit-memo"),
+            &acct_cookie,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_unrecv, StatusCode::UNPROCESSABLE_ENTITY, "{r_unrecv}");
+
+        // allow_without_receipt requires a non-empty adjustment_reason.
+        let (st_blank_reason, r_blank) = req_json_cookie(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/rma-sod-co/crm/rmas/{rma_concession}/credit-memo"),
+            &acct_cookie,
+            Some(json!({
+                "allow_without_receipt": true,
+                "adjustment_reason": "   "
+            })),
+        )
+        .await;
+        assert_eq!(st_blank_reason, StatusCode::UNPROCESSABLE_ENTITY, "{r_blank}");
+
+        // Accountant posts a non-return price concession with explicit reason.
+        let (st_conc, r_conc) = req_json_cookie(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/rma-sod-co/crm/rmas/{rma_concession}/credit-memo"),
+            &acct_cookie,
+            Some(json!({
+                "allow_without_receipt": true,
+                "adjustment_reason": "Agreed cosmetic discount without physical return",
+                "amount": "50.00"
+            })),
+        )
+        .await;
+        assert_eq!(st_conc, StatusCode::CREATED, "{r_conc}");
+        assert_eq!(r_conc["data"]["credit_memo"]["credit_total"], "50.00");
+        assert_eq!(
+            r_conc["data"]["credit_memo"]["adjustment_reason"],
+            "Agreed cosmetic discount without physical return"
+        );
+
+        // WarehouseOperator receives the first RMA, then Accountant credits it cleanly.
+        let (st_rcv, r_rcv) = req_json_cookie(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/rma-sod-co/crm/rmas/{rma_return}/receive"),
+            &wh_cookie,
+            Some(json!({
+                "bucket": "quarantine",
+                "lines": [{ "item_id": "PART-SOD-1", "qty_received": 2 }]
+            })),
+        )
+        .await;
+        assert_eq!(st_rcv, StatusCode::OK, "{r_rcv}");
+
+        let (st_cm, r_cm) = req_json_cookie(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/rma-sod-co/crm/rmas/{rma_return}/credit-memo"),
+            &acct_cookie,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_cm, StatusCode::CREATED, "{r_cm}");
+        assert_eq!(r_cm["data"]["rma"]["status"], "credited");
+        assert_eq!(r_cm["data"]["credit_memo"]["credit_total"], "250.00");
     }
 }

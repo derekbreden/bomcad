@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::merger::merge_pdf_bytes;
 use crate::pdf_writer::{
-    truncate_to_width, Align, Color, DocumentMeta, Font, PageSize, PdfDocument, BORDER_LIGHT,
-    SLATE_DARK, SLATE_MUTED, TEAL_ACCENT, TEAL_LIGHT_BG, WHITE, ZEBRA_BG,
+    measure_text_width, truncate_to_width, Align, Color, DocumentMeta, Font, PageSize, PdfDocument,
+    BORDER_LIGHT, SLATE_DARK, SLATE_MUTED, TEAL_ACCENT, TEAL_LIGHT_BG, WHITE, ZEBRA_BG,
 };
 use crate::{format_decimal_grouped, PdfError, PdfResult};
 
@@ -288,7 +288,13 @@ pub fn render_voucher_check_pdf_with_options(
         }
     }
 
-    let words_amount = normalize_check_words_single_dollars(&amount_to_check_words(rounded_amt)?);
+    let single_dollars =
+        normalize_check_words_single_dollars(&amount_to_check_words(rounded_amt)?);
+    let words_amount = if data.draw_form_guides {
+        single_dollars
+    } else {
+        strip_trailing_dollars(&single_dollars)
+    };
     let numeric_formatted = format_decimal_grouped(rounded_amt, 2);
     let us_date = data.date.format("%m/%d/%Y").to_string();
 
@@ -511,14 +517,19 @@ pub fn render_voucher_check_pdf_with_options(
         Align::Right,
     );
 
-    // 4. Spelled-out Words Amount line (single "Dollars", zero redundant right-hand "DOLLARS").
-    let words_padded = format!(
-        "{words_amount} ****************************************************"
-    );
+    // 4. Spelled-out legal amount line. On pre-printed stock, stop asterisk padding ~85 pt
+    //    before the right edge so it clears the pre-printed "DOLLARS" label.
+    let words_max_w = if blank_stock {
+        right - margin
+    } else {
+        right - margin - 85.0
+    };
+    let words_padded =
+        pad_check_words_with_asterisks(&words_amount, Font::Helvetica, 9.2, words_max_w);
     doc.draw_text(
         margin + dx,
         663.0 + dy,
-        &truncate_to_width(&words_padded, Font::Helvetica, 9.2, right - margin),
+        &words_padded,
         Font::Helvetica,
         9.2,
         SLATE_DARK,
@@ -656,6 +667,40 @@ fn normalize_check_words_single_dollars(raw: &str) -> String {
     words.join(" ")
 }
 
+/// Removes trailing `"Dollars"` token(s) for pre-printed check stock that already prints `"DOLLARS"`.
+fn strip_trailing_dollars(words: &str) -> String {
+    let mut parts: Vec<&str> = words.trim().split_whitespace().collect();
+    while parts
+        .last()
+        .is_some_and(|w| w.eq_ignore_ascii_case("dollars"))
+    {
+        parts.pop();
+    }
+    parts.join(" ")
+}
+
+/// Pads spelled-out check words with trailing asterisks up to `max_width` points without ellipsis.
+fn pad_check_words_with_asterisks(words: &str, font: Font, size: f64, max_width: f64) -> String {
+    if measure_text_width(words, font, size) >= max_width {
+        return truncate_to_width(words, font, size, max_width);
+    }
+    let mut out = String::from(words);
+    let mut with_space = out.clone();
+    with_space.push(' ');
+    if measure_text_width(&with_space, font, size) >= max_width {
+        return out;
+    }
+    out.push(' ');
+    while {
+        let mut next = out.clone();
+        next.push('*');
+        measure_text_width(&next, font, size) <= max_width
+    } {
+        out.push('*');
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_voucher_stub(
     doc: &mut PdfDocument,
@@ -769,13 +814,13 @@ fn draw_voucher_stub(
     } else {
         (
             margin + 4.0,
-            68.0,
-            margin + 76.0,
-            margin + 76.0,
+            78.0,
+            margin + 86.0,
+            margin + 86.0,
             0.0,
-            margin + 132.0,
-            margin + 344.0,
-            114.0,
+            margin + 148.0,
+            margin + 462.0,
+            0.0,
             margin + 462.0,
         )
     };
@@ -786,14 +831,16 @@ fn draw_voucher_stub(
         doc.draw_text(col_acct_x, tbl_top - 10.5, "GL ACCOUNT", Font::HelveticaBold, 6.6, TEAL_ACCENT);
     }
     doc.draw_text(col_desc_x, tbl_top - 10.5, "DESCRIPTION", Font::HelveticaBold, 6.6, TEAL_ACCENT);
-    doc.draw_text(
-        col_class_x,
-        tbl_top - 10.5,
-        "CLASS / ENTERPRISE",
-        Font::HelveticaBold,
-        6.4,
-        TEAL_ACCENT,
-    );
+    if include_account_details {
+        doc.draw_text(
+            col_class_x,
+            tbl_top - 10.5,
+            "CLASS / ENTERPRISE",
+            Font::HelveticaBold,
+            6.4,
+            TEAL_ACCENT,
+        );
+    }
     doc.draw_text_aligned(
         col_amt_x,
         tbl_top - 10.5,
@@ -808,7 +855,11 @@ fn draw_voucher_stub(
     let mut row_y = tbl_top - hdr_h - 12.0;
     let row_step = 13.5;
     let min_row_y = bottom_y + if include_account_details && data.draw_form_guides { 32.0 } else { 24.0 };
-    let desc_max_w = (col_class_x - col_desc_x - 6.0).max(76.0);
+    let desc_max_w = if include_account_details {
+        (col_class_x - col_desc_x - 6.0).max(76.0)
+    } else {
+        (col_amt_x - col_desc_x - 8.0).max(120.0)
+    };
 
     if data.stub_lines.is_empty() {
         let memo_txt = if data.memo.trim().is_empty() {
@@ -898,7 +949,9 @@ fn draw_voucher_stub(
                 7.3,
                 SLATE_DARK,
             );
-            if let Some(ref cls) = line.class_or_enterprise {
+            if include_account_details
+                && let Some(ref cls) = line.class_or_enterprise
+            {
                 doc.draw_text(
                     col_class_x,
                     row_y,
@@ -1004,5 +1057,105 @@ mod tests {
         assert_eq!(doc.payee_name, "Frontier Cooperative");
         let pdf = render_voucher_check_pdf(&doc).expect("render check pdf");
         assert!(pdf.starts_with(b"%PDF-"));
+    }
+
+    fn decompress_pdf_text(pdf: &[u8]) -> String {
+        use flate2::read::ZlibDecoder;
+        use std::io::Read;
+
+        let mut text = String::new();
+        let mut pos = 0usize;
+        while let Some(rel) = pdf[pos..].windows(6).position(|w| w == b"stream") {
+            let st = pos + rel + 6;
+            let data_start = if pdf.get(st) == Some(&b'\r') && pdf.get(st + 1) == Some(&b'\n') {
+                st + 2
+            } else if matches!(pdf.get(st), Some(b'\n' | b'\r')) {
+                st + 1
+            } else {
+                pos = st;
+                continue;
+            };
+            let Some(end_rel) = pdf[data_start..]
+                .windows(9)
+                .position(|w| w == b"endstream")
+            else {
+                break;
+            };
+            let mut chunk = &pdf[data_start..data_start + end_rel];
+            if chunk.ends_with(b"\r\n") {
+                chunk = &chunk[..chunk.len() - 2];
+            } else if chunk.ends_with(b"\n") || chunk.ends_with(b"\r") {
+                chunk = &chunk[..chunk.len() - 1];
+            }
+            let mut dec = ZlibDecoder::new(chunk);
+            let mut buf = Vec::new();
+            if dec.read_to_end(&mut buf).is_ok() {
+                text.push_str(&String::from_utf8_lossy(&buf));
+            }
+            pos = data_start + end_rel + 9;
+        }
+        text
+    }
+
+    #[test]
+    fn preprinted_check_omits_dollars_stops_asterisks_early_and_hides_class_on_vendor_stub() {
+        let mut doc = VoucherCheckDoc {
+            check_number: "2051".into(),
+            date: NaiveDate::from_ymd_opt(2026, 4, 15).unwrap(),
+            branding: CompanyBranding::minimal("Callahan Creek Farms LLC"),
+            bank_name: Some("Heartland State Bank".into()),
+            bank_account_label: Some("1100 Farm Checking".into()),
+            payee_name: "Heartland Farmers Co-op".into(),
+            payee_address_lines: vec!["800 Co-op Way".into(), "Boone, IA 50036".into()],
+            amount: "1250.50".parse().unwrap(),
+            currency: Currency::USD,
+            memo: "Spring fertilizer".into(),
+            stub_lines: vec![CheckStubLine {
+                reference: "INV-440".into(),
+                date: Some(NaiveDate::from_ymd_opt(2026, 4, 10).unwrap()),
+                account_code: Some("6170".into()),
+                description: "Anhydrous Ammonia".into(),
+                class_or_enterprise: Some("Corn-North80".into()),
+                amount: "1250.50".parse().unwrap(),
+            }],
+            micr: None,
+            draw_form_guides: false,
+            is_void: false,
+        };
+
+        let pre_pdf = render_voucher_check_pdf(&doc).expect("render preprinted check");
+        let pre_text = decompress_pdf_text(&pre_pdf);
+        assert!(pre_text.contains("One Thousand Two Hundred Fifty and 50/100 ***"));
+        assert!(!pre_text.contains("50/100 Dollars"));
+        assert!(!pre_text.contains("***..."));
+
+        let pre_padded = pad_check_words_with_asterisks(
+            "One Thousand Two Hundred Fifty and 50/100",
+            Font::Helvetica,
+            9.2,
+            455.0,
+        );
+        let blank_padded = pad_check_words_with_asterisks(
+            "One Thousand Two Hundred Fifty and 50/100 Dollars",
+            Font::Helvetica,
+            9.2,
+            540.0,
+        );
+        assert!(measure_text_width(&pre_padded, Font::Helvetica, 9.2) <= 455.0);
+        assert!(
+            measure_text_width(&pre_padded, Font::Helvetica, 9.2)
+                < measure_text_width(&blank_padded, Font::Helvetica, 9.2) - 70.0
+        );
+
+        // Internal class/enterprise appears on Company File Copy only, omitted from Vendor Copy.
+        assert_eq!(pre_text.matches("Corn-North80").count(), 1);
+        assert_eq!(pre_text.matches("CLASS / ENTERPRISE").count(), 1);
+
+        // Blank check stock mode prints a single "Dollars" suffix.
+        doc.draw_form_guides = true;
+        let blank_pdf = render_voucher_check_pdf(&doc).expect("render blank check");
+        let blank_text = decompress_pdf_text(&blank_pdf);
+        assert!(blank_text.contains("One Thousand Two Hundred Fifty and 50/100 Dollars ***"));
+        assert_eq!(blank_text.matches("Corn-North80").count(), 1);
     }
 }

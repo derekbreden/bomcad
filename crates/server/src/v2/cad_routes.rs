@@ -92,6 +92,23 @@ const ECO_SO_LINK_PERMISSIONS: &[Permission] = &[
 const DEFAULT_SHOP_LABOR_RATE_PER_HR: i64 = 85;
 const SHIFT_MINUTES_PER_DAY: i64 = 480;
 
+fn enforce_write_role_before_parse(
+    principal: &bomcad_auth::AuthenticatedPrincipal,
+    perm: Permission,
+) -> Result<(), ApiV2Err> {
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "agent tokens are read-only on /api/v2/tenants/* write endpoints; submit a proposal instead",
+        ));
+    }
+    if !principal.actor.has_permission(perm) {
+        return Err(ApiV2Err::forbidden(format!(
+            "insufficient permission: {perm}"
+        )));
+    }
+    Ok(())
+}
+
 fn enforce_ccb_reviewer_write(
     principal: &bomcad_auth::AuthenticatedPrincipal,
     company: &CompanyCode,
@@ -2668,41 +2685,41 @@ async fn delete_file_balloon(
 const DEFAULT_REDLINE_COLOR: &str = "#dc2626";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct DrawingRedlineRecord {
-    redline_id: String,
-    file_id: String,
-    company: String,
-    kind: String,
-    page: u32,
-    x: f64,
-    y: f64,
+pub(crate) struct DrawingRedlineRecord {
+    pub(crate) redline_id: String,
+    pub(crate) file_id: String,
+    pub(crate) company: String,
+    pub(crate) kind: String,
+    pub(crate) page: u32,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    width: Option<f64>,
+    pub(crate) width: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    height: Option<f64>,
+    pub(crate) height: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    points: Option<Vec<[f64; 2]>>,
+    pub(crate) points: Option<Vec<[f64; 2]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    label: Option<String>,
-    text: String,
-    color: String,
+    pub(crate) label: Option<String>,
+    pub(crate) text: String,
+    pub(crate) color: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    eco_id: Option<String>,
+    pub(crate) eco_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    characteristic_no: Option<u32>,
-    status: String,
-    author_id: String,
-    author_name: String,
-    created_at: String,
-    updated_at: String,
+    pub(crate) characteristic_no: Option<u32>,
+    pub(crate) status: String,
+    pub(crate) author_id: String,
+    pub(crate) author_name: String,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    resolved_by: Option<String>,
+    pub(crate) resolved_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    resolved_by_name: Option<String>,
+    pub(crate) resolved_by_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    resolved_at: Option<String>,
+    pub(crate) resolved_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    resolution_note: Option<String>,
+    pub(crate) resolution_note: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2833,7 +2850,7 @@ fn validate_redline_points(points: &[[f64; 2]]) -> Result<(), ApiV2Err> {
     Ok(())
 }
 
-fn replay_file_redlines(
+pub(crate) fn replay_file_redlines(
     state: &V2State,
     db: &TenantDb,
     company: &CompanyCode,
@@ -5122,23 +5139,23 @@ fn default_workflow_version() -> u32 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct EcoWorkflowStage {
-    stage_id: String,
-    name: String,
+pub(crate) struct EcoWorkflowStage {
+    pub(crate) stage_id: String,
+    pub(crate) name: String,
     #[serde(default = "default_stage_order")]
-    order: u32,
+    pub(crate) order: u32,
     #[serde(default = "default_stage_mode")]
-    mode: String,
+    pub(crate) mode: String,
     #[serde(default)]
-    roles: Vec<String>,
+    pub(crate) roles: Vec<String>,
     #[serde(default = "default_min_approvals")]
-    min_approvals: u32,
+    pub(crate) min_approvals: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    sla_hours: Option<u32>,
+    pub(crate) sla_hours: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    escalation_role: Option<String>,
+    pub(crate) escalation_role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    escalation_user_id: Option<String>,
+    pub(crate) escalation_user_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5163,12 +5180,12 @@ fn default_min_approvals() -> u32 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct EcoWorkflowChecklistTemplate {
-    label: String,
+pub(crate) struct EcoWorkflowChecklistTemplate {
+    pub(crate) label: String,
     #[serde(default = "default_true_bool")]
-    required: bool,
+    pub(crate) required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    linked_rule_id: Option<String>,
+    pub(crate) linked_rule_id: Option<String>,
 }
 
 fn default_true_bool() -> bool {
@@ -5215,23 +5232,23 @@ fn encode_workflow_stages_json(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct EcoWorkflowSnapshot {
-    eco_id: String,
-    workflow_id: String,
-    workflow_name: String,
-    lane: String,
+pub(crate) struct EcoWorkflowSnapshot {
+    pub(crate) eco_id: String,
+    pub(crate) workflow_id: String,
+    pub(crate) workflow_name: String,
+    pub(crate) lane: String,
     #[serde(default = "default_workflow_version")]
-    version: u32,
-    stages: Vec<EcoWorkflowStage>,
+    pub(crate) version: u32,
+    pub(crate) stages: Vec<EcoWorkflowStage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    sla_hours: Option<u32>,
+    pub(crate) sla_hours: Option<u32>,
     #[serde(default)]
-    required_checklist: Vec<EcoWorkflowChecklistTemplate>,
+    pub(crate) required_checklist: Vec<EcoWorkflowChecklistTemplate>,
     #[serde(default)]
-    required_artifacts: Vec<String>,
+    pub(crate) required_artifacts: Vec<String>,
     #[serde(default = "default_true_bool")]
-    block_self_approval: bool,
-    captured_at: String,
+    pub(crate) block_self_approval: bool,
+    pub(crate) captured_at: String,
 }
 
 fn snapshot_from_workflow_row(eco_id: &str, row: &EcoWorkflowRow) -> EcoWorkflowSnapshot {
@@ -5274,7 +5291,7 @@ fn workflow_row_from_snapshot(
     }
 }
 
-fn capture_eco_workflow_snapshot(
+pub(crate) fn capture_eco_workflow_snapshot(
     db: &TenantDb,
     company: &CompanyCode,
     actor_id: &str,
@@ -5355,6 +5372,7 @@ struct EcoSlaStatus {
     is_overdue: bool,
     escalation_role: Option<String>,
     escalation_user_id: Option<String>,
+    escalation_id: Option<String>,
 }
 
 fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
@@ -5381,6 +5399,7 @@ fn compute_eco_sla_status(
             is_overdue: false,
             escalation_role: None,
             escalation_user_id: None,
+            escalation_id: None,
         };
     };
     let (raw_stages, wf_sla, version) = parse_workflow_stages_sla_and_version(wf);
@@ -5403,6 +5422,7 @@ fn compute_eco_sla_status(
             is_overdue: false,
             escalation_role: None,
             escalation_user_id: None,
+            escalation_id: None,
         };
     }
 
@@ -5422,6 +5442,7 @@ fn compute_eco_sla_status(
             is_overdue: false,
             escalation_role: first_pending.and_then(|s| s.escalation_role.clone()),
             escalation_user_id: first_pending.and_then(|s| s.escalation_user_id.clone()),
+            escalation_id: None,
         };
     }
 
@@ -5464,6 +5485,7 @@ fn compute_eco_sla_status(
             is_overdue,
             escalation_role: active.escalation_role.clone(),
             escalation_user_id: active.escalation_user_id.clone(),
+            escalation_id: None,
         }
     } else {
         let sla_due_dt = fallback_entered.and_then(|entered| {
@@ -5482,8 +5504,176 @@ fn compute_eco_sla_status(
             is_overdue,
             escalation_role: None,
             escalation_user_id: None,
+            escalation_id: None,
         }
     }
+}
+
+fn infer_ccb_stage_department_and_role(stage: &EcoWorkflowStage) -> (&'static str, String) {
+    let mut haystack = format!(
+        "{} {}",
+        stage.stage_id.to_ascii_lowercase(),
+        stage.name.to_ascii_lowercase()
+    );
+    for r in &stage.roles {
+        haystack.push(' ');
+        haystack.push_str(&r.to_ascii_lowercase());
+    }
+    let department =
+        if haystack.contains("quality") || haystack.contains("qa") || haystack.contains("capa") {
+            "quality"
+        } else if haystack.contains("manufacturing")
+            || haystack.contains("planner")
+            || haystack.contains("shop_floor")
+            || haystack.contains("warehouse")
+            || haystack.contains("operations")
+            || haystack.contains("buyer")
+            || haystack.contains("mfg")
+        {
+            "operations"
+        } else if haystack.contains("finance") || haystack.contains("accountant") {
+            "finance"
+        } else if haystack.contains("sales") {
+            "sales"
+        } else {
+            "engineering"
+        };
+
+    let role_label = stage
+        .escalation_role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| match raw.to_ascii_lowercase().as_str() {
+            "admin" => "Admin".to_string(),
+            "engineer" => "Engineer".to_string(),
+            "quality" | "quality_inspector" => "Quality Inspector".to_string(),
+            "planner" => "Planner".to_string(),
+            "manufacturing" | "shop_floor_operator" => "Shop Floor Operator".to_string(),
+            "warehouse_operator" => "Warehouse Operator".to_string(),
+            "accountant" => "Accountant".to_string(),
+            "sales_rep" => "Sales Rep".to_string(),
+            "buyer" => "Buyer".to_string(),
+            other => other.to_string(),
+        })
+        .unwrap_or_else(|| match department {
+            "quality" => "Quality Inspector".to_string(),
+            "operations" => "Planner".to_string(),
+            "finance" => "Accountant".to_string(),
+            "sales" => "Sales Rep".to_string(),
+            _ => "Engineer".to_string(),
+        });
+
+    (department, role_label)
+}
+
+/// Emits an idempotent Escalations Hub ticket when an active CCB stage exceeds its SLA.
+fn ensure_overdue_ccb_stage_escalation(
+    db: &TenantDb,
+    company: &CompanyCode,
+    eco: &EcoRecord,
+    workflow: Option<&EcoWorkflowRow>,
+    sla: &EcoSlaStatus,
+    now_utc: DateTime<Utc>,
+) -> Result<Option<String>, ApiV2Err> {
+    if !sla.is_overdue || !eco.status.trim().eq_ignore_ascii_case("in_review") {
+        return Ok(None);
+    }
+    let Some(wf) = workflow else {
+        return Ok(None);
+    };
+    let Some(ref active_stage_id) = sla.active_stage_id else {
+        return Ok(None);
+    };
+
+    let (raw_stages, _, _) = parse_workflow_stages_sla_and_version(wf);
+    let mut indexed: Vec<(usize, EcoWorkflowStage)> = raw_stages.into_iter().enumerate().collect();
+    indexed.sort_by_key(|(idx, st)| (st.order, *idx));
+    let sorted_stages: Vec<EcoWorkflowStage> = indexed.into_iter().map(|(_, st)| st).collect();
+    let Some((pos, active_stage)) = sorted_stages
+        .iter()
+        .enumerate()
+        .find(|(_, st)| st.stage_id == *active_stage_id)
+    else {
+        return Ok(None);
+    };
+
+    let stage_index = pos + 1;
+    let escalation_id = format!("ESC-ECO-{}-S{}", eco.eco_id, stage_index);
+    let existing = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("escalation".to_string()),
+            aggregate_id: Some(escalation_id.clone()),
+            event_type: Some("escalation.created".to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    if !existing.is_empty() {
+        return Ok(Some(escalation_id));
+    }
+
+    let (department, assignee_role) = infer_ccb_stage_department_and_role(active_stage);
+    let sla_hours = sla.sla_hours.unwrap_or(24).max(1);
+    let sla_due_dt = sla
+        .sla_due_at
+        .as_deref()
+        .and_then(parse_rfc3339_utc)
+        .unwrap_or(now_utc);
+    let priority = match eco
+        .priority
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("urgent" | "critical") => "urgent",
+        _ => "high",
+    };
+    let title = format!("Overdue CCB stage: {} ({})", active_stage.name, eco.eco_id);
+    let summary = format!(
+        "ECO {} ({} {} -> {}) passed its {}h SLA at CCB stage '{}' (due {}).",
+        eco.eco_id,
+        eco.part_id.as_str(),
+        eco.from_rev.as_str(),
+        eco.to_rev.as_str(),
+        sla_hours,
+        active_stage.name,
+        sla_due_dt.to_rfc3339(),
+    );
+
+    let payload = json!({
+        "id": escalation_id,
+        "department": department,
+        "title": title,
+        "summary": summary,
+        "priority": priority,
+        "status": "open",
+        "pre_order": false,
+        "entity_kind": "eco",
+        "entity_id": eco.eco_id,
+        "customer_id": eco.customer_id,
+        "customer_name": null,
+        "quote_id": null,
+        "assignee_user_id": active_stage.escalation_user_id,
+        "assignee_role": assignee_role,
+        "sla_hours": sla_hours,
+        "sla_due_at": sla_due_dt,
+        "created_by": "system-ccb-sla",
+        "created_by_display_name": "CCB SLA Monitor",
+        "created_at": now_utc,
+    });
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        "system-ccb-sla",
+        CAD_WRITER_ID,
+        "escalation",
+        &escalation_id,
+        "escalation.created",
+        payload,
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+    Ok(Some(escalation_id))
 }
 
 fn enrich_eco_json_with_sla(eco: &EcoRecord, sla: &EcoSlaStatus) -> Value {
@@ -5498,6 +5688,7 @@ fn enrich_eco_json_with_sla(eco: &EcoRecord, sla: &EcoSlaStatus) -> Value {
         obj.insert("is_overdue".to_string(), json!(sla.is_overdue));
         obj.insert("escalation_role".to_string(), json!(sla.escalation_role));
         obj.insert("escalation_user_id".to_string(), json!(sla.escalation_user_id));
+        obj.insert("escalation_id".to_string(), json!(sla.escalation_id));
     }
     val
 }
@@ -5580,7 +5771,7 @@ fn extract_at_mentions(text: &str) -> Vec<String> {
     out
 }
 
-fn ensure_default_eco_workflows(
+pub(crate) fn ensure_default_eco_workflows(
     db: &TenantDb,
     company: &CompanyCode,
 ) -> Result<Vec<EcoWorkflowRow>, ApiV2Err> {
@@ -6221,6 +6412,199 @@ fn enforce_eco_fit_rule_gates(
             "failing_rules": failures,
         }),
     })
+}
+
+/// Evaluates checklist items carrying a `linked_rule_id` against `eco.after_file_id`.
+/// Fails closed when `after_file_id` is absent or lacks a passing run for the linked rule.
+fn evaluate_checklist_linked_fit_rule_gates(
+    db: &TenantDb,
+    company: &CompanyCode,
+    eco: &EcoRecord,
+    workflow: Option<&EcoWorkflowRow>,
+    checklist: &[EcoChecklistItemRow],
+) -> Result<Vec<Value>, ApiV2Err> {
+    let mut linked_items: Vec<(String, String)> = Vec::new();
+    let mut seen_rule_ids: BTreeSet<String> = BTreeSet::new();
+
+    if !checklist.is_empty() {
+        for item in checklist {
+            if let Some(rid) = item
+                .linked_rule_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && seen_rule_ids.insert(rid.to_string())
+            {
+                linked_items.push((rid.to_string(), item.label.clone()));
+            }
+        }
+    } else if let Some(wf) = workflow {
+        for tmpl in parse_workflow_checklist_templates(wf) {
+            if let Some(rid) = tmpl
+                .linked_rule_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && seen_rule_ids.insert(rid.to_string())
+            {
+                linked_items.push((rid.to_string(), tmpl.label));
+            }
+        }
+    }
+
+    if linked_items.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let all_rules = db
+        .list_cad_fit_rules(company, None)
+        .map_err(map_erp_err_v2)?;
+    let rule_by_id: BTreeMap<&str, &CadFitRuleRow> = all_rules
+        .iter()
+        .map(|r| (r.rule_id.as_str(), r))
+        .collect();
+    let after_file_id = eco
+        .after_file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let file_runs = match after_file_id {
+        Some(fid) => db
+            .list_cad_fit_runs(company, None, Some(fid))
+            .map_err(map_erp_err_v2)?,
+        None => Vec::new(),
+    };
+
+    let mut failures = Vec::new();
+    for (rule_id, checklist_label) in linked_items {
+        let rule_name = rule_by_id
+            .get(rule_id.as_str())
+            .map(|r| r.name.as_str())
+            .unwrap_or(checklist_label.as_str());
+
+        let Some(after_fid) = after_file_id else {
+            failures.push(json!({
+                "rule_id": rule_id,
+                "rule_name": rule_name,
+                "checklist_label": checklist_label,
+                "run_id": null,
+                "verdict": "missing_cad",
+                "reason": format!(
+                    "Checklist item '{}' requires an attached after_file_id CAD model with a passing fit run for rule '{}'",
+                    checklist_label, rule_id
+                ),
+            }));
+            continue;
+        };
+
+        let mut matched_rule_run: Option<(&CadFitRunRow, Value)> = None;
+        for run in &file_runs {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&run.results_json)
+                && let Some(arr) = parsed.get("results").and_then(Value::as_array)
+                && let Some(entry) = arr.iter().find(|item| {
+                    item.get("rule_id").and_then(Value::as_str) == Some(rule_id.as_str())
+                })
+            {
+                matched_rule_run = Some((run, entry.clone()));
+                break;
+            }
+        }
+
+        match matched_rule_run {
+            Some((run, entry)) => {
+                let passed = entry
+                    .get("passed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let entry_state = entry
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let entry_clashed =
+                    matches!(entry_state.as_deref(), Some("clashes" | "clash" | "fail"));
+                if !passed || entry_clashed {
+                    let reason = entry
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .or_else(|| entry.get("summary").and_then(Value::as_str))
+                        .unwrap_or("Linked CAD fit rule failed with a clash or clearance violation");
+                    failures.push(json!({
+                        "rule_id": rule_id,
+                        "rule_name": rule_name,
+                        "checklist_label": checklist_label,
+                        "run_id": run.run_id,
+                        "verdict": entry_state.as_deref().unwrap_or("fail"),
+                        "reason": reason,
+                    }));
+                }
+            }
+            None => {
+                failures.push(json!({
+                    "rule_id": rule_id,
+                    "rule_name": rule_name,
+                    "checklist_label": checklist_label,
+                    "run_id": null,
+                    "verdict": "missing",
+                    "reason": format!(
+                        "No passing CAD fit run recorded for rule '{}' on attached CAD file '{}'",
+                        rule_id, after_fid
+                    ),
+                }));
+            }
+        }
+    }
+
+    Ok(failures)
+}
+
+fn enforce_checklist_linked_fit_rule_gates(
+    db: &TenantDb,
+    company: &CompanyCode,
+    eco: &EcoRecord,
+    workflow: Option<&EcoWorkflowRow>,
+    checklist: &[EcoChecklistItemRow],
+) -> Result<(), ApiV2Err> {
+    let failures = evaluate_checklist_linked_fit_rule_gates(db, company, eco, workflow, checklist)?;
+    if failures.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = failures
+        .iter()
+        .filter_map(|f| f["rule_name"].as_str().map(ToOwned::to_owned))
+        .collect();
+    Err(ApiV2Err {
+        status: StatusCode::UNPROCESSABLE_ENTITY,
+        code: "VALIDATION_ERROR",
+        message: format!(
+            "ECO '{}' cannot proceed until linked CAD fit rule(s) pass on the revised CAD file: {}",
+            eco.eco_id,
+            names.join(", ")
+        ),
+        details: json!({
+            "eco_id": eco.eco_id,
+            "part_id": eco.part_id.as_str(),
+            "after_file_id": eco.after_file_id,
+            "failing_rules": failures,
+        }),
+    })
+}
+
+fn merge_fit_gate_failures(mut base: Vec<Value>, extra: Vec<Value>) -> Vec<Value> {
+    let mut seen: BTreeSet<String> = base
+        .iter()
+        .filter_map(|v| v.get("rule_id").and_then(Value::as_str).map(ToOwned::to_owned))
+        .collect();
+    for item in extra {
+        let key = item
+            .get("rule_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if key.is_empty() || seen.insert(key) {
+            base.push(item);
+        }
+    }
+    base
 }
 
 struct WorkflowApprovalProgress {
@@ -7084,6 +7468,7 @@ async fn post_ecm_workflow(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    enforce_write_role_before_parse(&principal, Permission::ApproveEco)?;
     let req: UpsertEcoWorkflowBody = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)
@@ -7157,6 +7542,7 @@ async fn put_ecm_workflow(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    enforce_write_role_before_parse(&principal, Permission::ApproveEco)?;
     let req: UpsertEcoWorkflowBody = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)
@@ -7188,6 +7574,7 @@ async fn put_ecm_workflow(
     let normalized_stages = normalize_workflow_stages(req.stages, req.mode.as_deref());
     let stages_json =
         encode_workflow_stages_json(&normalized_stages, req.sla_hours, next_version)?;
+    let prev_serialized = existing.as_ref().map(serialize_eco_workflow);
     let row = EcoWorkflowRow {
         workflow_id,
         company: company.clone(),
@@ -7200,12 +7587,16 @@ async fn put_ecm_workflow(
             .map_err(|e| ApiV2Err::internal(format!("serializing workflow artifacts: {e}")))?,
         block_self_approval: req.block_self_approval,
         is_default: req.is_default,
-        created_at: existing.map(|e| e.created_at).unwrap_or_else(|| now.clone()),
+        created_at: existing
+            .as_ref()
+            .map(|e| e.created_at.clone())
+            .unwrap_or_else(|| now.clone()),
         updated_at: now,
     };
     db.upsert_eco_workflow(&row).map_err(map_erp_err_v2)?;
 
     let serialized = serialize_eco_workflow(&row);
+    let changed_fields = diff_workflow_fields(prev_serialized.as_ref(), &serialized);
     let ev = EventEnvelope::new(
         company.clone(),
         None,
@@ -7218,6 +7609,7 @@ async fn put_ecm_workflow(
             "workflow_id": row.workflow_id,
             "previous_version": prev_version,
             "version": next_version,
+            "changed_fields": changed_fields,
             "workflow": serialized.clone(),
         }),
     );
@@ -7225,6 +7617,159 @@ async fn put_ecm_workflow(
 
     ok_v2(json!({
         "workflow": serialized,
+    }))
+}
+
+fn diff_workflow_fields(prev: Option<&Value>, next: &Value) -> Vec<String> {
+    const FIELDS: &[&str] = &[
+        "name",
+        "lane",
+        "stages",
+        "sla_hours",
+        "required_checklist",
+        "required_artifacts",
+        "block_self_approval",
+        "is_default",
+    ];
+    let Some(prev_val) = prev else {
+        return FIELDS.iter().map(|f| (*f).to_string()).collect();
+    };
+    let mut changed = Vec::new();
+    for &field in FIELDS {
+        if prev_val.get(field) != next.get(field) {
+            changed.push(field.to_string());
+        }
+    }
+    changed
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WorkflowAuditQuery {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    workflow_id: Option<String>,
+}
+
+async fn get_ecm_workflows_audit(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<WorkflowAuditQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let wf_filter = query
+        .workflow_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut raw_events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("eco_workflow".to_string()),
+            aggregate_id: wf_filter,
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    raw_events.sort_by(|a, b| a.occurred_at.cmp(&b.occurred_at).then(a.seq.cmp(&b.seq)));
+
+    let mut prior_snapshot_by_wf: BTreeMap<String, Value> = BTreeMap::new();
+    let mut entries: Vec<Value> = Vec::new();
+    for ev in raw_events {
+        let action = match ev.event_type.as_str() {
+            "eco_workflow.created" | "ecm.workflow_created" => "created",
+            "eco_workflow.updated" | "ecm.workflow_updated" => "updated",
+            "eco_workflow.deleted" | "ecm.workflow_deleted" => "deleted",
+            _ => continue,
+        };
+        let workflow_id = ev
+            .payload
+            .get("workflow_id")
+            .and_then(Value::as_str)
+            .unwrap_or(&ev.aggregate_id)
+            .to_string();
+        let current_wf_val = match action {
+            "created" => ev.payload.get("workflow").unwrap_or(&ev.payload).clone(),
+            "updated" => ev
+                .payload
+                .get("workflow")
+                .cloned()
+                .unwrap_or_else(|| ev.payload.clone()),
+            "deleted" => ev
+                .payload
+                .get("deleted_workflow")
+                .cloned()
+                .unwrap_or(Value::Null),
+            _ => Value::Null,
+        };
+        let workflow_name = current_wf_val
+            .get("name")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let version = ev
+            .payload
+            .get("version")
+            .and_then(Value::as_u64)
+            .or_else(|| current_wf_val.get("version").and_then(Value::as_u64))
+            .unwrap_or(1);
+        let previous_version = ev.payload.get("previous_version").and_then(Value::as_u64);
+
+        let changed_fields: Vec<String> = if let Some(arr) = ev
+            .payload
+            .get("changed_fields")
+            .and_then(Value::as_array)
+        {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        } else {
+            match action {
+                "created" => diff_workflow_fields(None, &current_wf_val),
+                "updated" => diff_workflow_fields(
+                    prior_snapshot_by_wf.get(&workflow_id),
+                    &current_wf_val,
+                ),
+                "deleted" => vec!["deleted".to_string()],
+                _ => Vec::new(),
+            }
+        };
+
+        if !current_wf_val.is_null() {
+            prior_snapshot_by_wf.insert(workflow_id.clone(), current_wf_val);
+        }
+
+        let actor_name = resolve_actor_display_name(&state, &ev.actor_id, None);
+        entries.push(json!({
+            "event_id": ev.id.to_string(),
+            "seq": ev.seq,
+            "event_type": ev.event_type,
+            "action": action,
+            "workflow_id": workflow_id,
+            "workflow_name": workflow_name,
+            "version": version,
+            "previous_version": previous_version,
+            "changed_fields": changed_fields,
+            "actor_id": ev.actor_id,
+            "actor_name": actor_name,
+            "occurred_at": ev.occurred_at.to_rfc3339(),
+            "payload": ev.payload,
+        }));
+    }
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "count": entries.len(),
+        "audit": entries,
+        "events": entries,
     }))
 }
 
@@ -7385,13 +7930,17 @@ async fn get_ecm_ecos(
         } else {
             Vec::new()
         };
-        let sla = compute_eco_sla_status(
+        let mut sla = compute_eco_sla_status(
             eco,
             wf_opt,
             &signoffs,
             submitted_at_by_eco.get(&eco.eco_id).copied(),
             now_utc,
         );
+        if sla.is_overdue {
+            sla.escalation_id =
+                ensure_overdue_ccb_stage_escalation(&db, &company, eco, wf_opt, &sla, now_utc)?;
+        }
         ecos.push(enrich_eco_json_with_sla(eco, &sla));
     }
 
@@ -7408,6 +7957,7 @@ async fn post_ecm_eco(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    enforce_write_role_before_parse(&principal, Permission::WriteDraft)?;
     let req: CreateEcoBody = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)
@@ -7525,6 +8075,7 @@ async fn post_ecm_eco(
     );
 
     created_v2(json!({
+        "eco_id": eco_id,
         "eco": eco,
         "workflow_version": workflow_version,
     }))
@@ -7704,13 +8255,24 @@ async fn get_ecm_eco_detail(
         })
         .collect();
 
-    let sla = compute_eco_sla_status(
+    let now_utc = Utc::now();
+    let mut sla = compute_eco_sla_status(
         &eco,
         workflow.as_ref(),
         &signoffs,
         submitted_at,
-        Utc::now(),
+        now_utc,
     );
+    if sla.is_overdue {
+        sla.escalation_id = ensure_overdue_ccb_stage_escalation(
+            &db,
+            &company,
+            &eco,
+            workflow.as_ref(),
+            &sla,
+            now_utc,
+        )?;
+    }
     let enriched_eco = enrich_eco_json_with_sla(&eco, &sla);
 
     let progress = evaluate_workflow_approval_progress(
@@ -7721,7 +8283,16 @@ async fn get_ecm_eco_detail(
         &signoffs,
         &checklist,
     )?;
-    let fit_gate_failures = evaluate_eco_fit_rule_gates(&db, &company, &eco)?;
+    let fit_gate_failures = merge_fit_gate_failures(
+        evaluate_eco_fit_rule_gates(&db, &company, &eco)?,
+        evaluate_checklist_linked_fit_rule_gates(
+            &db,
+            &company,
+            &eco,
+            workflow.as_ref(),
+            &checklist,
+        )?,
+    );
     let special_order_impact = compute_special_order_eco_impact(&state, &db, &company, &eco)?;
 
     ok_v2(json!({
@@ -8105,7 +8676,7 @@ fn load_explicit_eco_so_links(
     Ok(links)
 }
 
-fn compute_special_order_eco_impact(
+pub(crate) fn compute_special_order_eco_impact(
     state: &V2State,
     db: &TenantDb,
     company: &CompanyCode,
@@ -9164,6 +9735,7 @@ async fn post_ecm_eco_submit(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    enforce_write_role_before_parse(&principal, Permission::WriteDraft)?;
     let req: SubmitEcoBody = if body.is_empty() {
         SubmitEcoBody::default()
     } else {
@@ -9209,6 +9781,17 @@ async fn post_ecm_eco_submit(
         }
     }
 
+    let existing_checklist = db
+        .list_eco_checklist_items(&company, &eco_id)
+        .map_err(map_erp_err_v2)?;
+    enforce_checklist_linked_fit_rule_gates(
+        &db,
+        &company,
+        &eco,
+        workflow.as_ref(),
+        &existing_checklist,
+    )?;
+
     eco.status = "in_review".to_string();
     eco.changes_requested_note = None;
 
@@ -9224,9 +9807,6 @@ async fn post_ecm_eco_submit(
         .map_err(map_erp_err_v2)?;
 
     // Initialize checklist items from workflow template if none exist yet.
-    let existing_checklist = db
-        .list_eco_checklist_items(&company, &eco_id)
-        .map_err(map_erp_err_v2)?;
     if existing_checklist.is_empty()
         && let Some(ref wf) = workflow
     {
@@ -9293,6 +9873,7 @@ async fn post_ecm_eco_approve(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    enforce_write_role_before_parse(&principal, Permission::ApproveEco)?;
     let req: ApproveEcoBody = if body.is_empty() {
         ApproveEcoBody::default()
     } else {
@@ -9423,6 +10004,16 @@ async fn post_ecm_eco_approve(
         }
     }
 
+    let checklist_for_gate = db
+        .list_eco_checklist_items(&company, &eco_id)
+        .map_err(map_erp_err_v2)?;
+    enforce_checklist_linked_fit_rule_gates(
+        &db,
+        &company,
+        &eco,
+        active_wf.as_ref(),
+        &checklist_for_gate,
+    )?;
     enforce_eco_fit_rule_gates(&db, &company, &eco)?;
 
     eco.status = "approved".to_string();
@@ -9818,7 +10409,16 @@ async fn post_ecm_eco_signoff(
         &signoffs,
         &checklist,
     )?;
-    let fit_gate_failures = evaluate_eco_fit_rule_gates(&db, &company, &eco)?;
+    let fit_gate_failures = merge_fit_gate_failures(
+        evaluate_eco_fit_rule_gates(&db, &company, &eco)?,
+        evaluate_checklist_linked_fit_rule_gates(
+            &db,
+            &company,
+            &eco,
+            workflow.as_ref(),
+            &checklist,
+        )?,
+    );
 
     if decision == "rejected" {
         eco.status = "rejected".to_string();
@@ -9976,7 +10576,16 @@ async fn patch_ecm_eco_checklist_item(
             &signoffs,
             &checklist,
         )?;
-        let fit_gate_failures = evaluate_eco_fit_rule_gates(&db, &company, &eco)?;
+        let fit_gate_failures = merge_fit_gate_failures(
+            evaluate_eco_fit_rule_gates(&db, &company, &eco)?,
+            evaluate_checklist_linked_fit_rule_gates(
+                &db,
+                &company,
+                &eco,
+                workflow.as_ref(),
+                &checklist,
+            )?,
+        );
         if progress.ready_to_approve && fit_gate_failures.is_empty() {
             eco.status = "approved".to_string();
             auto_approved = true;
@@ -10273,6 +10882,74 @@ fn apply_eco_bom_redlines_to_wo_components(
     warnings
 }
 
+fn select_single_bom_for_work_order<'a>(
+    boms: &'a [BomRecord],
+    wo: &WorkOrderRecord,
+    eco: &EcoRecord,
+    today: NaiveDate,
+) -> Option<&'a BomRecord> {
+    if let Some(ref bom_id) = wo.bom_id
+        && let Some(found) = boms.iter().find(|b| b.id == *bom_id)
+    {
+        return Some(found);
+    }
+
+    let same_part_and_plant: Vec<&BomRecord> = boms
+        .iter()
+        .filter(|b| b.parent_item_id == wo.item_id && b.plant_id == wo.plant_id)
+        .collect();
+    let pool: Vec<&BomRecord> = if !same_part_and_plant.is_empty() {
+        same_part_and_plant
+    } else {
+        boms.iter()
+            .filter(|b| b.parent_item_id == wo.item_id)
+            .collect()
+    };
+    if pool.is_empty() {
+        return None;
+    }
+
+    if let Some(found) = pool
+        .iter()
+        .copied()
+        .filter(|b| b.revision == wo.revision)
+        .max_by(|a, b| a.valid_from.cmp(&b.valid_from).then(a.id.cmp(&b.id)))
+    {
+        return Some(found);
+    }
+    if let Some(found) = pool
+        .iter()
+        .copied()
+        .filter(|b| b.revision == eco.from_rev)
+        .max_by(|a, b| a.valid_from.cmp(&b.valid_from).then(a.id.cmp(&b.id)))
+    {
+        return Some(found);
+    }
+
+    if let Some(found) = pool
+        .iter()
+        .copied()
+        .filter(|b| {
+            b.valid_from.is_none_or(|d| d <= today) && b.valid_to.is_none_or(|d| d >= today)
+        })
+        .max_by(|a, b| {
+            a.valid_from
+                .cmp(&b.valid_from)
+                .then(a.revision.as_str().cmp(b.revision.as_str()))
+                .then(a.id.cmp(&b.id))
+        })
+    {
+        return Some(found);
+    }
+
+    pool.into_iter().max_by(|a, b| {
+        a.revision
+            .as_str()
+            .cmp(b.revision.as_str())
+            .then(a.id.cmp(&b.id))
+    })
+}
+
 async fn post_ecm_eco_push_work_orders(
     State(state): State<Arc<V2State>>,
     AxumPath((tenant, eco_id)): AxumPath<(String, String)>,
@@ -10280,16 +10957,23 @@ async fn post_ecm_eco_push_work_orders(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
-    let req: PushWorkOrdersEcoBody = parse_json_body(&body)?;
-    let db = state
-        .open_tenant_for_master(&tenant)
-        .map_err(map_erp_err_v2)?;
-    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
     if principal.is_agent {
         return Err(ApiV2Err::forbidden(
             "agent tokens are read-only on /api/v2/tenants/* write endpoints; submit a proposal instead",
         ));
     }
+    if !principal.actor.has_permission(Permission::ApproveEco)
+        && !principal.actor.has_permission(Permission::ReleaseProduction)
+    {
+        return Err(ApiV2Err::forbidden(
+            "pushing ECO BOM changes to work orders requires ApproveEco or ReleaseProduction permission",
+        ));
+    }
+    let req: PushWorkOrdersEcoBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
     if principal.authorize(&company, Permission::ApproveEco).is_err()
         && principal
             .authorize(&company, Permission::ReleaseProduction)
@@ -10358,13 +11042,12 @@ async fn post_ecm_eco_push_work_orders(
 
             let order_qty = stored.data.qty_ordered.max(Decimal::ONE);
 
-            // Hydrate empty `wo.components` from parent part's current BomRecord before applying redlines.
-            if stored.data.components.is_empty() {
-                let parent_lines: Vec<&BomLineRecord> = boms
-                    .iter()
-                    .filter(|b| b.parent_item_id == stored.data.item_id)
-                    .flat_map(|b| b.lines.iter())
-                    .collect();
+            // Hydrate empty `wo.components` from the single matching BomRecord before applying redlines.
+            if stored.data.components.is_empty()
+                && let Some(matched_bom) =
+                    select_single_bom_for_work_order(&boms, &stored.data, &eco, today)
+            {
+                let parent_lines: Vec<&BomLineRecord> = matched_bom.lines.iter().collect();
                 let active_lines: Vec<&BomLineRecord> = parent_lines
                     .iter()
                     .copied()
@@ -10378,16 +11061,26 @@ async fn post_ecm_eco_push_work_orders(
                 } else {
                     active_lines
                 };
+                let base_qty = if matched_bom.base_qty > Decimal::ZERO {
+                    matched_bom.base_qty
+                } else {
+                    Decimal::ONE
+                };
                 for bl in seed_lines {
                     let cid = bl.component_item_id.as_str();
                     let desc = item_name_by_id
                         .get(cid)
                         .cloned()
                         .unwrap_or_else(|| cid.to_string());
+                    let qty_required = if base_qty == Decimal::ONE {
+                        bl.qty_per * order_qty
+                    } else {
+                        ((bl.qty_per * order_qty) / base_qty).round_dp(6)
+                    };
                     stored.data.components.push(WorkOrderComponentRecord {
                         part_id: bl.component_item_id.clone(),
                         description: desc,
-                        qty_required: bl.qty_per * order_qty,
+                        qty_required,
                         qty_issued: Decimal::ZERO,
                         unit: bl.unit,
                     });
@@ -10536,6 +11229,17 @@ async fn post_ecm_eco_implement(
             eco.eco_id, eco.status
         )));
     }
+    let active_wf_imp = resolve_active_workflow_for_eco(&db, &company, &eco, false)?;
+    let checklist_imp = db
+        .list_eco_checklist_items(&company, &eco_id)
+        .map_err(map_erp_err_v2)?;
+    enforce_checklist_linked_fit_rule_gates(
+        &db,
+        &company,
+        &eco,
+        active_wf_imp.as_ref(),
+        &checklist_imp,
+    )?;
     enforce_eco_fit_rule_gates(&db, &company, &eco)?;
     validate_eco_bom_changes(&req.bom_changes)?;
     validate_eco_routing_changes(&req.routing_changes)?;
@@ -12269,6 +12973,10 @@ pub fn extra_router() -> axum::Router<Arc<V2State>> {
         .route(
             "/tenants/{tenant}/ecm/workflows",
             get(get_ecm_workflows).post(post_ecm_workflow),
+        )
+        .route(
+            "/tenants/{tenant}/ecm/workflows/audit",
+            get(get_ecm_workflows_audit),
         )
         .route(
             "/tenants/{tenant}/ecm/workflows/{workflow_id}",
@@ -15442,5 +16150,626 @@ mod eco_governance_and_pdm_tests {
         assert_eq!(orders[1]["revised_projected_ship_date"], "2026-07-25");
         assert_eq!(orders[1]["customer_notified"], true);
         assert_eq!(orders[1]["linked_by_name"], "Sam Sales");
+    }
+
+    #[tokio::test]
+    async fn push_work_orders_hydrates_single_bom_revision_without_doubling_components() {
+        let (state, app, admin_cookie, eng_cookie, _qa_cookie, planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+        let db = state.open_tenant_for_master("ccb-org").unwrap();
+        let co = CompanyCode::new("CCB1");
+        let plant_id = resolve_default_plant(&db, &co, None).unwrap();
+        let today = Utc::now().date_naive();
+        let yesterday = today.pred_opt().unwrap_or(today);
+
+        // Seed both Rev A and Rev B BOMs for the same parent item plus an unhydrated Rev A WO.
+        db.with_writer_tx(|tx| {
+            let bom_a = BomRecord {
+                id: "BOM-HYD-REV-A".to_string(),
+                company: co.clone(),
+                plant_id: plant_id.clone(),
+                parent_item_id: PartId::new("HYD-MANIFOLD"),
+                revision: Revision::new("A"),
+                alt_bom: "01".to_string(),
+                valid_from: None,
+                valid_to: Some(yesterday),
+                base_qty: Decimal::ONE,
+                lines: vec![
+                    BomLineRecord {
+                        component_item_id: PartId::new("ORING-OLD"),
+                        qty_per: Decimal::from(2),
+                        unit: Unit::Ea,
+                        component_scrap_pct: Decimal::ZERO,
+                        is_phantom: false,
+                        operation_seq: Some(10),
+                        is_optional: false,
+                        effective_from: None,
+                        effective_to: None,
+                        alt_group: None,
+                        usage_probability_pct: None,
+                        is_co_product: false,
+                        is_by_product: false,
+                    },
+                    BomLineRecord {
+                        component_item_id: PartId::new("BOLT-M8"),
+                        qty_per: Decimal::from(4),
+                        unit: Unit::Ea,
+                        component_scrap_pct: Decimal::ZERO,
+                        is_phantom: false,
+                        operation_seq: Some(20),
+                        is_optional: false,
+                        effective_from: None,
+                        effective_to: None,
+                        alt_group: None,
+                        usage_probability_pct: None,
+                        is_co_product: false,
+                        is_by_product: false,
+                    },
+                ],
+            };
+            let bom_b = BomRecord {
+                id: "BOM-HYD-REV-B".to_string(),
+                company: co.clone(),
+                plant_id: plant_id.clone(),
+                parent_item_id: PartId::new("HYD-MANIFOLD"),
+                revision: Revision::new("B"),
+                alt_bom: "01".to_string(),
+                valid_from: Some(today),
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![
+                    BomLineRecord {
+                        component_item_id: PartId::new("ORING-VITON"),
+                        qty_per: Decimal::from(2),
+                        unit: Unit::Ea,
+                        component_scrap_pct: Decimal::ZERO,
+                        is_phantom: false,
+                        operation_seq: Some(10),
+                        is_optional: false,
+                        effective_from: None,
+                        effective_to: None,
+                        alt_group: None,
+                        usage_probability_pct: None,
+                        is_co_product: false,
+                        is_by_product: false,
+                    },
+                    BomLineRecord {
+                        component_item_id: PartId::new("BOLT-M8"),
+                        qty_per: Decimal::from(4),
+                        unit: Unit::Ea,
+                        component_scrap_pct: Decimal::ZERO,
+                        is_phantom: false,
+                        operation_seq: Some(20),
+                        is_optional: false,
+                        effective_from: None,
+                        effective_to: None,
+                        alt_group: None,
+                        usage_probability_pct: None,
+                        is_co_product: false,
+                        is_by_product: false,
+                    },
+                ],
+            };
+            let _ = MasterStore::create(tx, &bom_a)?;
+            let _ = MasterStore::create(tx, &bom_b)?;
+
+            let wo = WorkOrderRecord {
+                id: "WO-HYD-SINGLE".to_string(),
+                company: co.clone(),
+                plant_id: plant_id.clone(),
+                item_id: PartId::new("HYD-MANIFOLD"),
+                revision: Revision::new("A"),
+                qty_ordered: Decimal::from(3),
+                qty_completed: Decimal::ZERO,
+                qty_scrapped: Decimal::ZERO,
+                qty_remake: Decimal::ZERO,
+                sales_order_id: None,
+                wbs_id: None,
+                bom_id: None,
+                routing_id: None,
+                start_date: today,
+                due_date: today + Duration::days(7),
+                status: MasterWorkOrderStatus::Released,
+                cad_commit: None,
+                quoted_total: None,
+                actual_material_cost: Decimal::ZERO,
+                actual_labor_cost: Decimal::ZERO,
+                actual_overhead_cost: Decimal::ZERO,
+                actual_outside_cost: Decimal::ZERO,
+                actual_scrap_cost: Decimal::ZERO,
+                priority: "normal".to_string(),
+                is_rush: false,
+                components: Vec::new(),
+            };
+            let _ = MasterStore::create(tx, &wo)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let (st_wf, wf_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/workflows",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "name": "Single-Stage Hyd WF",
+                "lane": "standard_ccb",
+                "stages": [{
+                    "stage_id": "stage-eng",
+                    "name": "Engineering",
+                    "order": 1,
+                    "mode": "sequential",
+                    "roles": ["engineer", "admin"],
+                    "min_approvals": 1
+                }],
+                "required_checklist": [],
+                "required_artifacts": []
+            })),
+        )
+        .await;
+        assert_eq!(st_wf, StatusCode::CREATED, "{wf_res}");
+        let wf_id = wf_res["data"]["workflow"]["workflow_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (st_eco, eco_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "eco_id": "ECO-HYD-01",
+                "part_id": "HYD-MANIFOLD",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "Swap manifold o-ring to Viton",
+                "workflow_id": wf_id,
+                "bom_changes": [{
+                    "action": "replace_part",
+                    "part_id": "ORING-OLD",
+                    "replacement_part_id": "ORING-VITON",
+                    "qty_per": "2"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st_eco, StatusCode::CREATED, "{eco_res}");
+        assert_eq!(eco_res["data"]["eco_id"], "ECO-HYD-01");
+        assert_eq!(eco_res["data"]["eco"]["eco_id"], "ECO-HYD-01");
+
+        let (st_sub, _) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-HYD-01/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_sub, StatusCode::OK);
+
+        let (st_sg, sg_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-HYD-01/signoff",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "stage_id": "stage-eng",
+                "decision": "approved"
+            })),
+        )
+        .await;
+        assert_eq!(st_sg, StatusCode::OK, "{sg_res}");
+        assert_eq!(sg_res["data"]["eco"]["status"], "approved");
+
+        let (st_push, push_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-HYD-01/push-work-orders",
+            &planner_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "work_order_ids": ["WO-HYD-SINGLE"]
+            })),
+        )
+        .await;
+        assert_eq!(st_push, StatusCode::OK, "{push_res}");
+
+        let updated_wo = db
+            .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, "WO-HYD-SINGLE"))
+            .unwrap()
+            .unwrap()
+            .data;
+        assert_eq!(updated_wo.components.len(), 2);
+        let bolt_count = updated_wo
+            .components
+            .iter()
+            .filter(|c| c.part_id.as_str() == "BOLT-M8")
+            .count();
+        assert_eq!(bolt_count, 1);
+        let oring = updated_wo
+            .components
+            .iter()
+            .find(|c| c.part_id.as_str() == "ORING-VITON")
+            .expect("replaced o-ring component");
+        assert_eq!(oring.qty_required, Decimal::from(6));
+    }
+
+    #[tokio::test]
+    async fn checklist_linked_fit_rule_gate_fails_closed_until_passing_run_on_after_file() {
+        let (state, app, admin_cookie, eng_cookie, _qa_cookie, _planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+        let db = state.open_tenant_for_master("ccb-org").unwrap();
+        let co = CompanyCode::new("CCB1");
+
+        db.upsert_cad_fit_rule(&CadFitRuleRow {
+            rule_id: "FITRULE-LINKED-01".to_string(),
+            company: co.clone(),
+            part_id: "GEARBOX-9".to_string(),
+            name: "Pinion to Housing Clearance".to_string(),
+            solid_a: "pinion".to_string(),
+            solid_b: "housing".to_string(),
+            min_clearance_mm: 0.4,
+            max_clearance_mm: None,
+            gate_eco: false,
+            created_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+
+        let (st_wf, wf_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/workflows",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "name": "Fit-Gated CCB Workflow",
+                "lane": "standard_ccb",
+                "stages": [{
+                    "stage_id": "stage-eng",
+                    "name": "Engineering",
+                    "order": 1,
+                    "mode": "sequential",
+                    "roles": ["engineer", "admin"],
+                    "min_approvals": 1
+                }],
+                "required_checklist": [{
+                    "label": "Confirm pinion clearance fit rule",
+                    "required": true,
+                    "linked_rule_id": "FITRULE-LINKED-01"
+                }],
+                "required_artifacts": []
+            })),
+        )
+        .await;
+        assert_eq!(st_wf, StatusCode::CREATED, "{wf_res}");
+        let wf_id = wf_res["data"]["workflow"]["workflow_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Create ECO without after_file_id -> submit fails closed with 422 VALIDATION_ERROR.
+        let (st_eco, eco_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "eco_id": "ECO-LINKFIT-01",
+                "part_id": "GEARBOX-9",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "Widen pinion housing bore",
+                "workflow_id": wf_id
+            })),
+        )
+        .await;
+        assert_eq!(st_eco, StatusCode::CREATED, "{eco_res}");
+
+        let (st_sub_nocad, sub_nocad_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-LINKFIT-01/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_sub_nocad, StatusCode::UNPROCESSABLE_ENTITY, "{sub_nocad_res}");
+        assert_eq!(sub_nocad_res["error"]["code"], "VALIDATION_ERROR");
+
+        // Attach after_file_id with a failing fit run -> submit still fails closed.
+        let (st_patch, patch_res) = req_json(
+            &app,
+            Method::PATCH,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-LINKFIT-01",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "after_file_id": "FILE-GB9-REVB"
+            })),
+        )
+        .await;
+        assert_eq!(st_patch, StatusCode::OK, "{patch_res}");
+
+        db.insert_cad_fit_run(&CadFitRunRow {
+            run_id: "FITRUN-GB9-CLASH".to_string(),
+            company: co.clone(),
+            file_id: "FILE-GB9-REVB".to_string(),
+            part_id: "GEARBOX-9".to_string(),
+            verdict: "fail".to_string(),
+            results_json: json!({
+                "kind": "fit_rules_run",
+                "results": [{
+                    "rule_id": "FITRULE-LINKED-01",
+                    "passed": false,
+                    "state": "clashes",
+                    "error": "0.12 mm interference detected"
+                }]
+            })
+            .to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            actor_id: "kelly".to_string(),
+        })
+        .unwrap();
+
+        let (st_sub_clash, sub_clash_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-LINKFIT-01/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_sub_clash, StatusCode::UNPROCESSABLE_ENTITY, "{sub_clash_res}");
+        assert_eq!(sub_clash_res["error"]["code"], "VALIDATION_ERROR");
+
+        // Record a passing fit run on FILE-GB9-REVB -> submit succeeds.
+        db.insert_cad_fit_run(&CadFitRunRow {
+            run_id: "FITRUN-GB9-PASS".to_string(),
+            company: co,
+            file_id: "FILE-GB9-REVB".to_string(),
+            part_id: "GEARBOX-9".to_string(),
+            verdict: "pass".to_string(),
+            results_json: json!({
+                "kind": "fit_rules_run",
+                "results": [{
+                    "rule_id": "FITRULE-LINKED-01",
+                    "passed": true,
+                    "state": "fits"
+                }]
+            })
+            .to_string(),
+            created_at: (Utc::now() + Duration::seconds(2)).to_rfc3339(),
+            actor_id: "kelly".to_string(),
+        })
+        .unwrap();
+
+        let (st_sub_ok, sub_ok_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-LINKFIT-01/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_sub_ok, StatusCode::OK, "{sub_ok_res}");
+        assert_eq!(sub_ok_res["data"]["eco"]["status"], "in_review");
+    }
+
+    #[tokio::test]
+    async fn ecm_workflows_audit_returns_chronological_history_with_actor_names() {
+        let (_state, app, _admin_cookie, eng_cookie, _qa_cookie, _planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+
+        let (st_c, c_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/workflows",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "name": "Audit Trail Workflow",
+                "lane": "standard_ccb",
+                "sla_hours": 24,
+                "stages": [{
+                    "stage_id": "stage-1",
+                    "name": "Eng Check",
+                    "order": 1,
+                    "mode": "sequential",
+                    "roles": ["engineer"],
+                    "min_approvals": 1,
+                    "sla_hours": 24
+                }],
+                "required_checklist": [],
+                "required_artifacts": []
+            })),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::CREATED, "{c_res}");
+        let wf_id = c_res["data"]["workflow"]["workflow_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (st_u, u_res) = req_json(
+            &app,
+            Method::PUT,
+            &format!("/api/v2/tenants/ccb-org/ecm/workflows/{wf_id}"),
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "name": "Audit Trail Workflow Revised",
+                "lane": "standard_ccb",
+                "sla_hours": 48,
+                "stages": [{
+                    "stage_id": "stage-1",
+                    "name": "Eng Check",
+                    "order": 1,
+                    "mode": "sequential",
+                    "roles": ["engineer"],
+                    "min_approvals": 1,
+                    "sla_hours": 48
+                }],
+                "required_checklist": [],
+                "required_artifacts": []
+            })),
+        )
+        .await;
+        assert_eq!(st_u, StatusCode::OK, "{u_res}");
+
+        let (st_d, d_res) = req_json(
+            &app,
+            Method::DELETE,
+            &format!("/api/v2/tenants/ccb-org/ecm/workflows/{wf_id}?company=CCB1"),
+            &eng_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_d, StatusCode::OK, "{d_res}");
+
+        let (st_a, a_res) = req_json(
+            &app,
+            Method::GET,
+            &format!("/api/v2/tenants/ccb-org/ecm/workflows/audit?company=CCB1&workflow_id={wf_id}"),
+            &eng_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_a, StatusCode::OK, "{a_res}");
+        let entries = a_res["data"]["audit"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["action"], "created");
+        assert_eq!(entries[0]["version"], 1);
+        assert_eq!(entries[0]["actor_name"], "Kelly Engineer");
+        assert_eq!(entries[1]["action"], "updated");
+        assert_eq!(entries[1]["version"], 2);
+        let changed: Vec<&str> = entries[1]["changed_fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(changed.contains(&"name"), "{changed:?}");
+        assert!(changed.contains(&"sla_hours"), "{changed:?}");
+        assert_eq!(entries[2]["action"], "deleted");
+    }
+
+    #[tokio::test]
+    async fn overdue_ccb_stage_emits_idempotent_escalation_hub_ticket() {
+        let (state, app, admin_cookie, eng_cookie, _qa_cookie, _planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+        let db = state.open_tenant_for_master("ccb-org").unwrap();
+        let co = CompanyCode::new("CCB1");
+
+        let (st_wf, wf_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/workflows",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "name": "QA SLA Monitored CCB",
+                "lane": "quality_capa_fix",
+                "stages": [{
+                    "stage_id": "stage-qa-sla",
+                    "name": "Quality Review",
+                    "order": 1,
+                    "mode": "sequential",
+                    "roles": ["quality_inspector", "admin"],
+                    "min_approvals": 1,
+                    "sla_hours": 4,
+                    "escalation_role": "admin"
+                }],
+                "required_checklist": [],
+                "required_artifacts": []
+            })),
+        )
+        .await;
+        assert_eq!(st_wf, StatusCode::CREATED, "{wf_res}");
+        let wf_id = wf_res["data"]["workflow"]["workflow_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Seed an in_review ECO entered 48 hours ago against the 4-hour Quality SLA.
+        let overdue_eco = EcoRecord {
+            eco_id: "ECO-SLA-ESC-1".to_string(),
+            company: co.clone(),
+            part_id: PartId::new("VALVE-SLA-1"),
+            from_rev: Revision::new("A"),
+            to_rev: Revision::new("B"),
+            title: "Tighten seal seat tolerance".to_string(),
+            reason: Some("quality_defect".to_string()),
+            status: "in_review".to_string(),
+            process_kind: Some("subtractive_cnc".to_string()),
+            before_file_id: None,
+            after_file_id: None,
+            affected_op_seq: None,
+            held_work_orders: Vec::new(),
+            stale_nc_programs: Vec::new(),
+            bom_changes: Vec::new(),
+            effective_date: None,
+            routing_changes: Vec::new(),
+            sales_order_id: None,
+            customer_id: None,
+            wbs_id: None,
+            source_ncr_id: None,
+            source_capa_id: None,
+            workflow_id: Some(wf_id),
+            lane: Some("quality_capa_fix".to_string()),
+            priority: Some("high".to_string()),
+            assignee: None,
+            due_date: None,
+            external_issue_key: None,
+            drafted_by: Some("eng".to_string()),
+            rejected_reason: None,
+            changes_requested_note: None,
+            created_at: Some((Utc::now() - Duration::hours(48)).to_rfc3339()),
+        };
+        db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &overdue_eco))
+            .unwrap();
+
+        // Repeated detail fetches create only one Escalations Hub ticket.
+        for _ in 0..2 {
+            let (st_det, det_res) = req_json(
+                &app,
+                Method::GET,
+                "/api/v2/tenants/ccb-org/ecm/ecos/ECO-SLA-ESC-1/detail?company=CCB1",
+                &admin_cookie,
+                None,
+            )
+            .await;
+            assert_eq!(st_det, StatusCode::OK, "{det_res}");
+            assert_eq!(det_res["data"]["sla"]["is_overdue"], true);
+            assert_eq!(
+                det_res["data"]["sla"]["escalation_id"],
+                "ESC-ECO-ECO-SLA-ESC-1-S1"
+            );
+        }
+
+        let (st_esc, esc_res) = req_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ccb-org/escalations?company=CCB1",
+            &admin_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_esc, StatusCode::OK, "{esc_res}");
+        let matching: Vec<&Value> = esc_res["data"]["escalations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["id"] == "ESC-ECO-ECO-SLA-ESC-1-S1")
+            .collect();
+        assert_eq!(matching.len(), 1, "{esc_res}");
+        assert_eq!(matching[0]["department"], "quality");
+        assert_eq!(matching[0]["assignee_role"], "Admin");
+        assert_eq!(matching[0]["entity_kind"], "eco");
+        assert_eq!(matching[0]["entity_id"], "ECO-SLA-ESC-1");
     }
 }

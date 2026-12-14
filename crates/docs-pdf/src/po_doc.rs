@@ -86,11 +86,12 @@ pub fn render_purchase_order_pdf_with_meta(
     } else {
         PageSize::Letter
     };
+    let footer_po_ref = format_po_ref(&po.id);
     let mut meta = DocumentMeta::new(
         format!("Purchase Order {}", po.id),
         format!(
-            "PO {} · Company {} · Plant {} · {}",
-            po.id, po.company, po.plant, ctx.buyer.name
+            "{} · Company {} · Plant {} · {}",
+            footer_po_ref, po.company, po.plant, ctx.buyer.name
         ),
     );
     meta.subject = format!("Purchase Order {} for Vendor {}", po.id, po.vendor_id);
@@ -135,18 +136,27 @@ pub fn render_purchase_order_pdf_with_meta(
         badges.push((wb.as_str(), BadgeStyle::Teal));
     }
 
-    let approved_str = po
-        .approved_at
-        .map(|dt| dt.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| "Pending".into());
+    let prepared_by = sanitize_optional_signer(&po.created_by);
+    let approved_by = if po.status == PoStatus::Draft {
+        None
+    } else {
+        po.approved_by
+            .as_deref()
+            .and_then(sanitize_optional_signer)
+    };
+    let approval_segment = match (po.status != PoStatus::Draft, approved_by.is_some(), po.approved_at) {
+        (true, true, Some(dt)) => format!("Approved {}", dt.format("%Y-%m-%d")),
+        (true, true, None) => "Approved".to_string(),
+        _ => "Pending Buyer Approval".to_string(),
+    };
     let subtitle = match &po.rfq_id {
         Some(rfq) => format!(
-            "Company {} · Plant {} · Approved {} · Awarded from RFQ {}",
-            po.company, po.plant, approved_str, rfq
+            "Company {} · Plant {} · {} · Awarded from RFQ {}",
+            po.company, po.plant, approval_segment, rfq
         ),
         None => format!(
-            "Company {} · Plant {} · Approved {}",
-            po.company, po.plant, approved_str
+            "Company {} · Plant {} · {}",
+            po.company, po.plant, approval_segment
         ),
     };
     let qr_uri = ctx
@@ -163,14 +173,15 @@ pub fn render_purchase_order_pdf_with_meta(
         Some(&po.id),
     )?;
 
-    // Metadata strip (5 well-proportioned single-row cells).
+    // Metadata strip (5 single-row cells).
     let order_date = po.created_at.format("%Y-%m-%d").to_string();
+    let delivery_terms = normalize_incoterms_2020(&ctx.delivery_terms);
     let kv = vec![
         ("Order Date", order_date),
         ("Vendor ID", po.vendor_id.0.clone()),
         ("Currency", po.currency.to_string()),
         ("Payment Terms", ctx.payment_terms.clone()),
-        ("Incoterms 2020", ctx.delivery_terms.clone()),
+        ("Incoterms 2020", delivery_terms.clone()),
     ];
     doc.draw_kv_strip(&kv);
 
@@ -307,36 +318,60 @@ pub fn render_purchase_order_pdf_with_meta(
     let mut term_lines = vec![
         format!(
             "Payment Terms: {}   |   Incoterms 2020: {}{}",
-            ctx.payment_terms, ctx.delivery_terms, ship_via_segment
+            ctx.payment_terms, delivery_terms, ship_via_segment
         ),
         format!(
-            "Reference PO number {} on all packing slips, shipping labels, certificates of conformance, and vendor invoices.",
+            "Reference Purchase Order {} on all packing slips, shipping labels, certificates of conformance, and vendor invoices.",
             po.id
         ),
     ];
     term_lines.extend(ctx.notes.iter().cloned());
     doc.draw_callout_box("Terms, Billing & Delivery Instructions", &term_lines);
 
-    // Approval signatures (never emit internal system ID `local-owner`).
-    let buyer_fallback = ctx
-        .buyer
-        .attention
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(ctx.buyer.name.as_str());
-    let prepared_by = sanitize_signer_name(&po.created_by, buyer_fallback);
-    let approved_by = po
-        .approved_by
-        .as_deref()
-        .map(|s| sanitize_signer_name(s, buyer_fallback));
+    // Approval signatures reflect recorded creator and approver metadata.
     doc.draw_signature_block(&[
-        ("Prepared / Requested By", Some(prepared_by)),
+        ("Prepared / Requested By", prepared_by),
         ("Authorized Buyer Approval", approved_by),
         ("Vendor Acknowledgment & Date", None),
     ]);
 
     doc.finish()
+}
+
+/// Normalizes a delivery-terms string into a valid ICC Incoterms 2020 rule.
+pub fn normalize_incoterms_2020(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "DAP (Delivered at Place)".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "fob destination"
+        || lower == "fob dest"
+        || lower == "f.o.b. destination"
+        || lower.starts_with("fob destination ")
+        || lower.starts_with("fob destination-")
+        || lower.starts_with("fob destination—")
+    {
+        return "DAP (Delivered at Place)".to_string();
+    }
+    if lower == "fob origin"
+        || lower == "fob shipping point"
+        || lower == "f.o.b. origin"
+        || lower.starts_with("fob origin ")
+    {
+        return "FCA (Free Carrier)".to_string();
+    }
+    trimmed.to_string()
+}
+
+fn format_po_ref(po_id: &str) -> String {
+    let trimmed = po_id.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("PO-") || upper.starts_with("PO ") {
+        trimmed.to_string()
+    } else {
+        format!("PO {trimmed}")
+    }
 }
 
 fn strip_internal_stock_tags(raw: &str) -> String {
@@ -349,12 +384,20 @@ fn strip_internal_stock_tags(raw: &str) -> String {
     cleaned.trim().to_string()
 }
 
-fn sanitize_signer_name(raw: &str, fallback: &str) -> String {
+fn sanitize_optional_signer(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local-owner") {
-        fallback.to_string()
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || lower == "local-owner"
+        || lower == "local_owner"
+        || lower == "local owner"
+        || lower == "system"
+        || lower.starts_with("local-owner@")
+        || lower == "owner@local.bomcad"
+    {
+        None
     } else {
-        trimmed.to_string()
+        Some(trimmed.to_string())
     }
 }
 
@@ -369,4 +412,214 @@ fn format_po_status(status: PoStatus) -> String {
         PoStatus::Cancelled => "CANCELLED",
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use bomcad_erp_core::{CompanyCode, Currency, PartId, PlantId, Unit, VendorId};
+    use bomcad_procure::PoLine;
+    use chrono::{DateTime, NaiveDate, Utc};
+    use flate2::read::ZlibDecoder;
+
+    use super::*;
+    use crate::pdf_writer::decode_winansi_byte;
+
+    fn extract_pdf_text(pdf: &[u8]) -> String {
+        let mut raw = String::new();
+        let mut pos = 0usize;
+        while let Some(rel) = pdf[pos..].windows(6).position(|w| w == b"stream") {
+            let st = pos + rel + 6;
+            let data_start = if pdf.get(st) == Some(&b'\r') && pdf.get(st + 1) == Some(&b'\n') {
+                st + 2
+            } else if matches!(pdf.get(st), Some(b'\n' | b'\r')) {
+                st + 1
+            } else {
+                pos = st;
+                continue;
+            };
+            let Some(end_rel) = pdf[data_start..].windows(9).position(|w| w == b"endstream") else {
+                break;
+            };
+            let mut chunk = &pdf[data_start..data_start + end_rel];
+            if chunk.ends_with(b"\r\n") {
+                chunk = &chunk[..chunk.len() - 2];
+            } else if chunk.ends_with(b"\n") || chunk.ends_with(b"\r") {
+                chunk = &chunk[..chunk.len() - 1];
+            }
+            let mut dec = ZlibDecoder::new(chunk);
+            let mut buf = Vec::new();
+            if dec.read_to_end(&mut buf).is_ok() {
+                raw.push_str(&String::from_utf8_lossy(&buf));
+            } else {
+                raw.push_str(&String::from_utf8_lossy(chunk));
+            }
+            raw.push('\n');
+            pos = data_start + end_rel + 9;
+        }
+        unescape_pdf_literals(&raw)
+    }
+
+    fn unescape_pdf_literals(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'(' => {
+                        out.push('(');
+                        i += 2;
+                    }
+                    b')' => {
+                        out.push(')');
+                        i += 2;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        i += 2;
+                    }
+                    b'0'..=b'3'
+                        if i + 3 < bytes.len()
+                            && matches!(bytes[i + 2], b'0'..=b'7')
+                            && matches!(bytes[i + 3], b'0'..=b'7') =>
+                    {
+                        if let Ok(val) = u8::from_str_radix(&input[i + 1..i + 4], 8) {
+                            out.push(decode_winansi_byte(val));
+                        }
+                        i += 4;
+                    }
+                    _ => {
+                        out.push(bytes[i] as char);
+                        i += 1;
+                    }
+                }
+            } else {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn sample_po(id: &str, status: PoStatus, approved_by: Option<&str>, approved_at: Option<DateTime<Utc>>) -> PurchaseOrder {
+        let dt = DateTime::<Utc>::from_naive_utc_and_offset(
+            NaiveDate::from_ymd_opt(2026, 5, 10)
+                .unwrap()
+                .and_hms_opt(9, 0, 0)
+                .unwrap(),
+            Utc,
+        );
+        PurchaseOrder {
+            id: id.to_string(),
+            company: CompanyCode::new("US01"),
+            plant: PlantId::new("P200"),
+            vendor_id: VendorId::new("V-FORGE"),
+            currency: Currency::USD,
+            functional_currency: Currency::USD,
+            fx_rate_to_functional: Decimal::ONE,
+            status,
+            rfq_id: None,
+            created_by: "Sarah Chen".to_string(),
+            approved_by: approved_by.map(ToOwned::to_owned),
+            created_at: dt,
+            approved_at,
+            lines: vec![PoLine {
+                line_no: 1,
+                part_id: PartId::new("MHC-CAST-01"),
+                description: "Ductile Iron Valve Body Casting".to_string(),
+                ordered_qty: Decimal::from(40),
+                received_qty: Decimal::ZERO,
+                invoiced_qty: Decimal::ZERO,
+                unit: Unit::Ea,
+                unit_price: Decimal::from(48),
+                weight_kg_per_unit: None,
+                wbs_id: None,
+                expected_delivery: NaiveDate::from_ymd_opt(2026, 5, 24),
+            }],
+            receipts: Vec::new(),
+            cancel_reason: None,
+        }
+    }
+
+    fn sample_ctx(delivery_terms: &str) -> PurchaseOrderDocContext {
+        PurchaseOrderDocContext {
+            buyer: PartyAddress {
+                name: "Midwest Hydraulic Components Inc.".to_string(),
+                attention: Some("Purchasing Department".to_string()),
+                street: "900 Harbor Industrial Blvd".to_string(),
+                city: "Milwaukee".to_string(),
+                state: "WI".to_string(),
+                postal_code: "53204".to_string(),
+                country_iso2: "US".to_string(),
+                tax_id: None,
+                email: Some("purchasing@mhc.example".to_string()),
+                phone: Some("414-555-0100".to_string()),
+            },
+            vendor: PartyAddress {
+                name: "Great Lakes Forgings GmbH".to_string(),
+                attention: None,
+                street: "1450 Foundry Rd, Suite 200".to_string(),
+                city: "Racine".to_string(),
+                state: "WI".to_string(),
+                postal_code: "53403".to_string(),
+                country_iso2: "US".to_string(),
+                tax_id: None,
+                email: Some("orders@glforgings.example".to_string()),
+                phone: Some("414-555-0133".to_string()),
+            },
+            ship_to: PartyAddress {
+                name: "Midwest Hydraulic — Plant P200".to_string(),
+                attention: Some("Receiving Dock".to_string()),
+                street: "Industriestrasse 44".to_string(),
+                city: "Stuttgart".to_string(),
+                state: "BW".to_string(),
+                postal_code: "70565".to_string(),
+                country_iso2: "DE".to_string(),
+                tax_id: None,
+                email: None,
+                phone: None,
+            },
+            wbs_id: None,
+            payment_terms: "Net 30".to_string(),
+            delivery_terms: delivery_terms.to_string(),
+            shipping_method: None,
+            freight_amount: Decimal::ZERO,
+            tax_amount: Decimal::ZERO,
+            notes: vec!["Vendor Confirmed Date: 2026-05-22 (Expedite Requested)".to_string()],
+            qr_uri_override: None,
+            page_size_a4: false,
+        }
+    }
+
+    #[test]
+    fn purchase_order_pdf_avoids_double_prefix_normalizes_incoterms_and_prints_vendor_address() {
+        let po = sample_po("PO-MH-5001", PoStatus::Draft, None, None);
+        let ctx = sample_ctx("FOB Destination");
+        let bytes = render_purchase_order_pdf(&po, &ctx).expect("render PO PDF");
+        let text = extract_pdf_text(&bytes);
+
+        assert!(!text.contains("PO PO-MH-5001"), "must omit double PO prefix");
+        assert!(text.contains("PO-MH-5001"));
+        assert!(!text.contains("FOB Destination"));
+        assert!(text.contains("DAP (Delivered at Place)"));
+        assert!(text.contains("1450 Foundry Rd, Suite 200"));
+        assert!(text.contains("Racine, WI 53403"));
+        assert!(text.contains("Pending Buyer Approval"));
+        assert!(!text.contains("Approved 2026-05-10"));
+        assert!(text.contains("Expedite Requested"));
+    }
+
+    #[test]
+    fn purchase_order_pdf_omits_placeholder_approver_and_preserves_valid_incoterms() {
+        let po = sample_po("PO-MH-5002", PoStatus::Approved, Some("local-owner"), None);
+        let ctx = sample_ctx("DAP Stuttgart Plant P200");
+        let bytes = render_purchase_order_pdf(&po, &ctx).expect("render PO PDF");
+        let text = extract_pdf_text(&bytes);
+
+        assert!(text.contains("DAP Stuttgart Plant P200"));
+        assert!(text.contains("Pending Buyer Approval"));
+        assert!(!text.contains("local-owner"));
+    }
 }

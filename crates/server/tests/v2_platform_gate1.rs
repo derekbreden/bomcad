@@ -1147,9 +1147,9 @@ async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() 
         company: co.clone(),
         plant_id: plant.clone(),
         parent_item_id: PartId::new("ITEM-HUB"),
-        revision: Revision::new("A"),
+        revision: Revision::new("DRAFT"),
         alt_bom: "01".into(),
-        valid_from: Some(date(2026, 1, 1)),
+        valid_from: None,
         valid_to: None,
         base_qty: d("1"),
         lines: vec![BomLineRecord {
@@ -1178,7 +1178,7 @@ async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() 
         company: co.clone(),
         plant_id: plant.clone(),
         item_id: PartId::new("ITEM-HUB"),
-        revision: Revision::new("A"),
+        revision: Revision::new("DRAFT"),
         ops: vec![RoutingOpRecord {
             op_seq: 10,
             name: "5-Axis Mill".into(),

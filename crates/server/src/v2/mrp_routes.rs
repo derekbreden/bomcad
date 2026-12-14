@@ -2327,6 +2327,10 @@ pub struct ConvertPlannedOrderRequest {
     #[serde(default)]
     pub is_subcontract: Option<bool>,
     #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, alias = "issue")]
+    pub issue_immediately: Option<bool>,
+    #[serde(default)]
     pub vendor_id: Option<String>,
     #[serde(default)]
     pub source_plant: Option<String>,
@@ -2381,6 +2385,10 @@ pub struct BatchConvertItem {
     pub target: Option<String>,
     #[serde(default)]
     pub is_subcontract: Option<bool>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, alias = "issue")]
+    pub issue_immediately: Option<bool>,
     #[serde(default)]
     pub vendor_id: Option<String>,
     #[serde(default)]
@@ -3194,6 +3202,22 @@ pub async fn post_mrp_exception_execute(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let has_any_omdu_perm = !principal.is_agent
+        && [
+            Permission::EditPlanningParams,
+            Permission::ApprovePo,
+            Permission::ManageProcurementMaster,
+            Permission::ReleaseProduction,
+            Permission::ManageMasterData,
+            Permission::Admin,
+        ]
+        .iter()
+        .any(|p| principal.actor.has_permission(*p));
+    if !has_any_omdu_perm {
+        return Err(ApiV2Err::forbidden(
+            "Executing MRP exception actions requires human planning, procurement, or production permissions",
+        ));
+    }
     let req: ExecuteExceptionRequest = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)
@@ -3422,18 +3446,78 @@ pub async fn post_mrp_exception_execute(
                     ("purchase_order", base_po_id.to_string(), ev_id, doc)
                 }
                 "cancel" => {
-                    enforce_tenant_write(
-                        &principal,
-                        &company,
-                        Some(&plant_id),
-                        Permission::ApprovePo,
-                    )?;
+                    let is_draft_po = master_po
+                        .as_ref()
+                        .is_none_or(|m| m.data.status == PurchaseOrderStatus::Draft)
+                        && event_po
+                            .as_ref()
+                            .is_none_or(|p| p.status == PoStatus::Draft);
+                    let has_buyer_approval = !principal.is_agent
+                        && (principal.actor.has_permission(Permission::ApprovePo)
+                            || principal.actor.has_permission(Permission::Admin))
+                        && principal.actor.can_access_scope(&company, Some(&plant_id));
+
+                    if is_draft_po {
+                        crate::v2::ops_routes::enforce_tenant_write_any(
+                            &principal,
+                            &company,
+                            Some(&plant_id),
+                            &[
+                                Permission::EditPlanningParams,
+                                Permission::ApprovePo,
+                                Permission::ManageProcurementMaster,
+                                Permission::Admin,
+                            ],
+                        )?;
+                    } else if !has_buyer_approval {
+                        return Err(ApiV2Err::forbidden(format!(
+                            "Buyer approval (ApprovePo permission) is required to cancel issued purchase order '{base_po_id}'."
+                        )));
+                    }
+
                     let ev_id = if let Some(mut po) = event_po {
-                        let ev = po
-                            .cancel(&reason, &principal.actor, db.as_ref(), "v2-mrp-exception")
-                            .map_err(map_erp_err_v2)?;
-                        Some(ev.id.to_string())
+                        if has_buyer_approval {
+                            let ev = po
+                                .cancel(&reason, &principal.actor, db.as_ref(), "v2-mrp-exception")
+                                .map_err(map_erp_err_v2)?;
+                            Some(ev.id.to_string())
+                        } else {
+                            if po.status != PoStatus::Draft
+                                || !po.receipts.is_empty()
+                                || po.lines.iter().any(|l| l.received_qty > Decimal::ZERO)
+                            {
+                                return Err(ApiV2Err::validation(format!(
+                                    "Purchase order '{base_po_id}' cannot be cancelled because it is no longer an unreceived draft."
+                                )));
+                            }
+                            let ev = EventEnvelope::new(
+                                company.clone(),
+                                Some(plant_id.clone()),
+                                &principal.actor.id,
+                                "v2-mrp-exception",
+                                "po",
+                                base_po_id,
+                                "po.cancelled",
+                                json!({
+                                    "cancelled_by": principal.actor.id,
+                                    "reason": reason,
+                                }),
+                            );
+                            let appended = db.append(&[ev]).map_err(map_erp_err_v2)?;
+                            appended.first().map(|e| e.id.to_string())
+                        }
                     } else {
+                        if let Some(ref stored) = master_po
+                            && (!matches!(
+                                stored.data.status,
+                                PurchaseOrderStatus::Draft | PurchaseOrderStatus::Issued
+                            ) || stored.data.lines.iter().any(|l| l.qty_received > Decimal::ZERO))
+                        {
+                            return Err(ApiV2Err::validation(format!(
+                                "Purchase order '{base_po_id}' cannot be cancelled from status '{}'.",
+                                stored.data.status.as_str()
+                            )));
+                        }
                         let ev = EventEnvelope::new(
                             company.clone(),
                             Some(plant_id.clone()),
@@ -4699,7 +4783,53 @@ fn convert_single_planned_order(
                 )
             }
             "po" | "purchase_order" => {
-                enforce_tenant_write(principal, company, Some(&plant_id), Permission::ApprovePo)?;
+                crate::v2::ops_routes::enforce_tenant_write_any(
+                    principal,
+                    company,
+                    Some(&plant_id),
+                    &[
+                        Permission::EditPlanningParams,
+                        Permission::ApprovePo,
+                        Permission::ManageProcurementMaster,
+                        Permission::Admin,
+                    ],
+                )?;
+                let status_norm = req
+                    .status
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase);
+                let can_issue_po = !principal.is_agent
+                    && (principal.actor.has_permission(Permission::ApprovePo)
+                        || principal.actor.has_permission(Permission::Admin))
+                    && principal.actor.can_access_scope(company, Some(&plant_id));
+                let want_issued = match (status_norm.as_deref(), req.issue_immediately) {
+                    (Some("issued" | "approved"), Some(false)) => {
+                        return Err(ApiV2Err::validation(
+                            "status 'issued' conflicts with issue_immediately=false",
+                        ));
+                    }
+                    (Some("draft"), Some(true)) => {
+                        return Err(ApiV2Err::validation(
+                            "status 'draft' conflicts with issue_immediately=true",
+                        ));
+                    }
+                    (Some("issued" | "approved"), _) | (None, Some(true)) => true,
+                    (Some("draft"), _) | (None, Some(false)) => false,
+                    (Some(other), _) => {
+                        return Err(ApiV2Err::validation(format!(
+                            "unsupported purchase order status '{other}'; expected 'draft' or 'issued'"
+                        )));
+                    }
+                    (None, None) => can_issue_po,
+                };
+                if want_issued && !can_issue_po {
+                    return Err(ApiV2Err::forbidden(
+                        "Buyer approval (ApprovePo permission) is required to issue a purchase order directly. Omit status or request status 'draft' to create a draft purchase order for buyer review.",
+                    ));
+                }
+
                 crate::v2::ops_routes::check_item_mmsta_block_db(
                     db,
                     part_id.as_str(),
@@ -4712,6 +4842,11 @@ fn convert_single_planned_order(
                 let desc = item_rec
                     .map(|i| i.name.clone())
                     .unwrap_or_else(|| part_id.as_str().to_string());
+                let po_status = if want_issued {
+                    PurchaseOrderStatus::Issued
+                } else {
+                    PurchaseOrderStatus::Draft
+                };
                 let po_rec = PurchaseOrderRecord {
                     id: po_id.clone(),
                     company: company.clone(),
@@ -4722,7 +4857,7 @@ fn convert_single_planned_order(
                     currency: hydrated.currency,
                     is_subcontract,
                     parent_wo_id: None,
-                    status: PurchaseOrderStatus::Issued,
+                    status: po_status,
                     lines: vec![PoLineRecord {
                         line_no: 1,
                         item_id: part_id.clone(),
@@ -4783,9 +4918,11 @@ fn convert_single_planned_order(
                     "v2-mrp-convert",
                 )
                 .map_err(map_erp_err_v2)?;
-                po_agg
-                    .approve(&principal.actor, db, "v2-mrp-convert")
-                    .map_err(map_erp_err_v2)?;
+                if want_issued {
+                    po_agg
+                        .approve(&principal.actor, db, "v2-mrp-convert")
+                        .map_err(map_erp_err_v2)?;
+                }
 
                 (
                     if is_subcontract {
@@ -5179,6 +5316,11 @@ pub async fn post_convert_planned_order(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    if principal.is_agent || !principal.actor.has_permission(Permission::WriteDraft) {
+        return Err(ApiV2Err::forbidden(
+            "Converting planned orders requires a human user with planning or procurement permissions",
+        ));
+    }
     let req: ConvertPlannedOrderRequest = if body.is_empty() {
         ConvertPlannedOrderRequest::default()
     } else {
@@ -5610,6 +5752,11 @@ pub async fn post_batch_convert_planned_orders(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    if principal.is_agent || !principal.actor.has_permission(Permission::WriteDraft) {
+        return Err(ApiV2Err::forbidden(
+            "Converting planned orders requires a human user with planning or procurement permissions",
+        ));
+    }
     let req: BatchConvertPlannedOrdersRequest = parse_json_body(&body)?;
     if req.conversions.is_empty() {
         return Err(ApiV2Err::validation(
@@ -5637,6 +5784,8 @@ pub async fn post_batch_convert_planned_orders(
             planning_date: req.planning_date.clone(),
             target: item.target.clone(),
             is_subcontract: item.is_subcontract,
+            status: item.status.clone(),
+            issue_immediately: item.issue_immediately,
             vendor_id: item.vendor_id.clone(),
             source_plant: item.source_plant.clone(),
             buyer: item.buyer.clone(),
@@ -6710,5 +6859,338 @@ mod tests {
         assert_eq!(p200_after["net_available_qty"], "25");
         assert_eq!(p200_after["can_cover_shortage"], false);
         assert_eq!(p200_after["recommended_expedite_qty"], "0");
+    }
+
+    #[tokio::test]
+    async fn planner_converts_planned_and_subcontract_orders_to_draft_po_and_omdu_cancel_gates_issued_po() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_auth,
+            Some(&json!({
+                "slug": "planner-po-co",
+                "legal_name": "Planner PO Conversion Corp",
+                "company_code": "PL01",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let mint_token = |name: &'static str, role: &'static str| {
+            let app = app.clone();
+            let owner_auth = owner_auth.clone();
+            async move {
+                let (st_tok, r_tok) = send_json(
+                    &app,
+                    Method::POST,
+                    "/api/v2/auth/tokens",
+                    &owner_auth,
+                    Some(&json!({
+                        "name": name,
+                        "tenant_slug": "planner-po-co",
+                        "is_agent": false,
+                        "roles": [role]
+                    })),
+                )
+                .await;
+                assert_eq!(st_tok, StatusCode::CREATED, "{r_tok}");
+                format!("Bearer {}", r_tok["data"]["token"].as_str().unwrap())
+            }
+        };
+        let planner_auth = mint_token("planner-u", "planner").await;
+        let buyer_auth = mint_token("buyer-u", "buyer").await;
+
+        let db = state
+            .open_tenant_for_master("planner-po-co")
+            .expect("open db");
+        let d_start = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let d_due = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+
+        db.with_writer_tx(|tx| {
+            MasterStore::create(
+                tx,
+                &PlantRecord {
+                    plant_id: PlantId::new("P100"),
+                    company: CompanyCode::new("PL01"),
+                    name: "Austin Main".into(),
+                    address: Default::default(),
+                    country_iso2: "US".into(),
+                    timezone: "America/Chicago".into(),
+                    calendar_code: "STD".into(),
+                },
+            )?;
+            let mut sub_mrp = BTreeMap::new();
+            sub_mrp.insert(
+                "P100".to_string(),
+                PlantMrpSettings {
+                    special_procurement: SpecialProcurement::Subcontract30,
+                    preferred_vendor_id: Some(VendorId::new("V-PLATE")),
+                    ..Default::default()
+                },
+            );
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: PartId::new("PART-BUY"),
+                    company: CompanyCode::new("PL01"),
+                    sku: "PART-BUY".into(),
+                    name: "Machined Shaft".into(),
+                    description: String::new(),
+                    kind: ItemKind::Purchased,
+                    base_unit: Unit::Ea,
+                    uom_conversions: vec![],
+                    standard_unit_cost_6dp: Decimal::from(45),
+                    default_sell_price: Decimal::from(90),
+                    revenue_account: None,
+                    cogs_account: None,
+                    inventory_account: None,
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: None,
+                    plant_mrp: BTreeMap::new(),
+                    revision: None,
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: Some("F".into()),
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: PartId::new("PART-SUB"),
+                    company: CompanyCode::new("PL01"),
+                    sku: "PART-SUB".into(),
+                    name: "Anodized Spool".into(),
+                    description: String::new(),
+                    kind: ItemKind::Purchased,
+                    base_unit: Unit::Ea,
+                    uom_conversions: vec![],
+                    standard_unit_cost_6dp: Decimal::from(80),
+                    default_sell_price: Decimal::from(160),
+                    revenue_account: None,
+                    cogs_account: None,
+                    inventory_account: None,
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: None,
+                    plant_mrp: sub_mrp,
+                    revision: None,
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: Some("F".into()),
+                },
+            )?;
+            for (plo_id, part, kind) in [
+                ("PLO-BUY-1", "PART-BUY", MasterPlannedOrderKind::Buy),
+                ("PLO-SUB-1", "PART-SUB", MasterPlannedOrderKind::Subcontract),
+                ("PLO-BUY-2", "PART-BUY", MasterPlannedOrderKind::Buy),
+                ("PLO-BUY-3", "PART-BUY", MasterPlannedOrderKind::Buy),
+            ] {
+                MasterStore::create(
+                    tx,
+                    &PlannedOrderRecord {
+                        id: plo_id.to_string(),
+                        company: CompanyCode::new("PL01"),
+                        plant_id: PlantId::new("P100"),
+                        part_id: PartId::new(part),
+                        segment: None,
+                        kind,
+                        qty: Decimal::from(10),
+                        start_date: d_start,
+                        due_date: d_due,
+                        firmed: true,
+                        root_pegging_ref: None,
+                        source_plant: None,
+                        status: PlannedOrderStatus::Planned,
+                        converted_ref: None,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed planned orders");
+
+        // Planner converts standard buy PLO to Draft PO when omitting status.
+        let (st_draft, r_draft) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/planner-po-co/mrp/planned-orders/PLO-BUY-1/convert",
+            &planner_auth,
+            Some(&json!({
+                "company": "PL01",
+                "planning_date": "2026-06-01",
+                "target": "po",
+                "vendor_id": "V-MAIN"
+            })),
+        )
+        .await;
+        assert_eq!(st_draft, StatusCode::CREATED, "{r_draft}");
+        assert_eq!(r_draft["data"]["converted_kind"], "purchase_order");
+        assert_eq!(r_draft["data"]["document"]["status"], "draft");
+        let draft_po_id = r_draft["data"]["converted_id"].as_str().unwrap().to_string();
+        let replayed_draft = PurchaseOrder::replay_from_store_for_company(
+            db.as_ref(),
+            &CompanyCode::new("PL01"),
+            &draft_po_id,
+        )
+        .expect("replay draft po");
+        assert_eq!(replayed_draft.status, PoStatus::Draft);
+
+        // Planner converts subcontract PLO to Draft subcontract PO cleanly.
+        let (st_sub, r_sub) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/planner-po-co/mrp/planned-orders/PLO-SUB-1/convert",
+            &planner_auth,
+            Some(&json!({
+                "company": "PL01",
+                "planning_date": "2026-06-01"
+            })),
+        )
+        .await;
+        assert_eq!(st_sub, StatusCode::CREATED, "{r_sub}");
+        assert_eq!(r_sub["data"]["converted_kind"], "subcontract_purchase_order");
+        assert_eq!(r_sub["data"]["document"]["is_subcontract"], true);
+        assert_eq!(r_sub["data"]["document"]["status"], "draft");
+
+        // Planner receives 403 when attempting direct Issued PO conversion.
+        for body in [
+            json!({
+                "company": "PL01",
+                "planning_date": "2026-06-01",
+                "target": "po",
+                "status": "issued"
+            }),
+            json!({
+                "company": "PL01",
+                "planning_date": "2026-06-01",
+                "target": "po",
+                "issue_immediately": true
+            }),
+        ] {
+            let (st_forb, r_forb) = send_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/planner-po-co/mrp/planned-orders/PLO-BUY-2/convert",
+                &planner_auth,
+                Some(&body),
+            )
+            .await;
+            assert_eq!(st_forb, StatusCode::FORBIDDEN, "{r_forb}");
+        }
+
+        // Planner batch-converts PLO-BUY-2 to Draft PO, while issue_immediately returns 403.
+        let (st_bc_forb, r_bc_forb) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/planner-po-co/mrp/planned-orders/batch-convert",
+            &planner_auth,
+            Some(&json!({
+                "company": "PL01",
+                "planning_date": "2026-06-01",
+                "conversions": [
+                    { "planned_order_id": "PLO-BUY-2", "target": "po", "issue_immediately": true }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_bc_forb, StatusCode::FORBIDDEN, "{r_bc_forb}");
+
+        let (st_bc_ok, r_bc_ok) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/planner-po-co/mrp/planned-orders/batch-convert",
+            &planner_auth,
+            Some(&json!({
+                "company": "PL01",
+                "planning_date": "2026-06-01",
+                "conversions": [
+                    { "planned_order_id": "PLO-BUY-2", "target": "po" }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_bc_ok, StatusCode::CREATED, "{r_bc_ok}");
+        assert_eq!(r_bc_ok["data"]["converted"][0]["document"]["status"], "draft");
+
+        // Buyer converts PLO-BUY-3 directly to an Issued PO.
+        let (st_buyer, r_buyer) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/planner-po-co/mrp/planned-orders/PLO-BUY-3/convert",
+            &buyer_auth,
+            Some(&json!({
+                "company": "PL01",
+                "planning_date": "2026-06-01",
+                "target": "po"
+            })),
+        )
+        .await;
+        assert_eq!(st_buyer, StatusCode::CREATED, "{r_buyer}");
+        assert_eq!(r_buyer["data"]["document"]["status"], "issued");
+        let issued_po_id = r_buyer["data"]["converted_id"].as_str().unwrap().to_string();
+
+        // OMDU cancel: Planner cancels Draft PO cleanly, gets 403 on Issued PO, Buyer cancels Issued PO.
+        let (st_can_draft, r_can_draft) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/planner-po-co/mrp/exceptions/execute",
+            &planner_auth,
+            Some(&json!({
+                "company": "PL01",
+                "reference_id": draft_po_id,
+                "action": "cancel",
+                "reason": "Demand removed before vendor release"
+            })),
+        )
+        .await;
+        assert_eq!(st_can_draft, StatusCode::OK, "{r_can_draft}");
+        assert_eq!(r_can_draft["data"]["document"]["status"], "cancelled");
+
+        let (st_can_issued_forb, r_can_issued_forb) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/planner-po-co/mrp/exceptions/execute",
+            &planner_auth,
+            Some(&json!({
+                "company": "PL01",
+                "reference_id": issued_po_id,
+                "action": "cancel",
+                "reason": "Attempted planner cancel on issued vendor PO"
+            })),
+        )
+        .await;
+        assert_eq!(st_can_issued_forb, StatusCode::FORBIDDEN, "{r_can_issued_forb}");
+
+        let (st_can_issued_ok, r_can_issued_ok) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/planner-po-co/mrp/exceptions/execute",
+            &buyer_auth,
+            Some(&json!({
+                "company": "PL01",
+                "reference_id": issued_po_id,
+                "action": "cancel",
+                "reason": "Buyer cancelled vendor order"
+            })),
+        )
+        .await;
+        assert_eq!(st_can_issued_ok, StatusCode::OK, "{r_can_issued_ok}");
+        assert_eq!(r_can_issued_ok["data"]["document"]["status"], "cancelled");
     }
 }

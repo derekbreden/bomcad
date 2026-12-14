@@ -475,6 +475,82 @@ fn validate_master_create_governance(
     Ok(())
 }
 
+fn is_draft_revision_label(rev: &str) -> bool {
+    let trimmed = rev.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    upper == "0"
+        || upper == "00"
+        || upper == "DRAFT"
+        || upper == "WIP"
+        || upper == "PRELIM"
+        || upper == "PRELIMINARY"
+        || upper.starts_with("DRAFT-")
+        || upper.starts_with("DRAFT_")
+        || upper.starts_with("WIP-")
+        || upper.starts_with("WIP_")
+        || upper.ends_with("-DRAFT")
+        || upper.ends_with("_DRAFT")
+        || upper.ends_with("-WIP")
+        || upper.ends_with("_WIP")
+}
+
+fn is_bom_or_routing_released(
+    db: &TenantDb,
+    company: &CompanyCode,
+    part_id: &str,
+    revision: &str,
+    valid_from: Option<chrono::NaiveDate>,
+    valid_to: Option<chrono::NaiveDate>,
+) -> Result<bool, ApiV2Err> {
+    let rev = revision.trim();
+    if is_draft_revision_label(rev) {
+        return Ok(false);
+    }
+
+    let item_matches_rev = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<ItemRecord>(conn, part_id)?
+                .filter(|s| s.data.company == *company)
+                .and_then(|s| s.data.revision)
+                .is_some_and(|r| r.as_str().trim().eq_ignore_ascii_case(rev)))
+        })
+        .map_err(map_erp_err_v2)?;
+    if item_matches_rev {
+        return Ok(true);
+    }
+
+    let implemented_ecos = db
+        .list_ecos(company, Some(part_id), Some("implemented"))
+        .map_err(map_erp_err_v2)?;
+    if implemented_ecos.iter().any(|e| {
+        e.from_rev.trim().eq_ignore_ascii_case(rev) || e.to_rev.trim().eq_ignore_ascii_case(rev)
+    }) {
+        return Ok(true);
+    }
+
+    let part_files = db
+        .list_tenant_files(company, Some(part_id))
+        .map_err(map_erp_err_v2)?;
+    if part_files.iter().any(|f| {
+        f.pdm_state.trim().eq_ignore_ascii_case("released")
+            && f.revision
+                .as_deref()
+                .is_some_and(|r| r.trim().eq_ignore_ascii_case(rev))
+    }) {
+        return Ok(true);
+    }
+
+    let today = Utc::now().date_naive();
+    if valid_to.is_some() || valid_from.is_some_and(|d| d <= today) {
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
 fn validate_master_update_governance(
     db: &TenantDb,
     principal: &AuthenticatedPrincipal,
@@ -483,6 +559,54 @@ fn validate_master_update_governance(
     payload: &Value,
 ) -> Result<(), ApiV2Err> {
     match kind {
+        EntityKind::Bom => {
+            if let Some(existing) = db
+                .with_reader(|conn| MasterStore::get::<BomRecord>(conn, path_id))
+                .map_err(map_erp_err_v2)?
+                && is_bom_or_routing_released(
+                    db,
+                    &existing.data.company,
+                    existing.data.parent_item_id.as_str(),
+                    existing.data.revision.as_str(),
+                    existing.data.valid_from,
+                    existing.data.valid_to,
+                )?
+            {
+                return Err(ApiV2Err::conflict_with_details(
+                    "Released BOM/Routing cannot be edited in place; create an ECO or a new Draft revision",
+                    json!({
+                        "entity_kind": "bom",
+                        "id": existing.data.id,
+                        "part_id": existing.data.parent_item_id.as_str(),
+                        "revision": existing.data.revision.as_str(),
+                    }),
+                ));
+            }
+        }
+        EntityKind::Routing => {
+            if let Some(existing) = db
+                .with_reader(|conn| MasterStore::get::<RoutingRecord>(conn, path_id))
+                .map_err(map_erp_err_v2)?
+                && is_bom_or_routing_released(
+                    db,
+                    &existing.data.company,
+                    existing.data.item_id.as_str(),
+                    existing.data.revision.as_str(),
+                    None,
+                    None,
+                )?
+            {
+                return Err(ApiV2Err::conflict_with_details(
+                    "Released BOM/Routing cannot be edited in place; create an ECO or a new Draft revision",
+                    json!({
+                        "entity_kind": "routing",
+                        "id": existing.data.id,
+                        "part_id": existing.data.item_id.as_str(),
+                        "revision": existing.data.revision.as_str(),
+                    }),
+                ));
+            }
+        }
         EntityKind::Customer if !has_finance_or_admin_control(principal) => {
             if let Ok(incoming) = serde_json::from_value::<CustomerRecord>(payload.clone())
                 && let Some(existing) = db
@@ -2763,5 +2887,208 @@ mod tests {
         assert_eq!(pm["individual_collective"], "1");
         assert_eq!(pm["require_mtr_cert"], true);
         assert_eq!(pm["bom_selection_method"], "2");
+    }
+
+    #[tokio::test]
+    async fn released_bom_and_routing_reject_in_place_put_while_draft_revisions_allow_edit() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st_t, r_t) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "bom-guard-co",
+                "company_code": "BG01",
+                "legal_name": "BOM Guard Co"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{r_t}");
+
+        let (st_item, r_item) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/bom-guard-co/master/items",
+            &owner_tok,
+            Some(&json!({
+                "id": "VALVE-CTRL-1",
+                "company": "BG01",
+                "sku": "VALVE-CTRL-1",
+                "name": "Controlled Assembly",
+                "kind": "manufactured",
+                "base_unit": "ea",
+                "standard_unit_cost_6dp": "100.000000",
+                "default_sell_price": "250.00",
+                "revision": "A"
+            })),
+        )
+        .await;
+        assert_eq!(st_item, StatusCode::CREATED, "{r_item}");
+
+        let bom_line = json!({
+            "component_item_id": "BOLT-M6",
+            "qty_per": "4",
+            "unit": "ea",
+            "component_scrap_pct": "0"
+        });
+        let rtg_op = json!({
+            "op_seq": 10,
+            "name": "CNC Mill",
+            "work_center_id": "WC-CNC-01",
+            "setup_minutes": "20",
+            "run_minutes_per_unit": "8"
+        });
+
+        // Create Released (Rev A) and Draft BOMs and Routings.
+        for (bom_id, rev) in [("BOM-VALVE-A", "A"), ("BOM-VALVE-DRAFT", "DRAFT")] {
+            let (st, res) = call_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/bom-guard-co/master/boms",
+                &owner_tok,
+                Some(&json!({
+                    "id": bom_id,
+                    "company": "BG01",
+                    "plant_id": "BG01-01",
+                    "parent_item_id": "VALVE-CTRL-1",
+                    "revision": rev,
+                    "base_qty": "1",
+                    "lines": [bom_line.clone()]
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{res}");
+        }
+
+        for (rtg_id, rev) in [("RTG-VALVE-A", "A"), ("RTG-VALVE-DRAFT", "DRAFT")] {
+            let (st, res) = call_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/bom-guard-co/master/routings",
+                &owner_tok,
+                Some(&json!({
+                    "id": rtg_id,
+                    "company": "BG01",
+                    "plant_id": "BG01-01",
+                    "item_id": "VALVE-CTRL-1",
+                    "revision": rev,
+                    "ops": [rtg_op.clone()]
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{res}");
+        }
+
+        // Direct PUT on Released Rev A BOM and Routing returns 409 Conflict.
+        let (st_bom_rel, r_bom_rel) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/bom-guard-co/master/boms/BOM-VALVE-A",
+            &owner_tok,
+            Some(&json!({
+                "expected_version": 1,
+                "data": {
+                    "id": "BOM-VALVE-A",
+                    "company": "BG01",
+                    "plant_id": "BG01-01",
+                    "parent_item_id": "VALVE-CTRL-1",
+                    "revision": "A",
+                    "base_qty": "1",
+                    "lines": [{
+                        "component_item_id": "BOLT-M6",
+                        "qty_per": "8",
+                        "unit": "ea",
+                        "component_scrap_pct": "0"
+                    }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_bom_rel, StatusCode::CONFLICT, "{r_bom_rel}");
+
+        let (st_rtg_rel, r_rtg_rel) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/bom-guard-co/master/routings/RTG-VALVE-A",
+            &owner_tok,
+            Some(&json!({
+                "expected_version": 1,
+                "data": {
+                    "id": "RTG-VALVE-A",
+                    "company": "BG01",
+                    "plant_id": "BG01-01",
+                    "item_id": "VALVE-CTRL-1",
+                    "revision": "A",
+                    "ops": [{
+                        "op_seq": 10,
+                        "name": "CNC Mill Revised",
+                        "work_center_id": "WC-CNC-01",
+                        "setup_minutes": "25",
+                        "run_minutes_per_unit": "9"
+                    }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_rtg_rel, StatusCode::CONFLICT, "{r_rtg_rel}");
+
+        // Direct PUT on Draft BOM and Routing succeeds with 200 OK.
+        let (st_bom_dr, r_bom_dr) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/bom-guard-co/master/boms/BOM-VALVE-DRAFT",
+            &owner_tok,
+            Some(&json!({
+                "expected_version": 1,
+                "data": {
+                    "id": "BOM-VALVE-DRAFT",
+                    "company": "BG01",
+                    "plant_id": "BG01-01",
+                    "parent_item_id": "VALVE-CTRL-1",
+                    "revision": "DRAFT",
+                    "base_qty": "1",
+                    "lines": [{
+                        "component_item_id": "BOLT-M6",
+                        "qty_per": "6",
+                        "unit": "ea",
+                        "component_scrap_pct": "0"
+                    }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_bom_dr, StatusCode::OK, "{r_bom_dr}");
+        assert_eq!(r_bom_dr["data"]["version"], 2);
+
+        let (st_rtg_dr, r_rtg_dr) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/bom-guard-co/master/routings/RTG-VALVE-DRAFT",
+            &owner_tok,
+            Some(&json!({
+                "expected_version": 1,
+                "data": {
+                    "id": "RTG-VALVE-DRAFT",
+                    "company": "BG01",
+                    "plant_id": "BG01-01",
+                    "item_id": "VALVE-CTRL-1",
+                    "revision": "DRAFT",
+                    "ops": [{
+                        "op_seq": 10,
+                        "name": "CNC Mill Draft Updated",
+                        "work_center_id": "WC-CNC-01",
+                        "setup_minutes": "15",
+                        "run_minutes_per_unit": "7"
+                    }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_rtg_dr, StatusCode::OK, "{r_rtg_dr}");
+        assert_eq!(r_rtg_dr["data"]["version"], 2);
     }
 }

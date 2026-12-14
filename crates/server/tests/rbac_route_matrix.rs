@@ -1594,7 +1594,7 @@ async fn exhaustive_role_x_endpoint_matrix() {
     }
     let capa_for_deny = open_capas[0].1.clone();
     for &role in Role::ALL {
-        if matches!(role, Role::QualityInspector | Role::Engineer | Role::Admin) {
+        if matches!(role, Role::QualityInspector | Role::Admin) {
             continue;
         }
         let (st, r) = fx
@@ -1616,20 +1616,25 @@ async fn exhaustive_role_x_endpoint_matrix() {
         );
     }
     for (role, capa_id) in &open_capas {
+        let verifier = if matches!(role, Role::QualityInspector | Role::Admin) {
+            *role
+        } else {
+            Role::QualityInspector
+        };
         let (st, r) = fx
             .call_json(
-                *role,
+                verifier,
                 Method::POST,
                 &format!("/api/v2/tenants/{t}/quality/capas/{capa_id}/verify-close"),
                 Some(&json!({
                     "company": co,
                     "effective": true,
                     "method": "30-piece SPC verification",
-                    "notes": format!("Closed by {role:?}")
+                    "notes": format!("Closed by {verifier:?}")
                 })),
             )
             .await;
-        assert_eq!(st, StatusCode::OK, "CAPA verify-close {role:?}: {r}");
+        assert_eq!(st, StatusCode::OK, "CAPA verify-close {verifier:?}: {r}");
     }
 
     // ------------------------------------------------------------------------
@@ -2641,6 +2646,7 @@ async fn wave2_foundation6_rbac_matrix_and_zero_pre_auth_mutations() {
         Method::POST,
         &format!("/api/v2/tenants/{t}/crm/rmas/{rma_id}/credit-memo"),
         &[
+            Role::SalesRep,
             Role::Engineer,
             Role::Buyer,
             Role::Planner,

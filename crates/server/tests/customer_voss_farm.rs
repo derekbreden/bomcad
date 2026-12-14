@@ -1633,7 +1633,7 @@ Transaction Date,Description,Debit,Credit
         "03_balance_sheet.csv",
         "04_trial_balance.csv",
         "05_general_ledger_detail.csv",
-        "06_cogs_inventory_rollforward.csv",
+        "06_schedule_f_form_1040.csv",
         "07_1099_summary.csv",
         "08_fixed_assets_depreciation.csv",
         "09_bank_reconciliation.pdf",

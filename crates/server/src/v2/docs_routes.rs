@@ -40,6 +40,7 @@ use bomcad_docs_pdf::{
     render_sales_order_ack_pdf, render_shop_floor_traveler_pdf, render_voucher_check_batch_pdf,
     render_voucher_check_pdf_with_options, validate_coc_doc,
 };
+use bomcad_docs_pdf::po_doc::normalize_incoterms_2020;
 use bomcad_erp_core::{
     AccountType, CompanyBranding, CompanyCode, Currency, EventFilter, EventStore, LotId, PartId,
     PlantId, Qty, Revision, SerialNo, Unit, VendorId, WbsId,
@@ -48,7 +49,8 @@ use bomcad_ledger::{RemnantLedger, StockEventPayload, StockLedger};
 use bomcad_master::{
     BomRecord, CompanyRecord, CustomerRecord, EcoRecord, ItemRecord, ListQuery, MasterStore,
     PlantRecord, PostalAddress, PurchaseOrderRecord, PurchaseOrderStatus, RoutingRecord,
-    SalesOrderRecord, VendorRecord, WorkCenterRecord, WorkOrderComponentRecord, WorkOrderRecord,
+    SalesOrderRecord, SalesOrderStatus as MasterSalesOrderStatus, VendorRecord, WarehouseBinRecord,
+    WorkCenterRecord, WorkOrderComponentRecord, WorkOrderRecord,
     WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_ops::{
@@ -60,6 +62,7 @@ use bomcad_procure::{PoLine, PoStatus, PurchaseOrder, SourcingCatalog};
 use bomcad_quality::{
     CapaId, Characteristic, InspectionPlanId, InspectionRecord, NcrId, QualityEngine,
 };
+use bomcad_wms::WmsProjection;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -1564,25 +1567,31 @@ fn is_uuid_like(raw: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
-/// Resolves an actor/user ID (including multi-user UUIDs) into a human display name via
-/// `V2State.auth.store()` so production PDFs never print raw UUIDs or `local-owner`.
-fn resolve_actor_id_label(state: &V2State, raw: &str, fallback: &str) -> String {
+/// Resolves an actor/user ID into a human display name via `V2State.auth.store()`,
+/// returning `None` for empty values, system placeholders, or unresolved UUIDs.
+fn resolve_actor_id_label_opt(state: &V2State, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if is_placeholder_owner(trimmed) {
-        return fallback.to_string();
+        return None;
     }
     if let Ok(Some(user)) = state.auth.store().get_user_by_id(trimmed) {
         if !is_placeholder_owner(&user.display_name) {
-            return user.display_name.trim().to_string();
+            return Some(user.display_name.trim().to_string());
         }
         if !is_placeholder_owner(&user.email) {
-            return user.email.trim().to_string();
+            return Some(user.email.trim().to_string());
         }
     }
     if is_uuid_like(trimmed) {
-        return fallback.to_string();
+        return None;
     }
-    trimmed.to_string()
+    Some(trimmed.to_string())
+}
+
+/// Resolves an actor/user ID (including multi-user UUIDs) into a human display name via
+/// `V2State.auth.store()`, falling back to `fallback` when absent or unresolved.
+fn resolve_actor_id_label(state: &V2State, raw: &str, fallback: &str) -> String {
+    resolve_actor_id_label_opt(state, raw).unwrap_or_else(|| fallback.to_string())
 }
 
 /// Hydrates a part drawing revision from `ItemRecord`, falling back to active `BomRecord`
@@ -1652,39 +1661,208 @@ fn resolve_department_display_name(
     department.to_string()
 }
 
-fn resolve_buyer_display_name(
-    principal: &AuthenticatedPrincipal,
-    _branding: &CompanyBranding,
-) -> String {
-    resolve_department_display_name(principal, "Purchasing Department")
-}
-
-fn resolve_buyer_contact_attention(
-    principal: &AuthenticatedPrincipal,
+fn resolve_buyer_attention_from_signer(
+    signer: Option<&str>,
     branding: &CompanyBranding,
-) -> String {
-    let name = resolve_buyer_display_name(principal, branding);
+) -> Option<String> {
+    let name = signer
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_placeholder_owner(s))
+        .unwrap_or("Purchasing Department");
     let mut extras = Vec::new();
-    let email = if !is_placeholder_owner(&principal.email) && principal.email.contains('@') {
-        Some(principal.email.trim())
-    } else if !branding.email.trim().is_empty() {
-        Some(branding.email.trim())
-    } else {
-        None
-    };
-    if let Some(e) = email
-        && !name.eq_ignore_ascii_case(e)
-    {
-        extras.push(e.to_string());
+    if !branding.email.trim().is_empty() && !name.eq_ignore_ascii_case(branding.email.trim()) {
+        extras.push(branding.email.trim().to_string());
     }
     if !branding.phone.trim().is_empty() {
         extras.push(branding.phone.trim().to_string());
     }
     if extras.is_empty() {
-        name
+        Some(name.to_string())
     } else {
-        format!("{name} ({})", extras.join(" · "))
+        Some(format!("{name} ({})", extras.join(" · ")))
     }
+}
+
+fn humanize_vendor_ack_status(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "expedite_requested" => "Expedite Requested".to_string(),
+        "expedited" => "Expedited".to_string(),
+        "acknowledged" | "confirmed" => "Vendor Confirmed".to_string(),
+        "pending" | "unconfirmed" | "pending_ack" | "pending_acknowledgment" => {
+            "Pending Acknowledgment".to_string()
+        }
+        "backordered" => "Backordered".to_string(),
+        "in_transit" => "In Transit".to_string(),
+        "at_risk" => "At Risk".to_string(),
+        "delayed" => "Delayed".to_string(),
+        "partial" | "partially_confirmed" => "Partially Confirmed".to_string(),
+        "rejected" | "declined" => "Declined by Vendor".to_string(),
+        other => other
+            .split(['_', '-'])
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let mut chars = part.chars();
+                match chars.next() {
+                    Some(first) => {
+                        let mut word = first.to_uppercase().to_string();
+                        word.push_str(chars.as_str());
+                        word
+                    }
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+/// Resolves recorded creator, approver, and approval timestamp for a Purchase Order from `EventStore`.
+fn resolve_po_audit_signers(
+    state: &V2State,
+    db: &TenantDb,
+    company: &CompanyCode,
+    po_id: &str,
+    po_status: PurchaseOrderStatus,
+) -> (Option<String>, Option<String>, Option<DateTime<Utc>>) {
+    let mut events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_id: Some(po_id.to_string()),
+            ..Default::default()
+        })
+        .unwrap_or_default();
+    events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
+
+    let mut created_by: Option<String> = None;
+    let mut approved_by: Option<String> = None;
+    let mut approved_at: Option<DateTime<Utc>> = None;
+
+    for ev in &events {
+        match ev.event_type.as_str() {
+            "po.drafted" | "po.created" | "books.po_created" => {
+                if created_by.is_none() {
+                    let raw = ev
+                        .payload
+                        .get("created_by")
+                        .or_else(|| ev.payload.get("actor"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(&ev.actor_id);
+                    created_by = resolve_actor_id_label_opt(state, raw);
+                }
+            }
+            "po.approved" | "po.issued" => {
+                if po_status == PurchaseOrderStatus::Draft {
+                    continue;
+                }
+                let raw = ev
+                    .payload
+                    .get("approved_by")
+                    .or_else(|| ev.payload.get("issued_by"))
+                    .or_else(|| ev.payload.get("actor"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&ev.actor_id);
+                if let Some(resolved) = resolve_actor_id_label_opt(state, raw) {
+                    let ts = ev
+                        .payload
+                        .get("approved_at")
+                        .and_then(Value::as_str)
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.with_timezone(&Utc))
+                        .unwrap_or(ev.occurred_at);
+                    approved_by = Some(resolved);
+                    approved_at = Some(ts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if po_status == PurchaseOrderStatus::Draft {
+        (created_by, None, None)
+    } else {
+        (created_by, approved_by, approved_at)
+    }
+}
+
+/// Resolves the recorded order confirmer, customer account owner, or order creator from `EventStore`.
+fn resolve_so_authorized_signer(
+    state: &V2State,
+    db: &TenantDb,
+    company: &CompanyCode,
+    so: &SalesOrderRecord,
+) -> Option<String> {
+    if so.status == MasterSalesOrderStatus::Draft {
+        return None;
+    }
+
+    let mut so_events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_id: Some(so.id.clone()),
+            ..Default::default()
+        })
+        .unwrap_or_default();
+    so_events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
+
+    let mut confirmed_by: Option<String> = None;
+    let mut created_by: Option<String> = None;
+    for ev in &so_events {
+        match ev.event_type.as_str() {
+            "so.confirmed" => {
+                let raw = ev
+                    .payload
+                    .get("confirmed_by")
+                    .or_else(|| ev.payload.get("actor"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&ev.actor_id);
+                if let Some(name) = resolve_actor_id_label_opt(state, raw) {
+                    confirmed_by = Some(name);
+                }
+            }
+            "so.created" => {
+                if created_by.is_none() {
+                    let raw = ev
+                        .payload
+                        .get("created_by")
+                        .or_else(|| ev.payload.get("actor"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(&ev.actor_id);
+                    created_by = resolve_actor_id_label_opt(state, raw);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut account_owner: Option<String> = None;
+    if confirmed_by.is_none()
+        && let Ok(mut owner_events) = db.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("crm_customer_owner".to_string()),
+            aggregate_id: Some(so.customer_id.as_str().to_string()),
+            event_type: Some("crm.customer_owner_assigned".to_string()),
+            ..Default::default()
+        })
+    {
+        owner_events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
+        for ev in owner_events {
+            let from_uid = ev
+                .payload
+                .get("owner_user_id")
+                .and_then(Value::as_str)
+                .and_then(|id| resolve_actor_id_label_opt(state, id));
+            let from_name = ev
+                .payload
+                .get("owner_display_name")
+                .and_then(Value::as_str)
+                .and_then(|n| resolve_actor_id_label_opt(state, n));
+            if let Some(resolved) = from_uid.or(from_name) {
+                account_owner = Some(resolved);
+            }
+        }
+    }
+
+    confirmed_by.or(account_owner).or(created_by)
 }
 
 fn party_from_postal_address(
@@ -3072,62 +3250,109 @@ fn load_vendor_party(
     vendor_id: &str,
     fallback_name: Option<&str>,
 ) -> Result<(PartyAddress, Option<VendorRecord>), ApiV2Err> {
+    let trimmed_vid = vendor_id.trim();
     let rec: Option<VendorRecord> = db
         .with_reader(|conn| {
-            if let Some(s) = MasterStore::get::<VendorRecord>(conn, vendor_id)?
+            if let Some(s) = MasterStore::get::<VendorRecord>(conn, trimmed_vid)?
                 && s.data.company == *company
             {
                 return Ok(Some(s.data));
             }
             if let Some(s) =
-                MasterStore::get_by_code::<VendorRecord>(conn, company.as_str(), vendor_id)?
+                MasterStore::get_by_code::<VendorRecord>(conn, company.as_str(), trimmed_vid)?
             {
                 return Ok(Some(s.data));
             }
-            Ok(None)
+            let page = MasterStore::list::<VendorRecord>(
+                conn,
+                &ListQuery {
+                    company: Some(company.as_str().to_string()),
+                    include_archived: true,
+                    limit: Some(500),
+                    ..Default::default()
+                },
+            )?;
+            Ok(page.items.into_iter().map(|s| s.data).find(|v| {
+                v.id.as_str().eq_ignore_ascii_case(trimmed_vid)
+                    || v.code.eq_ignore_ascii_case(trimmed_vid)
+            }))
         })
         .map_err(map_erp_err_v2)?;
 
-    let party = match &rec {
+    let mut party = match &rec {
         Some(v) => {
-            let addr = v.address.as_ref();
-            PartyAddress {
-                name: if v.name.trim().is_empty() {
-                    v.id.as_str().to_string()
-                } else {
-                    v.name.clone()
-                },
-                attention: None,
-                street: addr.map(|a| a.street.clone()).unwrap_or_default(),
-                city: addr.map(|a| a.city.clone()).unwrap_or_default(),
-                state: addr.map(|a| a.state.clone()).unwrap_or_default(),
-                postal_code: addr.map(|a| a.postal_code.clone()).unwrap_or_default(),
-                country_iso2: addr
-                    .map(|a| a.country_iso2.clone())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "US".to_string()),
-                tax_id: v.tax_id_tin.clone(),
-                email: v.email.clone(),
-                phone: v.phone.clone(),
-            }
+            let name = if v.name.trim().is_empty() {
+                v.id.as_str().to_string()
+            } else {
+                v.name.clone()
+            };
+            party_from_postal_address(
+                name,
+                None,
+                v.address.as_ref(),
+                v.email.clone(),
+                v.phone.clone(),
+                v.tax_id_tin.clone(),
+            )
         }
         None => PartyAddress {
             name: fallback_name
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(vendor_id)
+                .unwrap_or(trimmed_vid)
                 .to_string(),
             attention: None,
             street: String::new(),
             city: String::new(),
             state: String::new(),
             postal_code: String::new(),
-            country_iso2: "US".to_string(),
+            country_iso2: String::new(),
             tax_id: None,
             email: None,
             phone: None,
         },
     };
+
+    // Hydrate fallback street/remit address from vendor tax profile events when master address is empty.
+    if party.street.trim().is_empty()
+        && party.city.trim().is_empty()
+        && let Ok(mut events) = db.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("books_vendor_tax_profile".to_string()),
+            event_type: Some("books.vendor_tax_profile_upserted".to_string()),
+            ..Default::default()
+        })
+    {
+        events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
+        let match_code = rec.as_ref().map(|v| v.code.as_str());
+        let match_id = rec.as_ref().map(|v| v.id.as_str()).unwrap_or(trimmed_vid);
+        let mut tax_addr: Option<String> = None;
+        for ev in events {
+            let ev_vid = ev
+                .payload
+                .get("vendor_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&ev.aggregate_id);
+            let matches = ev_vid.eq_ignore_ascii_case(match_id)
+                || ev_vid.eq_ignore_ascii_case(trimmed_vid)
+                || match_code.is_some_and(|c| ev_vid.eq_ignore_ascii_case(c));
+            if matches
+                && let Some(addr) = ev
+                    .payload
+                    .get("remit_address")
+                    .or_else(|| ev.payload.get("address"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                tax_addr = Some(addr.to_string());
+            }
+        }
+        if let Some(addr) = tax_addr {
+            party.street = addr;
+        }
+    }
+
     Ok((party, rec))
 }
 
@@ -3214,15 +3439,7 @@ pub async fn post_docs_purchase_order(
     enforce_tenant_read(&principal, &company)?;
 
     let branding = company_branding_from_master(&db, &company)?;
-    let buyer_display = resolve_buyer_display_name(&principal, &branding);
     let mut buyer = party_from_branding(&branding);
-    buyer.attention = Some(resolve_buyer_contact_attention(&principal, &branding));
-    if buyer.email.is_none()
-        && !is_placeholder_owner(&principal.email)
-        && principal.email.contains('@')
-    {
-        buyer.email = Some(principal.email.trim().to_string());
-    }
     let functional_ccy = db
         .with_reader(|conn| {
             Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?
@@ -3317,15 +3534,20 @@ pub async fn post_docs_purchase_order(
         if let Some(req_d) = rec.required_date.or(rec.expected_date) {
             notes.push(format!("Required Delivery Date: {req_d}"));
         }
+        let ack_label = rec
+            .vendor_ack_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(humanize_vendor_ack_status);
         if let Some(conf_d) = rec.vendor_confirmed_date {
-            let ack = rec
-                .vendor_ack_status
+            let ack = ack_label
                 .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| format!(" ({s})"))
+                .map(|lbl| format!(" ({lbl})"))
                 .unwrap_or_default();
             notes.push(format!("Vendor Confirmed Date: {conf_d}{ack}"));
+        } else if let Some(lbl) = ack_label {
+            notes.push(format!("Vendor Acknowledgment Status: {lbl}"));
         }
         if let Some(ref wo_id) = rec.parent_wo_id {
             notes.push(format!("Linked Work Order: {wo_id}"));
@@ -3363,10 +3585,15 @@ pub async fn post_docs_purchase_order(
                 format!("Net {days}")
             }
         });
-        let delivery_terms = req
-            .delivery_terms
-            .clone()
-            .unwrap_or_else(|| "FOB Destination".to_string());
+        let delivery_terms = normalize_incoterms_2020(
+            req.delivery_terms
+                .as_deref()
+                .unwrap_or("DAP (Delivered at Place)"),
+        );
+        let (recorded_creator, recorded_approver, recorded_approved_at) =
+            resolve_po_audit_signers(&state, &db, &company, &rec.id, rec.status);
+        buyer.attention =
+            resolve_buyer_attention_from_signer(recorded_creator.as_deref(), &branding);
 
         let proc_po = PurchaseOrder {
             id: rec.id.clone(),
@@ -3378,24 +3605,10 @@ pub async fn post_docs_purchase_order(
             fx_rate_to_functional: Decimal::ONE,
             status: map_master_po_status(rec.status),
             rfq_id: None,
-            created_by: buyer_display.clone(),
-            approved_by: if matches!(
-                rec.status,
-                PurchaseOrderStatus::Issued
-                    | PurchaseOrderStatus::PartiallyReceived
-                    | PurchaseOrderStatus::Received
-                    | PurchaseOrderStatus::Closed
-            ) {
-                Some(buyer_display.clone())
-            } else {
-                None
-            },
+            created_by: recorded_creator.unwrap_or_default(),
+            approved_by: recorded_approver,
             created_at: naive_date_to_utc(rec.order_date),
-            approved_at: if rec.status != PurchaseOrderStatus::Draft {
-                Some(naive_date_to_utc(rec.order_date))
-            } else {
-                None
-            },
+            approved_at: recorded_approved_at,
             lines,
             receipts: Vec::new(),
             cancel_reason: None,
@@ -3431,15 +3644,21 @@ pub async fn post_docs_purchase_order(
                     let days = vendor_rec.as_ref().map(|v| v.payment_terms_days).unwrap_or(30);
                     format!("Net {days}")
                 });
+                buyer.attention = resolve_buyer_attention_from_signer(
+                    resolve_actor_id_label_opt(&state, &proc_po.created_by).as_deref(),
+                    &branding,
+                );
                 PurchaseOrderDocContext {
                     buyer,
                     vendor: vendor_party,
                     ship_to,
                     wbs_id: None,
                     payment_terms,
-                    delivery_terms: req
-                        .delivery_terms
-                        .unwrap_or_else(|| "FOB Destination".to_string()),
+                    delivery_terms: normalize_incoterms_2020(
+                        req.delivery_terms
+                            .as_deref()
+                            .unwrap_or("DAP (Delivered at Place)"),
+                    ),
                     shipping_method: req.shipping_method,
                     freight_amount: req.freight_amount.unwrap_or(Decimal::ZERO),
                     tax_amount: req.tax_amount.unwrap_or(Decimal::ZERO),
@@ -3596,6 +3815,7 @@ pub async fn post_docs_purchase_order(
         });
         let status = parse_po_status_str(req.status.as_deref());
 
+        buyer.attention = resolve_buyer_attention_from_signer(None, &branding);
         let proc_po = PurchaseOrder {
             id: po_num,
             company: company.clone(),
@@ -3606,18 +3826,10 @@ pub async fn post_docs_purchase_order(
             fx_rate_to_functional: Decimal::ONE,
             status,
             rfq_id: None,
-            created_by: buyer_display.clone(),
-            approved_by: if status != PoStatus::Draft {
-                Some(buyer_display.clone())
-            } else {
-                None
-            },
+            created_by: String::new(),
+            approved_by: None,
             created_at: naive_date_to_utc(order_date),
-            approved_at: if status != PoStatus::Draft {
-                Some(naive_date_to_utc(order_date))
-            } else {
-                None
-            },
+            approved_at: None,
             lines,
             receipts: Vec::new(),
             cancel_reason: None,
@@ -3628,9 +3840,11 @@ pub async fn post_docs_purchase_order(
             ship_to,
             wbs_id: header_wbs,
             payment_terms,
-            delivery_terms: req
-                .delivery_terms
-                .unwrap_or_else(|| "FOB Destination".to_string()),
+            delivery_terms: normalize_incoterms_2020(
+                req.delivery_terms
+                    .as_deref()
+                    .unwrap_or("DAP (Delivered at Place)"),
+            ),
             shipping_method: req.shipping_method,
             freight_amount: req.freight_amount.unwrap_or(Decimal::ZERO),
             tax_amount: req.tax_amount.unwrap_or(Decimal::ZERO),
@@ -3748,7 +3962,12 @@ pub async fn post_docs_purchase_order(
         })?
     };
 
-    pdf_response(final_bytes, &format!("po-{}", po.id))
+    let file_stem = if po.id.trim().to_ascii_lowercase().starts_with("po-") {
+        po.id.trim().to_string()
+    } else {
+        format!("po-{}", po.id.trim())
+    };
+    pdf_response(final_bytes, &file_stem)
 }
 
 /// `GET /api/v2/tenants/{tenant}/books/checks/{id}/pdf`
@@ -4271,6 +4490,8 @@ fn render_hydrated_work_order_pick_list_pdf(
         branding.legal_name.clone()
     };
 
+    let printed_at = Utc::now();
+    let printed_stamp = printed_at.format("%Y-%m-%d %H:%M UTC").to_string();
     let page_size = if page_size_a4 {
         PageSize::A4
     } else {
@@ -4278,9 +4499,10 @@ fn render_hydrated_work_order_pick_list_pdf(
     };
     let mut meta = DocumentMeta::from_branding(
         format!("Pick List {wo_trimmed} — {}", part_id.as_str()),
-        format!("{legal_name} · CO27 Pick List {wo_trimmed}"),
+        format!("{legal_name} · CO27 Pick List {wo_trimmed} · Printed: {printed_stamp}"),
         &branding,
     );
+    meta.created_at = printed_at;
     meta.show_barcode = true;
     meta.subject = format!(
         "Work Order Pick List / Kitting Sheet for {} ({})",
@@ -4288,7 +4510,7 @@ fn render_hydrated_work_order_pick_list_pdf(
         part_id.as_str()
     );
 
-    // Resolve component revisions & destination work center / staging area for shop-floor clarity.
+    // Resolve component revisions, BOM operation sequences, warehouse bins, and destination work center.
     let component_revs: BTreeMap<PartId, String> = db
         .with_reader(|conn| {
             let page = MasterStore::list::<ItemRecord>(
@@ -4312,11 +4534,85 @@ fn render_hydrated_work_order_pick_list_pdf(
         })
         .unwrap_or_default();
 
+    let component_op_seqs: BTreeMap<PartId, u32> = db
+        .with_reader(|conn| {
+            let bom_opt = if let Some(bid) = bom_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                MasterStore::get::<BomRecord>(conn, bid)?
+                    .filter(|s| s.data.company == *company)
+                    .map(|s| s.data)
+            } else {
+                None
+            }
+            .or_else(|| {
+                MasterStore::list::<BomRecord>(
+                    conn,
+                    &ListQuery {
+                        company: Some(company.as_str().to_string()),
+                        include_archived: false,
+                        limit: Some(500),
+                        ..Default::default()
+                    },
+                )
+                .ok()
+                .and_then(|page| {
+                    let matching: Vec<BomRecord> = page
+                        .items
+                        .into_iter()
+                        .map(|s| s.data)
+                        .filter(|b| b.parent_item_id == part_id)
+                        .collect();
+                    matching
+                        .iter()
+                        .find(|b| b.plant_id == plant_id)
+                        .cloned()
+                        .or_else(|| matching.into_iter().next())
+                })
+            });
+            let mut map = BTreeMap::new();
+            if let Some(bom) = bom_opt {
+                for line in bom.lines {
+                    if let Some(seq) = line.operation_seq {
+                        map.entry(line.component_item_id).or_insert(seq);
+                    }
+                }
+            }
+            Ok(map)
+        })
+        .unwrap_or_default();
+
+    let mut plant_bins: Vec<WarehouseBinRecord> = db
+        .with_reader(|conn| {
+            let page = MasterStore::list::<WarehouseBinRecord>(
+                conn,
+                &ListQuery {
+                    company: Some(company.as_str().to_string()),
+                    include_archived: false,
+                    limit: Some(1_000),
+                    ..Default::default()
+                },
+            )?;
+            Ok(page
+                .items
+                .into_iter()
+                .map(|s| s.data)
+                .filter(|b| b.active && b.plant_id == plant_id)
+                .collect::<Vec<_>>())
+        })
+        .unwrap_or_default();
+    plant_bins.sort_by(|a, b| {
+        a.sloc
+            .as_str()
+            .cmp(b.sloc.as_str())
+            .then(a.bin_code.as_str().cmp(b.bin_code.as_str()))
+    });
+
+    let wms_proj = WmsProjection::replay_for_company(db, company, &plant_id).ok();
+
     let routing_id_hint = master_wo
         .as_ref()
         .and_then(|m| m.routing_id.as_deref())
         .or_else(|| ops_wo.as_ref().map(|o| o.routing_id.as_str()));
-    let destination_wc: String = db
+    let (destination_wc, first_routing_op_seq): (String, Option<u32>) = db
         .with_reader(|conn| {
             let routing_opt = if let Some(rid) = routing_id_hint
                 && !rid.trim().is_empty()
@@ -4349,20 +4645,22 @@ fn render_hydrated_work_order_pick_list_pdf(
             if let Some(rt) = routing_opt
                 && let Some(first_op) = rt.ops.iter().min_by_key(|op| op.op_seq)
             {
+                let op_seq = Some(first_op.op_seq);
                 let wc_id = first_op.work_center_id.trim();
                 if !wc_id.is_empty() {
                     if let Ok(Some(wc)) = MasterStore::get::<WorkCenterRecord>(conn, wc_id)
                         && wc.data.company == *company
                         && !wc.data.name.trim().is_empty()
                     {
-                        return Ok(format!("{wc_id} — {}", wc.data.name.trim()));
+                        return Ok((format!("{wc_id} — {}", wc.data.name.trim()), op_seq));
                     }
-                    return Ok(wc_id.to_string());
+                    return Ok((wc_id.to_string(), op_seq));
                 }
+                return Ok((format!("Plant {} Staging", plant_id.as_str()), op_seq));
             }
-            Ok(format!("Plant {} Staging", plant_id.as_str()))
+            Ok((format!("Plant {} Staging", plant_id.as_str()), None))
         })
-        .unwrap_or_else(|_| format!("Plant {} Staging", plant_id.as_str()));
+        .unwrap_or_else(|_| (format!("Plant {} Staging", plant_id.as_str()), None));
 
     let mut kitted_count = 0usize;
     let mut ready_count = 0usize;
@@ -4375,8 +4673,45 @@ fn render_hydrated_work_order_pick_list_pdf(
         let on_hand = summary.total_on_hand;
         let available = summary.available;
 
-        let mut bins: BTreeSet<String> = BTreeSet::new();
+        let mut wms_bins: BTreeSet<String> = BTreeSet::new();
+        let mut stock_slocs: BTreeSet<String> = BTreeSet::new();
         let mut lots: BTreeSet<String> = BTreeSet::new();
+
+        if let Some(ref proj) = wms_proj {
+            for slot in proj.slots.values() {
+                if slot.key.part_id == comp.part_id && slot.qty > Decimal::ZERO {
+                    let label = if let Some(bin) = proj.bins.get(&slot.key.bin_id) {
+                        let bid = bin.bin_id.as_str().trim();
+                        if !bin.aisle.trim().is_empty() && !bid.contains(bin.aisle.trim()) {
+                            format!("{bid} ({}-R{}-L{})", bin.aisle.trim(), bin.rack, bin.level)
+                        } else {
+                            bid.to_string()
+                        }
+                    } else {
+                        slot.key.bin_id.as_str().trim().to_string()
+                    };
+                    if !label.is_empty() {
+                        wms_bins.insert(label);
+                    }
+                    if let Some(ref lot) = slot.key.lot_id
+                        && !lot.as_str().trim().is_empty()
+                    {
+                        lots.insert(lot.as_str().trim().to_string());
+                    }
+                }
+            }
+            if wms_bins.is_empty() {
+                for bin in proj.bins.values() {
+                    if bin.active && bin.dedicated_part.as_ref() == Some(&comp.part_id) {
+                        let bid = bin.bin_id.as_str().trim();
+                        if !bid.is_empty() {
+                            wms_bins.insert(bid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
         for pos in ledger.positions() {
             if pos.key.plant == plant_id
                 && pos.key.part_id == comp.part_id
@@ -4384,7 +4719,7 @@ fn render_hydrated_work_order_pick_list_pdf(
             {
                 let sloc = pos.key.storage_location.as_str().trim();
                 if !sloc.is_empty() {
-                    bins.insert(sloc.to_string());
+                    stock_slocs.insert(sloc.to_string());
                 }
                 if let Some(ref lot) = pos.key.lot_id
                     && !lot.as_str().trim().is_empty()
@@ -4393,10 +4728,41 @@ fn render_hydrated_work_order_pick_list_pdf(
                 }
             }
         }
-        let bin_str = if bins.is_empty() {
-            format!("{}-MAIN", plant_id.as_str())
+
+        let mut master_bins: BTreeSet<String> = BTreeSet::new();
+        for b in &plant_bins {
+            let b_sloc = b.sloc.as_str().trim();
+            if stock_slocs.contains(b_sloc) {
+                let code = b.bin_code.as_str().trim();
+                if !code.is_empty() {
+                    master_bins.insert(format!("{code} ({b_sloc})"));
+                }
+            }
+        }
+        if wms_bins.is_empty()
+            && master_bins.is_empty()
+            && stock_slocs.is_empty()
+            && let Some(first_bin) = plant_bins.first()
+        {
+            let code = first_bin.bin_code.as_str().trim();
+            let sloc = first_bin.sloc.as_str().trim();
+            if !code.is_empty() {
+                if !sloc.is_empty() {
+                    master_bins.insert(format!("{code} ({sloc})"));
+                } else {
+                    master_bins.insert(code.to_string());
+                }
+            }
+        }
+
+        let bin_str = if !wms_bins.is_empty() {
+            wms_bins.into_iter().take(2).collect::<Vec<_>>().join(", ")
+        } else if !master_bins.is_empty() {
+            master_bins.into_iter().take(2).collect::<Vec<_>>().join(", ")
+        } else if !stock_slocs.is_empty() {
+            stock_slocs.into_iter().take(2).collect::<Vec<_>>().join(", ")
         } else {
-            bins.into_iter().take(2).collect::<Vec<_>>().join(", ")
+            format!("{}-MAIN", plant_id.as_str())
         };
         let bin_lot_cell = if lots.is_empty() {
             bin_str
@@ -4405,9 +4771,27 @@ fn render_hydrated_work_order_pick_list_pdf(
             format!("{bin_str}\nLot: {lot_str}")
         };
 
+        let op_seq_cell = component_op_seqs
+            .get(&comp.part_id)
+            .copied()
+            .or(first_routing_op_seq)
+            .map(|seq| seq.to_string())
+            .unwrap_or_else(|| "-".to_string());
+
         let part_rev_cell = match component_revs.get(&comp.part_id) {
             Some(rev) => format!("{}\nRev {rev}", comp.part_id.as_str()),
             None => comp.part_id.as_str().to_string(),
+        };
+
+        let avail_cell = if on_hand == available {
+            format!("{} {}", available.normalize(), comp.unit)
+        } else {
+            format!(
+                "{} {}\n(OH: {})",
+                available.normalize(),
+                comp.unit,
+                on_hand.normalize()
+            )
         };
 
         let (st_text, st_style) = if remaining <= Decimal::ZERO {
@@ -4425,12 +4809,17 @@ fn render_hydrated_work_order_pick_list_pdf(
         };
 
         rows.push(TableRow::new(vec![
+            CellContent::Monospace(op_seq_cell),
             CellContent::Monospace(part_rev_cell),
             CellContent::Text(comp.description.clone()),
             CellContent::Monospace(bin_lot_cell),
             CellContent::Monospace(format!("{} {}", comp.qty_required.normalize(), comp.unit)),
             CellContent::Bold(format!("{} {}", remaining.normalize(), comp.unit)),
-            CellContent::Monospace(format!("{} {}", on_hand.normalize(), comp.unit)),
+            CellContent::Monospace(avail_cell),
+            CellContent::WriteBox {
+                label: String::new(),
+                checkbox: false,
+            },
             CellContent::WriteBox {
                 label: String::new(),
                 checkbox: false,
@@ -4446,11 +4835,13 @@ fn render_hydrated_work_order_pick_list_pdf(
     if rows.is_empty() {
         rows.push(TableRow::new(vec![
             CellContent::Monospace("-".into()),
+            CellContent::Monospace("-".into()),
             CellContent::Text("No BOM components assigned to this work order.".into()),
             CellContent::Monospace(plant_id.as_str().to_string()),
             CellContent::Monospace("0".into()),
             CellContent::Monospace("0".into()),
             CellContent::Monospace("0".into()),
+            CellContent::Monospace("-".into()),
             CellContent::Monospace("-".into()),
             CellContent::Monospace("-".into()),
             CellContent::Badge("EMPTY".into(), BadgeStyle::Neutral),
@@ -4503,7 +4894,7 @@ fn render_hydrated_work_order_pick_list_pdf(
             format!("{} {}", qty_ordered.normalize(), parent_unit),
         ),
         ("Dest. Work Center / Staging", destination_wc),
-        ("Start / Due Date", format!("{start_date} -> {due_date}")),
+        ("Start / Due Date", format!("{start_date} \u{2013} {due_date}")),
         ("Plant / Warehouse", plant_id.as_str().to_string()),
         (
             "Priority",
@@ -4513,6 +4904,7 @@ fn render_hydrated_work_order_pick_list_pdf(
                 priority_label.to_ascii_uppercase()
             },
         ),
+        ("Printed", printed_stamp),
     ];
     if let Some(ref so) = sales_order_id {
         kv_items.push(("Sales Order", so.clone()));
@@ -4528,15 +4920,17 @@ fn render_hydrated_work_order_pick_list_pdf(
         if components.len() == 1 { "" } else { "s" }
     ));
     let columns = vec![
-        TableColumn::new("Part / Rev", 84.0, Align::Left),
-        TableColumn::new("Description", 108.0, Align::Left),
-        TableColumn::new("Bin / Lot", 76.0, Align::Left),
-        TableColumn::new("Req", 38.0, Align::Right),
-        TableColumn::new("To Pick", 44.0, Align::Right),
-        TableColumn::new("On Hand", 44.0, Align::Right),
-        TableColumn::new("Qty Picked", 52.0, Align::Center),
-        TableColumn::new("Verified", 46.0, Align::Center),
-        TableColumn::new("Status", 48.0, Align::Center),
+        TableColumn::new("Op", 22.0, Align::Center),
+        TableColumn::new("Part / Rev", 68.0, Align::Left),
+        TableColumn::new("Description", 62.0, Align::Left),
+        TableColumn::new("Bin / Lot", 62.0, Align::Left),
+        TableColumn::new("Req", 36.0, Align::Right),
+        TableColumn::new("To Pick", 40.0, Align::Right),
+        TableColumn::new("Avail", 46.0, Align::Right),
+        TableColumn::new("Actual Lot", 64.0, Align::Center),
+        TableColumn::new("Picked", 46.0, Align::Center),
+        TableColumn::new("Verified", 48.0, Align::Center),
+        TableColumn::new("Status", 46.0, Align::Center),
     ];
     pdf.draw_table(&columns, &rows);
 
@@ -5087,23 +5481,49 @@ async fn get_sales_order_acknowledgement_pdf(
         ));
     }
 
-    let customer_opt: Option<CustomerRecord> = db
-        .with_reader(|conn| {
-            if let Some(s) = MasterStore::get::<CustomerRecord>(conn, so.customer_id.as_str())?
+    let load_customer = |cid: &str| -> Result<Option<CustomerRecord>, ApiV2Err> {
+        let trimmed = cid.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        db.with_reader(|conn| {
+            if let Some(s) = MasterStore::get::<CustomerRecord>(conn, trimmed)?
                 && s.data.company == company
             {
                 return Ok(Some(s.data));
             }
-            if let Some(s) = MasterStore::get_by_code::<CustomerRecord>(
-                conn,
-                company.as_str(),
-                so.customer_id.as_str(),
-            )? {
+            if let Some(s) =
+                MasterStore::get_by_code::<CustomerRecord>(conn, company.as_str(), trimmed)?
+            {
                 return Ok(Some(s.data));
             }
             Ok(None)
         })
-        .map_err(map_erp_err_v2)?;
+        .map_err(map_erp_err_v2)
+    };
+
+    let customer_opt = load_customer(so.customer_id.as_str())?;
+    let bill_to_partner = so
+        .partners
+        .as_ref()
+        .and_then(|p| p.bill_to_customer_id.as_deref())
+        .map(&load_customer)
+        .transpose()?
+        .flatten();
+    let payer_partner = so
+        .partners
+        .as_ref()
+        .and_then(|p| p.payer_customer_id.as_deref())
+        .map(&load_customer)
+        .transpose()?
+        .flatten();
+    let ship_to_partner = so
+        .partners
+        .as_ref()
+        .and_then(|p| p.ship_to_customer_id.as_deref())
+        .map(&load_customer)
+        .transpose()?
+        .flatten();
 
     let customer_name = customer_opt
         .as_ref()
@@ -5119,6 +5539,13 @@ async fn get_sales_order_acknowledgement_pdf(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+        .or_else(|| {
+            bill_to_partner
+                .as_ref()
+                .map(|c| c.name.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
         .unwrap_or_else(|| customer_name.clone());
     let ship_to_name = so
         .partners
@@ -5127,17 +5554,36 @@ async fn get_sales_order_acknowledgement_pdf(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+        .or_else(|| {
+            ship_to_partner
+                .as_ref()
+                .map(|c| c.name.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
         .unwrap_or_else(|| customer_name.clone());
 
     let bill_addr = so
         .bill_to
         .as_ref()
+        .or_else(|| bill_to_partner.as_ref().and_then(|c| c.billing_address.as_ref()))
+        .or_else(|| payer_partner.as_ref().and_then(|c| c.billing_address.as_ref()))
         .or_else(|| customer_opt.as_ref().and_then(|c| c.billing_address.as_ref()));
     let ship_addr = so
         .ship_to
         .as_ref()
-        .or_else(|| customer_opt.as_ref().and_then(|c| c.shipping_address.as_ref()))
-        .or(bill_addr);
+        .or_else(|| ship_to_partner.as_ref().and_then(|c| c.shipping_address.as_ref()))
+        .or_else(|| customer_opt.as_ref().and_then(|c| c.shipping_address.as_ref()));
+
+    let is_postal_populated = |addr: Option<&PostalAddress>| -> bool {
+        addr.is_some_and(|a| {
+            !a.street.trim().is_empty()
+                || !a.city.trim().is_empty()
+                || !a.postal_code.trim().is_empty()
+        })
+    };
+    let has_bill_to = is_postal_populated(bill_addr);
+    let has_ship_to = is_postal_populated(ship_addr);
 
     let bill_to = party_from_postal_address(
         bill_to_name,
@@ -5152,9 +5598,15 @@ async fn get_sales_order_acknowledgement_pdf(
         None,
         ship_addr,
         None,
-        customer_opt.as_ref().and_then(|c| c.phone.clone()),
+        ship_to_partner
+            .as_ref()
+            .and_then(|c| c.phone.clone())
+            .or_else(|| customer_opt.as_ref().and_then(|c| c.phone.clone())),
         None,
     );
+
+    let diagnostics =
+        crate::v2::sales_workbench_routes::evaluate_sales_order_diagnostics(&db, company.as_str(), &so)?;
 
     let mut lines = Vec::with_capacity(so.lines.len());
     for line in &so.lines {
@@ -5211,20 +5663,134 @@ async fn get_sales_order_acknowledgement_pdf(
         format!("Net {terms_days}")
     };
 
-    let branding = company_branding_from_master(&db, &company)?;
-    let authorized_by = Some(resolve_department_display_name(&principal, "Sales Operations"));
-    let notes: Vec<String> = so
-        .notes
-        .iter()
-        .filter(|n| !n.body.trim().is_empty())
-        .map(|n| n.body.trim().to_string())
-        .collect();
+    // Hydrate seller company contact details, falling back to plant address when company street is blank.
+    let mut branding = company_branding_from_master(&db, &company)?;
+    if branding.street.trim().is_empty()
+        && branding.city.trim().is_empty()
+        && let Ok(Some(plant)) = db.with_reader(|conn| {
+            Ok(MasterStore::get::<PlantRecord>(conn, so.plant_id.as_str())?
+                .filter(|s| s.data.company == company)
+                .map(|s| s.data))
+        })
+        && (!plant.address.street.trim().is_empty() || !plant.address.city.trim().is_empty())
+    {
+        let plant_street = match plant.address.street2.as_deref().map(str::trim) {
+            Some(s2) if !s2.is_empty() && !plant.address.street.trim().is_empty() => {
+                format!("{}, {s2}", plant.address.street.trim())
+            }
+            Some(s2) if !s2.is_empty() => s2.to_string(),
+            _ => plant.address.street,
+        };
+        branding.street = plant_street;
+        branding.city = plant.address.city;
+        branding.state = plant.address.state;
+        branding.postal_code = plant.address.postal_code;
+        if !plant.address.country_iso2.trim().is_empty() {
+            branding.country_iso2 = plant.address.country_iso2;
+        } else if !plant.country_iso2.trim().is_empty() {
+            branding.country_iso2 = plant.country_iso2;
+        }
+    }
 
-    let credit_status = so.credit_status.clone().or_else(|| {
-        customer_opt
-            .as_ref()
-            .and_then(|c| c.credit_hold.then(|| "Credit Hold".to_string()))
-    });
+    let has_credit_blocker = diagnostics.customer.credit_hold
+        || diagnostics.blockers.iter().any(|b| {
+            matches!(
+                b.code.as_str(),
+                "CREDIT_BLOCKED" | "CUSTOMER_CREDIT_HOLD" | "CREDIT_LIMIT_EXCEEDED"
+            )
+        });
+    let credit_status = if has_credit_blocker {
+        Some("Credit Review Required".to_string())
+    } else {
+        so.credit_status.clone()
+    };
+    let delivery_block = so
+        .delivery_block
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| diagnostics.customer.delivery_block.clone());
+    let billing_block = so
+        .billing_block
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| diagnostics.customer.billing_block.clone());
+
+    let has_any_blocker = !diagnostics.blockers.is_empty()
+        || has_credit_blocker
+        || delivery_block.is_some()
+        || billing_block.is_some()
+        || !has_ship_to
+        || !has_bill_to;
+
+    let is_cancelled = so.status == MasterSalesOrderStatus::Cancelled;
+    let is_draft = so.status == MasterSalesOrderStatus::Draft;
+    let ack_status = if is_cancelled {
+        "cancelled".to_string()
+    } else if is_draft || has_any_blocker {
+        "draft_pending_holds_address".to_string()
+    } else {
+        so.status.as_str().to_string()
+    };
+
+    // Customer-facing acknowledgement omits internal workbench notes and summarizes only
+    // customer-safe pending categories when holds or missing addresses apply.
+    let mut notes: Vec<String> = Vec::new();
+    if !is_cancelled && (is_draft || has_any_blocker) {
+        let mut pending_actions: Vec<&str> = Vec::new();
+        if !has_ship_to || diagnostics.blockers.iter().any(|b| b.code == "MISSING_SHIP_TO") {
+            pending_actions.push("shipping address confirmation");
+        }
+        if !has_bill_to || diagnostics.blockers.iter().any(|b| b.code == "MISSING_BILL_TO") {
+            pending_actions.push("billing address confirmation");
+        }
+        if has_credit_blocker {
+            pending_actions.push("credit clearance");
+        }
+        if diagnostics
+            .blockers
+            .iter()
+            .any(|b| b.code == "MISSING_TAX_EXEMPTION_CERT")
+        {
+            pending_actions.push("tax exemption certificate verification");
+        }
+        if delivery_block.is_some() {
+            pending_actions.push("delivery clearance");
+        }
+        if billing_block.is_some() {
+            pending_actions.push("billing verification");
+        }
+        let has_other_blocker = diagnostics.blockers.iter().any(|b| {
+            !matches!(
+                b.code.as_str(),
+                "MISSING_SHIP_TO"
+                    | "MISSING_BILL_TO"
+                    | "CREDIT_BLOCKED"
+                    | "CUSTOMER_CREDIT_HOLD"
+                    | "CREDIT_LIMIT_EXCEEDED"
+                    | "MISSING_TAX_EXEMPTION_CERT"
+                    | "ORDER_DELIVERY_BLOCK"
+                    | "CUSTOMER_DELIVERY_BLOCK"
+                    | "ORDER_BILLING_BLOCK"
+                    | "CUSTOMER_BILLING_BLOCK"
+            )
+        });
+        if has_other_blocker {
+            pending_actions.push("order schedule and technical verification");
+        }
+        if pending_actions.is_empty() {
+            pending_actions.push("final order confirmation");
+        }
+        notes.push(format!(
+            "Pending action required before shipment: pending {}.",
+            pending_actions.join(" / ")
+        ));
+    }
+
+    let authorized_by = if is_cancelled || is_draft || has_any_blocker {
+        None
+    } else {
+        resolve_so_authorized_signer(&state, &db, &company, &so)
+    };
 
     let doc = SalesOrderAckDoc {
         order_id: so.id.clone(),
@@ -5234,7 +5800,7 @@ async fn get_sales_order_acknowledgement_pdf(
         requested_ship_date: so.requested_date,
         promised_ship_date: so.requested_date,
         currency: so.currency,
-        status: so.status.as_str().to_string(),
+        status: ack_status,
         payment_terms,
         bill_to,
         ship_to,
@@ -5242,14 +5808,8 @@ async fn get_sales_order_acknowledgement_pdf(
         tax_amount: Decimal::ZERO,
         freight_amount: Decimal::ZERO,
         credit_status,
-        delivery_block: so
-            .delivery_block
-            .clone()
-            .or_else(|| customer_opt.as_ref().and_then(|c| c.delivery_block.clone())),
-        billing_block: so
-            .billing_block
-            .clone()
-            .or_else(|| customer_opt.as_ref().and_then(|c| c.billing_block.clone())),
+        delivery_block,
+        billing_block,
         notes,
         authorized_by,
         page_size_a4: false,
@@ -5259,6 +5819,68 @@ async fn get_sales_order_acknowledgement_pdf(
         ApiV2Err::validation(format!("sales order acknowledgement PDF failed: {e}"))
     })?;
     pdf_response(bytes, &format!("sales-order-ack-{}", so.id))
+}
+
+fn format_signed_currency(raw: &str, currency: Currency) -> String {
+    let trimmed = raw.trim();
+    if let Ok(val) = Decimal::from_str(trimmed) {
+        let rounded = val.round_dp(currency.minor_units());
+        let sign = if rounded > Decimal::ZERO {
+            "+"
+        } else if rounded < Decimal::ZERO {
+            "-"
+        } else {
+            ""
+        };
+        let abs = rounded.abs();
+        if currency == Currency::USD {
+            format!("{sign}${abs:.2}")
+        } else {
+            format!("{sign}{abs:.2} {currency}")
+        }
+    } else if trimmed.is_empty() {
+        if currency == Currency::USD {
+            "$0.00".to_string()
+        } else {
+            format!("0.00 {currency}")
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn resolve_eco_drafted_by(
+    state: &V2State,
+    db: &TenantDb,
+    company: &CompanyCode,
+    eco_id: &str,
+    recorded_drafter: Option<&str>,
+) -> Option<String> {
+    if let Some(raw) = recorded_drafter
+        && let Some(resolved) = resolve_actor_id_label_opt(state, raw)
+    {
+        return Some(resolved);
+    }
+    if let Ok(mut events) = db.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("eco".to_string()),
+        aggregate_id: Some(eco_id.to_string()),
+        event_type: Some("eco.created".to_string()),
+        ..Default::default()
+    }) {
+        events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
+        for ev in events {
+            let raw = ev
+                .payload
+                .get("drafted_by")
+                .and_then(Value::as_str)
+                .unwrap_or(&ev.actor_id);
+            if let Some(resolved) = resolve_actor_id_label_opt(state, raw) {
+                return Some(resolved);
+            }
+        }
+    }
+    None
 }
 
 /// `GET /api/v2/tenants/{tenant}/ecm/ecos/{id}/packet.pdf`
@@ -5485,19 +6107,519 @@ async fn get_eco_packet_pdf(
         .collect();
 
     let branding = company_branding_from_master(&db, &company)?;
-    let drafted_by_fallback = resolve_department_display_name(&principal, "Engineering");
-    let drafted_by = eco_rec
-        .as_ref()
-        .and_then(|e| e.drafted_by.as_deref())
-        .map(|s| resolve_actor_id_label(&state, s, &drafted_by_fallback))
-        .or(Some(drafted_by_fallback));
+    let base_currency = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?
+                .map(|s| s.data.base_currency))
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(Currency::USD);
+
+    let effective_eco = eco_rec.clone().unwrap_or_else(|| EcoRecord {
+        eco_id: eco_row.eco_id.clone(),
+        company: company.clone(),
+        part_id: PartId::new(&part_id),
+        from_rev: Revision::new(&from_rev),
+        to_rev: Revision::new(&to_rev),
+        title: title.clone(),
+        reason: (!reason.is_empty()).then(|| reason.clone()),
+        status: status.clone(),
+        process_kind: eco_row.process_kind.clone(),
+        before_file_id: eco_row.before_file_id.clone(),
+        after_file_id: eco_row.after_file_id.clone(),
+        affected_op_seq: None,
+        held_work_orders: Vec::new(),
+        stale_nc_programs: Vec::new(),
+        bom_changes: Vec::new(),
+        effective_date: None,
+        routing_changes: Vec::new(),
+        sales_order_id: None,
+        customer_id: None,
+        wbs_id: None,
+        source_ncr_id: None,
+        source_capa_id: None,
+        workflow_id: None,
+        lane: None,
+        priority: Some(priority.clone()),
+        assignee: None,
+        due_date: None,
+        external_issue_key: None,
+        drafted_by: None,
+        rejected_reason: None,
+        changes_requested_note: None,
+        created_at: Some(eco_row.created_at.clone()),
+    });
+
+    let drafted_by = resolve_eco_drafted_by(
+        &state,
+        &db,
+        &company,
+        &eco_row.eco_id,
+        effective_eco.drafted_by.as_deref(),
+    );
+
+    let stale_nc = effective_eco.stale_nc_programs.clone();
+    let mut packet_notes: Vec<String> = Vec::new();
+
+    // 1. Hydrate real special-order cost, labor, margin, and schedule impact.
+    let mut cost_impact_summary: Option<String> = None;
+    let mut schedule_impact_summary: Option<String> = None;
+    let mut seen_impacted_so_ids: BTreeSet<String> = BTreeSet::new();
+
+    if let Ok(impact_val) =
+        crate::v2::cad_routes::compute_special_order_eco_impact(&state, &db, &company, &effective_eco)
+    {
+        if let Some(parts) = impact_val.get("affected_part_ids").and_then(Value::as_array) {
+            for p in parts.iter().filter_map(Value::as_str) {
+                if !p.trim().is_empty() {
+                    affected_set.insert(p.trim().to_string());
+                }
+            }
+        }
+        let mat_unit = format_signed_currency(
+            impact_val
+                .get("material_cost_delta_per_unit")
+                .and_then(Value::as_str)
+                .unwrap_or("0.00"),
+            base_currency,
+        );
+        let labor_unit = format_signed_currency(
+            impact_val
+                .get("labor_cost_delta_per_unit")
+                .and_then(Value::as_str)
+                .unwrap_or("0.00"),
+            base_currency,
+        );
+        let setup_batch = format_signed_currency(
+            impact_val
+                .get("setup_cost_delta_per_batch")
+                .and_then(Value::as_str)
+                .unwrap_or("0.00"),
+            base_currency,
+        );
+        let total_cost_orders = format_signed_currency(
+            impact_val
+                .get("total_cost_delta_across_orders")
+                .and_then(Value::as_str)
+                .unwrap_or("0.00"),
+            base_currency,
+        );
+        let total_margin_orders = format_signed_currency(
+            impact_val
+                .get("total_margin_delta_across_orders")
+                .and_then(Value::as_str)
+                .unwrap_or("0.00"),
+            base_currency,
+        );
+        let total_impacted_sos = impact_val
+            .get("total_impacted_sales_orders")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let total_special_orders = impact_val
+            .get("total_special_orders")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let max_slip = impact_val
+            .get("max_delivery_slip_days")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let est_slip = impact_val
+            .get("estimated_slip_days")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let mat_lt_days = impact_val
+            .get("material_lead_time_delta_days")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let routing_days = impact_val
+            .get("routing_schedule_delta_days")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let slip_days = max_slip.max(est_slip);
+
+        cost_impact_summary = Some(format!(
+            "Material {mat_unit}/unit · Labor {labor_unit}/unit · Setup {setup_batch}/batch · Total Cost Delta ({total_impacted_sos} SO): {total_cost_orders} · Margin Delta: {total_margin_orders}"
+        ));
+
+        if let Some(impacted_arr) = impact_val
+            .get("impacted_sales_orders")
+            .and_then(Value::as_array)
+        {
+            for entry in impacted_arr.iter().take(8) {
+                let so_id_s = entry
+                    .get("sales_order_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                seen_impacted_so_ids.insert(so_id_s.to_string());
+                if let Some(wo_arr) = entry.get("linked_work_order_ids").and_then(Value::as_array) {
+                    for wo_id_s in wo_arr.iter().filter_map(Value::as_str) {
+                        if !wo_id_s.trim().is_empty() {
+                            open_wo_set.insert(wo_id_s.trim().to_string());
+                        }
+                    }
+                }
+                let cust_id = entry
+                    .get("customer_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                let cust_name = entry
+                    .get("customer_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(cust_id);
+                let qty = entry
+                    .get("impacted_qty")
+                    .and_then(Value::as_str)
+                    .unwrap_or("0");
+                let orig_date = entry
+                    .get("original_promised_date")
+                    .and_then(Value::as_str)
+                    .unwrap_or("TBD");
+                let rev_date = entry
+                    .get("revised_projected_ship_date")
+                    .and_then(Value::as_str)
+                    .unwrap_or(orig_date);
+                let so_slip = entry
+                    .get("delivery_slip_days")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let so_cost = format_signed_currency(
+                    entry
+                        .get("total_cost_delta")
+                        .and_then(Value::as_str)
+                        .unwrap_or("0.00"),
+                    base_currency,
+                );
+                let so_margin = format_signed_currency(
+                    entry
+                        .get("margin_delta")
+                        .and_then(Value::as_str)
+                        .unwrap_or("0.00"),
+                    base_currency,
+                );
+                let order_kind = if entry
+                    .get("is_special_order")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    "Special Order"
+                } else {
+                    "Sales Order"
+                };
+                packet_notes.push(format!(
+                    "Impacted {order_kind} {so_id_s}: Customer {cust_name} ({cust_id}) · Qty {qty} · Promised {orig_date} \u{2013} Revised {rev_date} (+{so_slip}d) · Cost Delta {so_cost} · Margin Delta {so_margin}"
+                ));
+            }
+        }
+
+        schedule_impact_summary = Some(format!(
+            "Max Delivery Slip: {slip_days} day(s) (Material LT +{mat_lt_days}d, Routing +{routing_days}d) · {} open WO(s), {} open PO(s), {total_impacted_sos} impacted SO(s) ({total_special_orders} special-order), {} stale NC program(s).",
+            open_wo_set.len(),
+            open_po_set.len(),
+            stale_nc.len()
+        ));
+    }
+
+    if let Some(ref linked_so_id) = effective_eco.sales_order_id {
+        let trimmed_so = linked_so_id.trim();
+        if !trimmed_so.is_empty() && !seen_impacted_so_ids.contains(trimmed_so) {
+            let so_opt = db
+                .with_reader(|conn| {
+                    Ok(MasterStore::get::<SalesOrderRecord>(conn, trimmed_so)?
+                        .filter(|s| s.data.company == company)
+                        .map(|s| s.data))
+                })
+                .ok()
+                .flatten();
+            let cust_id = effective_eco
+                .customer_id
+                .as_deref()
+                .or_else(|| so_opt.as_ref().map(|s| s.customer_id.as_str()))
+                .unwrap_or("-");
+            let cust_name = db
+                .with_reader(|conn| {
+                    Ok(MasterStore::get::<CustomerRecord>(conn, cust_id)?
+                        .filter(|s| s.data.company == company)
+                        .map(|s| s.data.name))
+                })
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| cust_id.to_string());
+            let promised = so_opt
+                .as_ref()
+                .and_then(|s| s.requested_date)
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| "TBD".to_string());
+            packet_notes.push(format!(
+                "Linked Customer Special Order {trimmed_so}: Customer {cust_name} ({cust_id}) · Promised {promised}"
+            ));
+        }
+    }
+
+    // 2. Hydrate 2D drawing redline summary across before/after files and linked part files.
+    let before_file_id = effective_eco
+        .before_file_id
+        .as_deref()
+        .or(eco_row.before_file_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let after_file_id = effective_eco
+        .after_file_id
+        .as_deref()
+        .or(eco_row.after_file_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut redline_file_ids: BTreeSet<String> = BTreeSet::new();
+    if let Some(ref fid) = before_file_id {
+        redline_file_ids.insert(fid.clone());
+    }
+    if let Some(ref fid) = after_file_id {
+        redline_file_ids.insert(fid.clone());
+    }
+    if let Ok(part_files) = db.list_files(&company, Some(part_id.as_str())) {
+        for f in part_files {
+            redline_file_ids.insert(f.file_id);
+        }
+    }
+    if let Ok(all_files) = db.list_files(&company, None) {
+        for f in all_files {
+            if f.eco_id.as_deref() == Some(eco_row.eco_id.as_str()) {
+                redline_file_ids.insert(f.file_id);
+            }
+        }
+    }
+
+    let mut seen_redline_ids: BTreeSet<String> = BTreeSet::new();
+    let mut redlines: Vec<crate::v2::cad_routes::DrawingRedlineRecord> = Vec::new();
+    for fid in &redline_file_ids {
+        if let Ok(file_redlines) =
+            crate::v2::cad_routes::replay_file_redlines(&state, &db, &company, fid)
+        {
+            for r in file_redlines {
+                if seen_redline_ids.insert(r.redline_id.clone()) {
+                    redlines.push(r);
+                }
+            }
+        }
+    }
+    if !redlines.is_empty() {
+        let open_redlines = redlines
+            .iter()
+            .filter(|r| {
+                !r.status.eq_ignore_ascii_case("resolved")
+                    && !r.status.eq_ignore_ascii_case("closed")
+            })
+            .count();
+        let resolved_redlines = redlines.len() - open_redlines;
+        packet_notes.push(format!(
+            "2D Drawing Redlines ({} total: {} open, {} resolved):",
+            redlines.len(),
+            open_redlines,
+            resolved_redlines
+        ));
+        redlines.sort_by(|a, b| {
+            let a_open = !a.status.eq_ignore_ascii_case("resolved")
+                && !a.status.eq_ignore_ascii_case("closed");
+            let b_open = !b.status.eq_ignore_ascii_case("resolved")
+                && !b.status.eq_ignore_ascii_case("closed");
+            let a_eco = a.eco_id.as_deref() == Some(eco_row.eco_id.as_str());
+            let b_eco = b.eco_id.as_deref() == Some(eco_row.eco_id.as_str());
+            b_eco
+                .cmp(&a_eco)
+                .then(b_open.cmp(&a_open))
+                .then(a.page.cmp(&b.page))
+                .then(a.created_at.cmp(&b.created_at))
+        });
+        for r in redlines.iter().take(6) {
+            let tag = r
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(r.kind.as_str());
+            let body = r.text.trim();
+            let eco_tag = r
+                .eco_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|e| format!(" [{e}]"))
+                .unwrap_or_default();
+            let resolved_by = r
+                .resolved_by_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|n| format!(" (resolved by {n})"))
+                .unwrap_or_default();
+            packet_notes.push(format!(
+                "  - [{} · p.{} · {}] {}: {} — {}{}{}",
+                r.status.to_ascii_uppercase(),
+                r.page,
+                tag,
+                r.file_id,
+                if body.is_empty() { "-" } else { body },
+                r.author_name,
+                resolved_by,
+                eco_tag
+            ));
+        }
+    } else if !redline_file_ids.is_empty() {
+        packet_notes.push(format!(
+            "2D Drawing Redlines: 0 recorded across {} linked drawing/model file(s).",
+            redline_file_ids.len()
+        ));
+    }
+
+    // 3. Hydrate 3D revision file delta and latest 3D fit / clearance verification runs.
+    let before_file = before_file_id
+        .as_deref()
+        .and_then(|fid| db.get_tenant_file(fid).ok().flatten())
+        .filter(|f| f.company == company);
+    let after_file = after_file_id
+        .as_deref()
+        .and_then(|fid| db.get_tenant_file(fid).ok().flatten())
+        .filter(|f| f.company == company);
+    if before_file.is_some() || after_file.is_some() {
+        let fmt_file_meta = |opt: Option<&TenantFileRow>, fallback_id: Option<&str>| -> String {
+            match opt {
+                Some(f) => {
+                    let rev = f
+                        .revision
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("-");
+                    let sha_short: String = f.sha256.chars().take(10).collect();
+                    format!(
+                        "{} (Rev {rev}, {}, {} B, sha {sha_short})",
+                        f.filename, f.pdm_state, f.size_bytes
+                    )
+                }
+                None => fallback_id.unwrap_or("None").to_string(),
+            }
+        };
+        let size_delta = match (&before_file, &after_file) {
+            (Some(b), Some(a)) => {
+                let diff = a.size_bytes as i64 - b.size_bytes as i64;
+                format!(" · Size Delta: {diff:+} B")
+            }
+            _ => String::new(),
+        };
+        packet_notes.push(format!(
+            "3D / CAD Revision Delta: Before {} vs After {}{size_delta}",
+            fmt_file_meta(before_file.as_ref(), before_file_id.as_deref()),
+            fmt_file_meta(after_file.as_ref(), after_file_id.as_deref())
+        ));
+    }
+
+    let mut fit_runs_by_id: BTreeMap<String, bomcad_platform_db::CadFitRunRow> = BTreeMap::new();
+    if let Ok(runs) = db.list_cad_fit_runs(&company, Some(part_id.as_str()), None) {
+        for r in runs {
+            fit_runs_by_id.insert(r.run_id.clone(), r);
+        }
+    }
+    for fid in [&before_file_id, &after_file_id].into_iter().flatten() {
+        if let Ok(runs) = db.list_cad_fit_runs(&company, None, Some(fid.as_str())) {
+            for r in runs {
+                fit_runs_by_id.insert(r.run_id.clone(), r);
+            }
+        }
+    }
+    let mut fit_runs: Vec<bomcad_platform_db::CadFitRunRow> = fit_runs_by_id.into_values().collect();
+    fit_runs.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.run_id.cmp(&a.run_id)));
+
+    if !fit_runs.is_empty() {
+        let before_run = before_file_id
+            .as_deref()
+            .and_then(|fid| fit_runs.iter().find(|r| r.file_id == fid));
+        let after_run = after_file_id
+            .as_deref()
+            .and_then(|fid| fit_runs.iter().find(|r| r.file_id == fid));
+        if let (Some(br), Some(ar)) = (before_run, after_run) {
+            packet_notes.push(format!(
+                "3D Compare Verdict Delta: Before ({}) {} \u{2013} After ({}) {}",
+                br.file_id,
+                br.verdict.to_ascii_uppercase(),
+                ar.file_id,
+                ar.verdict.to_ascii_uppercase()
+            ));
+        }
+
+        let latest_clash = fit_runs.iter().find(|r| {
+            serde_json::from_str::<Value>(&r.results_json)
+                .ok()
+                .and_then(|v| v.get("kind").and_then(Value::as_str).map(|k| k == "clash_scan"))
+                .unwrap_or(false)
+        });
+        let latest_rules = fit_runs.iter().find(|r| {
+            serde_json::from_str::<Value>(&r.results_json)
+                .ok()
+                .and_then(|v| {
+                    v.get("kind")
+                        .and_then(Value::as_str)
+                        .map(|k| k == "fit_rules_run")
+                })
+                .unwrap_or(false)
+        });
+        let mut summarized_any = false;
+        if let Some(run) = latest_clash {
+            summarized_any = true;
+            let parsed = serde_json::from_str::<Value>(&run.results_json).unwrap_or(Value::Null);
+            let clashes = parsed.get("clash_count").and_then(Value::as_u64).unwrap_or(0);
+            let tight = parsed.get("tight_count").and_then(Value::as_u64).unwrap_or(0);
+            let pairs = parsed.get("pairs_checked").and_then(Value::as_u64).unwrap_or(0);
+            let min_clr = parsed
+                .get("min_clearance_mm")
+                .and_then(Value::as_f64)
+                .map(|v| format!("{v:.3} mm"))
+                .unwrap_or_else(|| "N/A".to_string());
+            let date_short: String = run.created_at.chars().take(10).collect();
+            packet_notes.push(format!(
+                "3D Clearance / Clash Verification ({} · {} · {date_short}): {clashes} clash(es), {tight} tight clearance(s), min clearance {min_clr} across {pairs} pair(s) checked.",
+                run.run_id,
+                run.verdict.to_ascii_uppercase()
+            ));
+        }
+        if let Some(run) = latest_rules {
+            summarized_any = true;
+            let parsed = serde_json::from_str::<Value>(&run.results_json).unwrap_or(Value::Null);
+            let eval = parsed.get("rules_evaluated").and_then(Value::as_u64).unwrap_or(0);
+            let passed = parsed.get("passed_count").and_then(Value::as_u64).unwrap_or(0);
+            let failed = parsed.get("failed_count").and_then(Value::as_u64).unwrap_or(0);
+            let date_short: String = run.created_at.chars().take(10).collect();
+            packet_notes.push(format!(
+                "3D Fit-Rule Verification ({} · {} · {date_short}): {passed}/{eval} rule(s) passed ({failed} failed).",
+                run.run_id,
+                run.verdict.to_ascii_uppercase()
+            ));
+        }
+        if !summarized_any
+            && let Some(run) = fit_runs.first()
+        {
+            let date_short: String = run.created_at.chars().take(10).collect();
+            packet_notes.push(format!(
+                "3D Fit Verification ({} · {} · {date_short}): file {}.",
+                run.run_id,
+                run.verdict.to_ascii_uppercase(),
+                run.file_id
+            ));
+        }
+    }
 
     let open_wos: Vec<String> = open_wo_set.into_iter().collect();
     let open_pos: Vec<String> = open_po_set.into_iter().collect();
-    let stale_nc = eco_rec
-        .as_ref()
-        .map(|e| e.stale_nc_programs.clone())
-        .unwrap_or_default();
+    if schedule_impact_summary.is_none() {
+        schedule_impact_summary = Some(format!(
+            "{} open work order(s), {} open purchase order(s), {} NC program(s) flagged for review.",
+            open_wos.len(),
+            open_pos.len(),
+            stale_nc.len()
+        ));
+    }
 
     let doc = EcoReleasePacketDoc {
         eco_id: eco_row.eco_id.clone(),
@@ -5509,28 +6631,23 @@ async fn get_eco_packet_pdf(
         part_id,
         from_rev,
         to_rev,
-        effective_date: eco_rec.as_ref().and_then(|e| e.effective_date),
+        effective_date: effective_eco.effective_date,
         affected_parts: affected_set.into_iter().collect(),
         bom_deltas,
         routing_deltas,
         impact: EcoImpactSummary {
-            open_work_orders: open_wos.clone(),
-            open_purchase_orders: open_pos.clone(),
-            stale_nc_programs: stale_nc.clone(),
-            cost_impact_summary: None,
-            schedule_impact_summary: Some(format!(
-                "{} open work order(s), {} open purchase order(s), {} NC program(s) flagged for review.",
-                open_wos.len(),
-                open_pos.len(),
-                stale_nc.len()
-            )),
+            open_work_orders: open_wos,
+            open_purchase_orders: open_pos,
+            stale_nc_programs: stale_nc,
+            cost_impact_summary,
+            schedule_impact_summary,
         },
         approvals,
         checklist,
         drafted_by,
-        source_ncr_id: eco_rec.as_ref().and_then(|e| e.source_ncr_id.clone()),
-        source_capa_id: eco_rec.as_ref().and_then(|e| e.source_capa_id.clone()),
-        notes: Vec::new(),
+        source_ncr_id: effective_eco.source_ncr_id,
+        source_capa_id: effective_eco.source_capa_id,
+        notes: packet_notes,
         page_size_a4: false,
     };
 
@@ -5653,16 +6770,20 @@ async fn get_capa_8d_pdf(
         return Err(ApiV2Err::forbidden("CAPA plant is outside caller scope"));
     }
 
-    // Hydrate top-level linked_eco_id from `qm.capa_meta` onto actions lacking an explicit ECO ID.
+    // Hydrate top-level linked_eco_id from `qm.capa_meta`, `proj_ecos`, and linked `qm.ncr_meta`
+    // onto corrective actions lacking an explicit ECO ID.
     let mut meta_linked_eco: Option<String> = None;
-    if let Ok(meta_events) = db.query(&EventFilter {
+    if let Ok(mut meta_events) = db.query(&EventFilter {
         company: Some(company.clone()),
         aggregate_type: Some("capa".to_string()),
         event_type: Some("qm.capa_meta".to_string()),
         ..Default::default()
     }) {
+        meta_events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
         for ev in meta_events {
-            if ev.payload.get("capa_id").and_then(Value::as_str) == Some(capa.id.as_str())
+            let matches_capa = ev.aggregate_id == capa.id.as_str()
+                || ev.payload.get("capa_id").and_then(Value::as_str) == Some(capa.id.as_str());
+            if matches_capa
                 && let Some(eco) = ev
                     .payload
                     .get("linked_eco_id")
@@ -5674,10 +6795,53 @@ async fn get_capa_8d_pdf(
             }
         }
     }
-    let qa_fallback = resolve_department_display_name(&principal, "Quality Assurance");
-    capa.opened_by = resolve_actor_id_label(&state, &capa.opened_by, &qa_fallback);
+    if meta_linked_eco.is_none()
+        && let Ok(ecos) = db.with_reader(|conn| MasterStore::list_ecos(conn, company.as_str()))
+    {
+        meta_linked_eco = ecos
+            .iter()
+            .find(|e| e.source_capa_id.as_deref() == Some(capa.id.as_str()))
+            .or_else(|| {
+                ecos.iter().find(|e| {
+                    e.source_ncr_id
+                        .as_deref()
+                        .is_some_and(|nid| capa.ncr_ids.iter().any(|cn| cn.as_str() == nid))
+                })
+            })
+            .map(|e| e.eco_id.clone());
+    }
+    if meta_linked_eco.is_none()
+        && !capa.ncr_ids.is_empty()
+        && let Ok(mut ncr_meta_events) = db.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("ncr".to_string()),
+            event_type: Some("qm.ncr_meta".to_string()),
+            ..Default::default()
+        })
+    {
+        ncr_meta_events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
+        for ev in ncr_meta_events {
+            let matches_ncr = capa.ncr_ids.iter().any(|cn| {
+                ev.aggregate_id == cn.as_str()
+                    || ev.payload.get("ncr_id").and_then(Value::as_str) == Some(cn.as_str())
+            });
+            if matches_ncr
+                && let Some(eco) = ev
+                    .payload
+                    .get("linked_eco_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                meta_linked_eco = Some(eco.to_string());
+            }
+        }
+    }
+
+    let qa_fallback = "Quality Assurance";
+    capa.opened_by = resolve_actor_id_label(&state, &capa.opened_by, qa_fallback);
     for action in &mut capa.corrective_actions {
-        action.owner = resolve_actor_id_label(&state, &action.owner, &qa_fallback);
+        action.owner = resolve_actor_id_label(&state, &action.owner, qa_fallback);
         if action
             .linked_eco_id
             .as_deref()
@@ -5690,14 +6854,19 @@ async fn get_capa_8d_pdf(
         }
     }
     if let Some(ref mut ver) = capa.verification {
-        ver.verified_by = resolve_actor_id_label(&state, &ver.verified_by, &qa_fallback);
+        ver.verified_by = resolve_actor_id_label(&state, &ver.verified_by, qa_fallback);
+    }
+
+    let mut capa_notes = Vec::new();
+    if let Some(ref eco_id) = meta_linked_eco {
+        capa_notes.push(format!("Linked ECO: {eco_id}"));
     }
 
     let branding = company_branding_from_master(&db, &company)?;
     let bytes = render_capa_8d_pdf(&Capa8dReportPdfDoc {
         branding,
         capa,
-        notes: Vec::new(),
+        notes: capa_notes,
         page_size_a4: false,
     })
     .map_err(|e| ApiV2Err::validation(format!("8D CAPA PDF failed: {e}")))?;
@@ -6256,5 +7425,777 @@ mod tests {
             Some("application/pdf")
         );
         assert!(bytes_fai.starts_with(b"%PDF-1.7"));
+    }
+
+    fn decode_winansi_for_test(b: u8) -> char {
+        match b {
+            0x96 => '\u{2013}',
+            0x97 => '\u{2014}',
+            0xB7 => '\u{00B7}',
+            _ => b as char,
+        }
+    }
+
+    fn extract_pdf_text_for_test(pdf: &[u8]) -> String {
+        use std::io::Read;
+        use flate2::read::ZlibDecoder;
+
+        let mut raw = String::new();
+        let mut pos = 0usize;
+        while let Some(rel) = pdf[pos..].windows(6).position(|w| w == b"stream") {
+            let st = pos + rel + 6;
+            let data_start = if pdf.get(st) == Some(&b'\r') && pdf.get(st + 1) == Some(&b'\n') {
+                st + 2
+            } else if matches!(pdf.get(st), Some(b'\n' | b'\r')) {
+                st + 1
+            } else {
+                pos = st;
+                continue;
+            };
+            let Some(end_rel) = pdf[data_start..].windows(9).position(|w| w == b"endstream") else {
+                break;
+            };
+            let mut chunk = &pdf[data_start..data_start + end_rel];
+            if chunk.ends_with(b"\r\n") {
+                chunk = &chunk[..chunk.len() - 2];
+            } else if chunk.ends_with(b"\n") || chunk.ends_with(b"\r") {
+                chunk = &chunk[..chunk.len() - 1];
+            }
+            let mut dec = ZlibDecoder::new(chunk);
+            let mut buf = Vec::new();
+            if dec.read_to_end(&mut buf).is_ok() {
+                raw.push_str(&String::from_utf8_lossy(&buf));
+            } else {
+                raw.push_str(&String::from_utf8_lossy(chunk));
+            }
+            raw.push('\n');
+            pos = data_start + end_rel + 9;
+        }
+        let bytes = raw.as_bytes();
+        let mut out = String::with_capacity(raw.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'(' => {
+                        out.push('(');
+                        i += 2;
+                    }
+                    b')' => {
+                        out.push(')');
+                        i += 2;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        i += 2;
+                    }
+                    b'0'..=b'3'
+                        if i + 3 < bytes.len()
+                            && matches!(bytes[i + 2], b'0'..=b'7')
+                            && matches!(bytes[i + 3], b'0'..=b'7') =>
+                    {
+                        if let Ok(val) = u8::from_str_radix(&raw[i + 1..i + 4], 8) {
+                            out.push(decode_winansi_for_test(val));
+                        }
+                        i += 4;
+                    }
+                    _ => {
+                        out.push(bytes[i] as char);
+                        i += 1;
+                    }
+                }
+            } else {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn production_pdfs_hydrate_audit_signers_bins_holds_8d_and_eco_impact() {
+        use axum::http::Method;
+        use bomcad_erp_core::{Actor, BinId, CustomerId, EventEnvelope, Role, StorageLocation};
+        use bomcad_ledger::{LedgerPolicy, LedgerService, MovementRequest};
+        use bomcad_master::{
+            BomLineRecord, EcoBomChangeRecord, EcoRoutingChangeRecord, PoLineRecord,
+            RoutingOpRecord, SalesOrderLineRecord, SalesOrderNoteRecord,
+        };
+        use bomcad_platform_db::CadFitRunRow;
+        use bomcad_quality::{CorrectiveAction, OpenCapaInput};
+        use crate::v2::v2_router;
+
+        let state = Arc::new(V2State::open_in_temp(3481).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, _, body) = call_raw(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_auth,
+            Some(&json!({
+                "slug": "prod-pdf-audit",
+                "legal_name": "Midwest Hydraulic Components Inc.",
+                "company_code": "US01",
+                "business_profile": "cnc_job_shop"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+
+        // Create a separate named downloader user to verify PDFs do not stamp the caller as signer.
+        let downloader = state
+            .auth
+            .register_user("bob@mhc.example", "Downloader Bob", "BobPass!2026")
+            .expect("register downloader");
+        state
+            .auth
+            .grant_membership(&downloader.user_id, "prod-pdf-audit", vec![Role::Admin], vec![], vec![])
+            .expect("grant membership");
+        let downloader_token = state
+            .auth
+            .mint_api_token(
+                &downloader.user_id,
+                "prod-pdf-audit",
+                "bob-downloader",
+                vec![Role::Admin],
+                vec![],
+                vec![],
+                None,
+            )
+            .expect("mint downloader token")
+            .raw_token;
+        let downloader_auth = format!("Bearer {downloader_token}");
+
+        let db = state.open_tenant_for_master("prod-pdf-audit").expect("open db");
+        let company = CompanyCode::new("US01");
+        let plant = PlantId::new("P100");
+        let actor = Actor::system_admin("seed-admin");
+        let today = NaiveDate::from_ymd_opt(2026, 5, 10).unwrap();
+
+        // Update company contact header fields and seed vendor, customer, items, BOM, routing, bin, PO, SO, WO, ECO.
+        db.with_writer_tx(|tx| {
+            if let Some(mut co) = MasterStore::get::<CompanyRecord>(tx, "US01")? {
+                co.data.street = "900 Harbor Industrial Blvd".to_string();
+                co.data.city = "Milwaukee".to_string();
+                co.data.state = "WI".to_string();
+                co.data.postal_code = "53204".to_string();
+                co.data.country_iso2 = "US".to_string();
+                co.data.phone = Some("414-555-0100".to_string());
+                co.data.email = Some("orders@mhc.example".to_string());
+                MasterStore::update(tx, &co.data, co.version)?;
+            }
+
+            let vendor = VendorRecord {
+                id: VendorId::new("V-FORGE"),
+                company: company.clone(),
+                code: "V-FORGE".to_string(),
+                name: "Great Lakes Forgings GmbH".to_string(),
+                email: Some("orders@glforgings.example".to_string()),
+                phone: Some("414-555-0133".to_string()),
+                address: Some(PostalAddress {
+                    street: "1450 Foundry Rd".to_string(),
+                    street2: Some("Suite 200".to_string()),
+                    city: "Racine".to_string(),
+                    state: "WI".to_string(),
+                    postal_code: "53403".to_string(),
+                    country_iso2: "US".to_string(),
+                }),
+                currency: Currency::USD,
+                payment_terms_days: 30,
+                tax_id_tin: None,
+                legal_entity_type: None,
+                track_1099: false,
+                form_1099_type: bomcad_master::Form1099Type::None,
+                default_expense_account: None,
+                is_subcontractor: false,
+                intercompany_partner: None,
+            };
+            MasterStore::create(tx, &vendor)?;
+
+            let po = PurchaseOrderRecord {
+                id: "PO-MH-5001".to_string(),
+                company: company.clone(),
+                plant_id: plant.clone(),
+                vendor_id: VendorId::new("V-FORGE"),
+                order_date: today,
+                expected_date: Some(NaiveDate::from_ymd_opt(2026, 5, 25).unwrap()),
+                currency: Currency::USD,
+                is_subcontract: false,
+                parent_wo_id: None,
+                status: PurchaseOrderStatus::Issued,
+                lines: vec![PoLineRecord {
+                    line_no: 1,
+                    item_id: PartId::new("MHC-CAST-01"),
+                    description: "Ductile Iron Valve Body Casting".to_string(),
+                    unit_cost: Decimal::from(48),
+                    unit: Unit::Ea,
+                    qty_ordered: Decimal::from(40),
+                    qty_received: Decimal::ZERO,
+                    require_mtr_cert: true,
+                    item_category: "stock".to_string(),
+                    expense_account: None,
+                    cost_center: None,
+                    vendor_promise_date: None,
+                    work_order_id: None,
+                    wbs_id: None,
+                    required_date: Some(NaiveDate::from_ymd_opt(2026, 5, 24).unwrap()),
+                    vendor_confirmed_date: Some(NaiveDate::from_ymd_opt(2026, 5, 26).unwrap()),
+                }],
+                landed_cost_charges: Vec::new(),
+                required_date: Some(NaiveDate::from_ymd_opt(2026, 5, 24).unwrap()),
+                vendor_confirmed_date: Some(NaiveDate::from_ymd_opt(2026, 5, 26).unwrap()),
+                vendor_ack_status: Some("expedite_requested".to_string()),
+                carrier: None,
+                tracking_number: None,
+                expedite_notes: Vec::new(),
+            };
+            MasterStore::create(tx, &po)?;
+
+            let comp_item: ItemRecord = serde_json::from_value(json!({
+                "id": "MHC-CAST-01",
+                "company": "US01",
+                "sku": "MHC-CAST-01",
+                "name": "Ductile Iron Valve Body Casting",
+                "kind": bomcad_master::ItemKind::Purchased,
+                "base_unit": Unit::Ea,
+                "standard_unit_cost_6dp": "48.00",
+                "default_sell_price": "90.00"
+            }))
+            .expect("cast item");
+            let new_comp_item: ItemRecord = serde_json::from_value(json!({
+                "id": "MHC-SEAL-VITON",
+                "company": "US01",
+                "sku": "MHC-SEAL-VITON",
+                "name": "Viton High-Temp Seal Kit",
+                "kind": bomcad_master::ItemKind::Purchased,
+                "base_unit": Unit::Ea,
+                "standard_unit_cost_6dp": "18.50",
+                "default_sell_price": "40.00"
+            }))
+            .expect("seal item");
+            let parent_item: ItemRecord = serde_json::from_value(json!({
+                "id": "MHC-VALVE-ASSY",
+                "company": "US01",
+                "sku": "MHC-VALVE-ASSY",
+                "name": "Proportional Hydraulic Control Valve",
+                "kind": bomcad_master::ItemKind::Manufactured,
+                "base_unit": Unit::Ea,
+                "standard_unit_cost_6dp": "245.00",
+                "default_sell_price": "590.00"
+            }))
+            .expect("valve item");
+            MasterStore::create(tx, &comp_item)?;
+            MasterStore::create(tx, &new_comp_item)?;
+            MasterStore::create(tx, &parent_item)?;
+
+            let wc = WorkCenterRecord {
+                id: "WC-CNC-01".to_string(),
+                company: company.clone(),
+                plant_id: plant.clone(),
+                code: "WC-CNC-01".to_string(),
+                name: "5-Axis CNC Cell".to_string(),
+                daily_capacity_minutes: 480,
+                shifts_per_day: 1,
+                machine_count: 1,
+                labor_rate_per_hr: Decimal::from(90),
+                setup_rate_per_hr: Some(Decimal::from(120)),
+                machine_overhead_rate_per_hr: Decimal::from(30),
+                alternate_wc_id: None,
+                equipment_ids: Vec::new(),
+            };
+            MasterStore::create(tx, &wc)?;
+
+            let bom = BomRecord {
+                id: "BOM-VALVE-01".to_string(),
+                company: company.clone(),
+                plant_id: plant.clone(),
+                parent_item_id: PartId::new("MHC-VALVE-ASSY"),
+                revision: Revision::new("A"),
+                alt_bom: "01".to_string(),
+                valid_from: None,
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![BomLineRecord {
+                    component_item_id: PartId::new("MHC-CAST-01"),
+                    qty_per: Decimal::from(2),
+                    unit: Unit::Ea,
+                    component_scrap_pct: Decimal::ZERO,
+                    is_phantom: false,
+                    operation_seq: Some(20),
+                    is_optional: false,
+                    effective_from: None,
+                    effective_to: None,
+                    alt_group: None,
+                    usage_probability_pct: None,
+                    is_co_product: false,
+                    is_by_product: false,
+                }],
+            };
+            MasterStore::create(tx, &bom)?;
+
+            let routing = RoutingRecord {
+                id: "RT-VALVE-01".to_string(),
+                company: company.clone(),
+                plant_id: plant.clone(),
+                item_id: PartId::new("MHC-VALVE-ASSY"),
+                revision: Revision::new("A"),
+                ops: vec![RoutingOpRecord {
+                    op_seq: 20,
+                    name: "Finish Bore".to_string(),
+                    work_center_id: "WC-CNC-01".to_string(),
+                    setup_minutes: Decimal::from(30),
+                    run_minutes_per_unit: Decimal::from(15),
+                    is_outside_process: false,
+                    subcontract_vendor_id: None,
+                    outside_min_lot_charge: None,
+                    outside_per_unit_charge: None,
+                    inspection_plan_id: None,
+                }],
+            };
+            MasterStore::create(tx, &routing)?;
+
+            let bin = WarehouseBinRecord {
+                id: "BIN-P100-RACKB1".to_string(),
+                company: company.clone(),
+                plant_id: plant.clone(),
+                sloc: StorageLocation::new("WH-MAIN"),
+                zone: "CASTINGS".to_string(),
+                bin_code: BinId::new("RACK-B1-A2"),
+                barcode: Some("P100-RACKB1".to_string()),
+                max_weight_kg: None,
+                abc_class: None,
+                active: true,
+            };
+            MasterStore::create(tx, &bin)?;
+
+            let wo: WorkOrderRecord = serde_json::from_value(json!({
+                "id": "WO-CO27-01",
+                "company": "US01",
+                "plant_id": "P100",
+                "item_id": "MHC-VALVE-ASSY",
+                "revision": "A",
+                "qty_ordered": "5",
+                "bom_id": "BOM-VALVE-01",
+                "routing_id": "RT-VALVE-01",
+                "start_date": "2026-05-12",
+                "due_date": "2026-05-20",
+                "status": MasterWorkOrderStatus::Released,
+                "priority": "normal",
+                "is_rush": false,
+                "components": [{
+                    "part_id": "MHC-CAST-01",
+                    "description": "Ductile Iron Valve Body Casting",
+                    "qty_required": "10",
+                    "qty_issued": "0",
+                    "unit": Unit::Ea
+                }]
+            }))
+            .expect("wo");
+            MasterStore::create(tx, &wo)?;
+
+            let customer = CustomerRecord {
+                id: CustomerId::new("C-NORTHSTAR"),
+                company: company.clone(),
+                code: "C-NORTHSTAR".to_string(),
+                name: "Northstar Heavy Equipment Inc.".to_string(),
+                email: Some("ap@northstar.example".to_string()),
+                phone: Some("414-555-0190".to_string()),
+                sms_opt_in: false,
+                billing_address: None,
+                shipping_address: None,
+                payment_terms_days: 45,
+                credit_limit: Some(Decimal::from(5000)),
+                tax_exempt: false,
+                exemption_cert_no: None,
+                saved_payment_ref: None,
+                properties: Vec::new(),
+                credit_hold: true,
+                delivery_block: None,
+                billing_block: None,
+                contacts: Vec::new(),
+                customer_tier: None,
+                price_list_id: None,
+            };
+            MasterStore::create(tx, &customer)?;
+
+            let so = SalesOrderRecord {
+                id: "SO-MH-8001".to_string(),
+                company: company.clone(),
+                plant_id: plant.clone(),
+                customer_id: CustomerId::new("C-NORTHSTAR"),
+                customer_po: Some("NS-PO-4418".to_string()),
+                order_date: today,
+                requested_date: Some(NaiveDate::from_ymd_opt(2026, 5, 28).unwrap()),
+                currency: Currency::USD,
+                payment_terms_days: 45,
+                bill_to: None,
+                ship_to: None,
+                status: MasterSalesOrderStatus::Confirmed,
+                lines: vec![SalesOrderLineRecord {
+                    line_no: 1,
+                    item_id: PartId::new("MHC-VALVE-ASSY"),
+                    description: "Proportional Hydraulic Control Valve".to_string(),
+                    qty_ordered: Decimal::from(10),
+                    qty_shipped: Decimal::ZERO,
+                    unit: Unit::Ea,
+                    unit_price: Decimal::from(590),
+                    requested_date: Some(NaiveDate::from_ymd_opt(2026, 5, 28).unwrap()),
+                    wbs_id: None,
+                    configuration_json: None,
+                    configured_sku: None,
+                    configured_file_id: None,
+                    is_configured_mto: true,
+                    configured_bom_json: None,
+                    configured_routing_json: None,
+                }],
+                delivery_block: None,
+                billing_block: None,
+                credit_status: None,
+                partners: None,
+                notes: vec![SalesOrderNoteRecord {
+                    id: "NOTE-INT-1".to_string(),
+                    created_at: "2026-05-10T10:00:00Z".to_string(),
+                    author: "finance-mgr".to_string(),
+                    department: Some("Finance".to_string()),
+                    kind: "escalation".to_string(),
+                    body: "INTERNAL ESCALATION: customer overdue 60 days, do not disclose".to_string(),
+                    resolved: false,
+                    status: "open".to_string(),
+                    assignee: None,
+                    priority: Some("high".to_string()),
+                    linked_blocker_code: Some("CUSTOMER_CREDIT_HOLD".to_string()),
+                    workaround_summary: None,
+                    proposal_id: None,
+                }],
+            };
+            MasterStore::create(tx, &so)?;
+
+            let eco = EcoRecord {
+                eco_id: "ECO-2026-001".to_string(),
+                company: company.clone(),
+                part_id: PartId::new("MHC-VALVE-ASSY"),
+                from_rev: Revision::new("A"),
+                to_rev: Revision::new("B"),
+                title: "Upgrade Seal Kit and Finish Bore Allowance".to_string(),
+                reason: Some("Eliminate pressure weeping under thermal cycling.".to_string()),
+                status: "in_review".to_string(),
+                process_kind: None,
+                before_file_id: Some("FILE-VALVE-REVA".to_string()),
+                after_file_id: Some("FILE-VALVE-REVB".to_string()),
+                affected_op_seq: Some(20),
+                held_work_orders: vec!["WO-CO27-01".to_string()],
+                stale_nc_programs: vec!["NC-VALVE-OP20.nc".to_string()],
+                bom_changes: vec![EcoBomChangeRecord {
+                    action: "add".to_string(),
+                    part_id: PartId::new("MHC-SEAL-VITON"),
+                    replacement_part_id: None,
+                    qty_per: Some(Decimal::from(2)),
+                    unit: Some(Unit::Ea),
+                    note: Some("Add Viton secondary seal kit".to_string()),
+                }],
+                effective_date: Some(NaiveDate::from_ymd_opt(2026, 5, 20).unwrap()),
+                routing_changes: vec![EcoRoutingChangeRecord {
+                    action: "update".to_string(),
+                    seq: 20,
+                    op_name: Some("Finish Bore & Chamfer".to_string()),
+                    work_center: Some("WC-CNC-01".to_string()),
+                    setup_min: Some(Decimal::from(45)),
+                    run_min_per_unit: Some(Decimal::from(25)),
+                    instructions: None,
+                    note: Some("Add chamfer pass".to_string()),
+                }],
+                sales_order_id: Some("SO-MH-8001".to_string()),
+                customer_id: Some("C-NORTHSTAR".to_string()),
+                wbs_id: None,
+                source_ncr_id: None,
+                source_capa_id: Some("CAPA-2026-001".to_string()),
+                workflow_id: None,
+                lane: None,
+                priority: Some("high".to_string()),
+                assignee: None,
+                due_date: None,
+                external_issue_key: None,
+                drafted_by: Some("Dr. Alan Brooks".to_string()),
+                rejected_reason: None,
+                changes_requested_note: None,
+                created_at: Some("2026-05-10T12:00:00Z".to_string()),
+            };
+            MasterStore::upsert_eco(tx, &eco)?;
+            Ok(())
+        })
+        .expect("seed master entities");
+
+        // Receive 5 EA into WH-MAIN and reserve all 5 EA so On Hand = 5, Available = 0 (SHORT).
+        let policy = LedgerPolicy::default();
+        LedgerService::post_movement(
+            db.as_ref(),
+            &actor,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                company.clone(),
+                plant.clone(),
+                StorageLocation::new("WH-MAIN"),
+                PartId::new("MHC-CAST-01"),
+                Qty::new(Decimal::from(5), Unit::Ea),
+                Decimal::from(48),
+                today,
+                "GR-INIT-1",
+            ),
+        )
+        .expect("receive stock");
+        LedgerService::post_movement(
+            db.as_ref(),
+            &actor,
+            &policy,
+            MovementRequest::reserve(
+                company.clone(),
+                plant.clone(),
+                StorageLocation::new("WH-MAIN"),
+                PartId::new("MHC-CAST-01"),
+                Qty::new(Decimal::from(5), Unit::Ea),
+                today,
+                "RES-OTHER-WO",
+            ),
+        )
+        .expect("reserve stock");
+
+        // Seed Rev A / Rev B files, 2D redline event, and 3D fit run for ECO packet.
+        let mut f_before = sample_file(
+            "MHC-VALVE-ASSY-RevA.step",
+            "application/octet-stream",
+            Some("item"),
+            Some("DWG-VALVE-01"),
+            Some("A"),
+            "released",
+        );
+        f_before.file_id = "FILE-VALVE-REVA".to_string();
+        f_before.company = company.clone();
+        f_before.linked_entity_id = Some("MHC-VALVE-ASSY".to_string());
+        f_before.size_bytes = 2048;
+        db.insert_tenant_file(&f_before).expect("insert before file");
+
+        let mut f_after = sample_file(
+            "MHC-VALVE-ASSY-RevB.step",
+            "application/octet-stream",
+            Some("item"),
+            Some("DWG-VALVE-01"),
+            Some("B"),
+            "in_work",
+        );
+        f_after.file_id = "FILE-VALVE-REVB".to_string();
+        f_after.company = company.clone();
+        f_after.linked_entity_id = Some("MHC-VALVE-ASSY".to_string());
+        f_after.size_bytes = 2560;
+        f_after.sha256 = "feedface1234567890".to_string();
+        db.insert_tenant_file(&f_after).expect("insert after file");
+
+        db.append(&[EventEnvelope::new(
+            company.clone(),
+            None,
+            "eng-alan",
+            "test-writer",
+            "file",
+            "FILE-VALVE-REVB",
+            "drawing.redline_added",
+            json!({
+                "redline": {
+                    "redline_id": "RDL-ECO-1",
+                    "file_id": "FILE-VALVE-REVB",
+                    "company": "US01",
+                    "kind": "callout",
+                    "page": 1,
+                    "x": 0.4,
+                    "y": 0.5,
+                    "label": "BORE-CHAMFER",
+                    "text": "Increase lead-in chamfer to 0.5mm x 30 deg",
+                    "color": "#dc2626",
+                    "eco_id": "ECO-2026-001",
+                    "status": "open",
+                    "author_id": "eng-alan",
+                    "author_name": "Dr. Alan Brooks",
+                    "created_at": "2026-05-10T12:30:00Z",
+                    "updated_at": "2026-05-10T12:30:00Z"
+                }
+            }),
+        )])
+        .expect("append redline event");
+
+        db.insert_cad_fit_run(&CadFitRunRow {
+            run_id: "FITRUN-000001".to_string(),
+            company: company.clone(),
+            file_id: "FILE-VALVE-REVB".to_string(),
+            part_id: "MHC-VALVE-ASSY".to_string(),
+            verdict: "pass".to_string(),
+            results_json: json!({
+                "kind": "clash_scan",
+                "solid_count": 4,
+                "pairs_checked": 6,
+                "clash_count": 0,
+                "tight_count": 1,
+                "clearance_threshold_mm": 0.5,
+                "min_clearance_mm": 0.35
+            })
+            .to_string(),
+            created_at: "2026-05-10T13:00:00Z".to_string(),
+            actor_id: "eng-alan".to_string(),
+        })
+        .expect("insert fit run");
+
+        // Seed CAPA with blank D3/D7 and wire linked_eco_id via qm.capa_meta.
+        let mut qe = QualityEngine::new("test-qa");
+        qe.open_capa(
+            db.as_ref(),
+            &actor,
+            OpenCapaInput {
+                id: CapaId::new("CAPA-2026-001"),
+                company: company.clone(),
+                plant: plant.clone(),
+                ncr_ids: Vec::new(),
+                root_cause: "Seal groove edge lacked chamfer causing lip nick.".to_string(),
+                containment_action: None,
+                corrective_actions: vec![CorrectiveAction {
+                    action_id: "CA-1".to_string(),
+                    description: "Add 0.5mm chamfer and switch to Viton seal kit.".to_string(),
+                    owner: "Dr. Alan Brooks".to_string(),
+                    due_date: NaiveDate::from_ymd_opt(2026, 5, 30).unwrap(),
+                    completed_at: None,
+                    linked_eco_id: None,
+                }],
+                preventive_actions: Vec::new(),
+                opened_at: today,
+            },
+        )
+        .expect("open capa");
+        db.append(&[EventEnvelope::new(
+            company.clone(),
+            Some(plant.clone()),
+            "qa-kelly",
+            "test-writer",
+            "capa",
+            "CAPA-2026-001",
+            "qm.capa_meta",
+            json!({
+                "capa_id": "CAPA-2026-001",
+                "linked_eco_id": "ECO-2026-001"
+            }),
+        )])
+        .expect("append capa meta");
+
+        // 1. Purchase Order PDF downloaded by Downloader Bob
+        let (st_po, _, po_bytes) = call_raw(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/prod-pdf-audit/docs/purchase-order",
+            &downloader_auth,
+            Some(&json!({ "po_id": "PO-MH-5001" })),
+        )
+        .await;
+        assert_eq!(st_po, StatusCode::OK, "{}", String::from_utf8_lossy(&po_bytes));
+        let po_text = extract_pdf_text_for_test(&po_bytes);
+        assert!(!po_text.contains("PO PO-MH-5001"));
+        assert!(po_text.contains("PO-MH-5001"));
+        assert!(!po_text.contains("FOB Destination"));
+        assert!(po_text.contains("DAP (Delivered at Place)"));
+        assert!(po_text.contains("Expedite Requested"));
+        assert!(!po_text.contains("expedite_requested"));
+        assert!(po_text.contains("1450 Foundry Rd, Suite 200"));
+        assert!(po_text.contains("Pending Buyer Approval"));
+        assert!(!po_text.contains("Downloader Bob"));
+
+        // 2. CO27 Pick List PDF
+        let (st_pl, _, pl_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/prod-pdf-audit/ops/work-orders/WO-CO27-01/pick-list.pdf",
+            &downloader_auth,
+            None,
+        )
+        .await;
+        assert_eq!(st_pl, StatusCode::OK, "{}", String::from_utf8_lossy(&pl_bytes));
+        let pl_text = extract_pdf_text_for_test(&pl_bytes);
+        assert!(pl_text.contains("RACK-B1-A2"));
+        assert!(pl_text.contains("0 ea"));
+        assert!(pl_text.contains("(OH: 5)"));
+        assert!(pl_text.contains("SHORT"));
+        assert!(pl_text.contains("Printed:"));
+        assert!(pl_text.contains("UTC"));
+        assert!(pl_text.contains("OP"));
+        assert!(pl_text.contains("ACTUAL LOT"));
+        assert!(pl_text.contains("2026-05-12 \u{2013} 2026-05-20"));
+        assert!(!pl_text.contains("2026-05-12 -> 2026-05-20"));
+
+        // 3. Sales Order Acknowledgement PDF
+        let (st_so, _, so_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/prod-pdf-audit/sales/orders/SO-MH-8001/acknowledgement.pdf",
+            &downloader_auth,
+            None,
+        )
+        .await;
+        assert_eq!(st_so, StatusCode::OK, "{}", String::from_utf8_lossy(&so_bytes));
+        let so_text = extract_pdf_text_for_test(&so_bytes);
+        assert!(!so_text.contains("INTERNAL ESCALATION"));
+        assert!(!so_text.contains("overdue 60 days"));
+        assert!(so_text.contains("DRAFT \u{2014} PENDING HOLDS / ADDRESS"));
+        assert!(!so_text.contains("CONFIRMED"));
+        assert!(!so_text.contains("Cleared for Scheduled Shipment"));
+        assert!(!so_text.contains("Downloader Bob"));
+        assert!(so_text.contains("Pending Order Confirmation"));
+        assert!(so_text.contains("900 Harbor Industrial Blvd"));
+        assert!(so_text.contains("orders@mhc.example"));
+
+        // 4. Quality 8D CAPA PDF
+        let (st_capa, _, capa_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/prod-pdf-audit/quality/capas/CAPA-2026-001/8d.pdf",
+            &downloader_auth,
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_capa,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&capa_bytes)
+        );
+        let capa_text = extract_pdf_text_for_test(&capa_bytes);
+        assert!(capa_text.contains("Not yet documented"));
+        assert!(!capa_text.contains("100% containment sort initiated"));
+        assert!(!capa_text.contains("Update FMEA, control plans"));
+        assert!(capa_text.contains("Linked ECO: ECO-2026-001"));
+        assert!(capa_text.contains("CA-1"));
+
+        // 5. Complete ECO Release Packet PDF
+        let (st_eco, _, eco_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/prod-pdf-audit/ecm/ecos/ECO-2026-001/packet.pdf",
+            &downloader_auth,
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_eco,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&eco_bytes)
+        );
+        let eco_text = extract_pdf_text_for_test(&eco_bytes);
+        assert!(eco_text.contains("Material +$37.00/unit"));
+        assert!(eco_text.contains("Labor +$20.00/unit"));
+        assert!(eco_text.contains("Setup +$37.50/batch"));
+        assert!(eco_text.contains("-$607.50"));
+        assert!(eco_text.contains("SO-MH-8001"));
+        assert!(eco_text.contains("Northstar Heavy Equipment Inc."));
+        assert!(eco_text.contains("2D Drawing Redlines (1 total: 1 open, 0 resolved)"));
+        assert!(eco_text.contains("Increase lead-in chamfer"));
+        assert!(eco_text.contains("3D / CAD Revision Delta"));
+        assert!(eco_text.contains("FITRUN-000001"));
+        assert!(eco_text.contains("0.350"));
     }
 }

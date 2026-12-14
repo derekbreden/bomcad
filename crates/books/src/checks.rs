@@ -15,11 +15,13 @@ use bomcad_erp_core::{
     AccountCode, AccountType, DimensionTags, ErpError, ErpResult, EventEnvelope, EventFilter,
     EventStore, FiscalPeriod, JournalEntry, JournalLine, accounts,
 };
+use bomcad_master::{ListQuery, MasterStore, PostalAddress, VendorRecord};
 
 use crate::accounts::{
     AccountRole, build_finance_engine, find_existing_journal, load_accounts_catalog,
     require_active_account, small_biz_accounts,
 };
+use crate::assets_loans::list_vendor_tax_profiles;
 use crate::banking::active_matched_journals_map;
 use crate::pdf::company_branding_from_workspace;
 use crate::purchasing::{list_vendor_bills, resolve_bill_internal_id};
@@ -719,21 +721,112 @@ pub(crate) fn record_linked_bill_payment_check(
     Ok(rec)
 }
 
+fn postal_address_to_lines(addr: &PostalAddress) -> Vec<String> {
+    let mut out: Vec<String> = [Some(addr.street.as_str()), addr.street2.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    let city_state = match (addr.city.trim(), addr.state.trim()) {
+        ("", s) => s.to_string(),
+        (c, "") => c.to_string(),
+        (c, s) => format!("{c}, {s}"),
+    };
+    let csz = format!("{city_state} {}", addr.postal_code.trim()).trim().to_string();
+    if !csz.is_empty() {
+        out.push(csz);
+    }
+    let country = addr.country_iso2.trim();
+    if !country.is_empty() && !country.eq_ignore_ascii_case("US") && !country.eq_ignore_ascii_case("USA") {
+        out.push(country.to_string());
+    }
+    out
+}
+
+fn hydrate_payee_address_lines(
+    ws: &BooksWorkspace,
+    payee_vendor_id: Option<&str>,
+    payee_name: &str,
+) -> Vec<String> {
+    let vid = payee_vendor_id.map(str::trim).filter(|s| !s.is_empty());
+    let name_trimmed = payee_name.trim();
+
+    if let Some(db) = ws.tenant_db()
+        && let Ok(page) = db.with_reader(|conn| {
+            MasterStore::list::<VendorRecord>(
+                conn,
+                &ListQuery {
+                    company: Some(ws.company().as_str().to_string()),
+                    include_archived: false,
+                    limit: Some(500),
+                    ..Default::default()
+                },
+            )
+        })
+    {
+        let vendors: Vec<VendorRecord> = page.items.into_iter().map(|s| s.data).collect();
+        let matched = vid
+            .and_then(|id| vendors.iter().find(|v| v.id.as_str().eq_ignore_ascii_case(id) || v.code.eq_ignore_ascii_case(id)))
+            .or_else(|| vendors.iter().find(|v| v.name.trim().eq_ignore_ascii_case(name_trimmed)));
+        if let Some(addr) = matched.and_then(|v| v.address.as_ref()) {
+            let lines = postal_address_to_lines(addr);
+            if !lines.is_empty() {
+                return lines;
+            }
+        }
+    }
+
+    if let Ok(profiles) = list_vendor_tax_profiles(ws) {
+        let matched = vid
+            .and_then(|id| profiles.iter().find(|p| p.vendor_id.eq_ignore_ascii_case(id)))
+            .or_else(|| profiles.iter().find(|p| p.legal_name.trim().eq_ignore_ascii_case(name_trimmed)));
+        if let Some(raw) = matched.and_then(|p| p.address.as_deref()) {
+            let mut lines: Vec<String> = raw.lines().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect();
+            if lines.len() == 1
+                && lines[0].matches(',').count() >= 2
+                && let Some((s1, s2)) = lines[0].split_once(',')
+                && !s1.trim().is_empty()
+                && !s2.trim().is_empty()
+            {
+                lines = vec![s1.trim().to_string(), s2.trim().to_string()];
+            }
+            if !lines.is_empty() {
+                return lines;
+            }
+        }
+    }
+    Vec::new()
+}
+
 fn voucher_doc_from_record(
     ws: &BooksWorkspace,
     rec: &CheckRecord,
     bank_label: &str,
 ) -> VoucherCheckDoc {
+    let check_ref_fallback = if !rec.check_number.trim().is_empty() {
+        Some(format!("CHK-{}", rec.check_number.trim()))
+    } else {
+        None
+    };
     let stub_lines: Vec<CheckStubLine> = rec
         .lines
         .iter()
-        .enumerate()
-        .map(|(i, l)| CheckStubLine {
+        .map(|l| CheckStubLine {
             reference: l
                 .dimensions
                 .as_ref()
-                .and_then(|d| d.custom.get("applied_bill_id").cloned())
-                .unwrap_or_else(|| format!("LINE-{}", i + 1)),
+                .and_then(|d| {
+                    d.custom
+                        .get("applied_bill_id")
+                        .or_else(|| d.custom.get("invoice_number"))
+                        .or_else(|| d.custom.get("reference"))
+                        .cloned()
+                })
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| check_ref_fallback.clone())
+                .unwrap_or_else(|| l.account_code.clone()),
             date: Some(rec.date),
             account_code: Some(l.account_code.clone()),
             description: if l.memo.trim().is_empty() {
@@ -748,6 +841,15 @@ fn voucher_doc_from_record(
             amount: l.amount,
         })
         .collect();
+    let payee_address_lines = if rec
+        .payee_address_lines
+        .iter()
+        .any(|l| !l.trim().is_empty())
+    {
+        rec.payee_address_lines.clone()
+    } else {
+        hydrate_payee_address_lines(ws, rec.payee_vendor_id.as_deref(), &rec.payee_name)
+    };
     VoucherCheckDoc {
         check_number: rec.check_number.clone(),
         date: rec.date,
@@ -755,7 +857,7 @@ fn voucher_doc_from_record(
         bank_name: rec.bank_name.clone(),
         bank_account_label: Some(format!("{} ({})", bank_label, rec.bank_account_code.as_str())),
         payee_name: rec.payee_name.clone(),
-        payee_address_lines: rec.payee_address_lines.clone(),
+        payee_address_lines,
         amount: rec.total_amount,
         currency: ws.currency(),
         memo: rec.memo.clone(),
@@ -1044,8 +1146,21 @@ pub fn void_check(ws: &BooksWorkspace, req: VoidCheckRequest) -> ErpResult<Check
     let engine = build_finance_engine(ws)?;
     let rev_reason = format!("VOID CHECK #{}: {reason}", rec.check_number);
     let rev_je_id = format!("REV-{}", rec.journal_entry_id);
-    let void_je_id = if find_existing_journal(ws, &rev_je_id)?.is_some() {
-        rev_je_id
+    let existing_rev_ev = ws
+        .store()
+        .query(&EventFilter {
+            company: Some(ws.company().clone()),
+            aggregate_type: Some("journal".to_string()),
+            aggregate_id: Some(rev_je_id.clone()),
+            event_type: Some("journal.reversed".to_string()),
+            ..Default::default()
+        })?
+        .into_iter()
+        .next();
+    let (void_je_id, void_je_event_id) = if let Some(ev) = existing_rev_ev {
+        (rev_je_id, Some(ev.id))
+    } else if let Some(existing) = find_existing_journal(ws, &rev_je_id)? {
+        (rev_je_id, Some(existing.event_id))
     } else {
         let rev = engine.reverse_journal_for_company_with_reason(
             ws.store(),
@@ -1055,8 +1170,68 @@ pub fn void_check(ws: &BooksWorkspace, req: VoidCheckRequest) -> ErpResult<Check
             req.void_date,
             Some(&rev_reason),
         )?;
-        rev.entry.id
+        (rev.entry.id, Some(rev.event_id))
     };
+
+    // Reopen every AP bill paid by this check on its `ap` stream atomically with `books.check_voided`.
+    let mut bills_to_reopen: Vec<String> = Vec::new();
+    let mut seen_bills: BTreeSet<String> = BTreeSet::new();
+    let line_bill_ids = rec.lines.iter().filter_map(|l| {
+        l.dimensions.as_ref().and_then(|d| d.custom.get("applied_bill_id")).map(String::as_str)
+    });
+    for bid in rec.applied_bill_ids.iter().map(String::as_str).chain(line_bill_ids) {
+        let trimmed = bid.trim();
+        if !trimmed.is_empty() && seen_bills.insert(trimmed.to_string()) {
+            bills_to_reopen.push(trimmed.to_string());
+        }
+    }
+
+    let ccy = ws.currency();
+    let mut ap_stream_meta: Vec<(String, u64)> = Vec::with_capacity(bills_to_reopen.len());
+    let mut ap_events_out: Vec<EventEnvelope> = Vec::with_capacity(bills_to_reopen.len());
+    for bill_id in bills_to_reopen {
+        let ap_events = ws.store().query(&EventFilter {
+            company: Some(ws.company().clone()),
+            aggregate_type: Some("ap".to_string()),
+            aggregate_id: Some(bill_id.clone()),
+            ..Default::default()
+        })?;
+        let ap_stream_ver = ap_events.len() as u64;
+        let already_reversed = ap_events.iter().any(|e| {
+            e.event_type == "ap.payment_reversed"
+                && (e.payload.get("void_journal_entry_id").and_then(|v| v.as_str()) == Some(void_je_id.as_str())
+                    || e.payload.get("reversed_journal_entry_id").and_then(|v| v.as_str()) == Some(rec.journal_entry_id.as_str()))
+        });
+        if already_reversed {
+            continue;
+        }
+        let matched_pay = ap_events.iter().find(|e| {
+            e.event_type == "ap.payment_posted"
+                && e.payload.get("journal_entry_id").and_then(|v| v.as_str()) == Some(rec.journal_entry_id.as_str())
+        });
+        let settlement_id = matched_pay
+            .and_then(|e| e.payload.get("settlement_id").and_then(|v| v.as_str()))
+            .unwrap_or(rec.check_id.as_str());
+        let amount_str = matched_pay
+            .and_then(|e| e.payload.get("amount").and_then(|v| v.as_str()))
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| rec.total_amount.to_string());
+        let mut ap_ev = EventEnvelope::new(
+            ws.company().clone(), None, &actor.id, BOOKS_WRITER_ID, "ap", &bill_id,
+            "ap.payment_reversed",
+            serde_json::json!({
+                "settlement_id": settlement_id, "invoice_id": bill_id,
+                "reversed_journal_entry_id": rec.journal_entry_id, "void_journal_entry_id": void_je_id,
+                "void_check_id": rec.check_id, "void_check_number": rec.check_number,
+                "reversal_date": req.void_date, "reason": reason, "currency": ccy, "amount": amount_str,
+            }),
+        )
+        .with_occurred_at(date_to_utc(req.void_date));
+        ap_ev.reverses = matched_pay.map(|e| e.id);
+        ap_ev.causation_id = void_je_event_id;
+        ap_stream_meta.push((bill_id, ap_stream_ver));
+        ap_events_out.push(ap_ev);
+    }
 
     let payload = CheckVoidedPayload {
         check_id: rec.check_id.clone(),
@@ -1064,18 +1239,26 @@ pub fn void_check(ws: &BooksWorkspace, req: VoidCheckRequest) -> ErpResult<Check
         reason: reason.to_string(),
         void_journal_entry_id: void_je_id.clone(),
     };
-    let ev = EventEnvelope::new(
-        ws.company().clone(),
-        None,
-        &actor.id,
-        BOOKS_WRITER_ID,
-        "books_check",
-        &rec.check_id,
-        "books.check_voided",
-        serde_json::to_value(&payload)?,
+    let mut ev = EventEnvelope::new(
+        ws.company().clone(), None, &actor.id, BOOKS_WRITER_ID, "books_check", &rec.check_id,
+        "books.check_voided", serde_json::to_value(&payload)?,
     )
     .with_occurred_at(date_to_utc(req.void_date));
-    ws.store().append_expected("books_check", &rec.check_id, 1, &[ev])?;
+    ev.causation_id = void_je_event_id;
+
+    if ap_events_out.is_empty() {
+        ws.store().append_expected("books_check", &rec.check_id, 1, &[ev])?;
+    } else {
+        let mut expected_streams: Vec<(&str, &str, u64)> = Vec::with_capacity(1 + ap_stream_meta.len());
+        expected_streams.push(("books_check", &rec.check_id, 1));
+        for (bill_id, ver) in &ap_stream_meta {
+            expected_streams.push(("ap", bill_id.as_str(), *ver));
+        }
+        let mut events_to_commit: Vec<EventEnvelope> = Vec::with_capacity(1 + ap_events_out.len());
+        events_to_commit.push(ev);
+        events_to_commit.extend(ap_events_out);
+        ws.store().append_expected_all(&expected_streams, &events_to_commit)?;
+    }
 
     rec.status = CheckStatus::Voided;
     rec.void_date = Some(req.void_date);
@@ -1681,5 +1864,82 @@ mod tests {
             .decode(batch.pdf_base64.as_deref().expect("batch pdf"))
             .unwrap();
         assert!(pdf_bytes.starts_with(b"%PDF-1.7"));
+    }
+
+    #[test]
+    fn void_ap_check_reopens_applied_bills_and_hydrates_vendor_address_on_direct_checks() {
+        let tmp = TempDir::new().unwrap();
+        let ws = make_vault(&tmp);
+        crate::assets_loans::upsert_vendor_tax_profile(
+            &ws,
+            crate::assets_loans::UpsertVendorTaxProfileRequest {
+                vendor_id: "V-COOP".into(), legal_name: "Heartland Farmers Co-op".into(),
+                tin_or_ein: "42-1234567".into(),
+                entity_type: crate::assets_loans::VendorEntityType::Partnership,
+                track_1099: false, form_1099_type: crate::assets_loans::Form1099Type::Nec,
+                is_attorney_or_medical: false, address: Some("800 Co-op Way, Boone, IA 50036".into()),
+                w9_on_file: true, sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let direct = write_check(
+            &ws,
+            WriteCheckRequest {
+                check_id: None, check_number: None, bank_account_code: "1100".into(),
+                date: d(2026, 6, 5), payee_vendor_id: Some("V-COOP".into()),
+                payee_name: "Heartland Farmers Co-op".into(), memo: "Shop supplies".into(),
+                lines: vec![CheckSplitLine { account_code: "6320".into(), amount: dec("150.00"), memo: "Filter kit".into(), dimensions: None }],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let vdoc = build_voucher_check_doc(&ws, &direct.check_id).unwrap();
+        assert_eq!(vdoc.payee_address_lines, vec!["800 Co-op Way", "Boone, IA 50036"]);
+        assert_eq!(vdoc.stub_lines[0].reference, "CHK-1001");
+
+        crate::purchasing::record_vendor_bill(
+            &ws,
+            crate::purchasing::RecordBillRequest {
+                bill_id: "COOP-501".into(), date: d(2026, 6, 10), due_date: Some(d(2026, 7, 10)),
+                vendor_id: "V-COOP".into(), vendor_name: "Heartland Farmers Co-op".into(),
+                printed_reference: "INV-501".into(), amount: dec("900.00"),
+                offset_account: Some("6320".into()), description: "Seed treatment".into(),
+                receipt_id: None, attachment_id: None, sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let ap_chk = write_check_v2(
+            &ws,
+            WriteCheckV2Request {
+                check_id: None, check_number: None, bank_account_code: "1100".into(),
+                date: d(2026, 6, 12), payee_vendor_id: Some("V-COOP".into()),
+                payee_name: "Heartland Farmers Co-op".into(), memo: "Pay INV-501".into(),
+                lines: vec![], apply_to_bills: vec![], apply_to_bill_ids: vec!["COOP-501".into()],
+                payee_address_lines: vec![], bank_name: None, micr: None, sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(list_vendor_bills(&ws, d(2026, 6, 30)).unwrap().total_open_bills, Decimal::ZERO);
+
+        let voided = void_check(
+            &ws,
+            VoidCheckRequest {
+                check_id: ap_chk.check_id.clone(), void_date: d(2026, 6, 14),
+                reason: "Lost in mail".into(), sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(voided.status, CheckStatus::Voided);
+
+        let after_void = list_vendor_bills(&ws, d(2026, 6, 30)).unwrap();
+        assert_eq!(after_void.total_open_bills, dec("900.00"));
+        assert!(after_void.reconciles_to_gl);
+        let ap_stream = ws.store().query(&EventFilter {
+            company: Some(ws.company().clone()), aggregate_type: Some("ap".to_string()),
+            aggregate_id: Some("V-COOP::COOP-501".to_string()),
+            event_type: Some("ap.payment_reversed".to_string()), ..Default::default()
+        }).unwrap();
+        assert_eq!(ap_stream.len(), 1);
     }
 }

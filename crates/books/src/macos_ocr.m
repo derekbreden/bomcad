@@ -9,6 +9,73 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct {
+    NSUInteger textIndex;
+    double cx;
+    double cy;
+    double minX;
+    double maxX;
+    double height;
+    double deskewedY;
+} BomcadOcrSpan;
+
+static int compare_double_asc(const void *a, const void *b) {
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    if (da < db) {
+        return -1;
+    }
+    if (da > db) {
+        return 1;
+    }
+    return 0;
+}
+
+static int compare_span_y_desc(const void *a, const void *b) {
+    const BomcadOcrSpan *sa = (const BomcadOcrSpan *)a;
+    const BomcadOcrSpan *sb = (const BomcadOcrSpan *)b;
+    if (sa->deskewedY > sb->deskewedY) {
+        return -1;
+    }
+    if (sa->deskewedY < sb->deskewedY) {
+        return 1;
+    }
+    if (sa->minX < sb->minX) {
+        return -1;
+    }
+    if (sa->minX > sb->minX) {
+        return 1;
+    }
+    return 0;
+}
+
+static void flush_ocr_row(
+    const BomcadOcrSpan *spans,
+    size_t *rowIndices,
+    size_t rowCount,
+    NSArray<NSString *> *texts,
+    NSMutableArray<NSString *> *lines
+) {
+    if (rowCount == 0) {
+        return;
+    }
+    for (size_t i = 1; i < rowCount; i++) {
+        size_t key = rowIndices[i];
+        double keyX = spans[key].minX;
+        size_t j = i;
+        while (j > 0 && spans[rowIndices[j - 1]].minX > keyX) {
+            rowIndices[j] = rowIndices[j - 1];
+            j--;
+        }
+        rowIndices[j] = key;
+    }
+    NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:rowCount];
+    for (size_t i = 0; i < rowCount; i++) {
+        [parts addObject:texts[spans[rowIndices[i]].textIndex]];
+    }
+    [lines addObject:[parts componentsJoinedByString:@" "]];
+}
+
 static NSString *recognize_text_from_handler(VNImageRequestHandler *handler) {
     if (!handler) {
         return nil;
@@ -16,6 +83,10 @@ static NSString *recognize_text_from_handler(VNImageRequestHandler *handler) {
     VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
     request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
     request.usesLanguageCorrection = YES;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    request.usesCPUOnly = YES;
+#pragma clang diagnostic pop
 
     NSError *error = nil;
     BOOL ok = [handler performRequests:@[request] error:&error];
@@ -23,38 +94,144 @@ static NSString *recognize_text_from_handler(VNImageRequestHandler *handler) {
         return nil;
     }
 
-    NSArray<VNRecognizedTextObservation *> *sorted = [request.results
-        sortedArrayUsingComparator:^NSComparisonResult(
-            VNRecognizedTextObservation *a,
-            VNRecognizedTextObservation *b
-        ) {
-            CGFloat ay = a.boundingBox.origin.y + a.boundingBox.size.height * 0.5;
-            CGFloat by = b.boundingBox.origin.y + b.boundingBox.size.height * 0.5;
-            if (fabs(ay - by) > 0.015) {
-                return ay > by ? NSOrderedAscending : NSOrderedDescending;
-            }
-            CGFloat ax = a.boundingBox.origin.x;
-            CGFloat bx = b.boundingBox.origin.x;
-            if (ax < bx) {
-                return NSOrderedAscending;
-            }
-            if (ax > bx) {
-                return NSOrderedDescending;
-            }
-            return NSOrderedSame;
-        }];
+    NSUInteger maxCount = request.results.count;
+    NSMutableArray<NSString *> *texts = [NSMutableArray arrayWithCapacity:maxCount];
+    BomcadOcrSpan *spans = (BomcadOcrSpan *)calloc(maxCount, sizeof(BomcadOcrSpan));
+    double *slopes = (double *)calloc(maxCount, sizeof(double));
+    double *heights = (double *)calloc(maxCount, sizeof(double));
+    size_t *rowIndices = (size_t *)calloc(maxCount, sizeof(size_t));
+    if (!spans || !slopes || !heights || !rowIndices) {
+        free(spans);
+        free(slopes);
+        free(heights);
+        free(rowIndices);
+        return nil;
+    }
 
-    NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithCapacity:sorted.count];
-    for (VNRecognizedTextObservation *obs in sorted) {
+    size_t spanCount = 0;
+    size_t slopeCount = 0;
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+
+    for (VNRecognizedTextObservation *obs in request.results) {
         NSArray<VNRecognizedText *> *candidates = [obs topCandidates:1];
-        if (candidates.count > 0) {
-            NSString *line = [candidates[0].string
-                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            if (line.length > 0) {
-                [lines addObject:line];
+        if (candidates.count == 0) {
+            continue;
+        }
+        NSString *trimmed = [candidates[0].string stringByTrimmingCharactersInSet:ws];
+        if (trimmed.length == 0) {
+            continue;
+        }
+
+        CGPoint tl = obs.topLeft;
+        CGPoint tr = obs.topRight;
+        CGPoint bl = obs.bottomLeft;
+        CGPoint br = obs.bottomRight;
+
+        double cx = ((double)tl.x + (double)tr.x + (double)bl.x + (double)br.x) * 0.25;
+        double cy = ((double)tl.y + (double)tr.y + (double)bl.y + (double)br.y) * 0.25;
+        double minX = fmin(fmin((double)tl.x, (double)bl.x), fmin((double)tr.x, (double)br.x));
+        double maxX = fmax(fmax((double)tl.x, (double)bl.x), fmax((double)tr.x, (double)br.x));
+        double hLeft = hypot((double)tl.x - (double)bl.x, (double)tl.y - (double)bl.y);
+        double hRight = hypot((double)tr.x - (double)br.x, (double)tr.y - (double)br.y);
+        double boxH = 0.5 * (hLeft + hRight);
+        if (boxH < 1e-6) {
+            boxH = (double)obs.boundingBox.size.height;
+        }
+
+        // Estimate dominant document tilt from wide text spans so tilted 2-column rows align.
+        double baseDx = (((double)br.x - (double)bl.x) + ((double)tr.x - (double)tl.x)) * 0.5;
+        double baseDy = (((double)br.y - (double)bl.y) + ((double)tr.y - (double)tl.y)) * 0.5;
+        if (baseDx > 0.04) {
+            double slope = baseDy / baseDx;
+            if (fabs(slope) <= 0.30) {
+                slopes[slopeCount++] = slope;
             }
         }
+
+        [texts addObject:trimmed];
+        spans[spanCount].textIndex = (NSUInteger)spanCount;
+        spans[spanCount].cx = cx;
+        spans[spanCount].cy = cy;
+        spans[spanCount].minX = minX;
+        spans[spanCount].maxX = maxX;
+        spans[spanCount].height = boxH;
+        spans[spanCount].deskewedY = cy;
+        heights[spanCount] = boxH;
+        spanCount++;
     }
+
+    if (spanCount == 0) {
+        free(spans);
+        free(slopes);
+        free(heights);
+        free(rowIndices);
+        return nil;
+    }
+
+    double medianSlope = 0.0;
+    if (slopeCount > 0) {
+        qsort(slopes, slopeCount, sizeof(double), compare_double_asc);
+        medianSlope = slopes[slopeCount / 2];
+    }
+    qsort(heights, spanCount, sizeof(double), compare_double_asc);
+    double medianHeight = heights[spanCount / 2];
+
+    for (size_t i = 0; i < spanCount; i++) {
+        spans[i].deskewedY = spans[i].cy - medianSlope * (spans[i].cx - 0.5);
+    }
+    qsort(spans, spanCount, sizeof(BomcadOcrSpan), compare_span_y_desc);
+
+    NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithCapacity:spanCount];
+    size_t rowCount = 0;
+    double rowSumY = 0.0;
+    double rowSumH = 0.0;
+
+    for (size_t i = 0; i < spanCount; i++) {
+        BomcadOcrSpan s = spans[i];
+        if (rowCount == 0) {
+            rowIndices[rowCount++] = i;
+            rowSumY = s.deskewedY;
+            rowSumH = s.height;
+            continue;
+        }
+
+        double rowMeanY = rowSumY / (double)rowCount;
+        double rowMeanH = rowSumH / (double)rowCount;
+        BOOL overlapsX = NO;
+        for (size_t k = 0; k < rowCount; k++) {
+            BomcadOcrSpan existing = spans[rowIndices[k]];
+            double overlap = fmin(existing.maxX, s.maxX) - fmax(existing.minX, s.minX);
+            double minW = fmin(existing.maxX - existing.minX, s.maxX - s.minX);
+            if (overlap > 0.0 && (minW <= 1e-6 || overlap > 0.20 * minW)) {
+                overlapsX = YES;
+                break;
+            }
+        }
+
+        double pairH = fmin(rowMeanH, s.height);
+        double tol = overlapsX
+            ? fmax(0.004, fmin(0.030, pairH * 0.45))
+            : fmax(0.012, fmin(0.050, fmax(medianHeight, pairH) * 0.80));
+
+        if (fabs(s.deskewedY - rowMeanY) <= tol) {
+            rowIndices[rowCount++] = i;
+            rowSumY += s.deskewedY;
+            rowSumH += s.height;
+        } else {
+            flush_ocr_row(spans, rowIndices, rowCount, texts, lines);
+            rowCount = 0;
+            rowIndices[rowCount++] = i;
+            rowSumY = s.deskewedY;
+            rowSumH = s.height;
+        }
+    }
+    flush_ocr_row(spans, rowIndices, rowCount, texts, lines);
+
+    free(spans);
+    free(slopes);
+    free(heights);
+    free(rowIndices);
+
     if (lines.count == 0) {
         return nil;
     }

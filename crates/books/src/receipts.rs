@@ -408,9 +408,9 @@ pub fn approve_receipt(
         for sp in &req.splits {
             let cat = require_active_account(&catalog, &sp.category_account)?;
             let amt = round_ccy(sp.amount, ccy);
-            if amt <= Decimal::ZERO {
+            if amt.is_zero() {
                 return Err(ErpError::Validation(
-                    "receipt split amount must be positive".into(),
+                    "receipt split amount must be non-zero".into(),
                 ));
             }
             total += amt;
@@ -420,6 +420,12 @@ pub fn approve_receipt(
                 sp.memo.trim().to_string()
             };
             validated_splits.push((cat, amt, sp.job_or_wbs.clone(), memo));
+        }
+        let total = round_ccy(total, ccy);
+        if total <= Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "receipt net total across split lines must be positive".into(),
+            ));
         }
 
         // Paying via 2100 Accounts Payable (`AccountRole::Payable`) creates a real AP subledger bill
@@ -468,7 +474,11 @@ pub fn approve_receipt(
         } else {
             let mut lines = Vec::with_capacity(validated_splits.len() + 1);
             for (cat, amt, wbs_opt, memo) in validated_splits {
-                let mut jl = JournalLine::debit(cat.code, amt, ccy, memo);
+                let mut jl = if amt > Decimal::ZERO {
+                    JournalLine::debit(cat.code, amt, ccy, memo)
+                } else {
+                    JournalLine::credit(cat.code, amt.abs(), ccy, memo)
+                };
                 if let Some(ref wbs) = wbs_opt
                     && !wbs.trim().is_empty()
                 {
@@ -1416,18 +1426,7 @@ pub fn extract_receipt_fields_for_catalog(
 
     let subtotal = extract_labeled_amount(text, &["subtotal", "sub-total", "sub total"]);
     let tax = extract_labeled_amount(text, &["sales tax", "tax", "vat"]);
-    let total = extract_labeled_amount(
-        text,
-        &[
-            "grand total",
-            "total due",
-            "balance due",
-            "amount due",
-            "total",
-            "amount",
-        ],
-    )
-    .or_else(|| extract_largest_currency_amount(text));
+    let total = extract_receipt_total(text);
 
     let pick_semantic = |needles: &[&str], excludes: &[&str], no_catalog_fallback: &str| -> AccountCode {
         if let Some(cat) = catalog {
@@ -1769,66 +1768,253 @@ pub fn extract_receipt_fields_for_catalog(
     }
 }
 
+// Matches signed currency or decimal figures including accounting parentheses and trailing minus/CR.
+const SIGNED_AMT_PATTERN: &str = r"(?:\(\s*\$?\s*|\$\s*\(\s*|[-−–]\$?\s*|\$\s*[-−–]\s*|\$?\s*)(?:[0-9]{1,3}(?:,\s*[0-9]{3})+|[0-9]+)\.[0-9]{2}(?:\s*\)|[-−–]|\s*(?i:cr)\b)?";
+
+// Matches explicit `$`-prefixed signed currency figures.
+const SIGNED_DOLLAR_PATTERN: &str = r"(?:\(\s*\$\s*|\$\s*\(\s*|[-−–]\s*\$\s*|\$\s*[-−–]\s*|\$\s*)(?:[0-9]{1,3}(?:,\s*[0-9]{3})+|[0-9]+)\.[0-9]{2}(?:\s*\)|[-−–]|\s*(?i:cr)\b)?";
+
+/// Parses a matched OCR money token into a signed [`Decimal`], preserving leading/trailing minus
+/// signs, `CR` credit suffixes, and balanced accounting parentheses such as `($320.00)`.
 fn parse_ocr_amount_match(raw: &str) -> Option<Decimal> {
-    let cleaned: String = raw
+    let trimmed = raw.trim();
+    let is_parens = trimmed.contains('(') && trimmed.contains(')');
+    let has_minus =
+        trimmed.contains('-') || trimmed.contains('\u{2212}') || trimmed.contains('\u{2013}');
+    let has_cr = trimmed.to_ascii_lowercase().ends_with("cr");
+    let is_negative = is_parens || has_minus || has_cr;
+
+    let cleaned: String = trimmed
         .chars()
         .filter(|c| c.is_ascii_digit() || *c == '.')
         .collect();
-    cleaned.parse::<Decimal>().ok()
+    let val = cleaned.parse::<Decimal>().ok()?;
+    if is_negative && !val.is_zero() {
+        Some(-val)
+    } else {
+        Some(val)
+    }
 }
 
-fn extract_labeled_amount(text: &str, labels: &[&str]) -> Option<Decimal> {
-    // Handles optional `$` and occasional Vision OCR spaces after commas (e.g. `$24, 274.00`).
-    let amt_re =
-        Regex::new(r"\$?\s*([0-9]{1,3}(?:,\s*[0-9]{3})+|[0-9]+)\.[0-9]{2}").expect("valid amt regex");
-    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    for (idx, line) in lines.iter().enumerate() {
-        let low = line.to_ascii_lowercase();
-        for label in labels {
-            if let Some(pos) = low.find(label) {
-                if pos > 0 && low.as_bytes()[pos - 1].is_ascii_alphabetic() {
-                    continue;
-                }
-                let tail = &line[pos + label.len()..];
-                if let Some(m) = amt_re.find(tail)
-                    && let Some(d) = parse_ocr_amount_match(m.as_str())
-                {
-                    return Some(d);
-                }
-                // Check next 1–2 lines (Vision OCR often puts right-column amounts on a separate line,
-                // or a dashed separator line sits between the label and the total).
-                for lookahead in [1usize, 2usize] {
-                    if let Some(next_line) = lines.get(idx + lookahead)
-                        && let Some(m) = amt_re.find(next_line)
-                        && let Some(d) = parse_ocr_amount_match(m.as_str())
-                    {
-                        return Some(d);
-                    }
-                }
-                // On slightly tilted 2-column phone photos, Vision may emit the right-column
-                // currency value 1 line BEFORE the left-column "TOTAL DUE" label.
-                if idx > 0
-                    && let Some(prev_line) = lines.get(idx - 1)
-                    && prev_line.contains('$')
-                    && let Some(m) = amt_re.find(prev_line)
-                    && let Some(d) = parse_ocr_amount_match(m.as_str())
-                {
-                    return Some(d);
-                }
-            }
+fn is_credit_or_adjustment_line(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    let has_credit_word = low.contains("credit") && !low.contains("credit card");
+    has_credit_word
+        || low.contains("discount")
+        || low.contains("patronage")
+        || low.contains("rebate")
+        || low.contains("payment applied")
+        || low.contains("payments applied")
+        || low.contains("less payment")
+        || low.contains("refund")
+        || low.contains("allowance")
+        || low.contains("coupon")
+        || low.contains("savings")
+        || low.contains("deduction")
+}
+
+fn is_excluded_tier2_total_line(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    low.contains("subtotal")
+        || low.contains("sub-total")
+        || low.contains("sub total")
+        || low.contains("tax total")
+        || low.contains("total tax")
+        || low.contains("credit total")
+        || low.contains("total credit")
+        || low.contains("discount total")
+        || low.contains("total discount")
+        || low.contains("total weight")
+        || low.contains("total gallons")
+        || low.contains("total bushels")
+        || low.contains("total qty")
+        || low.contains("total units")
+}
+
+fn find_label_offset(low: &str, label: &str) -> Option<usize> {
+    let mut start = 0usize;
+    while let Some(rel) = low[start..].find(label) {
+        let pos = start + rel;
+        let end = pos + label.len();
+        let prev_ok = pos == 0 || !low.as_bytes()[pos - 1].is_ascii_alphabetic();
+        let next_ok = end == low.len() || !low.as_bytes()[end].is_ascii_alphabetic();
+        if prev_ok && next_ok {
+            return Some(pos);
         }
+        start = pos + 1;
     }
     None
 }
 
-/// Fallback for tilted/multi-column OCR receipts where Vision separates the currency figure from
-/// its `"TOTAL"` label by more than two lines: returns the largest explicit `$`-prefixed amount.
+fn trim_label_separator(tail: &str) -> &str {
+    let s = tail.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ':' | '=' | '\u{2014}')
+    });
+    if let Some(rest) = s.strip_prefix("- ") {
+        rest.trim_start()
+    } else if let Some(rest) = s.strip_prefix("\u{2013} ") {
+        rest.trim_start()
+    } else {
+        s
+    }
+}
+
+fn parse_standalone_positive_amount(line: &str, amt_re: &Regex) -> Option<Decimal> {
+    if is_credit_or_adjustment_line(line) {
+        return None;
+    }
+    let m = amt_re.find(line)?;
+    let val = parse_ocr_amount_match(m.as_str())?;
+    if val <= Decimal::ZERO {
+        return None;
+    }
+    // Confirm the adjacent line carries only the standalone currency figure (plus optional USD/punctuation).
+    let mut remainder = String::with_capacity(line.len());
+    remainder.push_str(&line[..m.start()]);
+    remainder.push_str(&line[m.end()..]);
+    let alpha_only: String = remainder
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .collect();
+    if alpha_only.is_empty() || alpha_only.eq_ignore_ascii_case("usd") {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn is_separator_line(line: &str) -> bool {
+    !line.chars().any(|c| c.is_ascii_alphanumeric())
+}
+
+fn extract_positive_by_labels(
+    lines: &[&str],
+    labels: &[&str],
+    exclude_credit_lines: bool,
+    exclude_tier2_subtotals: bool,
+) -> Option<Decimal> {
+    let amt_re = Regex::new(SIGNED_AMT_PATTERN).expect("valid amt regex");
+    let dollar_re = Regex::new(SIGNED_DOLLAR_PATTERN).expect("valid dollar regex");
+
+    // Pass 1: same-line positive amounts after a matching label (prefer the bottom-most match).
+    let mut same_line_match: Option<Decimal> = None;
+    for line in lines {
+        if exclude_tier2_subtotals && is_excluded_tier2_total_line(line) {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        for label in labels {
+            if let Some(pos) = find_label_offset(&low, label) {
+                if exclude_credit_lines && is_credit_or_adjustment_line(&line[..pos]) {
+                    continue;
+                }
+                if exclude_tier2_subtotals && is_credit_or_adjustment_line(line) {
+                    continue;
+                }
+                let tail = trim_label_separator(&line[pos + label.len()..]);
+                let candidate = amt_re
+                    .find_iter(tail)
+                    .filter_map(|m| parse_ocr_amount_match(m.as_str()))
+                    .filter(|d| *d > Decimal::ZERO)
+                    .last();
+                if let Some(val) = candidate {
+                    same_line_match = Some(val);
+                    break;
+                }
+            }
+        }
+    }
+    if same_line_match.is_some() {
+        return same_line_match;
+    }
+
+    // Pass 2: multi-line split rows where the label sits on line `i` and a standalone positive
+    // currency figure sits on `i+1` (or `i+2` past a dashed rule) or `i-1`.
+    let mut adjacent_match: Option<Decimal> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if exclude_credit_lines && is_credit_or_adjustment_line(line) {
+            continue;
+        }
+        if exclude_tier2_subtotals && is_excluded_tier2_total_line(line) {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        let matched_label = labels.iter().any(|l| find_label_offset(&low, l).is_some());
+        if !matched_label {
+            continue;
+        }
+        // Skip rows that already carry an amount on the same line (such as a negative credit).
+        if amt_re.is_match(line) {
+            continue;
+        }
+
+        if let Some(next1) = lines.get(idx + 1) {
+            if let Some(val) = parse_standalone_positive_amount(next1, &dollar_re)
+                .or_else(|| parse_standalone_positive_amount(next1, &amt_re))
+            {
+                adjacent_match = Some(val);
+                continue;
+            }
+            if is_separator_line(next1)
+                && let Some(next2) = lines.get(idx + 2)
+                && let Some(val) = parse_standalone_positive_amount(next2, &dollar_re)
+                    .or_else(|| parse_standalone_positive_amount(next2, &amt_re))
+            {
+                adjacent_match = Some(val);
+                continue;
+            }
+        }
+
+        if idx > 0
+            && let Some(prev) = lines.get(idx - 1)
+            && let Some(val) = parse_standalone_positive_amount(prev, &dollar_re)
+        {
+            adjacent_match = Some(val);
+        }
+    }
+    adjacent_match
+}
+
+fn extract_labeled_amount(text: &str, labels: &[&str]) -> Option<Decimal> {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    extract_positive_by_labels(&lines, labels, true, false)
+}
+
+/// Selects the invoice total by strict label priority, excluding negative credit lines and
+/// subtotal rows when higher-priority total labels exist.
+fn extract_receipt_total(text: &str) -> Option<Decimal> {
+    const TIER_1_LABELS: &[&str] = &[
+        "grand total",
+        "total due",
+        "balance due",
+        "amount due",
+        "net amount due",
+        "net total",
+        "invoice total",
+        "please pay",
+        "pay this amount",
+    ];
+    const TIER_2_LABELS: &[&str] = &["total"];
+    const TIER_3_LABELS: &[&str] = &["amount"];
+
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+
+    extract_positive_by_labels(&lines, TIER_1_LABELS, true, false)
+        .or_else(|| extract_positive_by_labels(&lines, TIER_2_LABELS, true, true))
+        .or_else(|| extract_positive_by_labels(&lines, TIER_3_LABELS, true, true))
+        .or_else(|| extract_largest_currency_amount(text))
+}
+
+/// Fallback for receipts where a total label is separated from its currency figure: returns the
+/// largest positive explicit `$`-prefixed amount outside credit or adjustment rows.
 fn extract_largest_currency_amount(text: &str) -> Option<Decimal> {
-    let dollar_re =
-        Regex::new(r"\$\s*([0-9]{1,3}(?:,\s*[0-9]{3})+|[0-9]+)\.[0-9]{2}").expect("valid dollar regex");
-    dollar_re
-        .find_iter(text)
+    let dollar_re = Regex::new(SIGNED_DOLLAR_PATTERN).expect("valid dollar regex");
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !is_credit_or_adjustment_line(line))
+        .flat_map(|line| dollar_re.find_iter(line))
         .filter_map(|m| parse_ocr_amount_match(m.as_str()))
+        .filter(|d| *d > Decimal::ZERO)
         .max()
 }
 
@@ -2378,6 +2564,213 @@ mod tests {
             rec.extracted.suggested_category.as_str(),
             "6170",
             "ag_farm CoA must suggest 6170 Fertilizers & Lime (never 6150 or 6320)"
+        );
+    }
+
+    #[test]
+    fn ocr_total_extraction_rejects_negative_patronage_credit_and_picks_total_due() {
+        assert_eq!(
+            parse_ocr_amount_match("-$320.00"),
+            Some("-320.00".parse::<Decimal>().unwrap())
+        );
+        assert_eq!(
+            parse_ocr_amount_match("($320.00)"),
+            Some("-320.00".parse::<Decimal>().unwrap())
+        );
+        assert_eq!(
+            parse_ocr_amount_match("$320.00-"),
+            Some("-320.00".parse::<Decimal>().unwrap())
+        );
+        assert_eq!(
+            parse_ocr_amount_match("$320.00 CR"),
+            Some("-320.00".parse::<Decimal>().unwrap())
+        );
+        assert_eq!(
+            parse_ocr_amount_match("$24,274.00"),
+            Some("24274.00".parse::<Decimal>().unwrap())
+        );
+
+        let same_line_invoice = concat!(
+            "HEARTLAND FARMERS CO-OP\n",
+            "Date: 04/12/2025\n",
+            "Anhydrous Ammonia & Fertilizer    $24,594.00\n",
+            "Patronage Credit Amount           -$320.00\n",
+            "Subtotal                          $24,594.00\n",
+            "TOTAL DUE:                        $24,274.00\n",
+        );
+        let f1 = extract_receipt_fields_locally(same_line_invoice);
+        assert_eq!(f1.total, Some("24274.00".parse::<Decimal>().unwrap()));
+        assert_eq!(f1.subtotal, Some("24594.00".parse::<Decimal>().unwrap()));
+
+        // Split-column OCR output where label and right-column amount land on adjacent lines.
+        let split_col_invoice = concat!(
+            "HEARTLAND FARMERS CO-OP\n",
+            "Date: 04/12/2025\n",
+            "Anhydrous Ammonia\n",
+            "$24,594.00\n",
+            "Co-op Patronage Credit\n",
+            "($320.00)\n",
+            "TOTAL DUE:\n",
+            "$24,274.00\n",
+        );
+        let f2 = extract_receipt_fields_locally(split_col_invoice);
+        assert_eq!(f2.total, Some("24274.00".parse::<Decimal>().unwrap()));
+
+        // Right-column total emitted one line ahead of TOTAL DUE on a tilted photo.
+        let tilted_before_label = concat!(
+            "HEARTLAND FARMERS CO-OP\n",
+            "Date: 04/12/2025\n",
+            "Patronage Credit Amount -$320.00\n",
+            "$24,274.00\n",
+            "TOTAL DUE:\n",
+        );
+        let f3 = extract_receipt_fields_locally(tilted_before_label);
+        assert_eq!(f3.total, Some("24274.00".parse::<Decimal>().unwrap()));
+    }
+
+    #[test]
+    fn approve_receipt_posts_negative_patronage_credit_split_as_balanced_credit_line() {
+        let (_dir, ws) = open_ag_farm_workspace();
+        let owner = ActionSignOff::owner_confirmed("jerry");
+
+        let rcpt = ingest_receipt(
+            &ws,
+            IngestReceiptRequest {
+                filename: "coop-fertilizer-credit.txt".into(),
+                mime_type: "text/plain".into(),
+                content_base64: None,
+                raw_text: Some(
+                    "Heartland Farmers Co-op\nDate: 2025-04-12\nAnhydrous Ammonia $24,594.00\nPatronage Credit -$320.00\nTOTAL DUE: $24,274.00"
+                        .into(),
+                ),
+                search_statement_account: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rcpt.extracted.total,
+            Some("24274.00".parse::<Decimal>().unwrap())
+        );
+
+        // Zero split line is rejected.
+        assert!(
+            approve_receipt(
+                &ws,
+                ApproveReceiptRequest {
+                    receipt_id: rcpt.receipt_id.clone(),
+                    date: NaiveDate::from_ymd_opt(2025, 4, 12).unwrap(),
+                    vendor: "Heartland Farmers Co-op".into(),
+                    paid_from_account: "1100".into(),
+                    attach_only_to_journal_id: None,
+                    link_statement_line_id: None,
+                    splits: vec![ReceiptSplitLine {
+                        category_account: "6170".into(),
+                        amount: Decimal::ZERO,
+                        job_or_wbs: None,
+                        memo: "Zero line".into(),
+                    }],
+                    sign_off: owner.clone(),
+                },
+            )
+            .is_err()
+        );
+
+        // Non-positive net total across splits is rejected.
+        assert!(
+            approve_receipt(
+                &ws,
+                ApproveReceiptRequest {
+                    receipt_id: rcpt.receipt_id.clone(),
+                    date: NaiveDate::from_ymd_opt(2025, 4, 12).unwrap(),
+                    vendor: "Heartland Farmers Co-op".into(),
+                    paid_from_account: "1100".into(),
+                    attach_only_to_journal_id: None,
+                    link_statement_line_id: None,
+                    splits: vec![
+                        ReceiptSplitLine {
+                            category_account: "6170".into(),
+                            amount: "100.00".parse().unwrap(),
+                            job_or_wbs: None,
+                            memo: "Fertilizer".into(),
+                        },
+                        ReceiptSplitLine {
+                            category_account: "4130".into(),
+                            amount: "-320.00".parse().unwrap(),
+                            job_or_wbs: None,
+                            memo: "Patronage credit".into(),
+                        },
+                    ],
+                    sign_off: owner.clone(),
+                },
+            )
+            .is_err()
+        );
+
+        let approved = approve_receipt(
+            &ws,
+            ApproveReceiptRequest {
+                receipt_id: rcpt.receipt_id.clone(),
+                date: NaiveDate::from_ymd_opt(2025, 4, 12).unwrap(),
+                vendor: "Heartland Farmers Co-op".into(),
+                paid_from_account: "1100".into(),
+                attach_only_to_journal_id: None,
+                link_statement_line_id: None,
+                splits: vec![
+                    ReceiptSplitLine {
+                        category_account: "6170".into(),
+                        amount: "24594.00".parse().unwrap(),
+                        job_or_wbs: Some("CORN-2025".into()),
+                        memo: "Anhydrous ammonia".into(),
+                    },
+                    ReceiptSplitLine {
+                        category_account: "4130".into(),
+                        amount: "-320.00".parse().unwrap(),
+                        job_or_wbs: None,
+                        memo: "Co-op patronage credit".into(),
+                    },
+                ],
+                sign_off: owner,
+            },
+        )
+        .unwrap();
+        assert_eq!(approved.status, "approved");
+        assert_eq!(approved.split_count, 2);
+
+        let je_id = approved.journal_entry_id.as_deref().unwrap();
+        let posted = crate::accounts::find_existing_journal(&ws, je_id)
+            .unwrap()
+            .expect("posted journal entry");
+        // Every GL line has non-negative debit and credit columns and balances to the cent.
+        for line in &posted.entry.lines {
+            assert!(line.debit >= Decimal::ZERO);
+            assert!(line.credit >= Decimal::ZERO);
+        }
+        let sum_dr: Decimal = posted.entry.lines.iter().map(|l| l.debit).sum();
+        let sum_cr: Decimal = posted.entry.lines.iter().map(|l| l.credit).sum();
+        assert_eq!(sum_dr, "24594.00".parse::<Decimal>().unwrap());
+        assert_eq!(sum_cr, "24594.00".parse::<Decimal>().unwrap());
+
+        let engine = build_finance_engine(&ws).unwrap();
+        let tb = engine
+            .trial_balance(
+                ws.store(),
+                ws.company(),
+                NaiveDate::from_ymd_opt(2025, 4, 30).unwrap(),
+            )
+            .unwrap();
+        assert!(tb.is_balanced);
+        assert_eq!(
+            tb.account_debit_minus_credit("6170"),
+            "24594.00".parse::<Decimal>().unwrap()
+        );
+        assert_eq!(
+            tb.account_debit_minus_credit("4130"),
+            "-320.00".parse::<Decimal>().unwrap()
+        );
+        assert_eq!(
+            tb.account_debit_minus_credit("1100"),
+            "-24274.00".parse::<Decimal>().unwrap()
         );
     }
 }

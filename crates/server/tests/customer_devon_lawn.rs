@@ -1002,7 +1002,7 @@ NEWFILEUID:NONE
             payment_id: "PAY-ARBOR-01".into(),
             vendor_id: "V-ARBORPRO".into(),
             date: date(2026, 6, 22),
-            amount: d("650.00"),
+            amount: d("2150.00"),
             payment_channel: PaymentChannel::Check,
             expense_account: "6320".into(),
             paid_from_account: "1100".into(),
@@ -1011,14 +1011,14 @@ NEWFILEUID:NONE
             sign_off: sign(),
         },
     )
-    .expect("ArborPro $650 check");
+    .expect("ArborPro $2,150 check");
     let sum_1099 = compute_1099_summary(&ws, 2026).expect("1099 summary");
-    assert_eq!(sum_1099.total_1099_nec, d("650.00"));
+    assert_eq!(sum_1099.total_1099_nec, d("2150.00"));
     assert!(
         sum_1099
             .nec_vendors
             .iter()
-            .any(|v| v.vendor_id == "V-ARBORPRO" && v.reportable_amount == d("650.00"))
+            .any(|v| v.vendor_id == "V-ARBORPRO" && v.reportable_amount == d("2150.00"))
     );
 
     // Downloadable 11-file CPA .zip
@@ -1034,5 +1034,5 @@ NEWFILEUID:NONE
         .expect("07_1099_summary.csv")
         .read_to_string(&mut nec_csv)
         .expect("read 1099 csv");
-    assert!(nec_csv.contains("ArborPro"), "CPA zip 1099 CSV must include ArborPro $650");
+    assert!(nec_csv.contains("ArborPro"), "CPA zip 1099 CSV includes ArborPro $2,150");
 }

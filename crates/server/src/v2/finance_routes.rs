@@ -168,14 +168,35 @@ pub(crate) fn resolve_company_code(
     Ok(CompanyCode::new("US01"))
 }
 
-/// Builds a confirmed [`ActionSignOff`] representing the verified human [`AuthenticatedPrincipal`].
+/// Builds a confirmed [`ActionSignOff`] representing the authenticated human [`AuthenticatedPrincipal`].
 pub(crate) fn principal_sign_off(principal: &AuthenticatedPrincipal) -> ActionSignOff {
-    let role_str = if principal.actor.roles.contains(&Role::Admin) {
+    let role_str = if principal.is_agent
+        || principal.actor.roles.is_empty()
+        || principal.actor.roles.iter().all(|r| *r == Role::Agent)
+    {
+        "agent"
+    } else if principal.actor.roles.contains(&Role::Admin) {
         "admin"
     } else if principal.actor.roles.contains(&Role::Accountant) {
         "accountant"
+    } else if principal.actor.roles.contains(&Role::Buyer) {
+        "buyer"
+    } else if principal.actor.roles.contains(&Role::SalesRep) {
+        "sales"
+    } else if principal.actor.roles.contains(&Role::Planner) {
+        "planner"
+    } else if principal.actor.roles.contains(&Role::WarehouseOperator) {
+        "warehouse"
+    } else if principal.actor.roles.contains(&Role::ShopFloorOperator) {
+        "shop_floor"
+    } else if principal.actor.roles.contains(&Role::Auditor) {
+        "auditor"
+    } else if principal.actor.roles.contains(&Role::Engineer) {
+        "engineer"
+    } else if principal.actor.roles.contains(&Role::QualityInspector) {
+        "quality_inspector"
     } else {
-        "owner"
+        "agent"
     };
     ActionSignOff {
         confirmed: true,
@@ -183,6 +204,25 @@ pub(crate) fn principal_sign_off(principal: &AuthenticatedPrincipal) -> ActionSi
         display_name: Some(principal.display_name.clone()),
         role: Some(role_str.to_string()),
     }
+}
+
+fn bound_sign_off_for_payload(
+    principal: &AuthenticatedPrincipal,
+    obj: &serde_json::Map<String, Value>,
+) -> ActionSignOff {
+    let mut sign_off = principal_sign_off(principal);
+    if let Some(explicit) = obj
+        .get("confirmed")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            obj.get("sign_off")
+                .and_then(|s| s.get("confirmed"))
+                .and_then(Value::as_bool)
+        })
+    {
+        sign_off.confirmed = explicit;
+    }
+    sign_off
 }
 
 /// Mounts a [`BooksWorkspace`] directly onto the canonical per-tenant [`TenantDb`]
@@ -657,6 +697,11 @@ pub async fn post_journal(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    if principal.is_agent || !principal.actor.has_permission(Permission::PostJournal) {
+        return Err(ApiV2Err::forbidden(
+            "Posting manual journal entries requires human PostJournal permission",
+        ));
+    }
     let mut payload: Value = parse_json_body(&body)?;
     let requested_co = payload
         .get("company")
@@ -670,12 +715,11 @@ pub async fn post_journal(
     enforce_tenant_write(&principal, &company, None, Permission::PostJournal)?;
 
     if let Some(obj) = payload.as_object_mut() {
-        if !obj.contains_key("sign_off") && !obj.contains_key("confirmed") {
-            obj.insert(
-                "sign_off".to_string(),
-                serde_json::to_value(principal_sign_off(&principal)).unwrap_or(Value::Null),
-            );
-        }
+        let sign_off = bound_sign_off_for_payload(&principal, obj);
+        obj.insert(
+            "sign_off".to_string(),
+            serde_json::to_value(sign_off).unwrap_or(Value::Null),
+        );
         if !obj.contains_key("entry_id") && !obj.contains_key("journal_id") {
             let seq = db.next_sequence("JE").map_err(map_erp_err_v2)?;
             obj.insert("entry_id".to_string(), Value::String(format!("JE-{seq:06}")));
@@ -967,6 +1011,94 @@ pub async fn post_books_op(
         )));
     }
 
+    let is_extra_read_op = matches!(
+        op_trimmed,
+        "books.reports.schedule_f"
+            | "books.overview"
+            | "books.checks.batch"
+            | "books.checks.pdf_batch"
+    );
+    let is_sensitive_export_op = matches!(
+        op_trimmed,
+        "books.1099.summary"
+            | "books.1099.iris_export"
+            | "books.payroll.list"
+            | "books.payroll.filing_summary"
+            | "books.export.accountant_zip"
+    );
+    let is_read = is_read_only_books_op(op_trimmed) || is_extra_read_op;
+    let write_perms: Option<&[Permission]> = if is_sensitive_export_op || is_read {
+        None
+    } else if matches!(
+        op_trimmed,
+        "books.period.close"
+            | "books.period.reopen"
+            | "books.periods.lock_year"
+            | "books.period.lock_year"
+    ) {
+        Some(&[Permission::ClosePeriod])
+    } else if matches!(
+        op_trimmed,
+        "books.invoices.create"
+            | "books.invoice.create"
+            | "books.invoices.send"
+            | "books.invoice.send"
+            | "books.invoices.credit"
+            | "books.payments.link"
+            | "books.service.batch_invoice"
+    ) {
+        Some(&[Permission::PostInvoice, Permission::PostJournal])
+    } else if matches!(
+        op_trimmed,
+        "books.estimates.create"
+            | "books.service.customers.upsert"
+            | "books.service.routes.upsert"
+    ) {
+        Some(&[
+            Permission::WriteSales,
+            Permission::PostInvoice,
+            Permission::PostJournal,
+        ])
+    } else if matches!(
+        op_trimmed,
+        "books.accounts.create"
+            | "books.accounts.rename"
+            | "books.accounts.update"
+            | "books.accounts.deactivate"
+            | "books.company.branding.set"
+            | "books.company.branding.update"
+            | "books.tax.profile.upsert"
+            | "books.assets.register"
+            | "books.loans.register"
+            | "books.vendors.tax_profile.upsert"
+            | "books.statements.rules.upsert"
+            | "books.ag.enterprise_acres.set"
+            | "books.ag.crop_share.lease.upsert"
+            | "books.ag.grain.contract.upsert"
+    ) {
+        Some(&[Permission::ManageFinanceMaster, Permission::PostJournal])
+    } else {
+        Some(&[Permission::PostJournal])
+    };
+
+    if is_sensitive_export_op {
+        if principal.is_agent || !principal.actor.has_permission(Permission::ExportFinancials) {
+            return Err(ApiV2Err::forbidden(
+                "Sensitive financial exports require human ExportFinancials permission",
+            ));
+        }
+    } else if is_read {
+        if !principal.actor.has_permission(Permission::ReadAll) {
+            return Err(ApiV2Err::forbidden("Read access requires ReadAll permission"));
+        }
+    } else if let Some(perms) = write_perms
+        && (principal.is_agent || !perms.iter().any(|p| principal.actor.has_permission(*p)))
+    {
+        return Err(ApiV2Err::forbidden(format!(
+            "Operation '{op_trimmed}' requires authorized human permissions"
+        )));
+    }
+
     let mut params: Value = if body.is_empty() {
         json!({})
     } else {
@@ -987,91 +1119,16 @@ pub async fn post_books_op(
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, requested_co.as_deref())?;
 
-    let is_extra_read_op = matches!(
-        op_trimmed,
-        "books.reports.schedule_f"
-            | "books.overview"
-            | "books.checks.batch"
-            | "books.checks.pdf_batch"
-    );
-    let is_sensitive_export_op = matches!(
-        op_trimmed,
-        "books.1099.summary"
-            | "books.1099.iris_export"
-            | "books.payroll.list"
-            | "books.payroll.filing_summary"
-            | "books.export.accountant_zip"
-    );
-    let is_read = is_read_only_books_op(op_trimmed) || is_extra_read_op;
     if is_sensitive_export_op {
         enforce_export_financials(&principal, &company)?;
     } else if is_read {
         enforce_tenant_read(&principal, &company)?;
-    } else if matches!(
-        op_trimmed,
-        "books.period.close"
-            | "books.period.reopen"
-            | "books.periods.lock_year"
-            | "books.period.lock_year"
-    ) {
-        enforce_tenant_write(&principal, &company, None, Permission::ClosePeriod)?;
-    } else if matches!(
-        op_trimmed,
-        "books.invoices.create"
-            | "books.invoice.create"
-            | "books.invoices.send"
-            | "books.invoice.send"
-            | "books.invoices.credit"
-            | "books.payments.link"
-            | "books.service.batch_invoice"
-    ) {
-        enforce_tenant_write_any(
-            &principal,
-            &company,
-            None,
-            &[Permission::PostInvoice, Permission::PostJournal],
-        )?;
-    } else if matches!(
-        op_trimmed,
-        "books.estimates.create"
-            | "books.service.customers.upsert"
-            | "books.service.routes.upsert"
-    ) {
-        enforce_tenant_write_any(
-            &principal,
-            &company,
-            None,
-            &[
-                Permission::WriteSales,
-                Permission::PostInvoice,
-                Permission::PostJournal,
-            ],
-        )?;
-    } else if matches!(
-        op_trimmed,
-        "books.accounts.create"
-            | "books.accounts.rename"
-            | "books.accounts.update"
-            | "books.accounts.deactivate"
-            | "books.company.branding.set"
-            | "books.company.branding.update"
-            | "books.tax.profile.upsert"
-            | "books.assets.register"
-            | "books.loans.register"
-            | "books.vendors.tax_profile.upsert"
-            | "books.statements.rules.upsert"
-            | "books.ag.enterprise_acres.set"
-            | "books.ag.crop_share.lease.upsert"
-            | "books.ag.grain.contract.upsert"
-    ) {
-        enforce_tenant_write_any(
-            &principal,
-            &company,
-            None,
-            &[Permission::ManageFinanceMaster, Permission::PostJournal],
-        )?;
-    } else {
-        enforce_tenant_write(&principal, &company, None, Permission::PostJournal)?;
+    } else if let Some(perms) = write_perms {
+        if perms.len() == 1 {
+            enforce_tenant_write(&principal, &company, None, perms[0])?;
+        } else {
+            enforce_tenant_write_any(&principal, &company, None, perms)?;
+        }
     }
 
     let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
@@ -1184,10 +1241,11 @@ pub async fn post_books_op(
         {
             obj.insert("extended".to_string(), Value::Bool(true));
         }
-        if !is_read && !obj.contains_key("sign_off") && !obj.contains_key("confirmed") {
+        if !is_read {
+            let sign_off = bound_sign_off_for_payload(&principal, obj);
             obj.insert(
                 "sign_off".to_string(),
-                serde_json::to_value(principal_sign_off(&principal)).unwrap_or(Value::Null),
+                serde_json::to_value(sign_off).unwrap_or(Value::Null),
             );
         }
     }
@@ -2684,6 +2742,63 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(r.status(), StatusCode::OK, "expected 200 for {url}");
+            }
+        }
+    }
+
+    #[test]
+    fn principal_sign_off_maps_each_role_without_admin_elevation() {
+        let company = CompanyCode::new("US01");
+        let make_principal = |role: Role, is_agent: bool| AuthenticatedPrincipal {
+            user_id: format!("u-{role:?}"),
+            email: format!("{role:?}@example.com"),
+            display_name: format!("User {role:?}"),
+            tenant_slug: "signoff-co".to_string(),
+            actor: bomcad_erp_core::Actor {
+                id: format!("u-{role:?}"),
+                display_name: format!("User {role:?}"),
+                roles: vec![role],
+                allowed_companies: vec![company.clone()],
+                allowed_plants: vec![],
+            },
+            is_agent,
+            auth_method: if is_agent {
+                bomcad_auth::AuthMethod::AgentToken
+            } else {
+                bomcad_auth::AuthMethod::SessionCookie
+            },
+        };
+
+        let cases = [
+            (Role::Admin, false, "admin", Some(Role::Admin)),
+            (Role::Accountant, false, "accountant", Some(Role::Accountant)),
+            (Role::Buyer, false, "buyer", Some(Role::Buyer)),
+            (Role::SalesRep, false, "sales", Some(Role::SalesRep)),
+            (Role::Planner, false, "planner", Some(Role::Planner)),
+            (Role::WarehouseOperator, false, "warehouse", Some(Role::WarehouseOperator)),
+            (Role::ShopFloorOperator, false, "shop_floor", Some(Role::ShopFloorOperator)),
+            (Role::Auditor, false, "auditor", Some(Role::Auditor)),
+            (Role::Engineer, false, "engineer", None),
+            (Role::QualityInspector, false, "quality_inspector", None),
+            (Role::Agent, true, "agent", None),
+        ];
+
+        for (role, is_agent, expected_str, expected_books_role) in cases {
+            let p = make_principal(role, is_agent);
+            let so = principal_sign_off(&p);
+            assert_eq!(so.role.as_deref(), Some(expected_str), "role {role:?}");
+            let confirmed = so.require_confirmed(&company, "books.test");
+            match expected_books_role {
+                Some(exp_role) => {
+                    let resolved = confirmed.expect("supported books role");
+                    assert_eq!(resolved.roles, vec![exp_role], "resolved role for {role:?}");
+                }
+                None => {
+                    assert!(
+                        confirmed.is_err(),
+                        "non-books or agent role {role:?} should fail closed in Books"
+                    );
+                }
             }
         }
     }

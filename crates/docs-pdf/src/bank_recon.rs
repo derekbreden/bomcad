@@ -94,6 +94,40 @@ impl BankReconPdfDoc {
         self.round(self.uncleared_items.iter().map(|i| i.amount).sum())
     }
 
+    pub fn deposits_in_transit(&self) -> Vec<&ReconLineItem> {
+        self.uncleared_items
+            .iter()
+            .filter(|i| i.amount > Decimal::ZERO)
+            .collect()
+    }
+
+    pub fn outstanding_checks_and_withdrawals(&self) -> Vec<&ReconLineItem> {
+        self.uncleared_items
+            .iter()
+            .filter(|i| i.amount <= Decimal::ZERO)
+            .collect()
+    }
+
+    pub fn deposits_in_transit_total(&self) -> Decimal {
+        self.round(
+            self.uncleared_items
+                .iter()
+                .filter(|i| i.amount > Decimal::ZERO)
+                .map(|i| i.amount)
+                .sum(),
+        )
+    }
+
+    pub fn outstanding_checks_total(&self) -> Decimal {
+        self.round(
+            self.uncleared_items
+                .iter()
+                .filter(|i| i.amount <= Decimal::ZERO)
+                .map(|i| i.amount.abs())
+                .sum(),
+        )
+    }
+
     pub fn adjusted_register_balance(&self) -> Decimal {
         self.round(self.cleared_balance() + self.uncleared_net_total())
     }
@@ -150,6 +184,18 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
     let cleared_pay = data.cleared_payments_total();
     let cleared_bal = data.cleared_balance();
     let diff = data.reconciliation_difference();
+    let deposits_in_transit: Vec<ReconLineItem> = data
+        .deposits_in_transit()
+        .into_iter()
+        .cloned()
+        .collect();
+    let outstanding_checks: Vec<ReconLineItem> = data
+        .outstanding_checks_and_withdrawals()
+        .into_iter()
+        .cloned()
+        .collect();
+    let dit_total = data.deposits_in_transit_total();
+    let oc_total = data.outstanding_checks_total();
     let uncleared_net = data.uncleared_net_total();
     let missing_statement = data.notes.iter().any(|n| {
         let low = n.to_ascii_lowercase();
@@ -157,18 +203,37 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
             || low.contains("missing statement")
             || low.contains("missing_statement")
             || low.contains("not imported")
-    });
+    }) || (data.reconciled_date.is_none()
+        && data.cleared_deposits.is_empty()
+        && data.cleared_payments.is_empty()
+        && data.statement_beginning_balance.is_zero()
+        && data.statement_ending_balance.is_zero());
     let is_reconciled = data.reconciled_date.is_some() && !missing_statement && diff.is_zero();
 
     let fmt_ccy = |val: Decimal| format_recon_money(val, data.currency);
-    let diff_text = format!("Difference: {}", fmt_ccy(diff));
+    let diff_text = if missing_statement {
+        "N/A (No statement)".to_string()
+    } else {
+        format!("Difference: {}", fmt_ccy(diff))
+    };
 
     let (status_badge, status_style) = if is_reconciled {
         ("RECONCILED", BadgeStyle::Pass)
-    } else if missing_statement || !diff.is_zero() {
+    } else if missing_statement {
+        ("UNRECONCILED", BadgeStyle::Neutral)
+    } else if !diff.is_zero() {
         ("UNRECONCILED", BadgeStyle::Fail)
     } else {
         ("DRAFT — UNRECONCILED", BadgeStyle::Warn)
+    };
+    let diff_badge_style = if is_reconciled {
+        BadgeStyle::Pass
+    } else if missing_statement {
+        BadgeStyle::Neutral
+    } else if diff.is_zero() {
+        BadgeStyle::Warn
+    } else {
+        BadgeStyle::Fail
     };
     let subtitle = format!(
         "Account {} ({}) · Statement Period {} to {}",
@@ -184,20 +249,13 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
         &subtitle,
         &[
             (status_badge, status_style),
-            (
-                diff_text.as_str(),
-                if is_reconciled {
-                    BadgeStyle::Pass
-                } else {
-                    BadgeStyle::Fail
-                },
-            ),
+            (diff_text.as_str(), diff_badge_style),
         ],
         None,
         Some(&data.report_id),
     )?;
 
-    // Prominent Page 1 UNRECONCILED / DRAFT alert banner whenever the reconciliation is not finalized to $0.00.
+    // Prominent Page 1 status alert banner whenever the reconciliation is not finalized to $0.00.
     if !is_reconciled {
         let banner_h = 32.0;
         let cw = doc.content_width();
@@ -206,9 +264,9 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
         let y_bottom = y_top - banner_h;
         let (bg, border, heading) = if missing_statement {
             (
-                Color::from_rgb8(0xFE, 0xE2, 0xE2),
-                Color::from_rgb8(0x99, 0x1B, 0x1B),
-                "DRAFT — UNRECONCILED (NO BANK STATEMENT IMPORTED OR FINALIZED)",
+                Color::from_rgb8(0xF1, 0xF5, 0xF9),
+                Color::from_rgb8(0x47, 0x55, 0x69),
+                "DRAFT — UNRECONCILED (NO BANK STATEMENT IMPORTED)",
             )
         } else if !diff.is_zero() {
             (
@@ -224,7 +282,7 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
             )
         };
         let detail = if missing_statement {
-            "Import a bank statement or enter and finalize the statement ending balance to mark this period reconciled."
+            "Import a bank statement or enter and finalize the statement ending balance to reconcile this period."
                 .to_string()
         } else if !diff.is_zero() {
             format!(
@@ -244,6 +302,11 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
         doc.set_cursor_y(y_bottom - 8.0);
     }
 
+    let stmt_end_display = if missing_statement {
+        "N/A (No statement)".to_string()
+    } else {
+        fmt_ccy(data.statement_ending_balance)
+    };
     doc.draw_kv_strip(&[
         (
             "Account",
@@ -257,7 +320,7 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
             ),
         ),
         ("Beginning Balance", fmt_ccy(data.statement_beginning_balance)),
-        ("Ending Balance", fmt_ccy(data.statement_ending_balance)),
+        ("Ending Balance", stmt_end_display.clone()),
         ("Register Balance", fmt_ccy(data.register_balance)),
     ]);
 
@@ -268,6 +331,20 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
         TableColumn::new("Items", 70.0, Align::Right),
         TableColumn::new("Amount", 130.0, Align::Right),
     ];
+    let diff_row_badge = if is_reconciled {
+        CellContent::Badge("OK".into(), BadgeStyle::Pass)
+    } else if missing_statement {
+        CellContent::Badge("N/A".into(), BadgeStyle::Neutral)
+    } else if diff.is_zero() {
+        CellContent::Badge("DRAFT".into(), BadgeStyle::Warn)
+    } else {
+        CellContent::Badge("DIFF".into(), BadgeStyle::Fail)
+    };
+    let diff_row_amount = if missing_statement {
+        CellContent::Text("N/A (No statement)".into())
+    } else {
+        CellContent::Bold(fmt_ccy(diff))
+    };
     let sum_rows = vec![
         TableRow::new(vec![
             CellContent::Bold("Statement Beginning Balance".into()),
@@ -294,24 +371,36 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
         TableRow::new(vec![
             CellContent::Bold("Statement Ending Balance".into()),
             CellContent::Monospace("-".into()),
-            CellContent::Bold(fmt_ccy(data.statement_ending_balance)),
+            if missing_statement {
+                CellContent::Text(stmt_end_display)
+            } else {
+                CellContent::Bold(stmt_end_display)
+            },
         ]),
         TableRow::new(vec![
             CellContent::Bold("Reconciliation Difference (Cleared - Statement Ending)".into()),
-            CellContent::Badge(
-                if is_reconciled { "OK" } else { "DIFF" }.into(),
-                if is_reconciled {
-                    BadgeStyle::Pass
-                } else {
-                    BadgeStyle::Fail
-                },
-            ),
-            CellContent::Bold(fmt_ccy(diff)),
+            diff_row_badge,
+            diff_row_amount,
         ]),
         TableRow::new(vec![
-            CellContent::Text("Uncleared / Outstanding Book Items (Net)".into()),
+            CellContent::Text("Plus: Deposits in Transit (Uncleared Inflows)".into()),
+            CellContent::Monospace(deposits_in_transit.len().to_string()),
+            CellContent::Monospace(fmt_ccy(dit_total)),
+        ]),
+        TableRow::new(vec![
+            CellContent::Text("Less: Outstanding Checks & Withdrawals (Uncleared Outflows)".into()),
+            CellContent::Monospace(outstanding_checks.len().to_string()),
+            CellContent::Monospace(fmt_ccy(-oc_total)),
+        ]),
+        TableRow::new(vec![
+            CellContent::Text("Net Uncleared Book Items (Deposits in Transit - Outstanding Checks)".into()),
             CellContent::Monospace(data.uncleared_items.len().to_string()),
             CellContent::Monospace(fmt_ccy(uncleared_net)),
+        ]),
+        TableRow::new(vec![
+            CellContent::Bold("Adjusted Book Balance (Cleared + Net Uncleared)".into()),
+            CellContent::Monospace("-".into()),
+            CellContent::Bold(fmt_ccy(data.adjusted_register_balance())),
         ]),
         TableRow::new(vec![
             CellContent::Bold("Register Balance (GL Book Balance as of Period End)".into()),
@@ -327,7 +416,13 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
         data.cleared_deposits.len(),
         fmt_ccy(cleared_dep)
     ));
-    draw_recon_items_table(&mut doc, &data.cleared_deposits, data.currency, "No cleared deposits in period.");
+    draw_recon_items_table(
+        &mut doc,
+        &data.cleared_deposits,
+        data.currency,
+        "No cleared deposits in period.",
+        None,
+    );
 
     // 3. Cleared Checks & Payments.
     doc.draw_section_heading(&format!(
@@ -335,24 +430,49 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
         data.cleared_payments.len(),
         fmt_ccy(-cleared_pay)
     ));
-    draw_recon_items_table(&mut doc, &data.cleared_payments, data.currency, "No cleared payments in period.");
+    draw_recon_items_table(
+        &mut doc,
+        &data.cleared_payments,
+        data.currency,
+        "No cleared payments in period.",
+        None,
+    );
 
-    // 4. Uncleared / Outstanding Items.
+    // 4. Deposits in Transit (positive uncleared inflows).
     doc.draw_section_heading(&format!(
-        "Uncleared / Outstanding Items as of {} ({} items · {})",
+        "Deposits in Transit as of {} ({} items · {})",
         data.statement_period_end,
-        data.uncleared_items.len(),
-        fmt_ccy(uncleared_net)
+        deposits_in_transit.len(),
+        fmt_ccy(dit_total)
     ));
     draw_recon_items_table(
         &mut doc,
-        &data.uncleared_items,
+        &deposits_in_transit,
         data.currency,
-        "No uncleared / outstanding items as of statement cutoff.",
+        "No deposits in transit as of statement cutoff.",
+        Some(("Subtotal — Deposits in Transit", dit_total)),
     );
 
-    // 5. CPA Verification & Sign-Off Block.
-    let mut callout_lines = vec![
+    // 5. Outstanding Checks & Withdrawals (negative uncleared outflows).
+    doc.draw_section_heading(&format!(
+        "Outstanding Checks & Withdrawals as of {} ({} items · {})",
+        data.statement_period_end,
+        outstanding_checks.len(),
+        fmt_ccy(-oc_total)
+    ));
+    draw_recon_items_table(
+        &mut doc,
+        &outstanding_checks,
+        data.currency,
+        "No outstanding checks or withdrawals as of statement cutoff.",
+        Some(("Subtotal — Outstanding Checks & Withdrawals", -oc_total)),
+    );
+
+    // 6. CPA Verification & Sign-Off Block.
+    let status_summary_line = if missing_statement {
+        "Difference: N/A (No statement) — No bank statement imported for this period; book activity is listed below."
+            .to_string()
+    } else {
         format!(
             "{} — Cleared Balance {} vs. Statement Ending Balance {} ({}).",
             diff_text,
@@ -363,9 +483,15 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
             } else {
                 "Investigation required before closing period"
             }
-        ),
+        )
+    };
+    let mut callout_lines = vec![
+        status_summary_line,
         format!(
-            "Adjusted Book Balance (Cleared + Uncleared): {} | GL Register Balance: {}",
+            "Net Reconciliation Math: Cleared {} + Deposits in Transit {} - Outstanding Checks {} = Adjusted Book {} | GL Register: {}",
+            fmt_ccy(cleared_bal),
+            fmt_ccy(dit_total),
+            fmt_ccy(oc_total),
             fmt_ccy(data.adjusted_register_balance()),
             fmt_ccy(data.register_balance)
         ),
@@ -390,6 +516,7 @@ fn draw_recon_items_table(
     items: &[ReconLineItem],
     currency: Currency,
     empty_label: &str,
+    subtotal_row: Option<(&str, Decimal)>,
 ) {
     let cols = vec![
         TableColumn::new("Date", 74.0, Align::Left),
@@ -398,7 +525,7 @@ fn draw_recon_items_table(
         TableColumn::new("Payee / Description", 216.0, Align::Left),
         TableColumn::new("Amount", 92.0, Align::Right),
     ];
-    let rows: Vec<TableRow> = if items.is_empty() {
+    let mut rows: Vec<TableRow> = if items.is_empty() {
         vec![TableRow::texts(["-", "-", "-", empty_label, "-"])]
     } else {
         items
@@ -427,6 +554,17 @@ fn draw_recon_items_table(
             })
             .collect()
     };
+    if !items.is_empty()
+        && let Some((label, subtotal)) = subtotal_row
+    {
+        rows.push(TableRow::new(vec![
+            CellContent::Text(String::new()),
+            CellContent::Text(String::new()),
+            CellContent::Text(String::new()),
+            CellContent::Bold(label.to_string()),
+            CellContent::Bold(format_recon_money(subtotal, currency)),
+        ]));
+    }
     doc.draw_table(&cols, &rows);
 }
 
@@ -447,5 +585,103 @@ fn format_recon_money(amount: Decimal, currency: Currency) -> String {
         format!("-{abs_fmt} {currency}")
     } else {
         format!("{abs_fmt} {currency}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::read::ZlibDecoder;
+    use std::io::Read;
+
+    fn decompress_pdf_text(pdf: &[u8]) -> String {
+        let mut text = String::new();
+        let mut pos = 0usize;
+        while let Some(rel) = pdf[pos..].windows(6).position(|w| w == b"stream") {
+            let st = pos + rel + 6;
+            let data_start = if pdf.get(st) == Some(&b'\r') && pdf.get(st + 1) == Some(&b'\n') {
+                st + 2
+            } else if matches!(pdf.get(st), Some(b'\n' | b'\r')) {
+                st + 1
+            } else {
+                pos = st;
+                continue;
+            };
+            let Some(end_rel) = pdf[data_start..]
+                .windows(9)
+                .position(|w| w == b"endstream")
+            else {
+                break;
+            };
+            let mut chunk = &pdf[data_start..data_start + end_rel];
+            if chunk.ends_with(b"\r\n") {
+                chunk = &chunk[..chunk.len() - 2];
+            } else if chunk.ends_with(b"\n") || chunk.ends_with(b"\r") {
+                chunk = &chunk[..chunk.len() - 1];
+            }
+            let mut dec = ZlibDecoder::new(chunk);
+            let mut buf = Vec::new();
+            if dec.read_to_end(&mut buf).is_ok() {
+                text.push_str(&String::from_utf8_lossy(&buf));
+            }
+            pos = data_start + end_rel + 9;
+        }
+        text
+    }
+
+    #[test]
+    fn missing_statement_draft_shows_neutral_na_and_splits_deposits_in_transit_from_outstanding_checks()
+    {
+        let doc = BankReconPdfDoc {
+            report_id: "RECON-1100-2025-12".into(),
+            branding: CompanyBranding::minimal("Callahan Creek Farms LLC"),
+            account_code: "1100".into(),
+            account_name: "Farm Checking".into(),
+            statement_period_start: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+            statement_period_end: NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+            currency: Currency::USD,
+            statement_beginning_balance: Decimal::ZERO,
+            statement_ending_balance: Decimal::ZERO,
+            cleared_deposits: vec![],
+            cleared_payments: vec![],
+            uncleared_items: vec![
+                ReconLineItem {
+                    date: NaiveDate::from_ymd_opt(2025, 12, 30).unwrap(),
+                    reference: "DEP-901".into(),
+                    payee_or_description: "ADM Grain Deposit".into(),
+                    amount: "18500.00".parse().unwrap(),
+                    check_number: None,
+                },
+                ReconLineItem {
+                    date: NaiveDate::from_ymd_opt(2025, 12, 29).unwrap(),
+                    reference: "CHK-2099".into(),
+                    payee_or_description: "Van Wall Equipment".into(),
+                    amount: "-1250.00".parse().unwrap(),
+                    check_number: Some("2099".into()),
+                },
+            ],
+            register_balance: "17250.00".parse().unwrap(),
+            prepared_by: Some("Jerry Callahan".into()),
+            reviewed_by: None,
+            reconciled_date: None,
+            notes: vec!["No bank statement was imported for this account through the cutoff date.".into()],
+            page_size_a4: false,
+        };
+
+        assert_eq!(doc.deposits_in_transit().len(), 1);
+        assert_eq!(doc.outstanding_checks_and_withdrawals().len(), 1);
+        assert_eq!(doc.deposits_in_transit_total(), "18500.00".parse::<Decimal>().unwrap());
+        assert_eq!(doc.outstanding_checks_total(), "1250.00".parse::<Decimal>().unwrap());
+        assert_eq!(doc.uncleared_net_total(), "17250.00".parse::<Decimal>().unwrap());
+
+        let pdf = render_bank_recon_pdf(&doc).expect("render missing statement bank recon");
+        let text = decompress_pdf_text(&pdf);
+        assert!(text.contains("N/A \\(No statement\\)"), "{text}");
+        assert!(!text.contains("(DIFF) Tj"), "{text}");
+        assert!(text.contains("Deposits in Transit"));
+        assert!(text.contains("Outstanding Checks & Withdrawals"));
+        assert!(text.contains("Subtotal"));
+        assert!(text.contains("ADM Grain Deposit"));
+        assert!(text.contains("Van Wall Equipment"));
     }
 }
