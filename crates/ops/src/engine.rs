@@ -236,6 +236,14 @@ struct WoComponentsUpdatedPayload {
     components_replaced: Option<bool>,
 }
 
+fn parse_payload_decimal(v: Option<&serde_json::Value>) -> Option<Decimal> {
+    match v? {
+        serde_json::Value::String(s) => s.trim().parse::<Decimal>().ok(),
+        serde_json::Value::Number(n) => n.to_string().parse::<Decimal>().ok(),
+        _ => None,
+    }
+}
+
 struct StagedKitIssue {
     issued_records: Vec<IssuedComponentRecord>,
     total_tx: Decimal,
@@ -2964,6 +2972,7 @@ impl OpsEngine {
         let mut replayed_sub_wip: BTreeMap<WorkOrderId, Decimal> = BTreeMap::new();
         let mut replayed_quotes: BTreeMap<WorkOrderId, (Decimal, Option<Decimal>)> =
             BTreeMap::new();
+        let mut last_components_update_writer: BTreeMap<WorkOrderId, String> = BTreeMap::new();
         let mut replayed_journal_seq: u64 = 0;
 
         for ev in &events {
@@ -2971,6 +2980,9 @@ impl OpsEngine {
                 && &ev.company != co
             {
                 continue;
+            }
+            if ev.event_type != "wo.components_updated" && ev.event_type != "wo.split" {
+                last_components_update_writer.remove(&WorkOrderId::new(&ev.aggregate_id));
             }
             match ev.event_type.as_str() {
                 "wo.created" => {
@@ -3471,6 +3483,58 @@ impl OpsEngine {
                             });
                         }
                         o.reservations = next_reservations;
+                        last_components_update_writer.insert(o.id.clone(), ev.writer_id.clone());
+                    }
+                }
+                "wo.split" => {
+                    let Some(parent_new_qty) =
+                        parse_payload_decimal(ev.payload.get("parent_new_qty"))
+                    else {
+                        continue;
+                    };
+                    if parent_new_qty <= Decimal::ZERO {
+                        continue;
+                    }
+                    let wo_id = ev
+                        .payload
+                        .get("parent_work_order_id")
+                        .or_else(|| ev.payload.get("work_order_id"))
+                        .and_then(|v| v.as_str())
+                        .map(WorkOrderId::new)
+                        .unwrap_or_else(|| WorkOrderId::new(&ev.aggregate_id));
+                    if wo_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
+                    if let Some(o) = replayed_orders.get_mut(&wo_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
+                        let components_already_updated = last_components_update_writer
+                            .remove(&o.id)
+                            .is_some_and(|w| w == ev.writer_id);
+                        let old_planned = o.planned_qty.value;
+                        if !components_already_updated && parent_new_qty < old_planned {
+                            let old_remaining =
+                                (old_planned - o.completed_qty).max(Decimal::ZERO);
+                            let new_remaining =
+                                (parent_new_qty - o.completed_qty).max(Decimal::ZERO);
+                            if old_remaining > Decimal::ZERO {
+                                for res in &mut o.reservations {
+                                    let unissued = (res.required_qty.value - res.issued_qty)
+                                        .max(Decimal::ZERO);
+                                    if unissued > Decimal::ZERO {
+                                        let scaled_unissued =
+                                            (unissued * new_remaining / old_remaining)
+                                                .round_dp(4)
+                                                .normalize();
+                                        res.required_qty.value = (res.issued_qty + scaled_unissued)
+                                            .round_dp(4)
+                                            .normalize();
+                                    }
+                                }
+                            }
+                        }
+                        o.planned_qty.value = parent_new_qty.normalize();
                     }
                 }
                 "wo.eco_hold_placed" => {
@@ -3583,5 +3647,255 @@ impl OpsEngine {
                 lines.push(l);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bomcad_erp_core::{
+        Actor, BusinessCalendar, CompanyCode, Currency, EventEnvelope, EventStore,
+        InMemoryEventStore, PartId, PlantId, Qty, Revision, StorageLocation, Unit,
+    };
+    use chrono::NaiveDate;
+    use rust_decimal::Decimal;
+    use serde_json::json;
+
+    use crate::routing::{Routing, RoutingId, RoutingOperation};
+    use crate::work_center::{WorkCenter, WorkCenterId, WorkCenterKind};
+    use crate::work_order::{ComponentReservation, WorkOrderId, WorkOrderStatus};
+
+    use super::{CompleteOrderInput, CreateWorkOrderInput, OpsEngine};
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    fn setup_split_engine() -> OpsEngine {
+        let cal = BusinessCalendar::for_country("US", 2026);
+        let mut engine = OpsEngine::new("test-split");
+        engine
+            .register_work_center(
+                WorkCenter::new(
+                    "WC-MILL-01",
+                    "US-01",
+                    "CNC Mill Bay 1",
+                    WorkCenterKind::Printer3d,
+                    480,
+                    Decimal::from(50),
+                    Decimal::from(25),
+                    cal,
+                )
+                .with_currency(Currency::USD),
+            )
+            .unwrap();
+        engine
+            .register_routing(Routing {
+                id: RoutingId::new("RTG-BRKT-A"),
+                part_id: PartId::new("BRKT-100"),
+                revision: Revision::new("A"),
+                plant: PlantId::new("US-01"),
+                operations: vec![RoutingOperation {
+                    seq: 10,
+                    work_center_id: WorkCenterId::new("WC-MILL-01"),
+                    description: "Machine bracket".into(),
+                    setup_minutes: Decimal::from(15),
+                    run_minutes_per_unit: Decimal::from(30),
+                    queue_minutes: Decimal::ZERO,
+                    linked_plate_or_guide: None,
+                }],
+            })
+            .unwrap();
+        engine
+    }
+
+    #[test]
+    fn replay_wo_split_updates_parent_planned_qty_and_completes_cleanly() {
+        let mut engine = setup_split_engine();
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("austin");
+        let company = CompanyCode::new("US01");
+        let plant = PlantId::new("US-01");
+        let wo_id = WorkOrderId::new("WO-SPLIT-100");
+
+        engine
+            .create_work_order(
+                &store,
+                &admin,
+                CreateWorkOrderInput {
+                    id: wo_id.clone(),
+                    company: company.clone(),
+                    plant: plant.clone(),
+                    part_id: PartId::new("BRKT-100"),
+                    revision: Revision::new("A"),
+                    planned_qty: Qty::each(10),
+                    routing_id: RoutingId::new("RTG-BRKT-A"),
+                    wbs_id: None,
+                    currency: Currency::USD,
+                    functional_currency: Currency::USD,
+                    fx_rate: Decimal::ONE,
+                    standard_unit_cost: Some(Decimal::from(40)),
+                    planned_start: d(2026, 6, 1),
+                    planned_due: d(2026, 6, 5),
+                    git_commit: None,
+                    reservations: vec![ComponentReservation {
+                        part_id: PartId::new("AL-6061-BAR"),
+                        required_qty: Qty::new(Decimal::from(20), Unit::Ea),
+                        issued_qty: Decimal::ZERO,
+                        unit_standard_cost: Decimal::from(5),
+                        storage_location: StorageLocation::new("MAIN"),
+                        backflush: true,
+                    }],
+                },
+            )
+            .unwrap();
+        engine
+            .release_work_order(&store, &admin, &wo_id, d(2026, 6, 1))
+            .unwrap();
+
+        // Append `wo.split` event matching `post_ops_split_work_order` payload (`10 -> 6 + 4`).
+        let split_ev = EventEnvelope::new(
+            company.clone(),
+            Some(plant.clone()),
+            &admin.id,
+            "v2-ops-split",
+            "wo",
+            wo_id.as_str(),
+            "wo.split",
+            json!({
+                "parent_work_order_id": wo_id.as_str(),
+                "child_work_order_id": "WO-SPLIT-100-S1",
+                "original_qty": "10",
+                "parent_new_qty": "6",
+                "split_qty": "4",
+                "reason": "Rush partial batch",
+            }),
+        );
+        store.append(&[split_ev]).unwrap();
+
+        let mut replayed = setup_split_engine();
+        replayed
+            .replay_orders_from_store(&store, Some(&company))
+            .unwrap();
+
+        let parent = replayed.work_order(&wo_id).expect("parent WO replayed");
+        assert_eq!(parent.planned_qty.value, Decimal::from(6));
+        assert_eq!(
+            replayed.remaining_good_qty_to_deliver(&wo_id),
+            Decimal::from(6)
+        );
+        // Standalone `wo.split` without `wo.components_updated` proportionally scales unissued reservations (20 -> 12).
+        assert_eq!(parent.reservations[0].required_qty.value, Decimal::from(12));
+
+        // Completing parent for the remaining 6 units cleanly transitions to `Completed` with 0 remaining.
+        let completed = replayed
+            .complete_order(
+                &store,
+                &admin,
+                &wo_id,
+                CompleteOrderInput {
+                    good_qty: Decimal::from(6),
+                    completion_date: d(2026, 6, 4),
+                    backflush_remaining: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(completed.order.status, WorkOrderStatus::Completed);
+        assert_eq!(completed.order.completed_qty, Decimal::from(6));
+        assert_eq!(
+            replayed.remaining_good_qty_to_deliver(&wo_id),
+            Decimal::ZERO
+        );
+    }
+
+    #[test]
+    fn replay_wo_split_is_idempotent_with_preceding_wo_components_updated() {
+        let mut engine = setup_split_engine();
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("austin");
+        let company = CompanyCode::new("US01");
+        let plant = PlantId::new("US-01");
+        let wo_id = WorkOrderId::new("WO-SPLIT-200");
+
+        engine
+            .create_work_order(
+                &store,
+                &admin,
+                CreateWorkOrderInput {
+                    id: wo_id.clone(),
+                    company: company.clone(),
+                    plant: plant.clone(),
+                    part_id: PartId::new("BRKT-100"),
+                    revision: Revision::new("A"),
+                    planned_qty: Qty::each(10),
+                    routing_id: RoutingId::new("RTG-BRKT-A"),
+                    wbs_id: None,
+                    currency: Currency::USD,
+                    functional_currency: Currency::USD,
+                    fx_rate: Decimal::ONE,
+                    standard_unit_cost: Some(Decimal::from(40)),
+                    planned_start: d(2026, 6, 1),
+                    planned_due: d(2026, 6, 5),
+                    git_commit: None,
+                    reservations: vec![ComponentReservation {
+                        part_id: PartId::new("AL-6061-BAR"),
+                        required_qty: Qty::new(Decimal::from(20), Unit::Ea),
+                        issued_qty: Decimal::ZERO,
+                        unit_standard_cost: Decimal::from(5),
+                        storage_location: StorageLocation::new("MAIN"),
+                        backflush: false,
+                    }],
+                },
+            )
+            .unwrap();
+
+        // Exact event sequence emitted by `post_ops_split_work_order`:
+        // `wo.components_updated` (already scaled to 12) followed by `wo.split` (`parent_new_qty = 6`).
+        let comps_ev = EventEnvelope::new(
+            company.clone(),
+            Some(plant.clone()),
+            &admin.id,
+            "v2-ops-split",
+            "wo",
+            wo_id.as_str(),
+            "wo.components_updated",
+            json!({
+                "work_order_id": wo_id.as_str(),
+                "components_replaced": true,
+                "components": [{
+                    "part_id": "AL-6061-BAR",
+                    "qty_required": "12",
+                    "qty_issued": "0",
+                    "unit": "ea"
+                }]
+            }),
+        );
+        let split_ev = EventEnvelope::new(
+            company.clone(),
+            Some(plant.clone()),
+            &admin.id,
+            "v2-ops-split",
+            "wo",
+            wo_id.as_str(),
+            "wo.split",
+            json!({
+                "parent_work_order_id": wo_id.as_str(),
+                "child_work_order_id": "WO-SPLIT-200-S1",
+                "original_qty": "10",
+                "parent_new_qty": "6",
+                "split_qty": "4",
+                "reason": "Rush split",
+            }),
+        );
+        store.append(&[comps_ev, split_ev]).unwrap();
+
+        let mut replayed = setup_split_engine();
+        replayed
+            .replay_orders_from_store(&store, Some(&company))
+            .unwrap();
+
+        let parent = replayed.work_order(&wo_id).expect("parent WO replayed");
+        assert_eq!(parent.planned_qty.value, Decimal::from(6));
+        // Must NOT double-scale 12 down to 7.2!
+        assert_eq!(parent.reservations[0].required_qty.value, Decimal::from(12));
     }
 }

@@ -3181,6 +3181,12 @@ fn is_engineering_block_text(text: &str) -> bool {
 }
 
 fn is_engineering_block_release(payload: &Value, live_delivery_block: Option<&str>) -> bool {
+    // When a live delivery_block is persisted on the Sales Order in SQLite, classify
+    // Engineering vs Finance STRICTLY from the live DB value so caller-supplied payload
+    // fields can never reclassify a Finance/commercial block as Engineering.
+    if let Some(live) = live_delivery_block.map(str::trim).filter(|s| !s.is_empty()) {
+        return is_engineering_block_text(live);
+    }
     if payload
         .get("is_engineering_block")
         .and_then(Value::as_bool)
@@ -3202,11 +3208,6 @@ fn is_engineering_block_release(payload: &Value, live_delivery_block: Option<&st
     }
     if let Some(code) = get_opt_str(payload, &["delivery_block_code", "delivery_block"])
         && is_engineering_block_text(code)
-    {
-        return true;
-    }
-    if let Some(live) = live_delivery_block
-        && is_engineering_block_text(live)
     {
         return true;
     }
@@ -4679,6 +4680,22 @@ impl ProposalBus {
         actor: &Actor,
         sign_off: ActionSignOff,
     ) -> ErpResult<ProposalRecord> {
+        if let Some(prop) = self.proposals.get(proposal_id)
+            && ProposalKind::parse(&prop.kind) == Some(ProposalKind::BlockRelease)
+            && let Some(so_id) =
+                get_opt_str(&prop.payload, &["sales_order_id", "so_id", "order_id"])
+            && let Ok(Some(stored)) =
+                db.with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, so_id))
+        {
+            verify_governed_sales_release_authority(
+                actor,
+                ProposalKind::BlockRelease,
+                &prop.payload,
+                &prop.company,
+                stored.data.delivery_block.as_deref(),
+                "proposal_execute",
+            )?;
+        }
         let writer = self.writer_id.clone();
         self.execute_with(db, proposal_id, actor, |prop| {
             execute_bus_proposal_on_tenant(prop, actor, db, ws, sign_off, &writer)
@@ -8112,6 +8129,7 @@ fn execute_bus_proposal_internal(
                     drafted_by: Some(proposal.proposed_by.clone()),
                     rejected_reason: None,
                     changes_requested_note: None,
+                    created_at: Some(now_rfc.clone()),
                 };
                 let mut eco_row = EcoRow {
                     eco_id: eco_id.clone(),
@@ -8681,6 +8699,17 @@ fn execute_bus_proposal_internal(
                         stored.data.delivery_block.as_deref(),
                         "block_release",
                     )?;
+                    let live_is_eng = is_engineering_block_release(
+                        p,
+                        stored.data.delivery_block.as_deref(),
+                    );
+                    let audit_department = if clear_billing {
+                        "Finance".to_string()
+                    } else if clear_delivery && !live_is_eng {
+                        "Finance".to_string()
+                    } else {
+                        department.clone()
+                    };
                     let mut rec = stored.data;
                     so_plant = Some(rec.plant_id.clone());
                     prev_delivery = rec.delivery_block.clone();
@@ -8735,7 +8764,7 @@ fn execute_bus_proposal_internal(
                         id: note_id.clone(),
                         created_at: Utc::now().to_rfc3339(),
                         author: actor_label.clone(),
-                        department: Some(department.clone()),
+                        department: Some(audit_department),
                         kind: "note".to_string(),
                         body: audit_body.clone(),
                         resolved: true,
@@ -10645,7 +10674,6 @@ mod tests {
     #[test]
     fn eco_proposal_persists_canonical_eco_record_and_credit_block_releases_mutate_so() {
         use bomcad_erp_core::CustomerId;
-        use bomcad_master::{SalesOrderLineRecord, SalesOrderStatus};
 
         let db = TenantDb::open_in_memory().expect("open TenantDb");
         let co = CompanyCode::new("US01");
@@ -10674,8 +10702,8 @@ mod tests {
                     payment_terms_days: 30,
                     bill_to: None,
                     ship_to: None,
-                    status: SalesOrderStatus::Confirmed,
-                    lines: vec![SalesOrderLineRecord {
+                    status: bomcad_master::SalesOrderStatus::Confirmed,
+                    lines: vec![bomcad_master::SalesOrderLineRecord {
                         line_no: 1,
                         item_id: PartId::new("DRIFT-V1"),
                         description: "DriftSense".into(),
@@ -10847,7 +10875,6 @@ mod tests {
 
     #[test]
     fn block_and_credit_release_rbac_forbids_sales_rep_and_unblocks_engineer_on_eng_delivery_block() {
-        use bomcad_master::{SalesOrderLineRecord, SalesOrderStatus};
 
         let db = TenantDb::open_in_memory().expect("in-memory tenant db");
         let co = CompanyCode::new("US01");
@@ -10899,8 +10926,8 @@ mod tests {
                     payment_terms_days: 30,
                     bill_to: None,
                     ship_to: None,
-                    status: SalesOrderStatus::Confirmed,
-                    lines: vec![SalesOrderLineRecord {
+                    status: bomcad_master::SalesOrderStatus::Confirmed,
+                    lines: vec![bomcad_master::SalesOrderLineRecord {
                         line_no: 1,
                         item_id: PartId::new("VALVE-X1"),
                         description: "Hydraulic Valve".into(),
@@ -11170,5 +11197,154 @@ mod tests {
         assert_eq!(so_final.billing_block, None);
         assert_eq!(so_final.credit_status.as_deref(), Some("released"));
         assert_eq!(so_final.notes.len(), 4);
+    }
+
+    #[test]
+    fn live_finance_delivery_block_cannot_be_reclassified_by_spoofed_payload_or_review_text() {
+        // Part B: "Credit Review", "Finance Review", "AR Review", "Revenue Hold" stay Finance blocks
+        assert!(!is_engineering_block_text("Credit Review"));
+        assert!(!is_engineering_block_text("Finance Review"));
+        assert!(!is_engineering_block_text("AR Review"));
+        assert!(!is_engineering_block_text("Revenue Hold"));
+        assert!(!is_engineering_block_text("01 Credit Hold"));
+        assert!(is_engineering_block_text("02"));
+        assert!(is_engineering_block_text("02 - Engineering Hold"));
+        assert!(is_engineering_block_text("ECO pending"));
+        assert!(is_engineering_block_text("CAD drawing hold"));
+
+        // Part A: Spoofed engineering hints in payload MUST NOT reclassify a live Finance block
+        let spoofed_payload = json!({
+            "sales_order_id": "SO-FIN-SPOOF-01",
+            "block_kind": "delivery",
+            "block_scope": "engineering",
+            "is_engineering_block": true,
+            "department": "Engineering",
+            "delivery_block_code": "02",
+        });
+        assert!(
+            !is_engineering_block_release(&spoofed_payload, Some("01 Credit Hold")),
+            "live '01 Credit Hold' must NEVER be reclassified as Engineering by spoofed payload"
+        );
+        assert!(
+            !is_engineering_block_release(&spoofed_payload, Some("Credit Review")),
+            "live 'Credit Review' must NEVER be reclassified as Engineering by spoofed payload"
+        );
+        assert!(
+            is_engineering_block_release(&spoofed_payload, Some("02")),
+            "live '02' remains Engineering"
+        );
+
+        // End-to-end execution guard: Engineer CANNOT execute a spoofed engineering BlockRelease
+        // against a persisted order carrying live delivery_block = "01 Credit Hold".
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = TenantDb::open(dir.path().join("workspace.sqlite")).expect("open tenant db");
+        let co = CompanyCode::from("US01");
+        let plant = PlantId::new("P100");
+        let sales_rep = Actor {
+            id: "shari-sales".into(),
+            display_name: "Shari Sales".into(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: vec![co.clone()],
+            allowed_plants: vec![plant.clone()],
+        };
+        let eng = Actor {
+            id: "kelly-eng".into(),
+            display_name: "Kelly Engineer".into(),
+            roles: vec![Role::Engineer],
+            allowed_companies: vec![co.clone()],
+            allowed_plants: vec![plant.clone()],
+        };
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &SalesOrderRecord {
+                    id: "SO-FIN-SPOOF-01".into(),
+                    company: co.clone(),
+                    plant_id: plant.clone(),
+                    customer_id: bomcad_erp_core::CustomerId::new("CUST-1"),
+                    customer_po: Some("PO-FIN-01".into()),
+                    order_date: NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+                    requested_date: Some(NaiveDate::from_ymd_opt(2026, 6, 15).unwrap()),
+                    currency: Currency::USD,
+                    payment_terms_days: 30,
+                    bill_to: None,
+                    ship_to: None,
+                    status: bomcad_master::SalesOrderStatus::Confirmed,
+                    lines: vec![bomcad_master::SalesOrderLineRecord {
+                        line_no: 1,
+                        item_id: PartId::new("VALVE-X1"),
+                        description: "Hydraulic Valve".into(),
+                        qty_ordered: Decimal::from(2),
+                        qty_shipped: Decimal::ZERO,
+                        unit: Unit::Ea,
+                        unit_price: Decimal::from(500),
+                        requested_date: None,
+                        wbs_id: None,
+                        configuration_json: None,
+                        configured_sku: None,
+                        configured_file_id: None,
+                        is_configured_mto: false,
+                        configured_bom_json: None,
+                        configured_routing_json: None,
+                    }],
+                    delivery_block: Some("01 Credit Hold".into()),
+                    billing_block: None,
+                    credit_status: Some("ok".into()),
+                    partners: None,
+                    notes: Vec::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed SO-FIN-SPOOF-01");
+
+        let mut bus = ProposalBus::new();
+        let ctx = VerificationContext::default();
+        let spoofed = bus
+            .propose(
+                &db,
+                &sales_rep,
+                StageProposalRequest {
+                    id: None,
+                    area: WorkspaceArea::Operations,
+                    kind: "block_release".into(),
+                    company: co.clone(),
+                    plant: Some(plant.clone()),
+                    title: "Spoofed engineering release on Finance block".into(),
+                    summary: "Trying to bypass Finance on 01 Credit Hold".into(),
+                    source: ProposalSource::Human,
+                    required_roles: vec![],
+                    payload: spoofed_payload,
+                    tenant_slug: None,
+                },
+                &ctx,
+            )
+            .expect("stage spoofed proposal");
+        bus.approve(&db, &spoofed.id, &eng, Some("Attempting eng approval".into()))
+            .expect("approve without live db lookup");
+
+        let exec_err = bus
+            .execute_on_tenant(
+                &db,
+                None,
+                &spoofed.id,
+                &eng,
+                ActionSignOff::owner_confirmed(&eng.id),
+            )
+            .expect_err("Engineer MUST be blocked from executing against live Finance delivery block");
+        assert!(matches!(exec_err, ErpError::Unauthorized { .. }));
+
+        let persisted = db
+            .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, "SO-FIN-SPOOF-01"))
+            .expect("read SO")
+            .expect("SO exists")
+            .data;
+        assert_eq!(
+            persisted.delivery_block.as_deref(),
+            Some("01 Credit Hold"),
+            "live Finance delivery block must stay intact in SQLite"
+        );
     }
 }

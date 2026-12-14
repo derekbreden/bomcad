@@ -595,6 +595,20 @@ pub fn create_purchase_order(
     create_purchase_order_v3(ws, req.into().into())
 }
 
+fn is_po_blocked_material_status(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let norm_full = trimmed.to_ascii_lowercase();
+    let leading_code = trimmed
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '—' || c == ':')
+        .next()
+        .unwrap_or("")
+        .trim();
+    matches!(leading_code, "01" | "04")
+        || matches!(norm_full.as_str(), "obsolete" | "blocked")
+        || norm_full.contains("blocked for proc")
+        || norm_full.contains("procurement block")
+}
+
 /// Extended v3 Purchase Order creation supporting explicit optional `expected_date`.
 pub fn create_purchase_order_v3(
     ws: &BooksWorkspace,
@@ -702,26 +716,28 @@ pub fn create_purchase_order_v3(
                         .material_status
                         .as_deref()
                         .map(str::trim)
-                        .filter(|s| matches!(*s, "01" | "04"));
+                        .filter(|s| is_po_blocked_material_status(s));
                     let plant_status = default_plant_id
                         .as_deref()
                         .and_then(|pl| item.plant_mrp.get(pl))
                         .and_then(|pm| pm.material_status.as_deref())
                         .map(str::trim)
-                        .filter(|s| matches!(*s, "01" | "04"))
+                        .filter(|s| is_po_blocked_material_status(s))
                         .or_else(|| {
                             item.plant_mrp.values().find_map(|pm| {
                                 pm.material_status
                                     .as_deref()
                                     .map(str::trim)
-                                    .filter(|s| matches!(*s, "01" | "04"))
+                                    .filter(|s| is_po_blocked_material_status(s))
                             })
                         });
 
                     if let Some(code) = item_status.or(plant_status) {
-                        let desc = match code {
+                        let desc = match code.trim().to_ascii_lowercase().as_str() {
                             "01" => "01 (Blocked for procurement / warehouse)",
                             "04" => "04 (Blocked for all procurement & production)",
+                            "obsolete" => "obsolete (Discontinued / blocked for procurement)",
+                            "blocked" => "blocked (Blocked for procurement)",
                             _ => code,
                         };
                         return Err(ErpError::Validation(format!(
@@ -790,54 +806,34 @@ fn sync_po_to_master(
     let Some(tenant_db) = ws.tenant_db() else {
         return;
     };
-    let status = match po.status.as_str() {
-        "draft" => PurchaseOrderStatus::Draft,
-        "received" => PurchaseOrderStatus::Received,
-        "partially_received" => PurchaseOrderStatus::PartiallyReceived,
-        "closed" => PurchaseOrderStatus::Closed,
-        "cancelled" => PurchaseOrderStatus::Cancelled,
-        _ => PurchaseOrderStatus::Issued,
-    };
     let _ = tenant_db.with_writer_tx(|tx| {
         if let Some(existing) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.po_id)? {
             let mut updated = existing.data;
+            let mut changed = false;
             if let Some(exp) = expected_date {
                 if updated.expected_date.is_none() {
                     updated.expected_date = Some(exp);
+                    changed = true;
                 }
                 for ml in &mut updated.lines {
                     if ml.vendor_promise_date.is_none() {
                         ml.vendor_promise_date = Some(exp);
+                        changed = true;
                     }
                 }
             }
-            if po.lines.is_empty() {
-                if let Some(ml) = updated.lines.iter_mut().find(|l| l.item_id == po.part_id) {
-                    ml.qty_received = ml.qty_received.max(po.received_qty);
-                }
-            } else {
-                for bl in &po.lines {
-                    if let Some(ml) = updated
-                        .lines
-                        .iter_mut()
-                        .find(|l| l.line_no == bl.line_no || l.item_id == bl.part_id)
-                    {
-                        ml.qty_received = ml.qty_received.max(bl.received_qty);
-                    }
-                }
+            if changed {
+                let _ = MasterStore::update(tx, &updated, existing.version)?;
             }
-            let all_received = !updated.lines.is_empty()
-                && updated.lines.iter().all(|l| l.qty_received >= l.qty_ordered);
-            let any_received = updated.lines.iter().any(|l| l.qty_received > Decimal::ZERO);
-            updated.status = if all_received || status == PurchaseOrderStatus::Received {
-                PurchaseOrderStatus::Received
-            } else if any_received || status == PurchaseOrderStatus::PartiallyReceived {
-                PurchaseOrderStatus::PartiallyReceived
-            } else {
-                status
-            };
-            let _ = MasterStore::update(tx, &updated, existing.version)?;
         } else {
+            let status = match po.status.as_str() {
+                "draft" => PurchaseOrderStatus::Draft,
+                "received" => PurchaseOrderStatus::Received,
+                "partially_received" => PurchaseOrderStatus::PartiallyReceived,
+                "closed" => PurchaseOrderStatus::Closed,
+                "cancelled" => PurchaseOrderStatus::Cancelled,
+                _ => PurchaseOrderStatus::Issued,
+            };
             let plant_id = MasterStore::list::<PlantRecord>(
                 tx,
                 &ListQuery {
@@ -945,28 +941,6 @@ pub fn list_purchase_orders(ws: &BooksWorkspace) -> ErpResult<Vec<BooksPurchaseO
     }
 
     let rec_events = list_goods_receipts(ws)?;
-    let mut books_rec_by_po_part: BTreeMap<(String, String), Decimal> = BTreeMap::new();
-    let mut books_rec_total_by_po: BTreeMap<String, Decimal> = BTreeMap::new();
-    for rec in &rec_events {
-        if !rec.lines.is_empty() {
-            for rl in &rec.lines {
-                *books_rec_by_po_part
-                    .entry((rec.po_id.clone(), rl.part_id.as_str().to_string()))
-                    .or_insert(Decimal::ZERO) += rl.quantity;
-                *books_rec_total_by_po
-                    .entry(rec.po_id.clone())
-                    .or_insert(Decimal::ZERO) += rl.quantity;
-            }
-        } else {
-            *books_rec_by_po_part
-                .entry((rec.po_id.clone(), rec.part_id.as_str().to_string()))
-                .or_insert(Decimal::ZERO) += rec.quantity;
-            *books_rec_total_by_po
-                .entry(rec.po_id.clone())
-                .or_insert(Decimal::ZERO) += rec.quantity;
-        }
-    }
-
     for rec in rec_events {
         if let Some(po) = map.get_mut(&rec.po_id) {
             if !rec.lines.is_empty() {
@@ -1043,18 +1017,23 @@ pub fn list_purchase_orders(ws: &BooksWorkspace) -> ErpResult<Vec<BooksPurchaseO
                     {
                         existing.vendor_name = vn.clone();
                     }
-                    let mut master_rec_sum = Decimal::ZERO;
-                    for ml in &mpo.lines {
-                        master_rec_sum += ml.qty_received;
-                        if let Some(pl) = existing
-                            .lines
-                            .iter_mut()
-                            .find(|l| l.line_no == ml.line_no || l.part_id == ml.item_id)
-                        {
-                            pl.received_qty = pl.received_qty.max(ml.qty_received);
+                    if !mpo.lines.is_empty() {
+                        let mut master_rec_sum = Decimal::ZERO;
+                        for ml in &mpo.lines {
+                            master_rec_sum += ml.qty_received;
+                            let match_idx = existing
+                                .lines
+                                .iter()
+                                .position(|l| l.line_no == ml.line_no)
+                                .or_else(|| {
+                                    existing.lines.iter().position(|l| l.part_id == ml.item_id)
+                                });
+                            if let Some(idx) = match_idx {
+                                existing.lines[idx].received_qty = ml.qty_received;
+                            }
                         }
+                        existing.received_qty = master_rec_sum;
                     }
-                    existing.received_qty = existing.received_qty.max(master_rec_sum);
                     existing.status =
                         map_master_status(mpo.status, existing.quantity, existing.received_qty);
                 } else {
@@ -1068,11 +1047,6 @@ pub fn list_purchase_orders(ws: &BooksWorkspace) -> ErpResult<Vec<BooksPurchaseO
                         .lines
                         .iter()
                         .map(|ml| {
-                            let books_rec = books_rec_by_po_part
-                                .get(&(mpo.id.clone(), ml.item_id.as_str().to_string()))
-                                .copied()
-                                .unwrap_or(Decimal::ZERO);
-                            let eff_rec = ml.qty_received.max(books_rec);
                             let line_total = round_ccy(ml.qty_ordered * ml.unit_cost, ccy);
                             BooksPoLine {
                                 line_no: ml.line_no,
@@ -1086,19 +1060,14 @@ pub fn list_purchase_orders(ws: &BooksWorkspace) -> ErpResult<Vec<BooksPurchaseO
                                 unit: ml.unit,
                                 unit_cost: ml.unit_cost,
                                 line_total,
-                                received_qty: eff_rec,
+                                received_qty: ml.qty_received,
                             }
                         })
                         .collect();
 
                     let total_qty: Decimal = lines.iter().map(|l| l.quantity).sum();
                     let total_amount: Decimal = lines.iter().map(|l| l.line_total).sum();
-                    let line_rec_sum: Decimal = lines.iter().map(|l| l.received_qty).sum();
-                    let books_rec_total = books_rec_total_by_po
-                        .get(&mpo.id)
-                        .copied()
-                        .unwrap_or(Decimal::ZERO);
-                    let total_rec = line_rec_sum.max(books_rec_total);
+                    let total_rec: Decimal = lines.iter().map(|l| l.received_qty).sum();
 
                     let (part_id, unit_price, description) = if let Some(first) = lines.first() {
                         let desc = if lines.len() == 1 {
@@ -1186,31 +1155,45 @@ pub fn receive_purchase_order(
         .find(|p| p.po_id == req.po_id.trim())
         .ok_or_else(|| ErpError::NotFound(format!("purchase order '{}' not found", req.po_id)))?;
 
-    if po.status.eq_ignore_ascii_case("draft") {
+    let master_po: Option<PurchaseOrderRecord> = if let Some(tenant_db) = ws.tenant_db() {
+        tenant_db
+            .with_reader(|conn| {
+                Ok(MasterStore::get::<PurchaseOrderRecord>(conn, &po.po_id)?.map(|m| m.data))
+            })
+            .unwrap_or(None)
+    } else {
+        None
+    };
+
+    if po.status.eq_ignore_ascii_case("draft")
+        || master_po
+            .as_ref()
+            .is_some_and(|m| m.status == PurchaseOrderStatus::Draft)
+    {
         return Err(ErpError::Validation(format!(
             "Cannot receive unapproved Draft PO '{}' — issue/approve it first",
             po.po_id
         )));
     }
-    if po.status.eq_ignore_ascii_case("cancelled") {
+    if po.status.eq_ignore_ascii_case("cancelled")
+        || master_po
+            .as_ref()
+            .is_some_and(|m| m.status == PurchaseOrderStatus::Cancelled)
+    {
         return Err(ErpError::Validation(format!(
             "Cannot receive cancelled PO '{}'",
             po.po_id
         )));
     }
-    if let Some(tenant_db) = ws.tenant_db() {
-        let master_is_draft = tenant_db
-            .with_reader(|conn| {
-                Ok(MasterStore::get::<PurchaseOrderRecord>(conn, &po.po_id)?
-                    .is_some_and(|m| m.data.status == PurchaseOrderStatus::Draft))
-            })
-            .unwrap_or(false);
-        if master_is_draft {
-            return Err(ErpError::Validation(format!(
-                "Cannot receive unapproved Draft PO '{}' — issue/approve it first",
-                po.po_id
-            )));
-        }
+    if po.status.eq_ignore_ascii_case("closed")
+        || master_po
+            .as_ref()
+            .is_some_and(|m| m.status == PurchaseOrderStatus::Closed)
+    {
+        return Err(ErpError::Validation(format!(
+            "Cannot receive closed PO '{}'",
+            po.po_id
+        )));
     }
 
     let ccy = ws.currency();
@@ -1292,6 +1275,101 @@ pub fn receive_purchase_order(
             goods_unit_cost: goods_uc,
             goods_total,
         });
+    }
+
+    // Validate requested receipt quantities against true remaining open quantity before posting
+    // any stock movement or GL entry (authoritative cumulative total from MasterStore when present,
+    // falling back to Books receipts only on standalone vaults without a MasterStore PO).
+    let mut req_qty_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
+    let mut req_total_qty = Decimal::ZERO;
+    for p in &pending {
+        *req_qty_by_part
+            .entry(p.part_id.clone())
+            .or_insert(Decimal::ZERO) += p.qty;
+        req_total_qty += p.qty;
+    }
+    if let Some(ref mpo) = master_po {
+        if !mpo.lines.is_empty() {
+            for (part_id, req_qty) in &req_qty_by_part {
+                let mut matched_any = false;
+                let mut ordered = Decimal::ZERO;
+                let mut received = Decimal::ZERO;
+                for ml in mpo.lines.iter().filter(|l| &l.item_id == part_id) {
+                    matched_any = true;
+                    ordered += ml.qty_ordered;
+                    received += ml.qty_received;
+                }
+                if !matched_any {
+                    return Err(ErpError::Validation(format!(
+                        "Part '{}' is not on Purchase Order '{}'",
+                        part_id.as_str(),
+                        po.po_id
+                    )));
+                }
+                let open = (ordered - received).max(Decimal::ZERO);
+                if *req_qty > open {
+                    return Err(ErpError::Validation(format!(
+                        "Cannot receive {} of part '{}' on Purchase Order '{}': only {} remaining open (ordered {}, already received {})",
+                        req_qty.normalize(),
+                        part_id.as_str(),
+                        po.po_id,
+                        open.normalize(),
+                        ordered.normalize(),
+                        received.normalize()
+                    )));
+                }
+            }
+        } else {
+            let open = (po.quantity - po.received_qty).max(Decimal::ZERO);
+            if req_total_qty > open {
+                return Err(ErpError::Validation(format!(
+                    "Cannot receive {} on Purchase Order '{}': only {} remaining open",
+                    req_total_qty.normalize(),
+                    po.po_id,
+                    open.normalize()
+                )));
+            }
+        }
+    } else if !po.lines.is_empty() {
+        for (part_id, req_qty) in &req_qty_by_part {
+            let mut matched_any = false;
+            let mut ordered = Decimal::ZERO;
+            let mut received = Decimal::ZERO;
+            for pl in po.lines.iter().filter(|l| &l.part_id == part_id) {
+                matched_any = true;
+                ordered += pl.quantity;
+                received += pl.received_qty;
+            }
+            if !matched_any {
+                return Err(ErpError::Validation(format!(
+                    "Part '{}' is not on Purchase Order '{}'",
+                    part_id.as_str(),
+                    po.po_id
+                )));
+            }
+            let open = (ordered - received).max(Decimal::ZERO);
+            if *req_qty > open {
+                return Err(ErpError::Validation(format!(
+                    "Cannot receive {} of part '{}' on Purchase Order '{}': only {} remaining open (ordered {}, already received {})",
+                    req_qty.normalize(),
+                    part_id.as_str(),
+                    po.po_id,
+                    open.normalize(),
+                    ordered.normalize(),
+                    received.normalize()
+                )));
+            }
+        }
+    } else {
+        let open = (po.quantity - po.received_qty).max(Decimal::ZERO);
+        if req_total_qty > open {
+            return Err(ErpError::Validation(format!(
+                "Cannot receive {} on Purchase Order '{}': only {} remaining open",
+                req_total_qty.normalize(),
+                po.po_id,
+                open.normalize()
+            )));
+        }
     }
 
     // Validate & total landed cost charges (freight/brokerage/tariffs).
@@ -1510,11 +1588,51 @@ pub fn receive_purchase_order(
         );
     }
     ws.store().append(&meta_events)?;
-    if ws.tenant_db().is_some()
-        && let Ok(updated_pos) = list_purchase_orders(ws)
-        && let Some(updated_po) = updated_pos.into_iter().find(|p| p.po_id == po.po_id)
-    {
-        sync_po_to_master(ws, &updated_po, None);
+    if let Some(tenant_db) = ws.tenant_db() {
+        let mut incremented_in_master = false;
+        tenant_db.with_writer_tx(|tx| {
+            if let Some(existing) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.po_id)? {
+                let mut updated = existing.data;
+                for p in &pending {
+                    let mut rem = p.qty;
+                    for ml in updated.lines.iter_mut().filter(|l| l.item_id == p.part_id) {
+                        if rem <= Decimal::ZERO {
+                            break;
+                        }
+                        let line_open = (ml.qty_ordered - ml.qty_received).max(Decimal::ZERO);
+                        let add = rem.min(line_open);
+                        if add > Decimal::ZERO {
+                            ml.qty_received += add;
+                            rem -= add;
+                        }
+                    }
+                    if rem > Decimal::ZERO
+                        && let Some(ml) = updated.lines.iter_mut().find(|l| l.item_id == p.part_id)
+                    {
+                        ml.qty_received += rem;
+                    }
+                }
+                let all_received = !updated.lines.is_empty()
+                    && updated.lines.iter().all(|l| l.qty_received >= l.qty_ordered);
+                let any_received = updated.lines.iter().any(|l| l.qty_received > Decimal::ZERO);
+                updated.status = if all_received {
+                    PurchaseOrderStatus::Received
+                } else if any_received {
+                    PurchaseOrderStatus::PartiallyReceived
+                } else {
+                    updated.status
+                };
+                let _ = MasterStore::update(tx, &updated, existing.version)?;
+                incremented_in_master = true;
+            }
+            Ok(())
+        })?;
+        if !incremented_in_master
+            && let Ok(updated_pos) = list_purchase_orders(ws)
+            && let Some(updated_po) = updated_pos.into_iter().find(|p| p.po_id == po.po_id)
+        {
+            sync_po_to_master(ws, &updated_po, None);
+        }
     }
     Ok(rec)
 }
@@ -2545,6 +2663,38 @@ mod tests {
             }))
             .unwrap();
             MasterStore::create(tx, &blocked_04)?;
+
+            let blocked_obsolete: ItemRecord = serde_json::from_value(serde_json::json!({
+                "id": "PART-BLK-OBS",
+                "company": "MFG1",
+                "sku": "PART-BLK-OBS",
+                "name": "Obsolete Part",
+                "kind": "purchased",
+                "base_unit": "ea",
+                "standard_unit_cost_6dp": "18.00",
+                "default_sell_price": "35.00",
+                "material_status": "Obsolete"
+            }))
+            .unwrap();
+            MasterStore::create(tx, &blocked_obsolete)?;
+
+            let blocked_word: ItemRecord = serde_json::from_value(serde_json::json!({
+                "id": "PART-BLK-WORD",
+                "company": "MFG1",
+                "sku": "PART-BLK-WORD",
+                "name": "Plant Blocked Word Part",
+                "kind": "purchased",
+                "base_unit": "ea",
+                "standard_unit_cost_6dp": "20.00",
+                "default_sell_price": "40.00",
+                "plant_mrp": {
+                    "P01": {
+                        "material_status": "BLOCKED"
+                    }
+                }
+            }))
+            .unwrap();
+            MasterStore::create(tx, &blocked_word)?;
             Ok(())
         })
         .unwrap();
@@ -2575,8 +2725,13 @@ mod tests {
             "unexpected error: {rec_err}"
         );
 
-        // 3. Creating Books PO for MMSTA `01` or `04` part MUST return `MATERIAL_STATUS_BLOCKED`!
-        for (po_id, part_id) in [("PO-BLK-1", "PART-BLK-01"), ("PO-BLK-2", "PART-BLK-04")] {
+        // 3. Creating Books PO for MMSTA `01`, `04`, `obsolete`, or `blocked` part MUST return `MATERIAL_STATUS_BLOCKED`!
+        for (po_id, part_id) in [
+            ("PO-BLK-1", "PART-BLK-01"),
+            ("PO-BLK-2", "PART-BLK-04"),
+            ("PO-BLK-3", "PART-BLK-OBS"),
+            ("PO-BLK-4", "PART-BLK-WORD"),
+        ] {
             let err = create_purchase_order(
                 &ws,
                 CreatePoRequest {
@@ -2597,5 +2752,256 @@ mod tests {
                 "expected MATERIAL_STATUS_BLOCKED for {part_id}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn mixed_ops_and_books_partial_po_receipts_accumulate_and_block_over_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&db),
+            CompanyCode::new("MFG1"),
+            dir.path().join("attachments"),
+            Some(BusinessProfile::HardwareD2c),
+        )
+        .unwrap();
+
+        // Scenario 1: Ops-first (4) -> Books-second (3) -> Books-third (3) on a 10-unit Ops PO.
+        db.with_writer_tx(|tx| {
+            let ops_po: PurchaseOrderRecord = serde_json::from_value(serde_json::json!({
+                "id": "PO-OPS-FIRST-10",
+                "company": "MFG1",
+                "plant_id": "P01",
+                "vendor_id": "V-ACME",
+                "order_date": "2026-06-01",
+                "currency": "USD",
+                "status": "partially_received",
+                "lines": [{
+                    "line_no": 1,
+                    "item_id": "BRKT-AL-100",
+                    "description": "CNC Bracket",
+                    "unit_cost": "10.00",
+                    "unit": "ea",
+                    "qty_ordered": "10",
+                    "qty_received": "4"
+                }]
+            }))
+            .unwrap();
+            MasterStore::create(tx, &ops_po)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let p0 = list_purchase_orders(&ws)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.po_id == "PO-OPS-FIRST-10")
+            .unwrap();
+        assert_eq!(p0.received_qty, dec("4"));
+        assert_eq!(p0.status, "partially_received");
+
+        // Over-receiving past 10 (4 already received + 7 requested = 11 > 10) MUST fail closed!
+        let over_err = receive_purchase_order(
+            &ws,
+            ReceivePoRequest {
+                receipt_id: "GR-OPS-OVER".into(),
+                po_id: "PO-OPS-FIRST-10".into(),
+                date: d(2026, 6, 2),
+                quantity: dec("7"),
+                lot_id: "LOT-OVER".into(),
+                unit_cost: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(over_err, ErpError::Validation(_)),
+            "expected validation error on over-receipt, got: {over_err}"
+        );
+
+        // Books-second receives 3 -> cumulative qty_received MUST be 7 (not max(3, 4) = 4)!
+        receive_purchase_order(
+            &ws,
+            ReceivePoRequest {
+                receipt_id: "GR-OPS-B1".into(),
+                po_id: "PO-OPS-FIRST-10".into(),
+                date: d(2026, 6, 3),
+                quantity: dec("3"),
+                lot_id: "LOT-B1".into(),
+                unit_cost: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let p1 = list_purchase_orders(&ws)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.po_id == "PO-OPS-FIRST-10")
+            .unwrap();
+        assert_eq!(p1.received_qty, dec("7"));
+        assert_eq!(p1.lines[0].received_qty, dec("7"));
+        assert_eq!(p1.status, "partially_received");
+
+        // Books-third receives final 3 -> cumulative qty_received MUST be 10, status `"received"`!
+        receive_purchase_order(
+            &ws,
+            ReceivePoRequest {
+                receipt_id: "GR-OPS-B2".into(),
+                po_id: "PO-OPS-FIRST-10".into(),
+                date: d(2026, 6, 4),
+                quantity: dec("3"),
+                lot_id: "LOT-B2".into(),
+                unit_cost: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let p2 = list_purchase_orders(&ws)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.po_id == "PO-OPS-FIRST-10")
+            .unwrap();
+        assert_eq!(p2.received_qty, dec("10"));
+        assert_eq!(p2.lines[0].received_qty, dec("10"));
+        assert_eq!(p2.status, "received");
+        let master_p2 = db
+            .with_reader(|conn| MasterStore::get::<PurchaseOrderRecord>(conn, "PO-OPS-FIRST-10"))
+            .unwrap()
+            .unwrap()
+            .data;
+        assert_eq!(master_p2.lines[0].qty_received, dec("10"));
+        assert_eq!(master_p2.status, PurchaseOrderStatus::Received);
+
+        // Scenario 2: Books (4) -> Ops (3 simulated on MasterStore) -> Books (3) yields 10, `"received"`.
+        create_purchase_order(
+            &ws,
+            CreatePoRequest {
+                po_id: "PO-ALT-10".into(),
+                date: d(2026, 6, 5),
+                vendor_id: "V-ACME".into(),
+                vendor_name: "Acme Metals".into(),
+                part_id: "SHAFT-304".into(),
+                description: "Stainless Shaft".into(),
+                quantity: dec("10"),
+                unit_price: dec("25.00"),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        receive_purchase_order(
+            &ws,
+            ReceivePoRequest {
+                receipt_id: "GR-ALT-B1".into(),
+                po_id: "PO-ALT-10".into(),
+                date: d(2026, 6, 6),
+                quantity: dec("4"),
+                lot_id: "LOT-ALT-1".into(),
+                unit_cost: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let alt1 = list_purchase_orders(&ws)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.po_id == "PO-ALT-10")
+            .unwrap();
+        assert_eq!(alt1.received_qty, dec("4"));
+        assert_eq!(alt1.status, "partially_received");
+
+        // Simulate Ops receiving 3 directly on MasterStore (`4 + 3 = 7`).
+        db.with_writer_tx(|tx| {
+            let mut stored = MasterStore::get::<PurchaseOrderRecord>(tx, "PO-ALT-10")?
+                .expect("PO-ALT-10 mirrored in MasterStore");
+            stored.data.lines[0].qty_received += dec("3");
+            stored.data.status = PurchaseOrderStatus::PartiallyReceived;
+            let _ = MasterStore::update(tx, &stored.data, stored.version)?;
+            Ok(())
+        })
+        .unwrap();
+        let alt2 = list_purchase_orders(&ws)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.po_id == "PO-ALT-10")
+            .unwrap();
+        assert_eq!(alt2.received_qty, dec("7"));
+        assert_eq!(alt2.status, "partially_received");
+
+        // Attempting to over-receive 4 via Books (`7 + 4 = 11 > 10`) MUST fail closed!
+        let alt_over = receive_purchase_order(
+            &ws,
+            ReceivePoRequest {
+                receipt_id: "GR-ALT-OVER".into(),
+                po_id: "PO-ALT-10".into(),
+                date: d(2026, 6, 7),
+                quantity: dec("4"),
+                lot_id: "LOT-ALT-OVER".into(),
+                unit_cost: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(alt_over, ErpError::Validation(_)),
+            "expected validation error on over-receipt, got: {alt_over}"
+        );
+
+        // Books receives final 3 (`7 + 3 = 10`) -> status MUST become `"received"`!
+        receive_purchase_order(
+            &ws,
+            ReceivePoRequest {
+                receipt_id: "GR-ALT-B2".into(),
+                po_id: "PO-ALT-10".into(),
+                date: d(2026, 6, 8),
+                quantity: dec("3"),
+                lot_id: "LOT-ALT-2".into(),
+                unit_cost: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        // Idempotent retry of the same receipt_id must NOT double-increment MasterStore.
+        receive_purchase_order(
+            &ws,
+            ReceivePoRequest {
+                receipt_id: "GR-ALT-B2".into(),
+                po_id: "PO-ALT-10".into(),
+                date: d(2026, 6, 8),
+                quantity: dec("3"),
+                lot_id: "LOT-ALT-2".into(),
+                unit_cost: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let alt3 = list_purchase_orders(&ws)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.po_id == "PO-ALT-10")
+            .unwrap();
+        assert_eq!(alt3.received_qty, dec("10"));
+        assert_eq!(alt3.lines[0].received_qty, dec("10"));
+        assert_eq!(alt3.status, "received");
+
+        // Subsequent receive attempt against fully received PO fails closed.
+        let closed_err = receive_purchase_order(
+            &ws,
+            ReceivePoRequest {
+                receipt_id: "GR-ALT-EXTRA".into(),
+                po_id: "PO-ALT-10".into(),
+                date: d(2026, 6, 9),
+                quantity: dec("1"),
+                lot_id: "LOT-ALT-EXTRA".into(),
+                unit_cost: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(closed_err, ErpError::Validation(_)),
+            "expected validation error after full receipt, got: {closed_err}"
+        );
     }
 }

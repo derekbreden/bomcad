@@ -1514,6 +1514,7 @@ struct DiagnosticsCompanySnapshot {
     all_orders: Vec<SalesOrderRecord>,
     invoice_docs: Vec<DocumentRow>,
     price_catalog: SalesMasterCatalog,
+    pricing_approved_orders: BTreeSet<String>,
 }
 
 impl DiagnosticsCompanySnapshot {
@@ -1558,6 +1559,26 @@ impl DiagnosticsCompanySnapshot {
             .unwrap_or_default();
         let price_catalog =
             SalesMasterCatalog::rebuild_from_store(db, Some(company)).unwrap_or_default();
+        let pricing_approved_orders: BTreeSet<String> = db
+            .query(&EventFilter {
+                company: Some(company.clone()),
+                aggregate_type: Some("so".to_string()),
+                event_type: Some("so.pricing_approved".to_string()),
+                ..Default::default()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|ev| {
+                let id = ev
+                    .payload
+                    .get("sales_order_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| ev.aggregate_id.trim());
+                (!id.is_empty()).then(|| id.to_string())
+            })
+            .collect();
 
         Ok(Self {
             company: company.clone(),
@@ -1571,6 +1592,7 @@ impl DiagnosticsCompanySnapshot {
             all_orders,
             invoice_docs,
             price_catalog,
+            pricing_approved_orders,
         })
     }
 
@@ -1646,9 +1668,29 @@ fn is_engineering_block_text(text: &str) -> bool {
         || lower.contains("eco")
         || lower.contains("cad")
         || lower.contains("design")
-        || lower.contains("rev")
         || lower.contains("drawing")
         || lower.contains("spec")
+}
+
+fn is_finance_delivery_block_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "01"
+        || lower.starts_with("01 ")
+        || lower.starts_with("01-")
+        || lower.starts_with("01:")
+        || lower.contains("credit")
+        || lower.contains("finance")
+        || lower.contains("billing")
+        || lower.contains("revenue")
+        || lower.contains("payment")
+        || lower.contains("prepay")
+        || lower.contains("ar ")
+        || lower.starts_with("ar-")
+        || lower.contains("tax")
 }
 
 fn configured_variant_clash_reason(cfg: &Value) -> Option<String> {
@@ -2006,11 +2048,15 @@ fn evaluate_order_with_snapshot(
     {
         let dept = if is_engineering_block_text(block) {
             "Engineering"
+        } else if is_finance_delivery_block_text(block) {
+            "Finance"
         } else {
             "Operations"
         };
         let target_route = if dept == "Engineering" {
             "eng.eco"
+        } else if dept == "Finance" {
+            "ops.review"
         } else {
             "ops.sales"
         };
@@ -2180,11 +2226,9 @@ fn evaluate_order_with_snapshot(
                 .find(|pl| pl.is_effective_on(today))
         });
 
-    let pricing_override_approved = order.notes.iter().any(|n| {
-        n.resolved
-            && n.proposal_id.is_some()
-            && n.linked_blocker_code.as_deref() == Some("BELOW_MARGIN_FLOOR")
-    });
+    // Derive pricing override strictly from executed `so.pricing_approved` events in EventStore —
+    // NEVER from a resolved escalation note in `order.notes`.
+    let pricing_override_approved = snap.pricing_approved_orders.contains(&order.id);
 
     // Per-line checks: V.02 #2 (pricing/margin), #3 (uncataloged SKU & configured variant fit), #6 (material_status/inactive/discontinued),
     // #7 (open ECO holds), #9 (stock shortfall exempting MTO/Service/NonInventory).
@@ -2880,45 +2924,79 @@ pub async fn post_sales_order_blocks(
     let parsed_billing_block: Option<Option<String>> =
         req.billing_block.map(normalize_opt_text);
 
-    let is_clearing_credit = matches!(
-        parsed_credit_status.as_ref().and_then(|o| o.as_deref()),
-        Some("released" | "ok")
-    ) || (matches!(parsed_credit_status, Some(None))
-        && stored
-            .data
-            .credit_status
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("blocked")));
+    let current_credit = stored
+        .data
+        .credit_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let was_credit_blocked = current_credit.is_some_and(|s| s.eq_ignore_ascii_case("blocked"));
+    let was_credit_released = current_credit.is_some_and(|s| s.eq_ignore_ascii_case("released"));
+    let requested_credit = parsed_credit_status.as_ref().and_then(|o| o.as_deref());
+    let is_granting_credit_release =
+        requested_credit == Some("released") && !was_credit_released;
+    let is_clearing_credit = is_granting_credit_release
+        || (was_credit_blocked
+            && (matches!(requested_credit, Some("ok" | "released"))
+                || matches!(parsed_credit_status, Some(None))));
 
-    let is_clearing_billing = matches!(parsed_billing_block, Some(None))
-        && stored
-            .data
-            .billing_block
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-
-    let is_clearing_delivery = matches!(parsed_delivery_block, Some(None))
-        && stored
-            .data
-            .delivery_block
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-
-    let is_eng_delivery_block = stored
+    let live_billing_block = stored
+        .data
+        .billing_block
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let live_delivery_block = stored
         .data
         .delivery_block
         .as_deref()
-        .is_some_and(is_engineering_block_text)
-        || req
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let is_clearing_billing =
+        matches!(parsed_billing_block, Some(None)) && live_billing_block.is_some();
+
+    let is_clearing_delivery =
+        matches!(parsed_delivery_block, Some(None)) && live_delivery_block.is_some();
+
+    // When a live delivery_block exists on the persisted Sales Order, classify Engineering vs Finance
+    // strictly from the live DB value — NEVER trust caller-supplied `department`.
+    let is_eng_delivery_block = match live_delivery_block {
+        Some(live) => is_engineering_block_text(live),
+        None => req
             .department
             .as_deref()
-            .is_some_and(|d| d.trim().eq_ignore_ascii_case("engineering"));
+            .is_some_and(|d| d.trim().eq_ignore_ascii_case("engineering")),
+    };
 
     // Direct release authority (VKM3):
     // - Credit holds, billing blocks, and finance/commercial delivery blocks require Finance (`PostJournal` = Accountant | Admin), NEVER `PostInvoice`.
     // - Engineering delivery blocks (including SAP `"02"`) require Engineering (`ApproveEco` = Engineer | Admin).
     let has_finance_release_perm = principal.actor.has_permission(Permission::PostJournal);
     let has_eng_release_perm = principal.actor.has_permission(Permission::ApproveEco);
+
+    // Prevent non-Finance callers from overwriting an active Finance delivery_block (e.g. "01" -> "02")
+    // or any active billing_block.
+    let has_live_finance_delivery_block =
+        live_delivery_block.is_some_and(|live| !is_engineering_block_text(live));
+    if !has_finance_release_perm {
+        if has_live_finance_delivery_block
+            && let Some(Some(ref new_del)) = parsed_delivery_block
+            && live_delivery_block.is_some_and(|live| !live.eq_ignore_ascii_case(new_del))
+        {
+            return Err(ApiV2Err::forbidden(
+                "Cannot overwrite an active Finance delivery block without Finance authorization (Accountant or Admin).",
+            ));
+        }
+        if live_billing_block.is_some()
+            && let Some(Some(ref new_bill)) = parsed_billing_block
+            && live_billing_block.is_some_and(|live| !live.eq_ignore_ascii_case(new_bill))
+        {
+            return Err(ApiV2Err::forbidden(
+                "Cannot overwrite an active billing block without Finance authorization (Accountant or Admin).",
+            ));
+        }
+    }
 
     let needs_finance_credit_approval =
         is_clearing_credit && (!has_finance_release_perm || req.request_approval);
@@ -5692,6 +5770,11 @@ mod tests {
         assert!(is_engineering_block_text("02: CAD Review"));
         assert!(is_engineering_block_text("ECO pending"));
         assert!(!is_engineering_block_text("Credit hold"));
+        assert!(!is_engineering_block_text("Credit Review"));
+        assert!(!is_engineering_block_text("Finance Review"));
+        assert!(!is_engineering_block_text("AR Review"));
+        assert!(!is_engineering_block_text("Revenue Hold"));
+        assert!(!is_engineering_block_text("01 Credit Hold"));
         assert!(!is_engineering_block_text("SO-0200"));
 
         // Unified CustomerTier preserves Gold, Silver/Preferred, Platinum/VIP, OEM, Distributor
@@ -6270,5 +6353,403 @@ mod tests {
         .await;
         assert_eq!(st_pa, StatusCode::ACCEPTED, "{pa_res}");
         assert_eq!(pa_res["data"]["proposal"]["kind"], "pricing_approval");
+    }
+
+    #[tokio::test]
+    async fn finance_block_governance_pricing_event_and_non_blocked_credit_status_hardening() {
+        use axum::http::Method;
+        use crate::v2::v2_router;
+
+        let state = Arc::new(V2State::open_in_temp(3480).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "slug": "shari-r4-gov",
+                "legal_name": "Shari Round 4 Governance Mfg",
+                "company_code": "US01",
+                "business_profile": "cnc_job_shop"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let mint = |name: &'static str, role: &'static str| {
+            let app = app.clone();
+            let owner_auth = owner_auth.clone();
+            async move {
+                let (st_t, res) = send_json(
+                    &app,
+                    Method::POST,
+                    "/api/v2/auth/tokens",
+                    &[("Authorization", &owner_auth)],
+                    Some(&json!({
+                        "name": name,
+                        "tenant_slug": "shari-r4-gov",
+                        "is_agent": false,
+                        "roles": [role]
+                    })),
+                )
+                .await;
+                assert_eq!(st_t, StatusCode::CREATED, "{res}");
+                format!("Bearer {}", res["data"]["token"].as_str().unwrap())
+            }
+        };
+        let rep_auth = mint("shari-rep", "sales_rep").await;
+        let eng_auth = mint("kelly-eng", "engineer").await;
+        let acct_auth = mint("jerry-acct", "accountant").await;
+
+        let db = state.open_tenant_for_master("shari-r4-gov").expect("open db");
+        let plant: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "US-01",
+            "company": "US01",
+            "name": "Main Plant",
+            "address": {
+                "street": "100 Main St",
+                "city": "Austin",
+                "state": "TX",
+                "postal_code": "78701",
+                "country_iso2": "US"
+            },
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "STD"
+        }))
+        .expect("plant");
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-R4",
+            "company": "US01",
+            "code": "CR4",
+            "name": "Round 4 Industrial",
+            "price_list_id": "PL-R4",
+            "billing_address": {
+                "street": "100 Main St",
+                "city": "Austin",
+                "state": "TX",
+                "postal_code": "78701",
+                "country_iso2": "US"
+            },
+            "shipping_address": {
+                "street": "100 Main St",
+                "city": "Austin",
+                "state": "TX",
+                "postal_code": "78701",
+                "country_iso2": "US"
+            }
+        }))
+        .expect("customer");
+        let item: ItemRecord = serde_json::from_value(json!({
+            "id": "PRT-R4-01",
+            "company": "US01",
+            "sku": "PRT-R4-01",
+            "name": "Control Valve",
+            "kind": ItemKind::Manufactured,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "100.00",
+            "default_sell_price": "200.00"
+        }))
+        .expect("item");
+        let so_fin: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-FIN-GOV-1",
+            "company": "US01",
+            "plant_id": "US-01",
+            "customer_id": "CUST-R4",
+            "order_date": "2026-12-10",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "delivery_block": "01 Credit Hold",
+            "billing_block": "Z1",
+            "credit_status": "ok",
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PRT-R4-01",
+                "description": "Control Valve",
+                "qty_ordered": "2",
+                "unit": Unit::Ea,
+                "unit_price": "120.00"
+            }]
+        }))
+        .expect("so_fin");
+        let so_credit_rev: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-FIN-REV-2",
+            "company": "US01",
+            "plant_id": "US-01",
+            "customer_id": "CUST-R4",
+            "order_date": "2026-12-10",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "delivery_block": "Credit Review",
+            "credit_status": "ok",
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PRT-R4-01",
+                "description": "Control Valve",
+                "qty_ordered": "1",
+                "unit": Unit::Ea,
+                "unit_price": "200.00"
+            }]
+        }))
+        .expect("so_credit_rev");
+        let so_eng_ok: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-ENG-OK-3",
+            "company": "US01",
+            "plant_id": "US-01",
+            "customer_id": "CUST-R4",
+            "order_date": "2026-12-10",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "delivery_block": "02",
+            "credit_status": "ok",
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PRT-R4-01",
+                "description": "Control Valve",
+                "qty_ordered": "1",
+                "unit": Unit::Ea,
+                "unit_price": "200.00"
+            }]
+        }))
+        .expect("so_eng_ok");
+
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &plant)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &item)?;
+            MasterStore::create(tx, &so_fin)?;
+            MasterStore::create(tx, &so_credit_rev)?;
+            MasterStore::create(tx, &so_eng_ok)?;
+            Ok(())
+        })
+        .expect("seed r4 records");
+
+        let (st_pl, pl_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/shari-r4-gov/sales/price-lists",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({
+                "id": "PL-R4",
+                "name": "R4 List",
+                "currency": "USD",
+                "entries": [{ "part_id": "PRT-R4-01", "base_unit_price": "200.00", "max_discount_pct": "15" }]
+            })),
+        )
+        .await;
+        assert_eq!(st_pl, StatusCode::CREATED, "{pl_res}");
+
+        // Fix #9 Part B: "Credit Review" stays Finance (NOT Engineering)
+        let (st_rev_diag, rev_diag) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/shari-r4-gov/sales/orders/SO-FIN-REV-2/diagnostics",
+            &[("Authorization", &rep_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_rev_diag, StatusCode::OK, "{rev_diag}");
+        assert!(
+            rev_diag["data"]["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["code"] == "ORDER_DELIVERY_BLOCK" && b["department"] == "Finance"),
+            "'Credit Review' must be classified as Finance: {rev_diag}"
+        );
+
+        // Fix #9 Part A: Caller passing department="Engineering" cannot reclassify live "01 Credit Hold"
+        let (st_eng_try, eng_try) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/shari-r4-gov/sales/orders/SO-FIN-GOV-1/blocks",
+            &[("Authorization", &eng_auth)],
+            Some(&json!({
+                "delivery_block": null,
+                "department": "Engineering",
+                "reason": "Spoofing engineering department on live Finance block"
+            })),
+        )
+        .await;
+        assert_eq!(st_eng_try, StatusCode::ACCEPTED, "{eng_try}");
+        assert_eq!(eng_try["data"]["staged_for_approval"], true);
+        let fin_roles = eng_try["data"]["proposal"]["required_roles"]
+            .as_array()
+            .unwrap();
+        assert!(
+            fin_roles.iter().any(|r| r == "accountant")
+                && !fin_roles.iter().any(|r| r == "engineer"),
+            "live '01 Credit Hold' must route to Finance even when department=Engineering: {fin_roles:?}"
+        );
+
+        // Fix #9 Part C: Engineer CANNOT overwrite live Finance delivery_block ("01 Credit Hold" -> "02") or billing_block ("Z1" -> "Z2")
+        let (st_ovw_del, ovw_del) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/shari-r4-gov/sales/orders/SO-FIN-GOV-1/blocks",
+            &[("Authorization", &eng_auth)],
+            Some(&json!({ "delivery_block": "02" })),
+        )
+        .await;
+        assert_eq!(st_ovw_del, StatusCode::FORBIDDEN, "{ovw_del}");
+
+        let (st_ovw_bill, ovw_bill) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/shari-r4-gov/sales/orders/SO-FIN-GOV-1/blocks",
+            &[("Authorization", &eng_auth)],
+            Some(&json!({ "billing_block": "Z2" })),
+        )
+        .await;
+        assert_eq!(st_ovw_bill, StatusCode::FORBIDDEN, "{ovw_bill}");
+
+        let persisted_fin = db
+            .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, "SO-FIN-GOV-1"))
+            .unwrap()
+            .unwrap()
+            .data;
+        assert_eq!(
+            persisted_fin.delivery_block.as_deref(),
+            Some("01 Credit Hold")
+        );
+        assert_eq!(persisted_fin.billing_block.as_deref(), Some("Z1"));
+
+        // Fix #10: Resolving a BELOW_MARGIN_FLOOR escalation note MUST NOT bypass pricing approval!
+        let (st_pa, pa_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/shari-r4-gov/sales/orders/SO-FIN-GOV-1/request-pricing-approval",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({
+                "line_no": 1,
+                "approved_margin_pct": "16.67",
+                "reason": "Needs Finance approval"
+            })),
+        )
+        .await;
+        assert_eq!(st_pa, StatusCode::ACCEPTED, "{pa_res}");
+        let pa_prop_id = pa_res["data"]["proposal_id"].as_str().unwrap().to_string();
+        let pa_note_id = pa_res["data"]["audit_note"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (st_res_note, res_note) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/shari-r4-gov/sales/orders/SO-FIN-GOV-1/notes/{pa_note_id}/resolve"),
+            &[("Authorization", &rep_auth)],
+            Some(&json!({ "resolved": true })),
+        )
+        .await;
+        assert_eq!(st_res_note, StatusCode::OK, "{res_note}");
+        assert_eq!(res_note["data"]["note"]["resolved"], true);
+
+        let (st_d1, d1) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/shari-r4-gov/sales/orders/SO-FIN-GOV-1/diagnostics",
+            &[("Authorization", &rep_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_d1, StatusCode::OK, "{d1}");
+        let b1 = d1["data"]["blockers"].as_array().unwrap();
+        assert!(
+            b1.iter().any(|b| b["code"] == "BELOW_MARGIN_FLOOR"),
+            "resolving note alone MUST NOT clear BELOW_MARGIN_FLOOR: {b1:?}"
+        );
+        assert!(
+            !b1.iter().any(|b| b["code"] == "PRICING_OVERRIDE_APPROVED"),
+            "resolving note alone MUST NOT emit PRICING_OVERRIDE_APPROVED: {b1:?}"
+        );
+
+        // Once Accountant approves & executes PricingApproval (emitting `so.pricing_approved`), override takes effect!
+        let (st_pa_app, pa_app) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/shari-r4-gov/proposals/{pa_prop_id}/approve"),
+            &[("Authorization", &acct_auth)],
+            Some(&json!({ "note": "Finance approves launch discount" })),
+        )
+        .await;
+        assert_eq!(st_pa_app, StatusCode::OK, "{pa_app}");
+        let (st_pa_exec, pa_exec) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/shari-r4-gov/proposals/{pa_prop_id}/execute"),
+            &[("Authorization", &acct_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_pa_exec, StatusCode::OK, "{pa_exec}");
+
+        let (st_d2, d2) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/shari-r4-gov/sales/orders/SO-FIN-GOV-1/diagnostics",
+            &[("Authorization", &rep_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_d2, StatusCode::OK, "{d2}");
+        let b2 = d2["data"]["blockers"].as_array().unwrap();
+        assert!(
+            !b2.iter().any(|b| b["code"] == "BELOW_MARGIN_FLOOR")
+                && b2.iter().any(|b| b["code"] == "PRICING_OVERRIDE_APPROVED"),
+            "executed so.pricing_approved event must unlock PRICING_OVERRIDE_APPROVED: {b2:?}"
+        );
+
+        // Fix #11: Clearing Engineering delivery block "02" when credit_status is already "ok"
+        // (1) SalesRep routes ONLY to Engineering (no bogus Finance CreditRelease)
+        let (st_rep_eng, rep_eng) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/shari-r4-gov/sales/orders/SO-ENG-OK-3/blocks",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({
+                "delivery_block": null,
+                "credit_status": "ok",
+                "reason": "Drawing signed off"
+            })),
+        )
+        .await;
+        assert_eq!(st_rep_eng, StatusCode::ACCEPTED, "{rep_eng}");
+        let staged_ids = rep_eng["data"]["proposal_ids"].as_array().unwrap();
+        assert_eq!(
+            staged_ids.len(),
+            1,
+            "must NOT stage a bogus Finance CreditRelease when credit_status is already 'ok': {rep_eng}"
+        );
+        assert_eq!(rep_eng["data"]["proposal"]["kind"], "block_release");
+        assert!(
+            rep_eng["data"]["proposal"]["required_roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "engineer"),
+            "must route to Engineering: {rep_eng}"
+        );
+
+        // (2) Engineer directly clears Engineering block "02" even when credit_status="ok" is echoed
+        let (st_eng_clear, eng_clear) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/shari-r4-gov/sales/orders/SO-ENG-OK-3/blocks",
+            &[("Authorization", &eng_auth)],
+            Some(&json!({
+                "delivery_block": null,
+                "credit_status": "ok",
+                "reason": "ECO completed"
+            })),
+        )
+        .await;
+        assert_eq!(st_eng_clear, StatusCode::OK, "{eng_clear}");
+        assert_eq!(eng_clear["data"]["staged_for_approval"], false);
+        assert!(eng_clear["data"]["order"]["delivery_block"].is_null());
     }
 }

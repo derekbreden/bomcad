@@ -23,13 +23,14 @@ use bomcad_books::{
     RecordCustomerPaymentRequest, RecordFuelPurchaseRequest, RecordGrainScaleTicketRequest,
     RecordLoanPaymentRequest, RecordPatronageDividendRequest, RecordRouteVisitRequest,
     RegisterFixedAssetV2Request, RegisterLoanRequest, RouteCadence, RouteLineItem,
-    ServiceProperty, StatementFormat, StatementSignConvention, UpsertRecurringRouteRequest,
-    UpsertServiceCustomerRequest, VisitStatus, create_customer_invoice, financial_statements,
-    import_statement, list_accounts, list_customer_invoices, list_vendor_bills, pay_vendor_bill,
-    post_manual_journal_v2, record_customer_payment, record_fuel_purchase,
-    record_grain_bin_deposit, record_grain_scale_ticket, record_loan_payment,
-    record_opening_balances, record_patronage_dividend, record_route_visit, record_vendor_bill,
-    register_fixed_asset_v2, register_loan, upsert_recurring_route, upsert_service_customer,
+    ServiceProperty, SetEnterpriseAcresRequest, StatementFormat, StatementSignConvention,
+    UpsertRecurringRouteRequest, UpsertServiceCustomerRequest, VisitStatus,
+    create_customer_invoice, financial_statements, import_statement, list_accounts,
+    list_customer_invoices, list_vendor_bills, pay_vendor_bill, post_manual_journal_v2,
+    record_customer_payment, record_fuel_purchase, record_grain_bin_deposit,
+    record_grain_scale_ticket, record_loan_payment, record_opening_balances,
+    record_patronage_dividend, record_route_visit, record_vendor_bill, register_fixed_asset_v2,
+    register_loan, set_enterprise_acres, upsert_recurring_route, upsert_service_customer,
 };
 use bomcad_configurator::{Axis, box_solid, cylinder_solid, finalize_scene};
 use bomcad_copilots::{ProposalBus, StageProposalRequest, VerificationContext};
@@ -1595,7 +1596,7 @@ fn seed_ag_farm_workspace(
             deferred_payment_date: None,
             deposit_account: "1100".to_string(),
             revenue_account: Some("4120".to_string()),
-            deduction_expense_account: Some("6325".to_string()),
+            deduction_expense_account: None,
             enterprise_tag: Some("Row Crops — Corn".to_string()),
             field_tract: Some("South 80 — Sec 14".to_string()),
             notes: "Cash elevator settlement hauled from Bin North-01".to_string(),
@@ -1623,6 +1624,18 @@ fn seed_ag_farm_workspace(
         },
     )
     .map_err(map_erp_err_v2)?;
+
+    for (enterprise, acres) in [("Honeycrisp Orchard", "45"), ("Row Crops — Corn", "120")] {
+        set_enterprise_acres(
+            &ws,
+            SetEnterpriseAcresRequest {
+                enterprise: enterprise.to_string(),
+                acres: dec(acres),
+                sign_off: sign_off.clone(),
+            },
+        )
+        .map_err(map_erp_err_v2)?;
+    }
 
     // Settled cash harvest sale + settled co-op seed/diesel bill + Sweet Cider Mill cash activity
     // so both Cash-Basis and Accrual By Enterprise P&L show real enterprises and $/Unit immediately.
@@ -4731,6 +4744,35 @@ mod tests {
                     assert!(
                         !ent_names.contains(&"unassigned"),
                         "seeded ag_farm P&L should have zero unassigned operating rows: {ent_names:?}"
+                    );
+                    let orchard_col = ent_pl
+                        .columns
+                        .iter()
+                        .find(|c| c.dimension_value == "Honeycrisp Orchard")
+                        .expect("Honeycrisp Orchard column");
+                    assert_eq!(orchard_col.acres.as_deref(), Some("45"));
+                    assert!(orchard_col.net_per_acre.is_some());
+
+                    let corn_col = ent_pl
+                        .columns
+                        .iter()
+                        .find(|c| c.dimension_value == "Row Crops — Corn")
+                        .expect("Row Crops — Corn column");
+                    assert_eq!(corn_col.acres.as_deref(), Some("120"));
+                    assert!(corn_col.net_per_acre.is_some());
+                    assert!(
+                        corn_col
+                            .account_balances
+                            .contains_key(&AccountCode::from("6325")),
+                        "GTKT-CRO-001 drying should post to 6325: {:?}",
+                        corn_col.account_balances
+                    );
+                    assert!(
+                        corn_col
+                            .account_balances
+                            .contains_key(&AccountCode::from("6320")),
+                        "GTKT-CRO-001 checkoff should post to 6320: {:?}",
+                        corn_col.account_balances
                     );
                 }
                 "cnc_job_shop" => {

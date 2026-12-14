@@ -2764,5 +2764,6 @@ fn synthesize_eco_record_from_row(
         drafted_by: opt_str(&["drafted_by"]),
         rejected_reason: opt_str(&["rejected_reason"]),
         changes_requested_note: opt_str(&["changes_requested_note"]),
+        created_at: opt_str(&["created_at"]),
     }
 }

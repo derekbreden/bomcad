@@ -164,9 +164,15 @@ fn map_master_strategy(
         MasterPlanningStrategy::PlanningWithFinalAssembly40 => {
             let bwd = settings.bwd_consumption_days.map(i64::from).unwrap_or(10);
             let fwd = settings.fwd_consumption_days.map(i64::from).unwrap_or(10);
-            let (backward_days, forward_days) = match settings.consumption_mode.as_deref().map(str::trim) {
-                Some("1") => (bwd, 0),
-                Some("3") => (0, fwd),
+            let mode = settings
+                .consumption_mode
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase());
+            let (backward_days, forward_days) = match mode.as_deref() {
+                Some("1" | "backward" | "backward_only") => (bwd, 0),
+                Some("3" | "forward" | "forward_only") => (0, fwd),
+                Some("0" | "none") => (0, 0),
+                Some("2" | "4" | "backward_forward" | "forward_backward") | None => (bwd, fwd),
                 _ => (bwd, fwd),
             };
             PlanningStrategy::PlanningWithFinalAssembly40 {
@@ -1644,6 +1650,13 @@ pub(crate) fn hydrate_live_tenant_mrp(
         }
 
         let mut aps_wo = wo.clone();
+        if let Some(m) = master_stored
+            && m.data.qty_ordered > Decimal::ZERO
+        {
+            aps_wo.planned_qty.value = m.data.qty_ordered + m.data.qty_remake;
+            aps_wo.completed_qty = aps_wo.completed_qty.max(m.data.qty_completed);
+            aps_wo.scrapped_qty = aps_wo.scrapped_qty.max(m.data.qty_scrapped);
+        }
         aps_wo.planned_start = planned_start;
         aps_wo.planned_due = planned_due;
         open_work_orders.push(aps_wo);
@@ -1909,15 +1922,11 @@ pub(crate) fn hydrate_live_tenant_mrp(
         let plant_id = PlantId::new(&pir.plant);
         // Apply Strategy 40 backward/forward consumption windows (`VINT1`/`VINT2`) onto the part.
         let mode = pir.consumption_mode.trim().to_ascii_lowercase();
-        let bwd = if mode == "forward" || mode == "forward_only" {
-            0
-        } else {
-            i64::from(pir.bwd_days)
-        };
-        let fwd = if mode == "backward" || mode == "backward_only" {
-            0
-        } else {
-            i64::from(pir.fwd_days)
+        let (bwd, fwd) = match mode.as_str() {
+            "1" | "backward" | "backward_only" => (i64::from(pir.bwd_days), 0),
+            "3" | "forward" | "forward_only" => (0, i64::from(pir.fwd_days)),
+            "0" | "none" => (0, 0),
+            _ => (i64::from(pir.bwd_days), i64::from(pir.fwd_days)),
         };
         for p in &mut mrp_v2.parts {
             if p.part_id == part_id
@@ -6080,5 +6089,41 @@ mod tests {
             .map(|r| r.id.as_str())
             .collect();
         assert_eq!(pr_receipt_ids, vec!["PR-STOCK-1"]);
+    }
+
+    #[test]
+    fn map_master_strategy_handles_named_and_sap_consumption_modes() {
+        let base = PlantMrpSettings {
+            bwd_consumption_days: Some(12),
+            fwd_consumption_days: Some(7),
+            ..Default::default()
+        };
+        for (mode, exp_bwd, exp_fwd) in [
+            (Some("1"), 12, 0),
+            (Some("backward"), 12, 0),
+            (Some("BACKWARD"), 12, 0),
+            (Some("3"), 0, 7),
+            (Some("forward"), 0, 7),
+            (Some("Forward"), 0, 7),
+            (Some("none"), 0, 0),
+            (Some("0"), 0, 0),
+            (Some("2"), 12, 7),
+            (Some("4"), 12, 7),
+            (Some("backward_forward"), 12, 7),
+            (None, 12, 7),
+        ] {
+            let mut s = base.clone();
+            s.consumption_mode = mode.map(ToOwned::to_owned);
+            let mapped =
+                map_master_strategy(MasterPlanningStrategy::PlanningWithFinalAssembly40, &s);
+            assert_eq!(
+                mapped,
+                PlanningStrategy::PlanningWithFinalAssembly40 {
+                    backward_days: exp_bwd,
+                    forward_days: exp_fwd,
+                },
+                "unexpected Strategy 40 mapping for consumption_mode={mode:?}"
+            );
+        }
     }
 }

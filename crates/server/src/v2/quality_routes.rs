@@ -2992,6 +2992,7 @@ fn spawn_eco_from_quality(
         drafted_by: Some(principal.user_id.clone()),
         rejected_reason: None,
         changes_requested_note: None,
+        created_at: Some(Utc::now().to_rfc3339()),
     };
 
     db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))

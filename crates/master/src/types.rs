@@ -2888,6 +2888,8 @@ pub struct EcoRecord {
     pub rejected_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes_requested_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 fn default_eco_status() -> String {

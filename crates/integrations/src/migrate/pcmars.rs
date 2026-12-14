@@ -1176,11 +1176,17 @@ fn resolve_pcmars_account(
             Some(("1100", "Farm Checking", AccountType::Asset, "bank", None))
         } else if combined.contains("saving") {
             Some(("1110", "Farm Savings", AccountType::Asset, "bank", None))
-        } else if combined.contains("credit card") || combined.contains("visa") || combined.contains("mastercard") {
+        } else if (combined.contains("credit card") || combined.contains("visa") || combined.contains("mastercard"))
+            && !combined.contains("interest")
+        {
             Some(("2050", "Farm Credit Card", AccountType::Liability, "credit_card", None))
-        } else if combined.contains("line of credit") || combined.contains("operating loc") || has_word("loc") {
+        } else if (combined.contains("line of credit") || combined.contains("operating loc") || has_word("loc"))
+            && !combined.contains("interest")
+        {
             Some(("2510", "Farm Credit Operating LOC", AccountType::Liability, "operating_loc", Some("Balance Sheet Operating LOC")))
-        } else if (combined.contains("loan") && !has_word("ccc")) || combined.contains("note payable") || combined.contains("mortgage payable") {
+        } else if ((combined.contains("loan") && !has_word("ccc")) || combined.contains("note payable") || combined.contains("mortgage payable"))
+            && !combined.contains("interest")
+        {
             Some(("2500", "Farm Loans & Credit Lines", AccountType::Liability, "term_loan", Some("Balance Sheet Term Debt")))
         } else if (combined.contains("equipment")
             || combined.contains("tractor")
@@ -1193,6 +1199,9 @@ fn resolve_pcmars_account(
             && !combined.contains("maint")
             && !combined.contains("parts")
             && !combined.contains("fuel")
+            && !combined.contains("depreciation")
+            && !combined.contains("insurance")
+            && !combined.contains("interest")
         {
             Some(("1500", "Farm Machinery & Equipment", AccountType::Asset, "fixed_asset", Some("Form 4562 Fixed Asset")))
         } else if combined.contains("owner draw") || combined.contains("owner's draw") || combined.contains("family living") || combined.contains("personal draw") {
@@ -1691,6 +1700,11 @@ Date,Ref,Account,Description,Payee,Enterprise,Amount
 04/22/2026,R-DRY,Grain Drying,Corn drying charges,Cargill Grain,Corn,-630.00
 04/24/2026,R-CHK,Commodity Checkoff,Corn checkoff assessment,NE Corn Board,Corn,-185.00
 04/28/2026,R-MISC,Farm Office Dues,Ag association dues,County Farm Bureau,Corn,-225.00
+05/01/2026,R-OLI,Operating Loan Interest,Spring operating line interest,Farm Credit Services,Corn,-1450.00
+05/03/2026,R-FLI,Farm Loan Interest,Machinery term note interest,First National Bank,Corn,-1120.00
+05/05/2026,R-LOCI,LOC Interest,Revolving LOC monthly interest,Farm Credit Services,Corn,-680.00
+05/10/2026,R-EINS,Equipment Insurance,Tractor & combine casualty policy,Farm Bureau Insurance,Corn,-1680.00
+05/15/2026,R-MDEP,Machinery Depreciation,Annual combine & planter MACRS,Internal Schedule,Corn,-8400.00
 10/15/2026,R-GRN,Grain Sales,Elevator scale ticket #101,Cargill Grain,Corn,48000.00
 10/20/2026,R-LIV,Livestock Sales,Raised feeder steers,York Auction,Cattle,19500.00
 10/25/2026,R-PATR,Patronage Dividend,Annual co-op distribution,York Co-op,Corn,2400.00
@@ -1714,8 +1728,8 @@ Date,Ref,Account,Description,Payee,Enterprise,Amount
 
         assert!(report.committed, "errors={:?}", report.errors);
         assert!(report.balanced);
-        assert_eq!(report.rows_parsed, 21);
-        assert_eq!(report.journals_persisted, 21);
+        assert_eq!(report.rows_parsed, 26);
+        assert_eq!(report.journals_persisted, 26);
 
         let expected: &[(&str, &str, &str)] = &[
             ("R-SEED", "6260", "Schedule F Line 26"),
@@ -1734,6 +1748,11 @@ Date,Ref,Account,Description,Payee,Enterprise,Amount
             ("R-DRY", "6325", "Schedule F Line 32"),
             ("R-CHK", "6320", "Schedule F Line 32"),
             ("R-MISC", "6329", "Schedule F Line 32"),
+            ("R-OLI", "6215", "Schedule F Line 21b"),
+            ("R-FLI", "6215", "Schedule F Line 21b"),
+            ("R-LOCI", "6215", "Schedule F Line 21b"),
+            ("R-EINS", "6200", "Schedule F Line 20"),
+            ("R-MDEP", "6140", "Schedule F Line 14"),
             ("R-GRN", "4120", "Schedule F Line 2"),
             ("R-LIV", "4125", "Schedule F Line 2"),
             ("R-PATR", "4130", "Schedule F Line 3a"),

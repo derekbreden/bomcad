@@ -1089,6 +1089,38 @@ fn default_octet_stream() -> String {
     "application/octet-stream".to_string()
 }
 
+fn is_valid_certified_mtr(
+    filename: &str,
+    content_type: &str,
+    doc_kind: Option<&str>,
+    linked_entity_kind: Option<&str>,
+) -> bool {
+    if is_cad_model_filename(filename) {
+        return false;
+    }
+    let is_pdf = filename.trim().to_ascii_lowercase().ends_with(".pdf")
+        || content_type.trim().to_ascii_lowercase().contains("pdf");
+    if !is_pdf {
+        return false;
+    }
+    let linked_kind = linked_entity_kind
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let valid_linked_entity = matches!(
+        linked_kind.as_deref(),
+        Some("work_order" | "lot" | "receipt")
+    );
+    if !valid_linked_entity {
+        return false;
+    }
+    let doc_kind_trimmed = doc_kind.map(str::trim).filter(|s| !s.is_empty());
+    let explicit_mtr = doc_kind_trimmed.is_some_and(|k| k.eq_ignore_ascii_case("mtr"));
+    let legacy_work_order_pdf =
+        doc_kind_trimmed.is_none() && linked_kind.as_deref() == Some("work_order");
+    explicit_mtr || legacy_work_order_pdf
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct ListTenantFilesQuery {
     #[serde(default)]
@@ -1117,14 +1149,19 @@ async fn post_tenant_file(
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
     enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
 
-    let is_certified_mtr_upload = req
-        .doc_kind
-        .as_deref()
-        .is_some_and(|k| k.trim().eq_ignore_ascii_case("mtr"))
-        || req
-            .linked_entity_kind
-            .as_deref()
-            .is_some_and(|k| k.trim().eq_ignore_ascii_case("work_order"));
+    let filename = sanitize_filename(&req.filename)?;
+    let mime_type = if req.mime_type.trim().is_empty() {
+        default_octet_stream()
+    } else {
+        req.mime_type.trim().to_string()
+    };
+
+    let is_certified_mtr_upload = is_valid_certified_mtr(
+        &filename,
+        &mime_type,
+        req.doc_kind.as_deref(),
+        req.linked_entity_kind.as_deref(),
+    );
     let pdm_state = match req.pdm_state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
             let st = normalize_pdm_state(raw)?;
@@ -1141,7 +1178,6 @@ async fn post_tenant_file(
         None => "in_work".to_string(),
     };
 
-    let filename = sanitize_filename(&req.filename)?;
     let bytes = decode_base64_flex(&req.content_base64)?;
     if bytes.len() > MAX_TENANT_FILE_BYTES {
         return Err(ApiV2Err::validation(format!(
@@ -1162,11 +1198,6 @@ async fn post_tenant_file(
         .next_sequence(&format!("FILE-{}", company.as_str()))
         .map_err(map_erp_err_v2)?;
     let file_id = format!("FILE-{seq:06}");
-    let mime_type = if req.mime_type.trim().is_empty() {
-        default_octet_stream()
-    } else {
-        req.mime_type.trim().to_string()
-    };
     let size_bytes = bytes.len() as u64;
     let now = Utc::now().to_rfc3339();
     let trim_opt = |opt: Option<String>| -> Option<String> {
@@ -1722,34 +1753,45 @@ async fn post_file_transition(
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
 
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
     let target_state = normalize_pdm_state(&req.to_state)?;
-    let is_mtr = req
-        .doc_kind
-        .as_deref()
-        .is_some_and(|k| k.trim().eq_ignore_ascii_case("mtr"));
+    let row = load_tenant_file_row(&db, &company, &file_id)?;
+    let prev_state = row.pdm_state.clone();
+    let is_mtr = is_valid_certified_mtr(
+        &row.filename,
+        &row.mime_type,
+        req.doc_kind.as_deref(),
+        row.linked_entity_kind.as_deref(),
+    );
+
+    if prev_state.eq_ignore_ascii_case("obsolete") {
+        return Err(ApiV2Err {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "PDM_OBSOLETE_TERMINAL",
+            message: "Obsolete files are terminal — use Revise to create a new revision"
+                .to_string(),
+            details: json!({
+                "file_id": file_id,
+                "previous_state": prev_state,
+                "target_state": target_state,
+            }),
+        });
+    }
+
     if target_state == "released" {
         let qa_allowed_mtr = is_mtr
             && (principal.actor.roles.contains(&Role::QualityInspector)
                 || principal.actor.has_permission(Permission::PostStock));
         if !qa_allowed_mtr {
             enforce_tenant_write(&principal, &company, None, Permission::ApproveEco)?;
-        } else {
-            enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
         }
-    } else {
-        enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+    } else if prev_state.eq_ignore_ascii_case("released") && target_state == "obsolete" {
+        enforce_tenant_write(&principal, &company, None, Permission::ApproveEco)?;
     }
-
-    let row = load_tenant_file_row(&db, &company, &file_id)?;
-    let prev_state = row.pdm_state.clone();
 
     if target_state == "released" && row.checked_out_by.is_some() {
         return Err(ApiV2Err::validation("Check in file before releasing"));
-    }
-    if prev_state.eq_ignore_ascii_case("obsolete") && target_state == "released" {
-        return Err(ApiV2Err::validation(
-            "Obsolete files cannot be released directly — create a new revision instead",
-        ));
     }
     if prev_state.eq_ignore_ascii_case("in_work") && target_state == "released" && !is_mtr {
         return Err(ApiV2Err::validation(
@@ -4197,10 +4239,19 @@ fn evaluate_eco_fit_rule_gates(
     let runs = db
         .list_cad_fit_runs(company, None, None)
         .map_err(map_erp_err_v2)?;
+    let after_file_id = eco
+        .after_file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let candidate_runs: Vec<&CadFitRunRow> = match after_file_id {
+        Some(after_fid) => runs.iter().filter(|r| r.file_id == after_fid).collect(),
+        None => runs.iter().collect(),
+    };
     let company_files = db
         .list_tenant_files(company, None)
         .map_err(map_erp_err_v2)?;
-    let has_cad_file = eco.after_file_id.is_some()
+    let has_cad_file = after_file_id.is_some()
         || company_files.iter().any(|f| {
             (f.eco_id.as_deref() == Some(eco.eco_id.as_str())
                 || f.linked_entity_id.as_deref() == Some(eco.eco_id.as_str())
@@ -4212,7 +4263,7 @@ fn evaluate_eco_fit_rule_gates(
     for rule in &gating_rules {
         // 1. Prefer the newest fit_rules_run containing an explicit result for this rule_id.
         let mut matched_rule_run: Option<(&CadFitRunRow, Value)> = None;
-        for run in &runs {
+        for &run in &candidate_runs {
             if let Ok(parsed) = serde_json::from_str::<Value>(&run.results_json)
                 && let Some(arr) = parsed.get("results").and_then(Value::as_array)
                 && let Some(entry) = arr
@@ -4243,13 +4294,10 @@ fn evaluate_eco_fit_rule_gates(
             continue;
         }
 
-        // 2. Fall back to newest clash/fit run matching this part or attached after_file_id.
-        let part_run = runs.iter().find(|r| {
-            r.part_id == eco.part_id.as_str()
-                || eco
-                    .after_file_id
-                    .as_deref()
-                    .is_some_and(|fid| r.file_id == fid)
+        // 2. Fall back to newest clash/fit run matching the attached after_file_id (or part when unset).
+        let part_run = candidate_runs.iter().copied().find(|r| {
+            after_file_id.is_some_and(|fid| r.file_id == fid)
+                || (after_file_id.is_none() && r.part_id == eco.part_id.as_str())
         });
         match part_run {
             Some(run)
@@ -4283,12 +4331,19 @@ fn evaluate_eco_fit_rule_gates(
                 }));
             }
             None if has_cad_file => {
+                let reason = match after_file_id {
+                    Some(fid) => format!(
+                        "No passing CAD fit verification run recorded for attached CAD file '{fid}'"
+                    ),
+                    None => "No passing CAD fit verification run recorded for attached CAD file"
+                        .to_string(),
+                };
                 failures.push(json!({
                     "rule_id": rule.rule_id,
                     "rule_name": rule.name,
                     "run_id": null,
                     "verdict": "missing",
-                    "reason": "No passing CAD fit verification run recorded for attached CAD file",
+                    "reason": reason,
                 }));
             }
             _ => {}
@@ -4647,6 +4702,11 @@ fn eco_row_to_record(row: EcoRow) -> EcoRecord {
         if !row.status.trim().is_empty() {
             rec.status = row.status;
         }
+        if rec.created_at.as_deref().is_none_or(|s| s.trim().is_empty())
+            && !row.created_at.trim().is_empty()
+        {
+            rec.created_at = Some(row.created_at);
+        }
         return rec;
     }
     let payload: Value = serde_json::from_str(&row.payload_json).unwrap_or(Value::Null);
@@ -4715,6 +4775,7 @@ fn eco_row_to_record(row: EcoRow) -> EcoRecord {
         drafted_by: None,
         rejected_reason: None,
         changes_requested_note: None,
+        created_at: (!row.created_at.trim().is_empty()).then_some(row.created_at),
     }
 }
 
@@ -5442,6 +5503,7 @@ async fn post_ecm_eco(
         drafted_by: Some(principal.user_id.clone()),
         rejected_reason: None,
         changes_requested_note: None,
+        created_at: Some(Utc::now().to_rfc3339()),
     };
 
     db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
@@ -5693,10 +5755,32 @@ async fn patch_ecm_eco(
     enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
 
     let mut eco = find_company_eco(&db, &company, &eco_id)?;
-    if eco.status.eq_ignore_ascii_case("implemented") {
-        return Err(ApiV2Err::conflict(format!(
-            "ECO '{eco_id}' is already implemented and cannot be modified"
-        )));
+    let status_lower = eco.status.trim().to_ascii_lowercase();
+    if status_lower == "implemented" {
+        return Err(ApiV2Err::conflict("Implemented ECOs are immutable"));
+    }
+    if !matches!(status_lower.as_str(), "draft" | "changes_requested") {
+        let touches_substantive = req.title.is_some()
+            || req.reason.is_some()
+            || req.from_rev.is_some()
+            || req.to_rev.is_some()
+            || req.process_kind.is_some()
+            || req.before_file_id.is_some()
+            || req.after_file_id.is_some()
+            || req.affected_op_seq.is_some()
+            || req.bom_changes.is_some()
+            || req.routing_changes.is_some()
+            || req.effective_date.is_some()
+            || req.workflow_id.is_some()
+            || req.lane.is_some()
+            || req.sales_order_id.is_some()
+            || req.customer_id.is_some();
+        if touches_substantive {
+            return Err(ApiV2Err::conflict(format!(
+                "ECO cannot be modified while in status '{}'; request changes first to edit substantive fields",
+                eco.status
+            )));
+        }
     }
 
     if let Some(ref title) = req.title {
@@ -6300,6 +6384,11 @@ async fn post_ecm_eco_signoff(
             "ECO '{eco_id}' is already implemented"
         )));
     }
+    if eco.status.eq_ignore_ascii_case("rejected") {
+        return Err(ApiV2Err::conflict(format!(
+            "ECO '{eco_id}' was rejected and cannot be signed off"
+        )));
+    }
 
     let workflow = resolve_active_workflow_for_eco(&db, &company, &eco, true)?;
     let mut ordered_stages: Vec<(usize, EcoWorkflowStage)> = workflow
@@ -6560,6 +6649,21 @@ async fn patch_ecm_eco_checklist_item(
                 "checklist item '{item_id}' not found on ECO '{eco_id}'"
             ))
         })?;
+
+    if req.required.is_some() || req.label.is_some() {
+        enforce_tenant_write(&principal, &company, None, Permission::ApproveEco)?;
+    }
+    let status_lower = eco.status.trim().to_ascii_lowercase();
+    if matches!(
+        status_lower.as_str(),
+        "in_review" | "approved" | "implemented"
+    ) && item.required
+        && req.required == Some(false)
+    {
+        return Err(ApiV2Err::conflict(
+            "Cannot downgrade a required checklist item while ECO is in review or approved",
+        ));
+    }
 
     item.completed = req.completed;
     if req.completed {
@@ -9260,5 +9364,580 @@ mod eco_governance_and_pdm_tests {
         assert_eq!(wo_events[0].payload["components_replaced"], true);
         assert_eq!(wo_events[0].payload["components"][0]["part_id"], "GASKET-NEW");
         assert_eq!(wo_events[0].payload["components"][0]["qty_required"], "10");
+    }
+
+    #[tokio::test]
+    async fn patch_eco_locks_substantive_fields_outside_draft_and_signoff_rejects_rejected_eco() {
+        let (_state, app, admin_cookie, eng_cookie, _qa_cookie, _planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+
+        let (st_c, c_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "eco_id": "ECO-LOCK-01",
+                "part_id": "BRACKET-10",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "Initial draft title"
+            })),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::CREATED, "{c_res}");
+
+        // Draft ECO allows substantive edits.
+        let (st_p1, p1_res) = req_json(
+            &app,
+            Method::PATCH,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-LOCK-01",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "title": "Updated draft title" })),
+        )
+        .await;
+        assert_eq!(st_p1, StatusCode::OK, "{p1_res}");
+        assert_eq!(p1_res["data"]["eco"]["title"], "Updated draft title");
+
+        // Submit -> status becomes in_review.
+        let (st_sub, sub_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-LOCK-01/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1", "workflow_id": "WF-STANDARD-CCB" })),
+        )
+        .await;
+        assert_eq!(st_sub, StatusCode::OK, "{sub_res}");
+
+        // Substantive edits MUST return 409 CONFLICT while in_review.
+        let (st_blk_title, blk_title_res) = req_json(
+            &app,
+            Method::PATCH,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-LOCK-01",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "title": "Sneaky edit during review" })),
+        )
+        .await;
+        assert_eq!(st_blk_title, StatusCode::CONFLICT, "{blk_title_res}");
+
+        let (st_blk_bom, blk_bom_res) = req_json(
+            &app,
+            Method::PATCH,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-LOCK-01",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "bom_changes": [
+                    { "action": "add_part", "part_id": "SCREW-M4", "qty_per": "4" }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_blk_bom, StatusCode::CONFLICT, "{blk_bom_res}");
+
+        // Non-substantive linkage updates (wbs_id, external_issue_key, assignee, priority, due_date) succeed.
+        let (st_link, link_res) = req_json(
+            &app,
+            Method::PATCH,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-LOCK-01",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "wbs_id": "WBS-2026-01",
+                "external_issue_key": "ENG-404",
+                "assignee": "kelly",
+                "priority": "high",
+                "due_date": "2026-08-15"
+            })),
+        )
+        .await;
+        assert_eq!(st_link, StatusCode::OK, "{link_res}");
+        assert_eq!(link_res["data"]["eco"]["wbs_id"], "WBS-2026-01");
+        assert_eq!(link_res["data"]["eco"]["external_issue_key"], "ENG-404");
+
+        // Request changes -> substantive edit is permitted again.
+        let (st_rc, rc_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-LOCK-01/request-changes",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "note": "Revise title and redlines" })),
+        )
+        .await;
+        assert_eq!(st_rc, StatusCode::OK, "{rc_res}");
+
+        let (st_edit_cr, edit_cr_res) = req_json(
+            &app,
+            Method::PATCH,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-LOCK-01",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "title": "Revised after change request" })),
+        )
+        .await;
+        assert_eq!(st_edit_cr, StatusCode::OK, "{edit_cr_res}");
+
+        // Reject ECO -> substantive PATCH returns 409 AND signoff MUST be rejected with 409!
+        let (st_rej, rej_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-LOCK-01/reject",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "reason": "Superseded by redesign" })),
+        )
+        .await;
+        assert_eq!(st_rej, StatusCode::OK, "{rej_res}");
+
+        let (st_rej_patch, rej_patch_res) = req_json(
+            &app,
+            Method::PATCH,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-LOCK-01",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "title": "Cannot edit rejected" })),
+        )
+        .await;
+        assert_eq!(st_rej_patch, StatusCode::CONFLICT, "{rej_patch_res}");
+
+        let (st_rej_sg, rej_sg_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-LOCK-01/signoff",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "stage_id": "stage-eng-review",
+                "decision": "approved"
+            })),
+        )
+        .await;
+        assert_eq!(st_rej_sg, StatusCode::CONFLICT, "{rej_sg_res}");
+    }
+
+    #[tokio::test]
+    async fn pdm_hardens_mtr_exemption_terminal_obsolete_and_obsolete_rbac() {
+        let (_state, app, _admin_cookie, eng_cookie, qa_cookie, planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+
+        // 1. QA cannot smuggle doc_kind="mtr" on a .mesh file (even with work_order or spoofed pdf mime).
+        let (st_mesh_mtr, mesh_mtr_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &qa_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "VALVE.mesh",
+                "mime_type": "application/octet-stream",
+                "content_base64": "TUVTSA==",
+                "doc_kind": "mtr",
+                "linked_entity_kind": "work_order",
+                "linked_entity_id": "WO-900",
+                "pdm_state": "released"
+            })),
+        )
+        .await;
+        assert_eq!(st_mesh_mtr, StatusCode::FORBIDDEN, "{mesh_mtr_res}");
+
+        let (st_spoof, spoof_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &qa_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "VALVE.mesh",
+                "mime_type": "application/pdf",
+                "content_base64": "JVBERi0xLjQK",
+                "doc_kind": "mtr",
+                "linked_entity_kind": "work_order",
+                "linked_entity_id": "WO-900",
+                "pdm_state": "released"
+            })),
+        )
+        .await;
+        assert_eq!(st_spoof, StatusCode::FORBIDDEN, "{spoof_res}");
+
+        // 2. QA cannot smuggle doc_kind="mtr" on an item-linked PDF or unlinked PDF.
+        let (st_item_mtr, item_mtr_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &qa_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "DRAWING-100.pdf",
+                "mime_type": "application/pdf",
+                "content_base64": "JVBERi0xLjQK",
+                "doc_kind": "mtr",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "VALVE-100",
+                "pdm_state": "released"
+            })),
+        )
+        .await;
+        assert_eq!(st_item_mtr, StatusCode::FORBIDDEN, "{item_mtr_res}");
+
+        // 3. Valid lot-linked PDF MTR uploaded as released by QA succeeds.
+        let (st_lot_mtr, lot_mtr_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &qa_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "HEAT-LOT-42.pdf",
+                "mime_type": "application/pdf",
+                "content_base64": "JVBERi0xLjQK",
+                "doc_kind": "mtr",
+                "linked_entity_kind": "lot",
+                "linked_entity_id": "LOT-42",
+                "pdm_state": "released"
+            })),
+        )
+        .await;
+        assert_eq!(st_lot_mtr, StatusCode::CREATED, "{lot_mtr_res}");
+        assert_eq!(lot_mtr_res["data"]["pdm_state"], "released");
+
+        // 4. Upload in_work .mesh linked to item -> doc_kind="mtr" cannot bypass review gate or ApproveEco on transition!
+        let (st_up, up_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "HOUSING.mesh",
+                "mime_type": "application/octet-stream",
+                "content_base64": "TUVTSA==",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "HOUSING-1"
+            })),
+        )
+        .await;
+        assert_eq!(st_up, StatusCode::CREATED, "{up_res}");
+        let file_id = up_res["data"]["file_id"].as_str().unwrap().to_string();
+
+        let (st_qa_tr, qa_tr_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ccb-org/files/{file_id}/transition"),
+            &qa_cookie,
+            Some(json!({ "company": "CCB1", "to_state": "released", "doc_kind": "mtr" })),
+        )
+        .await;
+        assert_eq!(st_qa_tr, StatusCode::FORBIDDEN, "{qa_tr_res}");
+
+        let (st_eng_bypass, eng_bypass_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ccb-org/files/{file_id}/transition"),
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "to_state": "released", "doc_kind": "mtr" })),
+        )
+        .await;
+        assert_eq!(
+            st_eng_bypass,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{eng_bypass_res}"
+        );
+
+        // 5. Release properly -> released -> obsolete requires Permission::ApproveEco!
+        let (st_pend, _) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ccb-org/files/{file_id}/transition"),
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "to_state": "pending_approval" })),
+        )
+        .await;
+        assert_eq!(st_pend, StatusCode::OK);
+
+        let (st_rel, _) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ccb-org/files/{file_id}/transition"),
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "to_state": "released" })),
+        )
+        .await;
+        assert_eq!(st_rel, StatusCode::OK);
+
+        let (st_plan_obs, plan_obs_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ccb-org/files/{file_id}/transition"),
+            &planner_cookie,
+            Some(json!({ "company": "CCB1", "to_state": "obsolete" })),
+        )
+        .await;
+        assert_eq!(st_plan_obs, StatusCode::FORBIDDEN, "{plan_obs_res}");
+
+        let (st_eng_obs, eng_obs_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ccb-org/files/{file_id}/transition"),
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "to_state": "obsolete" })),
+        )
+        .await;
+        assert_eq!(st_eng_obs, StatusCode::OK, "{eng_obs_res}");
+
+        // 6. Obsolete is terminal: ANY transition out of obsolete returns 422 PDM_OBSOLETE_TERMINAL.
+        for next_state in ["in_work", "pending_approval", "released", "obsolete"] {
+            let (st_term, term_res) = req_json(
+                &app,
+                Method::POST,
+                &format!("/api/v2/tenants/ccb-org/files/{file_id}/transition"),
+                &eng_cookie,
+                Some(json!({ "company": "CCB1", "to_state": next_state })),
+            )
+            .await;
+            assert_eq!(
+                st_term,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "transition obsolete -> {next_state} failed: {term_res}"
+            );
+            assert_eq!(term_res["error"]["code"], "PDM_OBSOLETE_TERMINAL");
+        }
+    }
+
+    #[tokio::test]
+    async fn checklist_patch_protects_required_and_label_fields() {
+        let (_state, app, admin_cookie, eng_cookie, _qa_cookie, planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+
+        let (st_c, _) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "eco_id": "ECO-CHK-01",
+                "part_id": "SHAFT-50",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "Tighten bearing journal tolerance"
+            })),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::CREATED);
+
+        let (st_sub, sub_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-CHK-01/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1", "workflow_id": "WF-STANDARD-CCB" })),
+        )
+        .await;
+        assert_eq!(st_sub, StatusCode::OK, "{sub_res}");
+        let req_item_id = sub_res["data"]["checklist"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["required"] == true)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Non-ApproveEco user (Planner) gets 403 mutating required or label.
+        let (st_plan_req, plan_req_res) = req_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/v2/tenants/ccb-org/ecm/ecos/ECO-CHK-01/checklist/{req_item_id}"),
+            &planner_cookie,
+            Some(json!({ "company": "CCB1", "completed": false, "required": false })),
+        )
+        .await;
+        assert_eq!(st_plan_req, StatusCode::FORBIDDEN, "{plan_req_res}");
+
+        let (st_plan_lbl, plan_lbl_res) = req_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/v2/tenants/ccb-org/ecm/ecos/ECO-CHK-01/checklist/{req_item_id}"),
+            &planner_cookie,
+            Some(json!({ "company": "CCB1", "completed": false, "label": "Tampered" })),
+        )
+        .await;
+        assert_eq!(st_plan_lbl, StatusCode::FORBIDDEN, "{plan_lbl_res}");
+
+        // Engineer (ApproveEco) STILL gets 409 trying to downgrade required: true -> false while in_review!
+        let (st_downgrade, downgrade_res) = req_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/v2/tenants/ccb-org/ecm/ecos/ECO-CHK-01/checklist/{req_item_id}"),
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "completed": false, "required": false })),
+        )
+        .await;
+        assert_eq!(st_downgrade, StatusCode::CONFLICT, "{downgrade_res}");
+
+        // Normal completion toggle without mutating required/label still succeeds for Planner.
+        let (st_ok, ok_res) = req_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/v2/tenants/ccb-org/ecm/ecos/ECO-CHK-01/checklist/{req_item_id}"),
+            &planner_cookie,
+            Some(json!({ "company": "CCB1", "completed": true })),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "{ok_res}");
+        assert_eq!(ok_res["data"]["item"]["required"], true);
+        assert_eq!(ok_res["data"]["item"]["completed"], true);
+    }
+
+    #[tokio::test]
+    async fn fit_gate_binds_to_eco_after_file_id_ignoring_stale_rev_a_pass() {
+        let (state, app, admin_cookie, eng_cookie, _qa_cookie, _planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+
+        let (st_wf, wf_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/workflows",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "name": "Peer Fit Gate WF",
+                "lane": "standard_ccb",
+                "block_self_approval": true,
+                "stages": [{
+                    "stage_id": "stage-peer",
+                    "name": "Peer Review",
+                    "order": 1,
+                    "mode": "sequential",
+                    "roles": ["engineer", "admin"],
+                    "min_approvals": 1
+                }],
+                "required_checklist": [],
+                "required_artifacts": []
+            })),
+        )
+        .await;
+        assert_eq!(st_wf, StatusCode::CREATED, "{wf_res}");
+        let wf_id = wf_res["data"]["workflow"]["workflow_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let db = state.open_tenant_for_master("ccb-org").unwrap();
+        let co = CompanyCode::new("CCB1");
+        db.upsert_cad_fit_rule(&CadFitRuleRow {
+            rule_id: "FITRULE-BRK-01".to_string(),
+            company: co.clone(),
+            part_id: "BRACKET-200".to_string(),
+            name: "Bracket Mounting Boss Clearance".to_string(),
+            solid_a: "bracket".to_string(),
+            solid_b: "boss".to_string(),
+            min_clearance_mm: 0.4,
+            max_clearance_mm: None,
+            gate_eco: true,
+            created_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+
+        // Stale passing fit run on Rev A file MUST NOT satisfy Rev B after_file_id!
+        db.insert_cad_fit_run(&CadFitRunRow {
+            run_id: "FITRUN-REVA-PASS".to_string(),
+            company: co.clone(),
+            file_id: "FILE-REV-A".to_string(),
+            part_id: "BRACKET-200".to_string(),
+            verdict: "pass".to_string(),
+            results_json: json!({
+                "kind": "fit_rules_run",
+                "results": [{ "rule_id": "FITRULE-BRK-01", "passed": true, "state": "fits" }]
+            })
+            .to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            actor_id: "kelly".to_string(),
+        })
+        .unwrap();
+
+        let (st_c, c_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "eco_id": "ECO-FIT-REVB",
+                "part_id": "BRACKET-200",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "Thickened Rev B bracket",
+                "workflow_id": wf_id,
+                "before_file_id": "FILE-REV-A",
+                "after_file_id": "FILE-REV-B"
+            })),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::CREATED, "{c_res}");
+
+        let (st_sub, _) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-FIT-REVB/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_sub, StatusCode::OK);
+
+        let (st_sg, sg_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-FIT-REVB/signoff",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "stage_id": "stage-peer",
+                "decision": "approved"
+            })),
+        )
+        .await;
+        assert_eq!(st_sg, StatusCode::OK, "{sg_res}");
+        assert_eq!(sg_res["data"]["auto_approved"], false);
+
+        let (st_blk, blk_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-FIT-REVB/approve",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_blk, StatusCode::UNPROCESSABLE_ENTITY, "{blk_res}");
+        assert_eq!(blk_res["error"]["code"], "FIT_RULE_FAILED");
+
+        // Now record a passing fit run bound to FILE-REV-B -> approval succeeds!
+        db.insert_cad_fit_run(&CadFitRunRow {
+            run_id: "FITRUN-REVB-PASS".to_string(),
+            company: co,
+            file_id: "FILE-REV-B".to_string(),
+            part_id: "BRACKET-200".to_string(),
+            verdict: "pass".to_string(),
+            results_json: json!({
+                "kind": "fit_rules_run",
+                "results": [{ "rule_id": "FITRULE-BRK-01", "passed": true, "state": "fits" }]
+            })
+            .to_string(),
+            created_at: (Utc::now() + Duration::seconds(2)).to_rfc3339(),
+            actor_id: "kelly".to_string(),
+        })
+        .unwrap();
+
+        let (st_app, app_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-FIT-REVB/approve",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_app, StatusCode::OK, "{app_res}");
+        assert_eq!(app_res["data"]["eco"]["status"], "approved");
     }
 }

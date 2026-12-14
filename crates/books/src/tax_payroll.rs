@@ -719,6 +719,8 @@ pub struct PayrollImportSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     pub provider_boundary_note: String,
+    #[serde(default)]
+    pub is_reversed: bool,
 }
 
 fn default_employer_tax_acct() -> AccountCode {
@@ -831,6 +833,7 @@ pub fn import_payroll_register_v2(
     if let Some(ev) = prior.into_iter().next() {
         let mut prev: PayrollImportSummary = serde_json::from_value(ev.payload)?;
         prev.idempotent_replay = true;
+        prev.is_reversed = reversed_journal_entry_ids(ws)?.contains(&prev.payroll_journal_id);
         return Ok(prev);
     }
 
@@ -1186,6 +1189,7 @@ pub fn import_payroll_register_v2(
         total_tax_remittance: total_tax_remit,
         warnings,
         provider_boundary_note: boundary_note.to_string(),
+        is_reversed: false,
     };
     let ev = EventEnvelope::new(
         ws.company().clone(),
@@ -1246,8 +1250,27 @@ pub fn reverse_payroll_register(
     Ok(rev_ids)
 }
 
+fn reversed_journal_entry_ids(ws: &BooksWorkspace) -> ErpResult<BTreeSet<String>> {
+    let mut reversed_je_ids: BTreeSet<String> = BTreeSet::new();
+    let rev_events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("journal".to_string()),
+        event_type: Some("journal.reversed".to_string()),
+        ..Default::default()
+    })?;
+    for ev in rev_events {
+        if let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload)
+            && let Some(orig) = je.reverses_entry_id
+        {
+            reversed_je_ids.insert(orig);
+        }
+    }
+    Ok(reversed_je_ids)
+}
+
 /// Lists all imported payroll registers in the vault.
 pub fn list_payroll_imports(ws: &BooksWorkspace) -> ErpResult<Vec<PayrollImportSummary>> {
+    let reversed_je_ids = reversed_journal_entry_ids(ws)?;
     let mut events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_payroll".to_string()),
@@ -1257,7 +1280,9 @@ pub fn list_payroll_imports(ws: &BooksWorkspace) -> ErpResult<Vec<PayrollImportS
     events.sort_by_key(|ev| ev.seq);
     let mut out = Vec::with_capacity(events.len());
     for ev in events {
-        out.push(serde_json::from_value(ev.payload)?);
+        let mut item: PayrollImportSummary = serde_json::from_value(ev.payload)?;
+        item.is_reversed = reversed_je_ids.contains(&item.payroll_journal_id);
+        out.push(item);
     }
     Ok(out)
 }
@@ -1268,20 +1293,7 @@ pub fn payroll_tax_filing_summary(
     ws: &BooksWorkspace,
     tax_year: i32,
 ) -> ErpResult<PayrollAnnualFilingSummary> {
-    let mut reversed_je_ids: BTreeSet<String> = BTreeSet::new();
-    let rev_events = ws.store().query(&EventFilter {
-        company: Some(ws.company().clone()),
-        aggregate_type: Some("journal".to_string()),
-        event_type: Some("journal.reversed".to_string()),
-        ..Default::default()
-    })?;
-    for ev in rev_events {
-        if let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload) {
-            if let Some(orig) = je.reverses_entry_id {
-                reversed_je_ids.insert(orig);
-            }
-        }
-    }
+    let reversed_je_ids = reversed_journal_entry_ids(ws)?;
 
     let events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
@@ -2051,6 +2063,27 @@ mod tests {
         assert_eq!(annual.form_943_batch_count, 1);
         assert_eq!(annual.total_h2a_exempt_wages, dec("4000.00"));
         assert_eq!(annual.total_fica_subject_wages, dec("3000.00"));
+
+        let listed_before = list_payroll_imports(&ws).unwrap();
+        assert_eq!(listed_before.len(), 1);
+        assert!(!listed_before[0].is_reversed);
+
+        reverse_payroll_register(
+            &ws,
+            ReversePayrollRequest {
+                batch_id: "FARM-2026-07".into(),
+                reversal_date: d(2026, 7, 16),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let listed_after = list_payroll_imports(&ws).unwrap();
+        assert_eq!(listed_after.len(), 1);
+        assert!(listed_after[0].is_reversed);
+        let annual_after = payroll_tax_filing_summary(&ws, 2026).unwrap();
+        assert_eq!(annual_after.form_943_batch_count, 0);
+        assert_eq!(annual_after.total_gross_wages, Decimal::ZERO);
     }
 
     #[test]
