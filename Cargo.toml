@@ -11,7 +11,7 @@ members = [
     "crates/wms", "crates/mes", "crates/maintenance", "crates/wire",
     "crates/copilots", "crates/books",
     "crates/platform-db", "crates/auth", "crates/master", "crates/cad-bridge", "crates/integrations",
-    "crates/issues", "crates/escalations", "crates/crm", "crates/samples", "crates/http",
+    "crates/issues", "crates/escalations", "crates/crm", "crates/samples", "crates/docs", "crates/http",
 ]
 resolver = "2"
 
@@ -94,6 +94,7 @@ bomcad-field = { path = "crates/field" }
 bomcad-sap-bridge = { path = "crates/sap-bridge" }
 bomcad-server = { path = "crates/server" }
 bomcad-compliance-global = { path = "crates/compliance-global" }
+bomcad-docs = { path = "crates/docs" }
 bomcad-docs-pdf = { path = "crates/docs-pdf" }
 bomcad-wms = { path = "crates/wms" }
 bomcad-mes = { path = "crates/mes" }

@@ -648,6 +648,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "bomcad-docs"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bomcad-books",
+ "bomcad-docs-pdf",
+ "bomcad-ecm",
+ "bomcad-erp-core",
+ "bomcad-ledger",
+ "bomcad-master",
+ "bomcad-ops",
+ "bomcad-platform-db",
+ "bomcad-procure",
+ "bomcad-quality",
+ "bomcad-sales",
+ "bomcad-wms",
+ "chrono",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+]
+
+[[package]]
 name = "bomcad-docs-pdf"
 version = "0.1.0"
 dependencies = [
@@ -672,7 +697,9 @@ dependencies = [
  "bomcad-compare",
  "bomcad-erp-core",
  "bomcad-ledger",
+ "bomcad-master",
  "bomcad-ops",
+ "bomcad-platform-db",
  "bomcad-procure",
  "bomcad-scene",
  "chrono",
@@ -827,6 +854,7 @@ dependencies = [
  "bomcad-configurator",
  "bomcad-copilots",
  "bomcad-crm",
+ "bomcad-docs",
  "bomcad-erp-core",
  "bomcad-escalations",
  "bomcad-integrations",

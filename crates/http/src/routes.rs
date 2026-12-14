@@ -2,8 +2,8 @@ use axum::Router;
 
 use crate::caller::Gate;
 use crate::handlers::{
-    analyzers, auth, configurator, crm, escalations, finance, hana, integrations, issues, master,
-    migrations, mrp, odata, proposals, quality, sales_workbench, system, tenants,
+    analyzers, auth, configurator, crm, docs, escalations, finance, hana, integrations, issues,
+    master, migrations, mrp, odata, proposals, quality, sales_workbench, system, tenants,
 };
 use crate::router::{RouteDoc, RouteTable, delete, get, patch, post, put};
 use crate::state::App;
@@ -254,6 +254,27 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/books/op/{op}", post(finance::post_books_op), Gate::tenant_read(), doc("books", "execute_books_op", "Execute a tenant-isolated Books operation with per-operation RBAC"))
         .route("/api/tenants/{tenant}/exports/accountant/download", get(finance::download_accountant_zip), Gate::tenant_human_any(bomcad_books::finance_service::PERMS_EXPORT_FINANCIALS), doc("exports", "download_accountant_zip", "Stream a checksum-verified CPA accountant package ZIP archive"))
         .route("/api/tenants/{tenant}/exports/accountant/adjustments", post(finance::post_cpa_adjustments), Gate::tenant_human_any(bomcad_books::finance_service::PERMS_POST_JOURNAL), doc("exports", "import_cpa_adjustments", "Import CPA year-end adjusting journal entries from CSV or JSON"))
+        // White-Label PDF Documents & Compliance Packets
+        .route("/api/tenants/{tenant}/docs/quote", post(docs::post_quote), Gate::tenant_read(), doc("docs", "render_quote_pdf", "Render a white-label sales quotation PDF"))
+        .route("/api/tenants/{tenant}/docs/invoice", post(docs::post_invoice), Gate::tenant_read(), doc("docs", "render_invoice_pdf", "Render a B2B, live Books, or export commercial invoice PDF"))
+        .route("/api/tenants/{tenant}/docs/traveler", post(docs::post_traveler), Gate::tenant_read(), doc("docs", "render_traveler_pdf", "Render a shop-floor QR production traveler PDF"))
+        .route("/api/tenants/{tenant}/docs/check", post(docs::post_check), Gate::tenant_read(), doc("docs", "render_check_pdf", "Render a single voucher check PDF"))
+        .route("/api/tenants/{tenant}/docs/checks/batch", post(docs::post_checks_batch), Gate::tenant_read(), doc("docs", "render_checks_batch_pdf", "Render a multi-check voucher print run PDF"))
+        .route("/api/tenants/{tenant}/docs/fai", post(docs::post_fai), Gate::tenant_read(), doc("docs", "render_fai_pdf", "Render an AS9102 First Article Inspection PDF"))
+        .route("/api/tenants/{tenant}/docs/coc", post(docs::post_coc), Gate::tenant_read(), doc("docs", "render_coc_pdf", "Render a validated Certificate of Conformance PDF"))
+        .route("/api/tenants/{tenant}/docs/cert-packet", post(docs::post_cert_packet), Gate::tenant_read(), doc("docs", "render_cert_packet_pdf", "Assemble and merge a multi-page customer certification packet PDF"))
+        .route("/api/tenants/{tenant}/docs/purchase-order", post(docs::post_purchase_order), Gate::tenant_read(), doc("docs", "render_purchase_order_pdf", "Render a vendor purchase order PDF with optional released PDM drawings"))
+        .route("/api/tenants/{tenant}/docs/pick-list", post(docs::post_pick_list), Gate::tenant_read(), doc("docs", "render_pick_list_pdf", "Render a warehouse CO27 pick list and kitting sheet PDF"))
+        .route("/api/tenants/{tenant}/docs/bank-reconciliation", post(docs::post_bank_reconciliation), Gate::tenant_read(), doc("docs", "render_bank_reconciliation_pdf", "Render a bank reconciliation audit summary PDF"))
+        .route("/api/tenants/{tenant}/books/checks/{id}/pdf", get(docs::get_books_check_pdf), Gate::tenant_read(), doc("docs", "get_books_check_pdf", "Render a stored Books voucher check PDF by check ID"))
+        .route("/api/tenants/{tenant}/ops/work-orders/{id}/pick-list.pdf", get(docs::get_work_order_pick_list_pdf), Gate::tenant_read(), doc("docs", "get_work_order_pick_list_pdf", "Render a hydrated CO27 pick list PDF for a work order"))
+        .route("/api/tenants/{tenant}/ops/work-orders/{id}/fai.pdf", get(docs::get_work_order_fai_pdf), Gate::tenant_read(), doc("docs", "get_work_order_fai_pdf", "Render a hydrated AS9102 First Article Inspection PDF for a work order"))
+        .route("/api/tenants/{tenant}/ops/work-orders/{id}/coc.pdf", get(docs::get_work_order_coc_pdf), Gate::tenant_read(), doc("docs", "get_work_order_coc_pdf", "Render a hydrated Certificate of Conformance PDF for a work order"))
+        .route("/api/tenants/{tenant}/ops/work-orders/{id}/cert-packet.pdf", get(docs::get_work_order_cert_packet_pdf), Gate::tenant_read(), doc("docs", "get_work_order_cert_packet_pdf", "Render a hydrated merged certification packet PDF for a work order"))
+        .route("/api/tenants/{tenant}/sales/orders/{id}/acknowledgement.pdf", get(docs::get_sales_order_acknowledgement_pdf), Gate::tenant_read(), doc("docs", "get_sales_order_acknowledgement_pdf", "Render a hydrated customer sales order acknowledgement PDF"))
+        .route("/api/tenants/{tenant}/ecm/ecos/{id}/packet.pdf", get(docs::get_eco_packet_pdf), Gate::tenant_read(), doc("docs", "get_eco_packet_pdf", "Render a hydrated ECO release package PDF"))
+        .route("/api/tenants/{tenant}/quality/ncrs/{id}/report.pdf", get(docs::get_ncr_report_pdf), Gate::tenant_read(), doc("docs", "get_ncr_report_pdf", "Render a hydrated Non-Conformance Report PDF"))
+        .route("/api/tenants/{tenant}/quality/capas/{id}/8d.pdf", get(docs::get_capa_8d_pdf), Gate::tenant_read(), doc("docs", "get_capa_8d_pdf", "Render a hydrated 8D CAPA problem-solving report PDF"))
 }
 
 /// Builds the complete HTTP server [`Router`] with CORS and request-ID layers attached.

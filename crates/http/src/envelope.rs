@@ -208,6 +208,7 @@ pub struct BinaryReply {
     pub content_type: String,
     pub filename: String,
     pub bytes: Vec<u8>,
+    pub inline: bool,
     pub extra_headers: Vec<(HeaderName, HeaderValue)>,
 }
 
@@ -221,8 +222,14 @@ impl BinaryReply {
             content_type: content_type.into(),
             filename: filename.into(),
             bytes,
+            inline: false,
             extra_headers: Vec::new(),
         }
+    }
+
+    pub fn inline(mut self) -> Self {
+        self.inline = true;
+        self
     }
 
     pub fn with_header(mut self, name: HeaderName, value: &str) -> Self {
@@ -241,7 +248,8 @@ impl IntoResponse for BinaryReply {
             headers.insert(CONTENT_TYPE, ct);
         }
         let safe_name = self.filename.replace('"', "");
-        if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\"")) {
+        let disposition = if self.inline { "inline" } else { "attachment" };
+        if let Ok(cd) = HeaderValue::from_str(&format!("{disposition}; filename=\"{safe_name}\"")) {
             headers.insert(CONTENT_DISPOSITION, cd);
         }
         headers.insert(

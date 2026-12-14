@@ -276,6 +276,20 @@ impl TenantContext {
         &self.principal.display_name
     }
 
+    pub fn email(&self) -> &str {
+        &self.principal.email
+    }
+
+    pub fn resolve_user_display_name(&self, user_id: &str) -> Option<(String, String)> {
+        self.app
+            .auth()
+            .store()
+            .get_user_by_id(user_id)
+            .ok()
+            .flatten()
+            .map(|u| (u.display_name, u.email))
+    }
+
     pub fn is_agent(&self) -> bool {
         self.principal.is_agent
     }

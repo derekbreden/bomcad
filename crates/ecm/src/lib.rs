@@ -15,6 +15,8 @@
 
 pub mod blast_radius;
 pub mod eco;
+pub mod impact;
+pub mod redlines;
 pub mod revisions;
 pub mod sap_plm;
 

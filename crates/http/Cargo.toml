@@ -14,6 +14,7 @@ bomcad-books.workspace = true
 bomcad-configurator.workspace = true
 bomcad-copilots.workspace = true
 bomcad-crm.workspace = true
+bomcad-docs.workspace = true
 bomcad-erp-core.workspace = true
 bomcad-escalations.workspace = true
 bomcad-integrations.workspace = true
